@@ -1057,42 +1057,25 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     def _calculation_report(self) -> xr.Dataset | None:
         snapshot = self._fit_snapshot()
-        return (
-            None
-            if snapshot is None
-            else self._append_fit_snapshot(xr.Dataset(), snapshot)
-        )
-
-    def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
-        report = self._recorded_report()
-        if report is not None:
-            return ds.assign(report.data_vars)
-        snapshot = self._fit_snapshot()
         if snapshot is None:
-            snapshot = self._pending_persisted_fit_snapshot
-        return self._append_fit_snapshot(ds, snapshot)
-
-    def _append_fit_snapshot(
-        self, ds: xr.Dataset, snapshot: _GoldFitSnapshot | None
-    ) -> xr.Dataset:
-        if snapshot is None:
-            return ds
-
-        ds = ds.copy()
+            return None
         dim = self._PERSISTED_FIT_POINT_DIM
-        ds[self._PERSISTED_FIT_ALONG_VAR] = xr.DataArray(
-            np.asarray(snapshot.along_coords, dtype=float),
-            dims=(dim,),
+        return xr.Dataset(
+            {
+                self._PERSISTED_FIT_ALONG_VAR: (
+                    dim,
+                    np.asarray(snapshot.along_coords, dtype=float),
+                ),
+                self._PERSISTED_EDGE_CENTER_VAR: (
+                    dim,
+                    np.asarray(snapshot.edge_center, dtype=float),
+                ),
+                self._PERSISTED_EDGE_STDERR_VAR: (
+                    dim,
+                    np.asarray(snapshot.edge_stderr, dtype=float),
+                ),
+            }
         )
-        ds[self._PERSISTED_EDGE_CENTER_VAR] = xr.DataArray(
-            np.asarray(snapshot.edge_center, dtype=float),
-            dims=(dim,),
-        )
-        ds[self._PERSISTED_EDGE_STDERR_VAR] = xr.DataArray(
-            np.asarray(snapshot.edge_stderr, dtype=float),
-            dims=(dim,),
-        )
-        return ds
 
     def _restore_persistence_payload(self, ds: xr.Dataset) -> None:
         required_vars = (
@@ -2500,12 +2483,6 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         return report.rename(
             {name: f"__resolution_{name}" for name in (*report.data_vars, *report.dims)}
         )
-
-    def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
-        report = self._recorded_report()
-        if report is None:
-            report = self._calculation_report()
-        return ds if report is None else ds.assign(report.data_vars)
 
     def _restore_persistence_payload(self, ds: xr.Dataset) -> None:
         prefix = "__resolution_"

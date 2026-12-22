@@ -2724,6 +2724,9 @@ def test_fit1d_persistence_roundtrip_preserves_fit_result(
     expected_fit_ds = win._last_result_ds.copy(deep=True)
     expected_status = win.tool_status.model_dump()
 
+    # Editing a standalone export must not corrupt a later save.
+    exported = win.to_dataset()
+    exported[win._PERSISTED_FIT_RESULT_VAR].values[0] ^= 1
     win_restored = erlab.interactive.utils.ToolWindow.from_dataset(
         win.to_dataset(), _code_trust=new_document_trust()
     )

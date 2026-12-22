@@ -1133,12 +1133,6 @@ class Fit2DTool(Fit1DTool):
         super()._flush_restore_work_for_save()
         self._sync_active_multi_fit_result_state()
 
-    def _fit_result_blob_for_persistence(self) -> np.ndarray | None:
-        if self._row_fit is not None:
-            return self._row_fit.blob
-        self._sync_active_multi_fit_result_state()
-        return super()._fit_result_blob_for_persistence()
-
     def _fit_2d_sequence_active(self) -> bool:
         return self._fit_2d_total > 0
 

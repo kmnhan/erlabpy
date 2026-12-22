@@ -4568,15 +4568,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     def _fit_result_blob_for_persistence(self) -> np.ndarray | None:
         report = self._recorded_report()
-        if report is not None:
-            return report[self._PERSISTED_FIT_RESULT_VAR].values
-        if self._serialized_fit_result_blob is None:
-            if self._fit_result_dataset_for_persistence() is None:
-                return None
-            self._cache_fit_result_payload()
-        if self._serialized_fit_result_blob is None:  # pragma: no cover
-            return None
-        return np.array(self._serialized_fit_result_blob, copy=True)
+        return None if report is None else report[self._PERSISTED_FIT_RESULT_VAR].values
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
         return self._fit_curve_preview(self._last_result_ds)
@@ -4587,12 +4579,16 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         blob = self._serialized_fit_result_blob
         if blob is None:
             return None
+        if self._managed_calculation is None:
+            blob = blob.copy()
         return xr.Dataset(
             {self._PERSISTED_FIT_RESULT_VAR: (self._PERSISTED_FIT_RESULT_DIM, blob)}
         )
 
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
-        blob = self._fit_result_blob_for_persistence()
+        ds = super()._append_persistence_payload(ds)
+        if self._PERSISTED_FIT_RESULT_VAR not in ds:
+            return ds
         pending = self._pending_input_transaction
         if pending is not None and pending.previous is not None:
             current = pending.previous.current
@@ -4600,13 +4596,6 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             current = self._pending_persisted_fit_is_current
         else:
             current = self._fit_is_current
-        if blob is None:
-            return ds
-        ds = ds.copy()
-        ds[self._PERSISTED_FIT_RESULT_VAR] = xr.DataArray(
-            blob,
-            dims=(self._PERSISTED_FIT_RESULT_DIM,),
-        )
         ds.attrs[self._PERSISTED_FIT_CURRENT_ATTR] = bool(current)
         return ds
 

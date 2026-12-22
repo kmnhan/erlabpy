@@ -2085,6 +2085,9 @@ def test_save_during_sequence_uses_one_completed_fit(
         tool = manager.get_childtool(editor)
         tool._set_current_index(0)
         tool.domain_min_line.setValue(-0.2)
+        # The editor may discard its local encoding. The accepted report
+        # must remain available from the graph throughout the next run.
+        tool._invalidate_fit_result_payload()
         finished = []
         tool.sigFitFinished.connect(
             lambda _: finished.append(graph.current_revision(editor))

@@ -4723,11 +4723,13 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return None
 
     def _recorded_report(self) -> xr.Dataset | None:
+        """Read the last complete run, including during a pending refit."""
+        if (owner := self._input_owner) is not None:
+            return owner.graph.tool_report(owner.uid)
         pending = self._pending_input_transaction
         if pending is not None and pending.previous is not None:
             return pending.previous.report
-        attached = self._managed_calculation
-        return None if attached is None else attached.graph.tool_report(attached.uid)
+        return self._calculation_report()
 
     def _recorded_preview_data(
         self, output_id: str | None = None
@@ -5206,11 +5208,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             finally:
                 self._restoring_from_dataset = restoring
 
-        report = (
-            self._recorded_report()
-            if pending.request is not None
-            else self._calculation_report()
-        )
+        # A managed result remains in the graph until the new run commits.
+        report = None if pending.request is not None else self._calculation_report()
         accepted = _AcceptedCalculation(
             self._persistence_data_items(), status, report, restore, current
         )
@@ -5995,8 +5994,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return has_data and has_status
 
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
-        """Append optional save-only payload that should not participate in history."""
-        return ds
+        """Include the accepted report without adding it to the Undo history."""
+        report = self._recorded_report()
+        return ds if report is None else ds.assign(report.data_vars)
 
     def _restore_graph_calculation(
         self, application: Application, data_items: Mapping[str, xr.DataArray]
