@@ -5641,7 +5641,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool | None:
         """Apply validated inputs to a standalone window.
 
-        Use Refresh to update a managed calculation from its recorded inputs.
+        .. versionchanged:: 3.31.0
+            Managed calculations reject direct input changes. Use Refresh to
+            update them from the recorded inputs.
         """
         self._require_standalone()
         # A completed standalone run can join a Manager later. Keep its
@@ -7611,9 +7613,10 @@ class AnalysisWindow(ToolWindow):
 
     @data.setter
     def data(self, data: xr.DataArray) -> None:
-        if self._input_owner is not None:
-            raise RuntimeError("Cannot replace a managed input")
-        self._data = data
+        if self._uses_graph():
+            self.update_inputs(self.validate_update_inputs({"data": data}))
+        else:
+            self._data = data
 
     def __init__(
         self,

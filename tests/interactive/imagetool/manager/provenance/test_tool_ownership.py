@@ -2633,6 +2633,9 @@ def test_direct_update_cannot_replace_managed_data(calculation, monkeypatch):
         tool.update_inputs(inputs)
     with pytest.raises(RuntimeError, match="managed"):
         tool._apply_inputs(inputs, tool.script_inputs)
+    if isinstance(tool, GoldTool):
+        with pytest.raises(RuntimeError, match="managed"):
+            tool.data = inputs["data"]
     xr.testing.assert_identical(data, tool.tool_data)
     assert graph.entry(editor) == initial
     if isinstance(tool, DerivativeTool):
@@ -2669,6 +2672,39 @@ def test_managed_result_is_a_view(calculation):
         applied.resize = (16, 20)
         assert tool.tool_status.applied.resize == (8, 10)
         assert tool._graph_preview().operations[-1].resize == (8, 10)
+
+
+@pytest.mark.parametrize("spline", [False, True])
+def test_supplied_edge_positions_do_not_claim_a_fit(
+    manager_context, gold, monkeypatch, tmp_path, spline
+):
+    with manager_context() as manager:
+        manager.add_imagetool(itool(gold, manager=False, execute=False), show=False)
+        tool = GoldTool(gold, data_name="gold")
+        tool.params_tab.setCurrentIndex(int(spline))
+        center = 0.09 + 1e-4 * gold.alpha**2
+        tool.post_fit(center, xr.full_like(center, 0.001))
+        expected = tool.edge.copy(deep=True)
+        model = erlab.analysis.gold.edge_model_data(tool.result)
+        editor = add_source_childtool(manager, tool, 0, show=False)
+        view = tool._launch_output_imagetool(output_id=tool.Output.EDGE)
+        uid = manager._node_uid_from_window(view)
+        graph = manager._operations.graph
+        assert not graph.has_recorded_derivation(editor)
+        xr.testing.assert_identical(graph.data(graph.current_revision(uid)), expected)
+        _check_export(manager, monkeypatch, uid, expected)
+        path = tmp_path / "external.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        _check_export(manager, monkeypatch, uid, expected)
+        restored = manager.get_childtool(editor)
+        xr.testing.assert_identical(restored.edge, expected)
+        xr.testing.assert_identical(
+            erlab.analysis.gold.edge_model_data(restored.result), model
+        )
 
 
 @pytest.mark.parametrize("calculation", [GoldTool], indirect=True)

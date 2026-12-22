@@ -1118,8 +1118,9 @@ def test_goldtool_update_inputs_preserves_constructor_data_corr(qtbot, gold) -> 
     xr.testing.assert_identical(win.data_corr, corrected)
 
 
+@pytest.mark.parametrize("use_property", [False, True])
 def test_goldtool_update_inputs_invalidates_fit_and_can_refit(
-    qtbot, gold, monkeypatch
+    qtbot, gold, monkeypatch, use_property
 ) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
@@ -1141,7 +1142,10 @@ def test_goldtool_update_inputs_invalidates_fit_and_can_refit(
 
     new_gold = gold.copy(deep=True)
     new_gold.data = np.asarray(new_gold.data) * 1.05
-    win.update_inputs({"data": new_gold})
+    if use_property:
+        win.data = new_gold
+    else:
+        win.update_inputs({"data": new_gold})
 
     assert win.params_edge.values["T (K)"] == pytest.approx(45.0)
     assert win.params_poly.values["Degree"] == 3

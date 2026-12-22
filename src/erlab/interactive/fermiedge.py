@@ -1435,9 +1435,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._fit_settings = task.settings
         else:
             self._require_standalone()
-            self._accepted_fit = self._edge_state_from_widgets().operation(
-                self._along_dim, self.roi_limits_ordered
-            )
+            # Supplied centers need not come from fitting this reference scan.
+            self._accepted_fit = None
             self._fit_settings = ExecutionSettings.capture()
         self._install_edge_fit(
             edge_center, edge_stderr, request=None if task is None else task.request
@@ -1457,7 +1456,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._result = self._model_data = None
         if restoring and (self._flushing_restore_work or self._restoring_from_dataset):
             self._model_data = self._recorded_preview_data()
-        self._edge_center, self._edge_stderr = edge_center, edge_stderr
+        self._edge_center = protected_data(edge_center)
+        self._edge_stderr = protected_data(edge_stderr)
         self._fit_task = None
 
         xval = self._edge_center[self._along_dim].values
@@ -1517,7 +1517,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     @edge_center.setter
     def edge_center(self, value: xr.DataArray) -> None:
         self._require_standalone()
-        self._edge_center = value
+        self._accepted_fit = self._result = self._model_data = None
+        self._edge_center = protected_data(value)
 
     @property
     def edge_stderr(self) -> xr.DataArray:
@@ -1526,21 +1527,26 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     @edge_stderr.setter
     def edge_stderr(self, value: xr.DataArray) -> None:
         self._require_standalone()
-        self._edge_stderr = value
+        self._accepted_fit = self._result = self._model_data = None
+        self._edge_stderr = protected_data(value)
 
     @property
     def result(self) -> "scipy.interpolate.BSpline | xr.Dataset | None":
         """Return the full fit report, rebuilding it on request after a restore."""
-        if (
-            self._result is None
-            and self._model_data is not None
-            and self._accepted_fit is not None
-        ):
-            if self._accepted_fit.mode == "spl":
-                self._result = erlab.analysis.gold._spline_from_model(self._model_data)
-            else:
+        model = self._model_data
+        if self._result is None and model is not None:
+            if model.attrs["gold_edge_model"] == "spline":
+                self._result = erlab.analysis.gold._spline_from_model(model)
+            elif self._accepted_fit is not None:
                 with self._fit_settings.scope():
                     self._result = self._fit_model(self._accepted_fit)
+            elif "gold_edge_method" in model.attrs:
+                with self._fit_settings.scope():
+                    self._result = self._fit_polynomial(
+                        model.sizes["param"] - 1,
+                        model.attrs["gold_edge_method"],
+                        bool(model.attrs["gold_edge_scale_covar"]),
+                    )
         if self._input_owner is not None:
             return copy.deepcopy(self._result)
         return self._result
@@ -1548,8 +1554,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     @result.setter
     def result(self, value: "scipy.interpolate.BSpline | xr.Dataset | None") -> None:
         self._require_standalone()
+        self._accepted_fit = self._model_data = None
         self._result = value
-        self._model_data = None
 
     @property
     def edge_func(self) -> Callable:
@@ -1593,17 +1599,24 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             }
         )
 
+    def _fit_polynomial(
+        self, degree: int, method: str, scale_covar: bool
+    ) -> xr.Dataset:
+        return erlab.analysis.gold.poly_from_edge(
+            center=self._edge_center,
+            weights=1 / self._edge_stderr,
+            degree=degree,
+            method=method,
+            scale_covar=scale_covar,
+            along=self._along_dim,
+        )
+
     def _fit_model(
         self, operation: GoldFitOperation
     ) -> "scipy.interpolate.BSpline | xr.Dataset":
         if operation.mode == "poly":
-            return erlab.analysis.gold.poly_from_edge(
-                center=self._edge_center,
-                weights=1 / self._edge_stderr,
-                degree=operation.degree,
-                method=operation.method,
-                scale_covar=operation.scale_covar,
-                along=operation.along,
+            return self._fit_polynomial(
+                operation.degree, operation.method, operation.scale_covar
             )
         return erlab.analysis.gold.spline_from_edge(
             center=self._edge_center,
@@ -1641,6 +1654,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._result = result
             if self._accepted_fit is not None:
                 self._accepted_fit = operation
+            elif operation.mode == "poly":
+                # A checkpoint has no scan fit operation. Keep only what is
+                # needed to rebuild its report from the supplied centers.
+                self._model_data.attrs.update(
+                    gold_edge_method=operation.method,
+                    gold_edge_scale_covar=int(operation.scale_covar),
+                )
             self._draw_fit(refit=True, publish=publish, request=request)
         except Exception:
             self._abort_calculation(request)
