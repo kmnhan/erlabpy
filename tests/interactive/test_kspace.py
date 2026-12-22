@@ -2289,20 +2289,27 @@ def test_ktool_unsafe_output_shows_blocking_error(
     assert getattr(win, "_itool", None) is None
 
 
-@pytest.mark.parametrize(
-    ("has_hv", "preview_data", "expected"),
-    [
-        (False, xr.DataArray(np.zeros((2, 3)), dims=("ky", "kx")), True),
-        (False, xr.DataArray(np.zeros((2, 3)), dims=("eV", "kx")), False),
-        (True, xr.DataArray(np.zeros((2, 3)), dims=("kz", "kx")), True),
-        (True, xr.DataArray(np.zeros((2, 3)), dims=("ky", "kx")), False),
-        (False, xr.DataArray(np.zeros((2, 3, 4)), dims=("eV", "ky", "kx")), False),
-    ],
-)
-def test_ktool_preview_supports_bz(has_hv, preview_data, expected) -> None:
-    stub = SimpleNamespace(data=SimpleNamespace(kspace=SimpleNamespace(_has_hv=has_hv)))
-
-    assert KspaceTool._preview_supports_bz(stub, preview_data) is expected
+@pytest.mark.parametrize("photon_energy_scan", [False, True])
+def test_ktool_preview_supports_bz(qtbot, anglemap, photon_energy_scan) -> None:
+    data = (
+        generate_hvdep_cuts((8, 10, 7), hvrange=(20.0, 30.0), noise=False)
+        if photon_energy_scan
+        else anglemap.isel(eV=0)
+    )
+    tool = _add_hidden_tool(qtbot, ktool(data, execute=False))
+    plane = np.zeros((2, 3))
+    assert (
+        tool._preview_supports_bz(xr.DataArray(plane, dims=("ky", "kx")))
+        is not photon_energy_scan
+    )
+    assert (
+        tool._preview_supports_bz(xr.DataArray(plane, dims=("kz", "kx")))
+        is photon_energy_scan
+    )
+    assert not tool._preview_supports_bz(xr.DataArray(plane, dims=("eV", "kx")))
+    assert not tool._preview_supports_bz(
+        xr.DataArray(np.zeros((2, 3, 4)), dims=("eV", "ky", "kx"))
+    )
 
 
 @pytest.mark.parametrize(

@@ -435,6 +435,21 @@ class _LineageController:
             suffix = f"_{suffix}"
         return f"data_{suffix}"
 
+    @staticmethod
+    def _input_label_for_node(node: _ManagedWindowNode) -> str:
+        if isinstance(node, _ImageToolWrapper):
+            label = f"ImageTool {node.index}"
+        else:
+            fallback_label = (
+                "ImageTool child"
+                if node.is_imagetool
+                else node.type_badge_text or "Tool"
+            )
+            label = node.display_text or fallback_label
+        if isinstance(node, _ImageToolWrapper) and node.name:
+            label += f": {node.name}"
+        return label
+
     def _script_input_for_node(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
@@ -461,17 +476,7 @@ class _LineageController:
             None if source_spec is None else source_spec.model_dump(mode="json")
         )
         input_name = self._script_input_name_for_node(node) if name is None else name
-        if isinstance(node, _ImageToolWrapper):
-            label = f"ImageTool {node.index}"
-        else:
-            fallback_label = (
-                "ImageTool child"
-                if node.is_imagetool
-                else node.type_badge_text or "Tool"
-            )
-            label = node.display_text or fallback_label
-        if isinstance(node, _ImageToolWrapper) and node.name:
-            label += f": {node.name}"
+        label = self._input_label_for_node(node)
         detached = node.uid == detached_input_uid
         return ScriptInput(
             name=input_name,

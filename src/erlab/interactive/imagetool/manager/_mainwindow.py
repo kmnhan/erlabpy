@@ -1417,8 +1417,6 @@ class ImageToolManager(_ImageToolManagerBase):
     def _register_child_node(self, node: _ManagedWindowNode) -> None:
         if node.is_imagetool:
             self._operations.observe_source(node)
-        elif not self._workspace_state.loading_depth:
-            self._operations.attach_tool(node)
         self._tool_graph.register_child(node)
         node._sync_input_readers()
         self._dependency_tracker.note_uid(node.uid)

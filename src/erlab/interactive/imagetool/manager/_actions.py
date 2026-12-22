@@ -1676,20 +1676,22 @@ class _ActionsController:
         if tool.manager_collection == "figures":
             raise ValueError("Figure tools must be registered with add_figuretool()")
 
+        if tool._managed_calculation is not None:
+            raise ValueError("This tool is already managed")
+
         input_targets = dict(script_inputs)
         if not input_targets:
             raise ValueError("script_inputs must not be empty")
 
         tool_inputs = tool.script_inputs
-        declared_inputs = {item.name: item for item in tool_inputs}
-        if not declared_inputs or set(declared_inputs) != set(input_targets):
+        input_names = tuple(item.name for item in tool_inputs)
+        if set(input_names) != set(input_targets):
             raise ValueError(
                 "script_inputs must match the ToolWindow input declarations"
             )
         primary_input = tool.primary_input
         if primary_input is None:
             raise ValueError("Child ToolWindows must define a primary input")
-        input_names = tuple(item.name for item in tool_inputs)
         input_nodes = {
             name: self._manager._node_for_target(input_targets[name])
             for name in input_names
@@ -1698,45 +1700,34 @@ class _ActionsController:
         parent_node = self._manager._node_for_target(parent_target)
         if all(parent_node is not input_node for input_node in input_nodes.values()):
             raise ValueError("parent must select one of the named input targets")
-        bound_inputs: list[ScriptInput] = []
-        for name in input_names:
-            declaration = declared_inputs[name]
-            bound_input = self._manager._lineage_controller._script_input_for_node(
-                input_nodes[name],
-                name=name,
-                source_spec=declaration.parsed_source_spec(),
-                data_role=declaration.data_role,
-            )
-            if not declaration.follow_source:
-                bound_input = bound_input.model_copy(
-                    update={
-                        "node_uid": None,
-                        "node_snapshot_token": None,
-                        "follow_source": False,
-                    }
+        if not tool._uses_graph():
+            bound_inputs = tuple(
+                self._manager._lineage_controller._script_input_for_node(
+                    input_nodes[item.name],
+                    name=item.name,
+                    source_spec=item.parsed_source_spec(),
+                    data_role=item.data_role,
+                    detached_input_uid=(
+                        None if item.follow_source else input_nodes[item.name].uid
+                    ),
                 )
-            bound_inputs.append(bound_input)
-        if tool._uses_graph():
-            self._manager._operations.bind_tool_inputs(tool, bound_inputs)
-            # The graph checks just the dependencies used by this calculation.
-            # Do not turn a stale parent into a persistent editor invalidation.
-            source_state: _ManagedWindowNode._source_state_type = "fresh"
-        else:
-            source_state = _combine_source_states(
-                (
-                    tool.source_state,
-                    *(node.source_state for node in input_nodes.values()),
-                )
+                for item in tool_inputs
             )
-        tool.set_script_inputs(
-            tuple(bound_inputs),
-            primary_input=primary_input,
-            auto_update=tool.source_auto_update,
-            state=source_state,
-        )
+            tool.set_script_inputs(
+                bound_inputs,
+                primary_input=primary_input,
+                auto_update=tool.source_auto_update,
+                state=_combine_source_states(
+                    (
+                        tool.source_state,
+                        *(node.source_state for node in input_nodes.values()),
+                    )
+                ),
+            )
         return self._register_childtool(
             tool,
             parent_target,
+            input_nodes=input_nodes,
             show=show,
             uid=uid,
             snapshot_token=snapshot_token,
@@ -1750,6 +1741,7 @@ class _ActionsController:
         tool: erlab.interactive.utils.ToolWindow,
         parent: int | str,
         *,
+        input_nodes: Mapping[str, _ManagedWindowNode] | None = None,
         show: bool,
         uid: str | None = None,
         snapshot_token: str | None = None,
@@ -1757,24 +1749,42 @@ class _ActionsController:
         created_time: datetime.datetime | str | bytes | None = None,
         note: str | bytes | None = None,
     ) -> str:
-        """Register a ToolWindow whose canonical inputs are already bound."""
+        """Register a new tool or restore one from a workspace or a copy."""
         # When restoring or copying a branch the graph supplies the bindings
         # after the window IDs have been assigned.
-        if not (
-            self._manager._workspace_state.loading_depth and tool._uses_graph()
-        ) and (not tool.script_inputs or tool.primary_input is None):
+        if (
+            input_nodes is None
+            and not (
+                self._manager._workspace_state.loading_depth and tool._uses_graph()
+            )
+            and (not tool.script_inputs or tool.primary_input is None)
+        ):
             raise ValueError("Child ToolWindows must define script inputs")
         parent_node = self._manager._node_for_target(parent)
-        node = _ManagedWindowNode(
-            self._manager,
-            self._manager._next_node_uid(uid),
-            parent_node.uid,
-            tool,
-            snapshot_token=snapshot_token,
-            source_snapshot_token=source_snapshot_token,
-            created_time=created_time,
-            note=note,
-        )
+        node_uid = self._manager._next_node_uid(uid)
+        with contextlib.ExitStack() as rollback:
+            # Reject a conflicting selection before installing shortcuts or
+            # giving the editor access to the workspace's approval decisions.
+            operands = None
+            if not self._manager._workspace_state.loading_depth and tool._uses_graph():
+                operands = self._manager._operations.prepare_tool_inputs(
+                    node_uid, tool, input_nodes, rollback
+                )
+            node = _ManagedWindowNode(
+                self._manager,
+                node_uid,
+                parent_node.uid,
+                tool,
+                snapshot_token=snapshot_token,
+                source_snapshot_token=source_snapshot_token,
+                created_time=created_time,
+                note=note,
+            )
+            if operands is not None:
+                rollback.callback(node.deleteLater)
+                rollback.callback(node._detach_tool_window)
+                self._manager._operations.attach_tool(node, operands)
+            rollback.pop_all()
         if not tool._tool_display_name:
             tool._tool_display_name = parent_node.name
         self._manager._register_child_node(node)

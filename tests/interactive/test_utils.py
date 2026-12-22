@@ -6444,6 +6444,9 @@ def test_tool_window_requires_the_saved_graph_result(name) -> None:
 def test_tool_window_resolves_saved_reference_errors() -> None:
     data = xr.DataArray(np.arange(2.0), dims=("x",))
     ds = xr.Dataset({_persistence_constants.SAVED_TOOL_DATA_NAME: data})
+    ds.attrs[_persistence_constants.TOOL_SOURCE_SPEC_ATTR] = (
+        full_data().model_dump_json()
+    )
 
     with pytest.raises(ValueError, match="parent data is unavailable"):
         erlab.interactive.utils.ToolWindow._resolve_saved_tool_data_reference(

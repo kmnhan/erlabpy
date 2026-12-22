@@ -3064,11 +3064,12 @@ def test_manager_workspace_roundtrip_recursive_nested_imagetools(
             tree[f"0/childtools/{child_uid}/imagetool"].attrs["manager_node_uid"]
             == child_uid
         )
-        assert (
-            tree[f"0/childtools/{child_uid}/childtools/{tool_uid}/tool"].attrs[
-                "manager_node_uid"
-            ]
-            == tool_uid
+        tool_attrs = tree[f"0/childtools/{child_uid}/childtools/{tool_uid}/tool"].attrs
+        assert tool_attrs["manager_node_uid"] == tool_uid
+        # A released workspace carried its tool binding in the dataset.
+        # The current in-memory backup keeps it in the accompanying graph.
+        tool_attrs[_persistence_constants.TOOL_SOURCE_SPEC_ATTR] = (
+            full_data().model_dump_json()
         )
 
         with tempfile.TemporaryDirectory() as tmp_dir_name:

@@ -888,7 +888,7 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("cls", [*_OUTPUTS, Fit1DTool, ResolutionTool])
 def test_reusing_the_original_buffer_cannot_change_a_calculation(
-    manager_context, anglemap, gold, cls, tmp_path, script_requests
+    manager_context, anglemap, gold, cls, tmp_path, script_requests, monkeypatch
 ):
     if cls is KspaceTool:
         data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
@@ -907,7 +907,23 @@ def test_reusing_the_original_buffer_cannot_change_a_calculation(
             )
         else:
             tool = cls(scan, data_name="scan")
+        # A native admission has a declaration and a source. It must not ask
+        # the Manager to create a second, bound script input.
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_script_input_for_node",
+            lambda *a, **kw: pytest.fail("Converted a native input into a script"),
+        )
+        bound = []
+        bind = tool._bind_calculation_inputs
+
+        def bind_once(inputs):
+            bound.append(tuple(inputs))
+            bind(inputs)
+
+        monkeypatch.setattr(tool, "_bind_calculation_inputs", bind_once)
         uid = add_source_childtool(manager, tool, 0, show=False)
+        assert bound == [("data",)]
         graph = manager._operations.graph
         (operand,) = graph.tracked_inputs(uid)
         expected = graph.read_operand(operand)
@@ -1078,9 +1094,11 @@ def test_admission_checks_actual_selection(
         tool.set_script_inputs((item,), primary_input="data")
         if mismatch:
             qtbot.addWidget(tool)
+            issuer = tool._code_trust_capability_issuer
             with pytest.raises(ValueError, match="input"):
                 manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
             assert tool._managed_calculation is None
+            assert tool._code_trust_capability_issuer is issuer
             assert not manager._node_for_target(0)._childtool_indices
             assert tool.script_inputs == (item,)
             return
@@ -1093,6 +1111,10 @@ def test_admission_checks_actual_selection(
         )
         editor = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
         graph = manager._operations.graph
+        # One editor cannot publish results for two independent graph entries.
+        with pytest.raises(ValueError, match="already managed"):
+            manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        assert manager._node_uid_from_window(tool) == editor
         (operand,) = graph.tracked_inputs(editor)
         accepted = graph.read_operand(operand)
         xr.testing.assert_equal(accepted, selected)

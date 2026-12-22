@@ -5103,19 +5103,17 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             return attached
         return None
 
-    def _use_graph_inputs(self) -> None:
+    def _use_graph_inputs(self, *, restored: bool) -> None:
         """Release the standalone declarations once the graph owns the inputs."""
         if self._input_owner is not None:
-            from erlab._provenance._checkpoint import protected_data
-
-            # Restoring or duplicating a window can allocate writable arrays.
-            # Keep the graph-resolved selections read-only in every editor.
-            self._bind_calculation_inputs(
-                {
-                    name: protected_data(data)
-                    for name, data in self._calculation_inputs().items()
-                }
-            )
+            if restored:
+                # Loading or copying a window can allocate writable arrays.
+                self._bind_calculation_inputs(
+                    {
+                        name: self._data_view(data)
+                        for name, data in self._calculation_inputs().items()
+                    }
+                )
             self._script_inputs = ()
             self._primary_input = None
             self._set_input_resolver(None)

@@ -320,7 +320,7 @@ class _ManagedOperations:
             node.bind_displayed_revision(self.graph.current_revision(uid))
             self._tokens[uid] = node.snapshot_token
         elif (tool := node.tool_window) is not None:
-            tool._use_graph_inputs()
+            tool._use_graph_inputs(restored=True)
             if tool.isVisible():
                 tool._flush_restore_work(run_on_show_only=True)
 
@@ -403,20 +403,35 @@ class _ManagedOperations:
             return None
         return FileLoad(self.graph.file_source(source.path), call)
 
-    def attach_tool(self, node: _ManagedWindowNode) -> None:
-        """Adopt a standalone or released editor once, after binding its inputs."""
+    def attach_tool(
+        self,
+        node: _ManagedWindowNode,
+        operands: tuple[ToolInput, ...] | None = None,
+    ) -> None:
+        """Use graph operands for native tools and import released bindings once."""
         tool = node.tool_window
         if tool is None or not tool._uses_graph() or node.uid in self._installing:
             return
-        if node.uid not in self.graph:
+        restored = node.uid in self.graph
+        if not restored:
             auto = tool.source_auto_update
             recalculate = tool._can_recalculate()
-            self.accept_tool_result(node, tool._graph_preview())
+            with ExitStack() as rollback:
+                stale = operands is None and tool.source_state != "fresh"
+                if operands is None:
+                    operands = self.prepare_tool_inputs(node.uid, tool, None, rollback)
+                self._publish_tool_result(
+                    node.uid,
+                    tool._graph_preview(),
+                    operands,
+                    stale=stale,
+                )
+                rollback.pop_all()
             if self.graph.owns_inputs(node.uid):
                 self.graph.set_recalculate(node.uid, enabled=recalculate)
                 if auto:
                     self.graph.set_auto(node.uid, enabled=True)
-        tool._use_graph_inputs()
+        tool._use_graph_inputs(restored=restored)
 
     @staticmethod
     def _declared_operand(
@@ -425,7 +440,8 @@ class _ManagedOperations:
         key: str,
         *,
         primary: bool,
-        views: tuple[tuple[str, str], ...] = (),
+        views: tuple[tuple[str, str], ...],
+        label: str,
     ) -> ToolInput:
         transform = item.parsed_source_spec()
         kind = None if transform is None else transform.kind
@@ -441,52 +457,39 @@ class _ManagedOperations:
             fixed_role=item.data_role
             if not isinstance(source, Follow)
             else "displayed",
-            label=item.label,
+            label=label,
             source_kind=kind,
         )
 
-    def bind_tool_inputs(
-        self, tool: erlab.interactive.utils.ToolWindow, inputs: Sequence[ScriptInput]
-    ) -> None:
-        """Give an existing editor the exact scans retained for its calculations."""
-        resolved = {}
-        for item in inputs:
-            key = item.revision_id
-            if key is None:
-                raise ValueError("Missing managed input revision")
-            source = (
-                Follow(item.node_uid, item.data_role)
-                if item.node_uid is not None
-                else Pin(key)
-            )
-            operand = self._declared_operand(
-                item, source, key, primary=item.name == tool.primary_input
-            )
-            raw = (
-                self.revisions._captured_data(key)
-                if self.revisions.has_data(key)
-                else None
-            )
-            resolved[item.name] = self.graph.read_operand(operand, raw)
-        arrays = tool._calculation_inputs()
-        if any(resolved[name].dims != arrays[name].dims for name in resolved):
-            # A tool can normalize the order of the input dimensions.
-            resolved = dict(tool.validate_update_inputs(resolved))
-        for name, expected in resolved.items():
-            actual = arrays[name]
-            # ImageTool can display an integer scan as floats. Install the
-            # captured representation once the values and metadata agree.
-            if not expected.identical(actual.rename(expected.name)):
-                raise ValueError(f"Tool input {name!r} differs from the selected data")
-        tool._bind_calculation_inputs(resolved)
+    def _released_operand_source(
+        self, item: ScriptInput, key: str, rollback: ExitStack
+    ) -> Binding:
+        """Recover a live source or a closed file from a released declaration."""
+        if item.follow_source and item.node_uid is not None:
+            parent = self.manager._tool_graph.nodes.get(item.node_uid)
+            if parent is not None and item.node_uid not in self.graph:
+                self._observe_source(parent, rollback)
+            if self.graph.has_source(item.node_uid):
+                return Follow(item.node_uid, item.data_role)
+            record = self.revisions.get(key)
+            spec = None if record is None else record.provenance_spec
+            if (
+                spec is not None
+                and spec.kind == "file"
+                and not spec.steps
+                and (load := self.legacy_file_origin(spec)) is not None
+            ):
+                return EarlierStep(key, PendingRecipe(load))
+        return Pin(key)
 
-    def _attach_tool_inputs(
+    def prepare_tool_inputs(
         self,
-        node: _ManagedWindowNode,
+        uid: str,
         tool: erlab.interactive.utils.ToolWindow,
+        input_nodes: Mapping[str, _ManagedWindowNode] | None,
         rollback: ExitStack,
     ) -> tuple[ToolInput, ...]:
-        """Read a tool's declarations once on admission to the native graph."""
+        """Resolve the actual operands before adopting a standalone result."""
         views: dict[str, list[tuple[str, str]]] = {}
         for view in tool._image_output_definitions():
             for slot, name in tool._graph_output_inputs(view).items():
@@ -496,24 +499,36 @@ class _ManagedOperations:
         if not declared.keys() <= arrays.keys() or not views.keys() <= arrays.keys():
             raise ValueError("Missing calculation input")
         tracked = []
-        captured = False
+        resolved = {}
         for name, value in arrays.items():
             item = declared.get(name)
             primary = name == tool.primary_input
             slots = tuple(views.get(name, ()))
-            if (
-                item is None
-                or (key := item.revision_id) is None
-                or not (self.graph.has_revision(key) or self.revisions.has_data(key))
-            ):
-                # Constructor arguments without windows and released tools
-                # with only the selected array both need a fixed operand.
-                key = self.revisions.add(
-                    value, source_owner_uid=node.uid, graph_owned=True
+            source: Binding
+            if input_nodes is not None and item is not None:
+                parent = input_nodes[name]
+                key = parent.revision_id_for_role(item.data_role)
+                if item.follow_source and parent.uid not in self.graph:
+                    self._observe_source(parent, rollback)
+                source = (
+                    Follow(parent.uid, item.data_role)
+                    if item.follow_source and self.graph.has_source(parent.uid)
+                    else Pin(key)
                 )
+                label = self.manager._lineage_controller._input_label_for_node(parent)
+            elif (
+                item is not None
+                and (key := item.revision_id) is not None
+                and (self.graph.has_revision(key) or self.revisions.has_data(key))
+            ):
+                source = self._released_operand_source(item, key, rollback)
+                label = item.label
+            else:
+                # An additional constructor argument or a released array without
+                # a recoverable source is a fixed operand, including fit weights.
+                key = self.revisions.add(value, source_owner_uid=uid, graph_owned=True)
                 rollback.callback(self.revisions.discard_unpublished, key)
                 arrays[name] = self.revisions._captured_data(key)
-                captured = True
                 tracked.append(
                     ToolInput(
                         name,
@@ -526,27 +541,27 @@ class _ManagedOperations:
                     )
                 )
                 continue
-            source: Binding = Pin(key)
-            if item.follow_source and item.node_uid is not None:
-                parent = self.manager._tool_graph.nodes.get(item.node_uid)
-                if parent is not None and item.node_uid not in self.graph:
-                    self._observe_source(parent, rollback)
-                if self.graph.has_source(item.node_uid):
-                    source = Follow(item.node_uid, item.data_role)
-                elif (record := self.revisions.get(key)) is not None:
-                    spec = record.provenance_spec
-                    if (
-                        spec is not None
-                        and spec.kind == "file"
-                        and not spec.steps
-                        and (load := self.legacy_file_origin(spec)) is not None
-                    ):
-                        source = EarlierStep(key, PendingRecipe(load))
-            tracked.append(
-                self._declared_operand(item, source, key, primary=primary, views=slots)
+            operand = self._declared_operand(
+                item, source, key, primary=primary, views=slots, label=label
             )
-        if captured:
-            tool._bind_calculation_inputs(arrays)
+            tracked.append(operand)
+            if input_nodes is not None:
+                raw = (
+                    self.revisions._captured_data(key)
+                    if self.revisions.has_data(key)
+                    else None
+                )
+                resolved[name] = self.graph.read_operand(operand, raw)
+        if any(data.dims != arrays[name].dims for name, data in resolved.items()):
+            # A tool can normalize the order of the input dimensions.
+            resolved = dict(tool.validate_update_inputs(resolved))
+        for name, expected in resolved.items():
+            if not expected.identical(arrays[name].rename(expected.name)):
+                raise ValueError(f"Tool input {name!r} differs from the selected data")
+        arrays.update(resolved)
+        tool._bind_calculation_inputs(
+            {name: protected_data(data) for name, data in arrays.items()}
+        )
         return tuple(tracked)
 
     def accept_tool_result(
@@ -558,19 +573,27 @@ class _ManagedOperations:
         on_commit: Callable[[], None] | None = None,
     ) -> None:
         """Publish the completed run supplied by an editor."""
-        tool = node.tool_window
-        if tool is None or node.uid in self._installing:
+        if node.tool_window is None or node.uid in self._installing:
             return
+        if request is None:
+            raise ValueError("A managed calculation needs a graph request")
+        self._publish_tool_result(
+            node.uid, preview, request.inputs, request=request, on_commit=on_commit
+        )
+
+    def _publish_tool_result(
+        self,
+        uid: str,
+        preview: erlab.interactive.utils._ToolPreview | None,
+        tracked: tuple[ToolInput, ...],
+        *,
+        request: ToolRequest | None = None,
+        on_commit: Callable[[], None] | None = None,
+        stale: bool = False,
+    ) -> None:
         outputs = {}
         labels: _InputLabels = ()
         with ExitStack() as rollback:
-            if request is None and self.graph.owns_inputs(node.uid):
-                raise ValueError("A managed calculation needs a graph request")
-            tracked = (
-                self._attach_tool_inputs(node, tool, rollback)
-                if request is None
-                else request.inputs
-            )
             captured = {
                 item.revision_id: self.revisions._captured_data(item.revision_id)
                 for item in tracked
@@ -578,7 +601,7 @@ class _ManagedOperations:
             }
             if preview is None:
                 self.graph.clear_tool_preview(
-                    node.uid,
+                    uid,
                     tracked_inputs=tracked if request is None else None,
                     captured_inputs=captured,
                     request=request,
@@ -597,7 +620,7 @@ class _ManagedOperations:
             def result_id(alias: str | None) -> str:
                 # The host keeps names for display. The graph owns the numbers.
                 key = self.revisions.add(
-                    source_owner_uid=node.uid,
+                    source_owner_uid=uid,
                     graph_owned=True,
                     input_labels=labels,
                     output_alias=alias,
@@ -609,7 +632,7 @@ class _ManagedOperations:
             for name, (array, step, alias) in preview.outputs.items():
                 outputs[name] = (result_id(alias), array, step)
             self.graph.adopt_tool_preview(
-                node.uid,
+                uid,
                 operations=operations,
                 execution=preview.settings,
                 preview=(key, preview.data),
@@ -620,15 +643,15 @@ class _ManagedOperations:
                 outputs=outputs,
                 tracked_inputs=tracked if request is None else (),
                 captured_inputs=captured,
-                stale=request is None and tool.source_state != "fresh",
+                stale=stale,
             )
             rollback.pop_all()
         for revision in captured:
             if self.revisions.is_graph_owned(revision):
-                self._retain_host_revision(revision, node.uid)
-        self._retain_host_revision(key, node.uid)
+                self._retain_host_revision(revision, uid)
+        self._retain_host_revision(key, uid)
         for output_key, _, _ in outputs.values():
-            self._retain_host_revision(output_key, node.uid)
+            self._retain_host_revision(output_key, uid)
 
     def preview_snapshot(
         self, node: _ManagedWindowNode
