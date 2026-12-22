@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import shutil
+import threading
 
 import h5py
 import numpy as np
@@ -11,13 +12,18 @@ import xarray as xr
 
 import erlab
 from erlab._provenance import Follow
-from erlab._provenance._operations import BoxcarFilterOperation, RenameOperation
+from erlab._provenance._model import ScriptInput, selection
+from erlab._provenance._operations import (
+    BoxcarFilterOperation,
+    IselOperation,
+    RenameOperation,
+)
 from erlab.interactive import _persistence_constants, _saved_tools
 from erlab.interactive._dntool import DenoiseTool
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive._mesh import MeshTool
 from erlab.interactive.derivative import DerivativeTool
-from erlab.interactive.fermiedge import GoldTool
+from erlab.interactive.fermiedge import GoldTool, ResolutionTool
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
 from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
@@ -671,7 +677,8 @@ def test_tool_cannot_redirect_an_accepted_input(calculation):
 
 
 @pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
-def test_tool_cannot_change_a_graph_input_at_import(calculation, tmp_path):
+@pytest.mark.parametrize("change", ["role", "selection"])
+def test_tool_cannot_change_a_graph_input_at_import(calculation, tmp_path, change):
     manager, editor, _ = calculation
     controller = manager._workspace_controller
     path = tmp_path / "conflict.itws"
@@ -683,7 +690,13 @@ def test_tool_cannot_change_a_graph_input_at_import(calculation, tmp_path):
     key = _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
     (operand,) = json.loads(attrs[key])
     assert operand.get("data_role", "displayed") == "displayed"
-    attrs[key] = json.dumps([operand | {"data_role": "source"}])
+    if change == "role":
+        operand["data_role"] = "source"
+    else:
+        operand["source_spec"] = selection(
+            IselOperation(kwargs={"beta": slice(1, 4)})
+        ).model_dump(mode="json")
+    attrs[key] = json.dumps([operand])
     saved["payload_attrs"] = workspace_format._workspace_manifest_attrs(attrs)
     before = manager._operations.graph.entry_ids
     with pytest.raises(ValueError, match="input"):
@@ -1045,3 +1058,453 @@ def test_update_existing_conversion_checks_the_recorded_grid(calculation, monkey
     assert len(errors) == 1
     assert graph.is_stale(uid)
     assert graph.current_revision(uid) == revision
+
+
+def _renamed_child(manager, parent):
+    return manager._operations.submit(
+        RenameOperation(name="dependent"),
+        {"data": Follow(parent)},
+        placement="nest",
+        destination=parent,
+        make_window=lambda data: itool(data, manager=False, execute=False),
+        output_name="dependent",
+    )
+
+
+def _fit_rows(manager, qtbot, scan, source):
+    tool = erlab.interactive.ftool(
+        scan, model=erlab.analysis.fit.models.PolynomialModel(degree=1), execute=False
+    )
+    editor = add_source_childtool(manager, tool, source, show=False)
+    tool._set_current_index(0)
+    tool._run_fit_2d("up")
+    qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=10000)
+    key = tool._parameter_output_id(tool.Output.PARAMETER_VALUES, "c1")
+    output = manager._node_uid_from_window(tool._launch_output_imagetool(output_id=key))
+    assert output is not None
+    return editor, output
+
+
+@pytest.mark.parametrize("finish", ["complete", "cancel"])
+def test_save_during_sequence_uses_one_completed_fit(
+    manager_context, qtbot, monkeypatch, tmp_path, finish
+):
+    x = np.linspace(-1, 1, 81)
+    scan = xr.DataArray(
+        [j + x + 0.1 * x**2 for j in range(18)],
+        coords={"y": np.arange(18), "x": x},
+        name="scan",
+    )
+    with manager_context() as manager:
+        source = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        editor, output = _fit_rows(manager, qtbot, scan, source)
+        graph = manager._operations.graph
+        accepted = graph.current_revision(editor)
+        original = graph.data(graph.current_revision(output))
+        np.testing.assert_allclose(original, 1)
+        tool = manager.get_childtool(editor)
+        tool._set_current_index(0)
+        tool.domain_min_line.setValue(-0.2)
+        pending = []
+        defer = tool._defer_next_fit_step
+
+        def pause_after_seven(callback):
+            if tool._fit_2d_last_completed_idx == 6:
+                pending.append(callback)
+            else:
+                defer(callback)
+
+        monkeypatch.setattr(tool, "_defer_next_fit_step", pause_after_seven)
+        tool._run_fit_2d("up")
+        qtbot.wait_until(lambda: bool(pending), timeout=10000)
+        assert graph.current_revision(editor) == accepted
+        controller = manager._workspace_controller
+        path = tmp_path / "during-fit.itws"
+        controller.saving._save_workspace_document(path)
+        if finish == "cancel":
+            tool.cancel_fit_button.click()
+        pending.pop()()
+        qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=10000)
+
+        def check(expected):
+            restored = manager.get_childtool(editor)
+            restored._flush_restore_work()
+            current = manager._operations.graph
+            assert not current.is_stale(output)
+            np.testing.assert_allclose(
+                [
+                    restored._fit_result_params(ds)["c1"].value
+                    for ds in restored._result_ds_full
+                ],
+                expected,
+            )
+            xr.testing.assert_allclose(restored._param_plot_dataarray("c1"), expected)
+            xr.testing.assert_allclose(
+                manager._node_for_target(output).current_public_data(), expected
+            )
+            _check_export(manager, monkeypatch, output, expected)
+
+        if finish == "complete":
+            assert graph.current_revision(editor) != accepted
+            assert manager._operations.update(output)
+            updated = graph.data(graph.current_revision(output))
+            np.testing.assert_allclose(updated, 1.08)
+            check(updated)
+        else:
+            assert graph.current_revision(editor) == accepted
+            check(original)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._operations.graph.current_revision(editor) == accepted
+        check(original)
+
+
+def test_duplicate_derived_fit_keeps_executable_rows(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    x = np.linspace(-1, 1, 21)
+    scan = xr.DataArray(
+        [1 + x + 0.01 * x**2, 2 - x + 0.01 * x**2, x**2 + x],
+        coords={"y": [1, 2, 3], "x": x},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = _renamed_child(manager, manager._node_for_target(0).uid)
+        _fit_rows(
+            manager,
+            qtbot,
+            manager._node_for_target(source).current_public_data(),
+            source,
+        )
+        duplicate = manager.duplicate_imagetool(0)
+        _, _, editor, output = manager._tool_graph.subtree_uids(
+            manager._node_for_target(duplicate).uid
+        )
+        graph = manager._operations.graph
+        expected = graph.data(graph.current_revision(output)).isel(y=slice(1, None))
+        tool = manager.get_childtool(editor)
+        tool._flush_restore_work()
+        assert graph.has_recorded_derivation(editor)
+        tool.y_min_spin.setValue(1)
+        assert manager._operations.update(output)
+
+        def check():
+            assert manager._operations.graph.has_recorded_derivation(editor)
+            _check_export(manager, monkeypatch, output, expected)
+
+        check()
+        controller = manager._workspace_controller
+        path = tmp_path / "copied-fit.itws"
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        check()
+
+
+@pytest.mark.parametrize("calculation", [Fit2DTool, GoldTool], indirect=True)
+@pytest.mark.parametrize("action", ["refresh_without_refit", "cancel_refit"])
+def test_incomplete_update_preserves_fit(
+    calculation,
+    qtbot,
+    monkeypatch,
+    tmp_path,
+    action,
+):
+    manager, editor, results = calculation
+    tool = manager.get_childtool(editor)
+    tool.refit_on_source_update_check.setChecked(action == "cancel_refit")
+    graph = manager._operations.graph
+    before = graph.entry(editor)
+    scan = tool.tool_data.copy(deep=True)
+    source = manager._node_for_target(0).slicer_area
+    source.apply_filter_operation(
+        BoxcarFilterOperation(size={scan.dims[0]: 3}), emit_edited=True
+    )
+    controller = manager._workspace_controller
+    controller._drain_workspace_deferred_events()
+    if action == "refresh_without_refit":
+        monkeypatch.setattr(
+            erlab.interactive.utils.MessageDialog,
+            "critical",
+            lambda *args, **kwargs: None,
+        )
+        manager._set_metadata_node(manager._node_for_target(next(iter(results))))
+        manager.refresh_revision_button.click()
+    elif isinstance(tool, Fit2DTool):
+        from erlab.interactive._fit1d import _FitWorker
+
+        gate = threading.Event()
+        run = _FitWorker._run_fit
+
+        def wait_for_cancel(worker):
+            gate.wait(5)
+            run(worker)
+
+        monkeypatch.setattr(_FitWorker, "_run_fit", wait_for_cancel)
+        try:
+            assert not manager._node_for_target(editor)._update_from_parent_source()
+            assert tool._source_refresh_deferred
+            tool.cancel_fit_button.click()
+        finally:
+            gate.set()
+        qtbot.wait_until(lambda: tool._fit_thread is None)
+    else:
+        assert not manager._node_for_target(editor)._update_from_parent_source()
+        assert tool._fit_task is not None
+        tool.progress.canceled.emit()
+        qtbot.wait_until(lambda: tool._fit_task is None)
+    controller._drain_workspace_deferred_events()
+
+    def check():
+        current = manager._operations.graph
+        assert current.entry(editor) == before
+        assert current.is_stale(editor)
+        restored = manager.get_childtool(editor)
+        restored._flush_restore_work()
+        xr.testing.assert_identical(restored.tool_data, scan)
+        for uid, expected in results.items():
+            assert current.is_stale(uid)
+            key = manager._node_for_target(uid).output_id
+            xr.testing.assert_allclose(restored.output_imagetool_data(key), expected)
+
+    check()
+    path = tmp_path / "refit.itws"
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    check()
+
+
+@pytest.mark.parametrize("follow", [True, False])
+def test_gold_correction_owns_the_sample_binding(
+    manager_context, qtbot, monkeypatch, tmp_path, gold, follow
+):
+    reference = gold.rename("reference")
+    sample = (reference.isel(alpha=slice(None, None, 2)) * 2).T.rename("sample")
+    with manager_context() as manager:
+        for scan in (reference, sample):
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = GoldTool(reference, data_corr=sample)
+        tool.set_script_inputs(
+            (
+                ScriptInput(name="data"),
+                ScriptInput(name="data_corr", follow_source=follow),
+            ),
+            primary_input="data",
+        )
+        editor = manager.add_childtool(
+            tool, script_inputs={"data": 0, "data_corr": 1}, show=False
+        )
+        tool.params_poly.widgets["Degree"].setValue(2)
+        tool.params_edge.widgets["# CPU"].setValue(1)
+        tool.params_poly.widgets["Shift coords"].setChecked(False)
+        tool.params_roi.modify_roi(x0=-13.5, x1=13.5, y0=-0.204, y1=0.276)
+        tool.perform_edge_fit()
+        qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
+        tool.open_edge_itool()
+        tool.open_itool()
+        edge, corrected = manager._child_node(editor)._childtool_indices
+        tool.refit_on_source_update_check.setChecked(True)
+        graph = manager._operations.graph
+        fit = graph.current_revision(editor)
+        edge_revision = graph.current_revision(edge)
+        expected = tool.corrected.copy(deep=True)
+        target = manager._node_for_target(1)
+        target_uid = target.uid
+        original = graph.current_revision(target_uid)
+        target.slicer_area.replace_source_data(sample * 3)
+        controller = manager._workspace_controller
+        controller._drain_workspace_deferred_events()
+        assert not graph.is_stale(editor)
+        assert not graph.is_stale(edge)
+        assert graph.is_stale(corrected) == follow
+        new_sample = graph.current_revision(target_uid)
+        assert new_sample != original
+        monkeypatch.setattr(
+            GoldTool, "perform_edge_fit", lambda self: pytest.fail("Unexpected refit")
+        )
+
+        def check():
+            current = manager._operations.graph
+            assert current.current_revision(editor) == fit
+            assert current.current_revision(edge) == edge_revision
+            slot, binding, revision = tuple(current.input_bindings(corrected))[-1]
+            assert slot == "target"
+            assert isinstance(binding, Follow) == follow
+            assert revision == (new_sample if follow else original)
+            assert manager._operations.update(corrected)
+            result = expected * 3 if follow else expected
+            xr.testing.assert_allclose(
+                current.data(current.current_revision(corrected)), result
+            )
+            assert not current.is_stale(edge)
+            _check_export(manager, monkeypatch, corrected, result)
+
+        check()
+        path = tmp_path / "correction.itws"
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        check()
+
+
+@pytest.mark.parametrize("calculation", [DerivativeTool, KspaceTool], indirect=True)
+def test_direct_update_cannot_replace_managed_data(calculation, monkeypatch):
+    manager, editor, results = calculation
+    tool = manager.get_childtool(editor)
+    graph = manager._operations.graph
+    initial = graph.entry(editor)
+    data = tool.tool_data.copy(deep=True)
+    inputs = tool.validate_update_inputs({"data": data * 5})
+    with pytest.raises(RuntimeError, match="managed"):
+        tool.update_inputs(inputs)
+    xr.testing.assert_identical(data, tool.tool_data)
+    assert graph.entry(editor) == initial
+    for uid, expected in results.items():
+        assert manager._operations.update(uid)
+        xr.testing.assert_allclose(graph.data(graph.current_revision(uid)), expected)
+        _check_export(manager, monkeypatch, uid, expected)
+
+
+@pytest.mark.parametrize("calculation", [DerivativeTool, KspaceTool], indirect=True)
+def test_save_from_update_listener_reopens(calculation, qtbot, tmp_path, monkeypatch):
+    manager, editor, results = calculation
+    controller = manager._workspace_controller
+    path = tmp_path / "listener.itws"
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    tool = manager.get_childtool(editor)
+    graph = manager._operations.graph
+    (output,) = results
+    source = manager._node_for_target(0)
+    source.slicer_area.replace_source_data(source.current_public_data() * 2)
+    controller._drain_workspace_deferred_events()
+    assert graph.is_stale(editor)
+    requested = []
+    finished = []
+
+    def save():
+        if requested or tool.source_state != "fresh":
+            return
+        requested.append(graph.current_revision(editor))
+        controller.save(native=False, on_finished=finished.append)
+
+    signal = (
+        tool.sigInfoChanged if isinstance(tool, KspaceTool) else tool.sigDataChanged
+    )
+    signal.connect(save)
+    try:
+        assert manager._operations.update(output)
+    finally:
+        signal.disconnect(save)
+    assert requested
+    qtbot.wait_until(lambda: bool(finished), timeout=10000)
+    assert finished == [True]
+    _wait_for_workspace_cleanup(qtbot, controller)
+    expected = graph.data(graph.current_revision(output))
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    current = manager._operations.graph
+    assert requested == [current.current_revision(editor)]
+    assert not current.is_stale(editor)
+    assert not current.is_stale(output)
+    xr.testing.assert_identical(
+        current.data(current.current_revision(output)), expected
+    )
+    _check_export(manager, monkeypatch, output, expected)
+
+
+@pytest.mark.parametrize(
+    "calculation", [DerivativeTool, KspaceTool, DenoiseTool], indirect=True
+)
+@pytest.mark.parametrize("auto", [False, True])
+def test_refresh_through_hidden_tool(calculation, qtbot, tmp_path, monkeypatch, auto):
+    manager, editor, results = calculation
+    (output,) = results
+    follower = _renamed_child(manager, output)
+    for uid in (editor, output, follower):
+        manager._node_for_target(uid)._set_source_auto_update(auto)
+    controller = manager._workspace_controller
+    path = tmp_path / "hidden.itws"
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    assert manager._node_for_target(editor).tool_window is None
+    source = manager._node_for_target(0)
+    original = graph.current_revision(output)
+    source.slicer_area.replace_source_data(source.current_public_data() * 2)
+    controller._drain_workspace_deferred_events()
+    errors = []
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *args, **kwargs: errors.append(args),
+    )
+    if not auto:
+        manager._set_metadata_node(manager._node_for_target(follower))
+        assert manager.refresh_revision_button.isEnabled()
+        manager.refresh_revision_button.click()
+    assert not errors
+    qtbot.wait_until(lambda: not graph.is_stale(follower), timeout=5000)
+    assert graph.current_revision(output) != original
+    assert not graph.is_stale(editor)
+    assert not graph.is_stale(output)
+    expected = graph.data(graph.current_revision(output)).rename("dependent")
+    xr.testing.assert_identical(graph.data(graph.current_revision(follower)), expected)
+    _check_export(manager, monkeypatch, follower, expected)
+
+
+@pytest.mark.parametrize("profile", [False, True], ids=["resolution", "fit1d"])
+def test_revert_input_without_image_output(manager_context, tmp_path, gold, profile):
+    with manager_context() as manager:
+        manager.add_imagetool(itool(gold, manager=False, execute=False), show=True)
+        source = manager._node_for_target(0)
+        if profile:
+            source.slicer_area.profiles[0].open_in_ftool()
+            (editor,) = source._childtool_indices
+        else:
+            editor = add_source_childtool(
+                manager,
+                ResolutionTool(gold.copy(deep=True), data_name="scan"),
+                0,
+                show=False,
+            )
+        tool = manager.get_childtool(editor)
+        (operand,) = tool.script_inputs
+        source.slicer_area.apply_filter_operation(
+            BoxcarFilterOperation(size={gold.dims[0]: 3}), emit_edited=True
+        )
+        controller = manager._workspace_controller
+        controller._drain_workspace_deferred_events()
+        assert tool.source_state == "stale"
+        source.slicer_area.undo()
+        controller._drain_workspace_deferred_events()
+
+        def check():
+            graph = manager._operations.graph
+            assert graph.owns_inputs(editor)
+            assert not graph.is_stale(editor)
+            assert (
+                graph.entry(editor).tracked_inputs[0].revision_id == operand.revision_id
+            )
+            assert manager.get_childtool(editor).source_state == "fresh"
+
+        check()
+        path = tmp_path / "reverted.itws"
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        check()
