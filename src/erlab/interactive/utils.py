@@ -5884,7 +5884,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         view_state = self._plot_state_registry.state_json()
         if view_state is not None:
             attrs["tool_view_state"] = view_state
-        if self._saving_graph_inputs:
+        # Workspace snapshots include in-memory rollback and branch copies.
+        # Only a standalone document needs its own input descriptions.
+        if self._save_tool_data_references and self._input_owner is not None:
             return attrs
         attrs.update(
             self._saved_script_input_attrs(self.script_inputs, self.primary_input)

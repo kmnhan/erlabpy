@@ -2579,10 +2579,10 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @property
     def has_source_binding(self) -> bool:
-        if self.tool_window is not None:
-            return bool(self.tool_window.script_inputs)
         if not self.is_imagetool:
-            return bool(self.tool_script_inputs)
+            return self.manager._operations.graph.owns_inputs(self.uid) or bool(
+                self.tool_script_inputs
+            )
         return (
             self._source_spec is not None
             or self._source_binding is not None
@@ -2657,7 +2657,11 @@ class _ManagedWindowNode(QtCore.QObject):
         ids = set(_spec_revision_ids(self._source_spec))
         if self.is_imagetool:
             ids.update(_spec_revision_ids(self._provenance_spec))
-        elif not self.manager._operations.graph.owns_inputs(self.uid):
+        elif not self.manager._operations.graph.owns_inputs(self.uid) and (
+            self.tool_window is None or self.tool_window._input_owner is None
+        ):
+            # While replacing a workspace the retiring editor still belongs
+            # to the previous graph. Its inputs never enter the new store.
             ids.update(_script_input_revision_ids(self.active_tool_script_inputs))
         if self._legacy_source_history_id is not None:
             ids.add(self._legacy_source_history_id)

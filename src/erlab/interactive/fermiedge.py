@@ -1123,8 +1123,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._argnames["data_corr"] = "data_corr"
 
     def _ensure_serializable_state(self) -> None:
-        if self._data_corr is not None and not any(
-            item.name == "data_corr" for item in self.script_inputs
+        if (
+            self._data_corr is not None
+            and "data_corr" not in self._persistence_input_item_keys()
         ):
             raise ValueError(
                 "goldtool save/load/duplication is unsupported when `data_corr` "
@@ -1782,7 +1783,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         corrected_target = (
             (
                 "data_corr"
-                if any(item.name == "data_corr" for item in self.script_inputs)
+                if "data_corr" in self._persistence_input_item_keys()
                 else self._argnames["data_corr"]
             )
             if self._data_corr is not None

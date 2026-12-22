@@ -1212,6 +1212,9 @@ def test_manager_open_weighted_ftool_binds_replays_and_refreshes_inputs(
             ("data", data_node.uid),
             ("uncertainty", uncertainty_node.uid),
         ]
+        exposed = child.uncertainty
+        exposed.data = exposed.values * 2
+        xr.testing.assert_equal(child.uncertainty, uncertainty)
         copied = copy_full_code_for_uid(monkeypatch, manager, child_uid)
         replayed = _exec_generated_code(
             copied,
@@ -1288,6 +1291,10 @@ def test_manager_weighted_fit2d_reuses_parameter_outputs(
         assert fit_uid is not None
         fit = manager.get_childtool(fit_uid)
         assert isinstance(fit, Fit2DTool)
+        exposed = fit.uncertainty
+        before = exposed.copy(deep=True)
+        exposed.data = exposed.values * 2
+        xr.testing.assert_identical(fit.uncertainty, before)
         fit.set_model(erlab.analysis.fit.models.PolynomialModel(degree=0))
         fit.scale_covar_check.setChecked(True)
         fit.y_index_spin.setValue(0)

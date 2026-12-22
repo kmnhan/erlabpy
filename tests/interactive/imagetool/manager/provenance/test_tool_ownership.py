@@ -194,12 +194,29 @@ def _check_export(manager, monkeypatch, uid, expected):
     xr.testing.assert_allclose(replay[manager._operations.output_name(uid)], expected)
 
 
+@pytest.fixture
+def script_requests(monkeypatch):
+    """Observe attempts to recover an editor's inputs using the standalone API."""
+    from erlab._provenance import _document
+
+    requests = []
+    describe = _document.tool_input_descriptions
+
+    def record(operands):
+        inputs, primary = describe(operands)
+        requests.append(tuple(item.name for item in inputs))
+        return inputs, primary
+
+    monkeypatch.setattr(_document, "tool_input_descriptions", record)
+    return requests
+
+
 @pytest.mark.parametrize(
     "calculation", [DerivativeTool, Fit2DTool, GoldTool], indirect=True
 )
 @pytest.mark.parametrize("dirty", [False, True])
 def test_failed_workspace_replacement_retains_calculation(
-    calculation, dirty, tmp_path, monkeypatch
+    calculation, dirty, tmp_path, monkeypatch, script_requests
 ):
     manager, editor, results = calculation
     previous = manager._operations.graph
@@ -236,6 +253,7 @@ def test_failed_workspace_replacement_retains_calculation(
         _check_export(manager, monkeypatch, uid, expected)
     assert manager.is_workspace_modified == dirty
     controller.saving._save_workspace_document(tmp_path / "restored.itws")
+    assert not script_requests
 
 
 @pytest.mark.parametrize("promote", [False, True])
@@ -831,7 +849,7 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("cls", [*_OUTPUTS, Fit1DTool, ResolutionTool])
 def test_reusing_the_original_buffer_cannot_change_a_calculation(
-    manager_context, anglemap, gold, cls, tmp_path
+    manager_context, anglemap, gold, cls, tmp_path, script_requests
 ):
     if cls is KspaceTool:
         data = anglemap.isel(alpha=slice(6), beta=slice(7), eV=slice(3))
@@ -883,6 +901,7 @@ def test_reusing_the_original_buffer_cannot_change_a_calculation(
         )
         check(uid)
         check(duplicate)
+        assert not script_requests
 
 
 @pytest.mark.parametrize("mismatch", [True, False])
@@ -2470,7 +2489,9 @@ def test_rejected_fit_keeps_accepted_curve(
 
 
 @pytest.mark.parametrize("cls", [Fit1DTool, ResolutionTool])
-def test_accept_fit_without_image_output(manager_context, qtbot, tmp_path, gold, cls):
+def test_accept_fit_without_image_output(
+    manager_context, qtbot, tmp_path, gold, cls, script_requests
+):
     tool, scan = _curve_tool(cls, gold)
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
@@ -2516,6 +2537,7 @@ def test_accept_fit_without_image_output(manager_context, qtbot, tmp_path, gold,
         )
         graph = manager._operations.graph
         assert manager._node_for_target(editor).tool_window is None
+        assert not script_requests
         xr.testing.assert_identical(graph.tool_report(editor), report)
         xr.testing.assert_allclose(graph.data(before), original)
         assert graph.plan_update(editor, command="refresh").entries == (editor,)

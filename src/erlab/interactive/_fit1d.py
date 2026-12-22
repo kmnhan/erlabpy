@@ -1441,10 +1441,12 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     @property
     def uncertainty(self) -> xr.DataArray | None:
         """Absolute standard uncertainty used for weighted fitting."""
-        return self._uncertainty
+        return (
+            None if self._uncertainty is None else self._input_view(self._uncertainty)
+        )
 
     def _uncertainty_is_script_input(self) -> bool:
-        return any(item.name == self._uncertainty_name for item in self.script_inputs)
+        return self._uncertainty_name in self._persistence_input_item_keys()
 
     def current_provenance_spec(
         self, *, flush_deferred_restore: bool = True
@@ -4607,11 +4609,11 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         direct_weights = self._direct_weights_for_persistence()
         if direct_weights is not None:
             items[_PERSISTED_WEIGHTS_VAR] = direct_weights
-        elif self.uncertainty is not None:
-            uncertainty_key = _PERSISTED_UNCERTAINTY_VAR
-            if any(item.name == "uncertainty" for item in self.script_inputs):
-                uncertainty_key = "uncertainty"
-            items[uncertainty_key] = self.uncertainty
+        elif (uncertainty := self.uncertainty) is not None:
+            key = self._persistence_input_item_keys().get(
+                "uncertainty", _PERSISTED_UNCERTAINTY_VAR
+            )
+            items[key] = uncertainty
         return items
 
     def _restore_persistence_data_items(

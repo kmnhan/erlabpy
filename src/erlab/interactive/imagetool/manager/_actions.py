@@ -1018,8 +1018,16 @@ class _ActionsController:
                         if parent_override is not None
                         else self._manager._parent_node(node).uid
                     )
+                    # Duplicate the editor state only. The branch copy below
+                    # rebinds the inputs and results together in the graph.
+                    with (
+                        tool._save_tool_data_reference_context(())
+                        if tool._input_owner is not None
+                        else contextlib.nullcontext()
+                    ):
+                        duplicate = tool.duplicate()
                     new_target = self._register_childtool(
-                        tool.duplicate(),
+                        duplicate,
                         parent_target,
                         show=False,
                         snapshot_token=node.snapshot_token,
@@ -1746,10 +1754,11 @@ class _ActionsController:
         note: str | bytes | None = None,
     ) -> str:
         """Register a ToolWindow whose canonical inputs are already bound."""
-        installing = uid is not None and self._manager._operations.installing(uid)
-        if not (installing and tool._uses_graph()) and (
-            not tool.script_inputs or tool.primary_input is None
-        ):
+        # When restoring or copying a branch the graph supplies the bindings
+        # after the window IDs have been assigned.
+        if not (
+            self._manager._workspace_state.loading_depth and tool._uses_graph()
+        ) and (not tool.script_inputs or tool.primary_input is None):
             raise ValueError("Child ToolWindows must define script inputs")
         parent_node = self._manager._node_for_target(parent)
         node = _ManagedWindowNode(

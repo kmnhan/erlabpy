@@ -493,7 +493,11 @@ class Fit2DTool(Fit1DTool):
     @property
     def uncertainty(self) -> xr.DataArray | None:
         """Absolute standard uncertainty used for weighted fitting."""
-        return self._uncertainty_full
+        return (
+            None
+            if self._uncertainty_full is None
+            else self._input_view(self._uncertainty_full)
+        )
 
     def _set_uncertainty(self, uncertainty: xr.DataArray | None) -> None:
         self._direct_weights_full = None

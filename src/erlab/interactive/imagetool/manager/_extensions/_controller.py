@@ -52,15 +52,20 @@ from erlab.interactive.imagetool.manager._registry import (
 from erlab.io.dataloader import _filename_matches_extensions
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable
+    from collections.abc import Callable, Collection, Iterable, Iterator
 
     import xarray as xr
 
-    from erlab._provenance._model import FileReplayCall, ToolProvenanceSpec
+    from erlab._provenance._model import (
+        FileReplayCall,
+        ToolProvenanceOperation,
+        ToolProvenanceSpec,
+    )
     from erlab._provenance._operations import ExtensionRoutineOperation
     from erlab.extensions._api import _CapabilityStatus
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
+    from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
 logger = logging.getLogger(__name__)
 
@@ -1098,6 +1103,22 @@ class _ExtensionController(QtCore.QObject):
             return
         self._refresh_extension_state_views()
 
+    def _workspace_history(
+        self, node: _ManagedWindowNode
+    ) -> Iterator[ToolProvenanceOperation | FileLoad | FileLoadSource]:
+        """Include a tool's independent targets and inputs used before its first fit."""
+        operations = self._manager._operations
+        key = operations.current_history(node)
+        inputs = () if node.is_imagetool else operations.graph.tracked_inputs(node.uid)
+        if key is not None or not inputs:
+            yield from operations.revisions.history(
+                key or node.passive_displayed_provenance_spec
+            )
+        for operand in inputs:
+            if key is None or operand.target:
+                yield from operations.revisions.history(operand.revision_id)
+                yield from operand.selection
+
     def collect_workspace_requirements(
         self,
     ) -> tuple[_WorkspaceScriptRequirement, ...]:
@@ -1149,10 +1170,7 @@ class _ExtensionController(QtCore.QObject):
         loader_script_names: dict[tuple[str, str, str], str] = {}
 
         for uid, node in self._manager._tool_graph.nodes.items():
-            key_id = self._manager._operations.current_history(node)
-            for operation in self._manager._provenance_revisions.history(
-                key_id or node.passive_displayed_provenance_spec
-            ):
+            for operation in self._workspace_history(node):
                 if isinstance(operation, FileLoad):
                     path = operation.source.path
                     replay_call = operation.call
