@@ -3933,6 +3933,14 @@ class ProvenanceGraph:
         updated[variable] = protected_data(encoded)
         self._revisions[self._entries[uid].revision_id].report = updated
 
+    def tool_application(self, uid: str) -> Application | None:
+        """Read the accepted operation when opening a deferred editor."""
+        entry = self._entries.get(uid)
+        if entry is None or not entry.tracked_inputs or entry.preview_unavailable:
+            return None
+        producer = self.revision(entry.revision_id).producer
+        return producer if isinstance(producer, Application) else None
+
     def tool_report(self, uid: str) -> xr.Dataset | None:
         """Read the accepted report without consulting the editor or executing code."""
         entry = self._entries.get(uid)

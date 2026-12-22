@@ -1525,6 +1525,12 @@ class _WorkspaceLoader:
                 tool: erlab.interactive.utils.ToolWindow = (
                     erlab.interactive.utils.ToolWindow.from_dataset(
                         ds,
+                        _graph_calculation=(
+                            self._incoming_graph.tool_application(saved_uid)
+                            if self._incoming_graph is not None
+                            and saved_uid is not None
+                            else None
+                        ),
                         _source_parent_data=source_parent_data,
                         _tool_data_reference_resolver=tool_data_reference_resolver,
                         _materialize_tool_data_references=True,

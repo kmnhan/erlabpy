@@ -23,6 +23,7 @@ if typing.TYPE_CHECKING:
     import varname
 
     from erlab._provenance._model import ToolProvenanceOperation, ToolProvenanceSpec
+    from erlab._provenance._records import Application
 else:
     import lazy_loader as _lazy
 
@@ -704,6 +705,19 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
 
     def _result_output_data(self) -> xr.DataArray | None:
         return None if self._applied is None else self._result
+
+    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = (
+        "applied",
+        "execution_options",
+    )
+
+    def _restore_graph_calculation(
+        self, application: Application, data_items: Mapping[str, xr.DataArray]
+    ) -> None:
+        if not isinstance(application.operation, DenoiseOperation):
+            raise TypeError("Missing recorded denoising operation")
+        self._applied = _Parameters.model_validate(application.operation.model_dump())
+        self._result_settings = application.execution
 
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
 

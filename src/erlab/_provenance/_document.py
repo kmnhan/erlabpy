@@ -738,6 +738,17 @@ class GraphDocument(_Record):
             return None
         return entry.displayed
 
+    def tool_application(self, uid: str) -> Application | None:
+        """Read the accepted operation before the graph is installed."""
+        entry = self.entries.get(uid)
+        if entry is None or not entry.tracked_inputs or entry.preview_unavailable:
+            return None
+        row = self.revisions[entry.source]
+        if row.calculation is None:
+            return None
+        call = self.calculations[row.calculation]
+        return row.application(call) if isinstance(call, _Call) else None
+
     def display_filter(self, uid: str) -> DisplayFilter | None:
         """Read the accepted display while the Manager is still opening windows."""
         displayed = self.filtered_checkpoint_id(uid)

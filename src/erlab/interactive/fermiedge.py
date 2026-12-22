@@ -37,6 +37,7 @@ if typing.TYPE_CHECKING:
     import varname
 
     from erlab._provenance._graph import ToolRequest
+    from erlab._provenance._records import Application
 else:
     import lazy_loader as _lazy
 
@@ -1010,10 +1011,23 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             ),
         )
 
+    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = (
+        "fit_operation",
+        "fit_options",
+    )
+
+    def _restore_graph_calculation(
+        self, application: "Application", data_items: "Mapping[str, xr.DataArray]"
+    ) -> None:
+        if not isinstance(application.operation, GoldFitOperation):
+            raise TypeError("Missing recorded gold fit")
+        self._accepted_fit = application.operation
+        self._fit_settings = application.execution
+
     @staticmethod
-    def _tool_state_json(status: pydantic.BaseModel) -> str:
+    def _tool_state_json(status: pydantic.BaseModel, exclude: set[str]) -> str:
         return erlab.interactive.utils._model_dump_json(
-            status, exclude={"fit_snapshot"}
+            status, exclude=exclude | {"fit_snapshot"}
         )
 
     def _calculation_report(self) -> xr.Dataset | None:

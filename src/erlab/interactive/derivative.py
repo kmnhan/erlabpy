@@ -45,6 +45,7 @@ if typing.TYPE_CHECKING:
     import varname
 
     from erlab._provenance._graph import EvaluatedPreview
+    from erlab._provenance._records import Application
 else:
     import lazy_loader as _lazy
 
@@ -699,6 +700,13 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             *self._preprocess_operations(self.data, self.data_has_nan),
             self._derivative_operation(),
         )
+
+    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ("execution_options",)
+
+    def _restore_graph_calculation(
+        self, application: "Application", data_items: "Mapping[str, xr.DataArray]"
+    ) -> None:
+        self._result_settings = application.execution
 
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
 

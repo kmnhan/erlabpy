@@ -799,6 +799,42 @@ def test_tool_cannot_redirect_an_accepted_input(calculation):
     assert manager._operations.graph.followed_entries(editor) == {item.node_uid}
 
 
+@pytest.mark.parametrize(
+    "calculation", [GoldTool, DenoiseTool, MeshTool, DerivativeTool], indirect=True
+)
+@pytest.mark.parametrize("visible", [False, True])
+def test_only_graph_restores_accepted_settings(calculation, tmp_path, visible):
+    manager, editor, _ = calculation
+    controller = manager._workspace_controller
+    tool = manager.get_childtool(editor)
+    tool.setVisible(visible)
+    accepted = tool._graph_preview()
+    path = tmp_path / "settings.itws"
+    controller.saving._save_workspace_document(path)
+    with WorkspaceStore(path) as store:
+        rows = store.current_generation().manifest["nodes"]
+    saved = next(node for node in rows if node["uid"] == editor)
+    attrs = workspace_format._restore_workspace_manifest_attrs(saved["payload_attrs"])
+    assert {"mesh_operation", "mesh_execution"}.isdisjoint(attrs)
+    state = json.loads(attrs["tool_state"])
+    assert {"fit_operation", "fit_options", "applied", "execution_options"}.isdisjoint(
+        state
+    )
+
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    restored = manager.get_childtool(editor)
+    restored._flush_restore_work()
+    preview = restored._graph_preview()
+    assert preview.operations == accepted.operations
+    assert preview.settings == accepted.settings
+    xr.testing.assert_identical(preview.data, accepted.data)
+    if isinstance(restored, DenoiseTool):
+        assert restored.angle_spin.value() == 12
+        assert preview.operations[-1].resize == (8, 10)
+
+
 @pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
 @pytest.mark.parametrize("change", ["role", "selection", "reference", "extra_slot"])
 def test_tool_cannot_change_a_graph_input_at_import(calculation, tmp_path, change):

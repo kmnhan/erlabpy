@@ -23,6 +23,9 @@ from erlab._provenance._model import ToolProvenanceSpec, script
 from erlab._provenance._operations import RemoveMeshOperation, TransposeOperation
 from erlab._provenance._settings import ExecutionSettings
 
+if typing.TYPE_CHECKING:
+    from erlab._provenance._records import Application
+
 
 @dataclasses.dataclass(frozen=True)
 class _MeshResult:
@@ -608,7 +611,7 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         return items
 
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
-        if (result := self._result) is not None:
+        if not self._saving_graph_inputs and (result := self._result) is not None:
             ds.attrs["mesh_operation"] = result.operation.model_dump_json()
             ds.attrs["mesh_execution"] = json.dumps(result.settings.as_dict())
         return ds
@@ -616,11 +619,31 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
     def _restore_persistence_data_items(
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
     ) -> None:
-        if "mesh_operation" not in ds.attrs:
-            return
+        if "mesh_operation" in ds.attrs:
+            if self._result is not None:
+                raise ValueError("Duplicate mesh settings in workspace")
+            self._restore_result(
+                RemoveMeshOperation.model_validate_json(ds.attrs["mesh_operation"]),
+                ExecutionSettings.from_options(json.loads(ds.attrs["mesh_execution"])),
+                data_items,
+            )
+
+    def _restore_graph_calculation(
+        self, application: "Application", data_items: Mapping[str, xr.DataArray]
+    ) -> None:
+        if not isinstance(application.operation, RemoveMeshOperation):
+            raise TypeError("Missing recorded mesh operation")
+        self._restore_result(application.operation, application.execution, data_items)
+
+    def _restore_result(
+        self,
+        operation: RemoveMeshOperation,
+        settings: ExecutionSettings,
+        data_items: Mapping[str, xr.DataArray],
+    ) -> None:
         self._result = _MeshResult(
-            RemoveMeshOperation.model_validate_json(ds.attrs["mesh_operation"]),
-            ExecutionSettings.from_options(json.loads(ds.attrs["mesh_execution"])),
+            operation,
+            settings,
             data_items["corrected"],
             data_items["mesh"],
             data_items.get("shift"),

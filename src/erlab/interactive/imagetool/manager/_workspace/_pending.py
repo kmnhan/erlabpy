@@ -1174,9 +1174,11 @@ class _PendingWorkspacePayloads:
                         self._controller.saving._workspace_node_path_for_node(node)
                     ),
                 )
+                graph = self._manager._operations.graph
                 tool: erlab.interactive.utils.ToolWindow = (
                     erlab.interactive.utils.ToolWindow.from_dataset(
                         ds,
+                        _graph_calculation=graph.tool_application(node.uid),
                         _source_parent_data=source_parent_data,
                         _tool_data_reference_resolver=tool_data_reference_resolver,
                         _materialize_tool_data_references=True,

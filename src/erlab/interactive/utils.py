@@ -119,6 +119,7 @@ if typing.TYPE_CHECKING:
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
+    from erlab._provenance._records import Application
     from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
@@ -3672,6 +3673,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     BACKGROUND_TASK_TIMEOUT_MS: typing.ClassVar[int] = 5000
     COPY_PROVENANCE: typing.ClassVar[ToolScriptProvenanceDefinition | None] = None
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = False
+    # Standalone files store these fields. Workspaces use the accepted operation.
+    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ()
     IMAGE_TOOL_OUTPUTS: typing.ClassVar[
         Mapping[str | enum.Enum, ToolImageOutputDefinition]
     ] = {}
@@ -5787,8 +5790,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return f"{cls.__module__}:{cls.__qualname__}"
 
     @staticmethod
-    def _tool_state_json(status: pydantic.BaseModel) -> str:
-        return _model_dump_json(status)
+    def _tool_state_json(status: pydantic.BaseModel, exclude: set[str]) -> str:
+        return _model_dump_json(status, exclude=exclude)
 
     def _saved_tool_attrs(
         self, data_name: Hashable | None, status: pydantic.BaseModel
@@ -5797,7 +5800,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if data_name is None:
             data_name = _persistence_constants.NONE_TOOL_DATA_NAME
         attrs: dict[str, typing.Any] = {
-            "tool_state": self._tool_state_json(status),
+            "tool_state": self._tool_state_json(
+                status,
+                set(self._GRAPH_STATE_FIELDS) if self._saving_graph_inputs else set(),
+            ),
             "tool_data_name": str(data_name),
             "tool_title": self.windowTitle(),
             "tool_cls_qualname": self._qual_name(),
@@ -5900,6 +5906,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
         """Append optional save-only payload that should not participate in history."""
         return ds
+
+    def _restore_graph_calculation(
+        self, application: Application, data_items: Mapping[str, xr.DataArray]
+    ) -> None:
+        """Restore settings for the accepted result separately from the controls."""
 
     def _restore_persistence_payload(self, ds: xr.Dataset) -> None:
         """Restore optional payload saved by `_append_persistence_payload()`."""
@@ -6695,6 +6706,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         materialize_data_references = bool(
             kwargs.pop("_materialize_tool_data_references", False)
         )
+        application = typing.cast(
+            "Application | None", kwargs.pop("_graph_calculation", None)
+        )
         defer_restore_work = bool(kwargs.pop("_defer_restore_work", False))
         document_trust = typing.cast(
             "_DocumentTrust | None", kwargs.pop("_code_trust", None)
@@ -6719,6 +6733,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             "type[typing.Self]", cls._saved_tool_class_from_dataset(ds)
         )
         saved_status = cls_obj.StateModel.model_validate_json(ds.attrs["tool_state"])
+        if application is not None and saved_status.model_fields_set.intersection(
+            cls_obj._GRAPH_STATE_FIELDS
+        ):
+            raise ValueError("Duplicate calculation settings in workspace")
         saved_code_payload_entries = (
             ()
             if cls_obj._CODE_TRUST_DOMAIN is None
@@ -6782,6 +6800,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             tool.set_document_trust(document_trust, notify=False)
             with tool._history_suppressed():
                 tool.tool_status = saved_status
+                if application is not None:
+                    tool._restore_graph_calculation(application, data_items)
             tool._tool_display_name = ds.attrs.get("tool_display_name", "")
             script_inputs, primary_input = cls_obj._saved_script_input_metadata(
                 ds.attrs,
