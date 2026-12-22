@@ -2444,26 +2444,79 @@ def test_unapplied_model_keeps_the_fitted_rows(calculation, monkeypatch, tmp_pat
     _check_export(manager, monkeypatch, output, expected)
 
 
-@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
-@pytest.mark.parametrize("action", ["duplicate", "import"])
-def test_duplicate_derived_fit_keeps_executable_rows(
-    manager_context, qtbot, tmp_path, monkeypatch, action
-):
+def _fit_derived_scan(manager, qtbot):
     x = np.linspace(-1, 1, 21)
     scan = xr.DataArray(
         [1 + x + 0.01 * x**2, 2 - x + 0.01 * x**2, x**2 + x],
         coords={"y": [1, 2, 3], "x": x},
         name="scan",
     )
+    manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+    source = _renamed_child(manager, manager._node_for_target(0).uid)
+    editor, output = _fit_rows(
+        manager, qtbot, manager._node_for_target(source).current_public_data(), source
+    )
+    return source, editor, output
+
+
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_duplicate_stale_fit_keeps_the_accepted_scan(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    original = tmp_path / "stale.itws"
+    copied = tmp_path / "copy.itws"
     with manager_context() as manager:
-        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
-        source = _renamed_child(manager, manager._node_for_target(0).uid)
-        first, _ = _fit_rows(
-            manager,
-            qtbot,
-            manager._node_for_target(source).current_public_data(),
-            source,
+        source, editor, output = _fit_derived_scan(manager, qtbot)
+        for uid in (source, editor, output):
+            manager._node_for_target(uid)._set_source_auto_update(False)
+        scan = manager._node_for_target(source).current_public_data().copy(deep=True)
+        graph = manager._operations.graph
+        expected = graph.data(graph.current_revision(output))
+        parent = manager._node_for_target(0)
+        parent.slicer_area.replace_source_data(parent.current_public_data() * 2)
+        assert manager._operations.update(source)
+        assert graph.is_stale(editor)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(original)
+        assert controller.loading._load_workspace_file(
+            original, replace=True, associate=True, mark_dirty=False, select=False
         )
+        index = manager.duplicate_imagetool(0)
+        _, selected, fit, view = manager._tool_graph.subtree_uids(
+            manager._node_for_target(index).uid
+        )
+        manager.remove_imagetool(0)
+        graph = manager._operations.graph
+        (operand,) = graph.tracked_inputs(fit)
+        assert operand.node_uid == selected
+        assert operand.revision_id != graph.current_revision(selected)
+        xr.testing.assert_identical(
+            graph.checkpoint_snapshot(operand.revision_id), scan
+        )
+        controller.saving._save_workspace_document(copied)
+
+    original.unlink()
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            copied, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert graph.is_stale(fit)
+        assert graph.is_stale(view)
+        (operand,) = graph.tracked_inputs(fit)
+        xr.testing.assert_identical(
+            graph.checkpoint_snapshot(operand.revision_id), scan
+        )
+        _check_export(manager, monkeypatch, view, expected)
+
+
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+@pytest.mark.parametrize("action", ["duplicate", "import"])
+def test_duplicate_derived_fit_keeps_executable_rows(
+    manager_context, qtbot, tmp_path, monkeypatch, action
+):
+    with manager_context() as manager:
+        source, first, _ = _fit_derived_scan(manager, qtbot)
         controller = manager._workspace_controller
         if action == "duplicate":
             duplicate = manager.duplicate_imagetool(0)

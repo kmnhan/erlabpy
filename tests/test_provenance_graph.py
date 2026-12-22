@@ -1949,41 +1949,86 @@ def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
     assert not restored.entry_ids
 
 
-def test_restore_keeps_virtual_tool_input_without_a_window_or_reader(graph):
+@pytest.mark.parametrize("copy_storage", [False, True])
+def test_restore_and_copy_keep_the_accepted_input_of_a_stale_tool(graph, copy_storage):
+    import gc
+
     from erlab._provenance._document import GraphDocument
-    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._operations import FillNaOperation, RenameOperation
     from erlab._provenance._settings import ExecutionSettings
 
-    raw = xr.DataArray([1.0], name="scan")
-    graph.add_source("source", raw)
+    raw = xr.DataArray([np.nan, 1.0], name="raw")
+    scan = raw.rename("selected")
+    graph.add_source("raw", raw)
     key = graph.derive(
-        "scan", Recipe.bind(RenameOperation(name="selected"), Follow("source"))
-    )
-    graph.clear_tool_preview(
-        "fit", tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),)
+        "scan", Recipe.bind(RenameOperation(name=scan.name), Follow("raw"))
     )
     graph.adopt_tool_preview(
-        "fit",
-        request=graph.tool_request("fit"),
-        operations=(),
+        "tool",
+        operations=(FillNaOperation(value=2),),
         execution=ExecutionSettings.capture(),
-        preview=("accepted", raw * 3),
+        preview=("result", scan.fillna(2)),
+        tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),),
+        outputs={"other": ("second", scan.fillna(-2), FillNaOperation(value=-2))},
         stale=False,
     )
+    graph.derive("view", Recipe.bind(RenameOperation(name="shown"), Follow("tool")))
     graph.adopt_checkpoint("scan", "new", raw * 2)
+    # Only the tool still holds the selected array.
     assert not graph.revision(key).checkpointed
-    restored = ProvenanceGraph()
+    arrays = {uid: graph.checkpoint_snapshot(uid) for uid in graph.checkpoint_ids}
+    reads = []
+
+    def read(revision):
+        reads.append(revision)
+        return arrays[revision]
+
+    def release(revision):
+        arrays.pop(revision, None)
+
+    restored = ProvenanceGraph(release_checkpoint=release)
     GraphDocument.capture(graph).restore(
         restored,
         open_entries={uid: uid for uid in graph.entry_ids},
         entry_ids={},
         revision_ids={},
         checkpoint_ids=graph.checkpoint_ids,
-        checkpoint=graph.checkpoint_snapshot,
+        checkpoint=read,
     )
-    xr.testing.assert_identical(
-        restored.checkpoint_snapshot(key), raw.rename("selected")
-    )
+    assert not reads
+    xr.testing.assert_identical(restored.checkpoint_snapshot(key), scan)
+    reads.clear()
+
+    branch = EntryBranch(restored, {uid: f"other-{uid}" for uid in graph.entry_ids})
+    ids = {}
+    if copy_storage:
+        ids = {key: f"other-{key}" for key in branch.rebound_revisions}
+        for old, new in ids.items():
+            if old in arrays:
+                arrays[new] = arrays.pop(old)
+    branch.attach(ids)
+    del branch
+    for uid in ("view", "tool", "scan", "raw"):
+        restored.remove_entry(uid)
+    assert not reads
+    (operand,) = restored.tracked_inputs("other-tool")
+    current = restored.current_revision("other-tool")
+    view = restored.current_revision("other-view")
+    assert current != "result"
+    xr.testing.assert_identical(restored.data(current), scan.fillna(2))
+    other = restored.tool_result_revisions("other-tool")["other"]
+    xr.testing.assert_identical(restored.data(other), scan.fillna(-2))
+    xr.testing.assert_identical(restored.data(view), scan.fillna(2).rename("shown"))
+    xr.testing.assert_identical(restored.checkpoint_snapshot(operand.revision_id), scan)
+    assert operand.revision_id in restored.checkpoint_ids
+
+    restored.remove_entry("other-view")
+    restored.remove_entry("other-tool")
+    storage_key = ids.get(key, key)
+    if storage_key in arrays:
+        gc.collect()
+    assert storage_key not in arrays
 
 
 def test_graph_replays_a_selected_preview_without_an_editor():
@@ -4544,7 +4589,9 @@ def test_file_backed_checkpoint_releases_source_after_last_owner(tmp_path):
             del load, source
             assert source_ref() is graph.file_source(str(path))
             np.testing.assert_array_equal(graph.data(revision).values, data.values)
-        gc.collect()
+        # A full collection can scan thousands of unrelated Qt objects.
+        if source_ref() is not None:
+            gc.collect()
         assert source_ref() is None
         assert graph.revision_ids == frozenset()
         assert str(path.resolve()) not in {
@@ -7278,7 +7325,8 @@ def test_workspace_tracks_readers_without_retaining_their_owners(graph):
     restored = graph.workspace_version
     assert restored != replaced
     del restore, owner
-    gc.collect()
+    if graph.workspace_version == restored:
+        gc.collect()
     assert graph.workspace_version != restored
     assert graph.checkpoint_ids == {source, last}
 
