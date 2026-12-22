@@ -483,12 +483,13 @@ def _validate_window_histories(
             if workspace_format._TOOL_BINDING_ATTRS.intersection(attrs):
                 raise ValueError("Conflicting tool inputs in workspace")
             references = _serialization.decode_tool_data_references(attrs.get(key))
-            inputs = _serialization.tool_input_revisions(saved.tracked_inputs)
+            inputs = _serialization.tool_input_slots(saved.tracked_inputs)
             if inputs.keys() != {
                 name for name, ref in references.items() if ref["kind"] == "graph_input"
             }:
                 raise ValueError("Conflicting saved tool input reference")
-            for revision in inputs.values():
+            for item in inputs.values():
+                revision = item.revision_id
                 if revision not in records or records[revision].checkpoint is None:
                     raise ValueError("Missing tool input checkpoint")
             continue

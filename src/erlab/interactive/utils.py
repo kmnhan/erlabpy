@@ -6487,7 +6487,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @classmethod
     def _saved_provenance_capability(
         cls,
-        source_spec: ToolProvenanceSpec | ToolInput | _ToolOperand,
+        source_spec: ToolProvenanceSpec,
         *,
         location_prefix: str,
         document_trust: _DocumentTrust | None,
@@ -6527,7 +6527,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         source_parent_data: xr.DataArray | None,
         reference_resolver: Callable[[Mapping[str, typing.Any]], xr.DataArray | None]
         | None,
-        graph_inputs: Sequence[ToolInput | _ToolOperand] = (),
         document_trust: _DocumentTrust | None = None,
         entry_locator: (
             Callable[[Iterable[CodeTrustEntry]], tuple[CodeTrustEntry, ...]] | None
@@ -6539,51 +6538,22 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
 
         kind = reference.get("kind")
-        if kind == "graph_result":
-            definitions = cls._result_definitions()
-            if variable_name not in definitions:
-                raise ValueError(f"Unknown saved tool result {variable_name!r}")
-            output_id, _ = definitions[variable_name]
-            result = (
-                None
-                if reference_resolver is None
-                else reference_resolver({"kind": kind, "output_id": output_id})
-            )
+        if kind in {"graph_result", "graph_input"}:
+            if kind == "graph_result":
+                definitions = cls._result_definitions()
+                if variable_name not in definitions:
+                    raise ValueError(f"Unknown saved tool result {variable_name!r}")
+                output_id, _ = definitions[variable_name]
+                target = {"kind": kind, "output_id": output_id}
+            else:
+                target = {"kind": kind, "slot": variable_name}
+            result = None if reference_resolver is None else reference_resolver(target)
             if result is None:
                 raise _MissingSavedToolDataReferenceError(
-                    f"Saved tool result {variable_name!r} has no workspace checkpoint"
+                    f"Saved tool {'result' if kind == 'graph_result' else 'input'} "
+                    f"{variable_name!r} has no workspace checkpoint"
                 )
             return result
-        if kind == "graph_input":
-            from erlab._provenance._graph import select_tool_input
-
-            raw = (
-                None
-                if reference_resolver is None
-                else reference_resolver({"kind": kind, "slot": variable_name})
-            )
-            if raw is None:
-                raise _MissingSavedToolDataReferenceError(
-                    f"Saved tool input {variable_name!r} has no workspace checkpoint"
-                )
-            for index, operand in enumerate(graph_inputs):
-                slot = (
-                    _persistence_constants.SAVED_TOOL_DATA_NAME
-                    if operand.primary
-                    else operand.name
-                )
-                if slot == variable_name:
-                    return select_tool_input(
-                        operand,
-                        raw,
-                        authorization=cls._saved_provenance_capability(
-                            operand,
-                            location_prefix=f"tool-inputs/{index}:{operand.name}/source",
-                            document_trust=document_trust,
-                            entry_locator=entry_locator,
-                        ),
-                    )
-            raise ValueError("Missing graph input for saved tool")
         if kind == "parent_source":
             inputs, primary = cls._saved_script_input_metadata(
                 ds.attrs, source_parent_data=source_parent_data
@@ -6661,7 +6631,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         source_parent_data: xr.DataArray | None,
         reference_resolver: Callable[[Mapping[str, typing.Any]], xr.DataArray | None]
         | None,
-        graph_inputs: Sequence[ToolInput | _ToolOperand] = (),
         document_trust: _DocumentTrust | None = None,
         entry_locator: (
             Callable[[Iterable[CodeTrustEntry]], tuple[CodeTrustEntry, ...]] | None
@@ -6683,7 +6652,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     variable_name,
                     reference,
                     ds,
-                    graph_inputs=graph_inputs,
                     source_parent_data=source_parent_data,
                     reference_resolver=reference_resolver,
                     document_trust=document_trust,
@@ -6845,7 +6813,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             document_trust = external_document_trust(manifest)
         data_items = cls_obj._tool_data_items_from_dataset(
             ds,
-            graph_inputs=graph_inputs,
             source_parent_data=source_parent_data,
             reference_resolver=reference_resolver,
             materialize_references=materialize_data_references,
@@ -7249,22 +7216,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     @staticmethod
     def _source_spec_code_trust_entries(
-        source_spec: ToolProvenanceSpec | ToolInput | _ToolOperand | None,
+        source_spec: ToolProvenanceSpec | None,
         *,
         location_prefix: str = "tool-source/provenance",
     ) -> Iterable[CodeTrustEntry]:
         if source_spec is None:
             return ()
-        from erlab._provenance._model import ToolProvenanceSpec
-        from erlab._provenance._trust import (
-            provenance_code_trust_entries,
-            selection_code_trust_entries,
-        )
+        from erlab._provenance._trust import provenance_code_trust_entries
 
-        if not isinstance(source_spec, ToolProvenanceSpec):
-            return selection_code_trust_entries(
-                source_spec.selection, location_prefix=location_prefix
-            )
         return provenance_code_trust_entries(
             source_spec,
             location_prefix=location_prefix,
@@ -7276,12 +7235,13 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         inputs: Sequence[ScriptInput | ToolInput | _ToolOperand],
     ) -> Iterable[CodeTrustEntry]:
         from erlab._provenance._model import ScriptInput
+        from erlab._provenance._trust import selection_code_trust_entries
 
         for index, item in enumerate(inputs):
             prefix = f"tool-inputs/{index}:{item.name}"
             if not isinstance(item, ScriptInput):
-                yield from cls._source_spec_code_trust_entries(
-                    item, location_prefix=f"{prefix}/source"
+                yield from selection_code_trust_entries(
+                    item.selection, location_prefix=f"{prefix}/source"
                 )
                 continue
             yield from cls._source_spec_code_trust_entries(

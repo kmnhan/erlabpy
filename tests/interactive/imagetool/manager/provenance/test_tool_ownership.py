@@ -15,6 +15,7 @@ from erlab._provenance import Follow
 from erlab._provenance._model import ScriptInput, parse_tool_provenance_spec, selection
 from erlab._provenance._operations import (
     BoxcarFilterOperation,
+    ExtensionRoutineOperation,
     IselOperation,
     RenameOperation,
 )
@@ -995,6 +996,69 @@ def test_restore_selection_without_script_inputs(
         assert not restored._script_inputs
         assert current_workspace_code_trust_manifest(manager) == before
         controller.saving._save_workspace_document(tmp_path / "again.itws")
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_restore_uncomputed_selection_uses_managed_extension(
+    manager_context, tmp_path, monkeypatch, visible
+):
+    scan = xr.DataArray(
+        np.arange(30.0).reshape(5, 6),
+        coords={"alpha": np.arange(5.0), "eV": np.arange(6.0)},
+        name="scan",
+    )
+    routine = ExtensionRoutineOperation(
+        script_name="normalize.py",
+        source_hash="d" * 64,
+        routine_id="normalize",
+        routine_name="Normalize",
+        parameters={},
+    )
+    runs = []
+
+    def normalize(operation, data):
+        runs.append(operation)
+        return data / 2
+
+    with manager_context() as manager:
+        monkeypatch.setattr(manager._extensions.execution, "run_operation", normalize)
+        monkeypatch.setattr(
+            manager._extensions,
+            "notify_unavailable_workspace_requirements",
+            lambda: None,
+        )
+        monkeypatch.setattr(
+            ExtensionRoutineOperation,
+            "apply",
+            lambda *_args, **_kwargs: pytest.fail(
+                "Bypassed the managed extension executor"
+            ),
+        )
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = DenoiseTool(scan / 2)
+        spec = selection(routine)
+        tool.set_script_inputs(
+            (ScriptInput(name="data", source_spec=spec.model_dump(mode="json")),),
+            primary_input="data",
+        )
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=visible)
+        assert runs == [routine]
+        assert not manager._operations.graph.tool_result_revisions(uid)
+        (requirement,) = manager._extensions.collect_workspace_requirements()
+        assert requirement.referencing_nodes == (uid,)
+        assert requirement.source_hash == routine.source_hash
+
+        path = tmp_path / "selection.itws"
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(path)
+        manager.remove_all_tools()
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert (manager._node_for_target(uid).tool_window is not None) == visible
+        restored = manager.get_childtool(uid)
+        xr.testing.assert_equal(restored.tool_data, scan / 2)
+        assert runs == [routine, routine]
 
 
 def test_attach_before_first_run_retains_the_original_input(manager_context, tmp_path):

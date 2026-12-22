@@ -46,9 +46,9 @@ def tool_data_blob_dim(variable_name: str) -> str:
     )
 
 
-def tool_input_revisions(
+def tool_input_slots(
     inputs: collections.abc.Iterable[ToolInput | _ToolOperand],
-) -> dict[str, str]:
+) -> dict[str, ToolInput | _ToolOperand]:
     """Map each saved input variable to the operand selected by the graph."""
     result = {}
     for item in inputs:
@@ -57,7 +57,7 @@ def tool_input_revisions(
         )
         if name in result:
             raise ValueError("Duplicate tool input slot")
-        result[name] = item.revision_id
+        result[name] = item
     return result
 
 

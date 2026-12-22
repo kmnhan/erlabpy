@@ -602,44 +602,54 @@ class _WorkspaceLoader:
         slot: str | None = None,
     ) -> xr.DataArray | None:
         """Read the editor's accepted operand or result without following a window."""
-        if owner is None:
-            # Visible tools open before the Manager attaches the graph.
-            uid = self._workspace_saved_uid_from_dataset(ds)
-            if self._incoming_graph is None or uid is None:
-                return None
-            saved = self._incoming_graph.entries.get(uid)
-            if saved is None:
-                return None
-            if slot is not None:
-                key = _serialization.tool_input_revisions(saved.tracked_inputs).get(
-                    slot
-                )
-            elif saved.preview_unavailable:
-                return None
-            else:
-                key = (
-                    saved.displayed
-                    if output_id is None
-                    else saved.outputs.get(output_id)
-                )
-            if (
-                self._revision_load_roots is None
-                or key not in self._revision_load_roots
-            ):
-                return None
-        else:
-            # Import can reassign both IDs before a hidden tool opens.
-            graph = self._manager._operations.graph
-            if slot is not None:
-                inputs = _serialization.tool_input_revisions(
-                    graph.tracked_inputs(owner.uid)
-                )
-                return graph.data(inputs[slot]) if slot in inputs else None
-            key = graph.tool_result_revisions(owner.uid).get(output_id)
-            return graph.data(key) if key is not None else None
-        store = self._manager._provenance_revisions
-        if not store.has_data(key):
+        # A visible editor can open before the incoming graph is installed.
+        # A pending editor uses the IDs of the already imported branch.
+        graph = self._manager._operations.graph
+        uid = self._workspace_saved_uid_from_dataset(ds) if owner is None else owner.uid
+        if uid is None:
             return None
+        incoming = None
+        if owner is None:
+            if self._incoming_graph is None:
+                return None
+            incoming = self._incoming_graph.entries.get(uid)
+            if incoming is None:
+                return None
+
+        operand = None
+        if slot is not None:
+            inputs = (
+                graph.tracked_inputs(uid)
+                if incoming is None
+                else incoming.tracked_inputs
+            )
+            operand = _serialization.tool_input_slots(inputs).get(slot)
+            if operand is None:
+                return None
+            if incoming is None:
+                return graph.read_operand(operand)
+            key = operand.revision_id
+        elif incoming is None:
+            current = graph.tool_result_revisions(uid).get(output_id)
+            return graph.data(current) if current is not None else None
+        elif incoming.preview_unavailable:
+            return None
+        elif output_id is None:
+            key = incoming.displayed
+        else:
+            if output_id not in incoming.outputs:
+                return None
+            key = incoming.outputs[output_id]
+
+        store = self._manager._provenance_revisions
+        if (
+            self._revision_load_roots is None
+            or key not in self._revision_load_roots
+            or not store.has_data(key)
+        ):
+            return None
+        if operand is not None:
+            return graph.read_operand(operand, store._captured_data(key))
         return store.resolve_data(key)
 
     def _workspace_tool_restore_references(
