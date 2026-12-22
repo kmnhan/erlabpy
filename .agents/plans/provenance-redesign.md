@@ -4227,6 +4227,64 @@ The groups overlap. All 264 graph tests passed.
   file with the editor visible or hidden. A worker could not replace a
   requested revision, selection or role.
 
+#### Implemented boundaries
+
+- A `ToolInput` records the selection, role, binding and revision.
+  At registration the Manager compares the data from the tool with the
+  selection resolved by the graph. A fit can also have fixed weights or
+  uncertainties supplied without a window.
+  A running standalone worker must finish or be cancelled before attachment.
+- An edit uses the accepted inputs. Only the graph planner can select newer
+  revisions. It checks all prerequisites before starting a worker. An edit
+  cannot displace a pending refresh. A checkpoint, filter or window recipe
+  cannot replace a tool calculation. Restore uses the same checks for
+  conflicting window and calculation records.
+- A worker supplies the result and report together. The graph retains all
+  arrays from a run with a report or multiple outputs. Replaying one array
+  would lose the other results. A reversible installation precedes the
+  commit. Public notifications follow it. Incomplete Fit2D rows are lost
+  if the application exits during a fit.
+- Fit1D and ResolutionTool retain the fitted curve and report without a
+  named output. Fit2D binds the export to its recorded input after copying
+  or importing a branch. GoldTool records a separate sample binding for
+  the correction. Supplied edge positions are checkpoints. They do not
+  imply a fit with the current controls.
+- DerivativeTool and KspaceTool can replay a recorded preview without
+  opening the editor. For an explicit worker run, the Manager can load a
+  hidden editor to start the job. It uses the graph's plan for Refresh,
+  Auto and Reload, including results several operations downstream.
+
+Removed the separate preview input record, saved editor bindings for native
+runs, copied input IDs in fit reports and the Manager's prerequisite search
+for these calculations. Standalone tools and callback tools keep their
+input interface. A released editor without graph operands imports them on
+first use. A released output without a recorded calculation keeps its data
+until a successful refresh. Earlier development layouts have no adapter.
+
+#### Checks without editors
+
+A temporary test put all eight built-in calculations in one workspace.
+It used the bundled CPU model for denoising. Closing the Manager, opening
+the file, using Save As and reopening the copy left all eight editors
+unloaded. The graph contained 26 entries, 30 revisions, 27 checkpoints,
+four reports and ten output views. The test ran on PyQt6 and PySide6.
+
+A separate process restored each graph from its document, checkpoints
+and reports using the built wheel. It blocked imports of Qt, pyqtgraph
+and `erlab.interactive`. Changing one input invalidated only its own
+calculation and views. The update plans identified the prerequisites.
+Removing the change made the same revisions current again. Python
+generated from the recorded histories reproduced all ten output arrays.
+The maximum absolute and relative errors across 108,636 finite values
+were zero in each run. Names, dimensions, coordinates, data types and
+attributes also matched.
+
+At `be8d57582` the implementation added 2,156 source lines net over
+`dfc99ba0d`. The graph accounts for 995, the Manager for 192, the tool
+interface for 361, the editors for 578 and other changes for 30. The
+additional code covers pending workers, rollback, fit reports, array
+ownership and restore checks. No new Manager controller was added.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

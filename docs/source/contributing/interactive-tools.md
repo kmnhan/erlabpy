@@ -397,10 +397,15 @@ When several outputs select part of one array, return a `_ToolPreview`
 from `_graph_preview()`. Include the accepted array, operations, execution
 settings and any fit report. The graph takes the input bindings from the
 request. Return `None` before the first calculation or after discarding
-the result. Set `retain=True`
-to keep the result after the editor closes. Leave `result_key` unset on
-the views. For example, {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>`
-keeps one table of fit parameters. Its `_graph_output_step()` selects a
+the result. Leave `result_key` unset on the views.
+
+The graph keeps the result with its report or any additional arrays from
+the same run. For a single array without a report, set `retain=True` if
+you need to keep the values after the editor closes. Otherwise the graph
+can replay the recorded operations.
+
+{class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` keeps one table of
+fit parameters with the fit report. Its `_graph_output_step()` selects a
 parameter or its standard error without repeating the fit.
 
 A view needs an explicit operation even if the tool also declares stored
