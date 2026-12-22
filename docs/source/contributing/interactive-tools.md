@@ -146,20 +146,20 @@ Use the narrowest notification that describes the change.
 | An undoable control changes | Call {meth}`_write_state() <erlab.interactive.utils.ToolWindow._write_state>`. |
 | A saved setting changes without an undo step | Emit {attr}`sigStateChanged <erlab.interactive.utils.ToolWindow.sigStateChanged>`. |
 | Only {attr}`preview_imageitem <erlab.interactive.utils.ToolWindow.preview_imageitem>` or {attr}`info_text <erlab.interactive.utils.ToolWindow.info_text>` changes | Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>`. |
-| The tool accepts new data, completes a calculation or discards a result | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
+| A callback tool accepts new data | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
+| A tool accepts or discards a graph result | Use `_install_calculation(request)`. See [Calculation ownership](#calculation-ownership). |
 | A setting changes one output of an existing calculation | Call `_notify_output_settings_changed(output_id, edit)` when the control changes. |
 
 {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
 updates Manager information and output data. During a source refresh, the base class
-publishes the calculation only after the complete input update succeeds.
-Emitting `sigDataChanged` alone cannot replace a recorded calculation.
-When restoring a saved calculation, redraw the results without reporting a new
-calculation.
+publishes the result only after the complete input update succeeds.
+When restoring a saved calculation, redraw its results without reporting a new run.
 
 ## Input updates
 
 Implement input updates only when an existing window must follow data from ImageTool.
-The framework passes one complete mapping of declared input names.
+The framework passes one complete mapping of declared input names. For a tool
+that supplies results through callbacks, override `update_inputs()` as shown below.
 
 ```python
 from collections.abc import Mapping
@@ -180,10 +180,16 @@ def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
     return True
 ```
 
-The update must modify the existing window. Do not replace it with a new window.
-Return the same input names from `validate_update_inputs()`. The framework rejects
-missing or additional names. Return `False` from `update_inputs()` if the input was not
-applied.
+For a tool that declares a `result_key` or implements `_graph_preview()`,
+override `_update_inputs()` instead. Leave `update_inputs()` to `ToolWindow`.
+The graph resolves the inputs for Refresh and Auto. In
+`_bind_calculation_inputs()`, replace the caller's arrays with the supplied
+arrays when the tool joins the Manager. If the tool also uses inputs such as
+fit weights, include them in `_calculation_inputs()`. Finish or cancel any
+standalone run before calling `manager.add_childtool()`.
+
+Update the existing window. Return the same input names from
+`validate_update_inputs()`. Return `False` if the update did not finish.
 
 For a tool with background work, override
 {meth}`_cancel_background_work()
@@ -195,16 +201,17 @@ until the new calculation succeeds.
 
 1. Call {meth}`_defer_source_refresh()
    <erlab.interactive.utils.ToolWindow._defer_source_refresh>` before
-   `update_inputs()` returns `False`.
-2. Before changing the editor, check that the worker still belongs to the
-   current request and that `_pending_inputs_current()` returns `True`.
-3. Call {meth}`finalize_source_refresh()
-   <erlab.interactive.utils.ToolWindow.finalize_source_refresh>` to publish
-   the result and its inputs together. If the job stops early, call
+   returning `False` from the update.
+2. For a graph result, pass the request from `_calculation_request()` to the
+   worker. Check `_request_current(request)` when it finishes and install
+   the result with `_install_calculation(request)`. See
+   {class}`DenoiseTool <erlab.interactive._dntool.DenoiseTool>`.
+3. If the job stops early, call
    {meth}`abort_source_refresh() <erlab.interactive.utils.ToolWindow.abort_source_refresh>`.
 
-See {class}`GoldTool <erlab.interactive.fermiedge.GoldTool>` for an asynchronous
-implementation.
+A callback tool calls {meth}`finalize_source_refresh()
+<erlab.interactive.utils.ToolWindow.finalize_source_refresh>` after a successful
+update.
 
 ## Persistence
 
@@ -247,9 +254,7 @@ These properties are optional:
   summary for the Details view.
 
 Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>` when
-either value changes. Use
-{meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
-instead when the tool accepts new data or a new calculation.
+either value changes. For data changes, see [State notifications](#state-notifications).
 
 ## Figure Composer sources
 
@@ -369,9 +374,16 @@ mesh from the same run, it sets `result_key="mesh"` and `additional_result=True`
 Both outputs must use the same inputs and preparation steps. Each
 `operations_method` specifies which array to return from the final step.
 
-Set all arrays before calling `_notify_data_changed()`. Return the settings
-captured during that run from `_accepted_result_settings()`. The graph keeps
-the arrays as checkpoints if it cannot reproduce them from operations.
+Call `_calculation_request()` before starting the calculation. A managed
+tool receives a request with the input revisions and execution settings.
+A standalone tool receives `None`. Install all results from the run inside
+`with self._install_calculation(request) as undo:`. Register the actions
+that restore the previous results with `undo.callback()`. The context
+manager publishes the results before it sends notifications. See
+{class}`MeshTool <erlab.interactive._mesh.MeshTool>` for a synchronous run.
+
+Return the execution settings from `_accepted_result_settings()`. The graph
+keeps the arrays as checkpoints if it cannot reproduce them from operations.
 
 Workspaces store accepted results in the graph. Standalone files embed
 the arrays. Both paths supply the same keys to `_restore_persistence_data_items()`.
@@ -381,9 +393,10 @@ mask. Reusing a result key there causes an error.
 ### Opening a view of a result
 
 When several outputs select part of one array, return a `_ToolPreview`
-from `_graph_preview()`. Include the original input, accepted array, input
-bindings, operations and settings of the run. Return `None` before the first
-calculation or after discarding the result. Set `retain=True`
+from `_graph_preview()`. Include the accepted array, operations, execution
+settings and any fit report. The graph takes the input bindings from the
+request. Return `None` before the first calculation or after discarding
+the result. Set `retain=True`
 to keep the result after the editor closes. Leave `result_key` unset on
 the views. For example, {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>`
 keeps one table of fit parameters. Its `_graph_output_step()` selects a

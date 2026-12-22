@@ -112,6 +112,10 @@ ftool fits along the horizontal axis. For an energy–momentum cut, use
    or {guilabel}`Fit ⤓` for the lower bound. Return to your starting
    curve to fit in the other direction.
 
+If you save a Manager workspace during a fit, it keeps the results from
+before you started that run. Save again after ftool finishes the selected
+curves to keep the new results.
+
 If a fitted parameter jumps, select that curve and compare the fit with
 its neighbors. In a fit with several peaks, two peaks can exchange labels.
 
