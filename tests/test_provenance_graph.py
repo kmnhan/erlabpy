@@ -5380,6 +5380,58 @@ def test_tool_output_reapplies_accepted_inputs_without_refresh():
     assert not graph.is_stale("result")
 
 
+def _reference_with_target(graph):
+    reference = graph.add_source("raw", xr.DataArray([1.0]))
+    sample = graph.add_source("sample", xr.DataArray([2.0]))
+    graph.clear_tool_preview(
+        "editor",
+        tracked_inputs=(
+            ToolInput(
+                "sample", Follow("sample"), sample, views=(("corrected", "target"),)
+            ),
+            ToolInput("scan", Follow("raw"), reference, primary=True),
+        ),
+    )
+    return graph.tool_request("editor", refresh=True)
+
+
+def test_request_reads_only_calculation_operands(graph):
+    request = _reference_with_target(graph)
+    assert graph.request_data(request).keys() == {"scan"}
+    assert graph.current_revision("editor") == graph.current_revision("raw")
+
+
+def test_followed_target_outlives_window_without_an_open_view(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._duplicate import EntryBranch
+
+    request = _reference_with_target(graph)
+    graph.adopt_checkpoint("sample", "new-sample", xr.DataArray([3.0]))
+    assert not graph.is_stale("editor")
+    assert graph.followers("sample") == ()
+    assert graph.followed_entries("editor") == {"raw"}
+    graph.remove_entry("sample")
+    assert graph.request_current(request)
+    assert graph.tool_target("editor", "sample").revision_id == "new-sample"
+
+    restored = ProvenanceGraph()
+    GraphDocument.capture(graph).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    EntryBranch(restored, {"editor": "duplicate"}).attach({})
+    restored.remove_entry("editor")
+    target = restored.tool_target("duplicate", "sample")
+    assert target.revision_id == "new-sample"
+    assert restored.read_operand(target).item() == 3.0
+    restored.remove_entry("duplicate")
+    assert not restored.has_source(target.node_uid)
+
+
 def test_tool_result_and_changed_targets_publish_together():
     from erlab._provenance._operations import ConcatOperation, FillNaOperation
     from erlab._provenance._settings import ExecutionSettings

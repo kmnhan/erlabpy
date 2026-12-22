@@ -2172,9 +2172,11 @@ def test_refresh_nested_fit_from_graph(calculation, qtbot, tmp_path, monkeypatch
 
 
 @pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
-@pytest.mark.parametrize("follow", [True, False])
+@pytest.mark.parametrize(
+    ("follow", "close_first"), [(False, False), (True, False), (True, True)]
+)
 def test_gold_correction_owns_the_sample_binding(
-    manager_context, qtbot, monkeypatch, tmp_path, gold, follow
+    manager_context, qtbot, monkeypatch, tmp_path, gold, follow, close_first
 ):
     reference = gold.rename("reference")
     sample = (reference.isel(alpha=slice(None, None, 2)) * 2).T.rename("sample")
@@ -2202,13 +2204,14 @@ def test_gold_correction_owns_the_sample_binding(
         )
         _fit_reference(tool, qtbot)
         tool.open_edge_itool()
-        tool.open_itool()
-        edge, corrected = manager._child_node(editor)._childtool_indices
+        (edge,) = manager._child_node(editor)._childtool_indices
         tool.refit_on_source_update_check.setChecked(True)
         graph = manager._operations.graph
         fit = graph.current_revision(editor)
         edge_revision = graph.current_revision(edge)
         expected = tool.corrected.copy(deep=True)
+        if not close_first:
+            tool.open_itool()
         target = manager._node_for_target(1)
         original = target.revision_id_for_role("displayed")
         target.slicer_area.replace_source_data(sample * 3)
@@ -2216,9 +2219,14 @@ def test_gold_correction_owns_the_sample_binding(
         controller._drain_workspace_deferred_events()
         assert not graph.is_stale(editor)
         assert not graph.is_stale(edge)
-        assert graph.is_stale(corrected) == follow
         new_sample = target.revision_id_for_role("displayed")
         assert new_sample != original
+        if close_first:
+            manager.remove_imagetool(1)
+            xr.testing.assert_allclose(tool.corrected, expected * 3)
+            tool.open_itool()
+        _, corrected = manager._child_node(editor)._childtool_indices
+        assert graph.is_stale(corrected) == (follow and not close_first)
         original_fit = GoldTool.perform_edge_fit
         monkeypatch.setattr(
             GoldTool, "perform_edge_fit", lambda self: pytest.fail("Unexpected refit")

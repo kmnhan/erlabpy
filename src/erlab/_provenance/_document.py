@@ -1139,6 +1139,7 @@ class GraphDocument(_Record):
             ):
                 raise ValueError("Tool claims to use the current inputs")
         for uid, parents in sources.items():
+            update.include_targets(staged._entries[uid], parents)
             for source, roles in parents.items():
                 staged._followers.setdefault(source, {})[uid] = roles
         for uid in staged._closed.keys() & staged._followers.keys():

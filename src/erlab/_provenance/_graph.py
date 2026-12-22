@@ -1022,10 +1022,23 @@ class _Publication:
             old = self.graph._entries.get(key)
             self.index_sources(key, old, sources)
 
+    @staticmethod
+    def include_targets(
+        entry: ImageToolEntry | None, sources: dict[str, set[str]]
+    ) -> None:
+        # A followed correction target keeps its closed window alive. Only a
+        # view that actually uses it subscribes to changes in a data role.
+        if entry is not None:
+            for item in entry.tracked_inputs:
+                if item.target and isinstance(item.source, Follow):
+                    sources.setdefault(item.source.entry_id, set())
+
     def index_sources(
         self, uid: str, old: ImageToolEntry | None, sources: dict[str, set[str]]
     ) -> None:
         previous = {} if old is None else self.graph._entry_sources(old)
+        self.include_targets(old, previous)
+        self.include_targets(self.entries.get(uid), sources)
         for source in previous.keys() | sources.keys():
             if previous.get(source) != sources.get(source):
                 self.edges.setdefault(source, {})[uid] = sources.get(source)
@@ -1056,7 +1069,11 @@ class _Publication:
                 )
             )
             for uid, roles in self.graph._followers.get(source, {}).items():
-                if uid in self.fresh or (display and "displayed" not in roles):
+                if (
+                    not roles
+                    or uid in self.fresh
+                    or (display and "displayed" not in roles)
+                ):
                     continue
                 if self.graph._entries[uid].auto:
                     self.auto.add(uid)
@@ -1090,7 +1107,7 @@ class _Publication:
             self.fresh.add(uid)
             self.notify.append(uid)
             # A join is reconsidered when its last blocked input becomes current.
-            self.recheck.update(graph._followers.get(uid, ()))
+            self.recheck.update(graph.followers(uid))
 
     @contextmanager
     def review_history(self) -> Iterator[None]:
@@ -1128,7 +1145,7 @@ class _Publication:
                     self.entries.get(uid, current).source_revision_id
                     == current.source_revision_id
                 ):
-                    self.recheck.update(graph._followers.get(uid, ()))
+                    self.recheck.update(graph.followers(uid))
         graph._revisions.update(self.revisions)
         for key, visible in self.visible.items():
             graph._register_visible(key, visible)
@@ -1414,7 +1431,7 @@ class ProvenanceGraph:
         return () if entry is None else copy.deepcopy(entry.tracked_inputs)
 
     def has_followers(self, entry_id: str) -> bool:
-        return bool(self._followers.get(entry_id))
+        return any(self._followers.get(entry_id, {}).values())
 
     def has_recipe(self, entry_id: str) -> bool:
         entry = self._entries.get(entry_id)
@@ -1556,7 +1573,9 @@ class ProvenanceGraph:
 
     def followers(self, entry_id: str) -> tuple[str, ...]:
         """Return direct dependents, including those that use an earlier step."""
-        return tuple(self._followers.get(entry_id, ()))
+        return tuple(
+            uid for uid, roles in self._followers.get(entry_id, {}).items() if roles
+        )
 
     def input_bindings(
         self, entry_id: str, *, expand: bool = True
@@ -2317,11 +2336,13 @@ class ProvenanceGraph:
         update = self._tool_publication(request)
         for source_id, data in (captured_inputs or {}).items():
             self._stage_raw_input(source_id, data, update.revisions)
+        sources = self._tool_sources(tracked_inputs)
+        self._check_cycle(entry_id, sources)
         if tracked_inputs and not self.has_followers(entry_id):
             # No view needs the previous result. Hold only the current inputs.
             if current is None:
                 self._check_new_entry(entry_id)
-            raw = tracked_inputs[0].revision_id
+            raw = next(item.revision_id for item in tracked_inputs if item.primary)
             current = ImageToolEntry(
                 entry_id,
                 raw,
@@ -2339,8 +2360,6 @@ class ProvenanceGraph:
             displayed = self._displayed[current.revision_id].payload
         else:
             return
-        sources = self._tool_sources(tracked_inputs)
-        self._check_cycle(entry_id, sources)
         entry = replace(
             current,
             preview_unavailable=True,
@@ -2685,7 +2704,7 @@ class ProvenanceGraph:
         update.index_sources(entry_id, entry, {})
         followers = self._followers.get(entry_id, {})
         if entry_id in self._stale:
-            update.recheck.update(followers)
+            update.recheck.update(self.followers(entry_id))
         if followers:
             self._closed[entry_id] = {
                 "source": self._revisions[entry.source_revision_id],
@@ -4561,16 +4580,16 @@ class ProvenanceGraph:
         if len(views) != len(set(views)):
             raise ValueError("Duplicate tool output slot")
         for item in inputs:
-            source = item.dependency
-            if source is None:
-                continue
-            self._bound_revision(source)
-            sources.setdefault(source.entry_id, set()).add(source.role)
+            source = item.source
+            if isinstance(source, Follow):
+                self._bound_revision(source)
+                if not item.target:
+                    sources.setdefault(source.entry_id, set()).add(source.role)
         return sources
 
     def _resolved_target(self, item: ToolInput) -> ToolInput:
         source = item.source
-        if isinstance(source, Follow) and self.has_source(source.entry_id):
+        if isinstance(source, Follow):
             return replace(item, revision_id=self._bound_revision(source))
         return replace(item, source=Pin(item.revision_id), fixed_role=item.role)
 
@@ -4614,6 +4633,7 @@ class ProvenanceGraph:
             return {
                 item.name: self.read_operand(item, raw.get(item.revision_id))
                 for item in request.inputs
+                if not item.target
             }
 
     def request_current(self, request: ToolRequest) -> bool:
@@ -4771,7 +4791,7 @@ class ProvenanceGraph:
         visited = set(pending)
         descendants: set[str] = set()
         while pending:
-            for child in self._followers.get(pending.pop(), ()):
+            for child in self.followers(pending.pop()):
                 descendants.add(child)
                 if child not in visited:
                     visited.add(child)
@@ -4923,8 +4943,9 @@ class ProvenanceGraph:
     def _trim_closed_outputs(self, source: str) -> None:
         # A mesh window need not retain the full corrected scan. Keep the
         # source and display together for a window with a display filter.
-        needed = set().union(*self._followers[source].values())
-        if needed.intersection({"source", "displayed"}):
+        roles = self._followers[source].values()
+        needed = set().union(*roles)
+        if not all(roles) or needed.intersection({"source", "displayed"}):
             needed.update(("source", "displayed"))
         closed = self._closed[source]
         for name in closed.keys() - needed:
