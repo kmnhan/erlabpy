@@ -401,6 +401,11 @@ class ArraySlicer(QtCore.QObject):
                 - self._dimension_mapping.keys()
                 - set(xarray_obj.dims)
             )
+            # The renderer adds integer indexes to unlabelled axes. A selection
+            # of the source must preserve the original coordinates.
+            self._display_only_coords = self._display_only_dims | (
+                set(xarray_obj.dims) - xarray_obj.coords.keys()
+            )
         else:
             self._obj = xarray_obj
 
@@ -591,10 +596,8 @@ class ArraySlicer(QtCore.QObject):
         )
         if promoted_dims:
             data = data.squeeze(promoted_dims, drop=True)
-        promoted_coords = tuple(
-            dim for dim in self._display_only_dims if dim in data.coords
-        )
-        return data.drop_vars(promoted_coords) if promoted_coords else data
+        synthetic = self._display_only_coords.intersection(data.coords)
+        return data.drop_vars(synthetic) if synthetic else data
 
     @functools.cached_property
     def _physical_obj(self) -> xr.DataArray:
@@ -626,7 +629,10 @@ class ArraySlicer(QtCore.QObject):
                 start, stop = sorted((start, stop))
                 if self.incs_uniform[axis] < 0:
                     start, stop = stop, start
-            if axis in self._nonuniform_axes_set:
+            if (
+                axis in self._nonuniform_axes_set
+                or display_dim in self._display_only_coords
+            ):
                 isel_indexers[physical_dim] = self._obj.get_index(
                     display_dim
                 ).slice_indexer(start, stop, step)

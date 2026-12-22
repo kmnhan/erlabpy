@@ -2273,20 +2273,21 @@ def test_manager_dntool_image_menu_requires_energy(
         assert len(errors) == 1
         assert manager._tool_graph.root_wrappers[0]._childtool_indices == []
 
-        updated = xr.DataArray(np.ones((5, 6)), dims=("eV", "y"))
+        updated = xr.DataArray(np.arange(30.0).reshape(5, 6), dims=("eV", "y"))
         parent_tool.slicer_area.replace_source_data(updated)
         assert image.vb.getMenu(None) is menu
         assert action.isEnabled()
         action.trigger()
         parent_node = manager._tool_graph.root_wrappers[0]
         qtbot.wait_until(lambda: len(parent_node._childtool_indices) == 1)
-        assert isinstance(
-            manager.get_childtool(parent_node._childtool_indices[0]), DenoiseTool
-        )
+        tool = manager.get_childtool(parent_node._childtool_indices[0])
+        assert isinstance(tool, DenoiseTool)
+        xr.testing.assert_identical(tool.tool_data, updated.T)
 
 
+@pytest.mark.parametrize("indexed", [True, False])
 def test_manager_dntool_cropped_selection(
-    qtbot, manager_context, monkeypatch, tmp_path
+    qtbot, manager_context, monkeypatch, tmp_path, indexed
 ):
     from qtpy import QtCore, QtWidgets
 
@@ -2301,6 +2302,9 @@ def test_manager_dntool_cropped_selection(
         dims=("beta", "eV"),
         coords={"beta": np.arange(6.0), "eV": np.arange(7.0)},
     )
+    if not indexed:
+        data = data.drop_vars("beta").expand_dims("scan", axis=-1)
+        data = xr.concat([data, data * 2, data * 3], dim="scan")
     with manager_context() as manager:
         parent_tool = itool(data, manager=False, execute=False)
         manager.add_imagetool(parent_tool, show=False)
@@ -2317,6 +2321,9 @@ def test_manager_dntool_cropped_selection(
             a for a in menu.actions() if a.objectName() == "itool_dntool_action"
         )
         expected = image.current_data.T
+        if not indexed:
+            selected = data.isel(beta=slice(1, 4), eV=slice(2, 6), scan=1)
+            xr.testing.assert_identical(expected, selected.T)
         assert expected.size < data.size
         action.trigger()
         parent_node = manager._tool_graph.root_wrappers[0]
