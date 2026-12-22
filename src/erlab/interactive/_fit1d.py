@@ -5440,8 +5440,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         return self._build_script_provenance(
             Fit1DTool.COPY_PROVENANCE,
             data=None,
-            script_inputs=self._fit_script_inputs,
-            primary_input=self._primary_input,
+            primary_input=self.primary_input,
         )
 
     def _capture_figure_fit_metadata(self, result_ds: xr.Dataset) -> None:
@@ -5486,12 +5485,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         result_ds = self._unpack_figure_fit_metadata(
             typing.cast("xr.Dataset", self._last_result_ds)
         )
-        raw_provenance = result_ds.attrs.get("__figure_fit_provenance__")
         return FigureFitParameterSourceSnapshot.from_dataset(
-            result_ds,
-            provenance_spec=None
-            if raw_provenance is None
-            else json.loads(raw_provenance),
+            result_ds, provenance_spec=self._figure_fit_recipe(result_ds)
         )
 
     def _figure_fit_configuration(self) -> str:
@@ -5535,7 +5530,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             _source_alias_candidate,
         )
 
-        candidate = self._primary_input or self._data_name
+        candidate = self.primary_input or self._data_name
         name = _source_alias_candidate(self._data.rename(candidate))
         return f"{name or 'spectrum'}_fit"
 
@@ -5628,8 +5623,22 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         result_ds.attrs.update(metadata)
         return result_ds
 
-    @staticmethod
+    def _figure_fit_recipe(self, result_ds: xr.Dataset) -> dict[str, typing.Any] | None:
+        """Bind the fitted row to this branch only when exporting a figure."""
+        from erlab._provenance._model import parse_tool_provenance_spec
+
+        raw = result_ds.attrs.get("__figure_fit_provenance__")
+        if raw is None:
+            return None
+        payload = json.loads(raw)
+        if inputs := self.script_inputs:
+            spec = parse_tool_provenance_spec(payload)
+            if spec is not None and spec.kind == "script":
+                return spec.with_replay_inputs(inputs).model_dump(mode="json")
+        return payload
+
     def _figure_fit_snapshot_from_dataset(
+        self,
         result_ds: xr.Dataset,
     ) -> FigureFitSourceSnapshot:
         from erlab.interactive._figurecomposer._fit_sources import (
@@ -5638,11 +5647,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
         result_ds = Fit1DTool._unpack_figure_fit_metadata(result_ds)
 
-        raw_provenance = result_ds.attrs.get("__figure_fit_provenance__")
-        provenance = None if raw_provenance is None else json.loads(raw_provenance)
         return FigureFitSourceSnapshot.from_dataset(
-            result_ds,
-            provenance_spec=provenance,
+            result_ds, provenance_spec=self._figure_fit_recipe(result_ds)
         )
 
     @QtCore.Slot()

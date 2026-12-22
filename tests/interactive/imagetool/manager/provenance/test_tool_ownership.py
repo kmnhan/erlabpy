@@ -12,7 +12,7 @@ import xarray as xr
 
 import erlab
 from erlab._provenance import Follow
-from erlab._provenance._model import ScriptInput, selection
+from erlab._provenance._model import ScriptInput, parse_tool_provenance_spec, selection
 from erlab._provenance._operations import (
     BoxcarFilterOperation,
     IselOperation,
@@ -1755,8 +1755,19 @@ def test_duplicate_derived_fit_keeps_executable_rows(
         assert manager._operations.update(output)
 
         def check():
-            assert manager._operations.graph.has_recorded_derivation(editor)
+            graph = manager._operations.graph
+            assert graph.has_recorded_derivation(editor)
             _check_export(manager, monkeypatch, output, expected)
+            copied = manager.get_childtool(editor)
+            copied._flush_restore_work()
+            row = copied.figure_fit_source_snapshot(
+                {"dimension": "y", "index": 1, "coordinate": 2}
+            )
+            spec = parse_tool_provenance_spec(row.provenance_spec)
+            (source_input,) = spec.replay_inputs
+            (operand,) = graph.tracked_inputs(editor)
+            assert source_input.node_uid == operand.node_uid
+            assert source_input.revision_id == operand.revision_id
 
         check()
         controller = manager._workspace_controller

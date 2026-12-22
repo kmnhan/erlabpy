@@ -5057,6 +5057,21 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
 
     @property
+    def _input_owner(self) -> _ManagedCalculation | None:
+        attached = self._managed_calculation
+        if attached is not None and attached.graph.owns_inputs(attached.uid):
+            return attached
+        return None
+
+    def _use_graph_inputs(self) -> None:
+        """Release the standalone declarations once the graph owns the inputs."""
+        if self._input_owner is not None:
+            self._script_inputs = ()
+            self._primary_input = None
+            self._set_input_resolver(None)
+            self._refresh_source_status_widget()
+
+    @property
     def script_inputs(self) -> tuple[ScriptInput, ...]:
         """Return the fixed named inputs consumed by this tool."""
         attached = self._managed_calculation
@@ -5170,21 +5185,21 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @property
     def primary_input(self) -> str | None:
         """Return the input used as the primary tool data source."""
+        if (attached := self._input_owner) is not None:
+            return attached.graph.primary_input_name(attached.uid)
         return self._primary_input
 
     @property
     def source_state(self) -> typing.Literal["fresh", "stale", "unavailable"]:
         """Return whether the bound ImageTool source is fresh, stale, or unavailable."""
-        attached = self._managed_calculation
-        if attached is not None and attached.graph.owns_inputs(attached.uid):
+        if (attached := self._input_owner) is not None:
             return attached.graph.source_state(attached.uid)
         return self._source_state
 
     @property
     def source_auto_update(self) -> bool:
         """Return whether compatible source changes should be applied automatically."""
-        attached = self._managed_calculation
-        if attached is not None and attached.graph.owns_inputs(attached.uid):
+        if (attached := self._input_owner) is not None:
             return attached.graph.auto_enabled(attached.uid)
         return self._source_auto_update
 
@@ -5231,7 +5246,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             )
             if (
                 new_signature != current_signature
-                or primary_input != self._primary_input
+                or primary_input != self.primary_input
             ):
                 raise ValueError(
                     "script input names, roles, transforms, order, and primary input "
@@ -5243,8 +5258,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         elif primary_input is not None:
             raise ValueError("primary_input requires at least one script input")
 
-        attached = self._managed_calculation
-        if attached is not None and attached.graph.owns_inputs(attached.uid):
+        if (attached := self._input_owner) is not None:
             if normalized != current:
                 raise ValueError(
                     "A managed tool must accept new inputs with its result"
@@ -5486,8 +5500,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _set_source_auto_update(self, value: bool) -> None:
         """Update the auto-refresh flag and notify manager-facing UI state."""
-        attached = self._managed_calculation
-        if attached is not None and attached.graph.owns_inputs(attached.uid):
+        if (attached := self._input_owner) is not None:
             attached.graph.set_auto(attached.uid, enabled=value)
         else:
             self._source_auto_update = bool(value)
@@ -5498,8 +5511,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self, state: typing.Literal["fresh", "stale", "unavailable"]
     ) -> None:
         """Update the source state, refresh the banner, and emit info changes."""
-        attached = self._managed_calculation
-        if attached is not None and attached.graph.owns_inputs(attached.uid):
+        if self._input_owner is not None:
             self._refresh_source_status_widget()
             return
         if state != "stale":
@@ -5511,7 +5523,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _refresh_source_status_widget(self) -> None:
         """Refresh the inline banner that reports update availability."""
-        if not self._script_inputs or (
+        if self.primary_input is None or (
             self.source_state == "fresh" and not self.source_auto_update
         ):
             self._source_status_bar.hide()
@@ -5837,7 +5849,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         attrs.update(
             self._saved_script_input_attrs(self.script_inputs, self.primary_input)
         )
-        if self._script_inputs:
+        if self.primary_input is not None:
             attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] = self.source_state
             attrs[_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR] = bool(
                 self.source_auto_update
@@ -6201,12 +6213,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     @property
     def _saving_graph_inputs(self) -> bool:
-        attached = self._managed_calculation
-        return (
-            self._save_graph_results is not None
-            and attached is not None
-            and attached.graph.owns_inputs(attached.uid)
-        )
+        return self._save_graph_results is not None and self._input_owner is not None
 
     def _saved_tool_data_dataset(self) -> xr.Dataset:
         pending = self._pending_input_transaction

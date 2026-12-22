@@ -1376,6 +1376,13 @@ class ProvenanceGraph:
             entry.recipe is not None or bool(entry.tracked_inputs)
         )
 
+    def primary_input_name(self, uid: str) -> str | None:
+        """Read the primary name without copying the operand selections."""
+        return next(
+            (item.name for item in self._entries[uid].tracked_inputs if item.primary),
+            None,
+        )
+
     def tracked_inputs(self, uid: str) -> tuple[ToolInput, ...]:
         """Return just the accepted operands, including any output targets."""
         entry = self._entries.get(uid)

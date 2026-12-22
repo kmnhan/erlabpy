@@ -1325,6 +1325,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return
         self.progress.setMaximum(n_total)
         self._abort_fit_task()
+        request = self._calculation_request()
         task = EdgeFitTask(
             self.data,
             self._along_dim,
@@ -1333,8 +1334,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             x1,
             y1,
             params,
-            inputs=self.active_script_inputs,
-            request=self._calculation_request(),
+            inputs=self.active_script_inputs if request is None else (),
+            request=request,
         )
         self._fit_task = task
         task.signals.sigIterated.connect(self._fit_progress)

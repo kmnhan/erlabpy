@@ -4168,11 +4168,10 @@ class Fit2DTool(Fit1DTool):
         selection = erlab.interactive.utils.format_kwargs(
             {self._y_dim_name: self._current_idx}
         )
-        primary = f"{self._primary_input or self._data_name_full}.isel({selection})"
+        primary = f"{self.primary_input or self._data_name_full}.isel({selection})"
         provenance = self._build_script_provenance(
             Fit1DTool.COPY_PROVENANCE,
             data=None,
-            script_inputs=self._fit_script_inputs,
             primary_input=primary,
         )
         if provenance is None:
@@ -4186,7 +4185,7 @@ class Fit2DTool(Fit1DTool):
             code = code.replace(
                 f"({self._uncertainty_name}).broadcast_like(input_data)",
                 f"({self._uncertainty_name}).broadcast_like("
-                f"{self._primary_input or self._data_name_full}).isel({selection})",
+                f"{self.primary_input or self._data_name_full}).isel({selection})",
             )
         if (
             self._direct_weights_full is not None
@@ -4225,7 +4224,7 @@ class Fit2DTool(Fit1DTool):
         )
 
         name = _source_alias_candidate(
-            self._data_full.rename(self._primary_input or self._data_name_full)
+            self._data_full.rename(self.primary_input or self._data_name_full)
         )
         return f"{name or 'spectra'}_parameters"
 
@@ -4308,7 +4307,7 @@ class Fit2DTool(Fit1DTool):
         )
 
         name = _source_alias_candidate(
-            self._data.rename(self._primary_input or self._data_name_full)
+            self._data.rename(self.primary_input or self._data_name_full)
         )
         return f"{name or 'spectrum'}_fit_{self._current_idx}"
 

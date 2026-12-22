@@ -303,8 +303,10 @@ class _ManagedOperations:
             node.bind_graph_source(self.graph.source_revision(uid))
             node.bind_displayed_revision(self.graph.current_revision(uid))
             self._tokens[uid] = node.snapshot_token
-        elif (tool := node.tool_window) is not None and tool.isVisible():
-            tool._flush_restore_work(run_on_show_only=True)
+        elif (tool := node.tool_window) is not None:
+            tool._use_graph_inputs()
+            if tool.isVisible():
+                tool._flush_restore_work(run_on_show_only=True)
 
     def observe_source(
         self, node: _ManagedWindowNode, *, capture_delayed: bool = False
@@ -387,18 +389,15 @@ class _ManagedOperations:
 
     def attach_tool(self, node: _ManagedWindowNode) -> None:
         """Adopt a standalone or released editor once, after binding its inputs."""
-        if (
-            node.uid not in self.graph
-            and node.uid not in self._installing
-            and (tool := node.tool_window) is not None
-            and tool._uses_graph()
-        ):
+        tool = node.tool_window
+        if tool is None or not tool._uses_graph() or node.uid in self._installing:
+            return
+        if node.uid not in self.graph:
             auto = tool.source_auto_update
             self.accept_tool_result(node, tool._graph_preview())
             if self.graph.owns_inputs(node.uid) and auto:
                 self.graph.set_auto(node.uid, enabled=True)
-            if self.graph.owns_inputs(node.uid) and self.graph.is_stale(node.uid):
-                node._set_source_state("stale")
+        tool._use_graph_inputs()
 
     @staticmethod
     def _declared_operand(
