@@ -1445,8 +1445,16 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             None if self._uncertainty is None else self._input_view(self._uncertainty)
         )
 
+    @property
+    def _weighting_input_name(self) -> str:
+        """Use the graph slot in managed code and the caller's expression elsewhere."""
+        direct = self._direct_weights_for_persistence() is not None
+        if self._input_owner is not None:
+            return "weights" if direct else "uncertainty"
+        return self._direct_weights_name if direct else self._uncertainty_name
+
     def _uncertainty_is_script_input(self) -> bool:
-        return self._uncertainty_name in self._persistence_input_item_keys()
+        return self._weighting_input_name in self._persistence_input_item_keys()
 
     def current_provenance_spec(
         self, *, flush_deferred_restore: bool = True
@@ -4604,11 +4612,23 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         ds.attrs[self._PERSISTED_FIT_CURRENT_ATTR] = bool(current)
         return ds
 
+    def _calculation_inputs(self) -> Mapping[str, xr.DataArray]:
+        # Weights supplied to ftool need a fixed operand even when only the
+        # measured spectrum has a window in the Manager.
+        if (weights := self._direct_weights_for_persistence()) is not None:
+            return {"data": self.tool_data, "weights": weights}
+        if (uncertainty := self.uncertainty) is not None:
+            return {"data": self.tool_data, "uncertainty": uncertainty}
+        return {"data": self.tool_data}
+
     def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
         items = dict(super()._persistence_data_items())
         direct_weights = self._direct_weights_for_persistence()
         if direct_weights is not None:
-            items[_PERSISTED_WEIGHTS_VAR] = direct_weights
+            key = self._persistence_input_item_keys().get(
+                "weights", _PERSISTED_WEIGHTS_VAR
+            )
+            items[key] = direct_weights
         elif (uncertainty := self.uncertainty) is not None:
             key = self._persistence_input_item_keys().get(
                 "uncertainty", _PERSISTED_UNCERTAINTY_VAR
@@ -4620,8 +4640,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
     ) -> None:
         del ds
-        if _PERSISTED_WEIGHTS_VAR in data_items:
-            self._set_direct_weights(data_items[_PERSISTED_WEIGHTS_VAR])
+        weights = data_items.get("weights", data_items.get(_PERSISTED_WEIGHTS_VAR))
+        if weights is not None:
+            self._set_direct_weights(weights)
         else:
             self._set_uncertainty(
                 data_items.get(
@@ -5225,43 +5246,26 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
         return data_name
 
-    def _copy_uncertainty_name(self, data_name: str, model_name: str) -> str:
-        """Return a generated uncertainty name that does not shadow an input."""
-        uncertainty_name = str(self._uncertainty_name)
+    def _copy_weighting_name(self, data_name: str, model_name: str) -> str:
+        """Return a generated name that does not shadow an input."""
         reserved = set(
             re.findall(
                 r"\b[A-Za-z_]\w*\b",
-                f"{data_name} {model_name} {uncertainty_name}",
+                f"{data_name} {model_name} {self._weighting_input_name}",
             )
         )
-
-        generated_name = "fit_uncertainty"
+        base = (
+            "fit_weights"
+            if self._direct_weights_for_persistence() is not None
+            else "fit_uncertainty"
+        )
+        generated_name = base
         suffix = 2
         while any(
             name == generated_name or name.startswith(f"{generated_name}_")
             for name in reserved
         ):
-            generated_name = f"fit_uncertainty_{suffix}"
-            suffix += 1
-        return generated_name
-
-    def _copy_weights_name(self, data_name: str, model_name: str) -> str:
-        """Return a generated weights name that does not shadow an input."""
-        weights_name = str(self._direct_weights_name)
-        reserved = set(
-            re.findall(
-                r"\b[A-Za-z_]\w*\b",
-                f"{data_name} {model_name} {weights_name}",
-            )
-        )
-
-        generated_name = "fit_weights"
-        suffix = 2
-        while any(
-            name == generated_name or name.startswith(f"{generated_name}_")
-            for name in reserved
-        ):
-            generated_name = f"fit_weights_{suffix}"
+            generated_name = f"{base}_{suffix}"
             suffix += 1
         return generated_name
 
@@ -5274,11 +5278,11 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     ) -> str | None:
         if self._uncertainty is None or self._direct_weights is not None:
             return None
-        uncertainty_name = self._copy_uncertainty_name(data_name, model_name)
+        uncertainty_name = self._copy_weighting_name(data_name, model_name)
         if lines is not None:
             lines.append(
                 f"{uncertainty_name} = "
-                f"({self._uncertainty_name}).broadcast_like({data_name})"
+                f"({self._weighting_input_name}).broadcast_like({data_name})"
             )
         uncertainty_name = self._copy_fit_source_name(uncertainty_name, lines=lines)
         if self._fit_normalization_factor() is not None:
@@ -5300,9 +5304,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     ) -> str | None:
         if self._direct_weights is None:
             return None
-        weights_name = self._copy_weights_name(data_name, model_name)
+        weights_name = self._copy_weighting_name(data_name, model_name)
         if lines is not None:
-            lines.append(f"{weights_name} = {self._direct_weights_name}")
+            lines.append(f"{weights_name} = {self._weighting_input_name}")
         if self._coord_name in self._direct_weights.dims:
             weights_name = self._copy_fit_source_name(weights_name, lines=lines)
         if self._fit_normalization_factor() is not None:
@@ -6236,16 +6240,24 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         data = erlab.interactive.utils.parse_data(inputs["data"])
         if data.ndim != 1:
             raise ValueError("`data` must be a 1D DataArray")
-        validated = {"data": data}
+        return self._validate_weighting(data, inputs)
+
+    def _validate_weighting(
+        self, data: xr.DataArray, inputs: Mapping[str, xr.DataArray]
+    ) -> Mapping[str, xr.DataArray]:
+        if "weights" in inputs and "uncertainty" in inputs:
+            raise ValueError("Choose either weights or uncertainty")
         if "uncertainty" in inputs:
-            uncertainty = inputs["uncertainty"]
-            _validate_uncertainty_input(data, uncertainty)
-            validated["uncertainty"] = uncertainty
-        elif self._direct_weights is not None:
-            _validate_weights_input(data, self._direct_weights)
+            _validate_uncertainty_input(data, inputs["uncertainty"])
+            return {"data": data, "uncertainty": inputs["uncertainty"]}
+        if "weights" in inputs:
+            _validate_weights_input(data, inputs["weights"])
+            return {"data": data, "weights": inputs["weights"]}
+        if (weights := self._direct_weights_for_persistence()) is not None:
+            _validate_weights_input(data, weights)
         else:
-            _validate_uncertainty_input(data, self._uncertainty)
-        return validated
+            _validate_uncertainty_input(data, self.uncertainty)
+        return {"data": data}
 
     def _cancel_background_work(self, *, timeout_ms: int) -> bool:
         if self._fit_thread is not None:
@@ -6254,7 +6266,10 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self._data = inputs["data"]
-        if "uncertainty" in inputs:
+        if "weights" in inputs:
+            self._direct_weights = inputs["weights"]
+            self._uncertainty = _uncertainty_from_weights(self._direct_weights)
+        elif "uncertainty" in inputs:
             self._uncertainty = inputs["uncertainty"]
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
@@ -6311,7 +6326,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         install(
             inputs["data"],
             inputs.get("uncertainty", self._uncertainty),
-            None if "uncertainty" in inputs else self._direct_weights,
+            None
+            if "uncertainty" in inputs
+            else inputs.get("weights", self._direct_weights),
         )
         self._set_fit_stats(None)
         self._update_fit_curve()

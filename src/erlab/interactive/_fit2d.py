@@ -3309,20 +3309,16 @@ class Fit2DTool(Fit1DTool):
         if data.ndim != 2:
             raise ValueError("`data` must be a 2D DataArray")
         self._validate_initial_params_coordinates(data)
-        validated = {"data": data}
-        if "uncertainty" in inputs:
-            uncertainty = inputs["uncertainty"]
-            _validate_uncertainty_input(data, uncertainty)
-            validated["uncertainty"] = uncertainty
-        elif self._direct_weights_full is not None:
-            _validate_weights_input(data, self._direct_weights_full)
-        else:
-            _validate_uncertainty_input(data, self._uncertainty_full)
-        return validated
+        return self._validate_weighting(data, inputs)
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self._data_full = inputs["data"]
-        if "uncertainty" in inputs:
+        if "weights" in inputs:
+            self._direct_weights_full = inputs["weights"]
+            self._uncertainty_full = _uncertainty_from_weights(
+                self._direct_weights_full
+            )
+        elif "uncertainty" in inputs:
             self._uncertainty_full = inputs["uncertainty"]
         self._load_row_inputs()
 
@@ -3332,9 +3328,10 @@ class Fit2DTool(Fit1DTool):
         status = self._saved_tool_status()
         old_geom = self.saveGeometry()
         data = self._data_with_saved_dims(inputs["data"], status.state2d)
-        explicit_uncertainty = inputs.get("uncertainty")
         direct_weights = (
-            None if explicit_uncertainty is not None else self._direct_weights_full
+            None
+            if "uncertainty" in inputs
+            else inputs.get("weights", self._direct_weights_full)
         )
         params = self._params
 
@@ -3997,11 +3994,11 @@ class Fit2DTool(Fit1DTool):
     ) -> str | None:
         if self._uncertainty_full is None or self._direct_weights_full is not None:
             return None
-        uncertainty_name = self._copy_uncertainty_name(data_name, model_name)
+        uncertainty_name = self._copy_weighting_name(data_name, model_name)
         if lines is not None:
             lines.append(
                 f"{uncertainty_name} = "
-                f"({self._uncertainty_name}).broadcast_like({data_name})"
+                f"({self._weighting_input_name}).broadcast_like({data_name})"
             )
         uncertainty_name = self._full_copy_fit_data_name(
             uncertainty_name,
@@ -4033,9 +4030,9 @@ class Fit2DTool(Fit1DTool):
     ) -> str | None:
         if self._direct_weights_full is None:
             return None
-        weights_name = self._copy_weights_name(data_name, model_name)
+        weights_name = self._copy_weighting_name(data_name, model_name)
         if lines is not None:
-            lines.append(f"{weights_name} = {self._direct_weights_name}")
+            lines.append(f"{weights_name} = {self._weighting_input_name}")
 
         fit_ranges = self._selected_fit_ranges()
         common_fit_range = (
@@ -4187,8 +4184,8 @@ class Fit2DTool(Fit1DTool):
         if self._uncertainty_full is not None and self._direct_weights_full is None:
             # Broadcast before selecting so scalar and one-dimensional errors work.
             code = code.replace(
-                f"({self._uncertainty_name}).broadcast_like(input_data)",
-                f"({self._uncertainty_name}).broadcast_like("
+                f"({self._weighting_input_name}).broadcast_like(input_data)",
+                f"({self._weighting_input_name}).broadcast_like("
                 f"{self.primary_input or self._data_name_full}).isel({selection})",
             )
         if (
@@ -4196,8 +4193,8 @@ class Fit2DTool(Fit1DTool):
             and self._y_dim_name in self._direct_weights_full.dims
         ):
             code = code.replace(
-                f"= {self._direct_weights_name}\n",
-                f"= ({self._direct_weights_name}).isel({selection})\n",
+                f"= {self._weighting_input_name}\n",
+                f"= ({self._weighting_input_name}).isel({selection})\n",
             )
         return provenance.model_copy(
             update={
@@ -4733,7 +4730,7 @@ class Fit2DTool(Fit1DTool):
             *(ReplayStep(operation=operation) for operation in operations[:-1]),
             ReplayStep(
                 operation=model_fit,
-                input_bindings={"uncertainty": self._uncertainty_name},
+                input_bindings={"uncertainty": self._weighting_input_name},
             ),
             start_label="Start from current fit-tool input data",
             active_name=assign,

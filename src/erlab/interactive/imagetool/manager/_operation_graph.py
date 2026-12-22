@@ -491,29 +491,38 @@ class _ManagedOperations:
         for view in tool._image_output_definitions():
             for slot, name in tool._graph_output_inputs(view).items():
                 views.setdefault(name, []).append((view, slot))
+        arrays = dict(tool._calculation_inputs())
+        declared = {item.name: item for item in tool.script_inputs}
+        if not declared.keys() <= arrays.keys() or not views.keys() <= arrays.keys():
+            raise ValueError("Missing calculation input")
         tracked = []
-        for item in tool.script_inputs:
-            key = item.revision_id
-            if key is None or not (
-                self.graph.has_revision(key) or self.revisions.has_data(key)
+        captured = False
+        for name, value in arrays.items():
+            item = declared.get(name)
+            primary = name == tool.primary_input
+            slots = tuple(views.get(name, ()))
+            if (
+                item is None
+                or (key := item.revision_id) is None
+                or not (self.graph.has_revision(key) or self.revisions.has_data(key))
             ):
-                # A released standalone tool may only have the selected
-                # array. Keep the value it actually used as a fixed operand.
-                slot = tool._persistence_input_item_keys()[item.name]
-                value = tool._persistence_data_items()[slot]
+                # Constructor arguments without windows and released tools
+                # with only the selected array both need a fixed operand.
                 key = self.revisions.add(
                     value, source_owner_uid=node.uid, graph_owned=True
                 )
                 rollback.callback(self.revisions.discard_unpublished, key)
+                arrays[name] = self.revisions._captured_data(key)
+                captured = True
                 tracked.append(
                     ToolInput(
-                        item.name,
+                        name,
                         Pin(key),
                         key,
-                        primary=item.name == tool.primary_input,
-                        views=tuple(views.pop(item.name, ())),
-                        fixed_role=item.data_role,
-                        label=item.label,
+                        primary=primary,
+                        views=slots,
+                        fixed_role="displayed" if item is None else item.data_role,
+                        label=name if item is None else item.label,
                     )
                 )
                 continue
@@ -534,20 +543,10 @@ class _ManagedOperations:
                     ):
                         source = EarlierStep(key, PendingRecipe(load))
             tracked.append(
-                self._declared_operand(
-                    item,
-                    source,
-                    key,
-                    primary=item.name == tool.primary_input,
-                    views=tuple(views.pop(item.name, ())),
-                )
+                self._declared_operand(item, source, key, primary=primary, views=slots)
             )
-        for name, view_slots in views.items():
-            # A standalone editor can have a separate target with no live owner.
-            value = tool._persistence_data_items()[name]
-            key = self.revisions.add(value, source_owner_uid=node.uid, graph_owned=True)
-            rollback.callback(self.revisions.discard_unpublished, key)
-            tracked.append(ToolInput(name, Pin(key), key, views=tuple(view_slots)))
+        if captured:
+            tool._bind_calculation_inputs(arrays)
         return tuple(tracked)
 
     def accept_tool_result(
@@ -590,15 +589,10 @@ class _ManagedOperations:
             operations = preview.operations
             if operations:
                 slots = operations[-1].input_slots()
-                if len(slots) + 1 != sum(not item.target for item in tracked):
-                    # The editor has a completed fit but no recorded weights.
-                    # An incomplete recipe must not claim it can replay the fit.
-                    operations = ()
-                else:
-                    labels = tuple(
-                        (slot, _InputLabel(item.name, item.label, None))
-                        for slot, item in tool_operands(tracked, slots).items()
-                    )
+                labels = tuple(
+                    (slot, _InputLabel(item.name, item.label, None))
+                    for slot, item in tool_operands(tracked, slots).items()
+                )
 
             def result_id(alias: str | None) -> str:
                 # The host keeps names for display. The graph owns the numbers.
@@ -613,7 +607,7 @@ class _ManagedOperations:
 
             key = result_id(preview.output_alias)
             for name, (array, step, alias) in preview.outputs.items():
-                outputs[name] = (result_id(alias), array, step if operations else None)
+                outputs[name] = (result_id(alias), array, step)
             self.graph.adopt_tool_preview(
                 node.uid,
                 operations=operations,

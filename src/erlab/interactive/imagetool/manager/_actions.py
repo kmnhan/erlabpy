@@ -1718,12 +1718,16 @@ class _ActionsController:
             bound_inputs.append(bound_input)
         if tool._uses_graph():
             self._manager._operations.bind_tool_inputs(tool, bound_inputs)
-        source_state = _combine_source_states(
-            (
-                tool.source_state,
-                *(node.source_state for node in input_nodes.values()),
+            # The graph checks just the dependencies used by this calculation.
+            # Do not turn a stale parent into a persistent editor invalidation.
+            source_state: _ManagedWindowNode._source_state_type = "fresh"
+        else:
+            source_state = _combine_source_states(
+                (
+                    tool.source_state,
+                    *(node.source_state for node in input_nodes.values()),
+                )
             )
-        )
         tool.set_script_inputs(
             tuple(bound_inputs),
             primary_input=primary_input,

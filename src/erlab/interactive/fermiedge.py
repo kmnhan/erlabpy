@@ -1106,6 +1106,11 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return
         self._flush_restore_work(skip=(self._PERSISTED_FIT_SNAPSHOT_KEY,))
 
+    def _calculation_inputs(self) -> Mapping[str, xr.DataArray]:
+        if self._data_corr is None:
+            return {"data": self.tool_data}
+        return {"data": self.tool_data, "data_corr": self._data_corr}
+
     def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
         items = super()._persistence_data_items()
         if self._data_corr is None:

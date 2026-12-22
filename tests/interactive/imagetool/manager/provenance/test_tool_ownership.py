@@ -15,6 +15,7 @@ from erlab._provenance import Follow
 from erlab._provenance._model import ScriptInput, parse_tool_provenance_spec, selection
 from erlab._provenance._operations import (
     BoxcarFilterOperation,
+    ConcatOperation,
     ExtensionRoutineOperation,
     IselOperation,
     RenameOperation,
@@ -438,6 +439,22 @@ def test_managed_preview_cannot_be_submitted_without_a_request(calculation):
     preview = node.tool_window._graph_preview()
     with pytest.raises(ValueError, match="graph request"):
         manager._operations.accept_tool_result(node, preview)
+
+
+@pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
+def test_publication_rejects_a_result_that_needs_an_unrequested_operand(calculation):
+    manager, editor, _ = calculation
+    graph = manager._operations.graph
+    node = manager._node_for_target(editor)
+    prior = graph.current_revision(editor)
+    request = graph.tool_request(editor, refresh=False)
+    preview = dataclasses.replace(
+        node.tool_window._graph_preview(),
+        operations=(ConcatOperation(dim="run", input_count=2),),
+    )
+    with pytest.raises(ValueError, match="operand"):
+        manager._operations.accept_tool_result(node, preview, request)
+    assert graph.current_revision(editor) == prior
 
 
 @pytest.mark.parametrize(
@@ -903,6 +920,123 @@ def test_reusing_the_original_buffer_cannot_change_a_calculation(
         check(uid)
         check(duplicate)
         assert not script_requests
+
+
+@pytest.mark.parametrize("follow", [True, False])
+def test_admission_uses_only_live_dependencies_for_freshness(manager_context, follow):
+    scan = xr.DataArray(
+        np.arange(30.0).reshape(5, 6) ** 2,
+        coords={"alpha": np.arange(5.0), "eV": np.arange(6.0)},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        original = manager._node_for_target(0)
+        derived = _renamed_child(manager, original.uid)
+        original.slicer_area.replace_source_data(scan * 2)
+        manager._workspace_controller._drain_workspace_deferred_events()
+        graph = manager._operations.graph
+        assert graph.is_stale(derived)
+
+        tool = DerivativeTool(manager._node_for_target(derived).current_public_data())
+        tool.set_script_inputs(
+            (ScriptInput(name="data", follow_source=follow),), primary_input="data"
+        )
+        editor = manager.add_childtool(
+            tool, script_inputs={"data": derived}, show=False
+        )
+        assert graph.is_stale(editor) == follow
+        assert graph.entry(editor).tool_invalidation is None
+
+
+@pytest.mark.parametrize("name", ["uncertainty", "weights"])
+@pytest.mark.parametrize("rows", [False, True], ids=["fit1d", "fit2d"])
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_fit_owns_weighting_without_a_second_window(
+    manager_context, tmp_path, qtbot, monkeypatch, rows, name
+):
+    x = np.linspace(-1, 1, 21)
+    scan = xr.DataArray(1 + x + 0.1 * x**2, coords={"x": x}, name="scan")
+    supplied = xr.DataArray(1.5 + x, coords={"x": x}, name="sigma")
+    expected = supplied.copy(deep=True)
+    if rows:
+        scan = xr.concat([scan, scan + 1], dim=xr.IndexVariable("y", [0, 1]))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = erlab.interactive.ftool(
+            scan,
+            model=erlab.analysis.fit.models.PolynomialModel(degree=1),
+            uncertainty=supplied if name == "uncertainty" else None,
+            uncertainty_name="sigma",
+            execute=False,
+        )
+        if name == "weights":
+            tool._set_direct_weights(supplied, weights_name="original_weights")
+        editor = add_source_childtool(manager, tool, 0, show=False)
+        supplied.values[::2] *= 10
+
+        def check():
+            graph = manager._operations.graph
+            current = manager.get_childtool(editor)
+            current._flush_restore_work()
+            value = (
+                current.uncertainty
+                if name == "uncertainty"
+                else current._direct_weights_for_persistence()
+            )
+            xr.testing.assert_identical(value, expected)
+            _, fixed = graph.tracked_inputs(editor)
+            assert fixed.name == name
+            assert fixed.node_uid is None
+            xr.testing.assert_identical(graph.read_operand(fixed), expected)
+
+        check()
+        controller = manager._workspace_controller
+        manager._node_for_target(0).slicer_area.replace_source_data(scan * 2)
+        controller._drain_workspace_deferred_events()
+        assert manager._operations.update(editor)
+        check()
+        path = tmp_path / "fit.itws"
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        check()
+
+        restored = manager.get_childtool(editor)
+        xdata = 2 * (1 + x + 0.1 * x**2)
+        weights = 1 / expected if name == "uncertainty" else expected
+        slope, intercept = np.polyfit(x, xdata, 1, w=weights.values)
+        graph = manager._operations.graph
+        if rows:
+            restored._set_current_index(0)
+            restored._run_fit_2d("up")
+            qtbot.wait_until(
+                lambda: not restored._fit_2d_sequence_active(), timeout=10000
+            )
+            key = restored._parameter_output_id(restored.Output.PARAMETER_VALUES, "c1")
+            view = restored._launch_output_imagetool(output_id=key)
+            output = manager._node_uid_from_window(view)
+            result = graph.data(graph.current_revision(output))
+            np.testing.assert_allclose(result, [slope, slope], rtol=1e-5)
+            if name == "uncertainty":
+                assert graph.has_recorded_derivation(editor)
+            _check_export(manager, monkeypatch, output, result)
+        else:
+            assert restored._run_fit()
+            qtbot.wait_until(lambda: restored._fit_thread is None, timeout=10000)
+            result = graph.data(graph.current_revision(editor))
+            np.testing.assert_allclose(result, intercept + slope * x, rtol=1e-5)
+
+        snapshot = restored.figure_fit_source_snapshot()
+        spec = parse_tool_provenance_spec(snapshot.provenance_spec)
+        scope = {
+            item.name: graph.read_operand(item) for item in graph.tracked_inputs(editor)
+        }
+        replay = _exec_generated_code(spec.operations[-1].code, scope)["result"]
+        xr.testing.assert_allclose(
+            replay.modelfit_best_fit, snapshot.native_dataset.modelfit_best_fit
+        )
 
 
 @pytest.mark.parametrize("mismatch", [True, False])
