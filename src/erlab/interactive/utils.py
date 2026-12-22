@@ -6023,19 +6023,24 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
     ) -> None:
         """Replace saved data artifacts in an already constructed tool window."""
-        if not self._script_inputs:
+        item_keys = self._persistence_input_item_keys()
+        if not item_keys:
             if self._restore_persistence_data_items(data_items, ds) is False:
                 raise NotImplementedError(
                     f"{type(self).__name__} must implement "
                     "_restore_persistence_data_items()"
                 )
             return
-        if len(self._script_inputs) == 1:
+        # Reading saved arrays never starts a new managed calculation.
+        if (
+            len(item_keys) == 1
+            or self._managed_calculation is not None
+            or (self._restoring_from_dataset and self._uses_graph())
+        ):
             self._restore_persistence_data_items(data_items, ds)
             return
 
-        primary_input = typing.cast("str", self._primary_input)
-        item_keys = self._persistence_input_item_keys()
+        primary_input = typing.cast("str", self.primary_input)
         try:
             inputs = {name: data_items[key] for name, key in item_keys.items()}
         except KeyError as exc:

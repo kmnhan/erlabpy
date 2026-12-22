@@ -1105,6 +1105,16 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return items
         return {**items, "data_corr": self.data_corr}
 
+    def _restore_persistence_data_items(
+        self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
+    ) -> None:
+        del ds
+        if "data_corr" in data_items:
+            self.data_corr = self.validate_update_inputs(
+                {"data": self.tool_data, "data_corr": data_items["data_corr"]}
+            )["data_corr"]
+            self._argnames["data_corr"] = "data_corr"
+
     def _ensure_serializable_state(self) -> None:
         if self.data_corr is not None and not any(
             item.name == "data_corr" for item in self.script_inputs
@@ -1235,10 +1245,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         if "data_corr" in inputs:
             self.data_corr = inputs["data_corr"]
             self._argnames["data_corr"] = "data_corr"
-            if self._restoring_from_dataset:
-                # The constructor already received the primary array. Replacing
-                # it here would discard the restored fit settings.
-                return True
         return self._apply_update_request(request)
 
     def validate_update_inputs(

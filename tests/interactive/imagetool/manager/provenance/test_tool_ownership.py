@@ -69,6 +69,15 @@ def test_all_builtin_calculations_have_a_workflow():
     }
 
 
+def _fit_reference(tool, qtbot):
+    tool.params_poly.widgets["Degree"].setValue(2)
+    tool.params_edge.widgets["# CPU"].setValue(1)
+    tool.params_poly.widgets["Shift coords"].setChecked(False)
+    tool.params_roi.modify_roi(x0=-13.5, x1=13.5, y0=-0.204, y1=0.276)
+    tool.perform_edge_fit()
+    qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
+
+
 @pytest.fixture(params=list(_OUTPUTS), ids=lambda cls: cls.__name__)
 def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
     cls = request.param
@@ -118,12 +127,7 @@ def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
                 assert tool._run_fit()
                 qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
         elif cls is GoldTool:
-            tool.params_poly.widgets["Degree"].setValue(2)
-            tool.params_edge.widgets["# CPU"].setValue(1)
-            tool.params_poly.widgets["Shift coords"].setChecked(False)
-            tool.params_roi.modify_roi(x0=-13.5, x1=13.5, y0=-0.204, y1=0.276)
-            tool.perform_edge_fit()
-            qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
+            _fit_reference(tool, qtbot)
         elif cls is DenoiseTool:
             from erlab.analysis.image.ml import _denoise
 
@@ -1156,6 +1160,49 @@ def test_save_as_relocates_the_graph_report(
     assert (node.tool_window is not None) == visible
 
 
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_save_as_rebinds_sample_without_replacing_fit(
+    manager_context, qtbot, monkeypatch, tmp_path, gold
+):
+    external = tmp_path / "sample.nc"
+    destination = tmp_path / "new.itws"
+    sample = (gold * 3).rename("sample")
+    sample.to_netcdf(external, engine="h5netcdf")
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        manager.add_imagetool(itool(gold, manager=False, execute=False), show=False)
+        controller.saving._save_workspace_document(tmp_path / "first.itws")
+        with xr.open_dataarray(external, engine="h5netcdf", chunks={}) as lazy:
+            manager.add_imagetool(itool(lazy, manager=False, execute=False), show=False)
+            tool = GoldTool(gold, data_corr=lazy)
+            tool.set_script_inputs(
+                (ScriptInput(name="data"), ScriptInput(name="data_corr")),
+                primary_input="data",
+            )
+            uid = manager.add_childtool(
+                tool, script_inputs={"data": 0, "data_corr": 1}, show=False
+            )
+            _fit_reference(tool, qtbot)
+            graph = manager._operations.graph
+            fit = graph.current_revision(uid)
+            expected = tool.corrected.compute()
+            errors = []
+            monkeypatch.setattr(
+                controller, "_show_workspace_post_save_binding_error", errors.append
+            )
+            monkeypatch.setattr(
+                controller, "_workspace_save_dialog", lambda **kw: destination
+            )
+            saved = _request_workspace_save_as_and_wait(qtbot, manager, native=False)
+            _wait_for_workspace_cleanup(qtbot, controller)
+            assert not errors
+            assert saved
+        external.unlink()
+        assert graph.current_revision(uid) == fit
+        xr.testing.assert_allclose(tool.data_corr.compute(), sample)
+        xr.testing.assert_allclose(tool.corrected.compute(), expected)
+
+
 @pytest.mark.parametrize("calculation", [MeshTool], indirect=True)
 @pytest.mark.parametrize("damage", ["editor", "second-result"])
 def test_recover_both_arrays_from_one_accepted_run(calculation, tmp_path, damage):
@@ -1859,12 +1906,7 @@ def test_gold_correction_owns_the_sample_binding(
             "_graph_output_inputs",
             lambda *_: pytest.fail("The graph already owns the correction target"),
         )
-        tool.params_poly.widgets["Degree"].setValue(2)
-        tool.params_edge.widgets["# CPU"].setValue(1)
-        tool.params_poly.widgets["Shift coords"].setChecked(False)
-        tool.params_roi.modify_roi(x0=-13.5, x1=13.5, y0=-0.204, y1=0.276)
-        tool.perform_edge_fit()
-        qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
+        _fit_reference(tool, qtbot)
         tool.open_edge_itool()
         tool.open_itool()
         edge, corrected = manager._child_node(editor)._childtool_indices
