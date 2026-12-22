@@ -2002,6 +2002,37 @@ class ProvenanceGraph:
             )
         return replace(item, revision_id=key)
 
+    def _tool_setup(
+        self, application: Application, inputs: Sequence[ToolInput]
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        """Check the recorded operands and return steps after the primary selection."""
+        operands = tool_operands(inputs, application.operation.input_slots())
+        setup: tuple[ToolProvenanceOperation, ...] = ()
+        for slot, key in application.inputs:
+            item = operands[slot]
+            role = application.origin(slot).role
+            steps = []
+            while key != item.revision_id:
+                previous = self._revisions[key].record.producer
+                if not isinstance(previous, Application) or len(previous.inputs) != 1:
+                    raise ValueError("The recorded tool input is unavailable")
+                steps.append(previous.operation)
+                role = previous.data_role
+                key = previous.inputs[0][1]
+            if item.role != role:
+                raise ValueError("The tool input changed roles")
+            steps.reverse()
+            count = len(item.selection)
+            if _setting_key(tuple(steps[:count])) != _setting_key(item.selection):
+                raise ValueError(
+                    "The selected input does not match the recorded tool input"
+                )
+            if slot == "data":
+                setup = tuple(steps[count:])
+            elif len(steps) != count:
+                raise ValueError("Unexpected preprocessing of an additional tool input")
+        return setup
+
     def _evaluate_tool_preview(
         self,
         entry_id: str,
@@ -2014,30 +2045,14 @@ class ProvenanceGraph:
         data = self.read_operand(item, raw[1])
         if data.chunks is not None:
             data = data.compute()
-        previous = item.revision_id
-        key = self.source_revision(entry_id)
-        applications = []
-        while key != previous:
-            applied = self.revision(key).producer
-            if not isinstance(applied, Application) or len(applied.inputs) != 1:
-                raise ValueError("The recorded tool input is unavailable")
-            applications.append(applied)
-            key = applied.inputs[0][1]
-        start = len(source.selection)
-        steps = tuple(item.operation for item in reversed(applications))
-        if len(steps) <= start or _setting_key(steps[:start]) != _setting_key(
-            source.selection
-        ):
-            raise ValueError(
-                "The selected input does not match the recorded tool input"
-            )
-        origins = applications[-1].origins
-        if source.role != (origins[0].role if origins else "displayed"):
-            raise ValueError("The tool input changed roles")
-        operation = steps[-1]
-        execution = applications[0].execution
+        application = self.tool_application(entry_id)
+        if application is None:
+            raise ValueError("The recorded tool input is unavailable")
+        steps = self._tool_setup(application, (item,))
+        operation = application.operation
+        execution = application.execution
         with execution.scope():
-            setup = operation.preview_setup(data, steps[start:-1])
+            setup = operation.preview_setup(data, copy.deepcopy(steps))
             processed = data
             for step in setup:
                 processed = step.apply(processed)

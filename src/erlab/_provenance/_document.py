@@ -1114,6 +1114,10 @@ class GraphDocument(_Record):
         }
         staged._check_cycles(sources)
         for uid, row in staged._entries.items():
+            if row.tracked_inputs and not row.preview_unavailable:
+                accepted = records[row.revision_id].record.producer
+                if isinstance(accepted, Application):
+                    staged._tool_setup(accepted, row.tracked_inputs)
             if row.tool_invalidation and not row.tracked_inputs:
                 raise ValueError("Missing invalidated tool inputs")
             if (

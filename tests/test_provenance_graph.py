@@ -692,6 +692,11 @@ def _check_graph_workflows(tmp_path):
     test_accepted_tool_uses_one_selection_for_all_results(ProvenanceGraph())
     test_tool_output_reapplies_accepted_inputs_without_refresh()
     test_tool_result_and_changed_targets_publish_together()
+    test_calculation_request_owns_report_and_rejects_superseded_inputs(
+        ProvenanceGraph()
+    )
+    test_graph_replays_a_selected_preview_without_an_editor()
+    test_refresh_waits_for_one_fit_and_resumes_only_requested_views()
     test_mixed_history_is_reviewed_and_published_by_the_graph()
     test_coordinate_selection_and_fit_storage_without_a_window()
     test_recorded_code_preserves_each_steps_settings()
@@ -1713,6 +1718,51 @@ def test_request_does_not_expose_mutable_selection_parameters(graph):
     xr.testing.assert_identical(
         graph.read_operand(graph.entry("fit").tracked_inputs[0]), raw[1:]
     )
+
+
+@pytest.mark.parametrize("change", ["selection", "role", "revision"])
+def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import IselOperation, RenameOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    raw = xr.DataArray([1.0, 2.0, 3.0], dims="x", name="scan")
+    key = graph.add_source("scan", raw)
+    other = graph.add_source("other", raw * 2)
+    selection = (IselOperation(kwargs={"x": slice(1, None)}),)
+    graph.adopt_tool_preview(
+        "editor",
+        operations=(RenameOperation(name="preview"),),
+        execution=ExecutionSettings(),
+        preview=("accepted", raw[1:].rename("preview")),
+        tracked_inputs=(
+            ToolInput("data", Follow("scan"), key, selection, primary=True),
+        ),
+        stale=False,
+    )
+    document = GraphDocument.capture(graph)
+    entry = document.entries["editor"]
+    (item,) = entry.tracked_inputs
+    if change == "selection":
+        item = item.model_copy(
+            update={"selection": (IselOperation(kwargs={"x": slice(None, -1)}),)}
+        )
+    elif change == "role":
+        item = item.model_copy(update={"binding": ("follow", "scan", "source")})
+    else:
+        item = item.model_copy(update={"binding": ("pin", other), "revision_id": other})
+    document.entries["editor"] = entry.model_copy(update={"tracked_inputs": (item,)})
+    restored = ProvenanceGraph()
+    with pytest.raises(ValueError, match="tool input"):
+        GraphDocument.model_validate_json(document.model_dump_json()).restore(
+            restored,
+            open_entries={uid: uid for uid in graph.entry_ids},
+            entry_ids={},
+            revision_ids={},
+            checkpoint_ids=graph.checkpoint_ids,
+            checkpoint=lambda _: pytest.fail("Validation should not read arrays"),
+        )
+    assert not restored.entry_ids
 
 
 def test_restore_keeps_virtual_tool_input_without_a_window_or_reader(graph):
