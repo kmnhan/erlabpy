@@ -567,11 +567,15 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
                 result = _MeshResult(
                     operation, settings, corrected, mesh, shift, corrected_fft, mask
                 )
-                self._show_result(result)
-                self.main_fft_image.setImage(original_fft)
-                self._result = result
-                self._update_output_controls()
-                self._notify_data_changed(request=request)
+                with self._install_calculation(request) as undo:
+                    if request is not None:
+                        undo.callback(self._update_output_controls)
+                        undo.callback(self._restore_initial_preview)
+                        undo.callback(setattr, self, "_result", self._result)
+                    self._show_result(result)
+                    self.main_fft_image.setImage(original_fft)
+                    self._result = result
+                    self._update_output_controls()
             finally:
                 self._abort_calculation(request)
 

@@ -495,7 +495,7 @@ class _ManagedOperations:
         labels: _InputLabels = ()
         with ExitStack() as rollback:
             if request is None and self.graph.owns_inputs(node.uid):
-                request = self.graph.tool_request(node.uid, refresh=False)
+                raise ValueError("A managed calculation needs a graph request")
             tracked = (
                 self._attach_tool_inputs(node, tool, rollback)
                 if request is None

@@ -894,7 +894,6 @@ def test_goldtool_named_target_uses_the_accepted_model(qtbot, gold, spline) -> N
     win.post_fit(center, xr.full_like(center, 0.001))
     preview = win._graph_preview()
     assert preview is not None
-    assert preview.inputs == {"data": inputs[0]}
     assert win._graph_output_inputs(win.Output.EDGE) == {"target": "data"}
     assert win._graph_output_inputs(win.Output.CORRECTED) == {"target": "data_corr"}
     (edge,) = win._graph_output_operations(win.Output.EDGE)
@@ -915,6 +914,7 @@ def test_goldtool_named_target_uses_the_accepted_model(qtbot, gold, spline) -> N
     restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
     qtbot.addWidget(restored)
     assert isinstance(restored, GoldTool)
+    assert restored.script_inputs == inputs
     xr.testing.assert_identical(restored.data_corr, target)
     xr.testing.assert_identical(restored.corrected, expected)
     assert restored._graph_preview().operations == preview.operations
@@ -2062,6 +2062,29 @@ def test_restool_apply_inputs_returns_false_if_fit_thread_stays_alive(qtbot) -> 
     win._fit_thread = None
 
 
+class _FinishedResolutionThread:
+    request = None
+
+    def __init__(self) -> None:
+        self.cancel_called = False
+        self.interrupted = False
+        self.wait_args: tuple[object, ...] | None = None
+        self.deleted = False
+
+    def cancel(self) -> None:
+        self.cancel_called = True
+
+    def requestInterruption(self) -> None:
+        self.interrupted = True
+
+    def wait(self, *args) -> bool:
+        self.wait_args = args
+        return True
+
+    def deleteLater(self) -> None:
+        self.deleted = True
+
+
 def test_restool_apply_inputs_auto_refit_after_waiting_cancelled_thread(
     qtbot, monkeypatch
 ) -> None:
@@ -2071,27 +2094,7 @@ def test_restool_apply_inputs_auto_refit_after_waiting_cancelled_thread(
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _FinishedThread:
-        def __init__(self) -> None:
-            self.cancel_called = False
-            self.interrupted = False
-            self.wait_timeout_ms: int | None = None
-            self.deleted = False
-
-        def cancel(self) -> None:
-            self.cancel_called = True
-
-        def requestInterruption(self) -> None:
-            self.interrupted = True
-
-        def wait(self, timeout_ms: int) -> bool:
-            self.wait_timeout_ms = timeout_ms
-            return True
-
-        def deleteLater(self) -> None:
-            self.deleted = True
-
-    old_thread = _FinishedThread()
+    old_thread = _FinishedResolutionThread()
     win._fit_thread = old_thread  # type: ignore[assignment]
     win._result_ds = erlab.analysis.gold.quick_fit(win.averaged_edc, plot=False)
     win.refit_on_source_update_check.setChecked(True)
@@ -2114,7 +2117,7 @@ def test_restool_apply_inputs_auto_refit_after_waiting_cancelled_thread(
     assert started == [True]
     assert old_thread.cancel_called
     assert old_thread.interrupted
-    assert old_thread.wait_timeout_ms == win.BACKGROUND_TASK_TIMEOUT_MS
+    assert old_thread.wait_args == (win.BACKGROUND_TASK_TIMEOUT_MS,)
     assert old_thread.deleted is True
 
 
@@ -2125,21 +2128,8 @@ def test_restool_queue_fit_action_ignores_stale_thread(qtbot) -> None:
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _ThreadPlaceholder:
-        def cancel(self) -> None:
-            return
-
-        def requestInterruption(self) -> None:
-            return
-
-        def wait(self, timeout_ms: int) -> bool:
-            return True
-
-        def deleteLater(self) -> None:
-            return
-
-    stale_thread = _ThreadPlaceholder()
-    current_thread = _ThreadPlaceholder()
+    stale_thread = _FinishedResolutionThread()
+    current_thread = _FinishedResolutionThread()
     win._fit_thread = typing.cast("typing.Any", current_thread)
 
     called: list[str] = []
@@ -2441,30 +2431,7 @@ def test_restool_cancel_fit_waits_without_timeout(qtbot) -> None:
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _DummyThread:
-        def __init__(self) -> None:
-            self.cancel_called = False
-            self.interrupted = False
-            self.wait_args: tuple[object, ...] | None = None
-            self.deleted = False
-
-        def cancel(self) -> None:
-            self.cancel_called = True
-
-        def isRunning(self) -> bool:
-            return True
-
-        def requestInterruption(self) -> None:
-            self.interrupted = True
-
-        def wait(self, *args) -> bool:
-            self.wait_args = args
-            return True
-
-        def deleteLater(self) -> None:
-            self.deleted = True
-
-    dummy_thread = _DummyThread()
+    dummy_thread = _FinishedResolutionThread()
     win._fit_thread = dummy_thread  # type: ignore[assignment]
 
     assert win._cancel_fit(wait=True, timeout_ms=None)
@@ -2551,19 +2518,6 @@ def test_restool_do_fit_queues_when_thread_object_exists(qtbot, monkeypatch) -> 
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _ThreadPlaceholder:
-        def cancel(self) -> None:
-            return
-
-        def requestInterruption(self) -> None:
-            return
-
-        def wait(self, timeout_ms: int) -> bool:
-            return True
-
-        def deleteLater(self) -> None:
-            return
-
     called: list[bool] = []
 
     def _start_fit_worker() -> bool:
@@ -2571,7 +2525,7 @@ def test_restool_do_fit_queues_when_thread_object_exists(qtbot, monkeypatch) -> 
         return True
 
     monkeypatch.setattr(win, "_start_fit_worker", _start_fit_worker)
-    win._fit_thread = _ThreadPlaceholder()  # type: ignore[assignment]
+    win._fit_thread = _FinishedResolutionThread()  # type: ignore[assignment]
     win._fit_queued = False
 
     win.do_fit()
@@ -2603,20 +2557,7 @@ def test_restool_queue_fit_action_drops_while_closing(qtbot) -> None:
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _ThreadPlaceholder:
-        def cancel(self) -> None:
-            return
-
-        def requestInterruption(self) -> None:
-            return
-
-        def wait(self, timeout_ms: int) -> bool:
-            return True
-
-        def deleteLater(self) -> None:
-            return
-
-    thread = _ThreadPlaceholder()
+    thread = _FinishedResolutionThread()
     called = {"value": False}
     win._fit_thread = thread  # type: ignore[assignment]
     win._fit_closing = True
@@ -2654,14 +2595,7 @@ def test_restool_finalize_fit_thread_drops_actions_while_closing(
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _ThreadPlaceholder:
-        def __init__(self) -> None:
-            self.deleted = False
-
-        def deleteLater(self) -> None:
-            self.deleted = True
-
-    thread = _ThreadPlaceholder()
+    thread = _FinishedResolutionThread()
     called: list[str] = []
     win._fit_thread = thread  # type: ignore[assignment]
     win._pending_fit_action = lambda: called.append("action")
@@ -2691,14 +2625,7 @@ def test_restool_stale_fit_terminal_aborts_deferred_source_refresh(
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _ThreadPlaceholder:
-        def __init__(self) -> None:
-            self.deleted = False
-
-        def deleteLater(self) -> None:
-            self.deleted = True
-
-    thread = _ThreadPlaceholder()
+    thread = _FinishedResolutionThread()
     win._fit_thread = thread  # type: ignore[assignment]
     win._fit_signature_current = ("current",)
     win._source_refresh_deferred = True
@@ -2732,14 +2659,7 @@ def test_restool_fit_action_exception_aborts_deferred_source_refresh(
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _ThreadPlaceholder:
-        def __init__(self) -> None:
-            self.deleted = False
-
-        def deleteLater(self) -> None:
-            self.deleted = True
-
-    thread = _ThreadPlaceholder()
+    thread = _FinishedResolutionThread()
     win._fit_thread = thread  # type: ignore[assignment]
     win._fit_signature_displayed = ("stale",)
     win._result_ds = xr.Dataset()
@@ -2776,14 +2696,7 @@ def test_restool_deferred_source_refresh_follows_queued_restart(
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _ThreadPlaceholder:
-        def __init__(self) -> None:
-            self.deleted = False
-
-        def deleteLater(self) -> None:
-            self.deleted = True
-
-    thread = _ThreadPlaceholder()
+    thread = _FinishedResolutionThread()
     win._fit_thread = thread  # type: ignore[assignment]
     win._fit_queued = True
     win._source_refresh_deferred = True
@@ -2817,20 +2730,7 @@ def test_restool_start_fit_worker_returns_false_when_thread_exists(qtbot) -> Non
     win = restool(gold, execute=False)
     qtbot.addWidget(win)
 
-    class _ThreadPlaceholder:
-        def cancel(self) -> None:
-            return
-
-        def requestInterruption(self) -> None:
-            return
-
-        def wait(self, timeout_ms: int) -> bool:
-            return True
-
-        def deleteLater(self) -> None:
-            return
-
-    win._fit_thread = _ThreadPlaceholder()  # type: ignore[assignment]
+    win._fit_thread = _FinishedResolutionThread()  # type: ignore[assignment]
     assert not win._start_fit_worker()
     win._fit_thread = None
 
@@ -2849,33 +2749,21 @@ def test_restool_start_fit_worker_handles_thread_start(
         def connect(self, *_args, **_kwargs) -> None:
             return
 
-    class _DummyThread:
+    class _DummyThread(_FinishedResolutionThread):
         def __init__(self, *_args, **_kwargs) -> None:
+            super().__init__()
             self.finished = _DummySignal()
             self.sigFinished = _DummySignal()
             self.sigTimedOut = _DummySignal()
             self.sigErrored = _DummySignal()
             self.sigCancelled = _DummySignal()
             self.started = False
-            self.deleted = False
             created.append(self)
-
-        def cancel(self) -> None:
-            return
-
-        def requestInterruption(self) -> None:
-            return
-
-        def wait(self, timeout_ms: int) -> bool:
-            return True
 
         def start(self) -> None:
             if start_fails:
                 raise RuntimeError("start failed")
             self.started = True
-
-        def deleteLater(self) -> None:
-            self.deleted = True
 
     created: list[_DummyThread] = []
     monkeypatch.setattr("erlab.interactive.fermiedge.ResolutionFitThread", _DummyThread)

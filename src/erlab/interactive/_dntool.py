@@ -640,21 +640,40 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
                 else RuntimeError("Denoising returned no result")
             )
             return
-        if task.update_input:
-            self._set_input_data(task.data)
-        self._applied = task.parameters
-        self._result_settings = task.settings
-        self._show_result(result, notify=False)
+        try:
+            with self._install_calculation(task.request) as undo:
+                if task.request is not None:
+                    previous = (
+                        self._data,
+                        self._applied,
+                        self._result_settings,
+                        self._result,
+                    )
+
+                    def restore() -> None:
+                        data, self._applied, self._result_settings, result = previous
+                        if task.update_input:
+                            self._set_input_data(data)
+                        if result is None:
+                            self._clear_result(notify=False)
+                        else:
+                            self._show_result(result, notify=False)
+
+                    undo.callback(restore)
+                if task.update_input:
+                    self._set_input_data(task.data)
+                self._applied = task.parameters
+                self._result_settings = task.settings
+                self._show_result(result, notify=False)
+        except Exception as exc:
+            self._show_denoise_error(exc)
+            return
         if task.update_input:
             self._reset_history_stack()
         elif task.restore_history:
             self._replace_last_state()
         else:
             self._write_state()
-        if deferred_refresh:
-            self.finalize_source_refresh()
-        else:
-            self._notify_data_changed(request=task.request)
 
     def _restore_persistence_data_items(
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset

@@ -4807,8 +4807,41 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         # A listener may save or edit the tool from either public signal.
         # Supply this run to the graph before notifying those listeners.
         if self._managed_calculation is not None:
-            self._managed_calculation.publish(self._graph_preview(), request)
+            # Synchronous edits (for example a fit range change) also need
+            # a request before constructing their result.
+            if request is None:
+                request = self._calculation_request()
+            try:
+                self._managed_calculation.publish(self._graph_preview(), request)
+            except Exception:
+                self._abort_calculation(request)
+                raise
         self.sigDataChanged.emit()
+
+    @contextlib.contextmanager
+    def _install_calculation(
+        self, request: ToolRequest | None
+    ) -> Iterator[contextlib.ExitStack]:
+        """Keep editor changes reversible until the graph accepts this run."""
+        try:
+            with contextlib.ExitStack() as undo:
+                with (
+                    QtCore.QSignalBlocker(self)
+                    if request is not None
+                    else contextlib.nullcontext()
+                ):
+                    yield undo
+                if self._source_refresh_deferred:
+                    self.finalize_source_refresh()
+                else:
+                    self._notify_data_changed(request=request)
+                undo.pop_all()
+        except Exception:
+            if self._source_refresh_deferred:
+                self.abort_source_refresh()
+            else:
+                self._abort_calculation(request)
+            raise
 
     @typing.final
     def _notify_data_changed(self, *, request: ToolRequest | None = None) -> None:

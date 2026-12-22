@@ -4388,30 +4388,51 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     def _set_fit_ds(
         self, result_ds: xr.Dataset, t0: float, *, request: ToolRequest | None = None
     ) -> lmfit.Parameters:
-        self._invalidate_fit_result_payload()
-        self._last_result_ds = result_ds.copy()
-        selection = self.figure_fit_selection()
-        self._figure_fit_restored_indices.discard(
-            0 if selection is None else selection["index"]
-        )
-        result = self._last_result_ds.modelfit_results.compute().item()
-        self._replace_current_params(result.params.copy())
-        self._capture_figure_fit_metadata(self._last_result_ds)
-        self.param_model.set_params(
-            self._params, self._params_from_coord, emit_changed=False
-        )
-        self._update_fit_curve()
-        self._refresh_slider_from_model()
-        elapsed = time.perf_counter() - t0
-        self._set_fit_stats(result, elapsed=elapsed, emit_info=False)
-        self._sync_fit_result_state(notify=False)
-        if self._serialized_fit_result_blob is None:
-            self._cache_fit_result_payload()
-        self._mark_fit_fresh(emit_info=False)
-        if self._source_refresh_deferred:
-            self.finalize_source_refresh()
-        else:
-            self._notify_data_changed(request=request)
+        with self._install_calculation(request) as undo:
+            if request is not None and not request.refresh:
+                previous = self._last_result_ds
+                params = self._params
+                restored = self._figure_fit_restored_indices.copy()
+                blob = self._serialized_fit_result_blob
+                fresh = self._fit_is_current
+
+                def restore() -> None:
+                    self._last_result_ds = previous
+                    self._figure_fit_restored_indices = restored
+                    self._serialized_fit_result_blob = blob
+                    self._replace_current_params(params)
+                    self.param_model.set_params(
+                        params, self._params_from_coord, emit_changed=False
+                    )
+                    self._update_fit_curve()
+                    self._refresh_slider_from_model()
+                    self._sync_fit_result_state(notify=False)
+                    if fresh:
+                        self._mark_fit_fresh(emit_info=False)
+                    else:
+                        self._mark_fit_stale(emit_info=False)
+
+                undo.callback(restore)
+            self._invalidate_fit_result_payload()
+            self._last_result_ds = result_ds.copy()
+            selection = self.figure_fit_selection()
+            self._figure_fit_restored_indices.discard(
+                0 if selection is None else selection["index"]
+            )
+            result = self._last_result_ds.modelfit_results.compute().item()
+            self._replace_current_params(result.params.copy())
+            self._capture_figure_fit_metadata(self._last_result_ds)
+            self.param_model.set_params(
+                self._params, self._params_from_coord, emit_changed=False
+            )
+            self._update_fit_curve()
+            self._refresh_slider_from_model()
+            elapsed = time.perf_counter() - t0
+            self._set_fit_stats(result, elapsed=elapsed, emit_info=False)
+            self._sync_fit_result_state(notify=False)
+            if self._serialized_fit_result_blob is None:
+                self._cache_fit_result_payload()
+            self._mark_fit_fresh(emit_info=False)
         self.sigFitFinished.emit(self._params.copy())
 
         viewport = self.param_view.viewport()

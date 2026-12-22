@@ -336,6 +336,91 @@ def test_edit_is_visible_to_listeners_before_the_next_event(calculation):
     )
 
 
+@pytest.mark.parametrize("calculation", [DerivativeTool], indirect=True)
+def test_managed_preview_cannot_be_submitted_without_a_request(calculation):
+    manager, editor, _ = calculation
+    node = manager._node_for_target(editor)
+    preview = node.tool_window._graph_preview()
+    with pytest.raises(ValueError, match="graph request"):
+        manager._operations.accept_tool_result(node, preview)
+
+
+@pytest.mark.parametrize(
+    "calculation",
+    [Fit2DTool, GoldTool, MeshTool, DenoiseTool, DerivativeTool],
+    indirect=True,
+)
+def test_editor_keeps_last_result_on_rejected_publication(
+    calculation, monkeypatch, qtbot
+):
+    from qtpy import QtCore
+
+    from erlab.interactive._dntool import _denoise_coordinator
+
+    manager, editor, results = calculation
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    original = graph.entry(editor)
+    previous = tool._graph_preview()
+    report = graph.tool_report(editor)
+    submitted = []
+    changed = []
+    tool.sigDataChanged.connect(lambda: changed.append(graph.current_revision(editor)))
+
+    def reject(*args, request, **kwargs):
+        submitted.append(request)
+        raise ValueError("Rejected result")
+
+    monkeypatch.setattr(graph, "adopt_tool_preview", reject)
+    messages = []
+
+    def error(*args, **kwargs):
+        messages.append(args)
+
+    monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", error)
+    if isinstance(tool, Fit2DTool):
+        monkeypatch.setattr(tool, "_show_error", error)
+        tool.domain_min_line.setValue(-0.2)
+        assert tool._run_fit()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        assert messages
+    elif isinstance(tool, GoldTool):
+        tool.params_roi.modify_roi(x0=-10, x1=10, y0=-0.204, y1=0.276)
+        tool.perform_edge_fit()
+        qtbot.wait_until(lambda: tool._fit_task is None, timeout=20000)
+        assert messages
+    elif isinstance(tool, DenoiseTool):
+        jobs = []
+        monkeypatch.setattr(_denoise_coordinator(), "start", jobs.append)
+        monkeypatch.setattr(tool, "_show_denoise_error", error)
+        tool.denoise()
+        (job,) = jobs
+        tool._finish_denoise(job, tool.result * 2, None)
+        assert messages
+    elif isinstance(tool, MeshTool):
+        tool.order_spin.setValue(2)
+        with pytest.raises(ValueError, match="Rejected result"):
+            tool.update()
+    else:
+        with QtCore.QSignalBlocker(tool.tab_widget):
+            tool.tab_widget.setCurrentIndex(1)
+        with pytest.raises(ValueError, match="Rejected result"):
+            tool._update_result_now()
+    (request,) = submitted
+    assert not graph.request_current(request)
+    assert not changed
+    assert graph.entry(editor) == original
+    if report is not None:
+        xr.testing.assert_identical(graph.tool_report(editor), report)
+    current = tool._graph_preview()
+    assert current.operations == previous.operations
+    xr.testing.assert_identical(current.data, previous.data)
+    for uid, expected in results.items():
+        assert not graph.is_stale(uid)
+        output = manager._node_for_target(uid).output_id
+        xr.testing.assert_allclose(tool.output_imagetool_data(output), expected)
+
+
 def test_reverting_filter_preserves_accepted_run(calculation, monkeypatch, tmp_path):
     manager, editor, results = calculation
     controller = manager._workspace_controller
@@ -1934,8 +2019,7 @@ def test_revert_input_without_image_output(manager_context, tmp_path, gold, prof
         check()
 
 
-@pytest.mark.parametrize("cls", [Fit1DTool, ResolutionTool])
-def test_accept_fit_without_image_output(manager_context, qtbot, tmp_path, gold, cls):
+def _curve_tool(cls, gold):
     if cls is Fit1DTool:
         x = np.linspace(-1, 1, 31)
         scan = xr.DataArray(2 + x + 0.01 * x**2, coords={"x": x}, name="scan")
@@ -1949,6 +2033,49 @@ def test_accept_fit_without_image_output(manager_context, qtbot, tmp_path, gold,
         tool = ResolutionTool(scan.copy(deep=True), data_name="scan")
         tool.res_spin.setValue(0.02)
 
+    return tool, scan
+
+
+@pytest.mark.parametrize("cls", [Fit1DTool, ResolutionTool])
+def test_rejected_fit_keeps_accepted_curve(
+    manager_context, qtbot, monkeypatch, gold, cls
+):
+    tool, scan = _curve_tool(cls, gold)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        editor = add_source_childtool(manager, tool, 0, show=False)
+        graph = manager._operations.graph
+        start = tool._run_fit if cls is Fit1DTool else tool.do_fit
+        assert start()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        expected = tool._graph_preview()
+        report = graph.tool_report(editor)
+        before = graph.entry(editor)
+        submitted = []
+
+        def reject(*args, request, **kwargs):
+            submitted.append(request)
+            raise ValueError("Rejected curve")
+
+        monkeypatch.setattr(graph, "adopt_tool_preview", reject)
+        if cls is Fit1DTool:
+            monkeypatch.setattr(tool, "_show_error", lambda *a, **kw: None)
+            tool.domain_min_line.setValue(-0.2)
+        else:
+            tool.res_spin.setValue(0.03)
+        assert start()
+        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        (request,) = submitted
+        assert not graph.request_current(request)
+        assert graph.entry(editor) == before
+        xr.testing.assert_identical(graph.tool_report(editor), report)
+        xr.testing.assert_identical(tool._graph_preview().data, expected.data)
+        xr.testing.assert_identical(tool._calculation_report(), report)
+
+
+@pytest.mark.parametrize("cls", [Fit1DTool, ResolutionTool])
+def test_accept_fit_without_image_output(manager_context, qtbot, tmp_path, gold, cls):
+    tool, scan = _curve_tool(cls, gold)
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         editor = add_source_childtool(manager, tool, 0, show=False)

@@ -475,13 +475,19 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
     def _update_result_now(self) -> None:
         restoring = self._dataset_restore_in_progress or self._flushing_restore_work
-        settings = self._result_settings if restoring else ExecutionSettings()
-        with settings.scope(), self._coalesce_provenance_changes():
+        request = None if restoring else self._calculation_request()
+        settings = self._result_settings if restoring else ExecutionSettings.capture()
+        with (
+            settings.scope(),
+            self._coalesce_provenance_changes(),
+            self._install_calculation(request) as undo,
+        ):
             preview = self._calculate_preview(
                 self.data, self.data_has_nan, preprocess=self._preprocess_changed
             )
+            if request is not None:
+                undo.callback(self._undo_preview_installation())
             self._show_preview(preview, preprocess=self._preprocess_changed)
-            self._notify_data_changed()
 
     def _calculate_preview(
         self,
