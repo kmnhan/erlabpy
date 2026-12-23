@@ -83,6 +83,49 @@ def test_interpn_3d(values, point, serial) -> None:
 
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("serial", [False, True])
+def test_interpn_uses_only_contributing_neighbors(ndim, serial):
+    # The first axis has a non-binary step. Dividing by the estimated step
+    # can put all three queries on the same side of the measured position.
+    grid = np.linspace(-15.0, 15.0, 601)
+    point = grid[299]
+    queries = np.array(
+        [np.nextafter(point, -np.inf), point, np.nextafter(point, np.inf)]
+    )
+    axes = (grid,) + (np.arange(2.0),) * (ndim - 1)
+    targets = (queries,) + (np.full(3, 0.25),) * (ndim - 1)
+    # Keep a trailing channel dimension to check vector-valued interpolation.
+    values = np.full((*map(len, axes), 2), np.nan)
+    values[299] = [7.0, 11.0]
+    for step in (1, -1):
+        result = interpn(
+            (grid[::step], *axes[1:]), values[::step], targets, serial=serial
+        )
+        np.testing.assert_array_equal(result[1], [7.0, 11.0])
+        assert np.isnan(result[[0, 2]]).all()
+
+
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("serial", [False, True])
+def test_interpn_uses_measured_intervals_on_nearly_uniform_grid(ndim, serial):
+    # Rounding can put a query on the opposite side of the estimated interval.
+    # Use a nonlinear field so that either wrong interval changes the result.
+    grid = np.arange(7.0)
+    grid[2] += 1e-6
+    grid[4] -= 1e-6
+    axes = (grid,) * ndim
+    values = sum(x**2 for x in np.meshgrid(*axes, indexing="ij"))
+    queries = np.array([0.0, 2.0, grid[2], grid[4], 4.0, 6.0, 6.01])
+    targets = tuple(np.roll(queries, i) for i in range(ndim))
+    expected = scipy.interpolate.interpn(
+        axes, values, np.stack(targets, axis=-1), bounds_error=False
+    )
+    interp = erlab.analysis.interpolate.FastInterpolator(axes, values)
+    assert not interp.uneven_dims
+    np.testing.assert_allclose(interp(targets, serial=serial), expected, rtol=1e-14)
+
+
+@pytest.mark.parametrize("ndim", [1, 2, 3])
 @pytest.mark.parametrize("execution", ["serial", "worker"])
 def test_interpn_serial_dispatch(ndim, execution, monkeypatch) -> None:
     points = (x, y, z)[:ndim]

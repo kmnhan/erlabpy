@@ -25,6 +25,7 @@ __all__ = [
 
 from collections.abc import Callable
 
+import lazy_loader as _lazy
 import numba
 import numexpr as ne
 import numpy as np
@@ -33,8 +34,13 @@ import xarray
 
 import erlab
 import erlab.constants
+from erlab.analysis import _kspace_inverse
 from erlab.constants import AxesConfiguration
 from erlab.utils.array import broadcast_args
+
+dask = _lazy.load("dask")
+
+_DEGREES_PER_RADIAN = np.rad2deg(1.0)
 
 _EXACT_CUT_METADATA_HINT = (
     " For normal ARPES data this usually indicates a non-physical angle value or "
@@ -324,6 +330,39 @@ def change_configuration(
     )
 
 
+def _geometry_value(value):
+    """Promote coordinates before arithmetic, keeping labels and lazy arrays."""
+    # A rounded forward projection can fall outside the inverse's detector
+    # interval. Cast the inputs first. Dask can apply a ufunc's dtype only
+    # after evaluating it at the input precision.
+    if isinstance(value, (list, tuple)):
+        return np.asarray(value, dtype=np.float64)
+    if hasattr(value, "dtype") and value.dtype.itemsize < 8:
+        return value.astype(np.float64)
+    return value
+
+
+def _momentum_magnitude(kinetic_energy):
+    return erlab.constants.rel_kconv * np.sqrt(_geometry_value(kinetic_energy))
+
+
+def _cos_sin(angle, offset=None):
+    """Return the cosine and sine of a corrected angle in degrees."""
+    angle = _geometry_value(angle)
+    if offset is not None:
+        angle = angle - _geometry_value(offset)
+    radians = np.deg2rad(angle)
+    return np.cos(radians), np.sin(radians)
+
+
+def _normal_momentum(squared):
+    """Keep the calculation lazy and leave source units on their coordinates."""
+    result = np.sqrt(np.maximum(squared, 0))
+    if isinstance(result, xarray.DataArray):
+        result.attrs = {}
+    return result
+
+
 def kz_func(kinetic_energy, inner_potential, kx, ky):
     r"""Calculate the out-of-plane momentum inside the sample :math:`k_z`.
 
@@ -336,10 +375,10 @@ def kz_func(kinetic_energy, inner_potential, kx, ky):
 
     where :math:`k =\sqrt{2 m_e E_k}/\hbar`.
     """
-    k_tot = erlab.constants.rel_kconv * np.sqrt(kinetic_energy)
-    k_perp_sq = k_tot**2 - kx**2 - ky**2
-    k_z_sq = k_perp_sq + inner_potential / erlab.constants.rel_kzconv
-    return np.sqrt(np.clip(k_z_sq, a_min=0, a_max=None))
+    k_tot = _momentum_magnitude(kinetic_energy)
+    k_perp_sq = k_tot**2 - _geometry_value(kx) ** 2 - _geometry_value(ky) ** 2
+    k_z_sq = k_perp_sq + _geometry_value(inner_potential) / erlab.constants.rel_kzconv
+    return _normal_momentum(k_z_sq)
 
 
 def kperp_from_kz(kz, inner_potential):
@@ -353,8 +392,8 @@ def kperp_from_kz(kz, inner_potential):
         k_\perp = \sqrt{k_z^2 - \frac{2 m_e V_0}{\hbar^2}}
 
     """
-    k_perp_sq = kz**2 - inner_potential / erlab.constants.rel_kzconv
-    return np.sqrt(np.clip(k_perp_sq, a_min=0, a_max=None))
+    k_perp_sq = kz**2 - _geometry_value(inner_potential) / erlab.constants.rel_kzconv
+    return _normal_momentum(k_perp_sq)
 
 
 def hv_func(kx, ky, kz, inner_potential, work_function, binding_energy):
@@ -576,12 +615,12 @@ def exact_cut_alpha(
     xi0=0.0,
     beta0=0.0,
 ):
-    r"""Return the exact sampled :math:`\alpha(k_{\mathrm{slit}}, E_k)` for 2D cuts.
+    r"""Return the inverse :math:`\alpha(k_{\mathrm{slit}}, E_k)` for 2D cuts.
 
-    This function exposes the exact one-dimensional cut inverse used by
-    :meth:`xarray.DataArray.kspace.convert` when the dataset has no ``beta`` dimension.
+    :meth:`xarray.DataArray.kspace.convert` uses this inverse for cuts at a
+    single mapping angle :math:`\beta` per frame.
 
-    For slit analyzers (`Type1` / `Type2`), Appendix A of Ref. :cite:`ishida2018kconv`
+    For ``Type1`` and ``Type2``, Appendix A of Ref. :cite:`ishida2018kconv`
     reduces the slit-axis momentum to
 
     .. math::
@@ -621,15 +660,12 @@ def exact_cut_alpha(
 
         \alpha = \psi \pm \cos^{-1}\left(\frac{k_{\mathrm{slit}}}{k R}\right).
 
-    The sign is determined from the measured ``alpha`` interval by replaying the
-    normalized source relation on ``alpha_reference``. If the sampled source
-    :math:`k_{\mathrm{slit}}(\alpha)` turns around within the measured interval, the
-    inverse is multi-valued and the function raises.
+    A turning point inside the measured interval gives a multivalued inverse and
+    the function raises. Otherwise, the sign of :math:`\sin(\alpha-\psi)` at the
+    midpoint identifies the branch for the entire interval.
 
-    For deflector analyzers (`Type1DA` / `Type2DA`), the exact inverse is written in a
-    rotated frame. If the measured momentum vector is rotated back into the deflector
-    frame, let :math:`(P_1, P_2, P_3)` denote the resulting momentum components along
-    that frame's three orthogonal axes. The implemented DA inverse uses the identities
+    For ``Type1DA`` and ``Type2DA``, let :math:`(P_1, P_2, P_3)` denote the momentum
+    components in the deflector frame. The inverse uses the identities
 
     .. math::
 
@@ -643,15 +679,11 @@ def exact_cut_alpha(
     .. math::
 
         k_{\mathrm{slit}} = k \left[A \cos\eta + \left(B \alpha + C
-        \beta\right)\operatorname{sinc}\eta\right],
+        \beta\right)\operatorname{sinc}\eta\right].
 
-    which does not reduce to an elementary explicit inverse
-    :math:`\alpha(k_{\mathrm{slit}})`. The deflector implementation therefore evaluates
-    the exact slit-axis curve on the measured ``alpha`` interval and interpolates target
-    slit-momentum values onto that monotonic sampled source curve. This is still exact
-    in the sense that it does not use small-angle or other geometric approximations; the
-    only requirement is that the measured source curve be one-to-one on
-    ``alpha_reference``.
+    At zero deflection this reduces to the sinusoidal slit relation. At nonzero
+    deflection a bracketed Newton iteration solves the continuous equation on the
+    measured angle interval.
 
     Parameters
     ----------
@@ -659,27 +691,32 @@ def exact_cut_alpha(
         Target slit-axis momentum values in Å⁻¹. For ``Type1`` and ``Type1DA`` this is
         :math:`k_x`; for ``Type2`` and ``Type2DA`` it is :math:`k_y`.
     beta
-        Analyzer angle :math:`\beta` in degrees on the source grid. This may be a
-        scalar, an array-like object, or an :class:`xarray.DataArray`. For
-        :math:`h\nu`-dependent cuts, ``beta`` may vary along the source ``hv`` axis.
+        Mapping angle :math:`\beta` in degrees. This is the polar angle for ``Type1``,
+        the tilt angle for ``Type2`` and the deflection angle for ``Type1DA`` and
+        ``Type2DA``. It must be constant across the detector in each frame.
+        Unlabelled arrays broadcast with ``slit_momentum``. Use an
+        :class:`xarray.DataArray` to specify independent scan dimensions.
     kinetic_energy
-        Kinetic energy :math:`E_k` in eV on the source grid. This may be scalar,
-        array-like, or an :class:`xarray.DataArray`.
+        Kinetic energy :math:`E_k` in eV as a scalar or an array. An unlabelled array
+        broadcasts first with the scan dimensions of the labelled angle settings.
+        If there are no such dimensions or the array does not fit them, it broadcasts
+        with ``slit_momentum``. Use an :class:`xarray.DataArray` to specify the
+        dimensions explicitly.
     alpha_reference
-        Measured source ``alpha`` coordinate in degrees. The exact inverse is defined on
-        this sampled interval, so branch selection and invertibility are determined from
-        this coordinate.
+        Measured analyzer angles :math:`\alpha` in degrees. They define the
+        interval for the inverse.
     configuration
         Experimental configuration, one of :class:`erlab.constants.AxesConfiguration`.
     delta
         Sample azimuth :math:`\delta` in degrees.
     chi
-        Deflector rotation angle :math:`\chi` in degrees. Used only for ``Type1DA`` and
+        Sample polar angle :math:`\chi` in degrees. Used only for ``Type1DA`` and
         ``Type2DA``.
     chi0
         Offset :math:`\chi_0` in degrees. Used only for ``Type1DA`` and ``Type2DA``.
     xi
-        Sample tilt :math:`\xi` in degrees.
+        Sample rotation :math:`\xi` in degrees. This is the polar angle for
+        ``Type2`` and the tilt angle for the other configurations.
     xi0
         Offset :math:`\xi_0` in degrees.
     beta0
@@ -688,116 +725,673 @@ def exact_cut_alpha(
     Returns
     -------
     xarray.DataArray or numpy.ndarray
-        Exact sampled :math:`\alpha` values on the target slit-momentum grid. The return
-        type follows ``slit_momentum``: if it is a DataArray, a DataArray is returned;
-        otherwise a NumPy array is returned.
+        Recovered :math:`\alpha` values in degrees on the target slit-momentum grid. For
+        a DataArray target, the result is an unnamed DataArray that retains compatible
+        coordinates and their attributes. Other inputs return a NumPy array.
 
     Raises
     ------
     ValueError
-        If the exact source relation is not invertible on the measured interval, if the
-        slit-axis momentum becomes effectively constant, or if the target slit momentum
-        lies outside the physically reachable domain.
+        If ``beta`` varies along the detector or the source relation is not invertible
+        on the measured interval. Physically unreachable targets give NaN.
 
     """
-    configuration = _normalize_configuration(
+    configuration = _normalize_configuration(configuration)
+    fields, dims, labels = _cut_coords(
+        slit_momentum,
         configuration,
+        reference=alpha_reference,
+        energy=kinetic_energy,
+        **_cut_angles(configuration, beta, delta, chi, chi0, xi, xi0, beta0),
     )
-    slit_axis = _slit_axis_name(configuration)
+    if not isinstance(slit_momentum, xarray.DataArray):
+        return fields[0].transpose(*dims).values
+    return _cut_results(fields, dims, labels)[0]
 
-    alpha_reference, alpha_dim = _exact_1d_coord(
-        alpha_reference,
-        name="alpha_reference",
-        default_dim="alpha",
-        context="exact cut conversion",
-    )
 
-    match configuration:  # pragma: no branch
-        case AxesConfiguration.Type1 | AxesConfiguration.Type2:
-            slit_momentum, target_is_dataarray = _exact_array(
-                slit_momentum,
-                name="slit_momentum",
-                default_dim=slit_axis,
-            )
-            A, B = _fixed_beta_slit_coefficients(
-                configuration, beta, delta=delta, xi=xi, xi0=xi0, beta0=beta0
-            )
-            R = np.hypot(A, B)
-            degenerate = np.isclose(R, 0.0)
-            if isinstance(degenerate, xarray.DataArray):
-                has_degenerate_slice = bool(degenerate.any())
+def _cut_angles(configuration, beta, delta, chi, chi0, xi, xi0, beta0):
+    """Keep the angle parameters in the projection order used by _cut_dims."""
+    xi_params = {"xi": xi, "xi0": xi0}
+    if configuration == AxesConfiguration.Type1:
+        return {"delta": delta, "beta": beta, "beta0": beta0, **xi_params}
+    if configuration == AxesConfiguration.Type2:
+        return {"delta": delta, **xi_params, "beta": beta, "beta0": beta0}
+    return {"delta": delta, **xi_params, "chi": chi, "chi0": chi0, "beta": beta}
+
+
+def _broadcast_cut_targets(slit, positional):
+    """Pair unlabelled parameters with the query grid in its original order."""
+    shape = np.broadcast_shapes(slit.shape, *(v.shape for v in positional.values()))
+    extra = len(shape) - slit.ndim
+    if extra:
+        slit = slit.expand_dims({f"_beta_dim_{i}": shape[i] for i in range(extra)})
+    # Repeat the labels of a singleton as well as its value.
+    for dim, size in zip(slit.dims, shape, strict=True):
+        if slit.sizes[dim] != size:
+            slit = slit.isel({dim: np.zeros(size, dtype=int)})
+    return {
+        "slit": slit,
+        **{
+            k: xarray.DataArray(v, dims=slit.dims[-v.ndim :]).squeeze()
+            for k, v in positional.items()
+        },
+    }
+
+
+def _cut_axis_order(dim, inputs, targets):
+    """Find one permutation per input. All labels must agree on the same order."""
+    pending = inputs.copy()
+    order = {}
+    measured = {}
+    while pending:
+        # Follow shared labels first. An input with both a run and a temperature
+        # index, for example, can pair inputs with either one.
+        linked = (
+            k for k, labels in pending.items() if not labels.keys().isdisjoint(order)
+        )
+        key = next(linked, next(iter(pending)))
+        labels = {n: coord.to_index() for n, coord in pending.pop(key).items()}
+
+        # Without shared labels, use the first measured setting in input order.
+        # Following shared indexes can put a later setting first in 'measured'.
+        positions = None
+        if key not in targets and labels.keys().isdisjoint(order):
+            positions = next((measured[k] for k in inputs if k in measured), None)
+        for name, source in labels.items():
+            target = order.get(name)
+            if target is None or source.equals(target) or not source.is_unique:
+                continue
+            positions = source.get_indexer(target)
+            if (positions < 0).any() or not target.is_unique:
+                raise ValueError(f"Cut coordinates have different labels on {dim!r}.")
+            break
+        for name, coord in labels.items():
+            aligned = coord if positions is None else coord[positions]
+            if not order.setdefault(name, aligned).equals(aligned):
+                raise ValueError(f"Cut coordinates have different labels on {dim!r}.")
+        if key not in targets and labels:
+            measured[key] = positions
+        if positions is not None:
+            yield key, positions
+
+
+def _align_cut_arrays(labelled, targets):
+    """Align shared axes and move each array with its auxiliary coordinates."""
+    axes = {}
+    for key, value in labelled.items():
+        for dim in value.dims:
+            axes.setdefault(dim, {})[key] = {}
+        for name, coord in value.coords.variables.items():
+            if coord.ndim != 1:
+                continue
+            # A dimension coordinate still identifies samples without an index.
+            dim = coord.dims[0]
+            if name == dim or name in value.xindexes:
+                axes[dim][key][name] = coord
+
+    indexers = {key: {} for key in labelled}
+    for dim, groups in axes.items():
+        if len(groups) == 1:
+            continue
+        if len({labelled[k].sizes[dim] for k in groups}) != 1:
+            raise ValueError(f"Cut coordinates have different lengths on {dim!r}.")
+        for key, positions in _cut_axis_order(dim, groups, targets):
+            indexers[key][dim] = positions
+
+    for key, value in labelled.items():
+        yield key, value.isel(indexers[key]) if indexers[key] else value
+
+
+def _cut_inputs(slit, *, reference, hv=None, kz=None, **params):
+    """Align labelled inputs and keep their metadata outside the solver."""
+    detector = reference.dims[0]
+    targets = {"slit": slit}
+    axes = {"reference": reference}
+    if hv is not None:
+        targets["kz"] = kz
+        axes["hv"] = hv
+
+    positional = {}
+    for key, value in params.items():
+        if isinstance(value, xarray.DataArray) or not np.ndim(value):
+            continue
+        value = np.asarray(value)
+        if value.shape == (1,):
+            params[key] = value.item()
+        elif hv is None:
+            positional[key] = value
+        elif key in ("energy", "beta") and value.ndim == 1:
+            params[key] = xarray.DataArray(value, dims=hv.dims)
+        else:
+            raise ValueError(f"Use a DataArray to specify the dimensions of `{key}`.")
+
+    # Give a positional energy the dimensions of the measured settings when
+    # it broadcasts over them. Otherwise it belongs to the query grid.
+    if "energy" in positional:
+        scans = [v for v in params.values() if isinstance(v, xarray.DataArray)]
+        sizes = {d: n for v in scans for d, n in v.sizes.items() if d != detector}
+        if sizes:
+            shape = tuple(sizes.values())
+            energy = positional["energy"]
+            # Ignore extra singleton axes only when the scan axes match in order.
+            if energy.ndim > len(shape) and energy.squeeze().shape == tuple(
+                n for n in shape if n != 1
+            ):
+                energy = energy.reshape(shape)
+            try:
+                energy = np.broadcast_to(energy, shape)
+            except ValueError:
+                # An energy array shaped only for the target still pairs with it.
+                pass
             else:
-                has_degenerate_slice = bool(np.any(degenerate))
-            if has_degenerate_slice:
-                raise ValueError(
-                    "Exact slit-cut conversion is ill-defined because the slit-axis "
-                    "momentum does not vary with alpha for the current geometry."
-                    + _EXACT_CUT_METADATA_HINT
-                )
+                params["energy"] = xarray.DataArray(energy, dims=tuple(sizes))
+                del positional["energy"]
 
-            alpha_reference_values = np.asarray(alpha_reference, dtype=float)
-            alpha_reference_r = np.deg2rad(alpha_reference)
-            psi = np.arctan2(B, A)
-            u_reference = A * np.cos(alpha_reference_r) + B * np.sin(alpha_reference_r)
-            branch_sign = xarray.apply_ufunc(
-                _select_slit_branch_1d,
-                alpha_reference_r,
-                u_reference / R,
-                psi,
-                input_core_dims=[[alpha_dim], [alpha_dim], []],
-                output_core_dims=[[]],
-                dask="parallelized",
-                vectorize=True,
-                output_dtypes=[np.int8],
+    # The target grid replaces the detector axis. If the target slit momentum
+    # depends on photon energy, keep that axis until interpolation onto kz.
+    rename = {}
+    if any(detector in target.dims for target in targets.values()):
+        rename[detector] = "_source_alpha"
+    if hv is not None and hv.dims == kz.dims:
+        rename[hv.dims[0]] = "_source_hv"
+        if hv.dims[0] in slit.dims:
+            targets["slit"] = slit.rename({hv.dims[0]: "_source_hv"})
+
+    arrays = {**axes, **targets, **params}
+    if rename:
+        for key in arrays.keys() - targets.keys():
+            value = arrays[key]
+            if dims := rename.keys() & set(getattr(value, "dims", ())):
+                arrays[key] = value.rename({d: rename[d] for d in dims})
+    if positional:
+        arrays.update(_broadcast_cut_targets(slit, positional))
+
+    labelled = {k: v for k, v in arrays.items() if isinstance(v, xarray.DataArray)}
+    labels = []
+    for key, value in _align_cut_arrays(labelled, targets.keys() | positional.keys()):
+        if value.coords:
+            labels.append(value.coords)
+            value = xarray.DataArray(value.variable)
+        arrays[key] = value
+
+    # Read the coordinates used to select and evaluate the inverse together.
+    # For photon energy scans, we also check which channels share a geometry.
+    # Keep independent target grids lazy.
+    measured = {arrays[k].dims[0] for k in axes}
+    shared = measured.copy()
+    if hv is not None:
+        shared.update(getattr(arrays["energy"], "dims", ()))
+    shared_inputs = {
+        k: arrays[k]
+        for k in labelled
+        if arrays[k].chunks
+        and (measured if k in targets else shared).intersection(arrays[k].dims)
+    }
+    if shared_inputs:
+        arrays.update(
+            zip(shared_inputs, dask.persist(*shared_inputs.values()), strict=True)
+        )
+
+    consumed = {"alpha", *reference.dims}
+    if hv is not None:
+        consumed.update(("hv", *hv.dims))
+    return arrays, (labels, consumed)
+
+
+def _cut_coords(slit_momentum, configuration, *, reference, **params):
+    """Solve a cut and keep the target dimension order separate from its labels."""
+    photon = "kz" in params
+    context = "exact hv-cut conversion" if photon else "exact cut conversion"
+    slit = _slit_target(slit_momentum, configuration, photon=photon)
+    reference = _exact_1d_coord(
+        reference, name="alpha_reference", default_dim="alpha", context=context
+    )
+    if photon:
+        for name in ("hv", "kz"):
+            params[name] = _exact_1d_coord(
+                params[name], name=name, default_dim=name, context=context
+            )
+    elif configuration in (AxesConfiguration.Type1, AxesConfiguration.Type2):
+        # The analytic slit inverse gives target labels precedence.
+        shared = (reference.coords.keys() & slit.coords.keys()) - set(reference.dims)
+        if shared:
+            reference = reference.drop_vars(shared)
+
+    inputs, labels = _cut_inputs(slit, reference=reference, **params)
+    fields, dims = _solve_cut(
+        configuration,
+        positional=not isinstance(slit_momentum, xarray.DataArray),
+        **inputs,
+    )
+    return fields, dims, labels
+
+
+def _solve_cut(configuration, *, positional=False, output="alpha", **arrays):
+    """Validate and invert aligned cut variables without carrying scan metadata."""
+    # Collapse repeated beta and inner potential values along the detector
+    # even when the kinetic energy or sample orientation varies with alpha.
+    detector = arrays["reference"].dims[0]
+    for key in ("beta", "potential"):
+        value = arrays.get(key)
+        if detector not in getattr(value, "dims", ()):
+            continue
+        first = value.isel({detector: 0}, drop=True)
+        if value.variable.broadcast_equals(first.variable):
+            arrays[key] = first
+        elif key == "beta":
+            raise ValueError("`beta` cannot vary along `alpha_reference`.")
+
+    # Align the measured settings and validate the recorded beta first. Only
+    # the corrected angles determine whether the geometry changes between frames.
+    for angle in ("xi", "chi", "beta"):
+        offset = arrays.pop(angle + "0", None)
+        if offset is not None:
+            arrays[angle] = _geometry_value(arrays[angle]) - _geometry_value(offset)
+
+    if "kz" in arrays:
+        fields = _photon_inverse(configuration, arrays)
+    else:
+        fields = _angular_inverse(configuration, arrays, output=output)
+    dims = _cut_dims(fields[0], configuration, arrays, positional=positional)
+    return fields, dims
+
+
+def _cut_results(fields, dims, labels, *, transpose_coords=False):
+    """Attach compatible input coordinates to the public inverse results."""
+    groups, consumed = labels
+    coords = []
+    for group in groups:
+        drop = {
+            name
+            for name, coord in group.variables.items()
+            if not set(coord.dims).issubset(dims)
+            or (name in dims and name not in coord.dims)
+            or (name in consumed and name not in dims)
+        }
+        if len(drop) < len(group):
+            coords.append(group.to_dataset().drop_vars(drop))
+    merged = xarray.merge(coords, compat="minimal", join="exact").coords
+    return tuple(
+        xarray.DataArray(
+            xarray.Variable(field.dims, field.data), coords=merged
+        ).transpose(*dims, transpose_coords=transpose_coords)
+        for field in fields
+    )
+
+
+def _cut_dims(result, configuration, inputs, *, positional=False):
+    """Preserve the broadcast order of the public functions across inverses."""
+    axis = _slit_axis_name(configuration)
+    slit = inputs["slit"]
+    # Angle parameters already follow the order of the analyzer projection.
+    # The normal projection combines energy, kx, ky and potential in that order.
+    angles = [
+        v
+        for k, v in inputs.items()
+        if k not in ("reference", "hv", "kz", "energy", "slit", "potential")
+    ]
+    in_plane = (slit, *angles) if "kz" in inputs and axis == "kx" else (*angles, slit)
+    arrays = (inputs["energy"], *in_plane, inputs.get("potential"))
+    dims = [d for a in arrays for d in getattr(a, "dims", ())]
+    if "kz" in inputs:
+        dims = [axis, *inputs["kz"].dims, *dims]
+    elif configuration in (AxesConfiguration.Type1, AxesConfiguration.Type2):
+        dims = [*slit.dims, *dims]
+    else:
+        # Keep NumPy target grids in broadcast order. On labelled grids
+        # only the slit dimension moves behind the scan dimensions.
+        last = slit.dims if positional or slit.ndim == 1 else (axis,)
+        dims = [d for d in dims if d not in last] + list(last)
+    return tuple(dict.fromkeys(d for d in dims if d in result.dims))
+
+
+def _constant_over(values, dim):
+    """Return the first frame and a mask of settings constant along dim."""
+    first = values.copy()
+    fixed = np.bool_(True)
+    for key, value in values.items():
+        if dim in getattr(value, "dims", ()):
+            first[key] = value.isel({dim: 0}, drop=True)
+            if key in ("xi", "chi", "beta"):
+                # Offset subtraction can lose one floating-point step at the
+                # scale of a full turn. The angles here are in degrees.
+                same = np.abs(value - first[key]) <= np.spacing(360.0)
+            else:
+                same = value == first[key]
+            fixed = fixed & (same | (value.isnull() & first[key].isnull())).all(dim)
+    return first, fixed
+
+
+def _solve_groups(fixed, continuous, sampled, constants, inputs, **kwargs):
+    """Select once. Gather and restore only when both inverses occur."""
+    chunks = fixed.chunksizes if getattr(fixed, "chunks", None) is not None else None
+    mask = fixed.compute() if chunks is not None else fixed
+    if mask.all():
+        return continuous(**constants, **kwargs)
+    if not mask.any():
+        return sampled(**inputs, **kwargs)
+    for dim in fixed.dims:
+        first = mask.isel({dim: 0})
+        if (mask == first).all():
+            mask = first
+
+    batch = "_cut_batch"
+    while any(batch in getattr(v, "dims", ()) for v in inputs.values()):
+        batch += "_"
+    groups = [np.flatnonzero(mask.values), np.flatnonzero(~mask.values)]
+    results = []
+    for positions, solve, values in zip(
+        groups, (continuous, sampled), (constants, inputs), strict=True
+    ):
+        # Paired indexers gather only the requested combinations, even
+        # when the mask depends on more than one scan dimension.
+        indexers = {
+            dim: xarray.Variable(batch, indices)
+            for dim, indices in zip(
+                mask.dims, np.unravel_index(positions, mask.shape), strict=True
+            )
+        }
+        part = {
+            k: v.isel(indexers, missing_dims="ignore")
+            if isinstance(v, xarray.DataArray)
+            else v
+            for k, v in values.items()
+        }
+        fields = solve(**part, **kwargs)
+        results.append(
+            tuple(
+                v if batch in v.dims else v.expand_dims({batch: positions.size})
+                for v in fields
+            )
+        )
+
+    def restore(group):
+        field = xarray.concat(group, dim=batch, positions=groups)
+        result = xarray.DataArray(field.variable.unstack({batch: mask.sizes}))
+        if chunks:
+            result = result.chunk({d: chunks[d] for d in mask.dims})
+        return result
+
+    return tuple(restore(group) for group in zip(*results, strict=True))
+
+
+def _angular_inverse(configuration, inputs, *, output):
+    """Use the continuous inverse for fixed geometry and kinetic energy across alpha.
+
+    The public angle inverse needs only alpha. Cut conversion also needs the
+    transverse momentum. Photon energy scans need kinetic energy to calculate kz.
+    """
+    settings = {k: v for k, v in inputs.items() if k not in ("reference", "slit")}
+    constants, fixed = _constant_over(settings, inputs["reference"].dims[0])
+    return _solve_groups(
+        fixed,
+        _fixed_cut,
+        _sampled_cut,
+        inputs | constants,
+        inputs,
+        configuration=configuration,
+        output=output,
+    )
+
+
+def _fixed_cut(slit, beta, energy, reference, configuration, output, **params):
+    invert = (
+        _slit_cut
+        if configuration in (AxesConfiguration.Type1, AxesConfiguration.Type2)
+        else _da_cut
+    )
+    angle = invert(slit, beta, energy, reference, configuration, **params)
+    if output == "alpha":
+        return (angle,)
+    other = _exact_other_axis_momentum(angle, beta, energy, configuration, **params)
+    if output == "hv":
+        return angle, xarray.DataArray(energy), other
+    return angle, other
+
+
+def _sampled_cut(slit, beta, energy, reference, configuration, output, **params):
+    dim = reference.dims[0]
+    x, y = get_kconv_forward(configuration)(reference, beta, energy, **params)
+    source, other = (x, y) if _slit_axis_name(configuration) == "kx" else (y, x)
+    fields = (reference,)
+    if output == "cut":
+        fields = (reference, other)
+    elif output == "hv":
+        kinetic = xarray.broadcast(reference, xarray.DataArray(energy))[1]
+        fields = (reference, kinetic, other)
+    return _interpolate_cut(source, fields, slit, dim)
+
+
+def _photon_inverse(configuration, inputs):
+    """Use the joint inverse for fixed geometry and constant ``hv - kinetic_energy``."""
+    axes = {k: inputs[k] for k in ("reference", "hv", "kz")}
+    detector = axes["reference"].dims[0]
+    photon = axes["hv"].dims[0]
+    settings = {k: v for k, v in inputs.items() if k not in axes}
+    first, fixed = _constant_over(settings, detector)
+    if photon in getattr(fixed, "dims", ()):
+        fixed = fixed.all(photon)
+    energy = first.pop("energy")
+    constants, stable = _constant_over(first, photon)
+    fixed = fixed & stable
+    offset_check = (
+        _fixed_hv_offset(inputs["hv"], energy)
+        if getattr(fixed, "chunks", None) is not None or fixed.any()
+        else None
+    )
+    if offset_check is None:
+        return _sampled_hv_cut(configuration=configuration, **inputs)
+    offset, has_fixed_offset = offset_check
+    return _solve_groups(
+        fixed & has_fixed_offset,
+        _fixed_hv_cut,
+        _sampled_hv_cut,
+        dict(constants, offset=offset, **axes),
+        inputs,
+        configuration=configuration,
+    )
+
+
+def _da_cut(slit, beta, energy, reference, configuration, *, delta, xi, chi):
+    # One rotation serves all points with the same sample orientation.
+    axis = _slit_axis_name(configuration)
+    if axis not in slit.dims and slit.ndim == 1:
+        axis = slit.dims[0]
+    angles = (delta, xi, chi)
+    varying = any(np.ndim(angle) for angle in angles)
+    shared = any(axis in getattr(v, "dims", ()) for v in (energy, beta, *angles))
+    core = [axis] if varying and axis in slit.dims and not shared else []
+    return xarray.apply_ufunc(
+        _deflector_cut,
+        _momentum_magnitude(energy),
+        _geometry_value(beta),
+        slit,
+        *angles,
+        input_core_dims=[[], [], core] + [[]] * len(angles),
+        output_core_dims=[core],
+        vectorize=varying,
+        kwargs={
+            "axis": _cut_axis(reference),
+            "configuration": configuration,
+        },
+        dask="parallelized",
+        dask_gufunc_kwargs={"allow_rechunk": True},
+        output_dtypes=[np.float64],
+    )
+
+
+def _slit_cut(slit, beta, energy, reference, configuration, **params):
+    """Invert the sinusoidal projection on the measured branch."""
+    a, b = _fixed_beta_slit_coefficients(configuration, beta, **params)
+    radius = np.hypot(a, b)
+    psi = np.arctan2(b, a)
+    scalar = np.ndim(psi) == 0
+
+    axis = _cut_axis(reference)
+    low, high = np.deg2rad([axis[0], axis[-1]])
+    center = (low + high) / 2
+    tol = 1e-12
+
+    def solve(s, k, radius, psi, beta):
+        # Validate the same blocks that we invert so lazy angles are read once.
+        if np.any(np.isclose(radius, 0.0)):
+            raise ValueError(
+                "Exact slit-cut conversion is ill-defined because the slit-axis "
+                "momentum does not vary with alpha for the current geometry."
+                + _EXACT_CUT_METADATA_HINT
+            )
+        # The extrema of cos(alpha - psi) are psi + n*pi. Once an interior
+        # extremum is excluded, the midpoint selects the branch for every target.
+        turn = psi + np.ceil((low + tol - psi) / np.pi) * np.pi
+        if np.any(turn < high - tol):
+            raise ValueError(
+                "The slit-axis momentum turns around inside the detector interval."
+                + _EXACT_CUT_METADATA_HINT
+            )
+        # A missing beta masks the run even after selection makes it a scalar.
+        invalid = scalar and not np.isfinite(psi) and not np.isnan(beta)
+        if invalid or np.any(np.abs(np.cos(high - psi) - np.cos(low - psi)) <= tol):
+            raise ValueError(
+                "The slit projection is nonfinite or effectively constant."
+                + _EXACT_CUT_METADATA_HINT
             )
 
-            reference_center = float(
-                np.deg2rad(
-                    np.mean([alpha_reference_values[0], alpha_reference_values[-1]])
-                )
-            )
+        sign = np.sign(np.sin(center - psi))
+        u = s / (k * radius)
+        alpha = psi + sign * np.arccos(np.clip(u, -1.0, 1.0))
+        alpha = alpha + 2 * np.pi * np.rint((center - alpha) / (2 * np.pi))
+        alpha = np.where(np.abs(u) <= 1.0 + tol, alpha, np.nan)
+        slope = radius * np.sqrt(np.maximum(0.0, 1.0 - u * u))
+        return _kspace_inverse.cut_degrees(alpha, slope, axis=axis)
 
-            k_tot = erlab.constants.rel_kconv * np.sqrt(kinetic_energy)
-            u = slit_momentum / (k_tot * R)
-            tol = 1e-12
-            valid = np.isfinite(u) & (np.abs(u) <= 1.0 + tol)
-            alpha = _candidate_alpha_from_slit(np.clip(u, -1.0, 1.0), psi, branch_sign)
-            alpha = _align_periodic_radians(alpha, reference_center)
-            alpha = xarray.where(valid, alpha, np.nan)
-            alpha_target = np.rad2deg(alpha)
-        case AxesConfiguration.Type1DA | AxesConfiguration.Type2DA:
-            slit_momentum, slit_dim, target_is_dataarray = _exact_slit_target_coord(
-                slit_momentum,
-                slit_axis=slit_axis,
-                context="exact cut conversion",
-            )
-            forward = get_kconv_forward(configuration)
-            kx_source, ky_source = forward(
-                alpha_reference,
-                beta,
-                kinetic_energy,
-                delta=delta,
-                chi=chi,
-                chi0=chi0,
-                xi=xi,
-                xi0=xi0,
-            )
-            slit_source = (
-                kx_source if configuration == AxesConfiguration.Type1DA else ky_source
-            )
-            alpha_target = _interp_exact_source_curve(
-                slit_source,
-                alpha_reference,
-                slit_momentum,
-                source_dim=alpha_dim,
-                target_dim=slit_dim,
-            )
-        case _:  # pragma: no cover - all normalized enum values are handled above
-            raise InvalidConfigurationError(  # pragma: no cover
-                configuration
-            )
+    return xarray.apply_ufunc(
+        solve,
+        slit,
+        _momentum_magnitude(energy),
+        radius,
+        psi,
+        beta,
+        dask="parallelized",
+        dask_gufunc_kwargs={"allow_rechunk": True},
+        output_dtypes=[np.float64],
+    )
 
-    return _unwrap_exact_result(alpha_target, target_is_dataarray=target_is_dataarray)
+
+def _interpolate_cut(source, fields, target, dim):
+    """Interpolate each field along the same sampled coordinate."""
+    # A scalar or a target paired with the source frames has no free axis.
+    target_dim = next(
+        (d for d in target.dims if d == dim or d not in source.dims), None
+    )
+    scalar = target_dim is None
+    if scalar:
+        target = target.expand_dims({dim: 1})
+        target_dim = dim
+
+    # Promote before calling Numba, including for non-native byte order.
+    source = source.astype(float, copy=False)
+    target = target.astype(float, copy=False)
+
+    def interpolate(field):
+        result = xarray.apply_ufunc(
+            _interp_monotonic,
+            source,
+            field.astype(float, copy=False),
+            target,
+            input_core_dims=[[dim], [dim], [target_dim]],
+            output_core_dims=[[target_dim]],
+            exclude_dims={dim},
+            dask="parallelized",
+            dask_gufunc_kwargs={
+                "allow_rechunk": True,
+                "output_sizes": {target_dim: target.sizes[target_dim]},
+            },
+            output_dtypes=[np.float64],
+        )
+        return result.squeeze(target_dim, drop=True) if scalar else result
+
+    return tuple(interpolate(field) for field in fields)
+
+
+def _deflector_cut(k, beta, slit, delta, xi, chi, *, axis, configuration):
+    basis = _cut_basis(configuration, 0.0, delta=delta, chi=chi, xi=xi)
+    return _kspace_inverse.deflector_cut(k, beta, slit, axis=axis, basis=basis)
+
+
+def _cut_axis(alpha_reference):
+    values = np.asarray(alpha_reference, dtype=float)
+    diff = np.diff(values)
+    if (
+        values.ndim != 1
+        or values.size < 2
+        or not np.isfinite(values).all()
+        or not (np.all(diff > 0) or np.all(diff < 0))
+    ):
+        raise ValueError(
+            "Cut conversion requires a finite, strictly monotonic angle interval "
+            "with at least two points."
+        )
+    return values if values[0] < values[-1] else values[::-1]
+
+
+def _cut_basis(configuration, beta, **params):
+    """Evaluate the unit momentum basis using the same rotations as the forward map."""
+    forward = get_kconv_forward(configuration)
+    # For Type1 and Type2 the columns multiply cos(alpha) and sin(alpha).
+    # With a deflector they multiply cos(eta), alpha sinc(eta) and beta sinc(eta).
+    if configuration in (AxesConfiguration.Type1, AxesConfiguration.Type2):
+        angles = np.array([0.0, 90.0])
+    else:
+        angles = np.array([0.0, 90.0, 0.0])
+        beta = np.array([0.0, 0.0, 90.0])
+    x, y, p = forward(
+        angles,
+        beta,
+        1 / erlab.constants.rel_kconv**2,
+        return_kperp=True,
+        **params,
+    )
+    return np.array((x, y, p) if _slit_axis_name(configuration) == "kx" else (y, x, p))
+
+
+def _centered_cut(configuration, beta, **params):
+    """Test whether the transverse projection vanishes for every detector angle."""
+    if configuration in (AxesConfiguration.Type1, AxesConfiguration.Type2):
+        a, b = _fixed_beta_other_axis_coefficients(configuration, beta, **params)
+    else:
+        # The transverse direction is a cos(eta) + (b alpha + c beta) sinc(eta).
+        a, b, c = _cut_basis(configuration, 0.0, **params)[1]
+        b = np.maximum(abs(b), np.abs(c * np.deg2rad(beta)))
+    return np.maximum(np.abs(a), np.abs(b)) <= 64 * np.finfo(float).eps
+
+
+def _fixed_hv_offset(hv, kinetic_energy):
+    """Check where ``hv - kinetic_energy`` stays constant across the scan."""
+    dim = hv.dims[0]
+    if dim not in getattr(kinetic_energy, "dims", ()):
+        return None
+    h = np.asarray(hv, dtype=float)
+    if (
+        h.size < 2
+        or not np.isfinite(h).all()
+        or not (np.all(np.diff(h) > 0) or np.all(np.diff(h) < 0))
+    ):
+        return None
+    # Use the measured curve for every resolved departure from a constant offset.
+    kinetic = kinetic_energy.astype(float)
+    offset = hv.astype(float) - kinetic
+    first = offset.isel({dim: 0 if h[0] < h[-1] else -1}, drop=True)
+    tol = 16 * np.finfo(float).eps * max(1.0, abs(h[0]), abs(h[-1]))
+    ordered = (kinetic.diff(dim) * np.sign(h[-1] - h[0]) > 0).all(dim)
+    return first, ordered & (np.abs(offset - first) <= tol).all(dim)
+
+
+def _expand_hv_targets(alpha, kinetic, other, error, offset, *, axis):
+    photon = np.asarray(kinetic + offset)
+    tol = error * max(1.0, abs(axis[0]), abs(axis[-1]))
+    _kspace_inverse.restore_samples(photon, tol, axis, mask_outside=True)
+    valid = np.isfinite(photon)
+    return np.where(valid, alpha, np.nan), photon, np.where(valid, other, np.nan)
 
 
 def exact_hv_cut_coords(
@@ -817,47 +1411,34 @@ def exact_hv_cut_coords(
     xi0=0.0,
     beta0=0.0,
 ):
-    r"""Return exact ``alpha``, ``hv``, and carried momentum targets for 2D cuts.
+    r"""Return source angles, photon energies and transverse momentum for a cut.
 
-    This function exposes the exact :math:`h\nu`-dependent cut inversion used by
-    :meth:`xarray.DataArray.kspace.convert` when the dataset has no ``beta`` dimension.
+    For fixed geometry, the slit-parallel momentum and the surface-normal momentum
+    outside the sample determine the emission direction and kinetic energy. Let
+    :math:`C = \hbar^2/(2m_e)` and :math:`p = \sqrt{k_z^2 - V_0/C}`. For ``Type1``,
+    ``Type2``, and deflector analyzers at zero deflection, the inverse solves the
+    linear projection of :math:`(k\cos\alpha, k\sin\alpha)` onto
+    :math:`(k_\mathrm{slit}, p)`. At nonzero deflection, it solves
+    :math:`p u_\mathrm{slit}(\alpha) - k_\mathrm{slit} u_\perp(\alpha) = 0` using the
+    direction cosines of the emitted electron.
 
-    The calculation proceeds in three exact sampled steps.
+    At fixed binding energy :math:`E_b` and analyzer work function :math:`\Phi_A`,
+    the difference :math:`h\nu - E_k = \Phi_A - E_b` stays constant throughout
+    the scan. ERLabPy uses negative :math:`E_b` for occupied states. Channels
+    with the same geometry, inner potential and target momentum share the
+    solution for the analyzer angle and kinetic energy :math:`E_k = C k^2`.
 
-    1. Recover :math:`\alpha_{\mathrm{source}}(h\nu)` on the measured source grid with
-       :func:`exact_cut_alpha`.
-    2. Reconstruct the in-plane momentum perpendicular to the slit on that same source
-       grid. For slit analyzers this is
+    ERLabPy applies the angular offsets before checking the geometry. If the
+    geometry, inner potential, target slit momentum or :math:`h\nu - E_k` varies
+    with photon energy, ERLabPy uses the inverse in :func:`exact_cut_alpha` for
+    each measured frame. It then interpolates the angle, photon energy and
+    transverse momentum along the resulting monotonic :math:`k_z(h\nu)` curve.
+    Interpolation requires adjacent frames with valid geometry.
 
-       .. math::
-
-           k_{\mathrm{other}} = k(C \cos\alpha + D \sin\alpha),
-
-       with geometry-dependent coefficients :math:`C` and :math:`D`. For deflector
-       analyzers, :math:`k_x` and :math:`k_y` are reconstructed directly from the exact
-       forward transform.
-    3. Build the exact sampled out-of-plane source curve from the free-electron
-       final-state relation
-
-    .. math::
-
-        k_z(h\nu)^2 = \frac{2 m_e}{\hbar^2}\left(E_k(h\nu) + V_0\right) - k_x(h\nu)^2 -
-        k_y(h\nu)^2,
-
-    with
-
-    .. math::
-
-        E_k(h\nu) = h\nu - \Phi + E_b,
-
-    where :math:`\Phi` is the work function and :math:`E_b` is the binding energy.
-
-    The implementation then inverts the sampled monotonic curve :math:`k_z(h\nu)` along
-    the measured ``hv`` axis to obtain ``hv_target`` and uses the same interpolation to
-    obtain ``alpha_target`` and the carried orthogonal in-plane momentum
-    ``other_target`` on the target grid. As with :func:`exact_cut_alpha`, invertibility
-    still requires the sampled source relation to remain one-to-one over the measured
-    interval.
+    Each independent scan uses its own geometry. Shared indexes must contain the
+    same labels, which may be in a different order. Use a DataArray for a varying
+    sample orientation or inner potential. Unlabelled vectors of ``beta`` and
+    ``kinetic_energy`` follow the measured photon energies.
 
     Parameters
     ----------
@@ -867,15 +1448,17 @@ def exact_hv_cut_coords(
     kz
         Target :math:`k_z` values in Å⁻¹.
     beta
-        Analyzer angle :math:`\beta` in degrees on the source grid. This may be a
-        scalar, an array-like object, or an :class:`xarray.DataArray`.
+        Mapping angle :math:`\beta` in degrees. This is the polar angle for ``Type1``,
+        the tilt angle for ``Type2`` and the deflection angle for ``Type1DA`` and
+        ``Type2DA``. It must be constant across the detector in each frame.
+        Supply a scalar, an array-like object or an :class:`xarray.DataArray`.
+        An unlabelled vector supplies one value per photon energy.
     hv
-        Measured photon-energy coordinate in eV. This defines the sampled source axis
-        along which the exact :math:`k_z(h\nu)` relation is inverted.
+        Measured photon-energy coordinate in eV. Its endpoints set the scan limits.
     kinetic_energy
         Kinetic energy :math:`E_k` in eV on the source grid.
     alpha_reference
-        Measured source ``alpha`` coordinate in degrees.
+        Measured analyzer angles :math:`\alpha` in degrees.
     configuration
         Experimental configuration, one of :class:`erlab.constants.AxesConfiguration`.
     inner_potential
@@ -883,12 +1466,13 @@ def exact_hv_cut_coords(
     delta
         Sample azimuth :math:`\delta` in degrees.
     chi
-        Deflector rotation angle :math:`\chi` in degrees. Used only for ``Type1DA`` and
+        Sample polar angle :math:`\chi` in degrees. Used only for ``Type1DA`` and
         ``Type2DA``.
     chi0
         Offset :math:`\chi_0` in degrees. Used only for ``Type1DA`` and ``Type2DA``.
     xi
-        Sample tilt :math:`\xi` in degrees.
+        Sample rotation :math:`\xi` in degrees. This is the polar angle for
+        ``Type2`` and the tilt angle for the other configurations.
     xi0
         Offset :math:`\xi_0` in degrees.
     beta0
@@ -898,114 +1482,100 @@ def exact_hv_cut_coords(
     -------
     tuple of xarray.DataArray
         ``(alpha_target, hv_target, other_target)`` where ``other_target`` is the
-        carried in-plane momentum perpendicular to the slit.
+        carried in-plane momentum perpendicular to the slit. The units are degrees,
+        eV and Å⁻¹, respectively. The arrays are unnamed and retain compatible
+        coordinates on the target grid and independent scan dimensions.
 
     Raises
     ------
     ValueError
-        If the exact sampled source relation is not invertible on the measured interval.
+        If ``beta`` varies along the detector or the source relation is not invertible
+        on the measured interval.
 
     """
     configuration = _normalize_configuration(configuration)
 
-    slit_axis = _slit_axis_name(configuration)
-    slit_momentum, _, _ = _exact_slit_target_coord(
+    fields, dims, labels = _cut_coords(
         slit_momentum,
-        slit_axis=slit_axis,
-        context="exact hv-cut conversion",
-    )
-    hv, hv_dim = _exact_1d_coord(
-        hv,
-        name="hv",
-        default_dim="hv",
-        context="exact hv-cut conversion",
-    )
-    kz, kz_dim = _exact_1d_coord(
-        kz,
-        name="kz",
-        default_dim="kz",
-        context="exact hv-cut conversion",
-    )
-
-    alpha_source = exact_cut_alpha(
-        slit_momentum,
-        beta,
-        kinetic_energy,
-        alpha_reference,
         configuration,
-        delta=delta,
-        chi=chi,
-        chi0=chi0,
-        xi=xi,
-        xi0=xi0,
-        beta0=beta0,
+        kz=kz,
+        hv=hv,
+        reference=alpha_reference,
+        energy=kinetic_energy,
+        **_cut_angles(configuration, beta, delta, chi, chi0, xi, xi0, beta0),
+        potential=inner_potential,
     )
-    other_source = _exact_other_axis_momentum(
-        alpha_source,
-        beta,
-        kinetic_energy,
-        configuration,
-        delta=delta,
-        chi=chi,
-        chi0=chi0,
-        xi=xi,
-        xi0=xi0,
-        beta0=beta0,
-    )
+    return _cut_results(fields, dims, labels, transpose_coords=True)
 
-    if slit_axis == "kx":
-        kx_source = slit_momentum
-        ky_source = other_source
-    else:
-        kx_source = other_source
-        ky_source = slit_momentum
 
-    kz_source = kz_func(kinetic_energy, inner_potential, kx_source, ky_source)
-    hv_target = _interp_exact_source_curve(
-        kz_source,
-        hv,
+def _sampled_hv_cut(configuration, *, kz, hv, potential, **inputs):
+    """Interpolate on the measured normal momentum curve."""
+    slit = inputs["slit"]
+    alpha, kinetic, other = _angular_inverse(configuration, inputs, output="hv")
+    kx, ky = (slit, other) if _slit_axis_name(configuration) == "kx" else (other, slit)
+    source = kz_func(kinetic, potential, kx, ky)
+    return _interpolate_cut(source, (alpha, hv, other), kz, hv.dims[0])
+
+
+def _fixed_hv_cut(configuration, offset, *, slit, kz, hv, reference, **params):
+    """Solve for the emission direction once per distinct scan geometry."""
+    # Check for repeated target columns only if they are already in memory.
+    # Reading a lazy grid here would load it again during the numerical solve.
+    if slit.chunks is None:
+        params["slit"] = slit
+    for dim in offset.dims:
+        reduced, same = _constant_over(params, dim)
+        if same.all():
+            params = reduced
+    slit = params.pop("slit", slit)
+    beta = params.pop("beta")
+    potential = params.pop("potential")
+    axis = _cut_axis(reference)
+    scale = erlab.constants.rel_kzconv
+
+    def solve(s, z, beta, potential, *angles):
+        basis = _cut_basis(
+            configuration, beta, **dict(zip(params, angles, strict=True))
+        )
+        return _kspace_inverse.hv_cut(
+            s,
+            z,
+            axis=axis,
+            basis=basis,
+            deflection=np.deg2rad(float(beta)) if basis.shape[1] == 3 else 0.0,
+            potential=float(potential) / scale,
+            energy_scale=scale,
+        )
+
+    # Keep independent momentum axes in the numerical solver. Only iterate
+    # over settings that change between scans, never over pixels or energies.
+    constants = (beta, potential, *params.values())
+    dims = {d for v in constants for d in getattr(v, "dims", ())}
+    core = []
+    if dims:
+        slit, kz = xarray.broadcast(slit, kz)
+        core = [d for d in slit.dims if d not in dims]
+    solution = xarray.apply_ufunc(
+        solve,
+        slit,
         kz,
-        source_dim=hv_dim,
-        target_dim=kz_dim,
+        *constants,
+        input_core_dims=[core, core] + [[]] * len(constants),
+        output_core_dims=[core] * 4,
+        vectorize=bool(dims),
+        dask="parallelized",
+        dask_gufunc_kwargs={"allow_rechunk": True},
+        output_dtypes=[np.float64] * 4,
     )
-    alpha_target = _interp_exact_source_curve(
-        kz_source,
-        alpha_source,
-        kz,
-        source_dim=hv_dim,
-        target_dim=kz_dim,
+    return xarray.apply_ufunc(
+        _expand_hv_targets,
+        *solution,
+        offset,
+        kwargs={"axis": np.sort(np.asarray(hv, dtype=float))},
+        output_core_dims=[[], [], []],
+        dask="parallelized",
+        output_dtypes=[np.float64] * 3,
     )
-
-    alpha_target = _transpose_exact_target(
-        alpha_target,
-        slit_axis,
-        kz_dim,
-        kinetic_energy,
-        excluded_dim=hv_dim,
-    )
-    hv_target = _transpose_exact_target(
-        hv_target,
-        slit_axis,
-        kz_dim,
-        kinetic_energy,
-        excluded_dim=hv_dim,
-    )
-    carried_source = ky_source if slit_axis == "kx" else kx_source
-    other_target = _transpose_exact_target(
-        _interp_exact_source_curve(
-            kz_source,
-            carried_source,
-            kz,
-            source_dim=hv_dim,
-            target_dim=kz_dim,
-        ),
-        slit_axis,
-        kz_dim,
-        kinetic_energy,
-        excluded_dim=hv_dim,
-    )
-
-    return alpha_target, hv_target, other_target
 
 
 def _offsets_from_normal_emission(
@@ -1109,12 +1679,11 @@ def _kconv_forward_type1(
     *,
     return_kperp=False,
 ):
-    k_tot = erlab.constants.rel_kconv * np.sqrt(kinetic_energy)
-    cd, sd = np.cos(np.deg2rad(delta)), np.sin(np.deg2rad(delta))  # δ
-    cx, sx = np.cos(np.deg2rad(xi - xi0)), np.sin(np.deg2rad(xi - xi0))  # ξ - ξ0
-    alpha_r, beta_r = np.deg2rad(alpha), np.deg2rad(beta - beta0)
-    ca, cb = np.cos(alpha_r), np.cos(beta_r)
-    sa, sb = np.sin(alpha_r), np.sin(beta_r)
+    k_tot = _momentum_magnitude(kinetic_energy)
+    cd, sd = _cos_sin(delta)
+    cx, sx = _cos_sin(xi, xi0)
+    ca, sa = _cos_sin(alpha)
+    cb, sb = _cos_sin(beta, beta0)
     return _calc_forward_type1(
         k_tot, cd, sd, cx, sx, ca, sa, cb, sb, return_kperp=return_kperp
     )
@@ -1123,19 +1692,23 @@ def _kconv_forward_type1(
 @broadcast_args
 def _calc_inverse_type1(kx, ky, k_sq, k, cx, sx, cd, sd, beta0):
     kperp_expr = "sqrt(k_sq - kx**2 - ky**2)"
-    alpha = ne.evaluate(f"arcsin((sx * ({kperp_expr}) - cx * (cd * kx + sd * ky)) / k)")
+    alpha = ne.evaluate(
+        "_DEGREES_PER_RADIAN * "
+        f"arcsin((sx * ({kperp_expr}) - cx * (cd * kx + sd * ky)) / k)"
+    )
     beta = ne.evaluate(
+        "beta0 + _DEGREES_PER_RADIAN * "
         f"arctan2(sd * kx - cd * ky, sx * (cd * kx + sd * ky) + cx * ({kperp_expr}))"
     )
-    return np.rad2deg(alpha), np.rad2deg(beta) + beta0
+    return alpha[()], beta[()]
 
 
 def _kconv_inverse_type1(
     kx, ky, kperp, kinetic_energy, delta=0.0, xi=0.0, xi0=0.0, beta0=0.0
 ):
-    k_tot = erlab.constants.rel_kconv * np.sqrt(kinetic_energy)
-    cd, sd = np.cos(np.deg2rad(delta)), np.sin(np.deg2rad(delta))  # δ
-    cx, sx = np.cos(np.deg2rad(xi - xi0)), np.sin(np.deg2rad(xi - xi0))  # ξ - ξ0
+    k_tot = _momentum_magnitude(kinetic_energy)
+    cd, sd = _cos_sin(delta)
+    cx, sx = _cos_sin(xi, xi0)
     if kperp is None:
         k_sq = k_tot**2
         k = k_tot
@@ -1170,12 +1743,11 @@ def _kconv_forward_type2(
     *,
     return_kperp=False,
 ):
-    k_tot = erlab.constants.rel_kconv * np.sqrt(kinetic_energy)
-    cd, sd = np.cos(np.deg2rad(delta)), np.sin(np.deg2rad(delta))  # δ
-    cx, sx = np.cos(np.deg2rad(xi - xi0)), np.sin(np.deg2rad(xi - xi0))  # ξ - ξ0
-    alpha_r, beta_r = np.deg2rad(alpha), np.deg2rad(beta - beta0)
-    ca, sa = np.cos(alpha_r), np.sin(alpha_r)
-    cb, sb = np.cos(beta_r), np.sin(beta_r)
+    k_tot = _momentum_magnitude(kinetic_energy)
+    cd, sd = _cos_sin(delta)
+    cx, sx = _cos_sin(xi, xi0)
+    ca, sa = _cos_sin(alpha)
+    cb, sb = _cos_sin(beta, beta0)
     return _calc_forward_type2(
         k_tot, cd, sd, cx, sx, ca, sa, cb, sb, return_kperp=return_kperp
     )
@@ -1185,17 +1757,22 @@ def _kconv_forward_type2(
 def _calc_inverse_type2(kx, ky, k_sq, k, cx, sx, cd, sd, beta0):
     kperp_expr = "sqrt(k_sq - kx**2 - ky**2)"
     kproj_expr = "sqrt(k_sq - (sd * kx - cd * ky) ** 2)"
-    alpha = ne.evaluate(f"arcsin((sx * ({kproj_expr}) - cx * (sd * kx - cd * ky)) / k)")
-    beta = ne.evaluate(f"arctan2(cd * kx + sd * ky, {kperp_expr})")
-    return np.rad2deg(alpha), np.rad2deg(beta) + beta0
+    alpha = ne.evaluate(
+        "_DEGREES_PER_RADIAN * "
+        f"arcsin((sx * ({kproj_expr}) - cx * (sd * kx - cd * ky)) / k)"
+    )
+    beta = ne.evaluate(
+        f"beta0 + _DEGREES_PER_RADIAN * arctan2(cd * kx + sd * ky, {kperp_expr})"
+    )
+    return alpha[()], beta[()]
 
 
 def _kconv_inverse_type2(
     kx, ky, kperp, kinetic_energy, delta=0.0, xi=0.0, xi0=0.0, beta0=0.0
 ):
-    k_tot = erlab.constants.rel_kconv * np.sqrt(kinetic_energy)
-    cd, sd = np.cos(np.deg2rad(delta)), np.sin(np.deg2rad(delta))  # δ
-    cx, sx = np.cos(np.deg2rad(xi - xi0)), np.sin(np.deg2rad(xi - xi0))  # ξ - ξ0
+    k_tot = _momentum_magnitude(kinetic_energy)
+    cd, sd = _cos_sin(delta)
+    cx, sx = _cos_sin(xi, xi0)
     if kperp is None:
         k_sq = k_tot**2
         k = k_tot
@@ -1239,11 +1816,12 @@ def _kconv_forward_type2_da(
     *,
     return_kperp=False,
 ):
-    k_tot = erlab.constants.rel_kconv * np.sqrt(kinetic_energy)
-    cd, sd = np.cos(np.deg2rad(delta)), np.sin(np.deg2rad(delta))  # δ, azimuth
-    cx, sx = np.cos(np.deg2rad(xi - xi0)), np.sin(np.deg2rad(xi - xi0))  # ξ
-    cc, sc = np.cos(np.deg2rad(chi - chi0)), np.sin(np.deg2rad(chi - chi0))  # χ
-    ar, br = np.deg2rad(alpha), np.deg2rad(beta)
+    k_tot = _momentum_magnitude(kinetic_energy)
+    cd, sd = _cos_sin(delta)
+    cx, sx = _cos_sin(xi, xi0)
+    cc, sc = _cos_sin(chi, chi0)
+    ar = np.deg2rad(_geometry_value(alpha))
+    br = np.deg2rad(_geometry_value(beta))
     absq = np.sqrt(ar**2 + br**2)
     scab, cab = _sinc(absq), np.cos(absq)
 
@@ -1305,10 +1883,10 @@ def _calc_inverse_type2_da(kx, ky, k_sq, k, cd, sd, cx, sx, cc, sc):
 def _kconv_inverse_type2_da(
     kx, ky, kperp, kinetic_energy, delta=0.0, chi=0.0, chi0=0.0, xi=0.0, xi0=0.0
 ):
-    k_tot = erlab.constants.rel_kconv * np.sqrt(kinetic_energy)
-    cd, sd = np.cos(np.deg2rad(delta)), np.sin(np.deg2rad(delta))  # δ, azimuth
-    cx, sx = np.cos(np.deg2rad(xi - xi0)), np.sin(np.deg2rad(xi - xi0))  # ξ
-    cc, sc = np.cos(np.deg2rad(chi - chi0)), np.sin(np.deg2rad(chi - chi0))  # χ
+    k_tot = _momentum_magnitude(kinetic_energy)
+    cd, sd = _cos_sin(delta)
+    cx, sx = _cos_sin(xi, xi0)
+    cc, sc = _cos_sin(chi, chi0)
 
     if kperp is None:
         k_sq = k_tot**2
@@ -1333,7 +1911,7 @@ def _kconv_forward_type1_da(
     return_kperp=False,
 ):
     return _kconv_forward_type2_da(
-        -beta,
+        -_geometry_value(beta),
         alpha,
         kinetic_energy,
         delta,
@@ -1368,13 +1946,15 @@ def _fixed_beta_slit_coefficients(
     Parameters
     ----------
     configuration
-        Experimental configuration. Only type I and type II are supported.
+        Experimental configuration. Only ``Type1`` and ``Type2`` are supported.
     beta
-        Fixed analyzer angle :math:`\beta` in degrees.
+        Fixed mapping angle :math:`\beta` in degrees. This is the polar angle for
+        ``Type1`` and the tilt angle for ``Type2``.
     delta
         Sample azimuth :math:`\delta` in degrees.
     xi
-        Sample tilt :math:`\xi` in degrees.
+        Sample rotation :math:`\xi` in degrees. This is the tilt angle for
+        ``Type1`` and the polar angle for ``Type2``.
     xi0
         Offset :math:`\xi_0` in degrees.
     beta0
@@ -1391,13 +1971,9 @@ def _fixed_beta_slit_coefficients(
     """
     configuration = AxesConfiguration(configuration)
 
-    delta_r = np.deg2rad(delta)
-    beta_bar = np.deg2rad(beta - beta0)
-    xi_bar = np.deg2rad(xi - xi0)
-
-    cd, sd = np.cos(delta_r), np.sin(delta_r)
-    cb, sb = np.cos(beta_bar), np.sin(beta_bar)
-    cx, sx = np.cos(xi_bar), np.sin(xi_bar)
+    cd, sd = _cos_sin(delta)
+    cb, sb = _cos_sin(beta, beta0)
+    cx, sx = _cos_sin(xi, xi0)
 
     match configuration:  # pragma: no branch
         case AxesConfiguration.Type1:
@@ -1431,13 +2007,9 @@ def _fixed_beta_other_axis_coefficients(
     """
     configuration = AxesConfiguration(configuration)
 
-    delta_r = np.deg2rad(delta)
-    beta_bar = np.deg2rad(beta - beta0)
-    xi_bar = np.deg2rad(xi - xi0)
-
-    cd, sd = np.cos(delta_r), np.sin(delta_r)
-    cb, sb = np.cos(beta_bar), np.sin(beta_bar)
-    cx, sx = np.cos(xi_bar), np.sin(xi_bar)
+    cd, sd = _cos_sin(delta)
+    cb, sb = _cos_sin(beta, beta0)
+    cx, sx = _cos_sin(xi, xi0)
 
     match configuration:  # pragma: no branch
         case AxesConfiguration.Type1:
@@ -1450,86 +2022,55 @@ def _fixed_beta_other_axis_coefficients(
             )
 
 
-def _align_periodic_radians(angle, reference):
-    return angle + 2 * np.pi * np.round((reference - angle) / (2 * np.pi))
+@numba.extending.register_jitable(inline="always")
+def _edge_tolerance(endpoint, neighbor, scale=1.0):
+    """Bound roundoff at a measured endpoint by half the nearest interval."""
+    tol = 64 * np.finfo(np.float64).eps * max(scale, abs(endpoint))
+    return min(tol, 0.5 * abs(neighbor - endpoint))
 
 
-def _candidate_alpha_from_slit(u, psi: float, sign: int, reference=None):
-    alpha = psi + sign * np.arccos(np.clip(u, -1.0, 1.0))
-    if reference is not None:
-        return _align_periodic_radians(alpha, reference)
-    return alpha
+def _restore_map_samples(values, axis, *, scale=1.0):
+    """Correct roundoff in the inverse coordinates of one output block."""
+    axis = np.asarray(axis, dtype=float)
+    if axis.ndim != 1 or axis.size < 2:
+        return values
+    if axis[0] > axis[-1]:
+        axis = axis[::-1]
+    # The inverse owns these arrays. Restore samples before broadcasting them
+    # over the remaining axes of the block.
+    values = np.asarray(values, dtype=float, order="C")
+    tol = 64 * np.finfo(float).eps * max(scale, abs(axis[0]), abs(axis[-1]))
+    _kspace_inverse.restore_samples(values, tol, axis, mask_outside=False)
+    return values
 
 
-def _select_slit_branch_1d(alpha_reference_r, u_reference_norm, psi) -> np.int8:
-    alpha_reference_r = np.asarray(alpha_reference_r, dtype=float)
-    u_reference_norm = np.asarray(u_reference_norm, dtype=float)
-    psi = float(np.asarray(psi, dtype=float))
+@numba.njit(cache=True, nogil=True)
+def _interp_monotonic(source, values, target):
+    """Broadcast independent curves and interpolate along the last axis."""
+    shape = np.broadcast_shapes(source.shape[:-1], values.shape[:-1], target.shape[:-1])
+    source = np.broadcast_to(source, shape + source.shape[-1:])
+    values = np.broadcast_to(values, shape + values.shape[-1:])
+    target = np.broadcast_to(target, shape + target.shape[-1:])
+    out = np.empty(target.shape)
+    for index in np.ndindex(shape):
+        out[index] = _interp_monotonic_1d(source[index], values[index], target[index])
+    return out
 
-    if alpha_reference_r.ndim != 1 or u_reference_norm.ndim != 1:
-        raise ValueError(
-            "_select_slit_branch_1d expects one-dimensional reference slices."
+
+@numba.njit(cache=True, fastmath={"contract"})
+def _interp_monotonic_1d(source_coord, source_values, target_coord) -> np.ndarray:
+    """Invert a strictly monotonic curve without interpolating across gaps."""
+    positions = np.flatnonzero(np.isfinite(source_coord) & np.isfinite(source_values))
+    if positions.size == 0:
+        return np.full(target_coord.shape, np.nan)
+    source_coord = source_coord[positions]
+    source_values = source_values[positions]
+    scale = max(1.0, abs(source_coord[0]), abs(source_coord[-1]))
+    roundoff = 64 * np.finfo(np.float64).eps * scale
+    if positions.size == 1:
+        return np.where(
+            np.abs(target_coord - source_coord[0]) <= roundoff, source_values[0], np.nan
         )
-    if alpha_reference_r.shape != u_reference_norm.shape:
-        raise ValueError(
-            "Reference alpha and normalized slit momentum must have matching shapes."
-        )
-    if alpha_reference_r.size < 2:
-        raise ValueError(
-            "Exact slit-cut conversion requires at least two alpha reference points."
-        )
-
-    du = np.diff(u_reference_norm, axis=-1)
-    tol = 1e-12
-    if not (np.all(du >= -tol) or np.all(du <= tol)):
-        raise ValueError(
-            "Exact slit-cut conversion is not invertible over the measured alpha "
-            "range because the slit-axis momentum turns around within that interval."
-            + _EXACT_CUT_METADATA_HINT
-        )
-    if np.all(np.abs(du) <= tol):
-        raise ValueError(
-            "Exact slit-cut conversion is ill-defined because the measured alpha range "
-            "maps to an effectively constant slit momentum." + _EXACT_CUT_METADATA_HINT
-        )
-
-    ref_plus = _candidate_alpha_from_slit(u_reference_norm, psi, 1, alpha_reference_r)
-    ref_minus = _candidate_alpha_from_slit(u_reference_norm, psi, -1, alpha_reference_r)
-
-    err_plus = np.nanmax(np.abs(ref_plus - alpha_reference_r))
-    err_minus = np.nanmax(np.abs(ref_minus - alpha_reference_r))
-    if not np.isfinite(err_plus) or not np.isfinite(err_minus):
-        raise ValueError(
-            "Exact slit-cut conversion could not determine a valid inverse branch."
-            + _EXACT_CUT_METADATA_HINT
-        )
-
-    return np.int8(1 if err_plus <= err_minus else -1)
-
-
-def _select_slit_branch(alpha_reference_r, u_reference_norm, psi) -> np.ndarray:
-    return np.vectorize(_select_slit_branch_1d, signature="(n),(n),()->()")(
-        alpha_reference_r,
-        u_reference_norm,
-        psi,
-    ).astype(np.int8)
-
-
-def _interp_monotonic_interpn_1d(
-    source_coord, source_values, target_coord
-) -> np.ndarray:
-    source_coord = np.asarray(source_coord, dtype=float)
-    source_values = np.asarray(source_values, dtype=float)
-    target_coord = np.asarray(target_coord, dtype=float)
-
-    out = np.full(target_coord.shape, np.nan, dtype=float)
-
-    finite = np.isfinite(source_coord) & np.isfinite(source_values)
-    source_coord = source_coord[finite]
-    source_values = source_values[finite]
-
-    if source_coord.size < 2:
-        return out
 
     dif = np.diff(source_coord)
     tol = 1e-12
@@ -1553,48 +2094,42 @@ def _interp_monotonic_interpn_1d(
         )
 
     if source_coord[0] > source_coord[-1]:
+        positions = positions[::-1]
         source_coord = source_coord[::-1]
         source_values = source_values[::-1]
 
-    return np.interp(
-        target_coord,
-        source_coord,
-        source_values,
-        left=np.nan,
-        right=np.nan,
-    )
+    low, high = source_coord[0], source_coord[-1]
+    low_tol = _edge_tolerance(low, source_coord[1])
+    high_tol = _edge_tolerance(high, source_coord[-2])
+    result = np.full(target_coord.shape, np.nan)
+    j = 1
+    for i, x in enumerate(target_coord):
+        if not low < x < high:
+            if 0 <= low - x <= low_tol:
+                result[i] = source_values[0]
+            elif 0 <= x - high <= high_tol:
+                result[i] = source_values[-1]
+            continue
 
+        # Consecutive targets usually fall in the same or an adjacent interval.
+        if x > source_coord[j]:
+            j += 1
+        elif x < source_coord[j - 1]:
+            j -= 1
+        if not source_coord[j - 1] <= x <= source_coord[j]:
+            j = np.searchsorted(source_coord, x)
 
-def _interp_exact_source_curve(
-    source_coord: xarray.DataArray,
-    source_values,
-    target_coord: xarray.DataArray,
-    *,
-    source_dim: str,
-    target_dim: str | None,
-) -> xarray.DataArray:
-    input_core_dims: list[list[str]] = [[source_dim], [source_dim], []]
-    output_core_dims: list[list[str]] = [[]]
-    dask_gufunc_kwargs: dict[str, dict[str, int]] | None = None
-    if target_dim is not None:
-        input_core_dims[2] = [target_dim]
-        output_core_dims[0] = [target_dim]
-        dask_gufunc_kwargs = {
-            "output_sizes": {target_dim: target_coord.sizes[target_dim]}
-        }
-
-    return xarray.apply_ufunc(
-        _interp_monotonic_interpn_1d,
-        source_coord,
-        source_values,
-        target_coord,
-        input_core_dims=input_core_dims,
-        output_core_dims=output_core_dims,
-        vectorize=True,
-        dask="parallelized",
-        dask_gufunc_kwargs=dask_gufunc_kwargs,
-        output_dtypes=[np.float64],
-    )
+        # Recover measured samples before testing for a gap. An interpolated
+        # value requires two consecutive frames with valid geometry.
+        left, right = source_coord[j - 1], source_coord[j]
+        nearest = j - 1 if x - left < right - x else j
+        distance = abs(x - source_coord[nearest])
+        if distance == 0.0 or distance <= roundoff < 0.5 * (right - left):
+            result[i] = source_values[nearest]
+        elif abs(positions[j] - positions[j - 1]) == 1:
+            slope = (source_values[j] - source_values[j - 1]) / (right - left)
+            result[i] = source_values[j - 1] + slope * (x - left)
+    return result
 
 
 def _exact_1d_coord(
@@ -1603,96 +2138,39 @@ def _exact_1d_coord(
     name: str,
     default_dim: str,
     context: str,
-) -> tuple[xarray.DataArray, str]:
-    if isinstance(values, xarray.DataArray):
-        if values.ndim != 1:
-            raise ValueError(f"`{name}` must be one-dimensional for {context}.")
-        return values, str(values.dims[0])
-
-    values = np.asarray(values, dtype=float)
+) -> xarray.DataArray:
+    if not isinstance(values, xarray.DataArray):
+        values = np.asarray(values, dtype=float)
     if values.ndim != 1:
         raise ValueError(f"`{name}` must be one-dimensional for {context}.")
-    return xarray.DataArray(values, dims=(default_dim,)), default_dim
-
-
-def _exact_array(
-    values,
-    *,
-    name: str,
-    default_dim: str,
-) -> tuple[xarray.DataArray, bool]:
     if isinstance(values, xarray.DataArray):
-        return values, True
+        return values
+    return xarray.DataArray(values, dims=default_dim)
+
+
+def _slit_target(values, configuration, *, photon=False) -> xarray.DataArray:
+    """Keep labelled targets intact and name the axes of positional grids."""
+    axis = _slit_axis_name(configuration)
+    analytic = not photon and configuration in (
+        AxesConfiguration.Type1,
+        AxesConfiguration.Type2,
+    )
+    if isinstance(values, xarray.DataArray):
+        if not analytic and values.ndim > 1 and axis not in values.dims:
+            raise ValueError(
+                "`slit_momentum` must be one-dimensional or contain the slit-axis "
+                f"target dimension {axis!r}."
+            )
+        return values
 
     values = np.asarray(values, dtype=float)
-    if values.ndim == 0:
-        return xarray.DataArray(values), False
-    if values.ndim == 1:
-        return xarray.DataArray(values, dims=(default_dim,)), False
-    return (
-        xarray.DataArray(
-            values,
-            dims=tuple(f"_{name}_dim_{i}" for i in range(values.ndim)),
-        ),
-        False,
+    name = "slit_momentum" if analytic else f"{axis}_target"
+    dims = (
+        (axis,)
+        if values.ndim == 1
+        else tuple(f"_{name}_dim_{i}" for i in range(values.ndim))
     )
-
-
-def _exact_slit_target_coord(
-    slit_momentum,
-    *,
-    slit_axis: str,
-    context: str,
-) -> tuple[xarray.DataArray, str | None, bool]:
-    if isinstance(slit_momentum, xarray.DataArray):
-        if slit_axis in slit_momentum.dims:
-            return slit_momentum, slit_axis, True
-        if slit_momentum.ndim == 1:
-            return slit_momentum, str(slit_momentum.dims[0]), True
-        raise ValueError(
-            "`slit_momentum` must be one-dimensional or contain the slit-axis "
-            f"target dimension for {context}."
-        )
-
-    slit_momentum, _ = _exact_array(
-        slit_momentum,
-        name=f"{slit_axis}_target",
-        default_dim=slit_axis,
-    )
-    return slit_momentum, (slit_axis if slit_momentum.ndim == 1 else None), False
-
-
-def _unwrap_exact_result(result, *, target_is_dataarray: bool):
-    if target_is_dataarray:
-        return result
-    if isinstance(result, xarray.DataArray):
-        return result.values
-    return result
-
-
-def _transpose_exact_target(
-    target: xarray.DataArray,
-    primary_dim: str,
-    secondary_dim: str | None,
-    kinetic_energy,
-    *,
-    excluded_dim: str,
-) -> xarray.DataArray:
-    preferred_dims: list[str] = []
-    if primary_dim in target.dims:
-        preferred_dims.append(primary_dim)
-    if secondary_dim is not None and secondary_dim in target.dims:
-        preferred_dims.append(secondary_dim)
-    if isinstance(kinetic_energy, xarray.DataArray):
-        preferred_dims.extend(
-            [
-                str(d)
-                for d in kinetic_energy.dims
-                if d != excluded_dim and d in target.dims and d not in preferred_dims
-            ]
-        )
-    preferred_dims.extend([str(d) for d in target.dims if d not in preferred_dims])
-    return target.transpose(*preferred_dims)
+    return xarray.DataArray(values, dims=dims)
 
 
 def _fixed_beta_other_axis_momentum(
@@ -1721,9 +2199,9 @@ def _fixed_beta_other_axis_momentum(
     C, D = _fixed_beta_other_axis_coefficients(
         configuration, beta, delta=delta, xi=xi, xi0=xi0, beta0=beta0
     )
-    k_tot = erlab.constants.rel_kconv * np.sqrt(kinetic_energy)
-    alpha_r = np.deg2rad(alpha)
-    return k_tot * (C * np.cos(alpha_r) + D * np.sin(alpha_r))
+    k_tot = _momentum_magnitude(kinetic_energy)
+    ca, sa = _cos_sin(alpha)
+    return k_tot * (C * ca + D * sa)
 
 
 def _exact_other_axis_momentum(
