@@ -9,7 +9,6 @@ __all__ = [
 ]
 
 import itertools
-import math
 import threading
 import typing
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
@@ -114,13 +113,15 @@ class FastInterpolator(scipy.interpolate.RegularGridInterpolator):
             fill_value=fill_value,
         )
 
+    @property
+    def _fast_linear_grid(self) -> bool:
+        """Whether this grid supports the compiled linear interpolation kernels."""
+        return not self.uneven_dims and 1 <= len(self.grid) <= 3
+
     def __call__(self, xi, method: str | None = None, *, serial: bool = False):
         ndim: int = len(self.grid)
         is_linear: bool = method == "linear" or self.method == "linear"
-        nd_supported: bool = ndim in (1, 2, 3)
-        no_extrap: bool = self.fill_value is not None
-
-        if (len(self.uneven_dims) == 0) and is_linear and nd_supported and no_extrap:
+        if is_linear and self._fast_linear_grid and self.fill_value is not None:
             if isinstance(xi, np.ndarray):
                 if xi.ndim == 1:
                     xi_tuple = (xi,)
@@ -226,49 +227,25 @@ def _do_interp3(x, y, z, v0, v1, v2, v3, v4, v5, v6, v7):
     )
 
 
-@numba.njit(nogil=True, cache=True)
-def _calc_interp1(values, v0):
-    i0 = math.floor(v0)
-    n0 = values.shape[0]
-    j0 = min(i0 + 1, n0 - 1)
-    return _do_interp1(v0 - i0, values[i0], values[j0])
+@numba.njit(inline="always")
+def _interval(val, coord):
+    """Return the two contributing indices and linear weight on a uniform grid."""
+    if not coord[0] <= val <= coord[-1]:
+        return -1, -1, np.nan
+    # Estimate from the full span, but use the measured interval for the weight.
+    scale = (coord.size - 1) / (coord[-1] - coord[0])
+    i = max(0, min(int((val - coord[0]) * scale), coord.size - 2))
+    lo, hi = coord[i], coord[i + 1]
+    if lo < val < hi:
+        return i, i + 1, (val - lo) / (hi - lo)
 
-
-@numba.njit(nogil=True, cache=True)
-def _calc_interp2(values, v0, v1):
-    i0, i1 = math.floor(v0), math.floor(v1)
-    n0, n1 = values.shape[:2]
-    j0, j1 = min(i0 + 1, n0 - 1), min(i1 + 1, n1 - 1)
-    return _do_interp2(
-        v0 - i0, v1 - i1, values[i0, i1], values[j0, i1], values[i0, j1], values[j0, j1]
-    )
-
-
-@numba.njit(nogil=True, cache=True)
-def _calc_interp3(values, v0, v1, v2):
-    i0, i1, i2 = math.floor(v0), math.floor(v1), math.floor(v2)
-    n0, n1, n2 = values.shape[:3]
-    j0, j1, j2 = min(i0 + 1, n0 - 1), min(i1 + 1, n1 - 1), min(i2 + 1, n2 - 1)
-    return _do_interp3(
-        v0 - i0,
-        v1 - i1,
-        v2 - i2,
-        values[i0, i1, i2],
-        values[j0, i1, i2],
-        values[i0, j1, i2],
-        values[j0, j1, i2],
-        values[i0, i1, j2],
-        values[j0, i1, j2],
-        values[i0, j1, j2],
-        values[j0, j1, j2],
-    )
-
-
-@numba.njit(nogil=True, cache=True)
-def _val2ind(val, coord):
-    if val > coord[-1] or val < coord[0]:
-        return np.nan
-    return np.divide(val - coord[0], coord[1] - coord[0])
+    # An exact sample has no second contributor. Avoid zero times NaN.
+    if val == lo:
+        return i, i, 0.0
+    j = i + 1 if val == hi else np.searchsorted(coord, val)
+    if val == coord[j]:
+        return j, j, 0.0
+    return j - 1, j, (val - coord[j - 1]) / (coord[j] - coord[j - 1])
 
 
 @numba.extending.register_jitable(inline="always")
@@ -280,12 +257,12 @@ def _interp1_impl(x, values, xc, fill_value=np.nan):
     arr_new = np.empty((n, *values.shape[1:]), values.dtype)
 
     for m in numba.prange(n):
-        v0 = _val2ind(xc_flat[m], x)
+        i0, j0, w0 = _interval(xc_flat[m], x)
 
-        if np.isnan(v0):
+        if i0 < 0:
             arr_new[m] = fill_value
         else:
-            arr_new[m] = _calc_interp1(values, v0)
+            arr_new[m] = _do_interp1(w0, values[i0], values[j0])
 
     return arr_new.reshape(out_shape)
 
@@ -309,12 +286,15 @@ def _interp2_impl(x, y, values, xc, yc, fill_value=np.nan):
     arr_new = np.empty((n, *values.shape[2:]), values.dtype)
 
     for m in numba.prange(n):
-        v0, v1 = _val2ind(xc_flat[m], x), _val2ind(yc_flat[m], y)
+        i0, j0, w0 = _interval(xc_flat[m], x)
+        i1, j1, w1 = _interval(yc_flat[m], y)
 
-        if np.isnan(v0) or np.isnan(v1):
+        if i0 < 0 or i1 < 0:
             arr_new[m] = fill_value
         else:
-            arr_new[m] = _calc_interp2(values, v0, v1)
+            arr_new[m] = _do_interp2(
+                w0, w1, values[i0, i1], values[j0, i1], values[i0, j1], values[j0, j1]
+            )
 
     return arr_new.reshape(out_shape)
 
@@ -338,16 +318,26 @@ def _interp3_impl(x, y, z, values, xc, yc, zc, fill_value=np.nan):
     arr_new = np.empty((n, *values.shape[3:]), values.dtype)
 
     for m in numba.prange(n):
-        v0, v1, v2 = (
-            _val2ind(xc_flat[m], x),
-            _val2ind(yc_flat[m], y),
-            _val2ind(zc_flat[m], z),
-        )
+        i0, j0, w0 = _interval(xc_flat[m], x)
+        i1, j1, w1 = _interval(yc_flat[m], y)
+        i2, j2, w2 = _interval(zc_flat[m], z)
 
-        if np.isnan(v0) or np.isnan(v1) or np.isnan(v2):
+        if i0 < 0 or i1 < 0 or i2 < 0:
             arr_new[m] = fill_value
         else:
-            arr_new[m] = _calc_interp3(values, v0, v1, v2)
+            arr_new[m] = _do_interp3(
+                w0,
+                w1,
+                w2,
+                values[i0, i1, i2],
+                values[j0, i1, i2],
+                values[i0, j1, i2],
+                values[j0, j1, i2],
+                values[i0, i1, j2],
+                values[j0, i1, j2],
+                values[i0, j1, j2],
+                values[j0, j1, j2],
+            )
 
     return arr_new.reshape(out_shape)
 
