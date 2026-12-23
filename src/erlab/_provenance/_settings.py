@@ -85,11 +85,8 @@ class ExecutionSettings:
         if not self.matches_current():
             from erlab.extensions._routine import run_isolated
 
-            # Old records can specify only a subset of the options. Resolve
-            # their remaining defaults before handing the call to another process.
-            settings = self.from_options(self.capture().as_dict() | self.as_dict())
             arguments: dict[str, typing.Any] = dict(kwargs)
-            return run_isolated(settings, function, *args, **arguments)
+            return run_isolated(self, function, *args, **arguments)
         result = function(*args, **kwargs)
         self.check_current()
         return result

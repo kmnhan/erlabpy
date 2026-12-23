@@ -1259,9 +1259,7 @@ class _ExtensionExecutionController(QtCore.QObject):
             input_data=data,
             input_uid="provenance-replay",
             input_snapshot="pinned-source",
-            settings=ExecutionSettings.from_options(operation.execution_options)
-            if operation.execution_options is not None
-            else None,
+            settings=operation.effective_settings(ExecutionSettings.capture()),
         )
         worker = self._routine_worker(job)
         self._pool.start(worker)

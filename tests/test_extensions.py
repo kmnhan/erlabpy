@@ -1680,6 +1680,41 @@ def read(data: xr.DataArray, log: str) -> xr.DataArray:
             assert marker.exists()
 
 
+def test_partial_settings_do_not_leak_between_routine_calls(
+    tmp_path, recorded_worker_owner
+):
+    script = tmp_path / "options.py"
+    script.write_text(
+        """import os
+import xarray as xr
+from erlab.extensions import routine
+
+join = xr.get_options()["arithmetic_join"]
+
+@routine()
+def measure(data: xr.DataArray) -> xr.DataArray:
+    xr.set_options(arithmetic_join="outer")
+    return data.assign_attrs(pid=os.getpid(), join=join)
+"""
+    )
+
+    def measure():
+        return run_routine(
+            xr.DataArray([1]),
+            script=script,
+            routine_id="measure",
+            execution_options={"keep_attrs": True},
+        )
+
+    with xr.set_options(arithmetic_join="inner"):
+        first, second = measure(), measure()
+        assert first.attrs["pid"] == second.attrs["pid"]
+        assert first.attrs["join"] == second.attrs["join"] == "inner"
+    with xr.set_options(arithmetic_join="exact"):
+        assert measure().attrs["join"] == "exact"
+        assert xr.get_options()["arithmetic_join"] == "exact"
+
+
 def test_recorded_options_apply_to_imported_extension_helpers(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

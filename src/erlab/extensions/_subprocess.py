@@ -44,7 +44,14 @@ class WorkerContext:
 
     @classmethod
     def capture(cls, settings: ExecutionSettings) -> WorkerContext:
-        return cls(settings, tuple(sys.path), os.getcwd())
+        from erlab._provenance._settings import ExecutionSettings
+
+        # Partial records inherit the caller's other calculation options.
+        # Restore all of them after each request, including failed imports.
+        resolved = ExecutionSettings.from_options(
+            ExecutionSettings.capture().as_dict() | settings.as_dict()
+        )
+        return cls(resolved, tuple(sys.path), os.getcwd())
 
 
 class WorkerStopped(ExtensionExecutionError):
