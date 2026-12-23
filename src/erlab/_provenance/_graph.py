@@ -2127,8 +2127,8 @@ class ProvenanceGraph:
 
     def _tool_setup(
         self, application: Application, inputs: Sequence[ToolInput]
-    ) -> tuple[ToolProvenanceOperation, ...]:
-        """Check the recorded operands and return steps after the primary selection."""
+    ) -> tuple[dict[str, ToolInput], tuple[ToolProvenanceOperation, ...]]:
+        """Bind the recorded slots and check the steps after the primary selection."""
         operands = tool_operands(inputs, application.operation.input_slots())
         setup: tuple[ToolProvenanceOperation, ...] = ()
         for slot, key in application.inputs:
@@ -2159,7 +2159,7 @@ class ProvenanceGraph:
                 setup = tuple(step.operation for step in steps[count:])
             elif len(steps) != count:
                 raise ValueError("Unexpected preprocessing of an additional tool input")
-        return setup
+        return operands, setup
 
     def _evaluate_tool_preview(
         self,
@@ -2177,7 +2177,7 @@ class ProvenanceGraph:
             raise ValueError("The recorded tool input is unavailable")
         if not application.is_source_view and data.chunks is not None:
             data = data.compute()
-        steps = self._tool_setup(application, (item,))
+        _, steps = self._tool_setup(application, (item,))
         operation = application.operation
         execution = application.execution
         with execution.scope():
@@ -5263,17 +5263,13 @@ class ProvenanceGraph:
                 self._stage_empty_tool(pending.publication, uid, request.inputs)
                 self._accept_step(job, pending, data)
                 return True
-            operations = (
-                (*self._tool_setup(applied, entry.tracked_inputs), applied.operation)
-                if applied is not None
-                else ()
-            )
+            operations: tuple[ToolProvenanceOperation, ...] = ()
+            if applied is not None:
+                operands, setup = self._tool_setup(applied, entry.tracked_inputs)
+                operations = (*setup, applied.operation)
+                data = {slot: data[item.name] for slot, item in operands.items()}
             work = job.calculation = Calculation(
-                data,
-                operations,
-                request.execution,
-                self.tool_report(uid),
-                next(item.name for item in inputs if item.primary),
+                data, operations, request.execution, self.tool_report(uid)
             )
             capability = self._approval(work.code_entries)
             pending.result.approvals.extend(work.code_entries)
@@ -5373,7 +5369,7 @@ class ProvenanceGraph:
             primary = next(item for item in entry.tracked_inputs if item.primary)
             if primary.views:
                 source = application.inputs[0][1]
-                pending.result.values[Pin(source)] = source, inputs[primary.name]
+                pending.result.values[Pin(source)] = source, inputs["data"]
         job.calculation = None
         job.future = None
 

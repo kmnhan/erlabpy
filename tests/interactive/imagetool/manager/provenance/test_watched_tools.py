@@ -2451,7 +2451,8 @@ def test_manager_dntool_source_refresh_is_responsive_and_atomic(
     errors = []
     gui_thread = threading.get_ident()
 
-    def apply(_operation, input_data):
+    def evaluate(_operation, inputs):
+        input_data = inputs["data"]
         calls.append((input_data.copy(deep=True), threading.get_ident()))
         if len(calls) > 1:
             entered.set()
@@ -2461,7 +2462,7 @@ def test_manager_dntool_source_refresh_is_responsive_and_atomic(
                 raise ValueError("Failed source refresh")
         return input_data * 2
 
-    monkeypatch.setattr(DenoiseOperation, "apply", apply)
+    monkeypatch.setattr(DenoiseOperation, "evaluate", evaluate)
     monkeypatch.setattr(
         erlab.interactive.utils.MessageDialog,
         "critical",
@@ -2560,7 +2561,8 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
     release = threading.Event()
     calls = []
 
-    def apply(_operation, input_data):
+    def evaluate(_operation, inputs):
+        input_data = inputs["data"]
         calls.append(input_data.copy(deep=True))
         if len(calls) == 2:
             entered.set()
@@ -2568,7 +2570,7 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
                 raise TimeoutError("Denoise test worker was not released")
         return input_data * 2
 
-    monkeypatch.setattr(DenoiseOperation, "apply", apply)
+    monkeypatch.setattr(DenoiseOperation, "evaluate", evaluate)
     with manager_context() as manager:
         parent = itool(data, manager=False, execute=False)
         parent_index = manager.add_imagetool(parent, show=False)

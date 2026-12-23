@@ -2128,6 +2128,38 @@ def _file_calculations(file_graph, *names):
     return jobs
 
 
+def test_refresh_binds_worker_operands_by_the_recorded_slots():
+    from erlab._provenance._operations import ConcatOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    graph, jobs = _worker_graph()
+    first, second = xr.DataArray([1, 2]), xr.DataArray([3, 4])
+    a, b = graph.add_source("a", first), graph.add_source("b", second)
+    graph.adopt_tool_preview(
+        "joined",
+        operations=(ConcatOperation(dim="scan", input_count=2),),
+        execution=ExecutionSettings.capture(),
+        retain=True,
+        preview=("before", xr.concat([first, second], dim="scan")),
+        tracked_inputs=(
+            ToolInput("reference", Follow("b"), b),
+            ToolInput("signal", Follow("a"), a, primary=True),
+        ),
+        stale=False,
+    )
+    graph.adopt_checkpoint("b", "updated", second * 2)
+    graph.refresh("joined")
+    ((request, run),) = jobs
+    run()
+    graph.finish_worker(request)
+    current = graph.current_revision("joined")
+    assert graph.revision(current).producer.inputs == (
+        ("data", a),
+        ("other_0", "updated"),
+    )
+    np.testing.assert_array_equal(graph.data(current), [[1, 2], [6, 8]])
+
+
 def test_refresh_rechecks_a_deferred_file_after_the_worker_reads_it(tmp_path):
     from erlab._provenance import FileVersion
     from erlab._provenance._operations import ArithmeticOperation

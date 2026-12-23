@@ -120,8 +120,6 @@ class Calculation:
     execution: ExecutionSettings
     report: xr.Dataset | None
 
-    primary: str
-
     def __post_init__(self) -> None:
         if not self.operations and self.report is None:
             raise ValueError(
@@ -157,17 +155,17 @@ class Calculation:
         if not execution_capability_allows(authorization, self.code_entries):
             raise PermissionError("The recorded fit requires approval")
         operation = self.operations[-1] if self.operations else None
-        data = self.inputs[self.primary]
         if (
             self.report is None
             and len(self.operations) == 1
             and isinstance(operation, CallOperation)
+            and not isinstance(operation, GoldFitOperation | ModelFitOperation)
         ):
             with self.execution.scope():
-                return CalculationResult(operation.apply(data).compute())
-        if isinstance(operation, GoldFitOperation):
+                return CalculationResult(operation.evaluate(self.inputs).compute())
+        if self.report is not None and isinstance(operation, GoldFitOperation):
             with self.execution.scope():
-                centers, errors = operation.fit_edge(data)
+                centers, errors = operation.fit_edge(self.inputs["data"])
                 if cancelled():
                     raise CancelledError
                 model = operation.fit_model(centers, errors)
@@ -181,7 +179,7 @@ class Calculation:
                     "fit_settings"
                 ]
                 settings = ResolutionFit(*json.loads(signature))
-                result = settings.run(data, cancelled)
+                result = settings.run(self.inputs["data"], cancelled)
                 return CalculationResult(
                     result.modelfit_best_fit,
                     resolution_report(result, signature),
