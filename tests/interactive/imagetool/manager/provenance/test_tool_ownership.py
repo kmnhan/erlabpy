@@ -154,10 +154,13 @@ def _start_denoising(tool, monkeypatch):
 def _calculate(tool, qtbot, monkeypatch):
     cls = type(tool)
     if cls is Fit2DTool:
+        # These tests need three successful fits, including on deferred inputs.
+        tool.timeout_spin.setValue(10)
         for i in range(3):
             tool._set_current_index(i)
             assert tool._run_fit()
-            qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+            qtbot.wait_until(lambda: tool._fit_thread is None, timeout=15000)
+            assert tool._result_ds_full[i].modelfit_results.item().success
     elif cls is GoldTool:
         _fit_reference(tool, qtbot)
     elif cls is DenoiseTool:
