@@ -3884,6 +3884,36 @@ def test_replay_graph_preserves_script_inputs_after_structured_operation() -> No
     )
 
 
+def test_operations_after_the_last_python_block_run_as_graph_steps():
+    scan = xr.DataArray([np.nan, 2.0, 3.0], dims="x", name="scan")
+    operations = (IselOperation(kwargs={"x": slice(0, 2)}), RenameOperation(name="cut"))
+    spec = script(
+        ScriptCodeOperation(label="Fill gaps", code="derived = scan.fillna(0)"),
+        *operations,
+        start_label="Scan",
+        active_name="derived",
+        script_inputs=(ScriptInput(name="scan"),),
+    )
+    graph = compile_replay_graph(spec, external_inputs={"scan": scan})
+    assert (
+        tuple(
+            node.payload["operation"]
+            for node in graph.nodes
+            if node.kind == "operation"
+        )
+        == operations
+    )
+    expected = xr.DataArray([0.0, 2.0], dims="x", name="cut")
+    xr.testing.assert_identical(
+        execute_replay_graph(graph, authorize=_authorize_execution), expected
+    )
+    code = spec.display_code()
+    assert code
+    xr.testing.assert_identical(
+        _exec_generated_code(code, {"scan": scan})["derived"], expected
+    )
+
+
 def test_replay_graph_keeps_structured_operations_in_opaque_script() -> None:
     data = xr.DataArray(np.arange(3.0), dims=("x",))
     spec = script(

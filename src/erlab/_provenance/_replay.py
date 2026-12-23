@@ -1589,6 +1589,16 @@ def _compile_spec(
                 current_name = seed_output_name
                 current_bindings = bind_name(seed_output_name, script_current_key)
         operations = tuple(parsed.operations)
+        # Later Python can use temporary names from the same namespace. Once
+        # the last block has run, keep each remaining calculation in the graph.
+        last_script = max(
+            (
+                i
+                for i, op in enumerate(operations)
+                if getattr(op, "op", None) == "script_code"
+            ),
+            default=-1,
+        )
         legacy_context_keys: dict[int, str] = {}
         previous_input_policy: str | None = None
         for index, (step, operation) in enumerate(
@@ -1699,7 +1709,8 @@ def _compile_spec(
                 final=index == len(operations) - 1
             )
             if pending_codes and (
-                preferred_name is not None
+                index > last_script
+                or preferred_name is not None
                 or step.execution.options
                 or getattr(operation, "op", None) == "extension_routine"
             ):
@@ -1713,20 +1724,16 @@ def _compile_spec(
                 )
                 if pending_output_name is None:  # pragma: no cover - validation guard.
                     raise ReplayGraphError("Script provenance has no replay code")
-                operation_name = (
-                    active_name if index == len(operations) - 1 else pending_output_name
-                )
-                if operation_name in _REPLAY_FRAMEWORK_IMPORTS:
+                if pending_output_name in _REPLAY_FRAMEWORK_IMPORTS:
                     flush_script()
                     ensure_script_current_key()
                     current_key = typing.cast("str", script_current_key)
                     context_key = current_key
-                    operation_name = active_name
                 else:
                     pending_codes.append(
                         _operation_replay_code(
                             operation,
-                            active_name=operation_name,
+                            active_name=pending_output_name,
                             context_name=pending_output_name,
                             parent_name=pending_output_name,
                             reserved_names=graph.reserved_names,
