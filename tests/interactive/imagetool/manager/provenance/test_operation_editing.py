@@ -4487,60 +4487,96 @@ def test_manager_provenance_filter_edit_mode_accept_skips_preview_apply(qtbot) -
     assert tool.slicer_area._accepted_filter_provenance_operation is None
 
 
+def _failed_saved_edit(manager, accept_dialog, data, initial, *operations, edit):
+    revision = manager._provenance_revisions.add(data)
+    spec = script(
+        *operations,
+        start_label="Scan",
+        active_name="scan",
+        primary_input="scan",
+        script_inputs=(
+            ScriptInput(name="scan", revision_id=revision, follow_source=False),
+        ),
+    )
+    target = manager.add_imagetool(
+        erlab.interactive.imagetool.ImageTool(initial), show=False, provenance_spec=spec
+    )
+    node = manager._node_for_target(target)
+    manager._set_metadata_node(node)
+    original = node.snapshot_token
+    row = next(
+        row
+        for row in node.provenance_spec.display_rows()
+        if row.edit_ref == _ProvenanceStepRef("operation", operation_index=0)
+    )
+    messages = []
+
+    def capture(dialog):
+        messages.append((dialog.informativeText(), dialog.detailedText()))
+
+    accept_dialog(
+        lambda: manager._provenance_edit_controller.edit_row(row),
+        chained_dialogs=2,
+        pre_call=[edit, capture],
+    )
+    assert node.snapshot_token == original
+    assert node.provenance_spec == spec
+    xr.testing.assert_identical(node.current_source_data(), initial)
+    (error,) = messages
+    return error
+
+
 def test_edit_reports_the_failing_step_in_a_saved_history(
-    manager_context, monkeypatch
+    manager_context, accept_dialog
 ) -> None:
     data = xr.DataArray(
         np.arange(60.0).reshape(5, 3, 4),
         coords={"x": np.arange(5.0), "y": np.arange(3), "eV": np.arange(4)},
     )
     with manager_context() as manager:
-        revision = manager._provenance_revisions.add(data)
-        spec = script(
+        message, details = _failed_saved_edit(
+            manager,
+            accept_dialog,
+            data,
+            data.isel(x=4),
             SelOperation(kwargs={"x": slice(1.0, 4.0)}),
             IselOperation(kwargs={"x": 3}),
-            start_label="Scan",
-            active_name="scan",
-            primary_input="scan",
-            script_inputs=(
-                ScriptInput(name="scan", revision_id=revision, follow_source=False),
+            edit=lambda dialog: _set_selection_range(
+                dialog, dim="x", method="sel", start=1.0, stop=2.0
             ),
         )
-        initial = data.isel(x=4)
-        target = manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(initial),
-            show=False,
-            provenance_spec=spec,
+    assert "isel" in message
+    assert "out of bounds" in message
+    assert "IndexError" in details
+
+
+def test_edit_reports_a_deferred_calculation_error(
+    manager_context, accept_dialog, monkeypatch
+) -> None:
+    from erlab.analysis.image.ml import _denoise
+
+    data = xr.DataArray(np.ones((8, 8)), dims=("alpha", "eV"))
+    operation = DenoiseOperation(resize=(8, 8), tta=False, num_threads=1)
+    monkeypatch.setattr(_denoise, "_load_session", lambda *args, **kwargs: (None, None))
+
+    def predict(session, image, tta, **kwargs):
+        if tta:
+            raise ValueError("Model unavailable")
+        return image
+
+    monkeypatch.setattr(_denoise, "_predict", predict)
+    with manager_context() as manager:
+        message, details = _failed_saved_edit(
+            manager,
+            accept_dialog,
+            data.chunk(eV=2, alpha=3),
+            operation.apply(data),
+            operation,
+            edit=lambda dialog: dialog.tta_check.setChecked(True),
         )
-        node = manager._node_for_target(target)
-        manager._set_metadata_node(node)
-        original = node.snapshot_token
-        row = next(
-            row
-            for row in node.provenance_spec.display_rows()
-            if row.edit_ref == _ProvenanceStepRef("operation", operation_index=0)
-        )
-
-        def shorten_range(dialog):
-            _set_selection_range(dialog, dim="x", method="sel", start=1.0, stop=2.0)
-            return int(QtWidgets.QDialog.DialogCode.Accepted)
-
-        messages = []
-
-        def capture(dialog):
-            messages.append((dialog.informativeText(), dialog.detailedText()))
-            return int(QtWidgets.QDialog.DialogCode.Accepted)
-
-        monkeypatch.setattr(SelectionDialog, "exec", shorten_range)
-        monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "exec", capture)
-        manager._provenance_edit_controller.edit_row(row)
-
-        ((message, details),) = messages
-        assert "isel" in message
-        assert "out of bounds" in message
-        assert "IndexError" in details
-        assert node.snapshot_token == original
-        xr.testing.assert_identical(node.current_source_data(), initial)
+    assert "Denoise" in message
+    assert "Model unavailable" in message
+    assert "ValueError" in details
 
 
 def test_manager_provenance_native_selection_edit_restores_slice_operations(

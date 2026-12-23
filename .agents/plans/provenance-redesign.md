@@ -4722,8 +4722,12 @@ Lazy coordinates retain the same chunk boundaries as the result.
 
 A saved-history edit now reports the downstream `isel` error and retains
 the original result. Worker and Auto failures identify the calculation
-that failed. The Denoise replay test executes copied Python on the same
-split input. On a separate recorded scan, both averaging settings gave
+that failed. If a lazy task fails only when installing the result, the
+dialog identifies the edit and shows the reason. It does not attribute
+the failure to an unverified step.
+
+The Denoise replay test executes copied Python on the same split input.
+On a separate recorded scan, both averaging settings gave
 identical results to an explicit rechunk of the two image axes. The scan
 kept its photon energy coordinates and original chunk layout.
 

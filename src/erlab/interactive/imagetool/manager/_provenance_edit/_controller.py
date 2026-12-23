@@ -1744,7 +1744,10 @@ class _ProvenanceEditController:
             if ref.kind == "file_load":
                 self._edit_file_load_row(node, row)
             else:
-                self._edit_operation_row(node, row)
+                # A lazy result can fail during installation, after the step has
+                # returned. The edit is known even if the deferred task is not.
+                with operation_context(f"The edit to {row.entry.label}"):
+                    self._edit_operation_row(node, row)
         except _TrustedProvenanceReplayCancelled:
             return
         except Exception as exc:
