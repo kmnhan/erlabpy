@@ -716,9 +716,12 @@ def test_registration_distinguishes_shared_and_independent_dask_inputs():
 
     scan = xr.DataArray(da.from_delayed(read(), shape=(2,), dtype=float))
     assert same_input(scan, protected_data(scan))
+    assert same_input(scan, protected_data(scan), read=False)
+    assert not same_input(scan, scan + 1, read=False)
     # Task names alone cannot establish that the calculations share values.
     left = xr.DataArray(da.from_array([1.0, 2.0], name="scan"))
     right = xr.DataArray(da.from_array([3.0, 4.0], name="scan"))
+    assert not same_input(left, right, read=False)
     assert not same_input(left, right)
 
 

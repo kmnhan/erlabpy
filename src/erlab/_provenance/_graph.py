@@ -28,6 +28,7 @@ from erlab._provenance._checkpoint import (
     editable_data,
     has_deferred_variables,
     protected_data,
+    same_input,
 )
 from erlab._provenance._records import (
     Application,
@@ -1728,6 +1729,13 @@ class ProvenanceGraph:
         # deferred array can still depend on the scan, even via a coordinate.
         return callable(payload) or (
             payload is not None and not has_deferred_variables(payload)
+        )
+
+    def shares_checkpoint(self, revision_id: str, data: xr.DataArray) -> bool:
+        """Verify the variables of a renamed view without evaluating either array."""
+        payload = self._checkpoint_payload(revision_id)
+        return isinstance(payload, xr.DataArray) and same_input(
+            payload, data.rename(payload.name), read=False
         )
 
     def checkpoint_snapshot(self, revision_id: str) -> xr.DataArray:

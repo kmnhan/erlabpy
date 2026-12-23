@@ -4569,6 +4569,127 @@ Joining only these axes preserves the chunks of independent scans.
 Allowing Dask to choose all chunks split a batch of two scans into
 separate tasks in the regression test.
 
+#### Workspace measurements
+
+I compared main (`1c6baf62e`), section 65 (`68f3a5cea`) and section 66
+(`402b80887`) on the same Mac with Python 3.14.3 and PyQt6 offscreen.
+Each of four rounds used fresh copies of the same signed files from main.
+I varied the order of the builds and sizes. Each file had 64 hidden
+ImageTools. Each tool had one, six or 24 inputs with a saved array and
+instructions to load it from a file. The extra instructions make these
+files larger than the ones in the section 65 comparison.
+
+I measured Save through its completion callback after showing or hiding
+one window. Drawing and later cleanup were outside the interval. After
+two initial changes, each build saved 16 more changes per file and round.
+Each median and 95th percentile covers 64 repeat saves.
+
+| Inputs | File (MiB) | Main (ms) | Section 65 (ms) | Section 66 (ms) | Section 66 p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1.07 | 271.45 | 4.08 | 4.00 | 4.66 |
+| 384 | 3.84 | 1,097.58 | 3.95 | 3.89 | 4.98 |
+| 1,536 | 13.58 | 4,001.64 | 4.12 | 4.08 | 5.18 |
+
+At 1,536 inputs the section 65 p95 was 5.08 ms. Nine additional changes
+at each size made nine calls to `publish_display`. They read no signals,
+checked no array headers and requested no graph capture, trust update
+or cleanup. Reopening checked the saved visibility, note, revision IDs
+and signature.
+
+The first save converted the metadata and captured the graph. The
+second used the display table and scheduled cleanup. Editing a note
+still writes workspace metadata. These medians cover four observations
+per build.
+
+| Operation at 1,536 inputs | Main | Section 65 | Section 66 |
+| --- | ---: | ---: | ---: |
+| Open the original (s) | 7.31 | 5.28 | 5.03 |
+| First save (ms) | 3,966 | 256 | 259 |
+| Second save (ms) | 3,899 | 9.74 | 9.87 |
+| Save a note (ms) | 3,986 | 254 | 273 |
+| Write a new file (s) | 6.84 | 3.28 | 3.28 |
+| Reopen the saved file (s) | 17.80 | 4.73 | 4.55 |
+
+A separate trace on main explains why the file instructions matter.
+One visibility save with 384 inputs built the trust manifest four times
+and compiled 1,792 replay graphs. With only the saved arrays it still
+built the manifest four times but compiled 256 graphs. In one control
+run at 1,536 inputs without file instructions (7.75 MiB), the median
+of 16 repeat saves fell to 527 ms on main. Sections 65 and 66 took
+3.96 and 3.64 ms. On this file a full write took 2.77 s on main and
+2.81 s in section 66.
+
+I also used four temporary copies per build of a 985.69 MiB workspace
+with 12 ImageTools and 327 revisions. I adjusted the metadata of the
+old development format for this comparison. Main cannot open this format.
+On the first change to each window the median was 60.7 ms in section 65
+and 62.7 ms in section 66. Across 288 repeat saves per build, the medians
+were 7.66 and 8.21 ms. The 95th percentiles were 11.43 and 12.19 ms.
+On reopen, the graph, revision IDs and all 12 signals matched. All 17
+code entries still required approval.
+
+#### Shared scans
+
+I opened two KspaceTool windows on a file with one 96 × 64 intensity
+plane per HDF5 chunk. I replaced the parent with a different file,
+refreshed both tools, checked the new values and saved a new workspace.
+I repeated this with 8, 64, 256 and 512 planes in three orders.
+I reran all 12 cases after the change to chunked storage. These are
+the final measurements. Section 66 read two planes to open each editor
+and four to refresh both, at every size. The table gives medians for
+the 512-plane scan (12 MiB).
+
+| Measurement | Main | Section 65 | Section 66 |
+| --- | ---: | ---: | ---: |
+| Plane reads to open both tools | 524 | 3,076 | 4 |
+| Plane reads to refresh both tools | 2,572 | 1,024 | 4 |
+| Refresh both tools (ms) | 1,704 | 972 | 171 |
+| Resident NumPy signal buffers after Refresh (MiB) | 48 | 72 | 0 |
+| Peak rise in process memory through Save As (MiB) | 83.5 | 158.9 | 10.6 |
+| Physical signal arrays in the file | 2 | 3 | 2 |
+
+The buffer count covers the parent, editors and stored graph values.
+Process memory also includes plots and temporary arrays. I sampled
+resident memory every 5 ms. Section 66 peaks ranged from 5.0 to
+106.8 MiB, so the median alone is a poor estimate of peak memory.
+After closing the tools and collecting deferred deletions, no tracked
+editor, buffer or revision survived on section 66.
+
+The initial parent load and Save As still read 1,024 planes each in
+sections 65 and 66, compared with 512 each on main. Replacing the
+parent read 2,048 planes on all three builds. Save As took 1.47 s
+in section 66, 1.43 s in section 65 and 0.75 s on main.
+
+A separate test counted physical arrays with zero, one and two
+KspaceTool windows. The first tool used to add a copy of a chunked
+in-memory scan. The writer now shares the variables of the accepted
+source when the Dask tasks, layout, coordinates and attributes match.
+Two task graphs with the same names do not establish shared values.
+For a window saved before it became a graph input, the new checkpoint
+can link to its saved variables. The window and checkpoint keep their
+own group attributes.
+
+The in-memory scan used one array at all three counts, including after
+reopening the parent. The file, replacement and derived cases each
+used two at all three counts. The two arrays in those cases already
+existed before opening a tool.
+
+#### Update and release checks
+
+I ran the five provenance benchmarks three times on each build.
+With 1,000 and 10,000 unrelated entries, Refresh visited five inputs
+and ran four calculations in both sections. The medians were 0.50 and
+0.49 ms in section 65 and 0.49 and 0.50 ms in section 66. Both builds
+captured a 32 GiB logical scan without reading the signal. Main stopped
+at the check for an unrelated signal read.
+
+Updating once per pair of live inputs processed 9.84 pairs/s on main,
+9.61 in section 65 and 10.16 in section 66. Auto processed 9.67 and
+9.72 pairs/s in sections 65 and 66. Across 18 save and reopen cycles
+in section 66, the median times were 107 ms for Save, 312 ms for Open
+and 11.4 ms for Refresh. All 72 tracked buffers were released. No jobs
+remained pending.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

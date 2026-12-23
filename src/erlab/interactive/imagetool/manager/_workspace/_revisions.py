@@ -326,37 +326,64 @@ def revision_object_writes(
     return tuple(writes)
 
 
-def link_migrated_checkpoints(
+def link_chunked_source(
+    node: _ManagedWindowNode,
+    revision_id: str,
+    object_id: str,
+    writes: dict[str, _WorkspaceObjectWrite],
+    saved_sources: dict[str, str],
+) -> None:
+    """Share the unfiltered source only if its tasks and layout still match."""
+    if node.imagetool is None or not node.slicer_area.data_chunked:
+        return  # The writer can compare eager arrays.
+    checkpoint = writes.get(f"revision-{revision_id}")
+    payload = writes.get(object_id)
+    if checkpoint is None or payload is None:
+        return
+    if payload.dataset is not None:
+        data = payload.dataset[_persistence_constants.ITOOL_DATA_NAME]
+        if node.graph.shares_checkpoint(revision_id, data):
+            writes[object_id] = replace(payload, variables_from=checkpoint.object_id)
+    elif (
+        checkpoint.dataset is not None
+        and checkpoint.variables_from is None
+        and node.graph.shares_checkpoint(
+            revision_id, node.slicer_area._persistence_data()
+        )
+    ):
+        # The window was saved before it became an input to the graph.
+        saved_sources[checkpoint.object_id] = object_id
+
+
+def link_checkpoint_payloads(
     records: Iterable[_ProvenanceRevision],
     writes: dict[str, _WorkspaceObjectWrite],
+    saved_sources: dict[str, str],
 ) -> dict[str, _WorkspaceObjectWrite]:
-    """Use only an unchanged copy of the exact payload captured on import."""
+    """Install verified source payloads before the checkpoints that share them."""
     migrated = {
         record.checkpoint_object_id: record.checkpoint.matching_payload
         for record in records
         if record.checkpoint is not None
         and record.checkpoint.matching_payload is not None
     }
-    if not migrated:
+    if migrated:
+        # Imported windows can have new object IDs. Replaced arrays can keep the
+        # same window ID. Match both the file and group of the planned group copy.
+        copies = {
+            (item.source_file, item.source_path.strip("/")): item.object_id
+            for item in writes.values()
+            if item.source_file is not None and item.source_path is not None
+        }
+        for key, (file_path, group_path) in migrated.items():
+            payload = copies.get((file_path, group_path.strip("/")))
+            if payload is not None:
+                saved_sources[key] = payload
+    if not saved_sources:
         return writes
-
-    # Imported windows can have new object IDs. Replaced arrays can keep the
-    # same window ID. Match both the file and group of the planned group copy.
-    copies = {
-        (item.source_file, item.source_path.strip("/")): item
-        for item in writes.values()
-        if item.source_file is not None and item.source_path is not None
-    }
-    sources = {}
-    for checkpoint_id, (file_path, group_path) in migrated.items():
-        payload = copies.get((file_path, group_path.strip("/")))
-        if payload is not None:
-            sources[payload.object_id] = payload
-            writes[checkpoint_id] = replace(
-                writes[checkpoint_id], variables_from=payload.object_id
-            )
-    # Save As must install the source before linking its variables.
-    return sources | writes
+    for key, source in saved_sources.items():
+        writes[key] = replace(writes[key], variables_from=source)
+    return {source: writes[source] for source in saved_sources.values()} | writes
 
 
 def _read_revision_checkpoint(

@@ -3397,10 +3397,8 @@ def test_auto_failure_is_reported_once_and_retries_on_change(
     xr.testing.assert_identical(manager.get_childtool(editor).tool_data, scan * 3)
 
 
-@pytest.mark.parametrize("derived", [False, True])
-def test_kspace_editor_shares_chunked_scan(
-    manager_context, anglemap, tmp_path, derived
-):
+@pytest.mark.parametrize("source", ["memory", "reopened", "derived"])
+def test_kspace_editor_shares_chunked_scan(manager_context, anglemap, tmp_path, source):
     import gc
     import weakref
 
@@ -3409,6 +3407,7 @@ def test_kspace_editor_shares_chunked_scan(
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
     scan = anglemap.rename("scan").chunk(eV=1)
+    derived = source == "derived"
     data = xr.concat([scan, scan * 2], dim="run") if derived else scan
     with manager_context() as manager:
         manager.add_imagetool(
@@ -3417,7 +3416,6 @@ def test_kspace_editor_shares_chunked_scan(
         if derived:
             tools = ToolsNamespace(manager)
             tools.itool(tools[0].isel(run=0), manager=True, execute=False)
-        node = manager._node_for_target(1 if derived else 0)
 
         def count_arrays(path):
             manager._workspace_controller.saving._save_workspace_document(path)
@@ -3431,13 +3429,21 @@ def test_kspace_editor_shares_chunked_scan(
                 file.visititems(collect)
             return len(arrays)
 
+        parent = tmp_path / "parent.itws"
+        before = count_arrays(parent)
+        assert before > 0
+        if source == "reopened":
+            assert manager._workspace_controller.loading._load_workspace_file(
+                parent, replace=True, associate=True, mark_dirty=False, select=False
+            )
+        node = manager._node_for_target(1 if derived else 0)
         node.slicer_area.open_in_ktool()
-        first = count_arrays(tmp_path / "first.itws")
+        first = parent if source == "reopened" else tmp_path / "first.itws"
+        assert count_arrays(first) == before
         node.slicer_area.open_in_ktool()
         assert len(node._childtool_indices) == 2
         second = tmp_path / "second.itws"
-        assert count_arrays(second) == first
-        assert first <= 2
+        assert count_arrays(second) == before
         editors = tuple(node._childtool_indices)
         windows = [weakref.ref(manager.get_childtool(uid)) for uid in editors]
         assert manager._workspace_controller.loading._load_workspace_file(

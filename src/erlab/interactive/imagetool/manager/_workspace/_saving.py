@@ -1919,7 +1919,8 @@ class _WorkspaceSaver:
 
         result_keys, migrate_tools = self._prepare_tool_payloads()
         script_snapshot = self._workspace_script_snapshot()
-        graph_version = self._manager._operations.graph.workspace_version
+        graph = self._manager._operations.graph
+        graph_version = graph.workspace_version
         manifest, revision_records, document = self._workspace_manifest(
             script_snapshot=script_snapshot
         )
@@ -1929,8 +1930,9 @@ class _WorkspaceSaver:
         revisions = workspace_revisions.revision_object_writes(
             self._manager._provenance_revisions,
             revision_records,
-            graph=self._manager._operations.graph,
+            graph=graph,
         )
+        saved_sources: dict[str, str] = {}
         object_writes = {
             item.object_id: item
             for item in sorted(
@@ -2229,6 +2231,11 @@ class _WorkspaceSaver:
                         self._dataset_source_paths(dataset, node)
                     )
 
+            if kind == "imagetool" and saved is not None:
+                workspace_revisions.link_chunked_source(
+                    node, saved.source, object_id, object_writes, saved_sources
+                )
+
             entry["payload_object_id"] = object_id
             if kind == "tool":
                 entry["payload_variables"] = (
@@ -2246,8 +2253,8 @@ class _WorkspaceSaver:
             final_entries.append(entry)
 
         manifest["nodes"] = final_entries
-        object_writes = workspace_revisions.link_migrated_checkpoints(
-            revision_records, object_writes
+        object_writes = workspace_revisions.link_checkpoint_payloads(
+            revision_records, object_writes, saved_sources
         )
         node_object_ids = {
             str(entry["payload_object_id"])

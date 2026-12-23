@@ -625,8 +625,6 @@ def _same_variable(
     if left._data is right._data:
         return True
     if not left._in_memory or not right._in_memory:
-        if not read:
-            return False
         if left.chunks is not None and right.chunks is not None:
             import dask.array as da
 
@@ -640,16 +638,23 @@ def _same_variable(
                 and a.name == b.name
             ):
                 return True
+        if not read:
+            return False
     return _same_attribute(np.asarray(left.data), np.asarray(right.data))
 
 
 def same_input(
-    left: xr.DataArray, right: xr.DataArray, *, layout: xr.DataArray | None = None
+    left: xr.DataArray,
+    right: xr.DataArray,
+    *,
+    layout: xr.DataArray | None = None,
+    read: bool = True,
 ) -> bool:
     """Check an incoming operand against its recorded values and calculation layout.
 
     DataArray.identical accepts different dtypes. A derivative of the same
     values in single and double precision can give different results.
+    With read=False, deferred variables must share the same tasks.
     """
     if layout is None:
         layout = right
@@ -666,9 +671,9 @@ def same_input(
     ):
         return False
     return all(
-        _same_variable(coord, right.coords.variables[name], read=True)
+        _same_variable(coord, right.coords.variables[name], read=read)
         for name, coord in left.coords.variables.items()
-    ) and _same_variable(left.variable, right.variable, read=True)
+    ) and _same_variable(left.variable, right.variable, read=read)
 
 
 def has_deferred_variables(data: xr.DataArray) -> bool:
