@@ -2,6 +2,7 @@ import contextlib
 import gc
 import json
 import threading
+import types
 import typing
 import weakref
 
@@ -5939,6 +5940,13 @@ def test_fit_worker_outcomes_dispatch_on_gui_thread(
     worker_ready = threading.Event()
     worker_holder: dict[str, fit1d._FitWorker] = {}
     events: list[tuple[str, QtCore.QThread]] = []
+    if outcome == "timed_out":
+        clock = iter([0.0, win.timeout_spin.value() + 1.0])
+        monkeypatch.setattr(
+            fit1d.recorded_fit,
+            "time",
+            types.SimpleNamespace(perf_counter=clock.__next__),
+        )
 
     def _modelfit(*_args, **kwargs):
         assert worker_ready.wait(timeout=5)
@@ -5947,8 +5955,6 @@ def test_fit_worker_outcomes_dispatch_on_gui_thread(
             raise RuntimeError("fit failed")
         if outcome == "cancelled":
             worker.cancel()
-        elif outcome == "timed_out":
-            worker._timeout = 1e-9
         kwargs["iter_cb"]()
         return xr.Dataset()
 

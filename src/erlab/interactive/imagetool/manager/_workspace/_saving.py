@@ -695,12 +695,13 @@ class _WorkspaceSaver:
         self, node: _ManagedWindowNode
     ) -> xr.Dataset | None:
         """Use the current graph report and references for an unopened tool."""
-        graph = self._manager._operations.graph
         if (
-            node.pending_workspace_tool_payload is None
+            node.pending_workspace_payload is None
             or node.uid not in self._manager._workspace_state.dirty_data
-            or not graph.owns_inputs(node.uid)
         ):
+            return None
+        graph = self._manager._operations.graph
+        if not graph.owns_inputs(node.uid):
             return None
         attrs = self._pending_workspace_tool_attrs(node)
         tool = erlab.interactive.utils.ToolWindow

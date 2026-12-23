@@ -46,26 +46,10 @@ def fit_resolution_curve(
     cancelled: Callable[[], bool],
 ) -> xr.Dataset:
     """Fit the averaged EDC and materialize the result on the worker."""
-    timed_out = False
+    from erlab._provenance._fit import fit_callback
 
-    def stop(*args, **kwargs) -> bool:
-        nonlocal timed_out
-        timed_out = timeout > 0 and time.perf_counter() - start >= timeout
-        return timed_out or cancelled()
-
-    def check() -> None:
-        if cancelled():
-            raise CancelledError
-        if timed_out:
-            raise TimeoutError("The energy resolution fit timed out")
-
-    try:
-        result = erlab.analysis.gold.quick_fit(curve, **params, iter_cb=stop).load()
-    except Exception:
-        check()
-        raise
-    check()
-    return result
+    with fit_callback(start, timeout, cancelled) as stop:
+        return erlab.analysis.gold.quick_fit(curve, **params, iter_cb=stop).load()
 
 
 class ResolutionFit(typing.NamedTuple):

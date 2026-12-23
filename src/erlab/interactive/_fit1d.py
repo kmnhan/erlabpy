@@ -16,6 +16,7 @@ import traceback
 import typing
 import warnings
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import CancelledError
 
 import numpy as np
 import pydantic
@@ -1016,21 +1017,6 @@ class _FitWorker(threading.Thread):
 
     def _run_fit(self) -> None:
         self._outcome = _FitWorkerOutcome("not_finished")
-        t0 = time.perf_counter()
-        timed_out = False
-        cancelled = False
-
-        def _callback(*args, **kwargs) -> bool | None:
-            nonlocal timed_out, cancelled
-
-            if self._cancel.is_set():
-                cancelled = True
-                return True
-            if self._timeout > 0 and (time.perf_counter() - t0) >= self._timeout:
-                timed_out = True
-                return True
-            return None
-
         try:
             result_ds = recorded_fit.fit_curve(
                 self._fit_data,
@@ -1041,27 +1027,17 @@ class _FitWorker(threading.Thread):
                 scale_covar=self._scale_covar,
                 max_nfev=self._max_nfev,
                 method=self._method,
-                callback=_callback,
+                timeout=self._timeout,
+                cancelled=self._cancel.is_set,
             )
+        except CancelledError:
+            self._outcome = _FitWorkerOutcome("cancelled")
+        except TimeoutError:
+            self._outcome = _FitWorkerOutcome("timed_out")
         except Exception:
-            if timed_out:
-                outcome = _FitWorkerOutcome("timed_out")
-            elif cancelled or self._cancel.is_set():
-                outcome = _FitWorkerOutcome("cancelled")
-            else:
-                outcome = _FitWorkerOutcome("error", error=traceback.format_exc())
-            self._outcome = outcome
-            return
-
-        if cancelled:
-            outcome = _FitWorkerOutcome("cancelled")
-        elif timed_out:
-            outcome = _FitWorkerOutcome("timed_out")
-        elif self._cancel.is_set():
-            outcome = _FitWorkerOutcome("cancelled")
+            self._outcome = _FitWorkerOutcome("error", error=traceback.format_exc())
         else:
-            outcome = _FitWorkerOutcome("success", result=result_ds)
-        self._outcome = outcome
+            self._outcome = _FitWorkerOutcome("success", result=result_ds)
 
     def release_payload(self) -> None:
         """Release submitted and returned objects on the GUI thread."""

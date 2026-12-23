@@ -2213,6 +2213,35 @@ def test_run_accepted_calculation_in_detached_graph(calculation, headless_refres
         xr.testing.assert_allclose(actual, 2 * next(iter(results.values())))
 
 
+@pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
+def test_refit_timeout_stops_at_the_last_iteration(calculation, monkeypatch):
+    from types import SimpleNamespace
+
+    from erlab._provenance import _fit
+
+    manager, editor, _ = calculation
+    tool = manager.get_childtool(editor)
+    tool.refit_on_source_update_check.setChecked(True)
+    graph = _native_copy(manager._operations.graph)
+    graph.adopt_checkpoint(manager._node_for_target(0).uid, "new", tool.tool_data * 2)
+
+    # Loading a completed curve can finish after the optimizer's timeout.
+    elapsed = 0.0
+    fit = _fit.fit_curve
+
+    def load_curve(*args, **kwargs):
+        nonlocal elapsed
+        result = fit(*args, **kwargs)
+        elapsed += 100
+        return result
+
+    monkeypatch.setattr(_fit, "time", SimpleNamespace(perf_counter=lambda: elapsed))
+    monkeypatch.setattr(_fit, "fit_curve", load_curve)
+    graph.refresh(editor)
+    assert not graph.is_stale(editor)
+    assert elapsed == 300
+
+
 def test_refit_checks_expression_approval_before_reading_and_publishing(
     manager_context, qtbot, gold, monkeypatch
 ):

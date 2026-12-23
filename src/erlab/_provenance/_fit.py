@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import time
@@ -16,7 +17,7 @@ from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.analysis.fit._parameter import _broadcast_uncertainty, _parameter_table
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Hashable, Mapping, Sequence
+    from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 
     import lmfit
 
@@ -254,6 +255,35 @@ def weighting_token(
     return str(values.dtype), values.shape, hashlib.sha256(values.tobytes()).hexdigest()
 
 
+@contextlib.contextmanager
+def fit_callback(
+    start: float, timeout: float, cancelled: Callable[[], bool]
+) -> Iterator[Callable[..., bool]]:
+    """Stop the optimizer at its deadline. Allow a finished result to load."""
+    timed_out = False
+
+    def stop(*args, **kwargs) -> bool:
+        nonlocal timed_out
+        if cancelled():
+            return True
+        timed_out = timeout > 0 and time.perf_counter() - start >= timeout
+        return timed_out
+
+    def check() -> None:
+        if cancelled():
+            raise CancelledError
+        if timed_out:
+            raise TimeoutError("The fit timed out")
+
+    # Some lmfit methods return a partial result after an interrupt. Others raise.
+    try:
+        yield stop
+    except Exception:
+        check()
+        raise
+    check()
+
+
 def fit_curve(
     data: xr.DataArray,
     coordinate: Hashable,
@@ -264,19 +294,21 @@ def fit_curve(
     scale_covar: bool,
     max_nfev: int,
     method: str,
-    callback: Callable[..., bool | None],
+    timeout: float,
+    cancelled: Callable[[], bool],
 ) -> xr.Dataset:
     """Finish all lazy work before the lifetime of the cancellation callback ends."""
-    return data.xlm.modelfit(
-        coordinate,
-        model=model,
-        params=params,
-        weights=weights,
-        scale_covar=scale_covar,
-        max_nfev=max_nfev if max_nfev > 0 else None,
-        method=method,
-        iter_cb=callback,
-    ).load()
+    with fit_callback(time.perf_counter(), timeout, cancelled) as stop:
+        return data.xlm.modelfit(
+            coordinate,
+            model=model,
+            params=params,
+            weights=weights,
+            scale_covar=scale_covar,
+            max_nfev=max_nfev if max_nfev > 0 else None,
+            method=method,
+            iter_cb=stop,
+        ).load()
 
 
 def fit_code_entry(blob: np.ndarray):
@@ -314,29 +346,18 @@ def _fit_again(
             if weights is not None:
                 weights = weights * abs(mean)
 
-    start = time.perf_counter()
-    timeout = config["timeout"]
-
-    def stop(*args, **kwargs) -> bool:
-        return cancelled() or (timeout > 0 and time.perf_counter() - start >= timeout)
-
-    try:
-        ds = fit_curve(
-            data,
-            coord,
-            model,
-            params,
-            weights=weights,
-            scale_covar=config["scale_covar"],
-            max_nfev=config["max_nfev"],
-            method=config["method"],
-            callback=stop,
-        )
-    finally:
-        if cancelled():
-            raise CancelledError
-        if stop():
-            raise TimeoutError("The recorded fit timed out")
+    ds = fit_curve(
+        data,
+        coord,
+        model,
+        params,
+        weights=weights,
+        scale_covar=config["scale_covar"],
+        max_nfev=config["max_nfev"],
+        method=config["method"],
+        timeout=config["timeout"],
+        cancelled=cancelled,
+    )
     if not ds.modelfit_results.item().success:
         raise ValueError("The fit did not converge")
     return ds
