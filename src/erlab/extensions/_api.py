@@ -1011,9 +1011,18 @@ def run_loader(
         if entry is None:
             raise ExtensionNotFoundError(f"Loader {loader_id!r} was not found")
         func = entry[1]
+    return _invoke_loader(func, loader_id, pathlib.Path(path), parameters or {})
+
+
+def _invoke_loader(
+    func: Callable[..., typing.Any],
+    loader_id: str,
+    path: pathlib.Path,
+    parameters: Mapping[str, typing.Any],
+) -> xr.DataArray | xr.Dataset | xr.DataTree:
     try:
-        values = _coerce_call_parameters(func, parameters or {})
-        result = func(pathlib.Path(path), **values)
+        values = _coerce_call_parameters(func, parameters)
+        result = func(path, **values)
     except Exception as error:
         raise ExtensionExecutionError(
             f"Loader {loader_id!r} failed: {error}"

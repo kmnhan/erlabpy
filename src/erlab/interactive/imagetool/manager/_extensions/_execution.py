@@ -5,12 +5,8 @@ from __future__ import annotations
 import collections.abc
 import contextlib
 import dataclasses
-import hashlib
 import logging
-import os
 import pathlib
-import re
-import sys
 import threading
 import time
 import traceback
@@ -29,16 +25,16 @@ from erlab.extensions import (
     ExtensionImportError,
     ExtensionNotFoundError,
     ExtensionSignatureError,
-    LoadedScript,
     LoaderDescriptor,
     RoutineDescriptor,
 )
-from erlab.extensions._api import (
-    _CapabilityStatus,
-    _coerce_call_parameters,
-    _load_script_bytes,
-)
 from erlab.extensions._models import _require_finite_parameter_values, _script_name_key
+from erlab.extensions._routine import (
+    _descriptors,
+    _load,
+    routine_processes,
+    run_isolated,
+)
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._extensions._catalog import (
     _capability_descriptor,
@@ -59,65 +55,13 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
     from erlab._provenance._model import ToolProvenanceOperation
-    from erlab.extensions._routine import RoutineProcesses
+    from erlab.extensions._api import _CapabilityStatus
     from erlab.interactive.imagetool.manager._extensions._catalog import (
         _ExtensionCatalog,
     )
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
 logger = logging.getLogger(__name__)
-
-
-def _manager_module_name(
-    manager_session_id: str,
-    script_name: str,
-    source_hash: str,
-    registered_path: pathlib.Path,
-) -> str:
-    """Return an import name isolated to one manager and local script path."""
-    safe_session_id = re.sub(r"\W", "_", manager_session_id)
-    safe_script_name = re.sub(r"\W", "_", script_name)
-    script_token = hashlib.sha256(_script_name_key(script_name).encode()).hexdigest()[
-        :12
-    ]
-    path_token = hashlib.sha256(os.fspath(registered_path).encode()).hexdigest()[:12]
-    return (
-        f"_erlab_extension_{safe_session_id}_{safe_script_name}_"
-        f"{script_token}_{path_token}_{source_hash}"
-    )
-
-
-def _remove_manager_modules(manager_session_id: str) -> None:
-    """Release script modules after their owning manager stops all workers."""
-    safe_session_id = re.sub(r"\W", "_", manager_session_id)
-    prefix = f"_erlab_extension_{safe_session_id}_"
-    for module_name in tuple(sys.modules):
-        if module_name.startswith(prefix):
-            sys.modules.pop(module_name, None)
-
-
-def _cached_script(
-    modules: dict[tuple[str, str, str], LoadedScript],
-    *,
-    snapshot: _PinnedScript,
-    module_name: str,
-) -> LoadedScript:
-    """Import one exact script once during a manager execution lifetime."""
-    key = (
-        _script_name_key(snapshot.record.script_name),
-        snapshot.record.source_hash,
-        os.fspath(snapshot.registered_path),
-    )
-    loaded = modules.get(key)
-    if loaded is None:
-        loaded = _load_script_bytes(
-            snapshot.source_bytes,
-            snapshot.registered_path,
-            module_name=module_name,
-            expected_source_hash=snapshot.record.source_hash,
-        )
-        modules[key] = loaded
-    return loaded
 
 
 def _extension_error(error: BaseException, action: str) -> Exception:
@@ -127,10 +71,6 @@ def _extension_error(error: BaseException, action: str) -> Exception:
     return ExtensionExecutionError(
         f"Extension {action} stopped with {type(error).__name__}"
     )
-
-
-class _ExtensionSourceLoadFailure(ExtensionExecutionError):
-    """Identify a failure that occurred before extension function invocation."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -309,7 +249,7 @@ class _ExtensionLoaderCall:
         self,
         path: pathlib.Path,
         parameters: Mapping[str, typing.Any],
-        script_modules: dict[tuple[str, str, str], LoadedScript],
+        settings: ExecutionSettings,
     ) -> xr.DataArray | xr.Dataset | xr.DataTree:
         """Import and invoke this pinned loader from the extension worker."""
         started = time.perf_counter()
@@ -324,27 +264,17 @@ class _ExtensionLoaderCall:
             "file_path": str(path),
         }
         try:
-            try:
-                logger.info("Importing extension loader source", extra=fields)
-                loaded = _cached_script(
-                    script_modules,
-                    snapshot=self.snapshot,
-                    module_name=_manager_module_name(
-                        self.manager_session_id,
-                        self.script_name,
-                        self.source_hash,
-                        self.registered_path,
-                    ),
-                )
-                entry = loaded.erlab.loaders.get(self.loader_id)
-                entry = _require_loader_entry(self, entry)
-            except BaseException as error:
-                raise _ExtensionSourceLoadFailure(
-                    f"Extension loader {self.loader_id!r} could not be imported"
-                ) from error
-            values = _coerce_call_parameters(entry[1], parameters)
             logger.info("Invoking extension loader", extra=fields)
-            result = _require_loader_output(entry[1](path, **values))
+            result = run_isolated(
+                settings,
+                _load,
+                self.snapshot.source_bytes,
+                self.registered_path,
+                self.source_hash,
+                self.loader_id,
+                path,
+                parameters,
+            )
         except BaseException:
             logger.exception(
                 "Extension loader failed",
@@ -377,7 +307,6 @@ class _ExtensionLoaderWorker(QtCore.QRunnable):
         path: pathlib.Path,
         parameters: dict[str, typing.Any],
         catalog_store: _ExtensionCatalogStore,
-        script_modules: dict[tuple[str, str, str], LoadedScript],
         *,
         source_is_healthy: Callable[[str, str], bool],
     ) -> None:
@@ -386,7 +315,7 @@ class _ExtensionLoaderWorker(QtCore.QRunnable):
         self.path = path
         self.parameters = parameters
         self.catalog_store = catalog_store
-        self.script_modules = script_modules
+        self.settings = ExecutionSettings.capture()
         self.source_is_healthy = source_is_healthy
         self.done = threading.Event()
         self.output: xr.DataArray | xr.Dataset | xr.DataTree | None = None
@@ -439,11 +368,14 @@ class _ExtensionLoaderWorker(QtCore.QRunnable):
                 )
             else:
                 self.output = self.call._invoke(
-                    self.path, self.parameters, self.script_modules
+                    self.path, self.parameters, self.settings
                 )
         except BaseException as error:
             self.traceback_text = traceback.format_exc()
-            self.source_failure = isinstance(error, _ExtensionSourceLoadFailure)
+            self.source_failure = isinstance(
+                error,
+                (ExtensionImportError, ExtensionNotFoundError, ExtensionSignatureError),
+            )
             self.error = _extension_error(error, "loader execution")
         finally:
             self.done.set()
@@ -460,7 +392,6 @@ class _ExtensionValidationWorker(QtCore.QRunnable):
         *,
         manager_session_id: str,
         catalog_store: _ExtensionCatalogStore,
-        script_modules: dict[tuple[str, str, str], LoadedScript],
         check_loader_filter_conflicts: bool = True,
         enable_script: bool = True,
         persist_result: bool = True,
@@ -471,7 +402,7 @@ class _ExtensionValidationWorker(QtCore.QRunnable):
         self.expected_record_generation = expected_record_generation
         self.manager_session_id = manager_session_id
         self.catalog_store = catalog_store
-        self.script_modules = script_modules
+        self.settings = ExecutionSettings.capture()
         self.check_loader_filter_conflicts = check_loader_filter_conflicts
         self.enable_script = enable_script
         self.persist_result = persist_result
@@ -524,8 +455,7 @@ class _ExtensionValidationWorker(QtCore.QRunnable):
                 self.catalog_store,
                 snapshot,
                 expected_record_generation=self.expected_record_generation,
-                manager_session_id=self.manager_session_id,
-                script_modules=self.script_modules,
+                settings=self.settings,
                 check_loader_filter_conflicts=self.check_loader_filter_conflicts,
                 enable_script=self.enable_script,
                 persist_result=self.persist_result,
@@ -634,27 +564,6 @@ class _ExtensionWorkerSignals(QtCore.QObject):
     finished = QtCore.Signal(object)
 
 
-def _require_loader_entry(
-    call: _ExtensionLoaderCall,
-    entry: tuple[LoaderDescriptor, Callable[..., typing.Any]] | None,
-) -> tuple[LoaderDescriptor, Callable[..., typing.Any]]:
-    if entry is None:
-        raise ExtensionExecutionError(
-            f"Loader {call.loader_id!r} is missing from the registered source"
-        )
-    return entry
-
-
-def _require_loader_output(
-    value: typing.Any,
-) -> xr.DataArray | xr.Dataset | xr.DataTree:
-    if isinstance(value, (xr.DataArray, xr.Dataset, xr.DataTree)):
-        return value
-    raise ExtensionExecutionError(
-        f"Loader returned {type(value).__name__}; expected an xarray object"
-    )
-
-
 def _xarray_log_fields(
     data: xr.DataArray | xr.Dataset | xr.DataTree,
 ) -> dict[str, typing.Any]:
@@ -709,8 +618,7 @@ def _validate_script_snapshot(
     snapshot: _PinnedScript,
     *,
     expected_record_generation: int,
-    manager_session_id: str,
-    script_modules: dict[tuple[str, str, str], LoadedScript],
+    settings: ExecutionSettings,
     check_loader_filter_conflicts: bool = True,
     enable_script: bool = True,
     persist_result: bool = True,
@@ -721,18 +629,13 @@ def _validate_script_snapshot(
         raise _ExtensionCatalogConflictError(
             f"Script {record.script_name!r} changed before validation"
         )
-    loaded = _cached_script(
-        script_modules,
-        snapshot=snapshot,
-        module_name=_manager_module_name(
-            manager_session_id,
-            record.script_name,
-            record.source_hash,
-            snapshot.registered_path,
-        ),
+    routines, loaders = run_isolated(
+        settings,
+        _descriptors,
+        snapshot.source_bytes,
+        snapshot.registered_path,
+        record.source_hash,
     )
-    routines = tuple(item[0] for item in loaded.erlab.routines.values())
-    loaders = tuple(item[0] for item in loaded.erlab.loaders.values())
     validated_record = record.model_copy(
         update={
             "routines": routines,
@@ -893,11 +796,10 @@ class _ExtensionExecutionController(QtCore.QObject):
         self._manager = manager
         self._catalog = catalog
         self._manager_session_id = manager._manager_record.internal_id
-        self._routine_processes: RoutineProcesses | None = None
+        routine_processes.acquire()
         self._pool = QtCore.QThreadPool(self)
         self._pool.setStackSize(erlab.interactive.utils._python_thread_stack_size())
         self._pool.setMaxThreadCount(1)
-        self._script_modules: dict[tuple[str, str, str], LoadedScript] = {}
         self._pending: deque[_ExtensionRoutineJob] = deque()
         self._active: _ExtensionRoutineWorker | None = None
         self._replay_source_captures: list[_ReplaySourceCapture] = []
@@ -1182,7 +1084,6 @@ class _ExtensionExecutionController(QtCore.QObject):
             path,
             parameters,
             self._catalog.store,
-            self._script_modules,
             source_is_healthy=self._source_is_healthy,
         )
         try:
@@ -1252,7 +1153,6 @@ class _ExtensionExecutionController(QtCore.QObject):
             expected_record_generation,
             manager_session_id=self._manager_session_id,
             catalog_store=self._catalog.store,
-            script_modules=self._script_modules,
             check_loader_filter_conflicts=enable_script,
             enable_script=enable_script,
             persist_result=persist_result,
@@ -1426,11 +1326,6 @@ class _ExtensionExecutionController(QtCore.QObject):
         )
 
     def _routine_worker(self, job: _ExtensionRoutineJob) -> _ExtensionRoutineWorker:
-        if self._routine_processes is None:
-            from erlab.extensions._routine import routine_processes
-
-            routine_processes.acquire()
-            self._routine_processes = routine_processes
         return _ExtensionRoutineWorker(
             job,
             manager_session_id=self._manager_session_id,
@@ -1598,9 +1493,5 @@ class _ExtensionExecutionController(QtCore.QObject):
                 self._active = None
         with self._blocking_tasks_lock:
             self._blocking_tasks.clear()
-        self._script_modules.clear()
-        if self._routine_processes is not None:
-            self._routine_processes.release()
-            self._routine_processes = None
-        _remove_manager_modules(self._manager_session_id)
+        routine_processes.release()
         self._shutdown_complete = True

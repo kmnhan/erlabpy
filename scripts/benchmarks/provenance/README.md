@@ -75,8 +75,8 @@ compare_provenance persistence persistence-reverse
   memory after close.
 - [Extensions](extensions.py) registers a local mean calculation in a
   temporary catalog. It checks each result and identifies the process
-  that computed it. The first invocation and the next 25 calls have separate
-  timings. The [memory helper](_memory.py) uses macOS `footprint` for the
+  that computed it. It times script validation, the first call and the next
+  25 calls separately. The [memory helper](_memory.py) uses macOS `footprint` for the
   selected processes. On other platforms it sums resident sizes, which
   can count shared pages more than once.
 

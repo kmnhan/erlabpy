@@ -13,7 +13,6 @@ import xarray as xr
 
 import erlab
 from erlab._code_trust import execution_capability_allows
-from erlab._provenance._calls import WorkerCallOperation
 from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._files import (
     _load_file_source_data,
@@ -28,7 +27,7 @@ from erlab._provenance._model import (
     operation_context,
     parse_tool_provenance_spec,
 )
-from erlab._provenance._records import recorded_operation
+from erlab._provenance._records import operation_call
 from erlab._provenance._replay import (
     LiveInputResolver,
     ReplayGraph,
@@ -144,13 +143,10 @@ def execute_replay_graph(
         elif node.kind == "relay" or node.kind == "source_view":
             data = values[node.parents[0]].copy(deep=False)
         elif node.kind == "operation":
-            operation = node.payload["operation"]
             settings = node.payload.get("execution_settings")
             if settings is None or not settings.options:
                 settings = replay_settings
-            if isinstance(operation, WorkerCallOperation):
-                operation, _ = recorded_operation(operation, settings)
-                settings = ExecutionSettings()
+            operation, settings = operation_call(node.payload["operation"], settings)
             with operation_context(operation):
                 if (
                     extension_executor is not None

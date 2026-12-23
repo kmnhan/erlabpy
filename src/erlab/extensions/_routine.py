@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import copy
 import os
@@ -13,15 +14,24 @@ import dask
 import numpy as np
 import xarray as xr
 
-from erlab.extensions._api import _invoke_routine, _load_script_bytes
-from erlab.extensions._models import ExtensionExecutionError, ExtensionImportError
+from erlab.extensions._api import _invoke_loader, _invoke_routine, _load_script_bytes
+from erlab.extensions._models import (
+    ExtensionExecutionError,
+    ExtensionImportError,
+    ExtensionNotFoundError,
+)
 from erlab.extensions._subprocess import SubprocessWorker, WorkerContext, WorkerStopped
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
     from pathlib import Path
 
     from erlab._provenance._settings import ExecutionSettings
+    from erlab.extensions._models import (
+        LoadedScript,
+        LoaderDescriptor,
+        RoutineDescriptor,
+    )
 
 _T = typing.TypeVar("_T")
 _worker_context: contextvars.ContextVar[WorkerContext] = contextvars.ContextVar(
@@ -97,7 +107,7 @@ class RoutineProcesses:
         cancelled: Callable[[], bool] | None = None,
     ) -> _T:
         # Bound queued IPC payloads. The private interpreter also works in
-        # daemonic distributed workers and do not need a resource tracker.
+        # daemonic distributed workers and does not need a resource tracker.
         with self._admission:
             if self._context != context:
                 self._retire()
@@ -144,7 +154,7 @@ def _evaluate(
     kwargs: dict[str, typing.Any],
 ) -> _T:
     result = function(*args, **kwargs)
-    if isinstance(result, xr.DataArray):
+    if isinstance(result, xr.DataArray | xr.Dataset | xr.DataTree):
         from erlab.extensions._chunks import bind_result
 
         return typing.cast("_T", bind_result(result, _worker_context.get()))
@@ -262,6 +272,49 @@ def _detached_routine_output(
     return result
 
 
+@contextlib.contextmanager
+def _loaded_script(
+    source: bytes, path: Path, source_hash: str | None
+) -> Iterator[LoadedScript]:
+    try:
+        loaded = _load_script_bytes(source, path, expected_source_hash=source_hash)
+    except (KeyboardInterrupt, SystemExit) as error:
+        raise ExtensionImportError(
+            f"Importing extension {path} stopped with {type(error).__name__}: {error}"
+        ) from error
+    try:
+        yield loaded
+    finally:
+        # Import each approved snapshot with the settings of this call. Remove
+        # the module so cloudpickle sends deferred functions by value.
+        sys.modules.pop(loaded.erlab.module.__name__, None)
+
+
+def _descriptors(
+    source: bytes, path: Path, source_hash: str
+) -> tuple[tuple[RoutineDescriptor, ...], tuple[LoaderDescriptor, ...]]:
+    with _loaded_script(source, path, source_hash) as loaded:
+        return (
+            tuple(item[0] for item in loaded.erlab.routines.values()),
+            tuple(item[0] for item in loaded.erlab.loaders.values()),
+        )
+
+
+def _load(
+    source: bytes,
+    path: Path,
+    source_hash: str,
+    loader_id: str,
+    file_path: Path,
+    parameters: Mapping[str, typing.Any],
+) -> xr.DataArray | xr.Dataset | xr.DataTree:
+    with _loaded_script(source, path, source_hash) as loaded:
+        entry = loaded.erlab.loaders.get(loader_id)
+        if entry is None:
+            raise ExtensionNotFoundError(f"Loader {loader_id!r} was not found")
+        return _invoke_loader(entry[1], loader_id, file_path, parameters)
+
+
 def _invoke(
     source: bytes,
     path: Path,
@@ -270,21 +323,14 @@ def _invoke(
     parameters: Mapping[str, typing.Any],
     data: xr.DataArray,
 ) -> xr.DataArray:
-    try:
-        loaded = _load_script_bytes(source, path, expected_source_hash=source_hash)
-    except (KeyboardInterrupt, SystemExit) as error:
-        raise ExtensionImportError(f"Importing extension {path} stopped") from error
-    try:
-        result = _invoke_routine(loaded, _readonly_array(data), routine_id, parameters)
-        result = _detached_routine_output(result, data)
-    except (KeyboardInterrupt, SystemExit) as error:
-        raise ExtensionExecutionError(f"Routine {routine_id!r} stopped") from error
-    finally:
-        # A later call can use different settings at module initialization. The
-        # returned Dask graph owns any functions it still needs. With this private
-        # module unregistered cloudpickle transports those functions by value.
-        sys.modules.pop(loaded.erlab.module.__name__, None)
-    return result
+    with _loaded_script(source, path, source_hash) as loaded:
+        try:
+            result = _invoke_routine(
+                loaded, _readonly_array(data), routine_id, parameters
+            )
+            return _detached_routine_output(result, data)
+        except (KeyboardInterrupt, SystemExit) as error:
+            raise ExtensionExecutionError(f"Routine {routine_id!r} stopped") from error
 
 
 def run_recorded_routine(

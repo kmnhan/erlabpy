@@ -128,9 +128,11 @@ Manager does not add the extension script directory to the Python import path. P
 shared code in an installed package instead of depending on an implicit import from a
 file beside the extension script.
 
-The Manager runs analysis routines in a separate Python process with the
-xarray settings recorded when you started the operation. The first call
-can take longer while the process starts.
+The Manager validates scripts and runs loaders and routines in a separate
+Python process. The first call can take longer while the process starts.
+The Manager imports the script for each call with the xarray settings in
+effect when you started the operation. Pass data between calls explicitly
+instead of storing it in module variables.
 
 ## Public API
 

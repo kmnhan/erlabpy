@@ -304,6 +304,18 @@ def recorded_operation(
     return operation, settings
 
 
+def operation_call(
+    operation: ToolProvenanceOperation, settings: ExecutionSettings
+) -> tuple[ToolProvenanceOperation, ExecutionSettings]:
+    """Keep catalog lookup local when the operation starts its own worker."""
+    from erlab._provenance._calls import WorkerCallOperation
+
+    if isinstance(operation, WorkerCallOperation):
+        operation, _ = recorded_operation(operation, settings)
+        return operation, ExecutionSettings()
+    return operation, settings
+
+
 @dataclass(frozen=True)
 class Application:
     """One calculation. Each ordered slot gives one edge to the result."""
@@ -359,11 +371,7 @@ class Application:
     @property
     def local_execution(self) -> ExecutionSettings:
         """Settings for the call itself. Worker calls carry their own options."""
-        from erlab._provenance._calls import WorkerCallOperation
-
-        if isinstance(self.operation, WorkerCallOperation):
-            return ExecutionSettings()
-        return self.execution
+        return operation_call(self.operation, self.execution)[1]
 
     def apply(self, values: Mapping[str, xr.DataArray]) -> xr.DataArray:
         from erlab._provenance._calls import AssignmentOperation, CallOperation

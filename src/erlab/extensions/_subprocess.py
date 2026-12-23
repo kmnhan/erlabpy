@@ -93,8 +93,15 @@ def _request(requests: typing.BinaryIO, replies: typing.BinaryIO) -> bool:
     try:
         message = (True, function(*args))
     except BaseException as error:
-        error.add_note(traceback.format_exc())
-        message = (False, error)
+        # Process-control exceptions belong to this interpreter. Propagating
+        # them as such could stop the Manager instead of the submitted work.
+        failure = (
+            error
+            if isinstance(error, Exception)
+            else ExtensionExecutionError(f"{type(error).__name__}: {error}")
+        )
+        failure.add_note(traceback.format_exc())
+        message = (False, failure)
     cloudpickle.dump(message, replies)
     replies.flush()
     return True

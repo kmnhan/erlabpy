@@ -5193,6 +5193,22 @@ derived = data_0.copy(data=data_0.data.map_blocks(calculate, dtype=int))
             xr.testing.assert_identical(result.compute(), data.compute() + 1)
 
 
+def test_stopping_a_python_block_only_aborts_that_calculation():
+    spec = script(
+        ScriptCodeOperation(
+            label="Stop", code="derived = data_0\nraise SystemExit('stop this step')"
+        ),
+        start_label="Run script",
+        active_name="derived",
+        script_inputs=(ScriptInput(name="data_0"),),
+    )
+    graph = compile_replay_graph(
+        spec, external_inputs={"data_0": xr.DataArray([1])}, trusted_user_code=True
+    )
+    with pytest.raises(RuntimeError, match="stop this step"):
+        execute_replay_graph(graph, authorize=_authorize_execution)
+
+
 def test_replay_graph_display_preserves_whole_array_rename(
     tmp_path: pathlib.Path,
 ) -> None:

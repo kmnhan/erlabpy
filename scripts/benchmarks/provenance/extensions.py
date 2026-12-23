@@ -42,11 +42,15 @@ def _measure(manager, script: Path) -> dict:
     execution = extensions.execution
     script.write_text(_SCRIPT)
     catalog, digest = extensions.catalog.store.register_script(script)
+    initial = memory_mib({os.getpid()})
+    existing = {p.pid for p in psutil.Process().children()}
+    start = time.perf_counter()
     execution.validate_script(
         script.name,
         digest,
         expected_record_generation=catalog.extensions[script.name].record_generation,
     )
+    validation_ms = (time.perf_counter() - start) * 1000
     extensions.catalog.refresh()
     operation = _execution.ExtensionRoutineOperation(
         script_name=script.name,
@@ -59,8 +63,6 @@ def _measure(manager, script: Path) -> dict:
         np.arange(256**2, dtype=float).reshape(256, 256), dims=("x", "y")
     )
     expected = data.mean("x")
-    initial = memory_mib({os.getpid()})
-    existing = {p.pid for p in psutil.Process().children()}
     times = []
     pids = set()
     for _ in range(26):
@@ -83,7 +85,8 @@ def _measure(manager, script: Path) -> dict:
     close_seconds = _wait_for_exit(result.attrs["pid"], start)
     return {
         "isolated": pid != os.getpid(),
-        "cold_ms": times[0],
+        "validation_ms": validation_ms,
+        "first_call_ms": times[0],
         "warm_ms": float(np.median(times[1:])),
         "warm_p90_ms": float(np.percentile(times[1:], 90)),
         "memory": "footprint" if sys.platform == "darwin" else "RSS",

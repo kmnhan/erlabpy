@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass
 
 import cloudpickle
+import xarray as xr
 from dask.core import get, get_dependencies
 from dask.highlevelgraph import HighLevelGraph, Layer, MaterializedLayer
 
@@ -19,7 +20,6 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
     import dask.array as da
-    import xarray as xr
 
     from erlab.extensions._subprocess import WorkerContext
 
@@ -220,10 +220,23 @@ class _RoutineTasks(Layer):
         return self._tasks(needed) if needed else (self, {})
 
 
-def bind_result(data: xr.DataArray, context: WorkerContext) -> xr.DataArray:
+def _variables(data: xr.DataArray | xr.Dataset | xr.DataTree) -> Iterator[xr.Variable]:
+    if isinstance(data, xr.DataArray):
+        yield data.variable
+        yield from data.coords.variables.values()
+    elif isinstance(data, xr.Dataset):
+        yield from data.variables.values()
+    else:
+        for node in data.subtree:
+            yield from node.to_dataset(inherit=False).variables.values()
+
+
+def bind_result(
+    data: xr.DataArray | xr.Dataset | xr.DataTree, context: WorkerContext
+) -> xr.DataArray | xr.Dataset | xr.DataTree:
     prefix = f"routine-{uuid.uuid4().hex}"
     _begin_result(prefix)
-    for variable in (data.variable, *data.coords.variables.values()):
+    for variable in _variables(data):
         if variable.chunks is None:
             continue
         import dask.array as da

@@ -164,6 +164,7 @@ class Calculation:
             GoldFitOperation,
             ModelFitOperation,
         )
+        from erlab._provenance._records import operation_call
 
         if cancelled():
             raise CancelledError
@@ -181,7 +182,10 @@ class Calculation:
                 if isinstance(operation, DenoiseOperation):
                     data = operation.evaluate(self.inputs)
                 else:
-                    data = self.execution.run(operation.evaluate, self.inputs)
+                    call, settings = operation_call(operation, self.execution)
+                    data = settings.run(
+                        typing.cast("CallOperation", call).evaluate, self.inputs
+                    )
                 data = data.compute()
                 if cancelled():
                     raise CancelledError

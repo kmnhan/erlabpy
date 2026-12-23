@@ -8,7 +8,6 @@ import itertools
 import json
 import os
 import pathlib
-import sys
 import threading
 import types
 import typing
@@ -53,6 +52,7 @@ from erlab._provenance._replay import (
     compile_replay_graph,
     emit_replay_code,
 )
+from erlab._provenance._settings import ExecutionSettings
 from erlab.extensions._models import _script_name_key
 from erlab.extensions._routine import _detached_routine_output, _readonly_array
 from erlab.interactive.imagetool._provenance._execution import (
@@ -170,17 +170,12 @@ def _validate_and_enable(
 ) -> _ExtensionCatalogModel:
     record = store.read().extensions[_script_name_key(script_name)]
     snapshot = store.resolve_script(record.script_name, record.source_hash)
-    manager_session_id = f"test-manager-{uuid.uuid4().hex}"
-    try:
-        return _validate_script_snapshot(
-            store,
-            snapshot,
-            expected_record_generation=expected_record_generation,
-            manager_session_id=manager_session_id,
-            script_modules={},
-        )
-    finally:
-        extension_execution._remove_manager_modules(manager_session_id)
+    return _validate_script_snapshot(
+        store,
+        snapshot,
+        expected_record_generation=expected_record_generation,
+        settings=ExecutionSettings.capture(),
+    )
 
 
 def _pinned_script(
@@ -1816,20 +1811,10 @@ def test_extension_execution_value_guards_and_log_fields(
     call = _loader_call(source, descriptor, lambda *_args: xr.DataArray([1.0]))
     assert call.manager_loader_name == "loader.py:load_data"
     assert call.__name__ == "load"
-    with pytest.raises(erlab.extensions.ExtensionExecutionError, match="missing"):
-        extension_execution._require_loader_entry(call, None)
 
     array = xr.DataArray([1.0], dims="x")
     dataset = xr.Dataset({"value": array})
     tree = xr.DataTree.from_dict({"/": dataset})
-    assert extension_execution._require_loader_output(array) is array
-    assert extension_execution._require_loader_output(dataset) is dataset
-    assert extension_execution._require_loader_output(tree) is tree
-    with pytest.raises(
-        erlab.extensions.ExtensionExecutionError, match="expected an xarray"
-    ):
-        extension_execution._require_loader_output([array])
-
     assert extension_execution._xarray_log_fields(dataset) == {
         "type": "Dataset",
         "dimensions": ("x",),
@@ -1946,7 +1931,6 @@ def test_loader_and_validation_workers_ignore_repeated_cancellation(
         tmp_path / "data",
         {},
         store,
-        {},
         source_is_healthy=lambda *_args: True,
     )
     loader_worker.cancel_if_pending()
@@ -1962,7 +1946,6 @@ def test_loader_and_validation_workers_ignore_repeated_cancellation(
         1,
         manager_session_id="manager",
         catalog_store=store,
-        script_modules={},
     )
     validation_worker.cancel_if_pending()
     validation_error = validation_worker.error
@@ -2000,7 +1983,6 @@ def test_loader_worker_contains_process_control_exceptions(
         tmp_path / "data",
         {},
         typing.cast("_ExtensionCatalogStore", store),
-        {},
         source_is_healthy=lambda *_args: True,
     )
 
@@ -2079,7 +2061,6 @@ def test_execution_controller_reports_admission_and_validation_failures(
                     tmp_path / "data",
                     {},
                     manager._extensions.catalog.store,
-                    {},
                     source_is_healthy=lambda *_args: True,
                 )
             )
@@ -2124,7 +2105,6 @@ def test_execution_controller_removes_failed_pool_admission(
             tmp_path / "data",
             {},
             manager._extensions.catalog.store,
-            {},
             source_is_healthy=lambda *_args: True,
         )
         try:
@@ -2671,8 +2651,7 @@ def scale(data: xr.DataArray) -> xr.DataArray:
             store,
             reviewed_snapshot,
             expected_record_generation=reviewed_record.record_generation,
-            manager_session_id="manager",
-            script_modules={},
+            settings=ExecutionSettings.capture(),
         )
 
     assert not marker_path.exists()
@@ -3118,11 +3097,11 @@ def test_failed_validation_does_not_change_the_shared_catalog(
 
 def test_environment_validation_failure_stays_in_one_manager_session(
     manager_context,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
     dependency_name = "extension_test_session_dependency"
-    dependency = types.ModuleType(dependency_name)
-    sys.modules[dependency_name] = dependency
+    (tmp_path / f"{dependency_name}.py").touch()
     script_path = tmp_path / "session_health.py"
     script_path.write_text(
         f"""import {dependency_name}
@@ -3134,10 +3113,11 @@ def session_health(data: xr.DataArray) -> xr.DataArray:
     return data
 """
     )
-    try:
-        with manager_context() as manager:
-            store = manager._extensions.catalog.store
-            catalog, source_hash = store.register_script(script_path)
+    with manager_context() as manager:
+        store = manager._extensions.catalog.store
+        catalog, source_hash = store.register_script(script_path)
+        with monkeypatch.context() as available:
+            available.syspath_prepend(str(tmp_path))
             catalog = _validate_and_enable(
                 store,
                 "session_health.py",
@@ -3145,43 +3125,11 @@ def session_health(data: xr.DataArray) -> xr.DataArray:
                     "session_health.py"
                 ].record_generation,
             )
-            manager._extensions.catalog.refresh()
-            record = catalog.extensions["session_health.py"]
-            shared_catalog = store.read()
-            sys.modules.pop(dependency_name)
+        manager._extensions.catalog.refresh()
+        record = catalog.extensions["session_health.py"]
+        shared_catalog = store.read()
 
-            with pytest.raises(erlab.extensions.ExtensionImportError):
-                manager._extensions.execution.validate_script(
-                    record.script_name,
-                    source_hash,
-                    expected_record_generation=record.record_generation,
-                    enable_script=False,
-                    persist_result=False,
-                )
-
-            assert store.read() == shared_catalog
-            assert (
-                store.resolve_registered_capability(
-                    record.script_name,
-                    "routine",
-                    "session_health",
-                    source_hash=source_hash,
-                ).descriptor.id
-                == "session_health"
-            )
-            assert (
-                manager._extensions.capability_status(
-                    record.script_name, source_hash, "routine", "session_health"
-                )
-                == "validation-failed"
-            )
-            manager._extensions.show_manager()
-            dialog = manager._extensions._manage_dialog
-            assert dialog is not None
-            assert dialog._buttons["toggle"].property("extensionActionState") == "retry"
-            assert dialog._buttons["error"].isVisibleTo(dialog)
-
-            sys.modules[dependency_name] = dependency
+        with pytest.raises(erlab.extensions.ExtensionImportError):
             manager._extensions.execution.validate_script(
                 record.script_name,
                 source_hash,
@@ -3190,25 +3138,55 @@ def session_health(data: xr.DataArray) -> xr.DataArray:
                 persist_result=False,
             )
 
-            assert store.read() == shared_catalog
-            assert (
-                manager._extensions.execution.validation_error(
-                    record.script_name, source_hash
-                )
-                is None
+        assert store.read() == shared_catalog
+        assert (
+            store.resolve_registered_capability(
+                record.script_name,
+                "routine",
+                "session_health",
+                source_hash=source_hash,
+            ).descriptor.id
+            == "session_health"
+        )
+        assert (
+            manager._extensions.capability_status(
+                record.script_name, source_hash, "routine", "session_health"
             )
-            assert (
-                manager._extensions.capability_status(
-                    record.script_name, source_hash, "routine", "session_health"
-                )
-                == "ready"
+            == "validation-failed"
+        )
+        manager._extensions.show_manager()
+        dialog = manager._extensions._manage_dialog
+        assert dialog is not None
+        assert dialog._buttons["toggle"].property("extensionActionState") == "retry"
+        assert dialog._buttons["error"].isVisibleTo(dialog)
+
+        monkeypatch.syspath_prepend(str(tmp_path))
+        manager._extensions.execution.validate_script(
+            record.script_name,
+            source_hash,
+            expected_record_generation=record.record_generation,
+            enable_script=False,
+            persist_result=False,
+        )
+
+        assert store.read() == shared_catalog
+        assert (
+            manager._extensions.execution.validation_error(
+                record.script_name, source_hash
             )
-    finally:
-        sys.modules.pop(dependency_name, None)
+            is None
+        )
+        assert (
+            manager._extensions.capability_status(
+                record.script_name, source_hash, "routine", "session_health"
+            )
+            == "ready"
+        )
 
 
 def test_retry_validation_enables_a_previously_invalid_script(
     manager_context,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
     dependency_name = "extension_test_retry_dependency"
@@ -3223,48 +3201,42 @@ def retry_health(data: xr.DataArray) -> xr.DataArray:
     return data
 """
     )
-    try:
-        with manager_context() as manager:
-            catalog, source_hash = manager._extensions.catalog.store.register_script(
-                script_path
-            )
-            manager._extensions.catalog.refresh()
-            record = catalog.extensions["retry_health.py"]
-            with pytest.raises(erlab.extensions.ExtensionImportError):
-                manager._extensions.execution.validate_script(
-                    record.script_name,
-                    source_hash,
-                    expected_record_generation=record.record_generation,
-                )
-
-            failed = manager._extensions.catalog.store.read().extensions[
-                "retry_health.py"
-            ]
-            assert not failed.enabled
-            assert not failed.approved
-            assert (
-                manager._extensions.execution.validation_error(
-                    record.script_name, source_hash
-                )
-                is not None
+    with manager_context() as manager:
+        catalog, source_hash = manager._extensions.catalog.store.register_script(
+            script_path
+        )
+        manager._extensions.catalog.refresh()
+        record = catalog.extensions["retry_health.py"]
+        with pytest.raises(erlab.extensions.ExtensionImportError):
+            manager._extensions.execution.validate_script(
+                record.script_name,
+                source_hash,
+                expected_record_generation=record.record_generation,
             )
 
-            sys.modules[dependency_name] = types.ModuleType(dependency_name)
-            manager._extensions._manage_action("toggle", record.script_name)
-
-            enabled = manager._extensions.catalog.store.read().extensions[
-                "retry_health.py"
-            ]
-            assert enabled.enabled
-            assert enabled.approved
-            assert (
-                manager._extensions.execution.validation_error(
-                    record.script_name, source_hash
-                )
-                is None
+        failed = manager._extensions.catalog.store.read().extensions["retry_health.py"]
+        assert not failed.enabled
+        assert not failed.approved
+        assert (
+            manager._extensions.execution.validation_error(
+                record.script_name, source_hash
             )
-    finally:
-        sys.modules.pop(dependency_name, None)
+            is not None
+        )
+
+        (tmp_path / f"{dependency_name}.py").touch()
+        monkeypatch.syspath_prepend(str(tmp_path))
+        manager._extensions._manage_action("toggle", record.script_name)
+
+        enabled = manager._extensions.catalog.store.read().extensions["retry_health.py"]
+        assert enabled.enabled
+        assert enabled.approved
+        assert (
+            manager._extensions.execution.validation_error(
+                record.script_name, source_hash
+            )
+            is None
+        )
 
 
 def test_script_routine_generated_code_uses_public_path_api(
@@ -5927,6 +5899,65 @@ def test_extensions_menu_is_before_dask(
         assert manager.extensions_menu.objectName() == "manager_extensions_menu"
 
 
+@pytest.mark.parametrize("kind", ["array", "dataset", "tree"])
+def test_loader_options_are_private_from_validation_to_compute(
+    manager_context, tmp_path: pathlib.Path, kind: str
+) -> None:
+    script_path = tmp_path / "lazy_loader.py"
+    script_path.write_text(
+        """from pathlib import Path
+import dask.array as da
+import xarray as xr
+from erlab.extensions import loader
+
+xr.set_options(arithmetic_join="outer")
+
+def read_chunk(block):
+    return block + int(xr.get_options()["keep_attrs"])
+
+@loader(name="Lazy", extensions=("lazy",))
+def read(path: Path, kind: str = "array") -> xr.DataArray | xr.Dataset | xr.DataTree:
+    xr.set_options(arithmetic_broadcast=False)
+    values = da.arange(4, chunks=2).map_blocks(read_chunk, dtype=int)
+    data = xr.DataArray(values, dims="x", name="counts")
+    if kind == "array":
+        return data
+    if kind == "dataset":
+        return data.to_dataset()
+    return xr.DataTree.from_dict({"/scan": data.to_dataset()})
+"""
+    )
+    with manager_context() as manager:
+        extensions = manager._extensions
+        catalog, source_hash = extensions.catalog.store.register_script(script_path)
+        with xr.set_options(
+            arithmetic_join="inner", arithmetic_broadcast=True, keep_attrs=True
+        ):
+            extensions.execution.validate_script(
+                script_path.name,
+                source_hash,
+                expected_record_generation=catalog.extensions[
+                    script_path.name
+                ].record_generation,
+            )
+            assert xr.get_options()["arithmetic_join"] == "inner"
+            extensions.catalog.refresh()
+            call = extensions.execution.loader_call(
+                script_path.name, source_hash, "read"
+            )
+            loaded = call(tmp_path / "data.lazy", kind=kind)
+            assert xr.get_options()["arithmetic_join"] == "inner"
+            assert xr.get_options()["arithmetic_broadcast"]
+        if kind == "tree":
+            loaded = loaded["scan"]
+        data = loaded if kind == "array" else loaded["counts"]
+        assert data.chunks == ((2, 2),)
+        with xr.set_options(keep_attrs=False):
+            xr.testing.assert_identical(
+                data.compute(), xr.DataArray(np.arange(4) + 1, dims="x", name="counts")
+            )
+
+
 def test_decorated_loader_is_manager_local_and_module_isolated(
     manager_context,
     tmp_path: pathlib.Path,
@@ -5968,7 +5999,7 @@ def counter_loader(path: Path, scale: float = 1.0) -> xr.DataArray:
         first = call(value_path)
         second = call(value_path)
         xr.testing.assert_identical(first, xr.DataArray([1.0, 4.0]))
-        xr.testing.assert_identical(second, xr.DataArray([2.0, 4.0]))
+        xr.testing.assert_identical(second, first)
         assert "counter_loader.py:counter_loader" in (
             manager._extensions.explorer_loaders
         )
@@ -6623,6 +6654,13 @@ def inspect_input(data: xr.DataArray, offset: float = 0.0) -> xr.DataArray:
         assert operation.op == "extension_routine"
         assert operation.source_hash == source_hash
 
+        # A source selection can also run without a Manager executor.
+        unrecorded = operation.model_copy(update={"execution_options": None})
+        selected = full_data(unrecorded).apply(data)
+        xr.testing.assert_equal(selected, data + 2.0)
+        assert selected.attrs["execution_process"] != manager_pid
+        assert not selected.attrs["input_writeable"]
+
         replayed = full_data(operation).apply(
             data,
             extension_executor=manager._extensions.execution.run_operation,
@@ -6940,10 +6978,12 @@ def test_started_loader_uses_pinned_bytes_during_catalog_reload(
         )
         reloaded = False
 
-        original_require_loader_output = extension_execution._require_loader_output
+        invoke = _ExtensionLoaderCall._invoke
 
-        def reload_after_invocation(value: typing.Any) -> typing.Any:
+        def reload_after_invocation(*args):
             nonlocal reloaded
+            value = invoke(*args)
+            xr.testing.assert_identical(value, xr.DataArray([4.0]))
             if not reloaded:
                 reloaded = True
                 script_path.write_text(
@@ -6963,13 +7003,9 @@ def load_data(path: Path) -> xr.DataArray:
                     expected_source_hash=hashlib.sha256(changed_source).hexdigest(),
                     expected_record_generation=current.record_generation,
                 )
-            return original_require_loader_output(value)
+            return value
 
-        monkeypatch.setattr(
-            extension_execution,
-            "_require_loader_output",
-            reload_after_invocation,
-        )
+        monkeypatch.setattr(_ExtensionLoaderCall, "_invoke", reload_after_invocation)
 
         with pytest.raises(
             erlab.extensions.ExtensionExecutionError,
@@ -7074,7 +7110,6 @@ def test_canceling_pending_loader_releases_waiter(tmp_path: pathlib.Path) -> Non
         tmp_path / "data.txt",
         {},
         _ExtensionCatalogStore(tmp_path / "catalog"),
-        {},
         source_is_healthy=lambda *_args: True,
     )
 
@@ -7084,27 +7119,25 @@ def test_canceling_pending_loader_releases_waiter(tmp_path: pathlib.Path) -> Non
     assert isinstance(worker.error, erlab.extensions.ExtensionExecutionError)
 
 
-def test_validation_runs_on_extension_thread_and_contains_system_exit(
+def test_validation_runs_in_worker_and_contains_system_exit(
     manager_context,
     tmp_path: pathlib.Path,
 ) -> None:
-    marker_path = tmp_path / "validation-thread.txt"
+    marker_path = tmp_path / "validation-pid.txt"
     script_path = tmp_path / "validate_thread.py"
     script_path.write_text(
-        f"""import pathlib
-import threading
+        f"""import os
+import pathlib
 import xarray as xr
 from erlab.extensions import routine
 
-pathlib.Path({str(marker_path)!r}).write_text(str(threading.get_ident()))
+pathlib.Path({str(marker_path)!r}).write_text(str(os.getpid()))
 
 @routine(name="Validate Thread")
 def validate_thread(data: xr.DataArray) -> xr.DataArray:
     return data
 """
     )
-    manager_thread = threading.get_ident()
-
     with manager_context() as manager:
         catalog, source_hash = manager._extensions.catalog.store.register_script(
             script_path
@@ -7118,16 +7151,14 @@ def validate_thread(data: xr.DataArray) -> xr.DataArray:
         )
 
         assert result.extensions["validate_thread.py"].enabled
-        assert int(marker_path.read_text()) != manager_thread
+        assert int(marker_path.read_text()) != os.getpid()
 
         failing_path = tmp_path / "stops.py"
         failing_path.write_text("raise SystemExit('extension requested exit')\n")
         catalog, source_hash = manager._extensions.catalog.store.register_script(
             failing_path
         )
-        with pytest.raises(
-            erlab.extensions.ExtensionExecutionError, match="SystemExit"
-        ):
+        with pytest.raises(erlab.extensions.ExtensionImportError, match="SystemExit"):
             manager._extensions.execution.validate_script(
                 "stops.py",
                 source_hash,
@@ -7146,38 +7177,6 @@ def validate_thread(data: xr.DataArray) -> xr.DataArray:
         )
 
 
-def test_manager_shutdown_releases_only_its_extension_modules(
-    manager_context,
-    tmp_path: pathlib.Path,
-) -> None:
-    script_path = tmp_path / "owned_module.py"
-    script_path.write_text(_script(script_path).decode())
-
-    with manager_context() as manager:
-        catalog, source_hash = manager._extensions.catalog.store.register_script(
-            script_path
-        )
-        manager._extensions.execution.validate_script(
-            "owned_module.py",
-            source_hash,
-            expected_record_generation=(
-                catalog.extensions["owned_module.py"].record_generation
-            ),
-        )
-        session_id = manager._manager_record.internal_id
-        prefix = f"_erlab_extension_{session_id}_"
-        owned_names = {name for name in sys.modules if name.startswith(prefix)}
-        unrelated_name = f"_erlab_extension_{session_id}0_unrelated"
-        sys.modules[unrelated_name] = types.ModuleType(unrelated_name)
-
-        assert owned_names
-        manager._extensions.close()
-
-        assert all(name not in sys.modules for name in owned_names)
-        assert unrelated_name in sys.modules
-        sys.modules.pop(unrelated_name)
-
-
 def test_canceling_pending_validation_releases_waiter(tmp_path: pathlib.Path) -> None:
     worker = _ExtensionValidationWorker(
         "extension.py",
@@ -7185,7 +7184,6 @@ def test_canceling_pending_validation_releases_waiter(tmp_path: pathlib.Path) ->
         1,
         manager_session_id="manager",
         catalog_store=_ExtensionCatalogStore(tmp_path / "catalog"),
-        script_modules={},
     )
 
     worker.cancel_if_pending()
@@ -8475,7 +8473,7 @@ def load_data(path: Path) -> xr.DataArray:
         ),
         pytest.raises(RuntimeError, match=r"cannot load data\.dat"),
     ):
-        call._invoke(tmp_path / "data.dat", {}, {})
+        call._invoke(tmp_path / "data.dat", {}, ExecutionSettings.capture())
 
     assert "Extension loader failed" in caplog.text
 
@@ -8504,10 +8502,8 @@ def test_loader_import_failure_is_classified_as_a_source_failure(
         publication_recorder=lambda _call: None,
     )
 
-    with pytest.raises(extension_execution._ExtensionSourceLoadFailure) as exc_info:
-        call._invoke(tmp_path / "data.txt", {}, {})
-
-    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    with pytest.raises(erlab.extensions.ExtensionImportError, match="import failed"):
+        call._invoke(tmp_path / "data.txt", {}, ExecutionSettings.capture())
 
 
 def test_shutdown_resolves_active_queued_and_blocking_extension_work(

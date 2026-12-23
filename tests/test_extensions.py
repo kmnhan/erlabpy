@@ -1381,6 +1381,8 @@ def _use_packaged_worker_entry(monkeypatch):
 def test_recorded_routine_recovers_after_worker_exit(
     recorded_echo_script, monkeypatch, recorded_worker_owner, packaged
 ) -> None:
+    from erlab.extensions._subprocess import WorkerStopped
+
     if packaged:
         _use_packaged_worker_entry(monkeypatch)
     data = xr.DataArray([0.0], attrs={"sample": "A"})
@@ -1397,7 +1399,7 @@ def test_recorded_routine_recovers_after_worker_exit(
     with xr.set_options(keep_attrs=False):
         first = submit()
         assert submit().attrs["pid"] == first.attrs["pid"]
-        with pytest.raises(ExtensionExecutionError, match="process stopped"):
+        with pytest.raises(WorkerStopped):
             submit(stop=True)
         recovered = submit()
         assert xr.get_options()["keep_attrs"] is False
