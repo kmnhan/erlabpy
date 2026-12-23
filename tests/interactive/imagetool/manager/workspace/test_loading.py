@@ -5826,6 +5826,8 @@ def test_workspace_imported_history_keeps_each_source_binding(
         for node, _, source, offset in targets:
             xr.testing.assert_identical(node.current_source_data(), data + 1)
             assert node.provenance_spec.script_inputs[0].node_uid == source.uid
+            stored = manager._provenance_revisions.get(node.current_revision_id)
+            assert stored.provenance_spec.script_inputs[0].node_uid == source.uid
             select_tools(manager, [node.index])
             manager._update_info()
             assert manager.reload_action.isEnabled()

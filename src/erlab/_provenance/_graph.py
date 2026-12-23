@@ -2578,7 +2578,12 @@ class ProvenanceGraph:
         publication: _Publication | None = None,
     ) -> None:
         source_id = stored.record.revision_id
-        stored = self._revisions.get(source_id, stored)
+        # A batch can restore the same saved input in several windows. Their
+        # roots and the weak revision index must refer to the same record.
+        update = publication or _Publication(self)
+        stored = update.revisions.get(source_id) or self._revisions.get(
+            source_id, stored
+        )
         shown, values = stored, owned
         if display is not None:
             key, operation, values = display
@@ -2599,11 +2604,8 @@ class ProvenanceGraph:
         if sources is None:
             sources = self._sources(stored.recipe)
         entry = ImageToolEntry(entry_id, revision_id, stored.recipe, auto, source_id)
-        revisions = {item.record.revision_id: item for item in ancestors}
-        revisions[source_id] = stored
-        revisions[revision_id] = shown
-        update = publication or _Publication(self)
-        update.revisions.update(revisions)
+        for item in (*ancestors, stored, shown):
+            update.revisions.setdefault(item.record.revision_id, item)
         update.bind(entry, owned, values, sources)
         update.fresh.add(entry_id)
         if stale:

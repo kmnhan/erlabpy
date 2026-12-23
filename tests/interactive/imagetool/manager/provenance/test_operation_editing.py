@@ -404,7 +404,7 @@ def test_linked_conversion_immediate_save_preserves_pending_edit(
 
 @pytest.mark.parametrize("watched", [False, True])
 def test_manager_metadata_history_shares_protected_values(
-    qtbot, monkeypatch, manager_context, watched
+    qtbot, monkeypatch, manager_context, watched, tmp_path
 ) -> None:
     source = xr.DataArray(
         np.arange(120.0).reshape(2, 3, 4, 5),
@@ -473,6 +473,17 @@ def test_manager_metadata_history_shares_protected_values(
                 node, "display", record.provenance_spec
             ).data
             xr.testing.assert_identical(replayed, expected)
+
+        controller = manager._workspace_controller
+        path = tmp_path / "metadata.itws"
+        controller.saving._save_workspace_document(path)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager._provenance_revisions
+        xr.testing.assert_identical(restored.resolve_data(source_revision_id), original)
+        for revision_id, expected in revisions:
+            xr.testing.assert_identical(restored.resolve_data(revision_id), expected)
 
 
 def test_metadata_on_a_calculation_preserves_refresh_and_revert(
@@ -2222,8 +2233,13 @@ def test_native_file_history_edit_batches_native_and_legacy_peers(
             assert isinstance(load.producer, FileLoad)
             assert pathlib.Path(load.producer.source.path) == new_dir / paths[i].name
             xr.testing.assert_identical(node.current_source_data(), (scan + i + 100).T)
-        assert not graph.has_recipe(legacy.uid)
+        (load,) = graph.owned_file_loads(legacy.uid)
+        assert isinstance(load.producer, FileLoad)
+        assert pathlib.Path(load.producer.source.path) == new_dir / paths[2].name
         xr.testing.assert_identical(legacy.current_source_data(), scan + 102)
+        (scan + 202).to_netcdf(new_dir / paths[2].name, engine="h5netcdf")
+        graph.reload(legacy.uid)
+        xr.testing.assert_identical(legacy.current_source_data(), scan + 202)
 
 
 @pytest.mark.parametrize("source_kind", ["live", "script", "file", "bound"])

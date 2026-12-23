@@ -391,12 +391,26 @@ class _ProvenanceRevisionStore:
     def is_graph_owned(self, revision_id: str) -> bool:
         return revision_id in self._graph_owned
 
-    def checkpoint_for_owner(self, revision_id: str, *, owner: str) -> str:
+    def checkpoint_for_owner(
+        self,
+        revision_id: str,
+        *,
+        owner: str,
+        provenance_spec: ToolProvenanceSpec | None = None,
+    ) -> str:
         """Keep the original owner's revision and share its values with other owners."""
+        if self.has_native_producer(revision_id):
+            # Native operands already have fixed identities in the graph.
+            return revision_id
         record = self._records[revision_id]
         if record.checkpoint is None:
             raise ValueError("Cannot share a revision without a checkpoint")
-        if record.source_owner_uid == owner:
+        if provenance_spec is not None and provenance_spec != record.provenance_spec:
+            # Imported copies can bind the same calculation to different scans.
+            record = replace(
+                record, provenance_spec=provenance_spec.model_copy(deep=True)
+            )
+        elif record.source_owner_uid == owner:
             return revision_id
         key = uuid.uuid4().hex
         self._set_record(replace(record, revision_id=key, source_owner_uid=owner))
@@ -405,9 +419,17 @@ class _ProvenanceRevisionStore:
         return key
 
     def checkpoint_inputs(self, key: str) -> frozenset[str]:
-        """Read only independent input bindings. Native parents belong to the graph."""
+        """Retain the recorded operands and the checkpoint needed for Revert."""
         record = self._records.get(key)
-        return frozenset() if record is None else record.input_ids()
+        if record is None:
+            return frozenset()
+        inputs = record.input_ids()
+        if (
+            record.primary_checkpoint_required
+            and record.primary_revision_id is not None
+        ):
+            return inputs.union((record.primary_revision_id,))
+        return inputs
 
     def retain_inputs(self, owner: object, roots: Collection[str]) -> None:
         """Let the graph retain the native values read by this binding."""

@@ -7355,7 +7355,7 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
             events.append("review")
             assert graph.current_revision("native") != initial
             assert graph.current_revision("external") == "new"
-            assert graph.current_revision("first") == "sample"
+            assert graph.current_revision("first") == "new"
             assert not graph.is_stale("dependent")
             with pytest.raises(RuntimeError, match="review"):
                 graph.remove_entry("source")
@@ -7365,9 +7365,11 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
         def published():
             events.append(("published", graph.is_stale("dependent")))
 
+        # Two imported windows can restore the same saved checkpoint together.
+        shared = xr.DataArray(8)
         peers = (
-            CapturedCheckpoint("external", "new", xr.DataArray(8)),
-            CapturedCheckpoint("first", "sample", xr.DataArray(9)),
+            CapturedCheckpoint("external", "new", shared),
+            CapturedCheckpoint("first", "new", shared),
         )
         try:
             yield HistoryInstallation(peers, review, published)
@@ -7392,7 +7394,9 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     assert stale == ["dependent"]
     assert graph.workspace_version[0] == before[0] + 1
     assert graph.data(graph.current_revision("native")).item() == 8
-    assert graph.data(graph.current_revision("first")).item() == 9
+    assert graph.data(graph.current_revision("first")).item() == 8
+    graph.remove_entry("first")
+    assert graph.data(graph.current_revision("external")).item() == 8
     assert graph.data(graph.refresh("dependent")).item() == 24
     graph.remove_entry("reference")
     assert operand in graph.checkpoint_ids

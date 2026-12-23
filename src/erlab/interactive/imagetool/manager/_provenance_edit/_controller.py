@@ -4270,13 +4270,20 @@ class _ProvenanceEditController:
             unchanged_recipe = _same_bound_provenance(
                 edit.spec, original_spec or full_data()
             )
+            restored = None
+            if unchanged_recipe:
+                store = self._manager._provenance_revisions
+                key = edit.recorded_revision.revision_id
+                restored = store.checkpoint_for_owner(
+                    key, owner=edit.node.uid, provenance_spec=original_spec
+                )
+                if restored != key:
+                    installation.callback(store.discard_unpublished, restored)
             edit.node.replace_with_detached_data(
                 edit.data,
                 original_spec if unchanged_recipe else edit.spec,
                 replay_source_data=None,
-                restored_revision_id=(
-                    edit.recorded_revision.revision_id if unchanged_recipe else None
-                ),
+                restored_revision_id=restored,
                 installation=installation,
             )
             return
