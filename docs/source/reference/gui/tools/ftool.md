@@ -155,7 +155,9 @@ nonlinear or highly correlated model converge after one fit stops near a solutio
 For two-dimensional input, ftool shows an image, one selected curve, and a
 parameter-versus-coordinate plot. {guilabel}`Transpose` controls which dimension is the
 fitted coordinate. {guilabel}`Index` and the yellow cursor select the curve displayed
-in the fit panel.
+in the fit panel. When you update the input with {guilabel}`Refit after update`
+enabled, ftool refits each previously fitted curve with its saved settings.
+Moving the cursor does not change which curves are fitted.
 
 When working in ImageTool Manager, open the parameter values in `ftool` to fit them
 using their standard errors. The weighted fit omits points without a finite, positive

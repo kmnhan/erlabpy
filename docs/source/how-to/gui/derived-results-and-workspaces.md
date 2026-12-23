@@ -54,6 +54,10 @@ interpolation can follow a scan in one window and a grid in another.
   file moved, edit its load step. Enable {guilabel}`Also relink selected
   file loads` to change related paths together.
 
+When you reload several results that share a calculation, the Manager
+updates them together. If you cancel a fit, the group keeps its previous
+values. Independent groups can finish separately.
+
 If an update would reset cursor positions, the Manager lists the affected
 views. Choose {guilabel}`Open as New` to keep all current views or
 {guilabel}`Replace and Reset View` to reset only the incompatible ones.

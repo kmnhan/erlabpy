@@ -3612,10 +3612,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     For tools that support refreshing their inputs, subclasses should also override
     the following hooks:
 
-    - `update_inputs` must apply all replacement inputs to the existing window without
-      recreating it. Return `False` when the input was not applied. If asynchronous
-      work will apply it later, call `_defer_source_refresh()` before returning
-      `False`.
+    - For a callback tool, implement ``update_inputs`` to apply all inputs to the
+      existing window. If the update is asynchronous, call
+      ``_defer_source_refresh()`` before returning ``False``.
+
+    - For a tool with graph results, implement ``_update_inputs`` for standalone
+      use. The graph runs managed updates. Install the supplied result in
+      ``_install_graph_preview`` or ``_install_graph_calculation`` and register
+      rollback actions with the supplied exit stack.
 
     - `validate_update_inputs` can normalize or reject the complete input mapping
       before `update_inputs` runs. Raise an exception to mark the source as
@@ -3662,8 +3666,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
       signal also advances ``provenance_revision``.
 
     - A callback tool calls ``_notify_data_changed()`` when it accepts new data.
-      A tool with graph results starts with ``_calculation_request()`` and
-      installs the result with ``_install_calculation(request)``. Use
+      For a graph calculation started in the editor, call ``_calculation_request()``
+      and install the result with ``_install_calculation(request)``. Use
       ``_notify_output_settings_changed`` to change one output of a calculation.
     """
 

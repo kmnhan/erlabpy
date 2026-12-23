@@ -182,11 +182,10 @@ def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
 ```
 
 For a tool that declares a `result_key` or implements `_graph_preview()`,
-override `_update_inputs()` instead. Leave `update_inputs()` to `ToolWindow`.
-The graph resolves the inputs for Refresh and Auto. In
-`_bind_calculation_inputs()`, replace the caller's arrays with the supplied
-arrays when the tool joins the Manager. If the tool also uses inputs such as
-fit weights, include them in `_calculation_inputs()`. Finish or cancel any
+implement `_update_inputs()` for standalone use. Leave `update_inputs()` to
+`ToolWindow`. When the tool joins the Manager, use `_bind_calculation_inputs()`
+to replace the caller's arrays with the supplied arrays. Include additional
+inputs such as fit weights in `_calculation_inputs()`. Finish or cancel any
 standalone run before calling `manager.add_childtool()`.
 
 For a displayed input, apply the declared selection to
@@ -203,22 +202,24 @@ For a tool with background work, override
 <erlab.interactive.utils.ToolWindow._cancel_background_work>` so an update cannot
 replace data while an old worker still uses it.
 
-For an asynchronous update, keep the last accepted data available for Save
-until the new calculation succeeds.
+If a callback tool updates its inputs asynchronously, keep the previous
+result available for Save until the update succeeds.
 
 1. Call {meth}`_defer_source_refresh()
    <erlab.interactive.utils.ToolWindow._defer_source_refresh>` before
-   returning `False` from the update.
-2. For a graph result, pass the request from `_calculation_request()` to the
-   worker. Check `_request_current(request)` when it finishes and install
-   the result with `_install_calculation(request)`. See
-   {class}`DenoiseTool <erlab.interactive._dntool.DenoiseTool>`.
-3. If the job stops early, call
-   {meth}`abort_source_refresh() <erlab.interactive.utils.ToolWindow.abort_source_refresh>`.
+   returning `False` from `update_inputs()`.
+2. Call {meth}`finalize_source_refresh()
+   <erlab.interactive.utils.ToolWindow.finalize_source_refresh>` on success or
+   {meth}`abort_source_refresh() <erlab.interactive.utils.ToolWindow.abort_source_refresh>`
+   on failure or cancellation.
 
-A callback tool calls {meth}`finalize_source_refresh()
-<erlab.interactive.utils.ToolWindow.finalize_source_refresh>` after a successful
-update.
+For a managed graph result, Refresh, Auto and Reload run the recorded
+calculation even if the editor is closed. Put the numerical work in the
+operation or in `erlab._provenance._calculation`. An open editor receives
+the result in `_install_graph_preview()` for a replayed preview or
+`_install_graph_calculation()` for a retained result. Use the supplied
+`undo.callback()` to restore the previous display if another view fails
+to update. The Manager sends notifications after the whole group succeeds.
 
 ## Persistence
 
@@ -381,13 +382,18 @@ mesh from the same run, it sets `result_key="mesh"` and `additional_result=True`
 Both outputs must use the same inputs and preparation steps. Each
 `operations_method` specifies which array to return from the final step.
 
-Call `_calculation_request()` before starting the calculation. A managed
-tool receives a request with the input revisions and execution settings.
-A standalone tool receives `None`. Install all results from the run inside
+When the user starts a calculation in the editor, call `_calculation_request()`.
+A managed tool receives the input revisions and execution settings. A
+standalone tool receives `None`. Install all results from the run inside
 `with self._install_calculation(request) as undo:`. Register the actions
 that restore the previous results with `undo.callback()`. The context
 manager publishes the results before it sends notifications. See
 {class}`MeshTool <erlab.interactive._mesh.MeshTool>` for a synchronous run.
+
+For background work, keep the request with the job. Check
+`_request_current(request)` before installing the result. Call
+`_abort_calculation(request)` if the job stops without publishing a result.
+See {class}`DenoiseTool <erlab.interactive._dntool.DenoiseTool>`.
 
 Return the execution settings from `_accepted_result_settings()`. The graph
 keeps the arrays as checkpoints if it cannot reproduce them from operations.
@@ -490,7 +496,8 @@ Add only the tests that match the features that the tool implements:
 | Background work | Cover cancellation, stale results, failure, and close behavior. Test both Qt bindings for lifetime-sensitive code. |
 | Extra persisted values | Round-trip each persistence hook. |
 | Generated code | Execute the code in an explicit namespace and compare the result with the tool output. |
-| Declared ImageTool outputs | Add each output to `test_tool_ownership.py`. Check that Refresh and copied code reproduce the saved result without the editor. |
+| Graph calculations | Run Refresh in `test_tool_ownership.py` with Qt imports blocked. Check the result and report against an independent calculation. |
+| Declared ImageTool outputs | Check each output and its copied code after closing the editor. |
 | Dialogs | Cover accepted and cancelled paths. |
 
 If you add a top-level test module, update `scripts/_ci_test_groups.py`. See
