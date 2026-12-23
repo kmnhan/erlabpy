@@ -128,55 +128,62 @@ class EdgeFitTask(QtCore.QRunnable):
         finally:
             self._mutex.unlock()
 
+    def _fit_locally(self) -> tuple[xr.DataArray, xr.DataArray]:
+        progress = self.signals.sigIterated
+
+        class EdgeParallel(joblib.Parallel):
+            def print_progress(self) -> None:
+                progress.emit(self.n_completed_tasks)
+
+        # https://github.com/joblib/joblib/issues/1002
+        backend = (
+            "threading"
+            if erlab.utils.misc._IS_PACKAGED
+            else joblib.parallel.DEFAULT_BACKEND
+        )
+        pool = EdgeParallel(
+            n_jobs=self.num_cpu,
+            max_nbytes=None,
+            return_as="generator",
+            pre_dispatch="n_jobs",
+            backend=backend,
+        )
+        self._mutex.lock()
+        try:
+            self.parallel_obj = pool
+            if self._aborted.is_set():
+                pool._aborting = True
+                pool._exception = True
+                raise CancelledError
+        finally:
+            self._mutex.unlock()
+        progress.emit(0)
+        if self._aborted.is_set():
+            raise CancelledError
+        result = self.operation.fit_edge(self.data, parallel_obj=pool)
+        self.settings.check_current()
+        return result
+
     def run(self) -> None:
         if self._aborted.is_set():
             return
         try:
-            # https://github.com/joblib/joblib/issues/1002
-            backend = (
-                "threading"
-                if erlab.utils.misc._IS_PACKAGED
-                else joblib.parallel.DEFAULT_BACKEND
-            )
-            parallel_obj = joblib.Parallel(
-                n_jobs=self.num_cpu,
-                max_nbytes=None,
-                return_as="generator",
-                pre_dispatch="n_jobs",
-                backend=backend,
-            )
-            self._mutex.lock()
-            try:
-                self.parallel_obj = parallel_obj
-                if self._aborted.is_set():
-                    self.parallel_obj._aborting = True
-                    self.parallel_obj._exception = True
-                    return
-            finally:
-                self._mutex.unlock()
-            # Race-only guard: abort can arrive just after the mutex is released.
-            if self._aborted.is_set():  # pragma: no cover
-                return
-            self.signals.sigIterated.emit(0)
-            if self._aborted.is_set():
-                return
-            with erlab.utils.parallel.joblib_progress_qt(self.signals.sigIterated):
-                # A live joblib pool and Qt callbacks belong to this interpreter.
-                if self.settings.matches_current():
-                    edge_center, edge_stderr = self.operation.fit_edge(
-                        self.data, parallel_obj=self.parallel_obj
-                    )
-                else:
-                    edge_center, edge_stderr = self.settings.run(
-                        self.operation.fit_edge, self.data
-                    )
-            if self._aborted.is_set():
-                return
-            self.signals.sigFinished.emit(edge_center, edge_stderr)
-        except Exception:  # pragma: no cover - defensive for worker thread
-            if self._aborted.is_set():
-                return
-            self.signals.sigFailed.emit(traceback.format_exc())
+            if self.settings.matches_current():
+                edge_center, edge_stderr = self._fit_locally()
+            else:
+                # The private interpreter creates its own pool, without Qt.
+                self.signals.sigIterated.emit(0)
+                edge_center, edge_stderr = self.settings.run(
+                    self.operation.fit_edge,
+                    self.data,
+                    n_jobs=self.num_cpu,
+                    cancelled=self._aborted.is_set,
+                )
+            if not self._aborted.is_set():
+                self.signals.sigFinished.emit(edge_center, edge_stderr)
+        except Exception:
+            if not self._aborted.is_set():
+                self.signals.sigFailed.emit(traceback.format_exc())
 
 
 @dataclasses.dataclass(slots=True)

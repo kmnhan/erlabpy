@@ -185,10 +185,8 @@ class Calculation:
         if self.report is not None and isinstance(operation, GoldFitOperation):
             with operation_context(operation):
                 centers, errors = self.execution.run(
-                    operation.fit_edge, self.inputs["data"]
+                    operation.fit_edge, self.inputs["data"], cancelled=cancelled
                 )
-                if cancelled():
-                    raise CancelledError
                 model = self.execution.run(operation.fit_model, centers, errors)
                 return CalculationResult(
                     erlab.analysis.gold.edge_model_data(model),

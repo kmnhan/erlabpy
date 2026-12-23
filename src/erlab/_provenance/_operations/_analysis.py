@@ -5,7 +5,8 @@ from __future__ import annotations
 import contextlib
 import os
 import typing
-from collections.abc import Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from numbers import Integral
 
@@ -1636,18 +1637,27 @@ class GoldFitOperation(CallOperation):
         }
 
     def fit_edge(
-        self, data: xr.DataArray, *, parallel_obj=None
+        self,
+        data: xr.DataArray,
+        *,
+        parallel_obj=None,
+        n_jobs: int | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> tuple[xr.DataArray, xr.DataArray]:
         """Return fitted centers and standard errors for the recorded region."""
-        return typing.cast(
+        result = typing.cast(
             "tuple[xr.DataArray, xr.DataArray]",
             erlab.analysis.gold.edge(
                 gold=data,
                 parallel_obj=parallel_obj,
+                parallel_kw=None if n_jobs is None else {"n_jobs": n_jobs},
                 progress=False,
                 **self.edge_kwargs(),
             ),
         )
+        if cancelled is not None and cancelled():
+            raise CancelledError
+        return result
 
     def fit_model(self, center: xr.DataArray, stderr: xr.DataArray):
         """Fit the edge model to the measured centers."""

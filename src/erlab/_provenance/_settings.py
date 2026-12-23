@@ -67,6 +67,11 @@ class ExecutionSettings:
         current = xr.get_options()
         return all(current.get(name) == value for name, value in self.options)
 
+    def check_current(self) -> None:
+        """Reject a local result if the caller changed its settings during the run."""
+        if not self.matches_current():
+            raise RuntimeError("Xarray options changed during the calculation")
+
     def run(
         self, function: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
     ) -> _T:
@@ -86,6 +91,5 @@ class ExecutionSettings:
             arguments: dict[str, typing.Any] = dict(kwargs)
             return run_isolated(settings, function, *args, **arguments)
         result = function(*args, **kwargs)
-        if not self.matches_current():
-            raise RuntimeError("Xarray options changed during the calculation")
+        self.check_current()
         return result

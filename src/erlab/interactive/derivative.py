@@ -485,7 +485,9 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
     def _update_result_now(self) -> None:
         restoring = self._dataset_restore_in_progress or self._flushing_restore_work
         request = None if restoring else self._calculation_request()
-        settings = self._result_settings if restoring else ExecutionSettings.capture()
+        settings = self._result_settings if restoring else None
+        if request is not None:
+            settings = request.execution
         with (
             self._coalesce_provenance_changes(),
             self._install_calculation(request) as undo,

@@ -8,6 +8,7 @@ import time
 import typing
 from collections.abc import Callable, Iterator
 
+import joblib
 import numpy as np
 import pyqtgraph as pg
 import pytest
@@ -1257,6 +1258,57 @@ def _edge_fit_task(gold):
     )
 
 
+def test_edge_fit_progress_excludes_other_jobs(gold, monkeypatch) -> None:
+    progress = []
+    unrelated = []
+
+    def fit(*, gold, parallel_obj, **kwargs):
+        joblib.Parallel(n_jobs=1)(joblib.delayed(abs)(-i) for i in range(4))
+        unrelated.extend(progress)
+        list(parallel_obj(joblib.delayed(abs)(-i) for i in range(2)))
+        center = gold.mean("eV")
+        return center, xr.ones_like(center)
+
+    monkeypatch.setattr(erlab.analysis.gold, "edge", fit)
+    task = _edge_fit_task(gold)
+    task.signals.sigIterated.connect(progress.append)
+    task.run()
+    assert unrelated == [0]
+    assert progress[-1] == 2
+
+
+def test_edge_fit_task_rejects_changed_options(gold, monkeypatch) -> None:
+    def change_options(*, gold, **kwargs):
+        xr.set_options(keep_attrs=False)
+        center = gold.mean("eV")
+        return center, xr.ones_like(center)
+
+    monkeypatch.setattr(erlab.analysis.gold, "edge", change_options)
+    with xr.set_options(keep_attrs=True):
+        task = _edge_fit_task(gold)
+        events = []
+        task.signals.sigFinished.connect(lambda *_: events.append("finished"))
+        task.signals.sigFailed.connect(lambda _: events.append("failed"))
+        task.run()
+    assert events == ["failed"]
+
+
+def test_edge_fit_task_keeps_cpu_count_in_private_worker(gold, monkeypatch) -> None:
+    def observe(self, data, *, n_jobs=None, **kwargs):
+        return xr.DataArray(os.getpid()), xr.DataArray(n_jobs)
+
+    monkeypatch.setattr(GoldFitOperation, "fit_edge", observe)
+    with xr.set_options(keep_attrs=False):
+        task = _edge_fit_task(gold)
+    results = []
+    task.signals.sigFinished.connect(lambda pid, jobs: results.append((pid, jobs)))
+    with xr.set_options(keep_attrs=True):
+        task.run()
+    (result,) = results
+    assert result[0].item() != os.getpid()
+    assert result[1].item() == task.num_cpu
+
+
 def test_edge_fit_task_aborted_before_run_skips_fit(gold, monkeypatch) -> None:
     task = _edge_fit_task(gold)
     events: list[str] = []
@@ -1306,23 +1358,17 @@ def test_edge_fit_task_aborted_during_parallel_setup_skips_fit(
     task.signals.sigFinished.connect(lambda _center, _stderr: events.append("finished"))
     task.signals.sigFailed.connect(lambda _message: events.append("failed"))
 
-    class _FakeParallel:
-        def __init__(self) -> None:
-            self._aborting = False
-            self._exception = False
+    original = joblib.Parallel.__init__
 
-    fake_parallel = _FakeParallel()
-
-    def make_parallel(*_args, **_kwargs):
+    def abort_during_setup(pool, *args, **kwargs):
+        original(pool, *args, **kwargs)
         task.abort_fit()
-        return fake_parallel
 
-    monkeypatch.setattr("erlab.interactive.fermiedge.joblib.Parallel", make_parallel)
-
+    monkeypatch.setattr(joblib.Parallel, "__init__", abort_during_setup)
     task.run()
 
-    assert fake_parallel._aborting
-    assert fake_parallel._exception
+    assert task.parallel_obj._aborting
+    assert task.parallel_obj._exception
     assert events == []
 
 
