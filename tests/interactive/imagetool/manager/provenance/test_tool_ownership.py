@@ -3340,6 +3340,8 @@ def test_manual_failure_after_worker_reports_once(calculation, qtbot, monkeypatc
         lambda: bool(errors) or graph.auto_error(last) is not None, timeout=20000
     )
     assert len(errors) == 1
+    assert "isel" in errors[0][2]
+    assert "out of bounds" in errors[0][2]
     assert graph.auto_error(last) is None
     assert GraphDocument.capture(graph) == before
 
@@ -3384,7 +3386,12 @@ def test_auto_failure_is_reported_once_and_retries_on_change(
     graph.finish_worker(request)
     manager._workspace_controller._drain_workspace_deferred_events()
     assert len(errors) == int(manual is not None)
-    assert graph.auto_error(editor) == "failed scan"
+    reason = graph.auto_error(editor)
+    assert reason is not None
+    assert "failed scan" in reason
+    assert "Denoise" in reason
+    if manual:
+        assert reason in errors[0][2]
     assert graph.current_revision(editor) == before
     assert len(jobs) == 1
     source.replace_source_data(scan * 3)

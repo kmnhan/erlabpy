@@ -45,7 +45,13 @@ from erlab._provenance._graph import (
     recorded_group,
     tool_operands,
 )
-from erlab._provenance._model import FileDataSelection, FileLoadSource, FileReplayCall
+from erlab._provenance._model import (
+    FileDataSelection,
+    FileLoadSource,
+    FileReplayCall,
+    failure_message,
+    operation_context,
+)
 from erlab._provenance._operations import (
     ChunkOperation,
     ComputeOperation,
@@ -910,7 +916,7 @@ class _ManagedOperations(QtCore.QObject):
             erlab.interactive.utils.MessageDialog.critical(
                 self.manager,
                 "Could not update the ImageTool",
-                f"{str(exc).rstrip('.')}. Check the recorded inputs, then try again.",
+                failure_message(exc),
             )
 
     def _plan_checkpoint(
@@ -1238,7 +1244,8 @@ class _ManagedOperations(QtCore.QObject):
             area = node.slicer_area
             spec = node.provenance_spec
             extended = None if spec is None else spec.append_operations(operation)
-            data = operation.apply(area._data)
+            with operation_context(operation):
+                data = operation.apply(area._data)
             with ExitStack() as rollback:
                 rollback.callback(node._undo_data_installation())
                 area._install_calculation_layout(data)

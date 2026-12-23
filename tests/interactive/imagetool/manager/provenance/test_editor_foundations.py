@@ -2187,10 +2187,8 @@ def test_rebuild_discarded_captures_on_execution_failure() -> None:
     )
     initial = store.revision_ids
     for _ in range(3):
-        with pytest.raises(manager_widgets._ScriptRebuildError) as error:
+        with pytest.raises(ValueError, match="missing"):
             controller._rebuild_script_provenance(spec)
-        assert "ValueError:" in error.value.details
-        assert "missing" in error.value.details
         assert store.revision_ids == initial
 
 

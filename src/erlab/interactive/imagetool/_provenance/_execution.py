@@ -32,6 +32,7 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
     compose_full_provenance,
+    operation_context,
     parse_tool_provenance_spec,
 )
 from erlab._provenance._replay import (
@@ -157,11 +158,12 @@ def _execute_replay_graph(
                 files.watch(source.path)
             else:
                 files.record(backing)
-            data = _load_file_source_data(
-                source,
-                backing=backing,
-                extension_loader_executor=extension_loader_executor,
-            )
+            with operation_context("Load file"):
+                data = _load_file_source_data(
+                    source,
+                    backing=backing,
+                    extension_loader_executor=extension_loader_executor,
+                )
         elif node.kind == "setup":
             continue
         elif node.kind == "live_input":
@@ -171,8 +173,11 @@ def _execute_replay_graph(
             data = values[node.parents[0]].copy(deep=False)
         elif node.kind == "operation":
             settings = node.payload.get("execution_settings")
-            with settings.scope() if settings is not None else contextlib.nullcontext():
-                operation = node.payload["operation"]
+            operation = node.payload["operation"]
+            with (
+                operation_context(operation),
+                settings.scope() if settings is not None else contextlib.nullcontext(),
+            ):
                 if (
                     extension_executor is not None
                     and operation.op == "extension_routine"
@@ -262,9 +267,10 @@ def _execute_replay_graph(
                     namespace[name] = namespace[shared_inputs[name]]
                 else:
                     namespace[name] = values[key].copy(deep=True)
-            for compiled in compiled_codes:
-                exec(compiled, namespace, namespace)  # noqa: S102
             active_name = typing.cast("str", node.payload["active_name"])
+            for index, compiled in enumerate(compiled_codes, start=1):
+                with operation_context(f"Python block {index} for {active_name}"):
+                    exec(compiled, namespace, namespace)  # noqa: S102
             if active_name not in namespace:
                 raise ReplayGraphError(
                     f"Script provenance did not create active variable {active_name!r}"
@@ -326,16 +332,16 @@ def replay_file_provenance(
             trusted_user_code=True,
             structured_file_replay=True,
         )
-        return execute_replay_graph(
-            graph,
-            cache=cache,
-            extension_executor=extension_executor,
-            extension_loader_executor=extension_loader_executor,
-            files=files,
-            authorize=authorize,
-        )
     except ReplayGraphError as exc:
         raise TypeError("Expected structured file provenance") from exc
+    return execute_replay_graph(
+        graph,
+        cache=cache,
+        extension_executor=extension_executor,
+        extension_loader_executor=extension_loader_executor,
+        files=files,
+        authorize=authorize,
+    )
 
 
 def _file_load_source_status(
@@ -617,17 +623,17 @@ def replay_script_provenance(
             trusted_user_code=True,
             structured_file_replay=True,
         )
-        return execute_replay_graph(
-            graph,
-            extension_executor=extension_executor,
-            extension_loader_executor=extension_loader_executor,
-            files=files,
-            authorize=authorize,
-        )
     except ReplayGraphError as exc:
         if "non-replayable" in str(exc):
             raise ValueError(str(exc)) from exc
         raise TypeError(str(exc)) from exc
+    return execute_replay_graph(
+        graph,
+        extension_executor=extension_executor,
+        extension_loader_executor=extension_loader_executor,
+        files=files,
+        authorize=authorize,
+    )
 
 
 def _execute_rebuilt_graph(

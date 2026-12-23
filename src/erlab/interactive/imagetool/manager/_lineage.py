@@ -6,7 +6,6 @@ import itertools
 import json
 import logging
 import pathlib
-import traceback
 import typing
 import uuid
 from graphlib import CycleError
@@ -24,6 +23,7 @@ from erlab._provenance._model import (
     ScriptInputDataRole,
     ScriptInputDependencyRef,
     ToolProvenanceSpec,
+    failure_message,
     has_file_load_source,
     rebase_script_input_node_uids,
     rebase_script_inputs_node_uids,
@@ -58,7 +58,6 @@ from erlab.interactive.imagetool.manager._widgets import (
     _DEPENDENCY_STATUS_LABELS,
     _DEPENDENCY_STATUS_TOOLTIPS,
     _ProvenanceReplayResult,
-    _ScriptRebuildError,
     _TrustedProvenanceReplayCancelled,
 )
 from erlab.interactive.imagetool.manager._wrapper import (
@@ -1228,33 +1227,20 @@ class _LineageController:
             return authorization
 
         revisions = self._manager._provenance_revisions.stage()
-        try:
-            data, rebuilt_spec = rebuild_script_provenance(
-                spec,
-                input_store=self._manager._provenance_revisions,
-                live_input_resolver=resolve_live,
-                extension_executor=self._manager._extensions.execution.run_operation,
-                extension_loader_executor=self._manager._extensions.replay_loader,
-                authorize=authorize,
-                files=files,
-                _capture_input_revision=functools.partial(
-                    self._manager._provenance_revisions.capture_rebuilt_input,
-                    revisions,
-                    source_owner_uid=target_node_uid,
-                ),
-            )
-        except _TrustedProvenanceReplayCancelled:
-            raise
-        except ReplayGraphError as exc:
-            raise _ScriptRebuildError(
-                "Could not reload data.",
-                details=str(exc),
-            ) from exc
-        except Exception as exc:
-            raise _ScriptRebuildError(
-                "Could not reload data.",
-                details=traceback.format_exc(),
-            ) from exc
+        data, rebuilt_spec = rebuild_script_provenance(
+            spec,
+            input_store=self._manager._provenance_revisions,
+            live_input_resolver=resolve_live,
+            extension_executor=self._manager._extensions.execution.run_operation,
+            extension_loader_executor=self._manager._extensions.replay_loader,
+            authorize=authorize,
+            files=files,
+            _capture_input_revision=functools.partial(
+                self._manager._provenance_revisions.capture_rebuilt_input,
+                revisions,
+                source_owner_uid=target_node_uid,
+            ),
+        )
         return _ProvenanceReplayResult(
             data=data,
             provenance_spec=rebuilt_spec,
@@ -2484,12 +2470,11 @@ class _LineageController:
                 )
             except _TrustedProvenanceReplayCancelled:
                 return False
-            except _ScriptRebuildError as exc:
+            except Exception as exc:
                 erlab.interactive.utils.MessageDialog.critical(
                     self._manager,
-                    "Error",
-                    str(exc),
-                    detailed_text=exc.details,
+                    "Could Not Reload Data",
+                    failure_message(exc),
                 )
                 return False
 

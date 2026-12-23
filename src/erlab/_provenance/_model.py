@@ -5044,6 +5044,44 @@ def compose_full_provenance(
     return composed
 
 
+class _FailedStep(str):
+    """A traceback note that can also appear in a short failure message."""
+
+
+@contextlib.contextmanager
+def operation_context(operation: ToolProvenanceOperation | str) -> Iterator[None]:
+    """Keep the exception type and traceback for recovery and identify the step."""
+    try:
+        yield
+    except Exception as exc:
+        try:
+            label = (
+                operation
+                if isinstance(operation, str)
+                else operation.derivation_label()
+            )
+            # Keep long argument lists out of dialogs and Auto status messages.
+            if len(label) > 60 and label.endswith(")"):
+                label = label.partition("(")[0] or label
+        except Exception:
+            # Formatting a malformed step must not hide the calculation error.
+            label = getattr(operation, "op", None)
+        if label:
+            exc.add_note(_FailedStep(f"{label} failed."))
+        raise
+
+
+def failure_message(exc: Exception, *, where: str | None = None) -> str:
+    """Show the innermost failing step. Leave warnings and tracebacks in Details."""
+    reason = str(exc) or type(exc).__name__
+    for note in getattr(exc, "__notes__", ()):
+        if isinstance(note, _FailedStep):
+            return f"{note}\n{reason}"
+    if where:
+        return f"Failed while {where}.\n{reason}"
+    return reason
+
+
 def apply_live_operations(
     parent_data: xr.DataArray,
     operations: tuple[ToolProvenanceOperation, ...],
@@ -5056,17 +5094,18 @@ def apply_live_operations(
     """Evaluate live unary operations on a resolved input."""
     data = parent_data.copy(deep=False)
     for operation in operations:
-        if (
-            extension_executor is not None
-            and getattr(operation, "op", None) == "extension_routine"
-        ):
-            data = extension_executor(operation, data)
-        else:
-            data = operation._apply_schema_v2(
-                data,
-                parent_data=parent_data,
-                authorization=authorization,
-            )
+        with operation_context(operation):
+            if (
+                extension_executor is not None
+                and getattr(operation, "op", None) == "extension_routine"
+            ):
+                data = extension_executor(operation, data)
+            else:
+                data = operation._apply_schema_v2(
+                    data,
+                    parent_data=parent_data,
+                    authorization=authorization,
+                )
     if sort_coords:
         # Coordinate dictionary order is presentation state, not a replay step.
         # Normalize it once at the live selection boundary so it cannot split or

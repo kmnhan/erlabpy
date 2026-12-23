@@ -8,7 +8,6 @@ import xarray as xr
 from qtpy import QtWidgets
 
 import erlab
-import erlab.interactive.imagetool.manager._widgets as manager_widgets
 from erlab._provenance import Follow
 from erlab._provenance._model import (
     DerivationEntry,
@@ -2413,8 +2412,9 @@ def test_manager_provenance_edit_controller_failed_dialog_uses_message_dialog(
     assert dialogs[0]["parent"] is controller._manager
     assert "provenance" in dialogs[0]["text"].lower()
     assert "validating edited provenance" in dialogs[0]["informative_text"]
-    assert "replay" in dialogs[0]["informative_text"].lower()
+    assert "missing coord" in dialogs[0]["informative_text"]
     assert "unchanged" in dialogs[0]["informative_text"].lower()
+    assert "Revert to This Step" not in dialogs[0]["informative_text"]
     assert "RuntimeError" in dialogs[0]["detailed_text"]
     assert "missing coord" in dialogs[0]["detailed_text"]
     assert "inferred scan warning" in dialogs[0]["detailed_text"]
@@ -2623,11 +2623,7 @@ def test_manager_provenance_script_file_revert_reports_missing_source(
             "No such file or directory",
             str(missing_path),
         )
-        rebuild_error = manager_widgets._ScriptRebuildError(
-            "Could not reload data.",
-            details=str(missing),
-        )
-        raise rebuild_error from missing
+        raise missing
 
     monkeypatch.setattr(controller, "_confirm_revert", lambda: True)
     monkeypatch.setattr(

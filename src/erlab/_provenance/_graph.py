@@ -30,6 +30,7 @@ from erlab._provenance._checkpoint import (
     protected_data,
     same_input,
 )
+from erlab._provenance._model import failure_message, operation_context
 from erlab._provenance._records import (
     Application,
     Binding,
@@ -138,7 +139,7 @@ class DisplayFilter:
     def apply(self, data: xr.DataArray) -> xr.DataArray:
         if data.dims != self.input_dims:
             data = data.transpose(*self.input_dims)
-        with self.execution.scope():
+        with operation_context(self.operation), self.execution.scope():
             return self.operation.apply(data)
 
     def steps(self, dims: tuple[Hashable, ...]) -> tuple[ToolProvenanceOperation, ...]:
@@ -458,7 +459,7 @@ class BatchCalculationError(RuntimeError):
 
     def __init__(self, entry_id: str, error: Exception) -> None:
         self.entry_id = entry_id
-        super().__init__(str(error))
+        super().__init__(failure_message(error))
 
 
 def _setting_key(value: typing.Any) -> Hashable:
@@ -2189,11 +2190,12 @@ class ProvenanceGraph:
         _, steps = self._tool_setup(application, (item,))
         operation = application.operation
         execution = application.execution
-        with execution.scope():
+        with operation_context(operation), execution.scope():
             setup = operation.preview_setup(data, copy.deepcopy(steps))
             processed = data
             for step in setup:
-                processed = step.apply(processed)
+                with operation_context(step):
+                    processed = step.apply(processed)
             result = operation.apply(processed)
         return EvaluatedPreview(
             data, result, processed, source, (*setup, operation), execution
@@ -4983,7 +4985,7 @@ class ProvenanceGraph:
                     # change or an explicit retry will queue the entry again.
                     self._auto_pending.pop(entry_id, None)
                     if entry_id in self._stale and self._entries[entry_id].auto:
-                        self._auto_errors[entry_id] = str(exc) or type(exc).__name__
+                        self._auto_errors[entry_id] = failure_message(exc)
         finally:
             self._auto_scheduled = False
         self._queue_auto(next_pass)
@@ -5226,7 +5228,7 @@ class ProvenanceGraph:
         if isinstance(exc, (CancelledError, _SupersededEvaluation)):
             return
         if command.automatic:
-            self._auto_errors[command.entry_id] = str(exc) or type(exc).__name__
+            self._auto_errors[command.entry_id] = failure_message(exc)
             if all(
                 other.automatic
                 or (other.is_cancelled is not None and other.is_cancelled())

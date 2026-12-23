@@ -79,12 +79,6 @@ class _ProvenanceReplayResult:
             store.merge(self.revisions)
 
 
-class _ScriptRebuildError(RuntimeError):
-    def __init__(self, message: str, *, details: str = "") -> None:
-        super().__init__(message)
-        self.details = details
-
-
 class _TrustedProvenanceReplayCancelled(RuntimeError):
     """Raised when document trust blocks recorded Python code."""
 

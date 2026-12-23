@@ -36,7 +36,9 @@ from erlab._provenance._model import (
     _ProvenanceReorderSection,
     _ProvenanceStepRef,
     compose_full_provenance,
+    failure_message,
     full_data,
+    operation_context,
     require_live_source_spec,
     restamp_operation_groups,
     script,
@@ -1226,10 +1228,7 @@ class _ProvenanceEditController:
                 except _TrustedProvenanceReplayCancelled:
                     raise
                 except Exception as exc:
-                    raise _ProvenanceReplayFailure(
-                        f"{where}: replaying the requested provenance",
-                        exc,
-                    ) from exc
+                    raise _ProvenanceReplayFailure(where, exc) from exc
 
                 edit = _ValidatedProvenanceEdit(
                     node=node,
@@ -4190,15 +4189,7 @@ class _ProvenanceEditController:
         except _TrustedProvenanceReplayCancelled:
             raise
         except Exception as exc:
-            replay_target = (
-                "provenance before the active display filter"
-                if filter_operation is not None
-                else "the requested provenance"
-            )
-            raise _ProvenanceReplayFailure(
-                f"{where}: replaying {replay_target}",
-                exc,
-            ) from exc
+            raise _ProvenanceReplayFailure(where, exc) from exc
         try:
             erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(source_data)
         except Exception as exc:
@@ -4238,15 +4229,16 @@ class _ProvenanceEditController:
         where: str,
     ) -> None:
         try:
-            if node.imagetool is not None:
-                node.slicer_area._filter_operation_result_for_replacement(
-                    data, operation
-                )
-                return
-            if isinstance(operation, ExtensionRoutineOperation):
-                self._manager._extensions.execution.run_operation(operation, data)
-            else:
-                operation.apply(data)
+            with operation_context(operation):
+                if node.imagetool is not None:
+                    node.slicer_area._filter_operation_result_for_replacement(
+                        data, operation
+                    )
+                    return
+                if isinstance(operation, ExtensionRoutineOperation):
+                    self._manager._extensions.execution.run_operation(operation, data)
+                else:
+                    operation.apply(data)
         except Exception as exc:
             raise _ProvenanceReplayFailure(
                 f"{where}: validating the active display filter",
@@ -4643,23 +4635,18 @@ class _ProvenanceEditController:
         unchanged_reason: str | None = None,
     ) -> None:
         exc_text = "".join(traceback.TracebackException.from_exception(exc).format())
-        where = (
-            exc.where
+        reason = (
+            failure_message(exc.cause, where=exc.where)
             if isinstance(exc, _ProvenanceReplayFailure)
-            else "replaying the requested provenance"
+            else failure_message(exc)
         )
         if unchanged_reason is None:
-            unchanged_reason = (
-                "The current ImageTool data was left unchanged because the requested "
-                "provenance could not be replayed. Use Revert to This Step to drop "
-                "later provenance, or adjust the earlier steps so the full chain is "
-                "valid again."
-            )
+            unchanged_reason = "The ImageTool data is unchanged."
         dialog = erlab.interactive.utils.MessageDialog(
             self._manager,
             title=title,
             text=text,
-            informative_text=f"Failed while: {where}\n\n{unchanged_reason}",
+            informative_text=f"{reason}\n\n{unchanged_reason}",
             detailed_text=erlab.interactive.utils._format_traceback(exc_text),
             buttons=QtWidgets.QDialogButtonBox.StandardButton.Ok,
             icon_pixmap=QtWidgets.QStyle.StandardPixmap.SP_MessageBoxWarning,

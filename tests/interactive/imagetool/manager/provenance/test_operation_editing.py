@@ -107,6 +107,7 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _reopen_history,
     _set_aggregate,
     _set_provenance_steps_clipboard,
+    _set_selection_range,
 )
 
 
@@ -4484,6 +4485,62 @@ def test_manager_provenance_filter_edit_mode_accept_skips_preview_apply(qtbot) -
 
     assert dialog.result() == int(QtWidgets.QDialog.DialogCode.Accepted)
     assert tool.slicer_area._accepted_filter_provenance_operation is None
+
+
+def test_edit_reports_the_failing_step_in_a_saved_history(
+    manager_context, monkeypatch
+) -> None:
+    data = xr.DataArray(
+        np.arange(60.0).reshape(5, 3, 4),
+        coords={"x": np.arange(5.0), "y": np.arange(3), "eV": np.arange(4)},
+    )
+    with manager_context() as manager:
+        revision = manager._provenance_revisions.add(data)
+        spec = script(
+            SelOperation(kwargs={"x": slice(1.0, 4.0)}),
+            IselOperation(kwargs={"x": 3}),
+            start_label="Scan",
+            active_name="scan",
+            primary_input="scan",
+            script_inputs=(
+                ScriptInput(name="scan", revision_id=revision, follow_source=False),
+            ),
+        )
+        initial = data.isel(x=4)
+        target = manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(initial),
+            show=False,
+            provenance_spec=spec,
+        )
+        node = manager._node_for_target(target)
+        manager._set_metadata_node(node)
+        original = node.snapshot_token
+        row = next(
+            row
+            for row in node.provenance_spec.display_rows()
+            if row.edit_ref == _ProvenanceStepRef("operation", operation_index=0)
+        )
+
+        def shorten_range(dialog):
+            _set_selection_range(dialog, dim="x", method="sel", start=1.0, stop=2.0)
+            return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+        messages = []
+
+        def capture(dialog):
+            messages.append((dialog.informativeText(), dialog.detailedText()))
+            return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(SelectionDialog, "exec", shorten_range)
+        monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "exec", capture)
+        manager._provenance_edit_controller.edit_row(row)
+
+        ((message, details),) = messages
+        assert "isel" in message
+        assert "out of bounds" in message
+        assert "IndexError" in details
+        assert node.snapshot_token == original
+        xr.testing.assert_identical(node.current_source_data(), initial)
 
 
 def test_manager_provenance_native_selection_edit_restores_slice_operations(

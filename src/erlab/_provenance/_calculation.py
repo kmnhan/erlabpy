@@ -156,6 +156,7 @@ class Calculation:
         self, cancelled: Callable[[], bool], *, authorization: object | None = None
     ) -> CalculationResult:
         from erlab._provenance._calls import CallOperation
+        from erlab._provenance._model import operation_context
         from erlab._provenance._operations import GoldFitOperation, ModelFitOperation
 
         if cancelled():
@@ -169,10 +170,10 @@ class Calculation:
             and isinstance(operation, CallOperation)
             and not isinstance(operation, GoldFitOperation | ModelFitOperation)
         ):
-            with self.execution.scope():
+            with operation_context(operation), self.execution.scope():
                 return CalculationResult(operation.evaluate(self.inputs).compute())
         if self.report is not None and isinstance(operation, GoldFitOperation):
-            with self.execution.scope():
+            with operation_context(operation), self.execution.scope():
                 centers, errors = operation.fit_edge(self.inputs["data"])
                 if cancelled():
                     raise CancelledError
@@ -187,7 +188,8 @@ class Calculation:
                     "fit_settings"
                 ]
                 settings = ResolutionFit(*json.loads(signature))
-                result = settings.run(self.inputs["data"], cancelled)
+                with operation_context("Energy resolution"):
+                    result = settings.run(self.inputs["data"], cancelled)
                 return CalculationResult(
                     result.modelfit_best_fit,
                     resolution_report(result, signature),
@@ -198,7 +200,8 @@ class Calculation:
             ):
                 from erlab._provenance._fit import refit
 
-                return CalculationResult(
-                    *refit(self.inputs, self._fit_payload, operation, cancelled)
-                )
+                with operation_context(operation or "Fit"):
+                    return CalculationResult(
+                        *refit(self.inputs, self._fit_payload, operation, cancelled)
+                    )
         raise ValueError("This checkpoint needs an explicit calculation in the tool")

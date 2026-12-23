@@ -367,10 +367,10 @@ class Application:
 
     def apply(self, values: Mapping[str, xr.DataArray]) -> xr.DataArray:
         from erlab._provenance._calls import AssignmentOperation, CallOperation
-        from erlab._provenance._model import _SourceViewOperation
+        from erlab._provenance._model import _SourceViewOperation, operation_context
 
         (_, primary), *others = self.inputs
-        with self.local_execution.scope():
+        with operation_context(self.operation), self.local_execution.scope():
             if isinstance(self.operation, CallOperation):
                 operands = {slot: values[node] for slot, node in self.inputs}
                 result = self.operation.evaluate(operands)
@@ -393,8 +393,8 @@ class Application:
                     )
                 else:
                     result = self.operation.apply(operands[primary])
-        if not isinstance(result, xr.DataArray):
-            raise TypeError("An operation must produce a DataArray")
+            if not isinstance(result, xr.DataArray):
+                raise TypeError("An operation must produce a DataArray")
         return result
 
     def code(self, names: Mapping[str, str], *, output_name: str) -> str:
