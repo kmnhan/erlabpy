@@ -145,6 +145,7 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/imagetool/manager/figurecomposer",
     ),
     "cov-qt-manager-mainwindow": (
+        "tests/interactive/imagetool/manager/provenance/test_derivation_ui.py",
         "tests/interactive/imagetool/manager/test_mainwindow.py",
         "tests/interactive/imagetool/manager/test_modelview.py",
         "tests/interactive/imagetool/manager/test_tutorial_controller.py",
@@ -172,7 +173,14 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/imagetool/manager/workspace/test_trust.py",
     ),
     "cov-qt-manager-provenance-console": (
-        "tests/interactive/imagetool/manager/provenance",
+        # The two longest GUI modules run with the main window and tools.
+        "tests/interactive/imagetool/manager/provenance/test_clipboard.py",
+        "tests/interactive/imagetool/manager/provenance/test_dependencies.py",
+        "tests/interactive/imagetool/manager/provenance/test_editor_foundations.py",
+        "tests/interactive/imagetool/manager/provenance/test_file_relinking.py",
+        "tests/interactive/imagetool/manager/provenance/test_operation_editing.py",
+        "tests/interactive/imagetool/manager/provenance/test_restore_transforms.py",
+        "tests/interactive/imagetool/manager/provenance/test_watched_tools.py",
         "tests/interactive/imagetool/manager/test_console.py",
         "tests/interactive/imagetool/manager/test_app.py",
         "tests/interactive/imagetool/manager/test_dialogs.py",
@@ -180,6 +188,7 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/imagetool/manager/test_warnings.py",
     ),
     "cov-qt-tools": (
+        "tests/interactive/imagetool/manager/provenance/test_tool_ownership.py",
         "tests/interactive/test_bzplot.py",
         "tests/interactive/test_dask.py",
         "tests/interactive/test_derivative.py",
