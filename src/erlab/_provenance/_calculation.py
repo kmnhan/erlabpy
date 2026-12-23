@@ -159,11 +159,7 @@ class Calculation:
     ) -> CalculationResult:
         from erlab._provenance._calls import CallOperation
         from erlab._provenance._model import operation_context
-        from erlab._provenance._operations import (
-            DenoiseOperation,
-            GoldFitOperation,
-            ModelFitOperation,
-        )
+        from erlab._provenance._operations import GoldFitOperation, ModelFitOperation
         from erlab._provenance._records import operation_call
 
         if cancelled():
@@ -178,14 +174,10 @@ class Calculation:
             and not isinstance(operation, GoldFitOperation | ModelFitOperation)
         ):
             with operation_context(operation):
-                # Denoise supplies its own core dimensions, coordinates and attrs.
-                if isinstance(operation, DenoiseOperation):
-                    data = operation.evaluate(self.inputs)
-                else:
-                    call, settings = operation_call(operation, self.execution)
-                    data = settings.run(
-                        typing.cast("CallOperation", call).evaluate, self.inputs
-                    )
+                call, settings = operation_call(operation, self.execution)
+                data = settings.run(
+                    typing.cast("CallOperation", call).evaluate, self.inputs
+                )
                 data = data.compute()
                 if cancelled():
                     raise CancelledError

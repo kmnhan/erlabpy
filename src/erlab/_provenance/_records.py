@@ -307,11 +307,16 @@ def recorded_operation(
 def operation_call(
     operation: ToolProvenanceOperation, settings: ExecutionSettings
 ) -> tuple[ToolProvenanceOperation, ExecutionSettings]:
-    """Keep catalog lookup local when the operation starts its own worker."""
+    """Return the operation and the options needed by its local call."""
     from erlab._provenance._calls import WorkerCallOperation
+    from erlab._provenance._operations import DenoiseOperation
 
     if isinstance(operation, WorkerCallOperation):
+        # Resolve the catalog here. Only the approved snapshot enters the worker.
         operation, _ = recorded_operation(operation, settings)
+        return operation, ExecutionSettings()
+    if isinstance(operation, DenoiseOperation):
+        # Denoise supplies its own core dimensions, coordinates and attributes.
         return operation, ExecutionSettings()
     return operation, settings
 

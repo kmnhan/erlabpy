@@ -964,6 +964,7 @@ class _FitJob:
 
     revision: int
     target_index: int | None
+    execution: ExecutionSettings
     fit_range: tuple[float, float] | None = None
     figure_metadata: xr.Dataset | None = None
     request: ToolRequest | None = None
@@ -983,6 +984,7 @@ class _FitWorker(threading.Thread):
         max_nfev: int,
         method: str,
         timeout: float,
+        execution: ExecutionSettings,
         completion_callback: Callable[[object], None] | None = None,
     ) -> None:
         # The application registry owns every worker through completion. A
@@ -999,7 +1001,7 @@ class _FitWorker(threading.Thread):
         self._timeout = timeout
         self._completion_callback = completion_callback
         self._cancel = threading.Event()
-        self._execution = ExecutionSettings.capture()
+        self._execution = execution
         self._outcome = _FitWorkerOutcome("not_finished")
 
     def cancel(self) -> None:
@@ -4644,6 +4646,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         return _FitJob(
             self._fit_config_revision,
             None,
+            execution=ExecutionSettings.capture()
+            if request is None
+            else request.execution,
             request=request,
             standalone_inputs=self.active_script_inputs if request is None else None,
         )
@@ -4711,12 +4716,10 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             return False
 
         try:
+            job = job or self._fit_multi_job or self._fit_job()
             figure_metadata = xr.Dataset()
-            self._capture_figure_fit_metadata(figure_metadata)
-            job = dataclasses.replace(
-                job or self._fit_multi_job or self._fit_job(),
-                figure_metadata=figure_metadata,
-            )
+            self._capture_figure_fit_metadata(figure_metadata, execution=job.execution)
+            job = dataclasses.replace(job, figure_metadata=figure_metadata)
             scale_covar = self._fit_scale_covar
             if scale_covar is None:
                 scale_covar = self.scale_covar_check.isChecked()
@@ -4731,6 +4734,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                 max_nfev=self.nfev_spin.value(),
                 method=self.method_combo.currentText(),
                 timeout=self.timeout_spin.value(),
+                execution=job.execution,
                 completion_callback=self._fit_worker_registry.sigWorkerFinished.emit,
             )
         except Exception:
@@ -5337,13 +5341,15 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             primary_input=self.primary_input,
         )
 
-    def _capture_figure_fit_metadata(self, result_ds: xr.Dataset) -> None:
-        """Record fit provenance and configuration at completion."""
+    def _capture_figure_fit_metadata(
+        self, result_ds: xr.Dataset, *, execution: ExecutionSettings | None = None
+    ) -> None:
+        """Keep the submitted options with the fit sent to a figure."""
         if result_ds.attrs.get("__figure_fit_captured__"):
             return
         result_ds.attrs["__figure_fit_captured__"] = 1
         result_ds.attrs["__figure_fit_execution__"] = json.dumps(
-            ExecutionSettings.capture().as_dict()
+            (execution or ExecutionSettings.capture()).as_dict()
         )
         result_ds.attrs["__figure_fit_configuration__"] = (
             self._figure_fit_configuration()

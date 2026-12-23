@@ -69,7 +69,6 @@ if typing.TYPE_CHECKING:
     import lmfit
     import varname
 
-    from erlab._provenance._graph import ToolRequest
     from erlab.interactive._figurecomposer._fit_sources import (
         FigureFitParameterSourceSnapshot,
         FigureFitSourceSnapshot,
@@ -401,7 +400,6 @@ class _RowFit:
     status: Fit1DTool.StateModel
     current: bool
     blob: np.ndarray | None
-    request: ToolRequest | None
 
 
 class Fit2DTool(Fit1DTool):
@@ -707,7 +705,7 @@ class Fit2DTool(Fit1DTool):
         self._fit_2d_last_completed_idx: int | None = None
         self._fit_2d_last_completed_elapsed: float | None = None
         self._fit_2d_sequence_write_history: bool | None = None
-        self._fit_2d_revision: int | None = None
+        self._fit_2d_job: _FitJob | None = None
         self._fit_2d_generation: int | None = None
 
     def _without_fit_range_coords(self, data: xr.DataArray) -> xr.DataArray:
@@ -2859,13 +2857,8 @@ class Fit2DTool(Fit1DTool):
 
     def _fit_job(self) -> _FitJob:
         """Identify the Fit2D slice submitted to a new worker."""
-        job = (
-            super()._fit_job()
-            if self._row_fit is None
-            else _FitJob(self._fit_config_revision, None, request=self._row_fit.request)
-        )
         return dataclasses.replace(
-            job,
+            self._fit_2d_job or super()._fit_job(),
             target_index=int(self._current_idx),
             fit_range=self._current_fit_range(),
         )
@@ -2928,6 +2921,7 @@ class Fit2DTool(Fit1DTool):
             if end_idx < start_idx
             else range(start_idx, end_idx + 1, 1)
         )
+        self._fit_2d_job = super()._fit_job()
         if self._calculation_node is not None:
             self._row_fit = _RowFit(
                 self._result_ds_full.copy(),
@@ -2937,7 +2931,6 @@ class Fit2DTool(Fit1DTool):
                 self._saved_tool_status(),
                 self._fit_is_current,
                 self._serialized_fit_result_blob,
-                self._calculation_request(),
             )
         self._fit_2d_indices = list(indices)
         self._fit_2d_total = len(self._fit_2d_indices)
@@ -2947,7 +2940,6 @@ class Fit2DTool(Fit1DTool):
         self._fit_2d_live_refresh_pending = False
         self._fit_2d_param_plot_refresh_pending = False
         self._fit_2d_last_completed_idx = None
-        self._fit_2d_revision = self._fit_config_revision
         self._fit_sequence_generation += 1
         generation = self._fit_sequence_generation
         self._fit_2d_generation = generation
@@ -2994,9 +2986,8 @@ class Fit2DTool(Fit1DTool):
     def _start_next_fit_2d(self, generation: int) -> None:
         if generation != self._fit_2d_generation:
             return
-        if self._fit_2d_revision != self._fit_config_revision or (
-            self._row_fit is not None
-            and not self._request_current(self._row_fit.request)
+        if self._fit_2d_job is None or not super()._fit_job_is_current(
+            self._fit_2d_job
         ):
             self._finish_fit_2d_sequence()
             return
@@ -3091,6 +3082,7 @@ class Fit2DTool(Fit1DTool):
 
     def _finish_fit_2d_sequence(self, *, completed: bool = False) -> None:
         batch, self._row_fit = self._row_fit, None
+        job, self._fit_2d_job = self._fit_2d_job, None
         accepted = self._result_ds_full
         final_idx = self._fit_2d_last_completed_idx
         start = self._fit_2d_start_idx
@@ -3130,7 +3122,7 @@ class Fit2DTool(Fit1DTool):
                     self._cache_fit_result_payload()
                 self._flush_fit_2d_sequence_param_plot(force=True, notify=False)
             self._fit_2d_total = 0
-            self._notify_data_changed(request=None if batch is None else batch.request)
+            self._notify_data_changed(request=None if job is None else job.request)
             if batch is not None:
                 self.sigFitFinished.emit(self._params.copy())
         except Exception:
@@ -3140,8 +3132,8 @@ class Fit2DTool(Fit1DTool):
                 erlab.interactive.utils._format_traceback(traceback.format_exc())
             )
         finally:
-            if batch is not None:
-                self._abort_calculation(batch.request)
+            if job is not None:
+                self._abort_calculation(job.request)
             self._fit_running_multi = False
             self._fit_2d_indices = []
             self._fit_2d_total = 0
@@ -3149,7 +3141,6 @@ class Fit2DTool(Fit1DTool):
             self._fit_2d_initial_range = None
             self._fit_2d_last_completed_idx = None
             self._fit_2d_last_completed_elapsed = None
-            self._fit_2d_revision = None
             self._fit_2d_generation = None
             self._fit_2d_live_refresh_pending = False
             self._set_fit_running(False, multi=True)

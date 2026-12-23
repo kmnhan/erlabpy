@@ -2777,7 +2777,7 @@ def test_fit2d_stale_revision_finishes_sequence(qtbot, monkeypatch) -> None:
     finished: list[bool] = []
     generation = 1
     win._fit_2d_generation = generation
-    win._fit_2d_revision = win._fit_config_revision
+    win._fit_2d_job = win._fit_job()
     win._fit_config_revision += 1
     monkeypatch.setattr(win, "_finish_fit_2d_sequence", lambda: finished.append(True))
 
@@ -5711,6 +5711,35 @@ def test_refit_after_update_records_replacement_for_curves_and_parameters(
         np.testing.assert_allclose(
             erlab.analysis.fit.select_parameter(replay, "c1"), [3.0]
         )
+
+
+def test_fit2d_sequence_keeps_the_options_submitted_for_the_first_row(
+    qtbot, monkeypatch
+):
+    scan = _make_2d_data()
+    model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    tool = erlab.interactive.ftool(scan, model=model, execute=False)
+    qtbot.addWidget(tool)
+    tool._set_current_index(0)
+    errors = []
+    pending = []
+    monkeypatch.setattr(tool, "_fit_errored", errors.append)
+    with monkeypatch.context() as pause, xr.set_options(keep_attrs=False):
+        pause.setattr(tool, "_defer_next_fit_step", pending.append)
+        tool._run_fit_2d("up")
+        qtbot.waitUntil(lambda: bool(pending or errors), timeout=10000)
+    assert not errors
+    with xr.set_options(keep_attrs=True):
+        pending.pop()()
+        qtbot.waitUntil(lambda: not tool._fit_running_multi, timeout=20000)
+        assert xr.get_options()["keep_attrs"]
+    assert not errors
+    preview = tool._graph_preview()
+    assert preview.operations
+    assert preview.settings.as_dict()["keep_attrs"] is False
+    # With x symmetric around zero the intercept is the mean of each row.
+    intercepts = erlab.analysis.fit.select_parameter(preview.data, "c0")
+    np.testing.assert_allclose(intercepts, scan.mean("x"), rtol=1e-6)
 
 
 def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None:
