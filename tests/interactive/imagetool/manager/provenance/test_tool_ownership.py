@@ -800,6 +800,78 @@ def test_reverted_refit_restores_the_accepted_scan(calculation, monkeypatch, tmp
         check(stale=saved == pending)
 
 
+@pytest.mark.parametrize(
+    ("calculation", "action"),
+    [
+        (Fit2DTool, "single"),
+        (Fit2DTool, "repeat"),
+        (Fit2DTool, "rows"),
+        (GoldTool, "edge"),
+    ],
+    indirect=["calculation"],
+)
+def test_late_editor_fit_cannot_abort_a_view_refresh(
+    calculation, action, monkeypatch, qtbot
+):
+    from erlab.interactive._fit1d import _FitWorker
+    from erlab.interactive.fermiedge import EdgeFitTask
+
+    manager, editor, results = calculation
+    tool = manager.get_childtool(editor)
+    tool.refit_on_source_update_check.setChecked(True)
+    for uid in (editor, *results):
+        manager._node_for_target(uid)._set_source_auto_update(False)
+
+    graph = manager._operations.graph
+    view = next(iter(results))
+    gate = threading.Event()
+    worker_type = _FitWorker if isinstance(tool, Fit2DTool) else EdgeFitTask
+    fit = worker_type.run
+
+    def wait(worker):
+        gate.wait(15)
+        fit(worker)
+
+    jobs = []
+    monkeypatch.setattr(worker_type, "run", wait)
+    monkeypatch.setattr(manager._operations._pool, "start", jobs.append)
+    try:
+        if isinstance(tool, Fit2DTool):
+            if action == "repeat":
+                tool._run_fit_multiple(2)
+            elif action == "rows":
+                tool._set_current_index(0)
+                tool._run_fit_2d("up")
+            else:
+                assert tool._run_fit()
+            assert tool._fit_thread is not None
+            button = tool.fit_button
+        else:
+            tool.perform_edge_fit()
+            assert tool._fit_task is not None
+            button = tool.params_edge.widgets["go"]
+        source = manager._node_for_target(0)
+        source.slicer_area.replace_source_data(source.current_public_data() * 2)
+        manager._workspace_controller._drain_workspace_deferred_events()
+        graph.refresh(view)
+        assert not jobs
+    finally:
+        gate.set()
+    qtbot.wait_until(lambda: bool(jobs), timeout=15000)
+    assert graph.pending_request(editor) is not None
+    assert not button.isEnabled()
+    (run,) = jobs
+    run()
+    qtbot.wait_until(lambda: not graph.is_stale(view))
+    if isinstance(tool, Fit2DTool):
+        np.testing.assert_allclose(graph.data(graph.current_revision(view)), [2, -2, 2])
+    else:
+        assert tool.params_edge.widgets["go"].isEnabled()
+        xr.testing.assert_identical(
+            tool.tool_data, source.current_public_data().transpose(*tool.tool_data.dims)
+        )
+
+
 @pytest.mark.parametrize("calculation", [DenoiseTool], indirect=True)
 def test_denoising_started_in_editor_rejects_changed_operand(calculation, monkeypatch):
     from erlab.interactive._dntool import _denoise_coordinator

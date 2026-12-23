@@ -341,7 +341,7 @@ def test_native_recipe_restores_without_granting_fit_expression_approval():
 
     source = xr.DataArray([1.0, 3.0, 5.0], dims="x", coords={"x": [0, 1, 2]})
     queued = []
-    graph = ProvenanceGraph(schedule_auto=queued.append)
+    graph = ProvenanceGraph(schedule_update=queued.append)
     graph.add_source("scan", source)
     key = graph.derive(
         "result", Recipe.bind(RenameOperation(name="result"), Follow("scan")), auto=True
@@ -360,7 +360,7 @@ def test_native_recipe_restores_without_granting_fit_expression_approval():
     )
 
     restored_queue = []
-    restored = ProvenanceGraph(schedule_auto=restored_queue.append)
+    restored = ProvenanceGraph(schedule_update=restored_queue.append)
     GraphDocument.model_validate(saved).restore(
         restored,
         open_entries={uid: uid for uid in graph.entry_ids},

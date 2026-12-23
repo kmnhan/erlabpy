@@ -934,7 +934,7 @@ def test_batch_captures_each_sequence_before_the_first_calculation(graph) -> Non
 
 def test_batch_replace_uses_both_displays_before_auto_refresh() -> None:
     callbacks = []
-    graph = ProvenanceGraph(schedule_auto=callbacks.append)
+    graph = ProvenanceGraph(schedule_update=callbacks.append)
     a0 = graph.add_source("A", xr.DataArray(2))
     b0 = graph.derive("B", Recipe.bind(Scale(3), Follow("A")), auto=True)
     graph.submit(
@@ -1741,6 +1741,8 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs():
     assert graph.is_stale("fit")
     assert graph.tracked_inputs("fit")[0].revision_id == key
     assert graph.refresh("fit") is None
+    assert not jobs
+    graph.abort_tool(request)
     ((refresh, run),) = jobs
     assert refresh.inputs[0].revision_id != key
     EntryBranch(graph, {"fit": "copy"}).attach({})
@@ -2128,6 +2130,37 @@ def _file_calculations(file_graph, *names):
     return jobs
 
 
+def test_group_reload_waits_for_a_submitted_edit(file_graph):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    graph, path, _, reads = file_graph
+    jobs = _file_calculations(file_graph, "first", "second")
+    edit = graph.tool_request("second")
+    xr.DataArray([4, 8]).to_netcdf(path, engine="h5netcdf")
+    graph.reload("view-first", additional=("view-second",))
+    assert not jobs
+    assert len(reads) == 1
+    assert graph.request_current(edit)
+    graph.adopt_tool_preview(
+        "second",
+        operations=(ArithmeticOperation.from_scalar("*", 3),),
+        execution=edit.execution,
+        request=edit,
+        preview=("edited", graph.data(edit.inputs[0].revision_id) * 3),
+        retain=True,
+        stale=False,
+    )
+    for _ in range(2):
+        request, run = jobs.pop()
+        run()
+        graph.finish_worker(request)
+    assert len(reads) == 2
+    for view, expected in (("view-first", [8, 16]), ("view-second", [12, 24])):
+        np.testing.assert_array_equal(
+            graph.data(graph.current_revision(view)), expected
+        )
+
+
 def test_refresh_binds_worker_operands_by_the_recorded_slots():
     from erlab._provenance._operations import ConcatOperation
     from erlab._provenance._settings import ExecutionSettings
@@ -2507,7 +2540,7 @@ def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
     from erlab._provenance._settings import ExecutionSettings
 
     callbacks = []
-    graph, jobs = _worker_graph(schedule_auto=callbacks.append)
+    graph, jobs = _worker_graph(schedule_update=callbacks.append)
     raw = graph.add_source("scan", xr.DataArray(1))
     graph.adopt_tool_preview(
         "fit",
@@ -2940,7 +2973,7 @@ def test_reverting_output_edit_preserves_pending_execution_settings(graph):
 def test_reverting_a_tool_edit_cancels_only_obsolete_auto_work():
 
     callbacks = []
-    graph = ProvenanceGraph(schedule_auto=callbacks.append)
+    graph = ProvenanceGraph(schedule_update=callbacks.append)
     raw = _angle_scan()
     graph.add_source("editor", raw)
     binding = graph.tool_output("editor", "converted")
@@ -2977,7 +3010,7 @@ def test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites():
             calls.append(self.factor)
             return super().apply(data)
 
-    graph = ProvenanceGraph(schedule_auto=callbacks.append)
+    graph = ProvenanceGraph(schedule_update=callbacks.append)
     graph.add_source("A", xr.DataArray(1))
     b0 = graph.derive("B", Recipe.bind(Count(2), Follow("A")), auto=True)
     c0 = graph.derive("C", Recipe.bind(Count(3), Follow("B")), auto=True)
@@ -3145,7 +3178,7 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
 @pytest.mark.parametrize("changed", [False, True])
 def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs(changed):
     callbacks = []
-    graph = ProvenanceGraph(schedule_auto=callbacks.append)
+    graph = ProvenanceGraph(schedule_update=callbacks.append)
     graph.add_source("A", xr.DataArray(1))
     graph.add_source("D", xr.DataArray(10))
     b = graph.derive("B", Recipe.bind(Scale(2), Follow("A")))
@@ -3316,7 +3349,7 @@ def test_auto_keeps_latest_input_after_repeated_supersession(
         "inline": lambda callback: callback(),
         "deferred": callbacks.append,
     }
-    graph = ProvenanceGraph(schedule_auto=schedule[scheduler])
+    graph = ProvenanceGraph(schedule_update=schedule[scheduler])
     updates = 0
     evaluated = []
 
@@ -3361,7 +3394,7 @@ def test_scheduling_failure_preserves_source_and_allows_retry():
         callback()
 
     fail = True
-    graph = ProvenanceGraph(schedule_auto=schedule)
+    graph = ProvenanceGraph(schedule_update=schedule)
     graph.add_source("A", xr.DataArray(1))
     b = graph.derive("B", Recipe.bind(Scale(2), Follow("A")), auto=True)
     a = graph.replace("A", Recipe.bind(Scale(5), Follow("A")))
@@ -6461,7 +6494,7 @@ def test_failed_install_preserves_bindings_and_never_notifies():
     callbacks = []
     graph = ProvenanceGraph(
         source_state_changed=stale.append,
-        schedule_auto=callbacks.append,
+        schedule_update=callbacks.append,
         install=install,
     )
     graph.add_source("a", xr.DataArray(2))
@@ -6500,7 +6533,7 @@ def test_observer_failure_keeps_the_commit_and_auto(action, caplog):
             raise RuntimeError("broken observer")
 
     graph = ProvenanceGraph(
-        schedule_auto=callbacks.append, source_state_changed=observe
+        schedule_update=callbacks.append, source_state_changed=observe
     )
     graph.add_source("input", xr.DataArray(2))
     graph.derive("a", Recipe.bind(Scale(3), Follow("input")), auto=True)
@@ -6531,7 +6564,7 @@ def test_display_batch_publishes_before_invalidating_selected_followers():
         observed.append((uid, graph.current_revision("A"), graph.current_revision("B")))
 
     graph = ProvenanceGraph(
-        schedule_auto=callbacks.append, source_state_changed=record_display
+        schedule_update=callbacks.append, source_state_changed=record_display
     )
     a = graph.add_source("A", xr.DataArray(2))
     b = graph.derive("B", Recipe.bind(Scale(3), Follow("A")), auto=True)

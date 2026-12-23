@@ -83,6 +83,7 @@ class _ToolRun:
     request: ToolRequest
     accepted: ImageToolEntry
     observed: tuple[tuple[Follow, str, bool], ...]
+    waiting: dict[str, _Update]
     pending: _PreparedUpdate | None = None
     calculation: Calculation | None = None
     future: Future[CalculationResult] | None = None
@@ -1242,9 +1243,9 @@ class ProvenanceGraph:
     live through publication and are released on every exit. A preview
     passes no resource stack and must not acquire an input or run code.
 
-    Auto drains eligible work on the owner thread. A host can supply
-    ``schedule_auto`` to defer the drain (for example, to the next event loop turn)
-    and coalesce several changes. Automatic failures are available via ``auto_error``.
+    A host can supply ``schedule_update`` to run callbacks on the next event loop
+    turn. This coalesces Auto updates and lets editors finish releasing their
+    workers before the next command starts. See ``auto_error`` for Auto failures.
     """
 
     def __init__(
@@ -1255,7 +1256,7 @@ class ProvenanceGraph:
             xr.DataArray | tuple[xr.DataArray, FileVersion],
         ]
         | None = None,
-        schedule_auto: Callable[[Callable[[], None]], None] | None = None,
+        schedule_update: Callable[[Callable[[], None]], None] | None = None,
         schedule_tool: Callable[
             [ToolRequest, Callable[[], None]], Callable[[], None] | None
         ]
@@ -1315,7 +1316,7 @@ class ProvenanceGraph:
         self._checkpoint_inputs = checkpoint_inputs
         self._source_state_changed = source_state_changed
         self._release_checkpoint = release_checkpoint
-        self._schedule_auto = schedule_auto
+        self._schedule_update = schedule_update
         self._auto_pending: dict[str, None] = {}
         self._auto_scheduled = False
         self._posting_auto = False
@@ -2259,10 +2260,24 @@ class ProvenanceGraph:
         )
         self._bind_tool_views(update, entry_id)
         update.invalidate((entry_id,))
+        self._commit_tool_edit(update, request, on_commit)
+
+    def _commit_tool_edit(
+        self,
+        update: _Publication | None,
+        request: ToolRequest | None,
+        on_commit: Callable[[], None] | None,
+    ) -> None:
+        job = None
         if request is not None:
-            self._check_tool_target(entry_id, request)
-            self._drop_job(entry_id)
-        update.commit(on_commit)
+            self._check_tool_target(request.entry_id, request)
+            job = self._running.pop(request.entry_id)
+        if update is not None:
+            update.commit(on_commit)
+        elif on_commit is not None:
+            notify_after_commit(on_commit)
+        if job is not None:
+            self._resume_after_edit(job.waiting)
 
     def _stage_tool_result(
         self,
@@ -2406,16 +2421,13 @@ class ProvenanceGraph:
             entry_id, request, tracked_inputs, captured_inputs
         )
         current = self._entries.get(entry_id)
-        if request is not None:
-            self._drop_job(entry_id)
         if (
             current is not None
             and current.preview_unavailable
             and current.tracked_inputs == tracked_inputs
             and not current.tool_invalidation
         ):
-            if on_commit is not None:
-                notify_after_commit(on_commit)
+            self._commit_tool_edit(None, request, on_commit)
             return
         self._stage_empty_tool(update, entry_id, tracked_inputs)
         if self._tool_inputs_changed(tracked_inputs):
@@ -2423,7 +2435,7 @@ class ProvenanceGraph:
         else:
             update.fresh.add(entry_id)
         update.invalidate((entry_id,))
-        update.commit(on_commit)
+        self._commit_tool_edit(update, request, on_commit)
 
     def _stage_empty_tool(
         self,
@@ -2808,11 +2820,10 @@ class ProvenanceGraph:
                 self._trim_closed_outputs(entry_id)
         self._drop_job(entry_id)
         for key, run in tuple(self._running.items()):
-            if run.pending is not None:
-                if entry_id in run.pending.plan.observed:
-                    self._drop_job(key)
-                else:
-                    run.pending.waiting.pop(entry_id, None)
+            if run.pending is not None and entry_id in run.pending.plan.observed:
+                self._drop_job(key)
+            else:
+                run.waiting.pop(entry_id, None)
         del self._entries[entry_id], self._entry_roots[entry_id]
         self._stale.discard(entry_id)
         self._auto_pending.pop(entry_id, None)
@@ -4724,7 +4735,11 @@ class ProvenanceGraph:
             execution or ExecutionSettings.capture(),
         )
         self._running[uid] = _ToolRun(
-            request, entry, observed, observe_options=execution is None
+            request,
+            entry,
+            observed,
+            waiting={} if running is None else running.waiting,
+            observe_options=execution is None,
         )
         return request
 
@@ -4778,7 +4793,12 @@ class ProvenanceGraph:
         self._drop_job(uid)
         if not resume_pending:
             self._auto_pending.pop(uid, None)
-        elif superseded and uid in self._stale:
+            return
+        if job.pending is None:
+            self._resume_after_edit(job.waiting)
+            if uid in job.waiting:
+                return
+        if superseded and uid in self._stale:
             self._queue_auto((uid,))
 
     def _tool_inputs_changed(self, inputs: tuple[ToolInput, ...]) -> bool:
@@ -4910,11 +4930,11 @@ class ProvenanceGraph:
         try:
             while self._auto_pending and not self._auto_scheduled:
                 self._auto_scheduled = True
-                if self._schedule_auto is None:
+                if self._schedule_update is None:
                     self._run_auto()
                 else:
                     try:
-                        self._schedule_auto(self._run_auto)
+                        self._schedule_update(self._run_auto)
                     except Exception as exc:
                         for entry_id in self._auto_pending:
                             self._auto_errors[entry_id] = (
@@ -5075,15 +5095,15 @@ class ProvenanceGraph:
                 raise ValueError("Enable refitting or run the calculation in the tool")
             for target in plan.observed:
                 job = self._running.get(target)
-                if job is None or job.pending is None:
+                if job is None:
                     continue
-                pending = job.pending
-                # Preserve the originating action. A manual request that shares
-                # its worker must still see a failure, including in a child view.
+                # Wait for the editor to release its run before refreshing
+                # the same calculation. An edit can change the operation.
+                # Preserve manual requests when Auto joins the same work.
                 if command.automatic:
-                    pending.waiting.setdefault(uid, command)
+                    job.waiting.setdefault(uid, command)
                 else:
-                    pending.waiting[uid] = command
+                    job.waiting[uid] = command
                 return None
             result = _Evaluation(sources=plan.sources)
             return self._advance(
@@ -5167,15 +5187,28 @@ class ProvenanceGraph:
             if not paused:
                 pending.resources.close()
 
-        for target, other in pending.waiting.items():
-            if target in self._entries and (
-                target in self._stale or other.mode == "reload"
-            ):
-                try:
-                    self._run(other)
-                except Exception as exc:
-                    self._report_failure(other, exc)
+        self._resume_waiting(pending.waiting)
         return self.current_revision(destination)
+
+    def _resume_after_edit(self, waiting: Mapping[str, _Update]) -> None:
+        if not waiting:
+            return
+        if self._schedule_update is None:
+            self._resume_waiting(waiting)
+        else:
+            self._schedule_update(lambda: self._resume_waiting(waiting))
+
+    def _resume_waiting(self, waiting: Mapping[str, _Update]) -> None:
+        for target, command in waiting.items():
+            if target not in self._entries or (
+                command.automatic and not self._entries[target].auto
+            ):
+                continue
+            if target in self._stale or command.mode == "reload":
+                try:
+                    self._run(command)
+                except Exception as exc:
+                    self._report_failure(command, exc)
 
     def _report_failure(
         self, command: _Update, exc: Exception, waiting: Iterable[_Update] = ()
@@ -5251,9 +5284,15 @@ class ProvenanceGraph:
             tuple(inputs),
             applied.execution if applied is not None else ExecutionSettings.capture(),
         )
-        self._drop_job(uid)
+        if uid in self._running:
+            raise _SupersededEvaluation("A newer calculation started during the update")
         job = self._running[uid] = _ToolRun(
-            request, entry, (), pending, observe_options=False
+            request,
+            entry,
+            (),
+            waiting=pending.waiting,
+            pending=pending,
+            observe_options=False,
         )
         # A fit already staged for this group still owns its editor. Release all
         # of them together after the last worker, even when a later step fails.

@@ -188,13 +188,13 @@ class _ManagedOperations(QtCore.QObject):
         self.revisions = (
             revisions if revisions is not None else _ProvenanceRevisionStore()
         )
-        self._deferred_auto: Callable[[], None] | None = None
+        self._deferred_updates: list[Callable[[], None]] = []
         self.graph = ProvenanceGraph(
             read_file=_read_file,
             install=self._install,
             release_checkpoint=self.revisions.release_checkpoint,
             checkpoint_inputs=self.revisions.checkpoint_inputs,
-            schedule_auto=self._schedule_auto,
+            schedule_update=self._schedule_update,
             schedule_tool=self._schedule_tool,
             update_failed=self._update_failed,
             authorize=lambda entries: (
@@ -223,16 +223,16 @@ class _ManagedOperations(QtCore.QObject):
             str, Callable[[ExitStack, str, ExitStack], ToolProvenanceSpec | None]
         ] = {}
 
-    def _schedule_auto(self, callback: Callable[[], None]) -> None:
+    def _schedule_update(self, callback: Callable[[], None]) -> None:
         def run() -> None:
             if self.manager._operations is self:
                 callback()
             else:
-                self._deferred_auto = callback
+                self._deferred_updates.append(callback)
 
         # The graph already coalesces pending entries. Wait for an ongoing
         # gesture to end before evaluating them, including edits in a spin box.
-        self.manager._queue_idle_work(("graph-auto", id(self)), run)
+        self.manager._queue_idle_work(("graph-update", id(self), id(callback)), run)
 
     @contextmanager
     def replace_workspace(self, revisions: _ProvenanceRevisionStore) -> Iterator[None]:
@@ -253,16 +253,16 @@ class _ManagedOperations(QtCore.QObject):
                         self._bind_graph_entry(node)
                     node._sync_input_readers()
             incoming.discard_workspace()
-            if self._deferred_auto is not None:
-                callback, self._deferred_auto = self._deferred_auto, None
-                self._schedule_auto(callback)
+            for callback in self._deferred_updates:
+                self._schedule_update(callback)
+            self._deferred_updates.clear()
             raise
         else:
             self.discard_workspace()
 
     def discard_workspace(self) -> None:
         # Releasing rows also releases their graph-owned checkpoint projections.
-        self._deferred_auto = None
+        self._deferred_updates.clear()
         self.graph.clear_entries()
         self._tokens.clear()
         self.revisions.discard_unreachable(())

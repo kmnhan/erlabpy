@@ -4533,6 +4533,29 @@ section 60 path without graph capture, signal reads, trust recalculation
 or cleanup on eligible saves. Measure full writes, migration, reopening,
 live updates, shared inputs and resource release separately.
 
+#### Execution and publication
+
+The graph holds one ordered plan, its inputs and a private set of
+revisions until the command finishes. A worker runs the calculation
+supplied by the graph. It cannot supply a replacement result when it
+reports completion. The graph checks the complete report, installs the
+views with rollback and releases the workers before it sends notifications.
+A listener can save the workspace from the first notification.
+
+The graph binds the primary scan and the additional operands to the
+recorded arguments. The names and order used by the editor can differ.
+Fit2D records the fitted rows and their initial parameters. GoldTool
+records the reference fit separately from each correction target.
+The same calculation can refresh a saved editor that has never opened.
+
+A Refresh or Reload requested during a fit waits for the editor to
+release the calculation. The graph then uses the accepted settings and
+the current inputs. The Manager posts this work to the event loop so
+that cleanup of an earlier fit cannot cancel the update or enable a
+second fit. Tests cover a single fit, a repeated fit, a batch of rows
+and a gold reference. A grouped Reload also checks that waiting for an
+edit on the second fit requires only one file read.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
