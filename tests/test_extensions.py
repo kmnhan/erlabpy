@@ -1146,6 +1146,9 @@ def test_run_functions_validate_lookup_and_results(
 def test_registered_backend_runs_pinned_source_and_reports_absence(
     tmp_path: pathlib.Path,
 ) -> None:
+    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._operations import ExtensionRoutineOperation
+
     owner = "test-public-capability-resolver"
     source_path = tmp_path / "lab.py"
     source_path.write_text(
@@ -1229,6 +1232,24 @@ def load_value(path: pathlib.Path) -> xr.DataArray:
             )
             xr.testing.assert_identical(result, xr.DataArray([9]))
             assert xr.get_options()["arithmetic_join"] == "inner"
+
+        # Only this process owns the catalog. Replacing the data must use the
+        # filter's recorded options while the registered source is still available.
+        data = xr.DataArray([1], dims="x", attrs={"sample": "Au"})
+        operation = ExtensionRoutineOperation(
+            script_name="lab.py",
+            source_hash=expected_source_hash,
+            routine_id="value",
+            routine_name="Value",
+            parameters={},
+        )
+        with xr.set_options(keep_attrs=True):
+            view = DisplayFilter(operation, data.dims)
+        with xr.set_options(keep_attrs=False):
+            xr.testing.assert_identical(
+                view.apply(data), xr.DataArray([2], dims="x", attrs=data.attrs)
+            )
+            assert xr.get_options()["keep_attrs"] is False
     finally:
         extension_api._remove_registered_script_backend(owner)
 

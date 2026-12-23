@@ -321,6 +321,14 @@ def operation_call(
     return operation, settings
 
 
+def apply_preview_step(
+    operation: ToolProvenanceOperation, data: xr.DataArray, settings: ExecutionSettings
+) -> xr.DataArray:
+    """Use the same dispatch for a filter or preview as for its recorded step."""
+    call, local = operation_call(operation, settings)
+    return local.run(call.apply, data)
+
+
 @dataclass(frozen=True)
 class Application:
     """One calculation. Each ordered slot gives one edge to the result."""
