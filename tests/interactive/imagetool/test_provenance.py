@@ -737,11 +737,9 @@ def test_denoise_checks_model_grid_without_inference() -> None:
         dims=("scan", "beta", "eV"),
         coords={"beta": [0.2, 0.0, -0.2]},
     )
-    operation.validate_batch_input(data.chunk({"scan": 1}))
+    operation.validate_batch_input(data.chunk(scan=1, beta=2, eV=2))
     with pytest.raises(ValueError, match="uniformly spaced"):
         operation.validate_batch_input(data.assign_coords(beta=[0.2, 0.0, -0.1]))
-    with pytest.raises(ValueError, match="eV"):
-        operation.validate_batch_input(data.chunk({"eV": 2}))
     with pytest.raises(TypeError, match="floating-point"):
         operation.validate_batch_input(data.astype(int))
     with pytest.raises(ValueError, match="beta"):

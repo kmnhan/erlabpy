@@ -623,17 +623,17 @@ def replay_script_provenance(
             trusted_user_code=True,
             structured_file_replay=True,
         )
+        return execute_replay_graph(
+            graph,
+            extension_executor=extension_executor,
+            extension_loader_executor=extension_loader_executor,
+            files=files,
+            authorize=authorize,
+        )
     except ReplayGraphError as exc:
         if "non-replayable" in str(exc):
             raise ValueError(str(exc)) from exc
         raise TypeError(str(exc)) from exc
-    return execute_replay_graph(
-        graph,
-        extension_executor=extension_executor,
-        extension_loader_executor=extension_loader_executor,
-        files=files,
-        authorize=authorize,
-    )
 
 
 def _execute_rebuilt_graph(
