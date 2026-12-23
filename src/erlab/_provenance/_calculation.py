@@ -127,21 +127,29 @@ class Calculation:
             )
 
     @cached_property
+    def _fit_payload(self) -> xr.DataArray | None:
+        """Select the same saved result for code review and refitting."""
+        if self.report is None:
+            return None
+        from erlab._provenance._fit import FIT_CURVE, FIT_ROWS
+
+        keys = self.report.data_vars.keys() & {FIT_CURVE, FIT_ROWS}
+        if len(keys) > 1:
+            raise ValueError("Cannot refit an ambiguous fit report")
+        return self.report[keys.pop()].compute() if keys else None
+
+    @cached_property
     def code_entries(self) -> tuple[CodeTrustEntry, ...]:
         from erlab._provenance._trust import selection_code_trust_entries
 
         entries = selection_code_trust_entries(
             self.operations, location_prefix="workspace/provenance"
         )
-        if self.report is not None:
-            from erlab._provenance._fit import FIT_CURVE, FIT_ROWS, fit_code_entry
+        if self._fit_payload is not None:
+            from erlab._provenance._fit import fit_code_entry
 
-            for name in (FIT_CURVE, FIT_ROWS):
-                if (
-                    name in self.report
-                    and (entry := fit_code_entry(self.report[name].values)) is not None
-                ):
-                    return (*entries, entry)
+            if (entry := fit_code_entry(self._fit_payload.values)) is not None:
+                return (*entries, entry)
         return entries
 
     def run(
@@ -185,12 +193,12 @@ class Calculation:
                     resolution_report(result, signature),
                     result,
                 )
-            from erlab._provenance._fit import FIT_CURVE, FIT_ROWS, refit
-
-            if (operation is None or isinstance(operation, ModelFitOperation)) and (
-                FIT_CURVE in self.report or FIT_ROWS in self.report
+            if self._fit_payload is not None and (
+                operation is None or isinstance(operation, ModelFitOperation)
             ):
+                from erlab._provenance._fit import refit
+
                 return CalculationResult(
-                    *refit(self.inputs, self.report, operation, cancelled)
+                    *refit(self.inputs, self._fit_payload, operation, cancelled)
                 )
         raise ValueError("This checkpoint needs an explicit calculation in the tool")

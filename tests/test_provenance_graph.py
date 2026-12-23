@@ -1691,6 +1691,31 @@ def _worker_graph(**kwargs):
     return ProvenanceGraph(schedule_tool=schedule, **kwargs), requests
 
 
+def test_refit_rejects_ambiguous_report_before_approval():
+    from erlab._provenance._fit import FIT_CURVE, FIT_ROWS
+    from erlab._provenance._settings import ExecutionSettings
+
+    graph, jobs = _worker_graph(authorize=lambda _: pytest.fail("Ambiguous fit"))
+    data = xr.DataArray([1.0, 2.0], dims="x")
+    key = graph.add_source("scan", data)
+    payload = np.zeros(1, dtype=np.uint8)
+    graph.adopt_tool_preview(
+        "fit",
+        tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),),
+        operations=(),
+        execution=ExecutionSettings.capture(),
+        preview=("accepted", data),
+        report=xr.Dataset({FIT_CURVE: ("curve", payload), FIT_ROWS: ("rows", payload)}),
+        stale=False,
+        retain=True,
+    )
+    graph.adopt_checkpoint("scan", "new", data * 2)
+    with pytest.raises(ValueError, match="ambiguous fit report"):
+        graph.refresh("fit")
+    assert not jobs
+    assert graph.current_revision("fit") == "accepted"
+
+
 def test_calculation_request_owns_report_and_rejects_superseded_inputs():
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._duplicate import EntryBranch

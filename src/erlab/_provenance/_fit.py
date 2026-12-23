@@ -315,7 +315,9 @@ def fit_code_entry(blob: np.ndarray):
     from erlab._provenance._fit_code_trust import lmfit_result_code_entry
 
     return lmfit_result_code_entry(
-        blob.tobytes(), feature="erlab.fit.serialized-result", location="fit-result"
+        np.asarray(blob, dtype=np.uint8).tobytes(),
+        feature="erlab.fit.serialized-result",
+        location="fit-result",
     )
 
 
@@ -365,7 +367,7 @@ def _fit_again(
 
 def refit(
     inputs: Mapping[str, xr.DataArray],
-    report: xr.Dataset,
+    blob: xr.DataArray,
     operation: ModelFitOperation | None,
     cancelled: Callable[[], bool],
 ) -> tuple[xr.DataArray, xr.Dataset, xr.Dataset, tuple[lmfit.Parameters, ...]]:
@@ -376,9 +378,7 @@ def refit(
     operation specifies the model and parameters for its entire output range.
     """
     data = inputs["data"]
-    rows = FIT_ROWS in report
-    key = FIT_ROWS if rows else FIT_CURVE
-    blob = report[key]
+    rows = blob.name == FIT_ROWS
     old = fit_serialization.deserialize_dataset(blob.values)
     if data.ndim != (2 if rows else 1):
         raise ValueError("The fit input changed dimensions")
@@ -493,9 +493,8 @@ def refit(
     else:
         combined = results[0]
         preview = combined.modelfit_best_fit
-    updated = xr.Dataset(
-        {key: (blob.dims, fit_serialization.serialize_dataset(combined), blob.attrs)}
-    )
+    encoded = fit_serialization.serialize_dataset(combined)
+    updated = xr.Dataset({blob.name: (blob.dims, encoded, blob.attrs)})
     return (
         preview,
         updated,

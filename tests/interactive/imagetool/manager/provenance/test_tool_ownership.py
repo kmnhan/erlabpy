@@ -84,13 +84,15 @@ def _fit_reference(tool, qtbot):
     qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
 
 
-def _delayed_scan(scan):
+def _delayed_scan(scan, *, reads=None):
     """Read the instrument buffer at execution time, like a deferred loader."""
     import dask.array as da
     from dask import delayed
 
     @delayed
     def read():
+        if reads is not None:
+            reads.append(True)
         return scan.values.copy()
 
     return scan.copy(data=da.from_delayed(read(), shape=scan.shape, dtype=scan.dtype))
@@ -2416,11 +2418,20 @@ def test_refit_checks_expression_approval_before_reading_and_publishing(
         assert graph.current_revision(editor) == before
         xr.testing.assert_identical(graph.tool_report(editor), report)
         assert graph.is_stale(editor)
+
+        # The worker must use the exact bytes inspected during approval.
+        (name,) = report.data_vars
+        blob = report[name]
+        reads = []
+        graph.reencode_tool_report(
+            editor, name, blob.values.tobytes(), _delayed_scan(blob, reads=reads)
+        )
         trust = trusted_location_document_trust()
         graph.refresh(editor)
         request, run = jobs.pop()
         run()
         graph.finish_worker(request)
+        assert len(reads) == 1
         x = scan.x.values + 2
         expected = (3 * scan.values @ x) / (x @ x)
         np.testing.assert_allclose(

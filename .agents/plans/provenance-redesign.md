@@ -4554,7 +4554,14 @@ the current inputs. The Manager posts this work to the event loop so
 that cleanup of an earlier fit cannot cancel the update or enable a
 second fit. Tests cover a single fit, a repeated fit, a batch of rows
 and a gold reference. A grouped Reload also checks that waiting for an
-edit on the second fit requires only one file read.
+edit on the second fit requires only one file read. When a scan changes
+during an update, a new manual Refresh can wait for the obsolete worker.
+Cancelling a current update discards the whole group.
+
+For a refit, the graph selects and reads one saved fit report. Approval
+and execution use the same bytes, including for a deferred report. The
+graph rejects conflicting single fit and row fit reports before it asks
+for approval.
 
 ## Review priorities
 
