@@ -358,7 +358,6 @@ class _PreparedUpdate:
     steps: Iterator[tuple[str, _ToolStep]]
     resources: ExitStack
     publication: _Publication
-    approvals: list[CodeTrustEntry] = field(default_factory=list)
     waiting: dict[str, _Update] = field(default_factory=dict)
     prompted: bool = False
 
@@ -644,6 +643,7 @@ class _Evaluation:
     entries: dict[str, _EntryResult] = field(default_factory=dict)
     retained_recipes: dict[str, Recipe | FileLoad | None] = field(default_factory=dict)
     files: FileReads = field(default_factory=FileReads)
+    approvals: list[CodeTrustEntry] = field(default_factory=list)
 
     def fork(
         self, destinations: Mapping[str, str]
@@ -2167,10 +2167,11 @@ class ProvenanceGraph:
         item: ToolInput,
         binding: Binding,
         raw: tuple[str, xr.DataArray],
+        approvals: list[CodeTrustEntry],
     ) -> EvaluatedPreview:
         """Replay only the steps after this operand's recorded selection."""
         source = self._resolved_operand(item, binding, raw[0])
-        data = self.read_operand(item, raw[1])
+        data = self.read_operand(item, raw[1], approvals=approvals)
         application = self.tool_application(entry_id)
         if application is None:
             raise ValueError("The recorded tool input is unavailable")
@@ -5077,12 +5078,12 @@ class ProvenanceGraph:
                 if job is None or job.pending is None:
                     continue
                 pending = job.pending
-                # A command owns its earlier steps through the last worker.
-                # A manual request for the same Auto job also owns its error.
-                if uid != pending.command.entry_id or command.mode == "reload":
+                # Preserve the originating action. A manual request that shares
+                # its worker must still see a failure, including in a child view.
+                if command.automatic:
+                    pending.waiting.setdefault(uid, command)
+                else:
                     pending.waiting[uid] = command
-                elif pending.command.automatic and not command.automatic:
-                    pending.command = command
                 return None
             result = _Evaluation(sources=plan.sources)
             return self._advance(
@@ -5146,7 +5147,7 @@ class ProvenanceGraph:
                     action.check_current()
 
             def validate() -> None:
-                self._approval(tuple(pending.approvals))
+                self._approval(tuple(result.approvals))
                 result.files.verify()
                 check_current()
 
@@ -5176,12 +5177,20 @@ class ProvenanceGraph:
                     self._report_failure(other, exc)
         return self.current_revision(destination)
 
-    def _report_failure(self, command: _Update, exc: Exception) -> None:
+    def _report_failure(
+        self, command: _Update, exc: Exception, waiting: Iterable[_Update] = ()
+    ) -> None:
         if isinstance(exc, (CancelledError, _SupersededEvaluation)):
             return
         if command.automatic:
             self._auto_errors[command.entry_id] = str(exc) or type(exc).__name__
-        elif self._update_failed is not None:
+            if all(
+                other.automatic
+                or (other.is_cancelled is not None and other.is_cancelled())
+                for other in waiting
+            ):
+                return
+        if self._update_failed is not None:
             self._update_failed(exc)
         else:
             raise exc
@@ -5234,7 +5243,7 @@ class ProvenanceGraph:
                     pending.publication._visible(key, raw)
                 item = self._resolved_operand(item, binding, key)
                 data[item.name] = self.read_operand(
-                    item, raw, approvals=pending.approvals
+                    item, raw, approvals=pending.result.approvals
                 )
             inputs.append(item)
         request = ToolRequest(
@@ -5267,7 +5276,7 @@ class ProvenanceGraph:
                 next(item.name for item in inputs if item.primary),
             )
             capability = self._approval(work.code_entries)
-            pending.approvals.extend(work.code_entries)
+            pending.result.approvals.extend(work.code_entries)
             self._check_tool_target(uid, request)
             if self._schedule_tool is None:
                 result = work.run(
@@ -5391,7 +5400,7 @@ class ProvenanceGraph:
             self._advance(job.pending)
         except Exception as exc:
             self.abort_tool(request)
-            self._report_failure(job.pending.command, exc)
+            self._report_failure(job.pending.command, exc, job.pending.waiting.values())
 
     def _publish(
         self,
@@ -5957,7 +5966,11 @@ class ProvenanceGraph:
                         yield uid, step
                         continue
                     value = self._evaluate_tool_preview(
-                        uid, step.preview, step.inputs[0], result.values[step.inputs[0]]
+                        uid,
+                        step.preview,
+                        step.inputs[0],
+                        result.values[step.inputs[0]],
+                        result.approvals,
                     )
                     data = protected_data(value.data)
                     operand = value.source

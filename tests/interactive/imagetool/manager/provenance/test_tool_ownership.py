@@ -3204,10 +3204,11 @@ def test_manual_failure_after_worker_reports_once(calculation, qtbot, monkeypatc
 
 
 @pytest.mark.parametrize("calculation", [DenoiseTool], indirect=True)
+@pytest.mark.parametrize("manual", [None, "editor", "view"])
 def test_auto_failure_is_reported_once_and_retries_on_change(
-    calculation, qtbot, monkeypatch
+    calculation, qtbot, monkeypatch, manual
 ):
-    manager, editor, _ = calculation
+    manager, editor, results = calculation
     graph = manager._operations.graph
     source = manager._node_for_target(0).slicer_area
     scan = source.displayed_data
@@ -3216,15 +3217,19 @@ def test_auto_failure_is_reported_once_and_retries_on_change(
     monkeypatch.setattr(
         graph, "_schedule_tool", lambda request, run: jobs.append((request, run))
     )
+    errors = []
     monkeypatch.setattr(
         erlab.interactive.utils.MessageDialog,
         "critical",
-        lambda *a, **kw: pytest.fail("Auto showed a dialog"),
+        lambda *a, **kw: errors.append(a),
     )
     graph.set_auto(editor, enabled=True)
     source.replace_source_data(scan * 2)
     qtbot.wait_until(lambda: len(jobs) == 1)
     request, run = jobs[0]
+    if manual:
+        target = editor if manual == "editor" else next(iter(results))
+        assert not manager._operations.update(target)
 
     def fail(*args, **kwargs):
         raise ValueError("failed scan")
@@ -3237,6 +3242,7 @@ def test_auto_failure_is_reported_once_and_retries_on_change(
     graph.finish_worker(request)
     graph.finish_worker(request)
     manager._workspace_controller._drain_workspace_deferred_events()
+    assert len(errors) == int(manual is not None)
     assert graph.auto_error(editor) == "failed scan"
     assert graph.current_revision(editor) == before
     assert len(jobs) == 1
