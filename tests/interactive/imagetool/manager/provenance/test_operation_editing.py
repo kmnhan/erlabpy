@@ -64,6 +64,7 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
+from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
@@ -4946,8 +4947,14 @@ def test_manager_extension_operation_uses_extension_executor_for_filter_and_repl
         controller._validate_filter_operation(
             child, data, operation, where="validating filter"
         )
-        result = controller._replay_candidate_result(child, "source", spec)
-        assert calls == [operation, operation]
+        # A live source without recorded options uses the settings at submission.
+        with xr.set_options(arithmetic_join="outer", keep_attrs=False):
+            submitted = ExecutionSettings.capture().as_dict()
+            result = controller._replay_candidate_result(child, "source", spec)
+        assert calls == [
+            operation,
+            operation.model_copy(update={"execution_options": submitted}),
+        ]
         xr.testing.assert_identical(
             result.data, (data * 2.0).assign_attrs(units="counts")
         )
