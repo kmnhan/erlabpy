@@ -973,13 +973,11 @@ def _seed_fit2d_full_results(win: Fit2DTool, model, params) -> None:
     for idx in range(len(win._result_ds_full)):
         fit_data = win._data_full.isel({win._y_dim_name: idx})
         fit_ds = fit_data.xlm.modelfit(
-            win._coord_name,
-            model=model,
-            params=params,
-            max_nfev=10,
+            win._coord_name, model=model, params=params
         ).load()
         fit_ds = win._fit_result_with_range(fit_ds)
-        result = fit_ds.modelfit_results.compute().item()
+        result = fit_ds.modelfit_results.item()
+        assert result.success, result.message
         win._result_ds_full[idx] = fit_ds
         win._params_full[idx] = result.params.copy()
         win._params_from_coord_full[idx] = {}
@@ -3155,23 +3153,30 @@ def test_fit2d_rejects_ambiguous_internal_weighting(qtbot) -> None:
         )
 
 
-@pytest.mark.parametrize("defer_restore", [False, True])
-def test_fit2d_persistence_roundtrip_preserves_fit_results(
-    qtbot, exp_decay_model, defer_restore
-) -> None:
+@pytest.fixture
+def fitted_decay_stack(qtbot, exp_decay_model) -> Fit2DTool:
     t = np.linspace(0.0, 4.0, 25)
     y = np.arange(3)
-    data = np.stack([((1.0 + 0.5 * idx) * np.exp(-t / 2.0)) for idx in y], axis=0)
-    data = xr.DataArray(data, dims=("y", "t"), coords={"y": y, "t": t}, name="decay2d")
-
+    data = xr.DataArray(
+        (1.0 + 0.5 * y[:, None]) * np.exp(-t / 2.0),
+        coords={"y": y, "t": t},
+        name="decay2d",
+    )
     params = exp_decay_model.make_params(n0=1.0, tau=1.0)
     win = erlab.interactive.ftool(
         data, model=exp_decay_model, params=params, execute=False
     )
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
-
     _seed_fit2d_full_results(win, exp_decay_model, params)
+    return win
+
+
+@pytest.mark.parametrize("defer_restore", [False, True])
+def test_fit2d_persistence_roundtrip_preserves_fit_results(
+    qtbot, fitted_decay_stack, defer_restore
+) -> None:
+    win = fitted_decay_stack
     win.param_plot_combo.setCurrentIndex(1)
     selected_param = win.param_plot_combo.currentText()
     assert selected_param
@@ -3200,22 +3205,17 @@ def test_fit2d_persistence_roundtrip_preserves_fit_results(
     np.testing.assert_array_equal(actual_y, plot_y)
     assert all(ds is not None for ds in win_restored._result_ds_full)
     _assert_fit_result_list_equivalent(win_restored._result_ds_full, expected_results)
-    assert win_restored.tool_status.model_dump() == expected_status
+    np.testing.assert_equal(win_restored.tool_status.model_dump(), expected_status)
     assert win_restored.copy_full_button.isEnabled()
     assert win_restored.save_full_button.isEnabled()
     assert win_restored.current_provenance_spec() is not None
 
 
 @pytest.mark.parametrize("selection", [None, "unavailable_parameter"])
-def test_fit2d_restore_missing_param_plot_selection(
-    qtbot, exp_decay_model, selection
-) -> None:
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
-    win = erlab.interactive.ftool(
-        _make_2d_data(), model=exp_decay_model, params=params, execute=False
-    )
-    qtbot.addWidget(win)
-    _seed_fit2d_full_results(win, exp_decay_model, params)
+def test_fit2d_restore_missing_param_plot_selection(qtbot, selection) -> None:
+    win, model, params = _make_linear_fit2d_tool(qtbot)
+    _seed_fit2d_full_results(win, model, params)
+    assert win.param_plot_combo.count() > 1
     dataset = win.to_dataset()
     status = json.loads(dataset.attrs["tool_state"])
     if selection is None:
@@ -3277,22 +3277,9 @@ def test_fit2d_irregular_current_slice_disables_unsafe_segments(
 
 
 def test_fit2d_persistence_roundtrip_preserves_sparse_results(
-    qtbot, exp_decay_model
+    qtbot, fitted_decay_stack
 ) -> None:
-    t = np.linspace(0.0, 4.0, 25)
-    y = np.arange(3)
-    data = np.stack([((1.0 + 0.5 * idx) * np.exp(-t / 2.0)) for idx in y], axis=0)
-    data = xr.DataArray(data, dims=("y", "t"), coords={"y": y, "t": t}, name="decay2d")
-
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
-    win = erlab.interactive.ftool(
-        data, model=exp_decay_model, params=params, execute=False
-    )
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-
-    _seed_fit2d_full_results(win, exp_decay_model, params)
-
+    win = fitted_decay_stack
     win._result_ds_full[1] = None
     win.y_index_spin.setValue(0)
     win._mark_fit_stale()
@@ -3313,7 +3300,7 @@ def test_fit2d_persistence_roundtrip_preserves_sparse_results(
         True,
     ]
     _assert_fit_result_list_equivalent(win_restored._result_ds_full, expected_results)
-    assert win_restored.tool_status.model_dump() == expected_status
+    np.testing.assert_equal(win_restored.tool_status.model_dump(), expected_status)
     assert win_restored._fit_is_current is False
     assert not win_restored.copy_full_button.isEnabled()
     assert not win_restored.save_full_button.isEnabled()
@@ -3321,19 +3308,9 @@ def test_fit2d_persistence_roundtrip_preserves_sparse_results(
 
 
 def test_fit2d_deferred_restore_preserves_raw_fit_blob_until_needed(
-    qtbot, exp_decay_model, monkeypatch
+    qtbot, fitted_decay_stack, monkeypatch
 ) -> None:
-    t = np.linspace(0.0, 4.0, 25)
-    y = np.arange(3)
-    data = np.stack([((1.0 + 0.5 * idx) * np.exp(-t / 2.0)) for idx in y], axis=0)
-    data = xr.DataArray(data, dims=("y", "t"), coords={"y": y, "t": t}, name="decay2d")
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
-    win = erlab.interactive.ftool(
-        data, model=exp_decay_model, params=params, execute=False
-    )
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-    _seed_fit2d_full_results(win, exp_decay_model, params)
+    win = fitted_decay_stack
     expected_results = [
         None if ds is None else ds.copy(deep=True) for ds in win._result_ds_full
     ]
