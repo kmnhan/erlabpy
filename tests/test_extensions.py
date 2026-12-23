@@ -1153,6 +1153,8 @@ def test_registered_backend_runs_pinned_source_and_reports_absence(
 import xarray as xr
 from erlab.extensions import loader, routine
 
+xr.set_options(arithmetic_join="outer")
+
 @routine(id="value")
 def value(data: xr.DataArray) -> xr.DataArray:
     return data + 1
@@ -1208,22 +1210,25 @@ def load_value(path: pathlib.Path) -> xr.DataArray:
 
     extension_api._set_registered_script_backend(owner, Backend())
     try:
-        xr.testing.assert_identical(
-            run_routine(
-                xr.DataArray([1]),
+        with xr.set_options(arithmetic_join="inner"):
+            xr.testing.assert_identical(
+                run_routine(
+                    xr.DataArray([1]),
+                    registered_script="lab.py",
+                    source_hash=expected_source_hash,
+                    routine_id="value",
+                ),
+                xr.DataArray([2]),
+            )
+            assert xr.get_options()["arithmetic_join"] == "inner"
+            result = run_loader(
+                "value.txt",
                 registered_script="lab.py",
                 source_hash=expected_source_hash,
-                routine_id="value",
-            ),
-            xr.DataArray([2]),
-        )
-        result = run_loader(
-            "value.txt",
-            registered_script="lab.py",
-            source_hash=expected_source_hash,
-            loader_id="value",
-        )
-        xr.testing.assert_identical(result, xr.DataArray([9]))
+                loader_id="value",
+            )
+            xr.testing.assert_identical(result, xr.DataArray([9]))
+            assert xr.get_options()["arithmetic_join"] == "inner"
     finally:
         extension_api._remove_registered_script_backend(owner)
 
@@ -1231,8 +1236,11 @@ def load_value(path: pathlib.Path) -> xr.DataArray:
         erlab.extensions.ExtensionNotFoundError,
         match="Registered script capability",
     ):
-        extension_api._resolve_registered_capability(
-            "lab.py", "source", "routine", "value"
+        run_loader(
+            "value.txt",
+            registered_script="lab.py",
+            source_hash=expected_source_hash,
+            loader_id="value",
         )
 
 

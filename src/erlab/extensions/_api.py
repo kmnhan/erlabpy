@@ -763,22 +763,6 @@ def _registered_source(
         ) from error
 
 
-def _resolve_registered_capability(
-    script_name: str,
-    source_hash: str,
-    kind: typing.Literal["routine", "loader"],
-    capability_id: str,
-) -> Callable[..., typing.Any]:
-    reference = _registered_source(script_name, source_hash, kind, capability_id)
-    loaded = _load_script_bytes(
-        reference.source_bytes,
-        reference.registered_path,
-        expected_source_hash=reference.source_hash,
-    )
-    entries = loaded.erlab.routines if kind == "routine" else loaded.erlab.loaders
-    return entries[capability_id][1]
-
-
 def _registered_script_capability_status(
     script_name: str,
     source_hash: str,
@@ -843,7 +827,8 @@ def run_routine(
     script
         Python source file. This is optional when a manager catalog resolver exists.
     registered_script
-        Registered Python script filename.
+        Registered Python script filename. Registered scripts run in a separate
+        process with the submitted xarray settings.
     source_hash
         Required source SHA-256 hash for catalog-based replay. You can also use it to
         verify a direct script.
@@ -898,7 +883,7 @@ def run_routine(
             registered_script, source_hash, "routine", routine_id
         )
         path, source = reference.registered_path, reference.source_bytes
-    if execution_options is not None:
+    if registered_script is not None or execution_options is not None:
         from erlab._provenance._settings import ExecutionSettings
         from erlab.extensions._routine import run_recorded_routine
 
@@ -909,7 +894,9 @@ def run_routine(
             source_hash=source_hash,
             routine_id=routine_id,
             parameters=parameters or {},
-            settings=ExecutionSettings.from_options(execution_options),
+            settings=ExecutionSettings.capture()
+            if execution_options is None
+            else ExecutionSettings.from_options(execution_options),
         )
     loaded = _load_script_bytes(source, path, expected_source_hash=source_hash)
     return _invoke_routine(loaded, data, routine_id, parameters or {})
@@ -960,7 +947,8 @@ def run_loader(
     script
         Direct Python source path.
     registered_script
-        Registered Python script filename.
+        Registered Python script filename. Registered scripts run in a separate
+        process with the submitted xarray settings.
     source_hash
         Required source SHA-256 hash for catalog-based replay. You can also use it to
         verify a direct script.
@@ -999,19 +987,27 @@ def run_loader(
             raise ExtensionNotFoundError(
                 "script or both registered_script and source_hash are required"
             )
-        func = _resolve_registered_capability(
+        from erlab._provenance._settings import ExecutionSettings
+        from erlab.extensions._routine import _load, run_isolated
+
+        reference = _registered_source(
             registered_script, source_hash, "loader", loader_id
         )
-    else:
-        loaded = load_script(
-            script,
-            expected_source_hash=source_hash,
+        return run_isolated(
+            ExecutionSettings.capture(),
+            _load,
+            reference.source_bytes,
+            reference.registered_path,
+            reference.source_hash,
+            loader_id,
+            pathlib.Path(path),
+            parameters or {},
         )
-        entry = loaded.erlab.loaders.get(loader_id)
-        if entry is None:
-            raise ExtensionNotFoundError(f"Loader {loader_id!r} was not found")
-        func = entry[1]
-    return _invoke_loader(func, loader_id, pathlib.Path(path), parameters or {})
+    loaded = load_script(script, expected_source_hash=source_hash)
+    entry = loaded.erlab.loaders.get(loader_id)
+    if entry is None:
+        raise ExtensionNotFoundError(f"Loader {loader_id!r} was not found")
+    return _invoke_loader(entry[1], loader_id, pathlib.Path(path), parameters or {})
 
 
 def _invoke_loader(

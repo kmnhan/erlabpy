@@ -1241,23 +1241,12 @@ def _load_file_source_object(
     elif call.kind == "extension_loader":
         if extension_loader_executor is not None:
             return extension_loader_executor(load_source)
-        from erlab._provenance._settings import ExecutionSettings
-        from erlab.extensions._api import _registered_source
-        from erlab.extensions._routine import _load, run_isolated
-
-        loader_id = typing.cast("str", call.capability_id)
-        source = _registered_source(
-            call.target, typing.cast("str", call.source_hash), "loader", loader_id
-        )
-        return run_isolated(
-            ExecutionSettings.capture(),
-            _load,
-            source.source_bytes,
-            source.registered_path,
-            source.source_hash,
-            loader_id,
+        return erlab.extensions.run_loader(
             file_path,
-            _deserialize_loader_kwargs(call.kwargs),
+            registered_script=call.target,
+            source_hash=typing.cast("str", call.source_hash),
+            loader_id=typing.cast("str", call.capability_id),
+            parameters=_deserialize_loader_kwargs(call.kwargs),
         )
     else:
         func = _registered_local_callable_loader(call.target)
