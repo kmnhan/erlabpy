@@ -31,6 +31,8 @@ defines which actions can change a tool result and how to test that boundary.
 [Section 64](#64-enforcing-graph-ownership) covers publication, Undo and
 recovery. [Section 65](#65-calculations-independent-of-editors) supersedes
 its assumptions about editor inputs, background jobs and saved fit reports.
+[Section 66](#66-graph-owned-execution-and-atomic-publication) makes the
+complete command the unit of publication, including when a worker runs.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -4449,6 +4451,87 @@ Updating a source with three already stale views took 9.56, 9.31 and
 depth 32 it took 14.71 µs. The section 64 medians were 8.54, 8.58,
 8.17 and 13.38 µs. Each median covers 202 updates. The probe failed
 if an update read an earlier recipe.
+
+### 66. Graph-owned execution and atomic publication
+
+Review of `68f3a5cea` found that two copies of the same graph could run
+different fits. The worker read draft controls. Each completed worker
+also published its own prerequisites before the next calculation started.
+Cancelling the second worker in one Reload could leave the scan and the
+first fit updated, with the other fit and both plots still on old data.
+
+#### Contract
+
+Given the same graph, inputs, environment and command, the scientific
+request is independent of the editor. Fit and Apply submit new settings.
+Refresh, Auto and Reload use the graph's accepted operations and explicit
+pending edits. The editor owns drafts, progress, plot state and the
+order of Undo actions. A hidden editor need not exist to run a fit.
+An imported checkpoint without sufficient information to repeat a run
+keeps its values until the user submits a calculation.
+
+One command includes all its dependencies. For Reload and Replace the
+boundary is the group of selected results sharing a calculation. Independent
+groups can finish separately. Evaluate each shared input once. Keep new
+values, reports, file reads, approvals and bindings private through every
+worker pause. Save, export and duplication see the last committed state.
+Recheck inputs, file versions, approvals and targets before committing.
+Install all views reversibly, publish once and then notify observers.
+Discard the pending changes on cancellation, failure or supersession.
+Open as New must preserve the original branch.
+
+#### Implementation order
+
+1. **Regressions first.** Reproduce the seven cases below. Use independent
+   numerical expectations and execute exported Python. A comparison
+   with another view of the same result cannot establish correctness.
+2. **Command execution.** Keep one ordered plan, evaluation and set of
+   resources across worker pauses. Resume at the next step. Remove
+   per-worker publication, prefix replanning and manual continuations
+   through Auto. Deliver the outcome to the originating action.
+3. **Scientific inputs.** Freeze the operations, named operands, effective
+   settings, coverage and expected results at submission. Workers return
+   values and reports. The graph supplies the identities and dependencies.
+   Keep code approval at the execution boundary. Restore and inspection
+   must not execute stored code.
+4. **Fit2D and GoldTool first.** Preserve the actual fitted rows, ranges,
+   initialization, weighting and parameter constraints. A cursor move or
+   a different plot range does not request a different fit. Keep the
+   reference fit independent of the sample. Resolve each correction
+   target and its revision together, including in standalone exports.
+   Prove both workflows without constructing editors and cancel one
+   of two workers before migrating the other tools.
+5. **Remaining tools.** Cover Fit1D and ResolutionTool without image
+   outputs, DenoiseTool, both MeshTool results, DerivativeTool and
+   KspaceTool. Keep explicit-run requirements. Share numerical operations
+   with standalone tools. Remove native use of callback input transactions
+   and editor reconstruction during execution. Keep the released import
+   boundary and genuine standalone and extension interfaces.
+6. **Layout and storage.** Reuse an immutable operand for an unchanged
+   view. Preserve its history, file checks and chunk layout. Handle split
+   core dimensions in the public momentum conversion. Avoid loading the
+   whole scan when opening or refreshing an angle preview.
+7. **Enforcement.** Require each registered calculation to pass graph
+   checks without Qt and exercise its real workflow on both Qt bindings.
+   Check Undo, rebind, copy, close, Save As, recovery and generated code.
+   Compare workspace and graph probes with main and `68f3a5cea`.
+
+#### Regression checks
+
+| Action | Required result |
+| --- | --- |
+| Double a scan with three fitted rows and change the selected row | Refresh, Auto and Reload give slopes `[2, -2, 2]`. Intentional gaps stay distinct from failed or missing work. |
+| Change an unapplied polynomial degree or gold fit region | Restoring the same graph gives the same request and numbers with or without an editor. |
+| Pause the second worker of a grouped Reload | Save during the pause sees the old group. Cancel, fail, change inputs or replace the file and check every revision, report and plot. Success publishes the group once. |
+| Triple a separate correction target | A followed sample changes the correction once. A fixed sample and the edge fit stay unchanged. Check dataset, standalone file, duplicate, workspace and copied code. |
+| Convert a file with split energy or angular chunks | The GUI and executed Python agree. Preserve independent batch chunks. |
+| Add KspaceTool windows to a shared scan | No additional physical signal arrays. Count reads, HDF5 objects, retained buffers and peak memory separately. |
+| Fail a downstream step after a worker returns | The first manual request reports the error once. Auto records the failure without repeated dialogs. |
+
+Measure display saves with 64, 384 and 1,536 signed inputs. Preserve the
+section 60 path without graph capture, signal reads, trust recalculation
+or cleanup on eligible saves. Measure full writes, migration, reopening,
+live updates, shared inputs and resource release separately.
 
 ## Review priorities
 
