@@ -2277,7 +2277,7 @@ class ProvenanceGraph:
         elif on_commit is not None:
             notify_after_commit(on_commit)
         if job is not None:
-            self._resume_after_edit(job.waiting)
+            self._post_waiting(job.waiting)
 
     def _stage_tool_result(
         self,
@@ -4794,8 +4794,10 @@ class ProvenanceGraph:
         if not resume_pending:
             self._auto_pending.pop(uid, None)
             return
-        if job.pending is None:
-            self._resume_after_edit(job.waiting)
+        # A new request may already be waiting for a superseded worker to
+        # release the old inputs. Cancelling a current update stops the group.
+        if job.pending is None or superseded:
+            self._post_waiting(job.waiting)
             if uid in job.waiting:
                 return
         if superseded and uid in self._stale:
@@ -5190,7 +5192,7 @@ class ProvenanceGraph:
         self._resume_waiting(pending.waiting)
         return self.current_revision(destination)
 
-    def _resume_after_edit(self, waiting: Mapping[str, _Update]) -> None:
+    def _post_waiting(self, waiting: Mapping[str, _Update]) -> None:
         if not waiting:
             return
         if self._schedule_update is None:

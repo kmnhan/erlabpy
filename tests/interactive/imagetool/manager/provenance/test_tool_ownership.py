@@ -904,6 +904,50 @@ def test_denoising_started_in_editor_rejects_changed_operand(calculation, monkey
 
 
 @pytest.mark.parametrize("calculation", [DenoiseTool], indirect=True)
+@pytest.mark.parametrize("cancel", [False, True])
+def test_manual_refresh_while_worker_finishes(calculation, monkeypatch, cancel):
+    manager, editor, results = calculation
+    view = next(iter(results))
+    graph = manager._operations.graph
+    for uid in (editor, view):
+        manager._node_for_target(uid)._set_source_auto_update(False)
+    source = manager._node_for_target(0).slicer_area
+    scan = source.displayed_data
+    before = [graph.current_revision(uid) for uid in (editor, view)]
+    jobs = []
+    monkeypatch.setattr(
+        graph, "_schedule_tool", lambda request, run: jobs.append((request, run))
+    )
+
+    source.replace_source_data(scan * 2)
+    assert not manager._operations.update(editor)
+    request, run = jobs[0]
+    run()
+    # A view can request Refresh before Qt delivers the worker's completion.
+    if not cancel:
+        source.replace_source_data(scan * 3)
+    assert not manager._operations.update(view)
+    if cancel:
+        manager.get_childtool(editor).abort_source_refresh()
+    graph.finish_worker(request)
+    manager._workspace_controller._drain_workspace_deferred_events()
+    assert [graph.current_revision(uid) for uid in (editor, view)] == before
+    if cancel:
+        assert len(jobs) == 1
+        return
+    assert len(jobs) == 2
+    request, run = jobs[1]
+    run()
+    graph.finish_worker(request)
+    assert not graph.is_stale(view)
+    tool = manager.get_childtool(editor)
+    xr.testing.assert_identical(tool.tool_data, scan * 3)
+    xr.testing.assert_identical(
+        manager._node_for_target(view).current_public_data(), tool.result
+    )
+
+
+@pytest.mark.parametrize("calculation", [DenoiseTool], indirect=True)
 @pytest.mark.parametrize("action", ["undo", "new", "stop"])
 def test_superseded_denoising_keeps_the_accepted_scan(
     calculation, monkeypatch, qtbot, action
