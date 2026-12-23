@@ -2094,9 +2094,11 @@ def test_file_details_edits_only_the_interpolation_file_load_owner(
             )
 
 
+@pytest.mark.parametrize("replace_during", ["file_load", "python", "review"])
 def test_batch_file_edit_uses_one_version_for_native_and_replayed_inputs(
-    qtbot, manager_context, monkeypatch, tmp_path
+    qtbot, manager_context, monkeypatch, tmp_path, replace_during
 ):
+    from erlab.interactive._code_trust._api import untrusted_document_trust
     from erlab.interactive.imagetool._provenance import _execution
 
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
@@ -2114,33 +2116,56 @@ def test_batch_file_edit_uses_one_version_for_native_and_replayed_inputs(
         change = graph.file_load_change(
             native.uid, origin.revision_id, str(target), origin.producer.call
         )
+        updated = _manager_replay_file_spec(target)
+        if replace_during != "file_load":
+            updated = script(
+                ScriptCodeOperation(label="Offset", code="derived = derived + 3"),
+                start_label="Load scan",
+                active_name="derived",
+                seed_code=updated.seed_code,
+                file_load_source=updated.file_load_source,
+            )
         candidate = provenance_edit_controller._ProvenanceCandidate(
-            replayed, "display", _manager_replay_file_spec(target)
+            replayed, "display", updated
         )
+        workspace = manager._workspace_controller
+        workspace._set_workspace_code_trust(untrusted_document_trust())
+        trust = manager._workspace_state.code_trust
 
         def apply():
             manager._provenance_edit_controller._apply_candidates(
                 [candidate], where="Edit", native_changes=[change]
             )
 
-        read = _execution._load_file_source_data
+        owner, name = {
+            "file_load": (_execution, "_load_file_source_data"),
+            "python": (_execution, "run_stored_python"),
+            "review": (workspace, "_commit_provenance_change"),
+        }[replace_during]
+        original = getattr(owner, name)
 
-        def swap_after_read(*args, **kwargs):
-            data = read(*args, **kwargs)
+        def swap_file(*args, **kwargs):
+            result = original(*args, **kwargs)
             new.replace(target)
-            return data
+            return result
 
+        workspace._mark_workspace_clean()
         before = graph.revision_ids
+        version = graph.workspace_version
         with monkeypatch.context() as patch:
-            patch.setattr(_execution, "_load_file_source_data", swap_after_read)
+            patch.setattr(owner, name, swap_file)
             with pytest.raises(OSError, match="changed"):
                 apply()
+        assert manager._workspace_state.code_trust == trust
         assert graph.revision_ids == before
+        assert graph.workspace_version == version
+        assert not manager.is_workspace_modified
         xr.testing.assert_identical(native.current_source_data(), scan.T)
         xr.testing.assert_identical(replayed.current_source_data(), scan)
         apply()
         xr.testing.assert_identical(native.current_source_data(), (scan + 2).T)
-        xr.testing.assert_identical(replayed.current_source_data(), scan + 2)
+        expected = scan + 2 if replace_during == "file_load" else scan + 5
+        xr.testing.assert_identical(replayed.current_source_data(), expected)
 
 
 def test_native_file_history_edit_batches_native_and_legacy_peers(
@@ -6406,6 +6431,7 @@ def test_history_batch_commits_windows_and_revisions_together(
         editor = manager._provenance_edit_controller
         store = manager._provenance_revisions
         workspace = manager._workspace_controller
+        manager._operations.observe(manager._node_for_target(0))
         source = manager._lineage_controller._script_input_for_node(
             manager._node_for_target(0), name="scan"
         )
@@ -6429,8 +6455,9 @@ def test_history_batch_commits_windows_and_revisions_together(
                     itool(scan + 1, manager=False, execute=False), show=False
                 )
                 node = manager._node_for_target(index)
-                # The checkpoint already feeds the graph. Its binding must move too.
-                manager._operations.observe(node)
+                # Only the last checkpoint has already supplied another calculation.
+                if index == 2:
+                    manager._operations.observe(node)
                 candidate = script(
                     ScriptCodeOperation(label="Offset", code="derived = scan + 5"),
                     start_label="Use scan",
@@ -6454,7 +6481,10 @@ def test_history_batch_commits_windows_and_revisions_together(
         )
         workspace._set_workspace_code_trust(untrusted_document_trust())
         trust = manager._workspace_state.code_trust
+        workspace._mark_workspace_clean()
         before = store.revision_ids
+        version = graph.workspace_version
+        entries = graph.entry_ids
         original = [(node.current_revision_id, node.snapshot_token) for node in nodes]
 
         def apply():
@@ -6475,18 +6505,20 @@ def test_history_batch_commits_windows_and_revisions_together(
                 with pytest.raises(RuntimeError, match="injected failure"):
                     apply()
                 assert manager._workspace_state.code_trust == trust
+                assert not manager.is_workspace_modified
+                assert graph.workspace_version == version
+                assert graph.entry_ids == entries
                 assert child.source_state == "fresh"
                 assert store.revision_ids == before
                 for node, (key, token) in zip(nodes, original, strict=True):
                     assert node.snapshot_token == token
-                    assert (
-                        graph.current_revision(node.uid)
-                        == node.current_revision_id
-                        == key
-                    )
+                    assert node.current_revision_id == key
+                    if node.uid in entries:
+                        assert graph.current_revision(node.uid) == key
                     xr.testing.assert_equal(node.current_public_data(), scan + 1)
         if failure != "observer":
             apply()
+        assert {node.uid for node in nodes} <= manager._workspace_state.dirty_data
         assert child.source_state == "stale"
         assert manager._workspace_state.code_trust.manifest_identity == (
             current_workspace_code_trust_manifest(manager).canonical_bytes()

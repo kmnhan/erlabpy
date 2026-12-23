@@ -122,16 +122,17 @@ def execute_replay_graph(
             record_value(node, cache[node.key].copy(deep=False))
             continue
 
+        # A recorded file can also supply the first block of stored Python.
+        backing = node.payload.get("backing")
+        if backing is not None:
+            reads.record(backing)
+        elif (source := node.payload.get("load_source")) is not None:
+            reads.watch(source.path)
+
         if node.kind == "file_load":
-            source = node.payload["load_source"]
-            backing = node.payload.get("backing")
-            if backing is None:
-                reads.watch(source.path)
-            else:
-                reads.record(backing)
             with operation_context("Load file"):
                 data = _load_file_source_data(
-                    source,
+                    node.payload["load_source"],
                     backing=backing,
                     extension_loader_executor=extension_loader_executor,
                 )

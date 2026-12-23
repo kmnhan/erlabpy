@@ -2813,8 +2813,9 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
         assert manager.dependency_status_for_uid(destination_node.uid) == "current"
 
 
+@pytest.mark.parametrize("change_grid", [False, True])
 def test_copied_interpolation_uses_file_backed_target_history_in_another_manager(
-    qtbot, manager_context, tmp_path, monkeypatch
+    qtbot, manager_context, tmp_path, monkeypatch, change_grid
 ):
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
@@ -2890,10 +2891,24 @@ def test_copied_interpolation_uses_file_backed_target_history_in_another_manager
         monkeypatch.setattr(
             receiver._provenance_edit_controller, "_show_failed", fail_paste
         )
-        receiver._paste_provenance_steps_from_clipboard()
+        if change_grid:
+            lineage = receiver._lineage_controller
+            rebuild = lineage._rebuild_script_provenance
+
+            def remove_grid(*args, **kwargs):
+                result = rebuild(*args, **kwargs)
+                (tmp_path / "grid.h5").unlink()
+                return result
+
+            monkeypatch.setattr(lineage, "_rebuild_script_provenance", remove_grid)
+            with pytest.raises(OSError, match=r"grid\.h5"):
+                receiver._paste_provenance_steps_from_clipboard()
+            expected = destination
+        else:
+            receiver._paste_provenance_steps_from_clipboard()
+            expected = destination.interp(x=grid.x)
         xr.testing.assert_identical(
-            receiver._node_for_target(index).current_source_data(),
-            destination.interp(x=grid.x),
+            receiver._node_for_target(index).current_source_data(), expected
         )
 
 

@@ -2139,6 +2139,7 @@ class _WorkspaceController:
         if (
             self._manager._workspace_state.loading_depth > 0
             or self._manager._workspace_state.saving_depth > 0
+            or (uid is not None and self._manager._operations.installing(uid))
         ):
             return False
         event = workspace_state._WorkspaceDirtyEvent(
@@ -2170,6 +2171,8 @@ class _WorkspaceController:
         return dirty_changed
 
     def _mark_node_added(self, uid: str) -> bool:
+        if self._manager._operations.installing(uid):
+            return False
         changed = self._mark_workspace_dirty(
             uid=uid, added=True, structure="Added window"
         )
@@ -2177,6 +2180,8 @@ class _WorkspaceController:
         return changed
 
     def _mark_node_data_dirty(self, uid: str) -> bool:
+        if self._manager._operations.installing(uid):
+            return False
         changed = self._mark_workspace_dirty(uid=uid, data=True)
         if (node := self._manager._tool_graph.nodes.get(uid)) is not None:
             self._sync_node_workspace_sources(node)

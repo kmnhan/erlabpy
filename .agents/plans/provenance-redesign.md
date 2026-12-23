@@ -4800,6 +4800,12 @@ Only the selected destinations get new bindings. A checkpoint acquires
 its readers at commit, so a rejected history edit leaves the saved inputs
 and workspace version unchanged.
 
+The same rule covers a window's first history edit. The graph reviews
+its checkpoint with the rest of the selection. The Manager marks the
+affected windows as modified only after commit. File checks include
+recorded inputs read by stored Python and by pasted steps. If a scan
+changes during review, the previous code approval remains in effect.
+
 The regression tests reproduced all three failures on `585770155`.
 They now check both completion orders for concurrent calculations and
 exercise Reload with two workers, cancellation and a file change during

@@ -6368,8 +6368,10 @@ def test_batch_rotate_failure_keeps_every_window(
     else:
         monkeypatch.setattr(store, "adopt_result", fail_second)
     monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", errors)
+    manager._workspace_controller._mark_workspace_clean()
     dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert not manager.is_workspace_modified
     errors.assert_called_once()
     assert last.display_text in errors.call_args.kwargs["informative_text"]
     if failure == "registration":

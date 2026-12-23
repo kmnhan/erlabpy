@@ -1183,6 +1183,7 @@ class _ProvenanceEditController:
                 if entries and authorization is None:
                     raise _TrustedProvenanceReplayCancelled
                 rebuilt = None
+                files = FileReads()
                 try:
                     if (
                         local.kind == "script"
@@ -1193,6 +1194,7 @@ class _ProvenanceEditController:
                             local,
                             target_node_uid=node.uid,
                             authorization=authorization,
+                            files=files,
                         )
                         data = rebuilt.data
                         spec = rebuilt.provenance_spec
@@ -1209,6 +1211,7 @@ class _ProvenanceEditController:
                         data = replay_script_provenance(
                             local,
                             dict.fromkeys(input_names, current_data),
+                            files=files,
                             extension_executor=(
                                 self._manager._extensions.execution.run_operation
                             ),
@@ -1236,6 +1239,7 @@ class _ProvenanceEditController:
                     data=data,
                     spec=spec,
                     filter_operation=None,
+                    files=files,
                     replay_result=rebuilt,
                     replay_source_data=replay_source_data,
                 )
@@ -2326,9 +2330,16 @@ class _ProvenanceEditController:
         checkpoints = []
         bindings: list[Callable[[], None]] = []
         operations = self._manager._operations
+        workspace = self._manager._workspace_controller
 
         def review() -> None:
             publication.require_current_for_publication()
+            # Finalizing the manifest can outlast a file version. Keep approval
+            # reversible until the graph has checked all reads again.
+            rollback.callback(
+                workspace._set_workspace_code_trust,
+                self._manager._workspace_state.code_trust,
+            )
             approval.close()
 
         def publish() -> None:
@@ -2348,7 +2359,10 @@ class _ProvenanceEditController:
                 )
                 notify_after_commit(self._manager._update_info, uid=node.uid)
 
-        with contextlib.ExitStack() as rollback:
+        with (
+            operations.installing_entries(edit.node.uid for edit in edits),
+            contextlib.ExitStack() as rollback,
+        ):
             revisions = rollback.enter_context(contextlib.ExitStack())
             for edit in edits:
                 if (
@@ -2360,12 +2374,9 @@ class _ProvenanceEditController:
                     )
                 rollback.callback(edit.node._undo_data_installation())
                 self._apply_validated_edit(edit, installation=revisions)
-                if edit.node.uid in operations.graph:
-                    checkpoint, bind = operations.history_checkpoint(
-                        edit.node, revisions
-                    )
-                    checkpoints.append(checkpoint)
-                    bindings.append(bind)
+                checkpoint, bind = operations.history_checkpoint(edit.node, revisions)
+                checkpoints.append(checkpoint)
+                bindings.append(bind)
                 installed[edit.node.uid] = edit.node.snapshot_token
             yield HistoryInstallation(tuple(checkpoints), review, publish)
             rollback.pop_all()

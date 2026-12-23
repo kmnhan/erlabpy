@@ -1479,7 +1479,7 @@ class ImageToolManager(_ImageToolManagerBase):
             if node is not None:
                 self._set_node_window_modified(node_uid, False)
                 self._mark_workspace_dirty(
-                    removed=node.display_text, structure="Removed window"
+                    uid=node_uid, removed=node.display_text, structure="Removed window"
                 )
 
     def _prepare_managed_nodes_for_close(self, uids: Iterable[str]) -> bool:

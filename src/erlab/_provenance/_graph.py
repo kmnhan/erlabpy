@@ -1162,12 +1162,12 @@ class _Publication:
     def review_history(self) -> Iterator[None]:
         """Let the workspace inspect the proposed history before accepting it.
 
-        Only existing entries can be edited. Hold their previous roots through
-        review, without publishing display payloads, followers or notifications.
+        A window may supply its first checkpoint here. Keep existing roots
+        alive without publishing display payloads, followers or notifications.
         """
         graph = self.graph
-        previous = {uid: graph._entries[uid] for uid in self.entries}
-        roots = {uid: graph._entry_roots[uid] for uid in self.entries}
+        previous = {uid: graph._entries[uid] for uid in self.entries if uid in graph}
+        roots = {uid: graph._entry_roots[uid] for uid in previous}
         added = [key for key in self.revisions if key not in graph._revisions]
         graph._reviewing_history = True
         try:
@@ -1180,6 +1180,9 @@ class _Publication:
         finally:
             for owner in self.readers:
                 graph._readers.pop(owner, None)
+            for uid in self.entries.keys() - previous.keys():
+                del graph._entries[uid]
+                del graph._entry_roots[uid]
             graph._entries.update(previous)
             graph._entry_roots.update(roots)
             for key in added:
@@ -5548,10 +5551,8 @@ class ProvenanceGraph:
                 installed = peers.enter_context(install_peers)
                 for checkpoint in installed.checkpoints:
                     uid = checkpoint.entry_id
-                    if uid not in self._entries or uid in update.entries:
-                        raise ValueError(
-                            "A history edit needs distinct existing entries"
-                        )
+                    if uid in update.entries:
+                        raise ValueError("A history edit needs distinct entries")
                     self._bind_checkpoint(checkpoint, update)
                 source_changes.update(update.entries.keys() - result.entries.keys())
                 check_current()

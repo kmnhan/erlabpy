@@ -224,7 +224,7 @@ class _ManagedOperations(QtCore.QObject):
         self.revisions.bind_graph(self.graph)
         self._tokens: dict[str, str] = {}
         self._placements: dict[str, _Placement] = {}
-        self._installing: set[str] = set()
+        self._installing: frozenset[str] = frozenset()
         self._pending_checkpoints: dict[
             str, Callable[[ExitStack, str, ExitStack], ToolProvenanceSpec | None]
         ] = {}
@@ -273,18 +273,23 @@ class _ManagedOperations(QtCore.QObject):
         self._tokens.clear()
         self.revisions.discard_unreachable(())
 
-    @contextmanager
     def importing_entries(
         self, document: GraphDocument, reserved_uids: Mapping[str, str]
-    ) -> Iterator[None]:
+    ) -> AbstractContextManager[None]:
         """Let the incoming graph bind its own windows after ID remapping."""
-        pending = {uid for old, uid in reserved_uids.items() if old in document.entries}
-        pending.difference_update(self._installing)
-        self._installing.update(pending)
+        return self.installing_entries(
+            uid for old, uid in reserved_uids.items() if old in document.entries
+        )
+
+    @contextmanager
+    def installing_entries(self, uids: Iterable[str]) -> Iterator[None]:
+        """Keep each editor on its original inputs until the graph binds the result."""
+        previous = self._installing
+        self._installing = previous.union(uids)
         try:
             yield
         finally:
-            self._installing.difference_update(pending)
+            self._installing = previous
 
     def restore_document(
         self,
@@ -1177,8 +1182,7 @@ class _ManagedOperations(QtCore.QObject):
             return
         self.observe(node)
         name = operation.preferred_replay_output_name() or self.output_name(node.uid)
-        self._installing.add(node.uid)
-        try:
+        with self.installing_entries((node.uid,)):
             yield
             key = node.revision_id_for_role(
                 "source", graph_owned=True, output_alias=name
@@ -1202,8 +1206,7 @@ class _ManagedOperations(QtCore.QObject):
             node.bind_displayed_revision(self.graph.current_revision(node.uid))
             self._retain_host_revision(key, node.uid)
             self._tokens[node.uid] = node.snapshot_token
-        finally:
-            self._installing.remove(node.uid)
+        self.manager._mark_node_state_dirty(node.uid)
 
     def _observe_source(self, node: _ManagedWindowNode, rollback: ExitStack) -> None:
         if node.uid not in self.graph:
@@ -1777,12 +1780,19 @@ class _ManagedOperations(QtCore.QObject):
                     )
 
         previews: list[_ManagedWindowNode] = []
+        added: set[str] = set()
 
         def after_commit() -> None:
             for key in published:
                 self.graph.on_release(key, self.revisions.release_graph_result)
-            for node in previews:
-                notify_after_commit(self.manager._mark_node_data_dirty, node.uid)
+            for update in updates:
+                uid = update.entry_id
+                if uid in added:
+                    notify_after_commit(self.manager._mark_node_added, uid)
+                elif update.source_changed or update.calculation is not None:
+                    notify_after_commit(self.manager._mark_node_data_dirty, uid)
+                else:
+                    notify_after_commit(self.manager._mark_node_state_dirty, uid)
             for node in previews:
                 tool = node.tool_window
                 if tool is None:
@@ -1808,7 +1818,12 @@ class _ManagedOperations(QtCore.QObject):
                 )
 
         published: set[str] = set()
-        with ExitStack() as blockers, ExitStack() as rollback:
+        workspace = self.manager._workspace_controller
+        with (
+            self.installing_entries(update.entry_id for update in updates),
+            ExitStack() as blockers,
+            ExitStack() as rollback,
+        ):
             # Restore the windows before discarding the revisions they may still use.
             revisions = rollback.enter_context(ExitStack())
 
@@ -1840,15 +1855,12 @@ class _ManagedOperations(QtCore.QObject):
                             self.manager.get_imagetool(uid)
                         rollback.callback(node._undo_data_installation())
                 else:
+                    added.add(uid)
                     rollback.callback(self._remove_uncommitted_window, uid)
             with ExitStack() as notifications:
-                for update in updates:
-                    self._installing.add(update.entry_id)
-                    notifications.callback(self._installing.discard, update.entry_id)
                 try:
                     # Finalizing the workspace manifest can still fail. Finish it
                     # while both the windows and graph can abandon this update.
-                    workspace = self.manager._workspace_controller
                     change: AbstractContextManager[None] = nullcontext()
                     if previews or any(
                         item.revision.revision_id in self._pending_checkpoints
