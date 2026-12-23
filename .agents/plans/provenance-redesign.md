@@ -4790,6 +4790,168 @@ covers only the views reviewed so far.
    memory and section 60 display saves with 64, 384 and 1,536 signed inputs.
    Run the affected workflows on both Qt bindings.
 
+#### Publication after Reload
+
+The graph keeps the evaluation private across worker pauses. A decision
+about the original scan covers only the views available at that point.
+The graph checks the remaining grids together after the last worker.
+It checks the inputs and files again after the user makes a choice.
+Only the selected destinations get new bindings. A checkpoint acquires
+its readers at commit, so a rejected history edit leaves the saved inputs
+and workspace version unchanged.
+
+The regression tests reproduced all three failures on `585770155`.
+They now check both completion orders for concurrent calculations and
+exercise Reload with two workers, cancellation and a file change during
+review. The GoldTool test closes the reference window and keeps a
+different scan as the correction target. It opens the new edge separately
+and checks the original fit, report and editor before and after reopening
+the workspace. The Denoise test checks the resampled grid even when the
+input coordinates still match.
+
+#### Calculation settings
+
+Native calls use explicit arguments where possible. A native call that
+depends on xarray options runs locally when the submitted settings match.
+When they differ, the existing private interpreter builds the result.
+Native Dask arrays keep their task keys so two branches can share a read.
+Fit2D uses the submitted settings for every row. GoldTool tracks the
+progress of its own fit.
+
+The Manager checks the approved extension source before dispatch.
+The private interpreter runs stored Python, imports each registered script
+for the call and runs its deferred Python with the same settings. Changing
+the import context or calculation settings starts a new interpreter.
+Ruff rejects calls to `xarray.set_options` in the application outside
+the private interpreter. Copied Python still records the required options.
+
+I ran the bundled CPU denoiser concurrently with eight-direction averaging
+on and off. Each job used a different coordinate alignment option on two
+synthetic spectra with chunks along both energy and angle. Both results
+matched separate calculations on the unchunked data. The maximum absolute
+error and the maximum relative error at nonzero values were zero. The
+coordinates and attributes matched. All 336 checks of unrelated arithmetic
+during these jobs kept the caller's alignment and attributes.
+
+#### Section 67 workspace measurements
+
+I compared main (`1c6baf62e`), the previous revision (`585770155`) and
+section 67 (`ba7586c76`) on an Apple M1 Pro with Python 3.14.3 and
+PyQt6 offscreen. Each of four rounds used fresh copies of three signed
+files saved by main. Each file held 64 hidden ImageTools. Each tool
+averaged one, six or 24 inputs with saved arrays and file instructions.
+I varied the order of the builds and file sizes.
+
+After two initial saves, I timed 16 changes to one window's visibility
+per copy. Each column gives the median or 95th percentile of 64 saves
+through the completion callback. Drawing and later cleanup took place
+outside the timer.
+
+| Inputs | MiB | Main (ms) | Before (ms) | Section 67 (ms) | Section 67 p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.96 | 217.72 | 2.70 | 2.76 | 3.11 |
+| 384 | 3.58 | 813.29 | 2.75 | 2.79 | 3.82 |
+| 1,536 | 12.60 | 2,916.65 | 2.76 | 2.88 | 3.75 |
+
+I repeated the largest case with 128 saves on each of four more copies
+per PR revision, alternating the order. The median was 2.73 ms previously
+and 2.67 ms in section 67. The 95th percentiles were 3.41 and 3.03 ms.
+
+At each size eight extra saves made eight calls to `publish_display`.
+They read no signals, captured no graph, rebuilt no trust manifest and
+scheduled no cleanup. Reopening checked the visibility, note, revision
+and signature. The first save of a file from main and changes to a note
+still write workspace metadata. These medians cover four copies per build.
+
+| Operation at 1,536 inputs | Main | Before | Section 67 |
+| --- | ---: | ---: | ---: |
+| Open the original (s) | 5.82 | 4.57 | 4.64 |
+| First save (ms) | 2,974 | 279 | 264 |
+| Second save (ms) | 2,881 | 7.98 | 8.23 |
+| Save a note (ms) | 2,906 | 255 | 232 |
+| Write a new file (s) | 5.00 | 2.81 | 2.84 |
+| Reopen the new file (s) | 6.00 | 4.70 | 4.70 |
+
+#### Isolation costs
+
+I ran the [provenance probes](../../scripts/benchmarks/provenance/README.md)
+in three orders with xarray 2026.7.0 and Dask 2026.8.0. A Refresh with
+1,000 or 10,000 entries visited five inputs and ran four calculations.
+It took 0.48 ms at both sizes on both PR revisions.
+
+Adding one to a 2,048 × 2,048 float32 array took 0.59 ms on both PR
+revisions when the recorded options matched. With `keep_attrs=True`
+recorded and `False` in the caller, the previous revision changed the
+caller's options during the calculation. Section 67 runs this call in
+a private interpreter.
+Starting the interpreter with a small array took 714 ms (707–831 ms).
+The 16 MiB array took 6.80 ms (6.59–8.19 ms) per call with the interpreter
+running. Each warm measurement used the median of 25 calls.
+
+With conflicting options on a 32 GiB chunked HDF5 scan, building the
+lazy calculation took 2.57 ms with a warm interpreter. The previous revision
+took 0.45 ms. Capture and coordinate access read no signal chunks.
+Computing one plane read four chunks and took 11.77 ms, compared with
+11.87 ms previously. On main the read guard stopped capture at the
+first request for an unrelated plane.
+
+For a registered mean over a 256 × 256 array, validation now includes
+interpreter startup. I measured validation and the first call together
+in each run. The active interpreter added about 153 MiB over the idle
+footprint. It exited after 5.32 s of inactivity or 0.26 s after closing
+the controller.
+
+| Median time (ms) | Main | Before | Section 67 |
+| --- | ---: | ---: | ---: |
+| Validate the script | 4.96 | 5.15 | 393 |
+| Validate and run once | 12.43 | 932 | 878 |
+| Run again | 2.10 | 2.90 | 3.15 |
+
+#### Live updates and recovery
+
+I repeated the live grid comparison four more times in alternating
+order after one cursor delay of 249 ms with Auto. The longest delay
+in those four runs with Auto was 114 ms. The cause of the original
+delay is unknown. The table gives medians across seven runs per PR
+revision. Each run updated 24 pairs of inputs. The last column gives
+the worst cursor delay across all seven runs.
+
+| Updates | Previous pairs/s | Section 67 pairs/s | Cursor median (ms) | Cursor p95 (ms) | Maximum (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Refresh at the end | 17.18 | 17.25 | 54.6 | 76.1 | 83.1 |
+| Refresh each pair | 11.67 | 11.59 | 76.4 | 116.3 | 129.9 |
+| Auto | 11.10 | 11.26 | 15.2 | 104.3 | 249.1 |
+| Auto with a filter | 10.69 | 10.94 | 15.1 | 104.8 | 114.8 |
+
+Main processed 17.42 pairs/s with a single Refresh and 11.56 pairs/s
+with a Refresh for each pair in the original three runs. On both PR
+revisions a burst of three input pairs queued one result and published
+only the last pair.
+
+I also ran three processes per build with 18 cycles of saving a nested
+aggregate, reopening, refreshing, cancelling a save and retrying a failed
+write. Every section 67 cycle released the tracked buffers, jobs and
+revisions after close. Each process ended with 37 open file descriptors.
+One full save took 324 ms in the first run. The next slowest took 128 ms.
+The 95th percentile was 108 ms over 54 saves.
+
+| Median | Main | Before | Section 67 |
+| --- | ---: | ---: | ---: |
+| Save (ms) | 96.58 | 96.48 | 97.16 |
+| Reopen (ms) | 284.99 | 284.70 | 283.60 |
+| Refresh (ms) | 14.90 | 9.84 | 10.00 |
+| Retry (ms) | 28.02 | 26.07 | 27.15 |
+| Peak resident memory (MiB) | 521 | 536 | 537 |
+| Final footprint after close (MiB) | 387 | 402 | 403 |
+
+#### Verification
+
+The four affected test groups passed 5,714 tests on each of PyQt6
+and PySide6. All 317 graph tests passed against the wheel with Qt,
+pyqtgraph and `erlab.interactive` imports blocked. The analysis tests,
+Ruff, mypy, test partition check and HTML build passed. All 30 GitHub
+checks passed on `ba7586c76`.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
