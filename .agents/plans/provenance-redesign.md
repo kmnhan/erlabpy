@@ -4563,6 +4563,12 @@ and execution use the same bytes, including for a deferred report. The
 graph rejects conflicting single fit and row fit reports before it asks
 for approval.
 
+Momentum conversion uses the block interpolation from #690. A Dask task
+needs the full interpolation axes for both intensity and coordinates.
+Joining only these axes preserves the chunks of independent scans.
+Allowing Dask to choose all chunks split a batch of two scans into
+separate tasks in the regression test.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

@@ -269,6 +269,10 @@ def test_kspace_conversion_dialog_jacobian_seed_restore_and_batch(qtbot, anglema
     child.jacobian_check.setChecked(True)
     win.slicer_area.add_tool_window(child)
     dialog = _add_kspace_conversion_dialog(qtbot, win.slicer_area)
+    tooltip = child.jacobian_check.toolTip()
+    assert dialog.jacobian_check.toolTip() == tooltip
+    assert "detector acceptance" in tooltip
+    assert "flux" in tooltip
     assert dialog.jacobian_check.isChecked()
     operations = dialog.source_operations()
     dialog.jacobian_check.setChecked(False)

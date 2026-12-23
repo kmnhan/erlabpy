@@ -177,8 +177,8 @@ def _calculate(tool, qtbot, monkeypatch):
         tool.update()
 
 
-@pytest.fixture(params=list(_OUTPUTS), ids=lambda cls: cls.__name__)
-def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
+@pytest.fixture(autouse=True)
+def _fail_unexpected_dialog(monkeypatch):
     def unexpected_dialog(_parent, title, message, *args, **kwargs):
         pytest.fail(f"{title}: {message}")
 
@@ -186,6 +186,10 @@ def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
     monkeypatch.setattr(
         erlab.interactive.utils.MessageDialog, "critical", unexpected_dialog
     )
+
+
+@pytest.fixture(params=list(_OUTPUTS), ids=lambda cls: cls.__name__)
+def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
     cls = request.param
     if cls in (GoldTool, Fit2DTool):
         request.getfixturevalue("_collect_qt_cycles_before_refit")

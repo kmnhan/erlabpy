@@ -1,3 +1,27 @@
+## Unreleased
+
+### 🐞 Bug Fixes
+
+- **lattice:** correct Brillouin zone overlay orientation (#688) ([39ada7d](https://github.com/kmnhan/erlabpy/commit/39ada7d367b70978cc1306975ae4b2f4b1e294d6))
+
+  Fixes a 90° rotation of in-plane Brillouin zones and incorrect momentum axis orientations in out-of-plane BZ overlays. Affects `erlab.lattice`, plotting functions, `ktool`, and Figure Composer.
+
+  Users who compensated for the previous orientation should review their BZ rotation settings in their code and figures.
+
+- **analysis.transform:** preserve valid samples next to NaNs when shifting (#687) ([1e1a653](https://github.com/kmnhan/erlabpy/commit/1e1a65303bed346a1d8b0d64e0ead72e38fadba7))
+
+  Fixes an issue where `shift` could replace a valid sample with NaN when a neighboring sample was missing.
+
+- **io.plugins.mbs:** load KRX time scans and interrupted maps (#685) ([de33dd4](https://github.com/kmnhan/erlabpy/commit/de33dd4c619e8555fce662e094eb0ec0914222db))
+
+  Fixes an issue where the loader labeled repeated measurements at a fixed deflector angle as a `beta` scan. The `frame` dimension now counts the measurements.
+
+  The loader now also recovers complete images from corrupt maps with no image index.
+
+- **imagetool:** prevent invalid bin widths in linked windows (#684) ([c6c49cd](https://github.com/kmnhan/erlabpy/commit/c6c49cd4fdf48f8cd6034d7809f021da352127b8))
+
+  Fixes an issue where changing the bin width in one ImageTool could give an empty selection and a NaN intensity in a linked window when the axis spacing or direction differed between the two datasets.
+
 ## v3.30.1 (2026-11-15)
 
 ### 🐞 Bug Fixes
