@@ -988,12 +988,12 @@ def run_loader(
                 "script or both registered_script and source_hash are required"
             )
         from erlab._provenance._settings import ExecutionSettings
-        from erlab.extensions._routine import _load, run_isolated
+        from erlab.extensions._routine import _load, run_stored_python
 
         reference = _registered_source(
             registered_script, source_hash, "loader", loader_id
         )
-        return run_isolated(
+        return run_stored_python(
             ExecutionSettings.capture(),
             _load,
             reference.source_bytes,

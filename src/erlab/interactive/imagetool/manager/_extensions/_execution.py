@@ -33,7 +33,7 @@ from erlab.extensions._routine import (
     _descriptors,
     _load,
     routine_processes,
-    run_isolated,
+    run_stored_python,
 )
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._extensions._catalog import (
@@ -265,7 +265,7 @@ class _ExtensionLoaderCall:
         }
         try:
             logger.info("Invoking extension loader", extra=fields)
-            result = run_isolated(
+            result = run_stored_python(
                 settings,
                 _load,
                 self.snapshot.source_bytes,
@@ -629,7 +629,7 @@ def _validate_script_snapshot(
         raise _ExtensionCatalogConflictError(
             f"Script {record.script_name!r} changed before validation"
         )
-    routines, loaders = run_isolated(
+    routines, loaders = run_stored_python(
         settings,
         _descriptors,
         snapshot.source_bytes,

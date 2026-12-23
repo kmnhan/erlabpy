@@ -83,10 +83,10 @@ class ExecutionSettings:
         if not self.options:
             return function(*args, **kwargs)
         if not self.matches_current():
-            from erlab.extensions._routine import run_isolated
+            from erlab.extensions._routine import run_native
 
             arguments: dict[str, typing.Any] = dict(kwargs)
-            return run_isolated(self, function, *args, **arguments)
+            return run_native(self, function, *args, **arguments)
         result = function(*args, **kwargs)
         self.check_current()
         return result

@@ -742,6 +742,48 @@ def test_registration_distinguishes_shared_and_independent_dask_inputs():
     assert not same_input(left, right)
 
 
+def test_native_replay_with_other_settings_shares_lazy_input_reads(tmp_path):
+    import dask.array as da
+    from dask import compute, delayed
+
+    from erlab._provenance import Application
+    from erlab._provenance._operations import ArithmeticOperation
+
+    log = tmp_path / "reads"
+
+    @delayed
+    def read(index):
+        with log.open("a") as stream:
+            print(index, file=stream)
+        return np.array([1.0, 2.0])
+
+    scan = xr.DataArray(
+        da.concatenate([da.from_delayed(read(i), (2,), float) for i in range(2)]),
+        dims="x",
+        name="counts",
+        attrs={"sample": "Au"},
+    )
+    with xr.set_options(keep_attrs=True):
+        steps = [
+            Application(ArithmeticOperation.from_scalar("+", n), (("data", "scan"),))
+            for n in (1, 2)
+        ]
+    with xr.set_options(keep_attrs=False):
+        results = [step.apply({"scan": scan}) for step in steps]
+        assert all(result.chunks == scan.chunks for result in results)
+        assert not log.exists()
+        first, second = compute(
+            *(result.isel(x=slice(0, 2)) for result in results), scheduler="synchronous"
+        )
+        assert xr.get_options()["keep_attrs"] is False
+    for actual, expected in ((first, [2.0, 3.0]), (second, [3.0, 4.0])):
+        xr.testing.assert_identical(
+            actual,
+            xr.DataArray(expected, dims="x", name="counts", attrs={"sample": "Au"}),
+        )
+    assert log.read_text().splitlines() == ["0"]
+
+
 def test_status_and_provenance_queries_preserve_lazy_data(graph) -> None:
     import dask.array as da
     from dask import delayed

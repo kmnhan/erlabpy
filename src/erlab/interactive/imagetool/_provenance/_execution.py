@@ -47,7 +47,7 @@ from erlab._provenance._trust import (
     provenance_replay_node_code_trust_entries,
 )
 from erlab.extensions._api import _registered_script_capability_status
-from erlab.extensions._routine import run_isolated
+from erlab.extensions._routine import run_stored_python
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
@@ -199,7 +199,7 @@ def execute_replay_graph(
             )
             if not execution_capability_allows(authorization, entries):
                 raise ReplayGraphError("Recorded Python code is not trusted")
-            data = run_isolated(
+            data = run_stored_python(
                 replay_settings,
                 _run_script,
                 node.payload["codes"],

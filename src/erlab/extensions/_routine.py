@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import copy
+import functools
 import os
 import sys
 import threading
@@ -148,12 +149,8 @@ def _run_isolated(
     return routine_processes.run(context, function, *args, cancelled=cancelled)
 
 
-def _evaluate(
-    function: Callable[..., _T],
-    args: tuple[typing.Any, ...],
-    kwargs: dict[str, typing.Any],
-) -> _T:
-    result = function(*args, **kwargs)
+def _evaluate_python(function: Callable[..., _T], *args: typing.Any) -> _T:
+    result = function(*args)
     if isinstance(result, xr.DataArray | xr.Dataset | xr.DataTree):
         from erlab.extensions._chunks import bind_result
 
@@ -161,7 +158,16 @@ def _evaluate(
     return result
 
 
-def run_isolated(
+def run_stored_python(
+    settings: ExecutionSettings, function: Callable[..., _T], /, *args: typing.Any
+) -> _T:
+    """Keep imports, the call and any deferred Python in the same context."""
+    return _run_isolated(
+        WorkerContext.capture(settings), _evaluate_python, function, *args
+    )
+
+
+def run_native(
     settings: ExecutionSettings,
     function: Callable[..., _T],
     /,
@@ -169,16 +175,14 @@ def run_isolated(
     cancelled: Callable[[], bool] | None = None,
     **kwargs: typing.Any,
 ) -> _T:
-    """Run the calculation in the worker and keep cancellation in the caller."""
+    """Build native arrays with the recorded options and keep their Dask keys."""
     if cancelled is not None:
         # A fit still checks its own timeout. Cancellation stops the process.
         kwargs["cancelled"] = lambda: False
     return _run_isolated(
         WorkerContext.capture(settings),
-        _evaluate,
-        function,
-        args,
-        kwargs,
+        functools.partial(function, **kwargs),
+        *args,
         cancelled=cancelled,
     )
 
@@ -343,7 +347,7 @@ def run_recorded_routine(
     parameters: Mapping[str, typing.Any],
     settings: ExecutionSettings,
 ) -> xr.DataArray:
-    return run_isolated(
+    return run_stored_python(
         settings,
         _invoke,
         source,

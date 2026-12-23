@@ -5201,6 +5201,7 @@ derived = data_0.copy(data=data_0.data.map_blocks(calculate, dtype=int))
         code += 'raise ValueError("bad selection")'
     spec = script(
         ScriptCodeOperation(label="Calculate", code=code),
+        RenameOperation(name="centered"),
         start_label="Run script",
         active_name="derived",
         script_inputs=(ScriptInput(name="data_0", label="Input"),),
@@ -5220,7 +5221,9 @@ derived = data_0.copy(data=data_0.data.map_blocks(calculate, dtype=int))
         assert xr.get_options()["use_numbagg"]
     if not fail:
         with xr.set_options(keep_attrs=False, use_numbagg=True):
-            xr.testing.assert_identical(result.compute(), data.compute() + 1)
+            xr.testing.assert_identical(
+                result.compute(), (data.compute() + 1).rename("centered")
+            )
 
 
 def test_stopping_a_python_block_only_aborts_that_calculation():
