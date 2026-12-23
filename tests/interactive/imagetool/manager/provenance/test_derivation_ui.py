@@ -4651,7 +4651,11 @@ def test_derivative_editor_reload_from_recorded_file(manager_context, tmp_path):
         (scan * 3).to_netcdf(path, engine="h5netcdf")
         node = manager._child_node(uid)
         assert node.reload_source_data()
-        xr.testing.assert_identical(node.tool_window.data, scan * 3)
+        assert node.tool_window is None
+        graph = manager._operations.graph
+        (operand,) = graph.tracked_inputs(uid)
+        xr.testing.assert_identical(graph.read_operand(operand), scan * 3)
+        xr.testing.assert_identical(manager.get_childtool(uid).data, scan * 3)
 
 
 @pytest.mark.parametrize("failure", ["evaluate", "install"])

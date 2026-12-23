@@ -3324,11 +3324,8 @@ class _ManagedWindowNode(QtCore.QObject):
         request: ToolRequest,
     ) -> None:
         manager = self.manager
-        tool = self.tool_window
 
         def committed() -> None:
-            if request.refresh and tool is not None:
-                tool._discard_input_transaction(accepted=True)
             self._sync_tool_provenance_revision()
             manager._mark_node_data_dirty(self.uid)
             self._stage_snapshot_token()
@@ -3447,13 +3444,12 @@ class _ManagedWindowNode(QtCore.QObject):
         if not operations.graph.has_recipe(self.uid):
             tool = self.tool_window
             if operations.graph.owns_inputs(self.uid):
+                graph = operations.graph
+                if (
+                    request := graph.pending_request(self.uid)
+                ) is not None and not graph.request_current(request):
+                    graph.abort_tool(request)
                 if tool is not None:
-                    if (
-                        not operations.graph.is_stale(self.uid)
-                        and not tool._pending_inputs_current()
-                    ):
-                        # Undo restored the accepted input while a refit was running.
-                        tool.abort_source_refresh()
                     tool._refresh_source_status_widget()
             else:
                 if self._source_state == state and (

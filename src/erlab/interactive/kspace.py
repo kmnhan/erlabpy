@@ -1474,14 +1474,7 @@ class KspaceTool(KspaceToolGUI):
 
         if undo is not None:
             previous = self._data, self._source_input_data, self.tool_status
-            history = self._prev_states.copy(), self._next_states.copy()
-
-            def restore() -> None:
-                self._install_scan(*previous)
-                self._prev_states, self._next_states = history
-                self._update_history_actions()
-
-            undo.callback(restore)
+            undo.callback(self._install_scan, *previous)
         self._install_scan(
             new_data.copy(deep=self._input_owner is None), parsed_new_data, status
         )

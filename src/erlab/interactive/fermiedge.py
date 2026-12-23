@@ -13,6 +13,7 @@ import time
 import traceback
 import typing
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import CancelledError
 
 import numpy as np
 import pydantic
@@ -21,6 +22,12 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._calculation import (
+    ResolutionFit,
+    edge_report,
+    fit_resolution_curve,
+    resolution_report,
+)
 from erlab._provenance._checkpoint import checkpoint_data
 from erlab._provenance._model import ScriptInput
 from erlab._provenance._operations import (
@@ -88,12 +95,8 @@ class EdgeFitTask(QtCore.QRunnable):
     def __init__(
         self,
         data: xr.DataArray,
-        along: str,
-        x0: float,
-        y0: float,
-        x1: float,
-        y1: float,
-        params: Mapping[str, typing.Any],
+        operation: GoldFitOperation,
+        num_cpu: int,
         *,
         inputs: tuple[ScriptInput, ...] = (),
         request: "ToolRequest | None" = None,
@@ -106,9 +109,8 @@ class EdgeFitTask(QtCore.QRunnable):
         self.settings = (
             request.execution if request is not None else ExecutionSettings.capture()
         )
-        controls = _GoldEdgeState.model_validate(params)
-        self.operation = controls.operation(along, (x0, y0, x1, y1))
-        self.num_cpu = controls.num_cpu
+        self.operation = operation
+        self.num_cpu = num_cpu
         self.parallel_obj: joblib.Parallel | None = None
         self.signals = EdgeFitSignals()
         self._mutex = QtCore.QMutex()
@@ -158,15 +160,12 @@ class EdgeFitTask(QtCore.QRunnable):
             self.signals.sigIterated.emit(0)
             if self._aborted.is_set():
                 return
-            with erlab.utils.parallel.joblib_progress_qt(self.signals.sigIterated) as _:
-                edge_center, edge_stderr = typing.cast(
-                    "tuple[xr.DataArray, xr.DataArray]",
-                    erlab.analysis.gold.edge(
-                        gold=self.data,
-                        parallel_obj=self.parallel_obj,
-                        progress=False,
-                        **self.operation.edge_kwargs(),
-                    ),
+            with (
+                self.settings.scope(),
+                erlab.utils.parallel.joblib_progress_qt(self.signals.sigIterated),
+            ):
+                edge_center, edge_stderr = self.operation.fit_edge(
+                    self.data, parallel_obj=self.parallel_obj
                 )
             if self._aborted.is_set():
                 return
@@ -1020,7 +1019,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             run_on_show=True,
         )
 
-    def _restore_fit_snapshot(self, snapshot: _GoldFitSnapshot) -> None:
+    def _restore_fit_snapshot(
+        self, snapshot: _GoldFitSnapshot, *, model: xr.DataArray | None = None
+    ) -> None:
         self._validate_fit_snapshot(snapshot)
         coords = {self._along_dim: np.asarray(snapshot.along_coords, dtype=float)}
         self._install_edge_fit(
@@ -1035,6 +1036,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                 dims=(self._along_dim,),
             ),
             restoring=True,
+            model=model,
         )
 
     _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = (
@@ -1062,22 +1064,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         snapshot = self._fit_snapshot()
         if snapshot is None:
             return None
-        dim = self._PERSISTED_FIT_POINT_DIM
-        return xr.Dataset(
-            {
-                self._PERSISTED_FIT_ALONG_VAR: (
-                    dim,
-                    np.asarray(snapshot.along_coords, dtype=float),
-                ),
-                self._PERSISTED_EDGE_CENTER_VAR: (
-                    dim,
-                    np.asarray(snapshot.edge_center, dtype=float),
-                ),
-                self._PERSISTED_EDGE_STDERR_VAR: (
-                    dim,
-                    np.asarray(snapshot.edge_stderr, dtype=float),
-                ),
-            }
+        return edge_report(
+            snapshot.along_coords, snapshot.edge_center, snapshot.edge_stderr
         )
 
     def _restore_persistence_payload(self, ds: xr.Dataset) -> None:
@@ -1252,6 +1240,56 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         if "data_corr" in inputs:
             self._data_corr = inputs["data_corr"]
 
+    def _show_graph_progress(self, active: bool) -> None:
+        self.params_edge.widgets["go"].setDisabled(active)
+        self.params_tab.setEnabled(not active and self._model_data is not None)
+        if active:
+            self.progress.setRange(0, 0)
+            if self.isVisible():
+                self.progress.show()
+        else:
+            self.progress.reset()
+
+    def _install_graph_calculation(self, calculation, data, undo) -> None:
+        # Preserve drafts for the next explicit fit. They do not participate in
+        # the accepted model, even while installing its graph-owned plot.
+        previous = dataclasses.replace(
+            self._make_update_request(self.tool_data), refit=False
+        )
+        snapshot = self._fit_snapshot()
+        operation, settings, model, result = (
+            self._accepted_fit,
+            self._fit_settings,
+            self._model_data,
+            self._result,
+        )
+
+        def restore() -> None:
+            self._apply_update_request(previous)
+            self._accepted_fit, self._fit_settings = operation, settings
+            if snapshot is not None:
+                self._restore_fit_snapshot(snapshot, model=model)
+                self._result = result
+
+        undo.callback(restore)
+        self._apply_update_request(
+            dataclasses.replace(previous, data=calculation.inputs["data"])
+        )
+        if calculation.report is not None:
+            self._restore_graph_calculation(calculation.application, {})
+            report = calculation.report
+            coords = {self._along_dim: report[self._PERSISTED_FIT_ALONG_VAR].values}
+            self._install_edge_fit(
+                xr.DataArray(
+                    report[self._PERSISTED_EDGE_CENTER_VAR].values, coords=coords
+                ),
+                xr.DataArray(
+                    report[self._PERSISTED_EDGE_STDERR_VAR].values, coords=coords
+                ),
+                restoring=True,
+                model=data,
+            )
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         request = self._make_update_request(inputs["data"])
         if self._source_refreshing:
@@ -1342,18 +1380,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return
         self.progress.setMaximum(n_total)
         self._abort_fit_task()
-        request = self._calculation_request()
-        task = EdgeFitTask(
-            self._data,
-            self._along_dim,
-            x0,
-            y0,
-            x1,
-            y1,
-            params,
-            inputs=self.active_script_inputs if request is None else (),
-            request=request,
-        )
+        task = self._edge_fit_task()
         self._fit_task = task
         task.signals.sigIterated.connect(self._fit_progress)
         task.signals.sigFinished.connect(self._fit_completed)
@@ -1365,6 +1392,19 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return
         self._emit_info_changed()
 
+    def _edge_fit_task(self) -> EdgeFitTask:
+        controls = self._edge_state_from_widgets()
+        edge = controls.operation(self._along_dim, self.roi_limits_ordered)
+        operation = self._fit_operation(self._current_fit_mode(), edge=edge)
+        request = self._calculation_request()
+        return EdgeFitTask(
+            self._data,
+            operation,
+            controls.num_cpu,
+            inputs=self.active_script_inputs if request is None else (),
+            request=request,
+        )
+
     def _show_empty_fit_selection_warning(self) -> None:
         QtWidgets.QMessageBox.warning(
             self,
@@ -1374,7 +1414,10 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
 
     @QtCore.Slot()
     def abort_fit(self) -> None:
-        self.sigAbortFitting.emit()
+        if self._input_owner is not None and self._source_refresh_deferred:
+            self.abort_source_refresh()
+        else:
+            self.sigAbortFitting.emit()
 
     def _accept_fit_task_result(self, task: EdgeFitTask) -> bool:
         if (
@@ -1402,11 +1445,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         task = self._fit_task
         if task is None or task.signals is not self.sender():
             return
-        previous = (
-            self.tool_status
-            if task.request is not None and not task.request.refresh
-            else None
-        )
+        previous = self.tool_status if task.request is not None else None
         try:
             self.post_fit(center, stderr, task=task)
         except Exception:
@@ -1453,12 +1492,18 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         *,
         request: "ToolRequest | None" = None,
         restoring: bool = False,
+        model: xr.DataArray | None = None,
     ) -> None:
         self._pending_persisted_fit_snapshot = None
         self._discard_restore_work(key=self._PERSISTED_FIT_SNAPSHOT_KEY)
         self.progress.reset()
-        self._result = self._model_data = None
-        if restoring and (self._flushing_restore_work or self._restoring_from_dataset):
+        self._result = None
+        self._model_data = model
+        if (
+            model is None
+            and restoring
+            and (self._flushing_restore_work or self._restoring_from_dataset)
+        ):
             self._model_data = self._recorded_preview_data()
         self._edge_center = checkpoint_data(edge_center)
         self._edge_stderr = checkpoint_data(edge_stderr)
@@ -1473,7 +1518,12 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self.params_poly.setDisabled(False)
         self.params_spl.setDisabled(False)
         self.params_tab.setDisabled(False)
-        self.perform_fit(publish=not restoring, request=request)
+        if self._model_data is not None:
+            self._draw_fit(refit=True, publish=False)
+        else:
+            self.perform_fit(
+                publish=not restoring, request=request, operation=self._accepted_fit
+            )
         self._replace_last_state()
 
     @QtCore.Slot()
@@ -1577,11 +1627,20 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             return self.params_poly.values
         return self.params_spl.values
 
-    def _fit_operation(self, mode: typing.Literal["poly", "spl"]) -> GoldFitOperation:
+    def _fit_operation(
+        self,
+        mode: typing.Literal["poly", "spl"],
+        *,
+        edge: GoldFitOperation | None = None,
+    ) -> GoldFitOperation:
         # Edge centers belong to the ROI and EDC controls submitted with Go.
         # Only the polynomial or spline controls change their fitted model.
-        base = self._accepted_fit or self._edge_state_from_widgets().operation(
-            self._along_dim, self.roi_limits_ordered
+        base = (
+            edge
+            or self._accepted_fit
+            or self._edge_state_from_widgets().operation(
+                self._along_dim, self.roi_limits_ordered
+            )
         )
         if mode == "poly":
             poly = self._poly_state_from_widgets()
@@ -1618,16 +1677,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _fit_model(
         self, operation: GoldFitOperation
     ) -> "scipy.interpolate.BSpline | xr.Dataset":
-        if operation.mode == "poly":
-            return self._fit_polynomial(
-                operation.degree, operation.method, operation.scale_covar
-            )
-        return erlab.analysis.gold.spline_from_edge(
-            center=self._edge_center,
-            weights=np.asarray(1 / self._edge_stderr),
-            lam=operation.lam,
-            along=operation.along,
-        )
+        return operation.fit_model(self._edge_center, self._edge_stderr)
 
     def _model_controls_changed(self, changes: Mapping[str, typing.Any]) -> None:
         if changes.keys() <= {"Corrected", "Residuals", "Shift coords"}:
@@ -1637,11 +1687,15 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self.perform_fit()
 
     def perform_fit(
-        self, *, publish: bool = True, request: "ToolRequest | None" = None
+        self,
+        *,
+        publish: bool = True,
+        request: "ToolRequest | None" = None,
+        operation: GoldFitOperation | None = None,
     ) -> None:
         if not hasattr(self, "_edge_center"):
             return
-        operation = self._fit_operation(self._current_fit_mode())
+        operation = operation or self._fit_operation(self._current_fit_mode())
         refit = self._model_data is None or (
             publish and operation != self._accepted_fit
         )
@@ -1668,7 +1722,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             self._draw_fit(refit=True, publish=publish, request=request)
         except Exception:
             self._abort_calculation(request)
-            if request is not None and not request.refresh:
+            if request is not None:
                 self._accepted_fit, self._model_data, self._result = previous
                 if self._model_data is not None:
                     self._draw_fit(refit=True, publish=False)
@@ -1714,7 +1768,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         # Restoring saved centers only rebuilds the plot of the accepted fit.
         if publish:
             if self._source_refresh_deferred:
-                self._finish_source_refresh(request)
+                self.finalize_source_refresh()
             elif refit:
                 self._notify_data_changed(request=request)
             if shift_changed:
@@ -2047,58 +2101,37 @@ class ResolutionFitThread(QtCore.QThread):
     def cancel(self) -> None:
         self._cancel.set()
 
+    def _cancelled(self) -> bool:
+        try:
+            return self._cancel.is_set() or self.isInterruptionRequested()
+        except RuntimeError:
+            # The thread wrapper was deleted during shutdown.
+            return True
+
     @QtCore.Slot()
     def run(self) -> None:
-        t0 = time.perf_counter()
-        timed_out = False
-        cancelled = False
-
-        def _callback(*args, **kwargs) -> bool | None:
-            nonlocal timed_out, cancelled
-
-            interruption_requested = False
-            try:
-                interruption_requested = self.isInterruptionRequested()
-            except RuntimeError:
-                # The thread wrapper can be deleted during shutdown; treat as cancel.
-                interruption_requested = True
-
-            if self._cancel.is_set() or interruption_requested:
-                cancelled = True
-                return True
-
-            if self._timeout > 0 and (time.perf_counter() - t0) >= self._timeout:
-                timed_out = True
-                return True
-            return None
-
+        start = time.perf_counter()
         try:
-            result_ds = erlab.analysis.gold.quick_fit(
+            result = fit_resolution_curve(
                 self._fit_data,
-                **self._fit_params,
-                iter_cb=_callback,
+                self._fit_params,
+                start=start,
+                timeout=self._timeout,
+                cancelled=self._cancelled,
             )
-            # Materialize lazy fit outputs while this thread object is still alive.
-            result_ds = result_ds.load()
-        except Exception:
-            if timed_out:
-                self.sigTimedOut.emit(time.perf_counter() - t0)
-            elif cancelled:
-                self.sigCancelled.emit()
-            else:
-                self.sigErrored.emit(traceback.format_exc())
-            return
-
-        if cancelled:
+        except CancelledError:
             self.sigCancelled.emit()
-        elif timed_out:
-            self.sigTimedOut.emit(time.perf_counter() - t0)
+        except TimeoutError:
+            self.sigTimedOut.emit(time.perf_counter() - start)
+        except Exception:
+            self.sigErrored.emit(traceback.format_exc())
         else:
-            self.sigFinished.emit(result_ds, time.perf_counter() - t0)
+            self.sigFinished.emit(result, time.perf_counter() - start)
 
 
 class ResolutionTool(erlab.interactive.utils.ToolWindow):
     tool_name = "restool"
+    _NO_FIT = ("No fit results", "—", "—", "—", "—")
     _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ("refit_on_source_update",)
     COPY_PROVENANCE: typing.ClassVar = (
         erlab.interactive.utils.ToolScriptProvenanceDefinition(
@@ -2421,11 +2454,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         self._fit_signature_current = None
         self._fit_signature_displayed = None
         self.edc_fit.setData(x=[], y=[])
-        self.overview_label.setText("No fit results")
-        self.temp_val.setText("—")
-        self.center_val.setText("—")
-        self.res_val.setText("—")
-        self.redchi_val.setText("—")
+        self._show_fit_values(self._NO_FIT)
         self._emit_info_changed()
 
     @property
@@ -2463,6 +2492,9 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         return self._fit_thread is not None
 
     def _cancel_fit(self, *, wait: bool = False, timeout_ms: int | None = 5000) -> bool:
+        if self._input_owner is not None and self._source_refresh_deferred:
+            self.abort_source_refresh()
+            return True
         thread = self._fit_thread
         if thread is not None:
             thread.cancel()
@@ -2502,15 +2534,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
     def _calculation_report(self) -> xr.Dataset | None:
         if self._result_ds is None:
             return None
-        # Only numerical results are needed to display the fit. Loading this
-        # report never needs to deserialize a model or execute a fit.
-        report = self._result_ds.drop_vars("modelfit_results", errors="ignore").copy(
-            deep=False
-        )
-        report.modelfit_best_fit.attrs["fit_settings"] = self._result_settings
-        return report.rename(
-            {name: f"__resolution_{name}" for name in (*report.data_vars, *report.dims)}
-        )
+        return resolution_report(self._result_ds, self._result_settings)
 
     def _restore_persistence_payload(self, ds: xr.Dataset) -> None:
         prefix = "__resolution_"
@@ -2542,33 +2566,77 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
             raise ValueError("Cannot register the tool while a fit is running")
         self._data = inputs["data"]
 
+    def _show_graph_progress(self, active: bool) -> None:
+        self.go_btn.setDisabled(active)
+
+    def _install_scan(
+        self,
+        scan: xr.DataArray,
+        state: "ResolutionTool.StateModel",
+        result: xr.Dataset | None = None,
+        settings: str | None = None,
+    ) -> None:
+        with self._history_suppressed(), QtCore.QSignalBlocker(self):
+            self._configure_data(scan)
+            self._clear_fit_outputs()
+            self.tool_status = state
+            self._update_edc()
+            self._result_ds = result
+            self._result_settings = settings
+            self._restore_fit_curve()
+        self._reset_history_stack()
+
+    @classmethod
+    def _refitted_status(cls, status, result):
+        values = (
+            cls._NO_FIT
+            if result is None
+            else cls._fit_values(result.fit, status.use_mev)
+        )
+        return status.model_copy(update={"results": values})
+
+    @classmethod
+    def _updated_calculation_attrs(cls, attrs, calculation) -> None:
+        super()._updated_calculation_attrs(attrs, calculation)
+        status = cls.StateModel.model_validate_json(attrs["tool_state"])
+        attrs["tool_state"] = cls._tool_state_json(
+            cls._refitted_status(status, calculation.result),
+            set(cls._GRAPH_STATE_FIELDS),
+        )
+
+    def _install_graph_calculation(self, calculation, data, undo) -> None:
+        del data
+        status = self.tool_status
+        undo.callback(
+            self._install_scan,
+            self._data,
+            status,
+            self._result_ds,
+            self._result_settings,
+        )
+        result = calculation.result
+        self._install_scan(
+            calculation.inputs["data"],
+            self._refitted_status(status, result),
+            None if result is None else result.fit,
+            None
+            if result is None
+            else calculation.report["__resolution_modelfit_best_fit"].attrs[
+                "fit_settings"
+            ],
+        )
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         status = self.tool_status
         refit = self._result_ds is not None and status.refit_on_source_update
-
-        def install(scan: xr.DataArray, state: ResolutionTool.StateModel) -> None:
-            with self._history_suppressed():
-                self._configure_data(scan)
-                self._clear_fit_outputs()
-                self.tool_status = state
-                self._update_edc()
-            self._reset_history_stack()
-
         if self._source_refreshing:
             data, result, settings = self._data, self._result_ds, self._result_settings
-
-            def restore() -> None:
-                install(data, status)
-                self._result_ds = result
-                self._result_settings = settings
-                self._restore_fit_curve()
-
-            self._retain_before_input_change(status, restore)
-        install(
+            self._retain_before_input_change(
+                status, lambda: self._install_scan(data, status, result, settings)
+            )
+        self._install_scan(
             inputs["data"],
-            status.model_copy(
-                update={"results": ("No fit results", "—", "—", "—", "—")}
-            ),
+            status.model_copy(update={"results": self._NO_FIT}),
         )
         self._notify_data_changed()
         if refit:
@@ -2644,20 +2712,13 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         )
         self._emit_info_changed()
 
-    def _current_fit_signature(self) -> tuple[typing.Any, ...]:
-        params = self.fit_params
-        return (
+    def _current_fit_signature(self) -> ResolutionFit:
+        return ResolutionFit(
             self.y_range,
-            params["eV_range"],
-            params["method"],
-            params["temp"],
-            params["resolution"],
-            params["center"],
-            params["fix_temp"],
-            params["fix_center"],
-            params["fix_resolution"],
-            params["bkg_slope"],
-            self.nfev_spin.value(),
+            **self.fit_params,
+            max_nfev=self.nfev_spin.value(),
+            timeout=self.timeout_spin.value(),
+            options=ExecutionSettings.capture().as_dict(),
         )
 
     def _invalidate_displayed_fit_if_stale(self) -> tuple[typing.Any, ...]:
@@ -2819,7 +2880,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
         ):
             return
         with self._history_suppressed(), self._install_calculation(request) as undo:
-            if request is not None and not request.refresh:
+            if request is not None:
                 previous = self._result_ds, self._result_settings
                 values = self.tool_status.results
 
@@ -2834,52 +2895,52 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
             self._result_settings = json.dumps(fit_signature)
             self._result_ds = result_ds
             self._fit_signature_displayed = fit_signature
-            self._show_fit_result(result_ds, fit_time)
+            self.edc_fit.setData(
+                x=result_ds["eV"].values, y=result_ds.modelfit_best_fit.values
+            )
+            self._show_fit_values(
+                self._fit_values(result_ds, self.mev_check.isChecked(), fit_time)
+            )
         self._replace_last_state()
 
-    def _show_fit_result(self, result_ds: xr.Dataset, fit_time: float) -> None:
-        # Update plot
-        self.edc_fit.setData(
-            x=result_ds["eV"].values, y=result_ds.modelfit_best_fit.values
-        )
-
-        # Update overview
-        modelresult = result_ds.modelfit_results.item()
-        if not modelresult.success:
-            self._fit_failed(
-                f"Fit failed in {fit_time:.2f} s (nfev = {modelresult.nfev})"
+    @staticmethod
+    def _fit_values(
+        result_ds: xr.Dataset,
+        use_mev: bool,
+        fit_time: float = 0.0,
+    ) -> tuple[str, str, str, str, str]:
+        model = result_ds.modelfit_results.item()
+        if model.success:
+            overview = (
+                '<span style="font-weight:600; color:#32cd32;">'
+                f"Fit converged (nfev = {model.nfev})</span>"
             )
         else:
-            self.overview_label.setText(
-                '<span style="font-weight:600; color:#32cd32;">'
-                f"Fit converged (nfev = {modelresult.nfev})"
-                "</span>"
+            overview = (
+                '<span style="font-weight:600; color:#ff5555;">'
+                f"Fit failed in {fit_time:.2f} s (nfev = {model.nfev})</span>"
             )
 
-        def _get_param_text(param: str) -> str:
-            """Get the string representation of a parameter value."""
-            factor = 1e3 if (param != "temp" and self.mev_check.isChecked()) else 1
-            unit: str = (
-                "K"
-                if param == "temp"
-                else ("meV" if self.mev_check.isChecked() else "eV")
-            )
-            if hasattr(modelresult, "uvars") and modelresult.uvars is not None:
-                return f"{modelresult.uvars[param] * factor:P} {unit}"
-            return f"{modelresult.params[param].value * factor:.4f} {unit}"
+        def parameter(name: str) -> str:
+            factor = 1e3 if name != "temp" and use_mev else 1
+            unit = "K" if name == "temp" else ("meV" if use_mev else "eV")
+            if getattr(model, "uvars", None) is not None:
+                return f"{model.uvars[name] * factor:P} {unit}"
+            return f"{model.params[name].value * factor:.4f} {unit}"
 
-        for param, textedit in zip(
-            ("temp", "center", "resolution"),
-            (self.temp_val, self.center_val, self.res_val),
-            strict=True,
-        ):
-            textedit.setText(_get_param_text(param))
-        redchi: float | None = modelresult.redchi
-        self.redchi_val.setText(f"{redchi:.4f}" if redchi is not None else "—")
+        return (
+            overview,
+            parameter("temp"),
+            parameter("center"),
+            parameter("resolution"),
+            f"{model.redchi:.4f}" if model.redchi is not None else "—",
+        )
 
     @QtCore.Slot()
     def do_fit(self) -> bool:
         """Perform a fit on the averaged EDC and update results."""
+        if self._input_owner is not None and self._source_refresh_deferred:
+            return False
         self._invalidate_displayed_fit_if_stale()
         if self._fit_running():
             self._fit_queued = True

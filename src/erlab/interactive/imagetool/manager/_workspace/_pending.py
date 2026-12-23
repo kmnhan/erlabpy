@@ -1143,13 +1143,15 @@ class _PendingWorkspacePayloads:
         workspace_path, payload_path = pending
         reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] = {}
         try:
-            ds = self._loader._read_workspace_tool_payload_dataset(
-                workspace_path, payload_path
-            )
-            pending_attrs = node.pending_workspace_payload_attrs
-            if pending_attrs is not None:
-                ds = ds.copy(deep=False)
-                ds.attrs = dict(pending_attrs)
+            ds = self._controller.saving.pending_calculation_dataset(node)
+            if ds is None:
+                ds = self._loader._read_workspace_tool_payload_dataset(
+                    workspace_path, payload_path
+                )
+                pending_attrs = node.pending_workspace_payload_attrs
+                if pending_attrs is not None:
+                    ds = ds.copy(deep=False)
+                    ds.attrs = dict(pending_attrs)
             ds = self._loader._workspace_tool_dataset_with_canonical_inputs(
                 ds,
                 parent_target=node.parent_uid,

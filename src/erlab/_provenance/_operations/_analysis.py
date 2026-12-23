@@ -1635,6 +1635,38 @@ class GoldFitOperation(CallOperation):
             "method": self.method,
         }
 
+    def fit_edge(
+        self, data: xr.DataArray, *, parallel_obj=None
+    ) -> tuple[xr.DataArray, xr.DataArray]:
+        """Return fitted centers and standard errors for the recorded region."""
+        return typing.cast(
+            "tuple[xr.DataArray, xr.DataArray]",
+            erlab.analysis.gold.edge(
+                gold=data,
+                parallel_obj=parallel_obj,
+                progress=False,
+                **self.edge_kwargs(),
+            ),
+        )
+
+    def fit_model(self, center: xr.DataArray, stderr: xr.DataArray):
+        """Fit the edge model to the measured centers."""
+        if self.mode == "poly":
+            return erlab.analysis.gold.poly_from_edge(
+                center=center,
+                weights=1 / stderr,
+                degree=self.degree,
+                method=self.method,
+                scale_covar=self.scale_covar,
+                along=self.along,
+            )
+        return erlab.analysis.gold.spline_from_edge(
+            center=center,
+            weights=np.asarray(1 / stderr),
+            lam=self.lam,
+            along=self.along,
+        )
+
     def edge_kwargs(self) -> dict[str, typing.Any]:
         """Return the EDC fit options for the background worker."""
         return {

@@ -5439,11 +5439,11 @@ def test_tool_window_source_refresh_guards(qtbot, monkeypatch) -> None:
     tool._source_refreshing = True
     tool._rerun_source_refresh()
     tool._source_refreshing = False
-    tool._source_refresh_deferred = True
+    tool._standalone_refresh_deferred = True
     tool._rerun_source_refresh()
     assert update_calls == []
 
-    tool._source_refresh_deferred = False
+    tool._standalone_refresh_deferred = False
     tool._source_auto_update = False
     tool._rerun_source_refresh()
     assert update_calls == []

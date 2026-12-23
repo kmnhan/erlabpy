@@ -1708,6 +1708,16 @@ class MomentumAccessor(ERLabDataArrayAccessor):
         )
 
         source = self._jacobian_corrected_data() if jacobian else self._obj
+        # Interpolation needs the complete grid for one cut. Keep independent
+        # scans in their original chunks so they can run in parallel.
+        if source.chunks is not None:
+            split = {
+                dim: -1
+                for dim in input_dims
+                if len(source.chunks[source.get_axis_num(dim)]) > 1
+            }
+            if split:
+                source = source.chunk(split)
         out = xr.apply_ufunc(
             _wrap_interpn,
             source.assign_coords(eV=self._binding_energy),

@@ -495,6 +495,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
                 self._data, self.data_has_nan, preprocess=self._preprocess_changed
             )
             if request is not None:
+                undo.callback(self._undo_history_reset())
                 undo.callback(self._undo_preview_installation())
             self._show_preview(preview, preprocess=self._preprocess_changed)
 
@@ -605,8 +606,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             )
             for image, plot in zip(self.images, self.plots, strict=True)
         ]
-        history = self._prev_states.copy(), self._next_states.copy()
-        pending = self._history_write_pending
 
         def restore() -> None:
             self._data = previous.data
@@ -619,11 +618,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self._result_operations = previous.operations
             self._preprocess_changed = changed
             self._deferred_restore_work = deferred
-            self._prev_states, self._next_states = history
-            self._history_write_pending = pending
-            if pending:
-                self._history_write_timer.start()
-            self._update_history_actions()
             for index, (array, levels, rect, auto) in enumerate(images):
                 image = self.images[index]
                 if array is None:

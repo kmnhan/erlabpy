@@ -41,7 +41,6 @@ from erlab._provenance._graph import (
     BatchCalculationError,
     CapturedCheckpoint,
     CheckpointStep,
-    EvaluatedPreview,
     notify_after_commit,
     recorded_group,
     tool_operands,
@@ -56,10 +55,7 @@ from erlab._provenance._operations import (
 )
 from erlab._provenance._records import Binding, PendingRecipe, ToolInput
 from erlab._provenance._settings import ExecutionSettings
-from erlab._provenance._trust import (
-    provenance_operation_requires_code_trust,
-    selection_code_trust_entries,
-)
+from erlab._provenance._trust import provenance_operation_requires_code_trust
 from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabel,
     _InputLabels,
@@ -174,13 +170,21 @@ def batch_target(label: str | None) -> Iterator[None]:
         raise ValueError(f"Target: {label}\n{exc}") from exc
 
 
-class _ManagedOperations:
+class _ManagedOperations(QtCore.QObject):
+    _completed = QtCore.Signal(object)
+
     def __init__(
         self,
         manager: ImageToolManager,
         revisions: _ProvenanceRevisionStore | None = None,
     ) -> None:
+        super().__init__()
+        self._completed.connect(
+            self._finish_work, QtCore.Qt.ConnectionType.QueuedConnection
+        )
         self.manager = manager
+        self._pool = QtCore.QThreadPool(self)
+        self._pool.setStackSize(erlab.interactive.utils._python_thread_stack_size())
         self.revisions = (
             revisions if revisions is not None else _ProvenanceRevisionStore()
         )
@@ -191,8 +195,13 @@ class _ManagedOperations:
             release_checkpoint=self.revisions.release_checkpoint,
             checkpoint_inputs=self.revisions.checkpoint_inputs,
             schedule_auto=self._schedule_auto,
-            run_tool=self._run_tool,
-            authorize_selection=self._authorize_selection,
+            schedule_tool=self._schedule_tool,
+            update_failed=self._update_failed,
+            authorize=lambda entries: (
+                self.manager._workspace_controller.issue_code_execution_capability(
+                    entries, focus_on_block=True
+                )
+            ),
             extension_executor=lambda op, data: (
                 self.manager._extensions.execution.run_operation(op, data)
             ),
@@ -428,6 +437,8 @@ class _ManagedOperations:
                 if auto:
                     self.graph.set_auto(node.uid, enabled=True)
         tool._use_graph_inputs(restored=restored)
+        if self.graph.pending_request(node.uid) is not None:
+            tool._show_graph_progress(True)
 
     @staticmethod
     def _declared_operand(
@@ -477,6 +488,13 @@ class _ManagedOperations:
             ):
                 return EarlierStep(key, PendingRecipe(load))
         return Pin(key)
+
+    def displayed_operand(self, node: _ManagedWindowNode) -> xr.DataArray:
+        """Open a full scan from the same checkpoint used for input validation."""
+        self.observe(node)
+        return protected_data(
+            self.graph.checkpoint_snapshot(self.graph.current_revision(node.uid))
+        )
 
     def prepare_tool_inputs(
         self,
@@ -543,9 +561,9 @@ class _ManagedOperations:
             tracked.append(operand)
             if input_nodes is not None:
                 raw = (
-                    self.revisions._captured_data(key)
-                    if self.revisions.has_data(key)
-                    else None
+                    None
+                    if self.graph.has_revision(key)
+                    else self.revisions._captured_data(key)
                 )
                 resolved[name] = self.graph.read_operand(operand, raw)
         if any(data.dims != arrays[name].dims for name, data in resolved.items()):
@@ -852,37 +870,48 @@ class _ManagedOperations:
             stale |= self.manager.dependency_status_for_uid(uid) == "changed"
         self.graph.set_checkpoint_stale(uid, stale=stale)
 
-    def _authorize_selection(
-        self, operations: tuple[ToolProvenanceOperation, ...]
-    ) -> object | None:
-        """Check only the executable content of the selected operations."""
-        entries = selection_code_trust_entries(
-            operations, location_prefix="workspace/provenance"
-        )
-        if not entries:
-            return None
-        capability = self.manager._workspace_controller.issue_code_execution_capability(
-            entries, focus_on_block=True
-        )
-        if capability is None:
-            raise CancelledError("The selection requires approval")
-        return capability
-
-    def _run_tool(self, request: ToolRequest) -> bool:
-        """Start an editor job on the revisions selected by the graph."""
+    def _schedule_tool(
+        self, request: ToolRequest, calculate: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Run graph work away from the GUI and return a progress cleanup callback."""
         node = self.manager._node_for_target(request.entry_id)
-        if not node.materialize_pending_workspace_payload() or node.tool_window is None:
-            raise ValueError("The calculation is no longer available")
-        tool = node.tool_window
-        tool._flush_restore_work()
-        with node._suspend_descendant_propagation():
-            done = tool._apply_inputs(
-                request,
-                publication_context=self.manager._workspace_controller.local_provenance_change,
+        signal = self._completed
+
+        def progress(active: bool) -> None:
+            # A saved editor may first open while the calculation is running.
+            tool = node.tool_window
+            if tool is not None and erlab.interactive.utils.qt_is_valid(tool):
+                tool._show_graph_progress(active)
+
+        def run() -> None:
+            calculate()
+            signal.emit(request)
+
+        progress(True)
+        try:
+            self._pool.start(run)
+        except Exception:
+            progress(False)
+            raise
+        return functools.partial(progress, False)
+
+    @QtCore.Slot(object)
+    def _finish_work(self, request: ToolRequest) -> None:
+        if (
+            self.manager._operations is not self
+            or not erlab.interactive.utils.qt_is_valid(self.manager)
+        ):
+            self.graph.abort_tool(request, resume_pending=False)
+            return
+        self.graph.finish_worker(request)
+
+    def _update_failed(self, exc: Exception) -> None:
+        if not isinstance(exc, _TrustedProvenanceReplayCancelled):
+            erlab.interactive.utils.MessageDialog.critical(
+                self.manager,
+                "Could not update the ImageTool",
+                f"{str(exc).rstrip('.')}. Check the recorded inputs, then try again.",
             )
-        if not done and not tool._source_refresh_deferred:
-            raise CancelledError("The calculation was cancelled")
-        return done
 
     def _plan_checkpoint(
         self, uid: str, reload: bool, resources: ExitStack | None
@@ -1016,12 +1045,10 @@ class _ManagedOperations:
         return spec.with_replay_inputs(pinned)
 
     def _install_preview(
-        self, node: _ManagedWindowNode, preview: EvaluatedPreview, undo: ExitStack
+        self, node: _ManagedWindowNode, update: EvaluatedEntry, undo: ExitStack
     ) -> None:
         """Install the graph's result while public editor notifications are blocked."""
         tool = node.tool_window
-        if tool is None:
-            raise ValueError("Cannot install a preview without an editor")
         snapshot = node.snapshot_token
         raw = node.snapshot_token_for_role("source")
         bindings = node.snapshot_revision_bindings()
@@ -1033,8 +1060,33 @@ class _ManagedOperations:
 
         undo.callback(restore)
         with node._suspend_descendant_propagation():
-            tool._install_graph_preview(preview, undo)
+            if tool is not None:
+                undo.callback(tool._undo_history_reset())
+                if update.calculation is not None:
+                    tool._install_graph_calculation(
+                        update.calculation, update.data, undo
+                    )
+                elif update.preview is not None:
+                    tool._install_graph_preview(update.preview, undo)
+            elif update.calculation is not None:
+                self._stage_pending_calculation(node, update.calculation, undo)
             node._stage_snapshot_token()
+
+    @staticmethod
+    def _stage_pending_calculation(node, calculation, undo: ExitStack) -> None:
+        from erlab.interactive import _saved_tools
+
+        prior = node.pending_workspace_payload_attrs
+        if prior is None:
+            raise ValueError("Missing tool window settings")
+        attrs = dict(prior)
+        cls = typing.cast(
+            "type[erlab.interactive.utils.ToolWindow]",
+            _saved_tools.resolve_saved_tool_class(attrs["tool_cls_qualname"]),
+        )
+        cls._updated_calculation_attrs(attrs, calculation)
+        undo.callback(node.update_pending_workspace_payload_attrs, prior)
+        node.update_pending_workspace_payload_attrs(attrs)
 
     def _retain_host_revision(self, revision: str, uid: str | None) -> None:
         """Keep the host projection until the graph and its current row release it."""
@@ -1723,10 +1775,11 @@ class _ManagedOperations:
             for key in published:
                 self.graph.on_release(key, self.revisions.release_graph_result)
             for node in previews:
+                notify_after_commit(self.manager._mark_node_data_dirty, node.uid)
+            for node in previews:
                 tool = node.tool_window
                 if tool is None:
                     continue
-                notify_after_commit(self.manager._mark_node_data_dirty, node.uid)
                 notify_after_commit(
                     node._schedule_snapshot_token_refresh, defer_refresh=True
                 )
@@ -1764,14 +1817,17 @@ class _ManagedOperations:
                 if update.display is not None:
                     track_revision(update.display.revision.revision_id)
                 if node is not None:
-                    if update.preview is not None:
+                    if update.preview is not None or update.calculation is not None:
                         if (
-                            not node.materialize_pending_workspace_payload()
-                            or node.tool_window is None
+                            node.tool_window is None
+                            and node.pending_workspace_tool_payload is None
                         ):
                             raise ValueError("The calculation is no longer available")
                         previews.append(node)
-                        blockers.enter_context(QtCore.QSignalBlocker(node.tool_window))
+                        if node.tool_window is not None:
+                            blockers.enter_context(
+                                QtCore.QSignalBlocker(node.tool_window)
+                            )
                     elif node.is_imagetool:
                         if node.imagetool is None:
                             self.manager.get_imagetool(uid)
@@ -1906,8 +1962,12 @@ class _ManagedOperations:
             )
         alias, labels = self._presentation(update.revision, name, earlier, update)
         checkpoint = self._pending_checkpoints.get(update.revision.revision_id)
-        if update.preview is not None and node is not None:
-            self._install_preview(node, update.preview, rollback)
+        if (
+            update.preview is not None or update.calculation is not None
+        ) and node is not None:
+            self._install_preview(node, update, rollback)
+            if update.revision.revision_id in self.revisions:
+                return
             self.revisions.adopt_result(
                 update.revision.revision_id,
                 update.data,
@@ -2194,11 +2254,7 @@ class _ManagedOperations:
         except (CancelledError, _TrustedProvenanceReplayCancelled):
             return False
         except Exception as exc:
-            erlab.interactive.utils.MessageDialog.critical(
-                self.manager,
-                "Could not update the ImageTool",
-                f"{exc}. Check the recorded inputs, then try again.",
-            )
+            self._update_failed(exc)
             return False
         self.manager._schedule_selected_details_refresh(changed_uid=uid)
         return True

@@ -260,12 +260,7 @@ def test_goldtool_adaptive_toggle_is_persisted_and_forwarded(
 
     monkeypatch.setattr(erlab.analysis.gold, "edge", capture_edge)
     typing.cast("QtWidgets.QSpinBox", win.params_edge.widgets["# CPU"]).setValue(1)
-    task = EdgeFitTask(
-        win._data,
-        win._along_dim,
-        *win.roi_limits_ordered,
-        dict(win.params_edge.values),
-    )
+    task = win._edge_fit_task()
     task.run()
 
     assert edge_kwargs["adaptive"] is True
@@ -844,9 +839,7 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(
     assert win._graph_preview() is None
     win.params_edge.widgets["T (K)"].setValue(42)
     with xr.set_options(keep_attrs=True):
-        task = EdgeFitTask(
-            win._data, win._along_dim, *win.roi_limits_ordered, win.params_edge.values
-        )
+        task = win._edge_fit_task()
     win._fit_task = task
     win.params_edge.widgets["T (K)"].setValue(85)
     win.params_roi.modify_roi(x0=-8.0, x1=8.0, y0=-0.2, y1=0.1)
@@ -1234,7 +1227,7 @@ def test_goldtool_abort_fit_task_ignores_late_worker_signals(
 
     for method in ("iterated", "post_fit", "_handle_fit_failed"):
         monkeypatch.setattr(win, method, unexpected)
-    win._source_refresh_deferred = True
+    win._standalone_refresh_deferred = True
 
     win._abort_fit_task()
     task.signals.sigIterated.emit(1)
@@ -1247,33 +1240,25 @@ def test_goldtool_abort_fit_task_ignores_late_worker_signals(
     assert win.result is None
     assert not win._source_refresh_deferred
 
-    win._source_refresh_deferred = True
+    win._standalone_refresh_deferred = True
     win._abort_fit_task()
     assert not win._source_refresh_deferred
 
 
-def test_edge_fit_task_aborted_before_run_skips_fit(gold, monkeypatch) -> None:
-    task = EdgeFitTask(
+def _edge_fit_task(gold):
+    return EdgeFitTask(
         gold,
-        "alpha",
-        float(gold.alpha.min()),
-        float(gold.eV.min()),
-        float(gold.alpha.max()),
-        float(gold.eV.max()),
-        {
-            "# CPU": 1,
-            "Bin x": 1,
-            "Bin y": 1,
-            "T (K)": 30.0,
-            "Fix T": False,
-            "Linear": True,
-            "Resolution": 0.01,
-            "Step edge": True,
-            "Adaptive": False,
-            "Method": "leastsq",
-            "Scale cov": True,
-        },
+        GoldFitOperation(
+            mode="poly",
+            angle_range=(float(gold.alpha.min()), float(gold.alpha.max())),
+            eV_range=(float(gold.eV.min()), float(gold.eV.max())),
+        ),
+        num_cpu=1,
     )
+
+
+def test_edge_fit_task_aborted_before_run_skips_fit(gold, monkeypatch) -> None:
+    task = _edge_fit_task(gold)
     events: list[str] = []
     task.signals.sigIterated.connect(lambda _n: events.append("iterated"))
     task.signals.sigFinished.connect(lambda _center, _stderr: events.append("finished"))
@@ -1291,27 +1276,7 @@ def test_edge_fit_task_aborted_before_run_skips_fit(gold, monkeypatch) -> None:
 
 
 def test_edge_fit_task_aborted_after_progress_skips_fit(gold, monkeypatch) -> None:
-    task = EdgeFitTask(
-        gold,
-        "alpha",
-        float(gold.alpha.min()),
-        float(gold.eV.min()),
-        float(gold.alpha.max()),
-        float(gold.eV.max()),
-        {
-            "# CPU": 1,
-            "Bin x": 1,
-            "Bin y": 1,
-            "T (K)": 30.0,
-            "Fix T": False,
-            "Linear": True,
-            "Resolution": 0.01,
-            "Step edge": True,
-            "Adaptive": False,
-            "Method": "leastsq",
-            "Scale cov": True,
-        },
-    )
+    task = _edge_fit_task(gold)
     events: list[str] = []
 
     def abort_after_progress(_n: int) -> None:
@@ -1335,27 +1300,7 @@ def test_edge_fit_task_aborted_after_progress_skips_fit(gold, monkeypatch) -> No
 def test_edge_fit_task_aborted_during_parallel_setup_skips_fit(
     gold, monkeypatch
 ) -> None:
-    task = EdgeFitTask(
-        gold,
-        "alpha",
-        float(gold.alpha.min()),
-        float(gold.eV.min()),
-        float(gold.alpha.max()),
-        float(gold.eV.max()),
-        {
-            "# CPU": 1,
-            "Bin x": 1,
-            "Bin y": 1,
-            "T (K)": 30.0,
-            "Fix T": False,
-            "Linear": True,
-            "Resolution": 0.01,
-            "Step edge": True,
-            "Adaptive": False,
-            "Method": "leastsq",
-            "Scale cov": True,
-        },
-    )
+    task = _edge_fit_task(gold)
     events: list[str] = []
     task.signals.sigIterated.connect(lambda _n: events.append("iterated"))
     task.signals.sigFinished.connect(lambda _center, _stderr: events.append("finished"))
@@ -1384,27 +1329,7 @@ def test_edge_fit_task_aborted_during_parallel_setup_skips_fit(
 def test_edge_fit_task_aborted_after_fit_skips_finished_signal(
     gold, monkeypatch
 ) -> None:
-    task = EdgeFitTask(
-        gold,
-        "alpha",
-        float(gold.alpha.min()),
-        float(gold.eV.min()),
-        float(gold.alpha.max()),
-        float(gold.eV.max()),
-        {
-            "# CPU": 1,
-            "Bin x": 1,
-            "Bin y": 1,
-            "T (K)": 30.0,
-            "Fix T": False,
-            "Linear": True,
-            "Resolution": 0.01,
-            "Step edge": True,
-            "Adaptive": False,
-            "Method": "leastsq",
-            "Scale cov": True,
-        },
-    )
+    task = _edge_fit_task(gold)
     events: list[str] = []
     task.signals.sigIterated.connect(lambda _n: events.append("iterated"))
     task.signals.sigFinished.connect(lambda _center, _stderr: events.append("finished"))
@@ -1427,12 +1352,7 @@ def test_edge_fit_task_aborted_after_fit_skips_finished_signal(
 def test_goldtool_late_task_results_do_not_update_while_closing(qtbot, gold) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
-    task = EdgeFitTask(
-        win._data,
-        win._along_dim,
-        *win.roi_limits_ordered,
-        dict(win.params_edge.values),
-    )
+    task = win._edge_fit_task()
     win._fit_task = task
     win._fit_closing = True
 
@@ -1538,12 +1458,7 @@ def test_goldtool_perform_edge_fit_skips_empty_selection(
 def test_goldtool_post_fit_accepts_current_task(qtbot, gold) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
-    task = EdgeFitTask(
-        win._data,
-        win._along_dim,
-        *win.roi_limits_ordered,
-        dict(win.params_edge.values),
-    )
+    task = win._edge_fit_task()
     win._fit_task = task
 
     results = []
@@ -1574,18 +1489,8 @@ def test_goldtool_handle_fit_failed_ignores_stale_and_closing_tasks(
 ) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
-    current_task = EdgeFitTask(
-        win._data,
-        win._along_dim,
-        *win.roi_limits_ordered,
-        dict(win.params_edge.values),
-    )
-    stale_task = EdgeFitTask(
-        win._data,
-        win._along_dim,
-        *win.roi_limits_ordered,
-        dict(win.params_edge.values),
-    )
+    current_task = win._edge_fit_task()
+    stale_task = win._edge_fit_task()
     win._fit_task = current_task
 
     critical_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
@@ -1607,7 +1512,7 @@ def test_goldtool_handle_fit_failed_ignores_stale_and_closing_tasks(
     assert critical_calls == []
 
     win._fit_closing = False
-    win._source_refresh_deferred = True
+    win._standalone_refresh_deferred = True
     win._handle_fit_failed("current failure", task=current_task)
 
     assert win._fit_task is None
@@ -2639,12 +2544,12 @@ def test_restool_stale_fit_terminal_aborts_deferred_source_refresh(
     thread = _FinishedResolutionThread()
     win._fit_thread = thread  # type: ignore[assignment]
     win._fit_signature_current = ("current",)
-    win._source_refresh_deferred = True
+    win._standalone_refresh_deferred = True
     aborted: list[bool] = []
 
     def _abort_source_refresh(**_kwargs) -> None:
         aborted.append(True)
-        win._source_refresh_deferred = False
+        win._standalone_refresh_deferred = False
 
     monkeypatch.setattr(win, "abort_source_refresh", _abort_source_refresh)
     actions = {
@@ -2675,12 +2580,12 @@ def test_restool_fit_action_exception_aborts_deferred_source_refresh(
     win._fit_signature_displayed = ("stale",)
     win._result_ds = xr.Dataset()
     win.live_check.setChecked(True)
-    win._source_refresh_deferred = True
+    win._standalone_refresh_deferred = True
     aborted: list[bool] = []
 
     def _abort_source_refresh(**_kwargs) -> None:
         aborted.append(True)
-        win._source_refresh_deferred = False
+        win._standalone_refresh_deferred = False
 
     def _raise() -> None:
         raise RuntimeError("broken fit result")
@@ -2710,13 +2615,13 @@ def test_restool_deferred_source_refresh_follows_queued_restart(
     thread = _FinishedResolutionThread()
     win._fit_thread = thread  # type: ignore[assignment]
     win._fit_queued = True
-    win._source_refresh_deferred = True
+    win._standalone_refresh_deferred = True
     aborted: list[bool] = []
     starts: list[bool] = []
 
     def _abort_source_refresh(**_kwargs) -> None:
         aborted.append(True)
-        win._source_refresh_deferred = False
+        win._standalone_refresh_deferred = False
 
     def _start_fit_worker() -> bool:
         starts.append(True)

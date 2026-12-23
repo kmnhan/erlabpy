@@ -3936,16 +3936,16 @@ def test_fit2d_concat_strategy_depends_on_recorded_ranges(
     concat_options: list[tuple[str, str]] = []
     reorder_calls = 0
     original_concat = xr.concat
-    original_restore_order = win._restore_fit_coord_order
+    original_restore_order = fit2d_module.recorded_fit._restore_fit_coord_order
 
     def tracked_concat(*args, **kwargs):
         concat_options.append((kwargs["coords"], kwargs["join"]))
         return original_concat(*args, **kwargs)
 
-    def tracked_restore_order(result_ds):
+    def tracked_restore_order(data, coordinate, result_ds):
         nonlocal reorder_calls
         reorder_calls += 1
-        return original_restore_order(result_ds)
+        return original_restore_order(data, coordinate, result_ds)
 
     @contextlib.contextmanager
     def wait_stub(_parent, _message):
@@ -3953,7 +3953,9 @@ def test_fit2d_concat_strategy_depends_on_recorded_ranges(
 
     saved: list[xr.Dataset] = []
     monkeypatch.setattr(fit2d_module.xr, "concat", tracked_concat)
-    monkeypatch.setattr(win, "_restore_fit_coord_order", tracked_restore_order)
+    monkeypatch.setattr(
+        fit2d_module.recorded_fit, "_restore_fit_coord_order", tracked_restore_order
+    )
     monkeypatch.setattr(erlab.interactive.utils, "wait_dialog", wait_stub)
     monkeypatch.setattr(
         erlab.interactive.utils,
@@ -5922,7 +5924,10 @@ class _FakeFigureManager:
         figure_return: str | None = "figure",
         weighted_ftool_return: str | None = "weighted_ftool",
     ) -> None:
+        from erlab._provenance import ProvenanceGraph
+
         self.uid = "ftool"
+        self.graph = ProvenanceGraph()
         self.manager = self
         self._figure_workflows = self
         self._tool_graph = self

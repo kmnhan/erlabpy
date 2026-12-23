@@ -352,6 +352,20 @@ class ModelFitOperation(_FitOperation):
             raise ValueError("Weighted model fits require a bound uncertainty input")
         return super().apply_with_inputs(data, inputs, authorization=authorization)
 
+    def row_parameters(self, index: int, size: int) -> dict[str, typing.Any]:
+        """Select the same starting values, bounds and constraints as the batch."""
+
+        def select(value):
+            if isinstance(value, dict):
+                return {key: select(item) for key, item in value.items()}
+            if isinstance(value, tuple):
+                if len(value) != size:
+                    raise ValueError("The parameter count does not match the fit rows")
+                return value[index]
+            return value
+
+        return {name: select(spec.argument()) for name, spec in self.parameters.items()}
+
     def _model_call(self) -> Call:
         return Call.function(
             getattr(erlab.analysis.fit.models, self.model),

@@ -4681,11 +4681,18 @@ class ImageSlicerArea(QtWidgets.QWidget):
         )
         manager = self._manager_instance if self._in_manager else None
 
+        target = None if manager is None else manager.target_from_slicer_area(self)
+        scan = (
+            manager._operations.displayed_operand(manager._node_for_target(target))
+            if manager is not None and target is not None
+            else self.displayed_data
+        )
         tool = erlab.interactive.ktool(
-            self.displayed_data,
+            scan,
             cmap=cmap,
             gamma=gamma,
-            data_name=self.watched_data_name,
+            # There is no caller variable to infer from a menu action.
+            data_name=self.watched_data_name or "data",
             initial_normal_emission=initial_normal_emission,
             initial_delta=initial_delta,
             _initial_delta_from_guideline=initial_delta is not None,

@@ -662,6 +662,12 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         self._data = inputs["data"]
         self.__dict__.pop("_data_averaged", None)
 
+    def _install_graph_calculation(self, calculation, data, undo) -> None:
+        status = self.tool_status
+        undo.callback(self._install_scan, self._data, status, self._result)
+        self._install_scan(calculation.inputs["data"], status, None)
+        self._reset_history_stack()
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         status = self.tool_status
         if self._source_refreshing:

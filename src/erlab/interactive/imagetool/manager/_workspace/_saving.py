@@ -691,6 +691,35 @@ class _WorkspaceSaver:
             ds.attrs["manager_node_source_auto_update"] = bool(node.source_auto_update)
         return ds
 
+    def pending_calculation_dataset(
+        self, node: _ManagedWindowNode
+    ) -> xr.Dataset | None:
+        """Use the current graph report and references for an unopened tool."""
+        graph = self._manager._operations.graph
+        if (
+            node.pending_workspace_tool_payload is None
+            or node.uid not in self._manager._workspace_state.dirty_data
+            or not graph.owns_inputs(node.uid)
+        ):
+            return None
+        attrs = self._pending_workspace_tool_attrs(node)
+        tool = erlab.interactive.utils.ToolWindow
+        references = tool._saved_tool_data_references_from_metadata(attrs)
+        if not references or any(
+            ref["kind"] not in {"graph_input", "graph_result"}
+            for ref in references.values()
+        ):
+            return None
+        ds = xr.Dataset(
+            {
+                name: erlab.interactive.utils._tool_data_placeholder()
+                for name in references
+            },
+            attrs=attrs,
+        )
+        report = graph.tool_report(node.uid)
+        return ds if report is None else ds.assign(report.data_vars)
+
     def _serialize_workspace_node(
         self,
         constructor: dict[str, xr.Dataset],
@@ -720,6 +749,8 @@ class _WorkspaceSaver:
                 node,
                 kind="imagetool",
             )
+        elif (pending_ds := self.pending_calculation_dataset(node)) is not None:
+            constructor[f"{path}/tool"] = pending_ds
         else:
             if (
                 node.pending_workspace_payload is not None

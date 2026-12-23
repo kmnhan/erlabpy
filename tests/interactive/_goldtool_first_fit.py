@@ -5,16 +5,14 @@ import sys
 import xarray as xr
 from qtpy import QtWidgets
 
-from erlab.interactive.fermiedge import EdgeFitTask, GoldTool
+from erlab.interactive.fermiedge import GoldTool
 
 app = QtWidgets.QApplication([])
 win = GoldTool(xr.load_dataarray(sys.argv[1], engine="h5netcdf"), data_name="gold")
 win.params_edge.widgets["# CPU"].setValue(1)
 win.params_edge.widgets["T (K)"].setValue(100.0)
 win.params_roi.modify_roi(x0=-15.0, x1=15.0, y0=-0.2, y1=0.2)
-task = EdgeFitTask(
-    win.data, win._along_dim, *win.roi_limits_ordered, win.params_edge.values
-)
+task = win._edge_fit_task()
 results: list[tuple[xr.DataArray, xr.DataArray]] = []
 failures: list[str] = []
 task.signals.sigFinished.connect(

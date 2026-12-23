@@ -465,6 +465,12 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             and self._result is not None
             and self._applied == status.applied
         )
+        if (
+            not self._restoring_from_dataset
+            and self._input_owner is not None
+            and self._source_refresh_deferred
+        ):
+            self.abort_source_refresh(resume_pending=False)
         self._invalidate_denoise()
         self._discard_restore_work(self._recompute_applied)
         self.data_name = status.data_name
@@ -783,6 +789,31 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         if self._denoise_task is not None:
             raise ValueError("Cannot register the tool while denoising is running")
         self._data = inputs["data"]
+
+    def _show_graph_progress(self, active: bool) -> None:
+        self._busy = active
+        self.run_btn.setEnabled(not active)
+        self._update_status()
+
+    def _install_graph_calculation(self, calculation, data, undo) -> None:
+        previous = self._data, self._result, self._applied, self._result_settings
+
+        def restore() -> None:
+            scan, result, self._applied, self._result_settings = previous
+            self._set_input_data(scan)
+            if result is None:
+                self._clear_result()
+            else:
+                self._show_result(result)
+
+        undo.callback(restore)
+        self._set_input_data(calculation.inputs["data"])
+        if calculation.application is None:
+            self._clear_result()
+        else:
+            self._restore_graph_calculation(calculation.application, {})
+            self._show_result(data)
+        self._reset_history_stack()
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         self._invalidate_denoise()

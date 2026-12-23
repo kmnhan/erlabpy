@@ -314,7 +314,7 @@ def revision_object_writes(
         # editor has since published another result. The original checkpoint
         # may already be on disk and absent from this save's sharing index.
         original = (
-            graph.retained_view_input(record.revision_id) if graph is not None else None
+            graph.source_view_input(record.revision_id) if graph is not None else None
         )
         writes.append(
             _WorkspaceObjectWrite(

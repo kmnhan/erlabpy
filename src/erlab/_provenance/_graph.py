@@ -11,7 +11,7 @@ import typing
 import uuid
 import weakref
 from collections.abc import Callable, Mapping
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, Future
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
@@ -19,6 +19,7 @@ from graphlib import CycleError, TopologicalSorter
 import pydantic
 import xarray as xr
 
+from erlab._provenance._calculation import Calculation, CalculationResult
 from erlab._provenance._checkpoint import (
     FileReads,
     FileVersion,
@@ -53,6 +54,7 @@ from erlab._provenance._settings import ExecutionSettings
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
 
+    from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import _ToolOperand
     from erlab._provenance._model import (
         FileReplayCall,
@@ -69,8 +71,6 @@ class ToolRequest:
     entry_id: str
     _inputs: tuple[ToolInput, ...]
     execution: ExecutionSettings
-    refresh: bool
-    require_result: bool = False
 
     @property
     def inputs(self) -> tuple[ToolInput, ...]:
@@ -83,13 +83,14 @@ class _ToolRun:
     request: ToolRequest
     accepted: ImageToolEntry
     observed: tuple[tuple[Follow, str, bool], ...]
-    # Only runs started by the planner can defer downstream requests.
-    prerequisites: _PreparedUpdate | None = None
+    pending: _PreparedUpdate | None = None
+    calculation: Calculation | None = None
+    future: Future[CalculationResult] | None = None
+    cancel: threading.Event = field(default_factory=threading.Event)
+    finished: Callable[[], None] | None = None
     # Selecting an already fitted row reuses its settings independent of the
     # current process. A new batch must use one set of options throughout.
     observe_options: bool = True
-    waiting: dict[str, _Update] = field(default_factory=dict)
-    resources: ExitStack | None = None
 
 
 def tool_operands(
@@ -344,23 +345,45 @@ class _Update:
     reloaded_uids: set[str] = field(default_factory=set)
     additional: tuple[str, ...] = ()
 
-    def pending(self) -> bool:
-        return self.mode == "reload" and any(
-            uid not in self.reloaded_uids for uid in (self.entry_id, *self.additional)
-        )
+    automatic: bool = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _PreparedUpdate:
-    """Part of a command that can be checked and published together."""
+    """One command owns all staged values and resources until the final commit."""
 
     command: _Update
     plan: _Plan
     result: _Evaluation
+    steps: Iterator[tuple[str, _ToolStep]]
+    resources: ExitStack
+    publication: _Publication
+    approvals: list[CodeTrustEntry] = field(default_factory=list)
+    waiting: dict[str, _Update] = field(default_factory=dict)
+    prompted: bool = False
+
+    def committed(self) -> None:
+        """Finish the whole command before notifying any of its views."""
+        self.command.reloaded_uids.update(self.result.entries)
+        self.resources.close()
 
     def current(self, graph: ProvenanceGraph) -> bool:
         cancelled = self.command.is_cancelled
         return (cancelled is None or not cancelled()) and graph._plan_current(self.plan)
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluatedCalculation:
+    """The accepted arrays to install in an existing editor at commit."""
+
+    inputs: Mapping[str, xr.DataArray]
+    entry: ImageToolEntry
+    application: Application | None
+    result: CalculationResult | None
+
+    @property
+    def report(self) -> xr.Dataset | None:
+        return None if self.result is None else self.result.report
 
 
 @dataclass(frozen=True)
@@ -397,7 +420,6 @@ class _ToolStep:
 
     inputs: tuple[Binding, ...]
     preview: ToolInput | None = None
-    require_result: bool = False
 
 
 _Action: typing.TypeAlias = (
@@ -550,22 +572,6 @@ class _Plan:
     display_sources: dict[str, EarlierStep]
     recorded_files: dict[Binding, FileVersion]
     blocked: tuple[str, ...]
-
-    def prerequisites(self, worker: Follow, step: _ToolStep) -> _Plan:
-        """Keep only the steps needed by this worker, in evaluation order."""
-        required = set(step.inputs)
-        for key, action in reversed(self.steps):
-            if key in required:
-                required.update(_step_inputs(action))
-        return replace(
-            self,
-            steps=tuple((k, v) for k, v in self.steps if k in required),
-            observed={
-                key.entry_id: self.observed[key.entry_id]
-                for key in (*required, worker)
-                if isinstance(key, Follow)
-            },
-        )
 
     def stale_checkpoints(self) -> tuple[str, ...]:
         return tuple(
@@ -849,6 +855,7 @@ class EvaluatedEntry:
     previous: Mapping[str, str] = field(default_factory=dict)
     captured: _CapturedLabels = field(default_factory=dict)
     preview: EvaluatedPreview | None = None
+    calculation: EvaluatedCalculation | None = None
     forked_from: str | None = None
 
 
@@ -860,6 +867,7 @@ class _EntryResult:
     displayed: tuple[str, xr.DataArray]
     captured: _CapturedLabels = field(default_factory=dict)
     preview: EvaluatedPreview | None = None
+    calculation: EvaluatedCalculation | None = None
     forked_from: str | None = None
 
     def for_host(
@@ -920,6 +928,7 @@ class _EntryResult:
             previous={key: previous[key] for key in seen if key in previous},
             captured=self.captured,
             preview=self.preview,
+            calculation=self.calculation,
             forked_from=self.forked_from,
         )
 
@@ -972,7 +981,7 @@ class _Publication:
         revisions: dict[str, _StoredRevision] | None = None,
     ) -> None:
         self.graph = graph
-        self.revisions = revisions or {}
+        self.revisions = {} if revisions is None else revisions
         self.entries: dict[str, ImageToolEntry] = {}
         self.roots: dict[str, tuple[_VisibleRevision | _StoredRevision, ...]] = {}
         self.visible: dict[str, _VisibleRevision] = {}
@@ -1247,11 +1256,12 @@ class ProvenanceGraph:
         ]
         | None = None,
         schedule_auto: Callable[[Callable[[], None]], None] | None = None,
-        run_tool: Callable[[ToolRequest], bool] | None = None,
-        authorize_selection: Callable[
-            [tuple[ToolProvenanceOperation, ...]], object | None
+        schedule_tool: Callable[
+            [ToolRequest, Callable[[], None]], Callable[[], None] | None
         ]
         | None = None,
+        update_failed: Callable[[Exception], None] | None = None,
+        authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None] | None = None,
         extension_executor: Callable[
             [ToolProvenanceOperation, xr.DataArray], xr.DataArray
         ]
@@ -1295,8 +1305,9 @@ class ProvenanceGraph:
         self._stale: set[str] = set()
         self._generation = 0
         self._reviewing_history = False
-        self._run_tool = run_tool
-        self._authorize_selection = authorize_selection
+        self._schedule_tool = schedule_tool
+        self._update_failed = update_failed
+        self._authorize = authorize
         self._extension_executor = extension_executor
         self._running: dict[str, _ToolRun] = {}
         self._plan_checkpoint = plan_checkpoint
@@ -1305,9 +1316,7 @@ class ProvenanceGraph:
         self._source_state_changed = source_state_changed
         self._release_checkpoint = release_checkpoint
         self._schedule_auto = schedule_auto
-        # True for an explicit Refresh waiting for a worker. False for Auto.
-        # None is an Auto notification. An explicit update retains its selection.
-        self._auto_pending: dict[str, _Update | None] = {}
+        self._auto_pending: dict[str, None] = {}
         self._auto_scheduled = False
         self._posting_auto = False
         self._auto_errors: dict[str, str] = {}
@@ -1460,10 +1469,19 @@ class ProvenanceGraph:
             None,
         )
 
-    def tracked_inputs(self, uid: str) -> tuple[ToolInput, ...]:
-        """Return just the accepted operands, including any output targets."""
+    def tracked_inputs(
+        self, uid: str, *, resolve_targets: bool = False
+    ) -> tuple[ToolInput, ...]:
+        """Read accepted inputs, optionally resolving live targets for a snapshot."""
         entry = self._entries.get(uid)
-        return () if entry is None else copy.deepcopy(entry.tracked_inputs)
+        if entry is None:
+            return ()
+        inputs = entry.tracked_inputs
+        if resolve_targets:
+            inputs = tuple(
+                self._resolved_target(item) if item.target else item for item in inputs
+            )
+        return copy.deepcopy(inputs)
 
     def has_followers(self, entry_id: str) -> bool:
         return any(self._followers.get(entry_id, {}).values())
@@ -1548,7 +1566,7 @@ class ProvenanceGraph:
         block = self._history_block(revision_id)
         return () if block is None else tuple(block[0][0].recorded_inputs())
 
-    def retained_view_input(self, revision_id: str) -> str | None:
+    def source_view_input(self, revision_id: str) -> str | None:
         """Find the accepted array used unchanged by a direct result window."""
         stored = self._revisions.get(revision_id)
         if stored is None:
@@ -1556,15 +1574,7 @@ class ProvenanceGraph:
         producer = stored.record.producer
         if not isinstance(producer, Application) or not producer.is_source_view:
             return None
-        key = producer.inputs[0][1]
-        source = self._revisions[key]
-        if (
-            source.recipe is None
-            and source.record.checkpointed
-            and isinstance(source.record.producer, Application)
-        ):
-            return key
-        return None
+        return producer.inputs[0][1]
 
     def on_release(self, revision_id: str, release: Callable[[str], None]) -> None:
         """Release an exported projection when the last graph owner goes away."""
@@ -2073,7 +2083,11 @@ class ProvenanceGraph:
         return application, parents
 
     def read_operand(
-        self, item: ToolInput | _ToolOperand, raw: xr.DataArray | None = None
+        self,
+        item: ToolInput | _ToolOperand,
+        raw: xr.DataArray | None = None,
+        *,
+        approvals: list[CodeTrustEntry] | None = None,
     ) -> xr.DataArray:
         """Apply the same native selection on admission, restore and refresh."""
         from erlab._provenance._model import apply_live_operations
@@ -2084,14 +2098,20 @@ class ProvenanceGraph:
         data = protected_data(raw)
         if not item.selection and item.source_kind != "selection":
             return data
+        from erlab._provenance._trust import selection_code_trust_entries
+
+        entries = selection_code_trust_entries(
+            item.selection, location_prefix="workspace/provenance"
+        )
+        if approvals is not None:
+            approvals.extend(entries)
+        authorization = self._approval(entries)
         with item.selection_settings.scope():
             selected = apply_live_operations(
                 data,
                 item.selection,
                 sort_coords=item.source_kind in (None, "selection"),
-                authorization=self._authorize_selection(item.selection)
-                if item.selection and self._authorize_selection is not None
-                else None,
+                authorization=authorization,
                 extension_executor=self._extension_executor,
             )
         return protected_data(selected)
@@ -2151,11 +2171,11 @@ class ProvenanceGraph:
         """Replay only the steps after this operand's recorded selection."""
         source = self._resolved_operand(item, binding, raw[0])
         data = self.read_operand(item, raw[1])
-        if data.chunks is not None:
-            data = data.compute()
         application = self.tool_application(entry_id)
         if application is None:
             raise ValueError("The recorded tool input is unavailable")
+        if not application.is_source_view and data.chunks is not None:
+            data = data.compute()
         steps = self._tool_setup(application, (item,))
         operation = application.operation
         execution = application.execution
@@ -2178,44 +2198,26 @@ class ProvenanceGraph:
         elif request.entry_id != entry_id or not self.request_current(request):
             raise _SupersededEvaluation("The inputs changed during the calculation")
 
-    def _tool_publication(self, request: ToolRequest | None) -> _Publication:
-        update = _Publication(self)
-        if request is not None:
-            job = self._running[request.entry_id]
-            if job.prerequisites is not None:
-                result = job.prerequisites.result
-                update.revisions.update(result.revisions)
-                inputs = {item.revision_id for item in request._inputs}
-                for key, payload in result.values.values():
-                    if key in inputs and key in result.revisions:
-                        update._visible(key, payload)
-        return update
-
-    def _commit_tool(
+    def _begin_tool_edit(
         self,
-        update: _Publication,
+        uid: str,
         request: ToolRequest | None,
-        on_commit: Callable[[], None] | None,
-        *,
-        accepted: bool,
-    ) -> None:
-        if request is not None:
-            self._check_tool_target(request.entry_id, request)
-        run = None if request is None else self._running[request.entry_id]
-        if run is None or run.prerequisites is None:
-            update.commit(on_commit)
-        else:
-            self._publish_update(
-                run.prerequisites,
-                {},
-                publication=update,
-                request=run.request,
-                on_commit=on_commit,
-            )
-            if run.prerequisites.command.mode == "reload":
-                for pending in run.waiting.values():
-                    pending.reloaded_uids.update(update.entries)
-        self._finish_tool(request, accepted=accepted)
+        operands: tuple[ToolInput, ...],
+        captured: Mapping[str, xr.DataArray] | None,
+    ) -> tuple[_Publication, tuple[ToolInput, ...]]:
+        """Only initial attachment or an explicit user edit can submit a preview."""
+        self._write_generation()
+        self._check_tool_target(uid, request)
+        update = _Publication(self)
+        if request is None:
+            for key, raw in (captured or {}).items():
+                self._stage_raw_input(key, raw, update.revisions)
+            return update, copy.deepcopy(operands)
+        if self._running[uid].pending is not None:
+            raise ValueError("Only the graph may complete a planned calculation")
+        if operands or captured:
+            raise ValueError("Only the graph can supply a requested operand")
+        return update, request.inputs
 
     def adopt_tool_preview(
         self,
@@ -2235,28 +2237,53 @@ class ProvenanceGraph:
         on_commit: Callable[[], None] | None = None,
     ) -> None:
         """Publish accepted arrays and target operands. Keep existing settings."""
-        self._write_generation()
-        self._check_tool_target(entry_id, request)
+        update, tracked_inputs = self._begin_tool_edit(
+            entry_id, request, tracked_inputs, captured_inputs
+        )
         if request is not None:
-            if tracked_inputs or captured_inputs:
-                raise ValueError("Only the graph can supply a requested operand")
             if operations and execution != request.execution:
                 raise ValueError("Execution settings changed during the calculation")
-            tracked_inputs = request.inputs
-            stale = (
-                not request.refresh
-                and self._entries[entry_id].tool_invalidation is not None
-            )
-        else:
-            tracked_inputs = copy.deepcopy(tracked_inputs)
+            stale = self._entries[entry_id].tool_invalidation is not None
+        self._stage_tool_result(
+            update,
+            entry_id,
+            tracked_inputs,
+            operations,
+            execution,
+            preview,
+            stale=stale,
+            retain=retain,
+            outputs=outputs,
+            report=report,
+        )
+        self._bind_tool_views(update, entry_id)
+        update.invalidate((entry_id,))
+        if request is not None:
+            self._check_tool_target(entry_id, request)
+            self._drop_job(entry_id)
+        update.commit(on_commit)
+
+    def _stage_tool_result(
+        self,
+        update: _Publication,
+        entry_id: str,
+        tracked_inputs: tuple[ToolInput, ...],
+        operations: tuple[ToolProvenanceOperation, ...],
+        execution: ExecutionSettings,
+        preview: tuple[str, xr.DataArray],
+        *,
+        stale: bool = False,
+        resolved: bool = False,
+        retain: bool = False,
+        report: xr.Dataset | None = None,
+        outputs: Mapping[str, tuple[str, xr.DataArray, ToolProvenanceOperation | None]]
+        | None = None,
+    ) -> None:
         key, data = preview
         check_id(key)
         if key in self._revisions or any(i.revision_id == key for i in tracked_inputs):
             raise ValueError("A tool preview needs a new revision")
-        update = self._tool_publication(request)
         staged = update.revisions
-        for source_id, raw in (captured_inputs or {}).items():
-            self._stage_raw_input(source_id, raw, staged)
         if operations:
             applied, parents = self._stage_preview_application(
                 tool_operands(tracked_inputs, operations[-1].input_slots()),
@@ -2269,8 +2296,26 @@ class ProvenanceGraph:
         # Replaying one operation produces one array. A report or another
         # output must advance with it, so only a worker can repeat that run.
         retain = retain or applied is None or report is not None or bool(outputs)
-        # A worker may reuse its buffers as soon as this call returns.
-        data = checkpoint_data(data)
+        if (
+            applied is not None
+            and applied.is_source_view
+            and any(
+                item.primary and item.revision_id == parents[0].record.revision_id
+                for item in tracked_inputs
+            )
+        ):
+            # An identity view has no independent result. Use the graph's
+            # operand, including its file guard and calculation chunks.
+            parent = parents[0]
+            raw = parent.checkpoint
+            if raw is None:
+                raw = self._checkpoint_payload(parent.record.revision_id)
+            if raw is None:
+                raise ValueError("Missing source view input")
+            data = protected_data(raw() if callable(raw) else raw)
+        else:
+            # A worker may reuse its buffers as soon as this call returns.
+            data = checkpoint_data(data)
         result = _StoredRevision(
             DataRevision(key, applied, retain),
             key,
@@ -2310,15 +2355,20 @@ class ProvenanceGraph:
             entry_id,
             result,
             data,
-            resolved=request is not None and request.refresh,
+            resolved=resolved,
             stale=stale,
             auto=entry_id in self._entries and self._entries[entry_id].auto,
             tracked_inputs=tracked_inputs,
             outputs=tuple(additional),
             publication=update,
         )
-        # When the fit advances, only views using its primary input need new
-        # pins. Independent targets already have their own Follow or Pin.
+
+    def _bind_tool_views(self, update: _Publication, entry_id: str) -> None:
+        """Bind current followers at publication. Other workers may have paused."""
+        entry = update.entries[entry_id]
+        tracked_inputs = entry.tracked_inputs
+        applied = update._stored(entry.revision_id).record.producer
+        # Independent targets already have their own Follow or Pin.
         bindings = {
             Follow(entry_id, view_id=view)
             for item in tracked_inputs
@@ -2340,8 +2390,6 @@ class ProvenanceGraph:
 
             for uid in self.followers(entry_id):
                 self._stage_tool_output(update, uid, bindings, bind_targets)
-        update.invalidate((entry_id,))
-        self._commit_tool(update, request, on_commit, accepted=True)
 
     def clear_tool_preview(
         self,
@@ -2353,31 +2401,36 @@ class ProvenanceGraph:
         on_commit: Callable[[], None] | None = None,
     ) -> None:
         """Accept new inputs without a result. Keep existing views on their last run."""
-        self._write_generation()
-        self._check_tool_target(entry_id, request)
+        update, tracked_inputs = self._begin_tool_edit(
+            entry_id, request, tracked_inputs, captured_inputs
+        )
         current = self._entries.get(entry_id)
         if request is not None:
-            if request.require_result:
-                raise ValueError("This update needs a completed result")
-            if tracked_inputs or captured_inputs:
-                raise ValueError("Only the graph can supply a requested operand")
-            tracked_inputs = request.inputs
-        else:
-            tracked_inputs = copy.deepcopy(tracked_inputs)
+            self._drop_job(entry_id)
         if (
             current is not None
             and current.preview_unavailable
-            and (request is None or not request.refresh)
             and current.tracked_inputs == tracked_inputs
             and not current.tool_invalidation
         ):
             if on_commit is not None:
                 notify_after_commit(on_commit)
-            self._finish_tool(request, accepted=False)
             return
-        update = self._tool_publication(request)
-        for source_id, data in (captured_inputs or {}).items():
-            self._stage_raw_input(source_id, data, update.revisions)
+        self._stage_empty_tool(update, entry_id, tracked_inputs)
+        if self._tool_inputs_changed(tracked_inputs):
+            update.stale.add(entry_id)
+        else:
+            update.fresh.add(entry_id)
+        update.invalidate((entry_id,))
+        update.commit(on_commit)
+
+    def _stage_empty_tool(
+        self,
+        update: _Publication,
+        entry_id: str,
+        tracked_inputs: tuple[ToolInput, ...],
+    ) -> None:
+        current = self._entries.get(entry_id)
         sources = self._tool_sources(tracked_inputs)
         self._check_cycle(entry_id, sources)
         if tracked_inputs and not self.has_followers(entry_id):
@@ -2410,14 +2463,6 @@ class ProvenanceGraph:
             tool_invalidation=None,
         )
         update.bind(entry, source, displayed, sources)
-        if (request is None or not request.refresh) and self._tool_inputs_changed(
-            tracked_inputs
-        ):
-            update.stale.add(entry_id)
-        else:
-            update.fresh.add(entry_id)
-        update.invalidate((entry_id,))
-        self._commit_tool(update, request, on_commit, accepted=False)
 
     def adopt_file_view(
         self,
@@ -2761,8 +2806,12 @@ class ProvenanceGraph:
             if entry.outputs:
                 self._trim_closed_outputs(entry_id)
         self._drop_job(entry_id)
-        for run in self._running.values():
-            run.waiting.pop(entry_id, None)
+        for key, run in tuple(self._running.items()):
+            if run.pending is not None:
+                if entry_id in run.pending.plan.observed:
+                    self._drop_job(key)
+                else:
+                    run.pending.waiting.pop(entry_id, None)
         del self._entries[entry_id], self._entry_roots[entry_id]
         self._stale.discard(entry_id)
         self._auto_pending.pop(entry_id, None)
@@ -3260,11 +3309,16 @@ class ProvenanceGraph:
                 if isinstance(binding, Follow):
                     # An edit belongs to this window and starts with the exact
                     # operands accepted by the editor, even if it has moved on.
-                    preview = self.retained_view_input(key.revision_id)
+                    preview = self.source_view_input(key.revision_id)
                     if preview is not None:
-                        producer = typing.cast(
-                            "Application", self._revisions[preview].record.producer
-                        )
+                        source = self._revisions[preview]
+                        producer = source.record.producer
+                        if (
+                            not source.record.checkpointed
+                            or source.recipe is not None
+                            or not isinstance(producer, Application)
+                        ):
+                            continue
                         child = EarlierStep(preview)
                         earlier[slot] = child
                         pending.append((child, producer.pinned_recipe()))
@@ -4570,8 +4624,7 @@ class ProvenanceGraph:
         a new ID to fork the requested result, or None to cancel the update.
         For several selected results the host can map each requested entry
         to a new ID. If a worker is needed, confirm its prerequisites
-        first. Each worker and its prepared inputs commit together. The
-        remaining selection resumes using those completed calculations.
+        first. All selected results and prerequisites commit together.
         """
         return self._run(
             _Update(
@@ -4657,7 +4710,7 @@ class ProvenanceGraph:
         if not entry.tracked_inputs:
             raise ValueError("Expected a tool calculation")
         running = self._running.get(uid)
-        if running is not None and running.prerequisites is not None:
+        if running is not None and running.pending is not None:
             raise ValueError("This calculation has a pending update")
         observed = tuple(
             (source, self._bound_revision(source), source.entry_id in self._stale)
@@ -4668,24 +4721,11 @@ class ProvenanceGraph:
             uid,
             entry.tracked_inputs,
             execution or ExecutionSettings.capture(),
-            refresh=False,
         )
         self._running[uid] = _ToolRun(
             request, entry, observed, observe_options=execution is None
         )
         return request
-
-    def request_data(self, request: ToolRequest) -> dict[str, xr.DataArray]:
-        """Read only the revisions resolved for this worker, including staged data."""
-        self._check_tool_target(request.entry_id, request)
-        staged = self._running[request.entry_id].prerequisites
-        raw = {} if staged is None else dict(staged.result.values.values())
-        with request.execution.scope():
-            return {
-                item.name: self.read_operand(item, raw.get(item.revision_id))
-                for item in request.inputs
-                if not item.target
-            }
 
     def request_current(self, request: ToolRequest) -> bool:
         """Check the accepted run and the input revisions observed at submission."""
@@ -4698,7 +4738,7 @@ class ProvenanceGraph:
                 not job.observe_options
                 or request.execution == ExecutionSettings.capture()
             )
-            and (job.prerequisites is None or job.prerequisites.current(self))
+            and (job.pending is None or job.pending.current(self))
             and entry is not None
             and entry.revision_id == job.accepted.revision_id
             and entry.tracked_inputs is job.accepted.tracked_inputs
@@ -4713,39 +4753,30 @@ class ProvenanceGraph:
         )
 
     def _drop_job(self, uid: str) -> None:
-        job = self._running.pop(uid, None)
-        if job is not None and job.resources is not None:
-            job.resources.close()
+        job = self._running.get(uid)
+        if job is None:
+            return
+        if job.pending is None:
+            del self._running[uid]
+        else:
+            job.pending.resources.close()
+
+    def _release_worker(self, job: _ToolRun) -> None:
+        del self._running[job.request.entry_id]
+        job.cancel.set()
+        if job.finished is not None:
+            job.finished()
 
     def abort_tool(self, request: ToolRequest, *, resume_pending: bool = True) -> None:
-        """Drop a job. Closing or restoring the editor also cancels a queued rerun."""
-        self._finish_tool(request, accepted=False, resume_pending=resume_pending)
-
-    def _finish_tool(
-        self,
-        request: ToolRequest | None,
-        *,
-        accepted: bool,
-        resume_pending: bool = True,
-    ) -> None:
-        if request is None:
-            return
+        """Discard the command and release its inputs, even midway through a group."""
         uid = request.entry_id
         job = self._running.get(uid)
         if job is None or job.request is not request:
             return
-        superseded = not accepted and not self.request_current(request)
+        superseded = not self.request_current(request)
         self._drop_job(uid)
         if not resume_pending:
             self._auto_pending.pop(uid, None)
-            return
-        if job.prerequisites is None:
-            return
-        if accepted:
-            for target, command in job.waiting.items():
-                if target in self._stale or command.pending():
-                    self._auto_pending[target] = command
-            self._schedule_pending_auto()
         elif superseded and uid in self._stale:
             self._queue_auto((uid,))
 
@@ -4899,23 +4930,20 @@ class ProvenanceGraph:
         next_pass: dict[str, None] = {}
         try:
             while self._auto_pending:
-                entry_id, command = self._auto_pending.popitem()
+                entry_id, _ = self._auto_pending.popitem()
                 entry = self._entries[entry_id]
-                if command is None:
-                    if (
-                        entry_id not in self._stale
-                        or not entry.auto
-                        or self.auto_blockers(entry_id)
-                    ):
-                        continue
-                    if entry_id in attempted:
-                        next_pass[entry_id] = None
-                        continue
-                    attempted.add(entry_id)
-                elif not command.pending() and entry_id not in self._stale:
+                if (
+                    entry_id not in self._stale
+                    or not entry.auto
+                    or self.auto_blockers(entry_id)
+                ):
                     continue
+                if entry_id in attempted:
+                    next_pass[entry_id] = None
+                    continue
+                attempted.add(entry_id)
                 try:
-                    self._run(command or _Update(entry_id, "refresh"))
+                    self._run(_Update(entry_id, "refresh", automatic=True))
                 except _SupersededEvaluation:
                     if entry_id in self._stale and self._entries[entry_id].auto:
                         next_pass[entry_id] = None
@@ -4923,9 +4951,7 @@ class ProvenanceGraph:
                     # This failure belongs to the current inputs. A later input
                     # change or an explicit retry will queue the entry again.
                     self._auto_pending.pop(entry_id, None)
-                    if entry_id in self._stale and (
-                        command is not None or self._entries[entry_id].auto
-                    ):
+                    if entry_id in self._stale and self._entries[entry_id].auto:
                         self._auto_errors[entry_id] = str(exc) or type(exc).__name__
         finally:
             self._auto_scheduled = False
@@ -5024,127 +5050,141 @@ class ProvenanceGraph:
         return self._generation
 
     def _run(self, command: _Update) -> str | None:
-        """Run a selected update until completion or the next pending worker."""
+        """Plan once, retaining every shared read until the command finishes."""
         uid = command.entry_id
-        while True:
-            generation = self._write_generation()
-            recipe = self._entries[uid].recipe
-            if command.mode == "refresh" and recipe is None and uid not in self._stale:
-                _check_cancelled(command.is_cancelled)
-                return self.current_revision(uid)
-            with ExitStack() as resources:
-                plan = self._plan(
-                    Follow(uid),
-                    recipe=None if uid in command.reloaded_uids else recipe,
-                    mode=command.mode,
-                    reloaded_uids=command.reloaded_uids,
-                    additional=command.additional,
-                    resources=resources,
-                )
-                if self._generation != generation:
-                    self._check_current(plan)
-                if plan.blocked:
-                    if any(
-                        self._entries[key].preview_unavailable for key in plan.blocked
-                    ):
-                        raise ValueError(_NO_TOOL_RESULT)
-                    raise ValueError(
-                        "Enable refitting or run the calculation in the tool"
-                    )
-                worker = None
-                for binding, step in plan.steps:
-                    if (
-                        isinstance(step, _ToolStep)
-                        and step.preview is None
-                        and isinstance(binding, Follow)
-                    ):
-                        _check_cancelled(command.is_cancelled)
-                        job = self._running.get(binding.entry_id)
-                        if job is not None and job.prerequisites is not None:
-                            if command.mode == "reload" or uid not in job.waiting:
-                                job.waiting[uid] = command
-                            return None
-                        worker = (binding.entry_id, step)
-                        plan = plan.prerequisites(binding, step)
-                        break
-
-                prepared = self._evaluate_update(plan, command)
-                result = prepared.result
-                destination = uid
-                forks: dict[str, Recipe | FileLoad | None] = {}
-                if result.entries and command.choose_destination is not None:
-                    targets = self._reload_targets(command, result)
-                    self._check_current(plan)
-                    if targets:
-                        for target in targets.values():
-                            self._check_new_entry(target)
-                        forks = result.fork(targets)
-                        destination = targets.get(uid, next(iter(targets.values())))
-
-                if worker is not None and not forks:
-                    if not self._start_tool(*worker, prepared, resources):
-                        return None
-                    if worker[0] == uid and not command.pending():
-                        return self.current_revision(uid)
+        generation = self._write_generation()
+        recipe = self._entries[uid].recipe
+        if command.mode == "refresh" and recipe is None and uid not in self._stale:
+            _check_cancelled(command.is_cancelled)
+            return self.current_revision(uid)
+        with ExitStack() as resources:
+            plan = self._plan(
+                Follow(uid),
+                recipe=None if uid in command.reloaded_uids else recipe,
+                mode=command.mode,
+                reloaded_uids=command.reloaded_uids,
+                additional=command.additional,
+                resources=resources,
+            )
+            if self._generation != generation:
+                self._check_current(plan)
+            if plan.blocked:
+                if any(self._entries[key].preview_unavailable for key in plan.blocked):
+                    raise ValueError(_NO_TOOL_RESULT)
+                raise ValueError("Enable refitting or run the calculation in the tool")
+            for target in plan.observed:
+                job = self._running.get(target)
+                if job is None or job.pending is None:
                     continue
-                if not result.entries:
-                    return self.current_revision(uid)
+                pending = job.pending
+                # A command owns its earlier steps through the last worker.
+                # A manual request for the same Auto job also owns its error.
+                if uid != pending.command.entry_id or command.mode == "reload":
+                    pending.waiting[uid] = command
+                elif pending.command.automatic and not command.automatic:
+                    pending.command = command
+                return None
+            result = _Evaluation(sources=plan.sources)
+            return self._advance(
+                _PreparedUpdate(
+                    command,
+                    plan,
+                    result,
+                    self._evaluate_steps(plan, result, command.is_cancelled),
+                    resources.pop_all(),
+                    _Publication(self, result.revisions),
+                )
+            )
 
-                self._publish_update(prepared, forks)
-                return self.current_revision(destination)
-
-    def _publish_update(
-        self,
-        prepared: _PreparedUpdate,
-        forks: dict[str, Recipe | FileLoad | None],
-        *,
-        publication: _Publication | None = None,
-        request: ToolRequest | None = None,
-        on_commit: Callable[[], None] | None = None,
-    ) -> None:
-        command = prepared.command
+    def _advance(self, pending: _PreparedUpdate) -> str | None:
+        """Resume the ordered evaluation. Only a complete group can be installed."""
+        command, plan, result = pending.command, pending.plan, pending.result
+        uid = command.entry_id
+        destination = uid
+        forks: dict[str, Recipe | FileLoad | None] = {}
+        paused = False
 
         def check_current() -> None:
-            if request is None:
-                _check_cancelled(command.is_cancelled)
-                self._check_current(prepared.plan)
-            else:
-                self._check_tool_target(request.entry_id, request)
+            _check_cancelled(command.is_cancelled)
+            self._check_current(plan)
             for target in forks:
                 self._check_new_entry(target)
 
-        # A prompt or a worker can outlive a selection or an approval.
-        for _, step in prepared.plan.steps:
-            if isinstance(step, CheckpointStep) and step.check_current is not None:
-                step.check_current()
-        check_current()
-        self._publish(
-            prepared.result,
-            recipes=forks,
-            historical=set(),
-            check_current=check_current,
-            publication=publication,
-            on_commit=on_commit,
-        )
-        command.reloaded_uids.update(
-            prepared.result.entries if publication is None else publication.entries
-        )
+        def choose() -> bool:
+            nonlocal destination, forks
+            if (
+                not pending.prompted
+                and result.entries
+                and command.choose_destination is not None
+            ):
+                pending.prompted = True
+                targets = self._reload_targets(command, result)
+                check_current()
+                if targets:
+                    forks = result.fork(targets)
+                    destination = targets.get(uid, next(iter(targets.values())))
+            return bool(forks)
 
-    def _evaluate_update(self, plan: _Plan, command: _Update) -> _PreparedUpdate:
-        generation = self._generation
         try:
-            result = self._evaluate(plan, is_cancelled=command.is_cancelled)
-        except _SupersededEvaluation:
-            raise
+            check_current()
+            for worker, step in pending.steps:
+                if choose():
+                    break
+                check_current()
+                if not self._start_tool(worker, step, pending):
+                    paused = True
+                    return None
+            choose()
+
+            # Installing a host checkpoint replaces its previous revision.
+            # Check that revision once, before the reversible installation.
+            for _, action in plan.steps:
+                if (
+                    isinstance(action, CheckpointStep)
+                    and action.check_current is not None
+                ):
+                    action.check_current()
+
+            def validate() -> None:
+                self._approval(tuple(pending.approvals))
+                result.files.verify()
+                check_current()
+
+            validate()
+            if result.entries or pending.publication.entries:
+                self._publish(
+                    result,
+                    recipes=forks,
+                    historical=set(),
+                    check_current=validate,
+                    pending=pending,
+                )
         except Exception:
-            # An operation can fail on an input that changed while it ran.
-            if self._generation != generation:
-                self._check_current(plan)
-            raise
-        _check_cancelled(command.is_cancelled)
-        if self._generation != generation:
             self._check_current(plan)
-        return _PreparedUpdate(command, plan, result)
+            raise
+        finally:
+            if not paused:
+                pending.resources.close()
+
+        for target, other in pending.waiting.items():
+            if target in self._entries and (
+                target in self._stale or other.mode == "reload"
+            ):
+                try:
+                    self._run(other)
+                except Exception as exc:
+                    self._report_failure(other, exc)
+        return self.current_revision(destination)
+
+    def _report_failure(self, command: _Update, exc: Exception) -> None:
+        if isinstance(exc, (CancelledError, _SupersededEvaluation)):
+            return
+        if command.automatic:
+            self._auto_errors[command.entry_id] = str(exc) or type(exc).__name__
+        elif self._update_failed is not None:
+            self._update_failed(exc)
+        else:
+            raise exc
 
     @staticmethod
     def _reload_targets(command: _Update, result: _Evaluation) -> Mapping[str, str]:
@@ -5169,48 +5209,189 @@ class ProvenanceGraph:
             raise ValueError("Each requested result needs its own destination")
         return targets
 
-    def _start_tool(
-        self,
-        uid: str,
-        step: _ToolStep,
-        prepared: _PreparedUpdate,
-        resources: ExitStack,
-    ) -> bool:
-        """Keep staged operands private until this worker returns a result."""
-        if self._run_tool is None:
-            raise ValueError(f"Refresh the source of entry {uid!r} first")
-        command = prepared.command
+    def _approval(self, entries: tuple[CodeTrustEntry, ...]) -> object | None:
+        if not entries:
+            return None
+        from erlab._code_trust import execution_capability_allows
+
+        capability = None if self._authorize is None else self._authorize(entries)
+        if not execution_capability_allows(capability, entries):
+            raise CancelledError("The calculation requires approval")
+        return capability
+
+    def _start_tool(self, uid: str, step: _ToolStep, pending: _PreparedUpdate) -> bool:
+        """Resolve a calculation here. The scheduler only chooses when it runs."""
         entry = self._entries[uid]
+        applied = self.tool_application(uid)
         sources = iter(step.inputs)
         inputs = []
+        data = {}
         for item in entry.tracked_inputs:
             if not item.target:
                 binding = next(sources)
-                item = self._resolved_operand(
-                    item, binding, prepared.result.values[binding][0]
+                key, raw = pending.result.values[binding]
+                if key in pending.result.revisions:
+                    pending.publication._visible(key, raw)
+                item = self._resolved_operand(item, binding, key)
+                data[item.name] = self.read_operand(
+                    item, raw, approvals=pending.approvals
                 )
             inputs.append(item)
         request = ToolRequest(
             uid,
             tuple(inputs),
-            ExecutionSettings.capture(),
-            refresh=True,
-            require_result=step.require_result,
+            applied.execution if applied is not None else ExecutionSettings.capture(),
         )
         self._drop_job(uid)
-        job = self._running[uid] = _ToolRun(request, entry, (), prepared)
+        job = self._running[uid] = _ToolRun(
+            request, entry, (), pending, observe_options=False
+        )
+        # A fit already staged for this group still owns its editor. Release all
+        # of them together after the last worker, even when a later step fails.
+        pending.resources.callback(self._release_worker, job)
         try:
-            completed = self._run_tool(request)
+            if not entry.recalculate or entry.preview_unavailable:
+                self._stage_empty_tool(pending.publication, uid, request.inputs)
+                self._accept_step(job, pending, data)
+                return True
+            operations = (
+                (*self._tool_setup(applied, entry.tracked_inputs), applied.operation)
+                if applied is not None
+                else ()
+            )
+            work = job.calculation = Calculation(
+                data,
+                operations,
+                request.execution,
+                self.tool_report(uid),
+                next(item.name for item in inputs if item.primary),
+            )
+            capability = self._approval(work.code_entries)
+            pending.approvals.extend(work.code_entries)
+            self._check_tool_target(uid, request)
+            if self._schedule_tool is None:
+                result = work.run(
+                    pending.command.is_cancelled or job.cancel.is_set,
+                    authorization=capability,
+                )
+                self._accept_step(job, pending, data, result)
+                return True
+            # The scheduler can run the computation and signal completion. It
+            # has no interface for supplying a different result or operation.
+            future = job.future = Future[CalculationResult]()
+            cancelled = job.cancel.is_set
+
+            def run() -> None:
+                try:
+                    future.set_result(work.run(cancelled, authorization=capability))
+                except Exception as exc:
+                    future.set_exception(exc)
+
+            job.finished = self._schedule_tool(request, run)
         except Exception:
             self.abort_tool(request)
             raise
-        if completed and uid not in command.reloaded_uids:
+        return False
+
+    def pending_request(self, uid: str) -> ToolRequest | None:
+        """Return the update that owns this calculation, if any."""
+        job = self._running.get(uid)
+        return job.request if job is not None and job.pending is not None else None
+
+    def _accept_step(
+        self,
+        job: _ToolRun,
+        pending: _PreparedUpdate,
+        inputs: Mapping[str, xr.DataArray],
+        result: CalculationResult | None = None,
+    ) -> None:
+        request = job.request
+        uid = request.entry_id
+        self._check_tool_target(uid, request)
+        update = pending.publication
+        if result is not None:
+            work = job.calculation
+            if work is None:
+                raise ValueError("Unexpected calculation result")
+            if (work.report is None) != (result.report is None) or (
+                work.report is not None
+                and result.report is not None
+                and work.report.data_vars.keys() != result.report.data_vars.keys()
+            ):
+                raise ValueError("The calculation did not return its complete report")
+            self._stage_tool_result(
+                update,
+                uid,
+                request.inputs,
+                work.operations,
+                work.execution,
+                (uuid.uuid4().hex, result.data),
+                resolved=True,
+                retain=True,
+                report=result.report,
+            )
+
+        entry = update.entries[uid]
+        key = entry.revision_id
+        payload = (update.visible.get(key) or self._displayed[key]).payload
+        value = key, payload() if callable(payload) else payload
+        stored = update._stored(key)
+        pending.result.values[Follow(uid)] = value
+        update.revisions.setdefault(key, stored)
+        producer = stored.record.producer
+        application = (
+            producer
+            if result is not None and isinstance(producer, Application)
+            else None
+        )
+        report = stored.report if result is not None else None
+        if callable(report):
+            raise TypeError("A worker must return its complete report")
+        pending.result.entries[uid] = _EntryResult(
+            value,
+            value,
+            calculation=EvaluatedCalculation(
+                inputs,
+                entry,
+                application,
+                None
+                if result is None
+                else replace(result, data=value[1], report=report),
+            ),
+        )
+        if application is not None:
+            # A correction can use its own reference as a second input.
+            primary = next(item for item in entry.tracked_inputs if item.primary)
+            if primary.views:
+                source = application.inputs[0][1]
+                pending.result.values[Pin(source)] = source, inputs[primary.name]
+        job.calculation = None
+        job.future = None
+
+    def finish_worker(self, request: ToolRequest) -> None:
+        """Continue the original command on its owner thread, once per request."""
+        self._write_generation()
+        job = self._running.get(request.entry_id)
+        if (
+            job is None
+            or job.request is not request
+            or job.pending is None
+            or job.calculation is None
+        ):
+            return
+        if not self.request_current(request):
             self.abort_tool(request)
-            raise RuntimeError("The worker finished without publishing its calculation")
-        if not completed and self._running.get(uid) is job:
-            job.resources = resources.pop_all()
-            job.waiting[command.entry_id] = command
-        return completed
+            return
+        if job.future is None or not job.future.done():
+            raise RuntimeError("The calculation has not finished")
+        try:
+            self._accept_step(
+                job, job.pending, job.calculation.inputs, job.future.result()
+            )
+            self._advance(job.pending)
+        except Exception as exc:
+            self.abort_tool(request)
+            self._report_failure(job.pending.command, exc)
 
     def _publish(
         self,
@@ -5221,8 +5402,7 @@ class ProvenanceGraph:
         check_current: Callable[[], None],
         install_peers: AbstractContextManager[HistoryInstallation] | None = None,
         auto: Mapping[str, bool] | None = None,
-        publication: _Publication | None = None,
-        on_commit: Callable[[], None] | None = None,
+        pending: _PreparedUpdate | None = None,
     ) -> None:
         sources = {
             uid: self._sources(recipe, staged=result.revisions)
@@ -5231,7 +5411,11 @@ class ProvenanceGraph:
         if self._closed:
             # A Reload can turn a closed file input into an owned earlier step.
             for uid, staged in result.entries.items():
-                if uid not in sources and uid not in result.retained_recipes:
+                if (
+                    staged.calculation is None
+                    and uid not in sources
+                    and uid not in result.retained_recipes
+                ):
                     effective = result.revisions[staged.source[0]].recipe
                     if effective is not self._entries[uid].recipe:
                         sources[uid] = self._sources(effective, staged=result.revisions)
@@ -5265,9 +5449,25 @@ class ProvenanceGraph:
             installation = nullcontext()
         with installation as after_commit, ExitStack() as peers:
             check_current()
-            update = publication or _Publication(self, result.revisions)
-            update.fresh.update(result.entries)
+            update = (
+                pending.publication
+                if pending is not None
+                else _Publication(self, result.revisions)
+            )
             for target, value in result.entries.items():
+                if (
+                    value.calculation is not None
+                    and value.calculation.application is not None
+                ):
+                    self._bind_tool_views(update, target)
+            update.fresh.update(result.entries)
+            update.stale.difference_update(result.entries)
+            source_changes.update(
+                key for key, entry in update.entries.items() if entry.tracked_inputs
+            )
+            for target, value in result.entries.items():
+                if value.calculation is not None:
+                    continue
                 revision_id, data = value.displayed
                 source_id, source_data = value.source
                 old = self._entries.get(target)
@@ -5337,7 +5537,7 @@ class ProvenanceGraph:
                 with update.review_history():
                     installed.review()
         update.commit(
-            on_commit,
+            pending.committed if pending is not None else None,
             after_commit,
             installed.after_commit if installed is not None else None,
         )
@@ -5583,7 +5783,11 @@ class ProvenanceGraph:
                         )
                 checkpoint = checkpoints[uid]
                 if checkpoint is not None:
-                    step = Follow(uid) if binding.role == "source" else checkpoint
+                    step = (
+                        Follow(uid)
+                        if binding.role == "source" or binding.output_id is not None
+                        else checkpoint
+                    )
                 elif resources is not None and uid in self._stale:
                     raise ValueError(f"Refresh the source of entry {uid!r} first")
             if mode == "reload" and self._closed and isinstance(step, Recipe):
@@ -5664,13 +5868,12 @@ class ProvenanceGraph:
                     if owner is None or not owner.tracked_inputs:
                         continue
                     action = plan[source]
-                    if owner.preview_unavailable:
+                    if owner.preview_unavailable or (
+                        isinstance(action, _ToolStep)
+                        and action.preview is None
+                        and not owner.recalculate
+                    ):
                         blocked[source.entry_id] = None
-                    elif isinstance(action, _ToolStep) and action.preview is None:
-                        if not owner.recalculate:
-                            blocked[source.entry_id] = None
-                        elif not action.require_result:
-                            plan[source] = replace(action, require_result=True)
         order = TopologicalSorter(dependencies)
         return _Plan(
             root,
@@ -5694,6 +5897,17 @@ class ProvenanceGraph:
         result = _Evaluation(
             sources=plan.sources, files=files if files is not None else FileReads()
         )
+        for _ in self._evaluate_steps(plan, result, is_cancelled):
+            raise ValueError("This operation needs a worker calculation")
+        return result
+
+    def _evaluate_steps(
+        self,
+        plan: _Plan,
+        result: _Evaluation,
+        is_cancelled: Callable[[], bool] | None,
+    ) -> Iterator[tuple[str, _ToolStep]]:
+        """Pause before a worker, then continue with its staged result."""
         generation = self._generation
         for binding, step in plan.steps:
             _check_cancelled(is_cancelled)
@@ -5702,11 +5916,25 @@ class ProvenanceGraph:
                 generation = self._generation
             if isinstance(step, tuple):
                 key, payload = step
-                result.values[binding] = (
-                    key,
-                    payload() if callable(payload) else payload,
-                )
+                data = payload() if callable(payload) else payload
+                backing = self._revisions[key].record.backing
+                if (
+                    backing is not None
+                    and not isinstance(payload, _CheckpointReader)
+                    and has_deferred_variables(data)
+                ):
+                    result.files.record(backing)
+                result.values[binding] = key, data
             elif isinstance(step, Binding):
+                if (
+                    isinstance(binding, Follow)
+                    and binding.output_id is not None
+                    and isinstance(step, Follow)
+                ):
+                    # Named arrays are returned together by the primary calculation.
+                    if binding not in result.values:
+                        raise ValueError("Missing named calculation result")
+                    continue
                 if (
                     isinstance(binding, Follow)
                     and (entry := self._entries.get(binding.entry_id)) is not None
@@ -5726,7 +5954,8 @@ class ProvenanceGraph:
                 key = uuid.uuid4().hex
                 if isinstance(step, _ToolStep):
                     if step.preview is None:
-                        raise TypeError("A worker calculation requires a request")
+                        yield uid, step
+                        continue
                     value = self._evaluate_tool_preview(
                         uid, step.preview, step.inputs[0], result.values[step.inputs[0]]
                     )
@@ -5793,7 +6022,7 @@ class ProvenanceGraph:
             if (
                 isinstance(binding, Follow)
                 and binding.role == "displayed"
-                and binding.view_id is None
+                and binding.tool_output_id is None
                 and not isinstance(step, Pin)
             ):
                 # A live entry publishes both roles even when a producer was shared.
@@ -5819,7 +6048,6 @@ class ProvenanceGraph:
                         current.parents = (parent,)
                         current = parent
                 result.entries[binding.entry_id] = _EntryResult(raw, shown)
-        return result
 
     def _read_scan(
         self, step: FileLoad, recorded_file: FileVersion | None
@@ -5858,6 +6086,32 @@ class ProvenanceGraph:
                 result.files.record(backing)
             producer = step
         else:
+            primary = step._captured.inputs[0][1]
+            if (
+                isinstance(primary, Follow)
+                and primary.view_id is not None
+                and (owner := result.entries.get(primary.entry_id)) is not None
+                and owner.calculation is not None
+            ):
+                # A primary view follows its fit's *new* selected input. Separate
+                # correction targets keep their own Follow or Pin unchanged.
+                record = result.revisions[owner.source[0]].record
+                if isinstance(record.producer, Application):
+                    selected = Pin(record.producer.inputs[0][1])
+                    slots = {
+                        slot
+                        for item in owner.calculation.entry.tracked_inputs
+                        if item.primary
+                        for view, slot in item.views
+                        if primary.view_id == view
+                    }
+                    if slots:
+                        step = step._with_inputs(
+                            tuple(
+                                (slot, selected if slot in slots else source)
+                                for slot, source in step._captured.inputs
+                            )
+                        )
             inputs = tuple(
                 (slot, result.values[source][0])
                 for slot, source in step._captured.inputs

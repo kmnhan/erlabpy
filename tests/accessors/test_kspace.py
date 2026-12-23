@@ -125,9 +125,12 @@ def test_convert_jacobian_lazy_extra_dimensions(density_map):
         "eV", "repeat", "beta", "alpha"
     )
     kwargs = {"kx": [-0.2, 0.0, 0.2], "ky": [-0.1, 0.0, 0.1], "jacobian": True}
+    data = data.assign_coords(monitor=("alpha", np.arange(data.sizes["alpha"])))
     expected = data.kspace.convert(**kwargs)
-    lazy = data.chunk({"repeat": 1}).kspace.convert(**kwargs)
-    assert lazy.chunks is not None
+    chunked = data.chunk({"repeat": 1, "alpha": 2, "eV": 1})
+    chunked = chunked.assign_coords(monitor=chunked.monitor.chunk(alpha=5))
+    lazy = chunked.kspace.convert(**kwargs)
+    assert lazy.chunksizes["repeat"] == (1, 1)
     xarray.testing.assert_identical(lazy.compute(), expected)
 
 

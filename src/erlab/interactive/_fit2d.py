@@ -28,6 +28,7 @@ from xarray_lmfit.modelfit import (
 )
 
 import erlab.interactive.utils
+from erlab._provenance import _fit as recorded_fit
 from erlab._provenance._checkpoint import checkpoint_data
 from erlab._provenance._model import (
     ReplayStep,
@@ -426,13 +427,13 @@ class Fit2DTool(Fit1DTool):
             assign="result",
         )
     )
-    _PERSISTED_FIT_RESULT_VAR: typing.ClassVar[str] = "__ftool_fit_results__"
+    _PERSISTED_FIT_RESULT_VAR: typing.ClassVar[str] = recorded_fit.FIT_ROWS
     _PERSISTED_FIT_RESULT_DIM: typing.ClassVar[str] = "__ftool_fit_results_bytes__"
-    _PERSISTED_FIT_INDEX_DIM: typing.ClassVar[str] = "__ftool_fit_result_index__"
+    _PERSISTED_FIT_INDEX_DIM: typing.ClassVar[str] = recorded_fit.ROW_INDEX
     _PERSISTED_FIT_CURRENT_ATTR: typing.ClassVar[str] = "__ftool_fit_is_current__"
-    _FIT_RANGE_MIN_COORD: typing.ClassVar[str] = "__ftool_fit_range_min__"
-    _FIT_RANGE_MAX_COORD: typing.ClassVar[str] = "__ftool_fit_range_max__"
-    _FIT_PARAMETER_AXES_VAR: typing.ClassVar[str] = "__ftool_fit_parameter_axes__"
+    _FIT_RANGE_MIN_COORD: typing.ClassVar[str] = recorded_fit.RANGE_MIN
+    _FIT_RANGE_MAX_COORD: typing.ClassVar[str] = recorded_fit.RANGE_MAX
+    _FIT_PARAMETER_AXES_VAR: typing.ClassVar[str] = recorded_fit.PARAMETER_AXES
     _PARAMETER_OUTPUT_SEPARATOR: typing.ClassVar[str] = ":"
     _direct_weights_full: xr.DataArray | None
 
@@ -895,19 +896,6 @@ class Fit2DTool(Fit1DTool):
             return result_ds
         return result_ds.isel({self._coord_name: np.flatnonzero(keep)})
 
-    def _restore_fit_coord_order(self, result_ds: xr.Dataset) -> xr.Dataset:
-        if self._coord_name not in result_ds.dims:
-            return result_ds
-        if self._coord_name in self._data_full.coords:
-            source_coord = np.asarray(self._data_full.coords[self._coord_name].values)
-        else:
-            source_coord = np.arange(self._data_full.sizes[self._coord_name])
-        result_coord = np.asarray(result_ds.get_index(self._coord_name).values)
-        ordered = source_coord[np.isin(source_coord, result_coord)]
-        if ordered.size != result_coord.size:
-            return result_ds
-        return result_ds.reindex({self._coord_name: ordered})
-
     def _restore_fit_parameter_axes(self, result_ds: xr.Dataset) -> xr.Dataset:
         """Remove alignment padding and recover each slice's parameter order."""
         result_ds = self._unpack_figure_fit_metadata(result_ds)
@@ -936,27 +924,6 @@ class Fit2DTool(Fit1DTool):
         fit_ranges: list[tuple[float, float]] | None = None,
     ) -> xr.Dataset:
         """Align different result indexes and retain the identical-index fast path."""
-        if any(
-            any(str(name).startswith("__figure_fit_") for name in result.attrs)
-            for result in results
-        ):
-            prepared = []
-            for result in results:
-                metadata = {
-                    name: value
-                    for name, value in result.attrs.items()
-                    if str(name).startswith("__figure_fit_")
-                }
-                prepared_result = result.assign(
-                    __figure_fit_metadata__=xr.DataArray(json.dumps(metadata))
-                )
-                prepared_result.attrs = {
-                    name: value
-                    for name, value in result.attrs.items()
-                    if name not in metadata
-                }
-                prepared.append(prepared_result)
-            results = prepared
         if fit_ranges is None:
             range_coord_names = (
                 self._FIT_RANGE_MIN_COORD,
@@ -995,57 +962,9 @@ class Fit2DTool(Fit1DTool):
                 self._fit_result_with_explicit_range(result, fit_ranges[0])
                 for result in results
             ]
-        indexes = [
-            {name: index for name, index in result.xindexes.items() if name != dim}
-            for result in results
-        ]
-        identical_indexes = all(
-            other.keys() == indexes[0].keys()
-            and all(index.equals(other[name]) for name, index in indexes[0].items())
-            for other in indexes[1:]
+        return recorded_fit.concat_results(
+            self._data_full, self._coord_name, results, dim, mixed_ranges=mixed_ranges
         )
-        mixed_parameter_axes = any(
-            (name in indexes[0]) != (name in other)
-            or (
-                name in indexes[0]
-                and name in other
-                and not indexes[0][name].equals(other[name])
-            )
-            for other in indexes[1:]
-            for name in ("param", "cov_i", "cov_j")
-        )
-        if mixed_parameter_axes:
-            # Parameter output axes can be reordered or restricted independently
-            # of ModelResult.params. Record their exact labels before alignment.
-            results = [
-                result.assign(
-                    {
-                        self._FIT_PARAMETER_AXES_VAR: xr.DataArray(
-                            json.dumps(
-                                {
-                                    name: result.get_index(name).tolist()
-                                    for name in ("param", "cov_i", "cov_j")
-                                    if name in result.dims
-                                }
-                            )
-                        )
-                    }
-                )
-                for result in results
-            ]
-        align_results = mixed_ranges or not identical_indexes
-        combined = xr.concat(
-            results,
-            dim=dim,
-            data_vars="all",
-            coords="all" if align_results else "minimal",
-            compat="override",
-            join="outer" if align_results else "override",
-            combine_attrs="override",
-        )
-        if align_results:
-            return self._restore_fit_coord_order(combined)
-        return combined
 
     def _selected_fit_ranges(self) -> list[tuple[float, float]] | None:
         results = self._result_ds_full[self._y_range_slice()]
@@ -2188,44 +2107,18 @@ class Fit2DTool(Fit1DTool):
         )
 
     def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
-        from erlab.analysis.fit._parameter import _parameter_table
-
         self._flush_restore_work()
         selected = self._y_range_slice()
         results = self._result_ds_full[selected]
-        rows = self._fit_result_params_list(results)
-        # Columns belong to the fits. Unapplied model changes affect only
-        # the controls, even when the selected slice has no fitted rows.
-        columns = rows
-        if all(row is None for row in rows):
-            columns = self._fit_result_params_list(self._result_ds_full)
-        names = list(
-            dict.fromkeys(
-                name for params in columns if params is not None for name in params
-            )
+        params = self._fit_result_params_list(self._result_ds_full)
+        table = recorded_fit.parameter_table(
+            self._data_full, self._y_dim_name, selected, params
         )
-        if not names:
+        if table is None:
             return None
-        y = self._y_values()[selected]
-        values = np.full((len(y), len(names)), np.nan)
-        errors = np.full_like(values, np.nan)
-        for i, params in enumerate(rows):
-            if params is None:
-                continue
-            for j, name in enumerate(names):
-                if name in params:
-                    values[i, j] = self._parameter_value(params[name])
-                    errors[i, j] = params[name].stderr
-        param = "param_" if self._y_dim_name == "param" else "param"
-        dims = (self._y_dim_name, param)
-        coords = {self._y_dim_name: self._parameter_axis(y), param: names}
-        table = _parameter_table(
-            xr.DataArray(values, dims=dims, coords=coords),
-            xr.DataArray(errors, dims=dims, coords=coords),
-        )
         operations: tuple[ToolProvenanceOperation, ...] = ()
         settings = ExecutionSettings()
-        if all(row is not None for row in rows):
+        if all(row is not None for row in results):
             settings, operations = self._accepted_fit_operations(results)
         # An output can outlive the editor. Keep the small table so that a
         # later Refresh never needs to run a numerical fit to read a column.
@@ -2235,6 +2128,16 @@ class Fit2DTool(Fit1DTool):
             operations=operations,
             report=self._calculation_report(),
         )
+
+    def _calculation_report(self) -> xr.Dataset | None:
+        report = super()._calculation_report()
+        if report is not None:
+            selected = self._y_range_slice()
+            report[self._PERSISTED_FIT_RESULT_VAR].attrs["row_range"] = (
+                selected.start,
+                selected.stop,
+            )
+        return report
 
     @staticmethod
     def _row_settings(row: xr.Dataset | None) -> ExecutionSettings | None:
@@ -2954,13 +2857,6 @@ class Fit2DTool(Fit1DTool):
         ):
             line.setMovable(not running)
 
-    def _capture_figure_fit_metadata(self, result_ds: xr.Dataset) -> None:
-        if not result_ds.attrs.get("__figure_fit_captured__"):
-            result_ds.attrs["__figure_fit_execution__"] = json.dumps(
-                ExecutionSettings.capture().as_dict()
-            )
-        super()._capture_figure_fit_metadata(result_ds)
-
     def _fit_job(self) -> _FitJob:
         """Identify the Fit2D slice submitted to a new worker."""
         job = (
@@ -3322,54 +3218,64 @@ class Fit2DTool(Fit1DTool):
             self._uncertainty_full = inputs["uncertainty"]
         self._load_row_inputs()
 
+    def _restore_before_fit_change(self, status, geom):
+        previous = self._data_full, self._uncertainty_full, self._direct_weights_full
+        rows, blob, fresh = (
+            self._result_ds_full,
+            self._serialized_fit_result_blob,
+            self._fit_is_current,
+        )
+
+        def restore() -> None:
+            self._install_fit_data(status, geom, *previous)
+            self._result_ds_full = rows
+            self._serialized_fit_result_blob = blob
+            self._refresh_contents_from_index(mark_fit_stale=not fresh)
+            self._update_param_plot_options()
+            self._update_param_plot()
+
+        return restore
+
+    def _clear_previous_fit(self) -> None:
+        self._refresh_contents_from_index()
+        self._update_param_plot()
+        self._mark_fit_stale()
+
+    def _install_fit_data(self, status, geom, scan, uncertainty, weights) -> None:
+        self._rebuild_ui_for_full_data(
+            self._data_with_saved_dims(scan, status.state2d),
+            self._params.copy(),
+            uncertainty=uncertainty,
+            direct_weights=weights,
+        )
+        with self._history_suppressed():
+            self.tool_status = status
+        self._refresh_main_image()
+        self._write_history = True
+        self._reset_history_stack()
+        self.restoreGeometry(geom)
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         self._validate_initial_params_coordinates(inputs["data"])
         had_fit = any(ds is not None for ds in self._result_ds_full)
         status = self._saved_tool_status()
         old_geom = self.saveGeometry()
-        data = self._data_with_saved_dims(inputs["data"], status.state2d)
-        direct_weights = (
+        if self._source_refreshing:
+            self._retain_before_input_change(
+                status,
+                self._restore_before_fit_change(status, old_geom),
+                current=self._fit_is_current,
+            )
+        self._install_fit_data(
+            status,
+            old_geom,
+            inputs["data"],
+            inputs.get("uncertainty", self._uncertainty_full),
             None
             if "uncertainty" in inputs
-            else inputs.get("weights", self._direct_weights_full)
+            else inputs.get("weights", self._direct_weights_full),
         )
-        params = self._params
-
-        def install(
-            scan: xr.DataArray,
-            uncertainty: xr.DataArray | None,
-            weights: xr.DataArray | None,
-        ) -> None:
-            self._rebuild_ui_for_full_data(
-                scan, params.copy(), uncertainty=uncertainty, direct_weights=weights
-            )
-            with self._history_suppressed():
-                self.tool_status = status
-            self._refresh_main_image()
-            self._write_history = True
-            self._reset_history_stack()
-            self.restoreGeometry(old_geom)
-
-        if self._source_refreshing:
-            prior = self._data_full, self._uncertainty_full, self._direct_weights_full
-            rows = self._result_ds_full
-            if had_fit and self._serialized_fit_result_blob is None:
-                self._cache_fit_result_payload()
-            blob, fresh = self._serialized_fit_result_blob, self._fit_is_current
-
-            def restore() -> None:
-                install(*prior)
-                self._result_ds_full = rows
-                self._serialized_fit_result_blob = blob
-                self._refresh_contents_from_index(mark_fit_stale=not fresh)
-                self._update_param_plot_options()
-                self._update_param_plot()
-
-            self._retain_before_input_change(status, restore, current=fresh)
-        install(data, inputs.get("uncertainty", self._uncertainty_full), direct_weights)
-        self._refresh_contents_from_index()
-        self._update_param_plot()
-        self._mark_fit_stale()
+        self._clear_previous_fit()
         self._notify_data_changed()
 
         if had_fit and self._can_recalculate():

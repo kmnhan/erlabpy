@@ -4037,7 +4037,7 @@ def test_fit1d_multi_fit_history_and_sync_edges(qtbot, monkeypatch) -> None:
 
     win._fit_multi_refresh_pending = True
     win._fit_multi_live_refresh_pending = True
-    win._source_refresh_deferred = True
+    win._standalone_refresh_deferred = True
     win._sync_multi_fit_view(full=True)
     assert events == [
         "curve",

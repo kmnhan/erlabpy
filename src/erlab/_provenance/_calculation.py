@@ -1,0 +1,214 @@
+"""Execute one accepted scientific calculation without a window or a Manager."""
+
+from __future__ import annotations
+
+import json
+import time
+import typing
+from concurrent.futures import CancelledError
+from dataclasses import dataclass
+from functools import cached_property
+
+import numpy as np
+import xarray as xr
+
+import erlab
+from erlab._code_trust import execution_capability_allows
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    import lmfit
+
+    from erlab._code_trust import CodeTrustEntry
+    from erlab._provenance._model import ToolProvenanceOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+
+def edge_report(along, centers, errors) -> xr.Dataset:
+    """Store the measured edge and uncertainties without a fitted callable."""
+    dim = "__goldtool_fit_point__"
+    return xr.Dataset(
+        {
+            "__goldtool_fit_along__": (dim, np.asarray(along, dtype=float)),
+            "__goldtool_edge_center__": (dim, np.asarray(centers, dtype=float)),
+            "__goldtool_edge_stderr__": (dim, np.asarray(errors, dtype=float)),
+        }
+    )
+
+
+def fit_resolution_curve(
+    curve: xr.DataArray,
+    params: Mapping[str, typing.Any],
+    *,
+    start: float,
+    timeout: float,
+    cancelled: Callable[[], bool],
+) -> xr.Dataset:
+    """Fit the averaged EDC and materialize the result on the worker."""
+    timed_out = False
+
+    def stop(*args, **kwargs) -> bool:
+        nonlocal timed_out
+        timed_out = timeout > 0 and time.perf_counter() - start >= timeout
+        return timed_out or cancelled()
+
+    def check() -> None:
+        if cancelled():
+            raise CancelledError
+        if timed_out:
+            raise TimeoutError("The energy resolution fit timed out")
+
+    try:
+        result = erlab.analysis.gold.quick_fit(curve, **params, iter_cb=stop).load()
+    except Exception:
+        check()
+        raise
+    check()
+    return result
+
+
+class ResolutionFit(typing.NamedTuple):
+    """Arguments of the accepted average and energy resolution fit."""
+
+    y_range: tuple[float, float]
+    eV_range: tuple[float, float]
+    method: str
+    temp: float
+    resolution: float
+    center: float
+    fix_temp: bool
+    fix_center: bool
+    fix_resolution: bool
+    bkg_slope: bool
+    max_nfev: int
+    timeout: float
+    options: dict[str, bool | str]
+
+    def run(self, data: xr.DataArray, cancelled: Callable[[], bool]) -> xr.Dataset:
+        from erlab._provenance._settings import ExecutionSettings
+
+        (along,) = [dim for dim in data.dims if dim != "eV"]
+        params = self._asdict()
+        for key in ("y_range", "timeout", "options"):
+            del params[key]
+        with ExecutionSettings.from_options(self.options).scope():
+            with xr.set_options(keep_attrs=True):
+                curve = data.sel({along: slice(*self.y_range)}).mean([along])
+            ds = fit_resolution_curve(
+                curve,
+                params,
+                start=time.perf_counter(),
+                timeout=self.timeout,
+                cancelled=cancelled,
+            )
+        if not ds.modelfit_results.item().success:
+            raise ValueError("The energy resolution fit did not converge")
+        return ds
+
+
+def resolution_report(result: xr.Dataset, settings: str | None) -> xr.Dataset:
+    """Retain the numerical fit and its settings without a serialized model."""
+    report = result.drop_vars("modelfit_results", errors="ignore").copy(deep=False)
+    report.modelfit_best_fit.attrs["fit_settings"] = settings
+    return report.rename(
+        {name: f"__resolution_{name}" for name in (*report.data_vars, *report.dims)}
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CalculationResult:
+    """Numerical output only. The graph already owns the operation and operands."""
+
+    data: xr.DataArray
+    report: xr.Dataset | None = None
+    fit: xr.Dataset | None = None
+    # Let the editor distinguish an unchanged fitted value from a draft.
+    previous_params: tuple[lmfit.Parameters, ...] = ()
+
+
+@dataclass(frozen=True)
+class Calculation:
+    """An isolated worker input with no reference to any live graph or widget."""
+
+    inputs: Mapping[str, xr.DataArray]
+    operations: tuple[ToolProvenanceOperation, ...]
+    execution: ExecutionSettings
+    report: xr.Dataset | None
+
+    primary: str
+
+    def __post_init__(self) -> None:
+        if not self.operations and self.report is None:
+            raise ValueError(
+                "This checkpoint needs an explicit calculation in the tool"
+            )
+
+    @cached_property
+    def code_entries(self) -> tuple[CodeTrustEntry, ...]:
+        from erlab._provenance._trust import selection_code_trust_entries
+
+        entries = selection_code_trust_entries(
+            self.operations, location_prefix="workspace/provenance"
+        )
+        if self.report is not None:
+            from erlab._provenance._fit import FIT_CURVE, FIT_ROWS, fit_code_entry
+
+            for name in (FIT_CURVE, FIT_ROWS):
+                if (
+                    name in self.report
+                    and (entry := fit_code_entry(self.report[name].values)) is not None
+                ):
+                    return (*entries, entry)
+        return entries
+
+    def run(
+        self, cancelled: Callable[[], bool], *, authorization: object | None = None
+    ) -> CalculationResult:
+        from erlab._provenance._calls import CallOperation
+        from erlab._provenance._operations import GoldFitOperation, ModelFitOperation
+
+        if cancelled():
+            raise CancelledError
+        if not execution_capability_allows(authorization, self.code_entries):
+            raise PermissionError("The recorded fit requires approval")
+        operation = self.operations[-1] if self.operations else None
+        data = self.inputs[self.primary]
+        if (
+            self.report is None
+            and len(self.operations) == 1
+            and isinstance(operation, CallOperation)
+        ):
+            with self.execution.scope():
+                return CalculationResult(operation.apply(data).compute())
+        if isinstance(operation, GoldFitOperation):
+            with self.execution.scope():
+                centers, errors = operation.fit_edge(data)
+                if cancelled():
+                    raise CancelledError
+                model = operation.fit_model(centers, errors)
+                return CalculationResult(
+                    erlab.analysis.gold.edge_model_data(model),
+                    edge_report(centers[operation.along], centers, errors),
+                )
+        if self.report is not None:
+            if operation is None and "__resolution_modelfit_best_fit" in self.report:
+                signature = self.report["__resolution_modelfit_best_fit"].attrs[
+                    "fit_settings"
+                ]
+                settings = ResolutionFit(*json.loads(signature))
+                result = settings.run(data, cancelled)
+                return CalculationResult(
+                    result.modelfit_best_fit,
+                    resolution_report(result, signature),
+                    result,
+                )
+            from erlab._provenance._fit import FIT_CURVE, FIT_ROWS, refit
+
+            if (operation is None or isinstance(operation, ModelFitOperation)) and (
+                FIT_CURVE in self.report or FIT_ROWS in self.report
+            ):
+                return CalculationResult(
+                    *refit(self.inputs, self.report, operation, cancelled)
+                )
+        raise ValueError("This checkpoint needs an explicit calculation in the tool")

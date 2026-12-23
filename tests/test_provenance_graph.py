@@ -10,6 +10,7 @@ import pytest
 import xarray as xr
 
 from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Recipe
+from erlab._provenance._calculation import Calculation, CalculationResult
 from erlab._provenance._records import ToolInput
 
 
@@ -1684,11 +1685,10 @@ def test_window_edits_cannot_replace_a_tool_calculation(graph, change):
 def _worker_graph(**kwargs):
     requests = []
 
-    def start(request):
-        requests.append(request)
-        return False
+    def schedule(request, run):
+        requests.append((request, run))
 
-    return ProvenanceGraph(run_tool=start, **kwargs), requests
+    return ProvenanceGraph(schedule_tool=schedule, **kwargs), requests
 
 
 def test_calculation_request_owns_report_and_rejects_superseded_inputs():
@@ -1741,7 +1741,7 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs():
     assert graph.is_stale("fit")
     assert graph.tracked_inputs("fit")[0].revision_id == key
     assert graph.refresh("fit") is None
-    (refresh,) = jobs
+    ((refresh, run),) = jobs
     assert refresh.inputs[0].revision_id != key
     EntryBranch(graph, {"fit": "copy"}).attach({})
     document = GraphDocument.capture(graph)
@@ -1758,9 +1758,14 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs():
     for uid in ("fit", "copy"):
         assert restored.tool_report(uid).coefficients.item() == 3
         assert restored.is_stale(uid)
-    accept(refresh, "updated")
-    assert not graph.is_stale("fit")
-    assert graph.tool_report("fit").coefficients.item() == 4
+    with pytest.raises(ValueError, match="planned"):
+        accept(refresh, "unauthorized")
+    # A renamed array cannot reproduce this imported report.
+    run()
+    with pytest.raises(ValueError, match="explicit calculation"):
+        graph.finish_worker(refresh)
+    assert graph.is_stale("fit")
+    assert graph.tool_report("fit").coefficients.item() == 3
     assert graph.tool_report("copy").coefficients.item() == 3
 
 
@@ -1862,7 +1867,7 @@ def test_later_calculation_preserves_selection_settings(graph):
         selected = raw.mean("run")
     with xr.set_options(keep_attrs=False):
         request = graph.tool_request("tool")
-        xr.testing.assert_identical(graph.request_data(request)["data"], selected)
+        xr.testing.assert_identical(graph.read_operand(request.inputs[0]), selected)
         expected = selected.rename("preview")
         graph.adopt_tool_preview(
             "tool",
@@ -2038,7 +2043,7 @@ def test_graph_replays_a_selected_preview_without_an_editor():
     def unexpected(*args):
         pytest.fail("A recorded calculation must not ask a host to plan its inputs")
 
-    graph = ProvenanceGraph(plan_checkpoint=unexpected, run_tool=unexpected)
+    graph = ProvenanceGraph(plan_checkpoint=unexpected, schedule_tool=unexpected)
     raw = xr.DataArray([1.0, 2.0, 3.0], dims="x", name="scan")
     key = graph.add_source("scan", raw)
     steps = (IselOperation(kwargs={"x": slice(1, None)}),)
@@ -2100,24 +2105,19 @@ def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph)
 
 
 def _file_calculations(file_graph, *names):
-    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._operations import ArithmeticOperation, RenameOperation
     from erlab._provenance._settings import ExecutionSettings
 
     graph, _, load, _ = file_graph
     jobs = []
-
-    def start(request):
-        assert request.require_result
-        jobs.append(request)
-        return False
-
-    graph._run_tool = start
+    graph._schedule_tool = lambda request, run: jobs.append((request, run))
     key = graph.derive("scan", load)
     for name in names:
         graph.adopt_tool_preview(
             name,
-            operations=(),
+            operations=(ArithmeticOperation.from_scalar("*", 2),),
             execution=ExecutionSettings.capture(),
+            retain=True,
             preview=(f"accepted-{name}", graph.data(key) * 2),
             tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),),
             stale=False,
@@ -2126,6 +2126,124 @@ def _file_calculations(file_graph, *names):
             f"view-{name}", Recipe.bind(RenameOperation(name="view"), Follow(name))
         )
     return jobs
+
+
+def test_refresh_rechecks_a_deferred_file_after_the_worker_reads_it(tmp_path):
+    from erlab._provenance import FileVersion
+    from erlab._provenance._operations import ArithmeticOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    path = tmp_path / "source.nc"
+    graph, jobs = _worker_graph()
+    data = xr.DataArray([1.0, 2.0], dims="x", name="scan")
+    data.to_netcdf(path, engine="h5netcdf")
+    with xr.open_dataarray(path, engine="h5netcdf", chunks={}) as source:
+        key = graph.add_source("scan", source, backing=FileVersion.capture(path))
+    graph.adopt_tool_preview(
+        "fit",
+        operations=(ArithmeticOperation.from_scalar("*", 2),),
+        execution=ExecutionSettings(),
+        retain=True,
+        preview=("first", data * 2),
+        tracked_inputs=(ToolInput("data", Follow("scan"), key, primary=True),),
+        stale=True,
+    )
+    assert not graph.has_independent_checkpoint(key)
+    assert graph.refresh("fit") is None
+    ((request, run),) = jobs
+    run()
+    replacement = tmp_path / "replacement.nc"
+    (data * 3).to_netcdf(replacement, engine="h5netcdf")
+    replacement.replace(path)
+    with pytest.raises(OSError, match="has changed"):
+        graph.finish_worker(request)
+    assert graph.current_revision("fit") == "first"
+    assert graph.is_stale("fit")
+
+
+def test_refresh_does_not_duplicate_a_staged_worker(file_graph):
+    graph, path, _, reads = file_graph
+    jobs = _file_calculations(file_graph, "first", "second")
+    xr.DataArray([3, 6]).to_netcdf(path, engine="h5netcdf")
+    graph.reload("view-first", additional=("view-second",))
+    request, run = jobs.pop()
+    run()
+    graph.finish_worker(request)
+    second, run = jobs.pop()
+    graph.reload(f"view-{request.entry_id}")
+    assert not jobs
+    with pytest.raises(ValueError, match="pending"):
+        graph.tool_request(request.entry_id)
+    assert graph.pending_request(request.entry_id) is request
+    graph.abort_tool(request)
+    assert graph.pending_request(request.entry_id) is None
+    assert not graph.request_current(second)
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize("action", ["open", "close", "edit"])
+def test_reload_uses_current_sibling_views_when_publishing(file_graph, action):
+    from erlab._provenance._operations import ArithmeticOperation, ConcatOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    graph, path, _, _ = file_graph
+    jobs = _file_calculations(file_graph, "other")
+    key = graph.current_revision("scan")
+    graph.adopt_tool_preview(
+        "fit",
+        operations=(ArithmeticOperation.from_scalar("*", 3),),
+        execution=ExecutionSettings(),
+        retain=True,
+        preview=("first", graph.data(key) * 3),
+        tracked_inputs=(
+            ToolInput(
+                "data",
+                Follow("scan"),
+                key,
+                primary=True,
+                views=(("compare", "other_0"),),
+            ),
+        ),
+        stale=False,
+    )
+
+    def add_view():
+        graph.submit_tool_output(
+            "compare",
+            graph.tool_output("fit", "compare"),
+            (ConcatOperation(dim="run", input_count=2),),
+        )
+
+    if action != "open":
+        add_view()
+    xr.DataArray([3, 6]).to_netcdf(path, engine="h5netcdf")
+    graph.reload("fit", additional=("other",))
+    request, run = jobs.pop()
+    assert request.entry_id == "fit"
+    run()
+    graph.finish_worker(request)
+    second, run = jobs.pop()
+    if action == "open":
+        add_view()
+    elif action == "close":
+        graph.remove_entry("compare")
+    else:
+        graph.set_auto("compare", enabled=True)
+    run()
+    graph.finish_worker(second)
+    assert graph.current_revision("fit") != "first"
+    if action == "close":
+        assert "compare" not in graph
+    else:
+        assert graph.entry("compare").auto == (action == "edit")
+        assert graph.next_inputs("compare")[1] == (
+            "other_0",
+            graph.current_revision("scan"),
+        )
+        graph.refresh("compare")
+        np.testing.assert_array_equal(
+            graph.data(graph.current_revision("compare")), [[9, 18], [3, 6]]
+        )
 
 
 def test_reload_groups_wait_for_every_selected_prerequisite():
@@ -2191,33 +2309,43 @@ def test_plan_checks_later_calculations_before_reading_files(file_graph):
     assert reads == initial_reads
     graph.set_recalculate("right", enabled=True)
     assert graph.reload("view-left", additional=("view-right",)) is None
-    (request,) = jobs
-    with pytest.raises(ValueError, match="result"):
+    ((request, _),) = jobs
+    with pytest.raises(ValueError, match="planned"):
         graph.clear_tool_preview(request.entry_id, request=request)
     graph.abort_tool(request)
 
 
-def test_worker_cannot_report_success_without_publishing(file_graph):
+def test_worker_cannot_supply_a_different_report(file_graph, monkeypatch):
     graph, _, _, _ = file_graph
     jobs = _file_calculations(file_graph, "fit")
     previous = graph.entry("fit")
     graph.set_checkpoint_stale("fit", stale=True)
+    assert graph.refresh("fit") is None
+    ((request, run),) = jobs
+    with pytest.raises(RuntimeError, match="not finished"):
+        graph.finish_worker(request)
+    original = Calculation.run
 
-    def incomplete(request):
-        jobs.append(request)
-        return True
+    def wrong_report(self, *args, **kwargs):
+        return CalculationResult(original(self, *args, **kwargs).data, xr.Dataset())
 
-    graph._run_tool = incomplete
-    with pytest.raises(RuntimeError, match="publish"):
-        graph.refresh("fit")
-    assert not graph.request_current(jobs[0])
+    monkeypatch.setattr(Calculation, "run", wrong_report)
+    run()
+    with pytest.raises(ValueError, match="report"):
+        graph.finish_worker(request)
+    assert not graph.request_current(request)
     assert graph.current_revision("fit") == previous.revision_id
     assert graph.is_stale("fit")
 
 
-def test_reload_resumes_all_selected_views_after_shared_file_read(file_graph):
+@pytest.mark.parametrize("finish", ["commit", "cancel", "file_changed", "superseded"])
+def test_reload_resumes_all_selected_views_after_shared_file_read(file_graph, finish):
+    from erlab._provenance._document import GraphDocument
+
     graph, path, _, reads = file_graph
     jobs = _file_calculations(file_graph, "left", "right")
+    initial = GraphDocument.capture(graph)
+    revisions = graph.revision_ids
     latest = xr.DataArray([2, 4])
     latest.to_netcdf(path, engine="h5netcdf")
     published = set()
@@ -2226,19 +2354,30 @@ def test_reload_resumes_all_selected_views_after_shared_file_read(file_graph):
         is None
     )
     completed = set()
-    for _ in range(2):
-        (job,) = jobs
+    for index in range(2):
+        ((job, run),) = jobs
         jobs.clear()
         completed.add(job.entry_id)
-        xr.testing.assert_identical(graph.request_data(job)["data"], latest)
-        graph.adopt_tool_preview(
-            job.entry_id,
-            request=job,
-            operations=(),
-            execution=job.execution,
-            preview=(f"finished-{job.entry_id}", latest * 2),
-            stale=False,
-        )
+        run()
+        assert not published
+        assert GraphDocument.capture(graph) == initial
+        assert graph.revision_ids == revisions
+        if index and finish != "commit":
+            if finish == "file_changed":
+                (latest * 4).to_netcdf(path, engine="h5netcdf")
+                with pytest.raises(OSError, match="changed"):
+                    graph.finish_worker(job)
+            elif finish == "superseded":
+                graph.set_auto("view-left", enabled=True)
+                initial = GraphDocument.capture(graph)
+                assert not graph.request_current(job)
+            graph.abort_tool(job)
+            assert not graph.request_current(job)
+            assert not published
+            assert GraphDocument.capture(graph) == initial
+            assert graph.revision_ids == revisions
+            return
+        graph.finish_worker(job)
     assert completed == {"left", "right"}
     assert published == {"scan", "left", "right", "view-left", "view-right"}
     assert reads == [str(path)] * 2
@@ -2299,36 +2438,26 @@ def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, 
         assert graph.reload("view-fit") is None
         assert GraphDocument.capture(graph) == previous
         assert graph.revision_ids == initial_ids
-        (job,) = jobs
+        ((job, run),) = jobs
         jobs.clear()
-        xr.testing.assert_identical(graph.request_data(job)["data"], scan)
-        return job, scan * 2
+        run()
+        return job
 
-    def publish(job, result):
-        graph.adopt_tool_preview(
-            "fit",
-            request=job,
-            operations=(),
-            execution=job.execution,
-            preview=("finished", result),
-            stale=False,
-            retain=True,
-        )
-
-    cancelled, _ = reload(2)
+    cancelled = reload(2)
     graph.abort_tool(cancelled)
     assert GraphDocument.capture(graph) == previous
-    superseded, value = reload(3)
+    superseded = reload(3)
     xr.DataArray([4, 8]).to_netcdf(path, engine="h5netcdf")
     with pytest.raises(OSError, match="has changed"):
-        publish(superseded, value)
+        graph.finish_worker(superseded)
     graph.abort_tool(superseded)
     assert GraphDocument.capture(graph) == previous
-    job, result = reload(5)
-    publish(job, result)
+    job = reload(5)
+    graph.finish_worker(job)
+    result = xr.DataArray([10, 20])
     assert not graph.is_stale("fit")
     assert not graph.is_stale("view-fit")
-    assert graph.current_revision("fit") == "finished"
+    assert graph.current_revision("fit") not in initial_ids
     used = graph.entry("fit").tracked_inputs[0]
     if not closed:
         assert graph.current_revision("scan") == used.revision_id
@@ -2342,23 +2471,17 @@ def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, 
 
 
 def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
-    from erlab._provenance._operations import RenameOperation
+    from erlab._provenance._operations import ArithmeticOperation, RenameOperation
     from erlab._provenance._settings import ExecutionSettings
 
-    jobs = []
     callbacks = []
-
-    def run(request):
-        assert request.require_result
-        jobs.append(request)
-        return False
-
-    graph = ProvenanceGraph(run_tool=run, schedule_auto=callbacks.append)
+    graph, jobs = _worker_graph(schedule_auto=callbacks.append)
     raw = graph.add_source("scan", xr.DataArray(1))
     graph.adopt_tool_preview(
         "fit",
-        operations=(),
+        operations=(ArithmeticOperation.from_scalar("*", 3),),
         execution=ExecutionSettings(),
+        retain=True,
         preview=("accepted", xr.DataArray(3)),
         stale=False,
         tracked_inputs=(ToolInput("data", Follow("scan"), raw, primary=True),),
@@ -2367,7 +2490,7 @@ def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
         graph.derive(name, Recipe.bind(RenameOperation(name=name), Follow("fit")))
     graph.adopt_checkpoint("scan", "new", xr.DataArray(2))
     assert graph.refresh("other") is None
-    (cancelled,) = jobs
+    ((cancelled, _),) = jobs
     graph.abort_tool(cancelled)
     assert not graph.request_current(cancelled)
     assert graph.refresh("requested") is None
@@ -2377,19 +2500,12 @@ def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
     with pytest.raises(ValueError, match="pending"):
         graph.tool_request("fit")
     assert len(jobs) == 2
-    request = jobs[-1]
+    request, run = jobs[-1]
     assert request.inputs[0].revision_id == "new"
     assert graph.current_revision("fit") == "accepted"
-    graph.adopt_tool_preview(
-        "fit",
-        request=request,
-        operations=(),
-        execution=request.execution,
-        preview=("completed", xr.DataArray(6)),
-        stale=False,
-    )
-    (resume,) = callbacks
-    resume()
+    run()
+    graph.finish_worker(request)
+    assert not callbacks  # Manual updates finish without scheduling Auto.
     for name in ("requested", "second"):
         assert not graph.is_stale(name)
         assert graph.data(graph.current_revision(name)).item() == 6
@@ -2427,9 +2543,8 @@ def test_editor_tracks_an_input_before_its_first_run():
             ),
         )
     assert graph.is_stale("editor")
-    assert graph.refresh("editor") is None
-    (request,) = jobs
-    graph.clear_tool_preview("editor", request=request)
+    assert graph.refresh("editor") == "second"
+    assert not jobs
     assert not graph.is_stale("editor")
     assert not graph.tool_result_revisions("editor")
     assert raw not in graph.checkpoint_ids
@@ -5505,7 +5620,11 @@ def test_deleting_tool_step_does_not_transfer_ownership_to_next_step(graph, grou
 
 
 def test_tool_output_reapplies_accepted_inputs_without_refresh():
-    from erlab._provenance._operations import ConcatOperation, IselOperation
+    from erlab._provenance._operations import (
+        ArithmeticOperation,
+        ConcatOperation,
+        IselOperation,
+    )
 
     def unexpected(*args):
         pytest.fail("Reapplying the accepted result asked the host for a new input")
@@ -5519,7 +5638,8 @@ def test_tool_output_reapplies_accepted_inputs_without_refresh():
     graph.adopt_checkpoint("target", "second", data + 1)
     graph.adopt_tool_preview(
         "editor",
-        operations=(),
+        operations=(ArithmeticOperation.from_scalar("+", 0),),
+        retain=True,
         execution=ExecutionSettings.capture(),
         preview=("first", data),
         stale=False,
@@ -5570,16 +5690,10 @@ def test_tool_output_reapplies_accepted_inputs_without_refresh():
     assert joined.origin("other_1").role == "source"
     graph.adopt_checkpoint("target", "new", data + 20)
     assert graph.refresh("editor") is None
-    (request,) = jobs
-    graph.adopt_tool_preview(
-        "editor",
-        request=request,
-        operations=(),
-        execution=joined.execution,
-        preview=("next", data + 10),
-        stale=False,
-    )
-    expected = xr.concat([data + 10, data + 20, data + 2], dim="run")
+    ((request, run),) = jobs
+    run()
+    graph.finish_worker(request)
+    expected = xr.concat([data, data + 20, data + 2], dim="run")
     xr.testing.assert_identical(
         graph.data(graph.refresh("result")), expected.isel(x=slice(1, 4))
     )
@@ -5601,9 +5715,20 @@ def _reference_with_target(graph):
     return graph.tool_request("editor")
 
 
-def test_request_reads_only_calculation_operands(graph):
+def test_request_reads_only_calculation_operands(graph, monkeypatch):
     request = _reference_with_target(graph)
-    assert graph.request_data(request).keys() == {"scan"}
+    graph.abort_tool(request)
+    read = graph.read_operand
+    reads = []
+
+    def observe(item, *args, **kwargs):
+        reads.append(item.name)
+        return read(item, *args, **kwargs)
+
+    monkeypatch.setattr(graph, "read_operand", observe)
+    graph.adopt_checkpoint("raw", "next", xr.DataArray([3.0]))
+    graph.refresh("editor")
+    assert reads == ["scan"]
     assert graph.current_revision("editor") == graph.current_revision("raw")
 
 
@@ -5675,9 +5800,9 @@ def test_tool_result_and_changed_targets_publish_together():
     before = graph.workspace_version
     revisions = graph.revision_ids
     assert graph.refresh("editor") is None
-    (request,) = jobs
-    with pytest.raises(ValueError, match="operand"):
-        accept(request, "invalid", data + 10, tracked_inputs=(scan,))
+    ((request, run),) = jobs
+    with pytest.raises(ValueError, match="planned"):
+        accept(request, "invalid", data + 10)
     assert graph.revision_ids == revisions
     assert graph.workspace_version == before
     assert graph.current_revision("editor") == "first"
@@ -5692,10 +5817,17 @@ def test_tool_result_and_changed_targets_publish_together():
         for name in ("one", "two"):
             observed[name] = (graph.current_revision("editor"), graph.next_inputs(name))
 
-    accept(request, "next", data + 10, on_commit=observe)
+    from contextlib import nullcontext
+
+    graph._install = lambda updates: nullcontext(observe)
+    run()
+    graph.finish_worker(request)
+    graph._install = None
     assert graph.workspace_version[0] == before[0] + 1
+    current = graph.current_revision("editor")
+    assert current != "first"
     for name in ("one", "two"):
-        assert observed[name] == ("next", (("data", "next"), ("other_0", "next-raw")))
+        assert observed[name] == (current, (("data", current), ("other_0", "next-raw")))
         accepted = graph.revision(graph.refresh(name)).producer
         assert accepted.origin("other_0").role == "source"
         expected = xr.concat([(data + 10).fillna(0), data + 10], dim="run")

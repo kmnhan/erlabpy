@@ -6,7 +6,6 @@ import contextlib
 import copy
 import dataclasses
 import functools
-import hashlib
 import json
 import logging
 import pathlib
@@ -25,14 +24,22 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab.interactive.utils
+from erlab._provenance import _fit as recorded_fit
 from erlab._provenance._checkpoint import checkpoint_data
+from erlab._provenance._fit import (
+    _broadcast_weights,
+    _validate_uncertainty_input,
+    _validate_uncertainty_values,
+    _validate_weights_input,
+    _validate_weights_values,
+)
 from erlab._provenance._fit_code_trust import (
     lmfit_expression_model_code_entries,
     lmfit_model_code_entry,
     lmfit_model_safe_parameter_expressions,
     lmfit_parameter_expression_entries,
-    lmfit_result_code_entry,
 )
+from erlab._provenance._settings import ExecutionSettings
 from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.analysis.fit._parameter import _broadcast_uncertainty
 from erlab.interactive._code_trust import execution_capability_allows
@@ -350,82 +357,6 @@ def _library_lmfit_model_classes() -> tuple[type[lmfit.Model], ...]:
         ):
             classes.add(candidate)
     return tuple(classes)
-
-
-def _validate_uncertainty_input(
-    data: xr.DataArray, uncertainty: xr.DataArray | None
-) -> xr.DataArray | None:
-    """Validate an absolute standard-uncertainty input against fit data."""
-    if uncertainty is None:
-        return None
-    _validate_uncertainty_values(data, _broadcast_uncertainty(data, uncertainty))
-    return uncertainty
-
-
-def _validate_uncertainty_values(
-    data: xr.DataArray, uncertainty: xr.DataArray
-) -> np.ndarray:
-    """Validate uncertainty values that correspond to finite fit data."""
-    data_values = np.asarray(data.values)
-    uncertainty_values = np.asarray(uncertainty.values)
-    invalid = ~np.isfinite(uncertainty_values) | (uncertainty_values <= 0)
-    if np.any(invalid & np.isfinite(data_values)):
-        raise ValueError(
-            "`uncertainty` must be finite and strictly positive wherever `data` "
-            "is finite"
-        )
-    return uncertainty_values
-
-
-def _validate_weights_input(
-    data: xr.DataArray, weights: xr.DataArray | None
-) -> xr.DataArray | None:
-    """Validate direct fit weights against fit data."""
-    if weights is None:
-        return None
-    if not isinstance(weights, xr.DataArray):
-        raise TypeError("`weights` must be an xarray.DataArray")
-    if not np.issubdtype(weights.dtype, np.number) or np.issubdtype(
-        weights.dtype, np.complexfloating
-    ):
-        raise TypeError("`weights` must contain real numeric values")
-    extra_dims = set(weights.dims).difference(data.dims)
-    if extra_dims:
-        raise ValueError(
-            "`weights` dimensions must be a subset of the data dimensions; "
-            f"unexpected dimensions: {sorted(map(str, extra_dims))}"
-        )
-    try:
-        aligned_data, aligned_weights = xr.align(
-            data, weights, join="exact", copy=False
-        )
-        broadcast_weights = aligned_weights.broadcast_like(aligned_data).transpose(
-            *aligned_data.dims
-        )
-    except (ValueError, TypeError) as exc:
-        raise ValueError(
-            "`weights` must align exactly and broadcast to the shape of `data`"
-        ) from exc
-    _validate_weights_values(aligned_data, broadcast_weights)
-    return weights
-
-
-def _validate_weights_values(data: xr.DataArray, weights: xr.DataArray) -> np.ndarray:
-    """Validate weights that correspond to finite fit data."""
-    data_values = np.asarray(data.values)
-    weight_values = np.asarray(weights.values)
-    invalid = ~np.isfinite(weight_values) | (weight_values < 0)
-    if np.any(invalid & np.isfinite(data_values)):
-        raise ValueError(
-            "`weights` must be finite and nonnegative wherever `data` is finite"
-        )
-    return weight_values
-
-
-def _broadcast_weights(data: xr.DataArray, weights: xr.DataArray) -> xr.DataArray:
-    """Return weights aligned and broadcast in data dimension order."""
-    _, aligned = xr.align(data, weights, join="exact", copy=False)
-    return aligned.broadcast_like(data).transpose(*data.dims)
 
 
 def _uncertainty_from_weights(weights: xr.DataArray) -> xr.DataArray:
@@ -1101,19 +1032,17 @@ class _FitWorker(threading.Thread):
             return None
 
         try:
-            result_ds = self._fit_data.xlm.modelfit(
+            result_ds = recorded_fit.fit_curve(
+                self._fit_data,
                 self._coord_name,
-                model=self._model,
-                params=self._params,
+                self._model,
+                self._params,
                 weights=self._weights,
                 scale_covar=self._scale_covar,
-                max_nfev=self._max_nfev if self._max_nfev > 0 else None,
+                max_nfev=self._max_nfev,
                 method=self._method,
-                iter_cb=_callback,
+                callback=_callback,
             )
-            # Resolve lazy fit outputs while the worker is alive so callbacks do not
-            # outlive the thread object.
-            result_ds = result_ds.load()
         except Exception:
             if timed_out:
                 outcome = _FitWorkerOutcome("timed_out")
@@ -1354,7 +1283,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             assign="result",
         )
     )
-    _PERSISTED_FIT_RESULT_VAR: typing.ClassVar[str] = "__ftool_fit_result__"
+    _PERSISTED_FIT_RESULT_VAR: typing.ClassVar[str] = recorded_fit.FIT_CURVE
     _PERSISTED_FIT_RESULT_DIM: typing.ClassVar[str] = "__ftool_fit_result_bytes__"
     _PERSISTED_FIT_CURRENT_ATTR: typing.ClassVar[str] = "__ftool_fit_is_current__"
     _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ("refit_on_source_update",)
@@ -1362,8 +1291,6 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     _CODE_TRUST_POLICY_VERSION = 3
     _MODEL_CODE_TRUST_FEATURE = "erlab.fit.serialized-model"
     _PARAMETER_CODE_TRUST_FEATURE = "erlab.fit.parameter-expression"
-    _FIT_RESULT_CODE_TRUST_FEATURE = "erlab.fit.serialized-result"
-    _FIT_RESULT_CODE_TRUST_LOCATION = "fit-result"
     _direct_weights: xr.DataArray | None
     _direct_weights_name: str
 
@@ -4412,7 +4339,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self, result_ds: xr.Dataset, t0: float, *, request: ToolRequest | None = None
     ) -> lmfit.Parameters:
         with self._install_calculation(request) as undo:
-            if request is not None and not request.refresh:
+            if request is not None:
                 previous = self._last_result_ds
                 params = self._params
                 restored = self._figure_fit_restored_indices.copy()
@@ -4540,13 +4467,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._cache_fit_result_payload()
         self._set_fit_stats(restore.result)
 
-    @classmethod
-    def _fit_result_code_trust_entry(cls, blob: np.ndarray):
-        return lmfit_result_code_entry(
-            np.asarray(blob, dtype=np.uint8).tobytes(),
-            feature=cls._FIT_RESULT_CODE_TRUST_FEATURE,
-            location=cls._FIT_RESULT_CODE_TRUST_LOCATION,
-        )
+    _fit_result_code_trust_entry = staticmethod(recorded_fit.fit_code_entry)
 
     def _code_trust_payload_entries(self):
         blob = self._fit_result_blob_for_persistence()
@@ -5128,6 +5049,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         finally:
             self._finish_fit_multi_history()
 
+    def _show_graph_progress(self, active: bool) -> None:
+        self._set_fit_running(active, multi=False, emit_info=False)
+
     def _set_fit_running(
         self,
         running: bool,
@@ -5440,6 +5364,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if result_ds.attrs.get("__figure_fit_captured__"):
             return
         result_ds.attrs["__figure_fit_captured__"] = 1
+        result_ds.attrs["__figure_fit_execution__"] = json.dumps(
+            ExecutionSettings.capture().as_dict()
+        )
         result_ds.attrs["__figure_fit_configuration__"] = (
             self._figure_fit_configuration()
         )
@@ -5483,14 +5410,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     def _figure_fit_configuration(self) -> str:
         weighting = self._figure_fit_weighting_data()
-        weighting_token = None
-        if weighting is not None:
-            values = np.asarray(weighting.values)
-            weighting_token = (
-                str(values.dtype),
-                values.shape,
-                hashlib.sha256(values.tobytes()).hexdigest(),
-            )
+        weighting_token = recorded_fit.weighting_token(weighting)
         return json.dumps(
             {
                 "model": self._serialized_model_state,
@@ -6263,67 +6183,133 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         elif "uncertainty" in inputs:
             self._uncertainty = inputs["uncertainty"]
 
+    def _restore_before_fit_change(self, status, geom):
+        prior = self._data, self._uncertainty, self._direct_weights
+        result, blob, fresh = (
+            self._last_result_ds,
+            self._serialized_fit_result_blob,
+            self._fit_is_current,
+        )
+
+        def restore() -> None:
+            self._install_fit_data(status, geom, *prior)
+            self._serialized_fit_result_blob = blob
+            if result is not None:
+                self._apply_restored_fit_result(result, fit_is_current=fresh)
+
+        return restore
+
+    @classmethod
+    def _refitted_status(cls, status, result):
+        """Move controls that still show the previous fit. Preserve edited rows."""
+        if result is None or result.fit is None:
+            return status
+        state = status.model_copy(deep=True)
+        rows = state.state2d
+        indices = [0] if rows is None else result.fit[recorded_fit.ROW_INDEX].values
+        for index, before, after in zip(
+            indices,
+            result.previous_params,
+            result.fit.modelfit_results.values.flat,
+            strict=True,
+        ):
+            current = rows is None or index == rows.current_idx
+            controls = state.params if current else rows.params_full[index]
+            if controls is None:
+                continue
+            # Compare values, constraints and bounds, ignoring estimated errors.
+            if [p[:7] for p in controls] != [
+                p[:7] for p in cls._serialize_params(before)
+            ]:
+                continue
+            params = cls._serialize_params(after.params)
+            if current:
+                state.params = params
+            if rows is not None:
+                rows.params_full[index] = params
+        return state
+
+    @classmethod
+    def _updated_calculation_attrs(cls, attrs, calculation) -> None:
+        super()._updated_calculation_attrs(attrs, calculation)
+        status = cls.StateModel.model_validate_json(attrs["tool_state"])
+        attrs["tool_state"] = cls._tool_state_json(
+            cls._refitted_status(status, calculation.result),
+            set(cls._GRAPH_STATE_FIELDS),
+        )
+
+    def _install_graph_calculation(self, calculation, data, undo) -> None:
+        del data
+        status = self._saved_tool_status()
+        geom = self.saveGeometry()
+        undo.callback(self._restore_before_fit_change(status, geom))
+        fresh = self._fit_is_current
+        inputs = calculation.inputs
+        result = calculation.result
+        self._install_fit_data(
+            self._refitted_status(status, result),
+            geom,
+            inputs["data"],
+            inputs.get("uncertainty"),
+            inputs.get("weights"),
+        )
+        if result is None:
+            self._clear_previous_fit()
+        else:
+            self._serialized_fit_result_blob = calculation.report[
+                self._PERSISTED_FIT_RESULT_VAR
+            ].values
+            self._apply_restored_fit_result(result.fit, fit_is_current=fresh)
+
+    def _install_fit_data(self, status, old_geom, data, uncertainty, weights) -> None:
+        old_cw = self.centralWidget()
+        if old_cw is not None:
+            old_cw.setParent(None)
+            old_cw.deleteLater()
+        self._invalidate_fit_result_payload()
+        self._reset_fit_state(
+            data,
+            self._model,
+            self._params.copy(),
+            uncertainty=uncertainty if weights is None else None,
+            direct_weights=weights,
+            data_name=self._data_name,
+            model_name=self._model_name,
+        )
+        self._build_ui()
+        with self._history_suppressed():
+            self.tool_status = status
+        self._write_history = True
+        self._reset_history_stack()
+        self.restoreGeometry(old_geom)
+
+    def _clear_previous_fit(self) -> None:
+        self._set_fit_stats(None)
+        self._update_fit_curve()
+        self._mark_fit_stale()
+
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
         if self._fit_running():
             self._cancel_fit_for_state_change()
-        had_fit = self._last_result_ds is not None
+        refit = self._last_result_ds is not None and self._can_recalculate()
         status = self._saved_tool_status()
         old_geom = self.saveGeometry()
-        params = self._params
-        prior = self._data, self._uncertainty, self._direct_weights
-
-        def install(
-            data: xr.DataArray,
-            uncertainty: xr.DataArray | None,
-            weights: xr.DataArray | None,
-        ) -> None:
-            old_cw = self.centralWidget()
-            if old_cw is not None:
-                old_cw.setParent(None)
-                old_cw.deleteLater()
-            self._invalidate_fit_result_payload()
-            self._reset_fit_state(
-                data,
-                self._model,
-                params.copy(),
-                uncertainty=uncertainty if weights is None else None,
-                direct_weights=weights,
-                data_name=self._data_name,
-                model_name=self._model_name,
-            )
-            self._build_ui()
-            with self._history_suppressed():
-                self.tool_status = status
-            self._write_history = True
-            self._reset_history_stack()
-            self.restoreGeometry(old_geom)
-
-        refit = had_fit and self._can_recalculate()
         if self._source_refreshing:
-            result, blob, fresh = (
-                self._last_result_ds,
-                self._serialized_fit_result_blob,
-                self._fit_is_current,
+            self._retain_before_input_change(
+                status,
+                self._restore_before_fit_change(status, old_geom),
+                current=self._fit_is_current,
             )
-
-            def restore() -> None:
-                install(*prior)
-                self._serialized_fit_result_blob = blob
-                if result is not None:
-                    self._apply_restored_fit_result(result, fit_is_current=fresh)
-
-            self._retain_before_input_change(status, restore, current=fresh)
-
-        install(
+        self._install_fit_data(
+            status,
+            old_geom,
             inputs["data"],
             inputs.get("uncertainty", self._uncertainty),
             None
             if "uncertainty" in inputs
             else inputs.get("weights", self._direct_weights),
         )
-        self._set_fit_stats(None)
-        self._update_fit_curve()
-        self._mark_fit_stale()
+        self._clear_previous_fit()
         self._notify_data_changed()
 
         if refit:

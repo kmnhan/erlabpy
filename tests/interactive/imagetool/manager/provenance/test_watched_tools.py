@@ -2430,7 +2430,7 @@ def test_manager_dntool_output_provenance_edit_and_copy(
 def test_manager_dntool_source_refresh_is_responsive_and_atomic(
     qtbot, manager_context, monkeypatch, tmp_path, succeeds
 ):
-    from qtpy import QtCore, QtWidgets
+    from qtpy import QtCore
 
     from erlab._provenance._operations import DenoiseOperation
     from erlab.interactive._dntool import DenoiseTool
@@ -2463,7 +2463,9 @@ def test_manager_dntool_source_refresh_is_responsive_and_atomic(
 
     monkeypatch.setattr(DenoiseOperation, "apply", apply)
     monkeypatch.setattr(
-        QtWidgets.QMessageBox, "critical", lambda *args: errors.append(args)
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *args: errors.append(args),
     )
     with manager_context() as manager:
         parent = itool(data, manager=False, execute=False)
@@ -2497,7 +2499,8 @@ def test_manager_dntool_source_refresh_is_responsive_and_atomic(
             )
             qtbot.wait_until(entered.is_set)
             assert tool._source_refresh_deferred
-            assert tool._input_state().pending is not None
+            assert manager._operations.graph.pending_request(uid) is not None
+            assert tool._input_state().pending is None
             assert tool.script_inputs == previous_inputs
             assert node.snapshot_token == previous_snapshot
             xr.testing.assert_identical(tool.tool_data, data)
@@ -2541,7 +2544,7 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
     qtbot, manager_context, monkeypatch, tmp_path, completion
 ):
     from erlab._provenance._operations import DenoiseOperation
-    from erlab.interactive._dntool import DenoiseTool, _denoise_coordinator
+    from erlab.interactive._dntool import DenoiseTool
 
     monkeypatch.setattr(
         "erlab.interactive.imagetool.manager._logging.get_log_file_path",
@@ -2597,12 +2600,12 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
                 uid, allow_recorded=True
             )
             qtbot.wait_until(entered.is_set)
+            graph = manager._operations.graph
+            request = graph.pending_request(uid)
+            assert request is not None
             tool._set_source_auto_update(True)
             parent.slicer_area.replace_source_data(latest)
-            task = tool._denoise_task
-            assert task is not None
-            graph = manager._operations.graph
-            qtbot.wait_until(lambda: not graph.request_current(task.request))
+            qtbot.wait_until(lambda: not graph.request_current(request))
             wait_for_idle_work(qtbot, manager)
             assert not manager._dependency_tracker.source_refresh_queued(uid, uid)
             assert tool._source_refresh_deferred
@@ -2618,7 +2621,7 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
         finally:
             release.set()
 
-        qtbot.wait_until(lambda: task not in _denoise_coordinator()._tasks)
+        qtbot.wait_until(lambda: not manager._operations._pool.activeThreadCount())
         if completion != "finish":
             wait_for_idle_work(qtbot, manager)
             assert len(calls) == 2

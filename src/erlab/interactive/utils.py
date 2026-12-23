@@ -108,7 +108,12 @@ if typing.TYPE_CHECKING:
         CodeTrustManifest,
     )
     from erlab._provenance._document import _ToolOperand
-    from erlab._provenance._graph import EvaluatedPreview, ToolOutputChange, ToolRequest
+    from erlab._provenance._graph import (
+        EvaluatedCalculation,
+        EvaluatedPreview,
+        ToolOutputChange,
+        ToolRequest,
+    )
     from erlab._provenance._model import (
         ScriptInput,
         ToolOutputEdit,
@@ -3536,7 +3541,6 @@ class _ToolInputTransaction:
     publication_context: Callable[[], contextlib.AbstractContextManager[None]] = (
         contextlib.nullcontext
     )
-    request: ToolRequest | None = None
     previous: _AcceptedCalculation | None = None
 
 
@@ -3789,7 +3793,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             | None
         ) = None
         self._source_refreshing: bool = False
-        self._source_refresh_deferred: bool = False
+        self._standalone_refresh_deferred = False
         self._source_refresh_rerun_requested: bool = False
         self._source_state: typing.Literal["fresh", "stale", "unavailable"] = "fresh"
         self._source_auto_update: bool = False
@@ -3879,6 +3883,24 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if self._write_history:
             self._pending_output_changes.extend(changes)
             self._record_state_change()
+
+    def _undo_history_reset(self) -> Callable[[], None]:
+        """Restore editor history after a replacement scan has been rolled back."""
+        previous, following = self._prev_states.copy(), self._next_states.copy()
+        changes = self._pending_output_changes.copy()
+        pending = self._history_write_pending
+
+        def restore() -> None:
+            self._prev_states, self._next_states = previous, following
+            self._pending_output_changes = changes
+            self._history_write_pending = pending
+            if pending:
+                self._history_write_timer.start()
+            else:
+                self._history_write_timer.stop()
+            self._update_history_actions()
+
+        return restore
 
     def _reset_history_stack(self) -> None:
         self._pending_output_changes.clear()
@@ -4680,6 +4702,40 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             raise ValueError("The tool has an incomplete set of accepted results")
         return items
 
+    def _show_graph_progress(self, active: bool) -> None:
+        """Update the editor's progress and cancellation controls."""
+
+    @classmethod
+    def _updated_calculation_attrs(
+        cls, attrs: dict, calculation: EvaluatedCalculation
+    ) -> None:
+        """Update references and trust metadata without opening the saved editor."""
+        if calculation.entry.preview_unavailable:
+            refs = cls._saved_tool_data_references_from_metadata(attrs)
+            attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
+                {
+                    key: value
+                    for key, value in refs.items()
+                    if value["kind"] != "graph_result"
+                }
+            )
+        report = calculation.report
+        store_code_payload_entries(
+            attrs,
+            ()
+            if report is None
+            else cls._code_trust_payload_entries_from_saved_dataset(report) or (),
+        )
+
+    def _install_graph_calculation(
+        self,
+        calculation: EvaluatedCalculation,
+        data: xr.DataArray,
+        undo: contextlib.ExitStack,
+    ) -> None:
+        """Install a complete calculation in an already open editor."""
+        raise NotImplementedError
+
     def _install_graph_preview(
         self, preview: EvaluatedPreview, undo: contextlib.ExitStack
     ) -> None:
@@ -4860,7 +4916,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 ):
                     yield undo
                 if self._source_refresh_deferred:
-                    self._finish_source_refresh(request)
+                    self.finalize_source_refresh()
                 else:
                     self._notify_data_changed(request=request)
                 undo.pop_all()
@@ -4874,11 +4930,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @typing.final
     def _notify_data_changed(self, *, request: ToolRequest | None = None) -> None:
         """Report new input data or a completed or discarded calculation."""
-        if (
-            self._calculation_node is not None
-            and self._pending_input_transaction is not None
-        ):
-            return
         if not (
             self._source_refreshing
             or self._source_refresh_deferred
@@ -5144,9 +5195,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         attached = self._calculation_node
         if attached is None or attached.uid not in attached.graph:
             return None
-        pending = self._pending_input_transaction
-        if pending is not None:
-            return pending.request
         return attached.graph.tool_request(attached.uid, execution=execution)
 
     def _request_current(self, request: ToolRequest | None) -> bool:
@@ -5159,10 +5207,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if request is not None and (node := self._calculation_node) is not None:
             node.graph.abort_tool(request)
 
-    def _pending_inputs_current(self) -> bool:
-        pending = self._pending_input_transaction
-        return pending is None or self._request_current(pending.request)
-
     def _retain_before_input_change(
         self,
         status: M,
@@ -5170,50 +5214,42 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         *,
         current: bool = True,
     ) -> None:
-        """Keep the accepted scan until the graph commits the replacement."""
+        """Keep the previous scan until the standalone update succeeds."""
         pending = self._pending_input_transaction
         if pending is None:
             return
         self._flush_pending_history_changes()
-        previous, following = self._prev_states.copy(), self._next_states.copy()
+        restore_history = self._undo_history_reset()
 
         def restore() -> None:
             restoring = self._restoring_from_dataset
             self._restoring_from_dataset = True
             try:
                 rollback()
-                self._prev_states, self._next_states = previous, following
-                self._update_history_actions()
+                restore_history()
             finally:
                 self._restoring_from_dataset = restoring
 
-        # A managed result remains in the graph until the new run commits.
-        report = None if pending.request is not None else self._calculation_report()
         accepted = _AcceptedCalculation(
-            self._persistence_data_items(), status, report, restore, current
+            self._persistence_data_items(),
+            status,
+            self._calculation_report(),
+            restore,
+            current,
         )
         self._pending_input_transaction = replace(pending, previous=accepted)
 
-    def _discard_input_transaction(
-        self, *, accepted: bool = False, resume_pending: bool = True
-    ) -> None:
+    def _discard_input_transaction(self, *, accepted: bool = False) -> None:
         transaction = self._pending_input_transaction
         self._pending_input_transaction = None
-        self._source_refresh_deferred = False
-        if accepted or transaction is None:
-            return
-        try:
-            if transaction.previous is not None:
-                with QtCore.QSignalBlocker(self):
-                    transaction.previous.restore()
-        finally:
-            if (
-                transaction.request is not None
-                and (node := self._calculation_node) is not None
-            ):
-                node.graph.abort_tool(
-                    transaction.request, resume_pending=resume_pending
-                )
+        self._standalone_refresh_deferred = False
+        if (
+            not accepted
+            and transaction is not None
+            and transaction.previous is not None
+        ):
+            with QtCore.QSignalBlocker(self):
+                transaction.previous.restore()
 
     @property
     def primary_input(self) -> str | None:
@@ -5420,26 +5456,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
         return reason
 
-    def _finish_source_refresh(self, request: ToolRequest | None) -> None:
-        if request is None:
-            self.finalize_source_refresh()
-            return
-        transaction = self._pending_input_transaction
-        if transaction is None or transaction.request is not request:
-            return
-        if not self._request_current(request):
-            self.abort_source_refresh()
-            return
-        with transaction.publication_context(), self._coalesce_provenance_changes():
-            try:
-                self._publish_accepted_data(request)
-            except Exception:
-                self.abort_source_refresh()
-                raise
-            self._refresh_source_status_widget()
-            self._notify_provenance_changed()
-            self.sigInfoChanged.emit()
-
     def finalize_source_refresh(self) -> None:
         """Complete a callback tool's deferred input update."""
         if self._calculation_node is not None:
@@ -5486,19 +5502,34 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             return
         self._update_from_input_source()
 
+    @property
+    def _source_refresh_deferred(self) -> bool:
+        if self._standalone_refresh_deferred:
+            return True
+        attached = self._input_owner
+        return (
+            attached is not None
+            and attached.graph.pending_request(attached.uid) is not None
+        )
+
     def _defer_source_refresh(self) -> None:
         """Keep the current input transaction pending until explicit completion."""
         if not self._source_refreshing or self._pending_input_transaction is None:
             raise RuntimeError(
                 "source refresh can only be deferred from update_inputs()"
             )
-        self._source_refresh_deferred = True
+        self._standalone_refresh_deferred = True
 
     def abort_source_refresh(self, *, resume_pending: bool = True) -> None:
         """Discard pending inputs and optionally resume queued refreshes.
 
         Set ``resume_pending=False`` to cancel queued work when the tool closes.
         """
+        if (node := self._input_owner) is not None and (
+            request := node.graph.pending_request(node.uid)
+        ) is not None:
+            node.graph.abort_tool(request, resume_pending=resume_pending)
+            return
         active = (
             self._pending_input_transaction is not None or self._source_refresh_deferred
         )
@@ -5506,7 +5537,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             return
         rerun_requested = self._source_refresh_rerun_requested
         self._source_refresh_rerun_requested = False
-        self._discard_input_transaction(resume_pending=resume_pending)
+        self._discard_input_transaction()
         if active:
             self._set_source_state("stale")
         self._sigSourceRefreshAborted.emit(resume_pending)
@@ -5668,7 +5699,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def _apply_inputs(
         self,
-        inputs: Mapping[str, xr.DataArray] | ToolRequest,
+        inputs: Mapping[str, xr.DataArray],
         refreshed_script_inputs: Sequence[ScriptInput] = (),
         *,
         on_commit: Callable[[], None] | None = None,
@@ -5676,61 +5707,32 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             contextlib.nullcontext
         ),
     ) -> bool:
-        """Validate and apply one complete input transaction."""
-        from concurrent.futures import CancelledError
-
-        from erlab._provenance._graph import ToolRequest
-
-        attached = self._calculation_node
-        request = None
-        if isinstance(inputs, ToolRequest):
-            request = inputs
-            if (
-                attached is None
-                or attached.uid != request.entry_id
-                or not request.refresh
-                or not attached.graph.request_current(request)
-                or refreshed_script_inputs
-                or on_commit is not None
-            ):
-                raise ValueError("Invalid managed calculation request")
-            refreshed_inputs: tuple[ScriptInput, ...] = ()
-            inputs = attached.graph.request_data(request)
-            expected_names = set(inputs)
-        else:
-            if attached is not None:
-                raise RuntimeError("A managed calculation requires a graph request")
-            if not self._script_inputs:
-                raise RuntimeError("ToolWindow does not define script inputs")
-            refreshed_inputs = tuple(
-                item.model_copy(deep=True) for item in refreshed_script_inputs
-            )
-            expected_signature = tuple(
-                (item.name, item.data_role, item.source_spec)
-                for item in self._script_inputs
-            )
-            refreshed_signature = tuple(
-                (item.name, item.data_role, item.source_spec)
-                for item in refreshed_inputs
-            )
-            expected_names = {name for name, _role, _source in expected_signature}
-            if refreshed_signature != expected_signature:
-                raise ValueError(
-                    "refreshed inputs do not match the fixed input binding"
-                )
+        """Update a standalone or callback tool bound to named inputs."""
+        if self._calculation_node is not None:
+            raise RuntimeError("A managed calculation requires a graph request")
+        if not self._script_inputs:
+            raise RuntimeError("ToolWindow does not define script inputs")
+        refreshed_inputs = tuple(
+            item.model_copy(deep=True) for item in refreshed_script_inputs
+        )
+        expected_signature = tuple(
+            (item.name, item.data_role, item.source_spec)
+            for item in self._script_inputs
+        )
+        refreshed_signature = tuple(
+            (item.name, item.data_role, item.source_spec) for item in refreshed_inputs
+        )
+        expected_names = {name for name, _role, _source in expected_signature}
+        if refreshed_signature != expected_signature:
+            raise ValueError("refreshed inputs do not match the fixed input binding")
 
         def _update(validated: Mapping[str, xr.DataArray]) -> bool | None:
-            if not self._request_current(request):
-                raise CancelledError("The calculation's inputs changed")
             self._discard_input_transaction()
             self._source_refreshing = True
             self._pending_input_transaction = _ToolInputTransaction(
-                refreshed_inputs, on_commit, publication_context, request
+                refreshed_inputs, on_commit, publication_context
             )
             try:
-                if request is not None:
-                    with QtCore.QSignalBlocker(self):
-                        return self._update_inputs(validated)
                 return self.update_inputs(validated)
             except Exception:
                 self.abort_source_refresh()
@@ -5747,7 +5749,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 self._source_refresh_rerun_requested = False
             self._set_source_state("stale")
             return False
-        self._finish_source_refresh(request)
+        self.finalize_source_refresh()
         return True
 
     def _update_from_input_source(self) -> bool:
@@ -5852,7 +5854,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return _model_dump_json(status, exclude=exclude)
 
     def _saved_tool_attrs(
-        self, data_name: Hashable | None, status: pydantic.BaseModel
+        self,
+        data_name: Hashable | None,
+        status: pydantic.BaseModel,
+        *,
+        operands: tuple[ToolInput, ...] = (),
     ) -> dict:
         self._flush_pending_history_write()
         if data_name is None:
@@ -5877,9 +5883,13 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         # Only a standalone document needs its own input descriptions.
         if self._save_tool_data_references and self._input_owner is not None:
             return attrs
-        attrs.update(
-            self._saved_script_input_attrs(self.script_inputs, self.primary_input)
-        )
+        if operands:
+            from erlab._provenance._document import tool_input_descriptions
+
+            descriptions = tool_input_descriptions(operands)
+        else:
+            descriptions = self.script_inputs, self.primary_input
+        attrs.update(self._saved_script_input_attrs(*descriptions))
         if self.primary_input is not None:
             attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] = self.source_state
             attrs[_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR] = bool(
@@ -6252,6 +6262,19 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         data_items = (
             self._all_persistence_data_items() if previous is None else previous.inputs
         )
+        operands = ()
+        if not self._saving_graph_inputs and (owner := self._input_owner) is not None:
+            operands = owner.graph.tracked_inputs(owner.uid, resolve_targets=True)
+            # A view can follow a different scan without invalidating its fit.
+            # Encode the description and array from the same revision.
+            data_items = {
+                **data_items,
+                **{
+                    item.name: owner.graph.read_operand(item)
+                    for item in operands
+                    if item.target
+                },
+            }
         input_keys = set(self._persistence_input_item_keys().values())
         required_items = {_persistence_constants.SAVED_TOOL_DATA_NAME, *input_keys}
         missing_items = required_items.difference(data_items)
@@ -6293,7 +6316,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
         data_name = data_items[_persistence_constants.SAVED_TOOL_DATA_NAME].name
         status = self._saved_tool_status() if previous is None else previous.status
-        ds = xr.Dataset(variables, attrs=self._saved_tool_attrs(data_name, status))
+        ds = xr.Dataset(
+            variables,
+            attrs=self._saved_tool_attrs(data_name, status, operands=operands),
+        )
         if references:
             ds.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
                 references
