@@ -1643,19 +1643,11 @@ class MomentumAccessor(ERLabDataArrayAccessor):
                 *(queries[d].set_dims(sizes) for d in input_dims if d in queries),
             ]
             core_dims = [input_dims, *axes.values(), *([output_dims] * len(queries))]
-            # Each interpolation needs complete measured axes. Automatic
-            # rechunking can split unrelated batches of scans as well.
-            for i, (arg, dims) in enumerate(zip(args, core_dims, strict=True)):
-                if arg.chunks is not None and any(
-                    len(arg.chunks[arg.get_axis_num(d)]) > 1 for d in dims
-                ):
-                    args[i] = arg.chunk(dict.fromkeys(dims, -1))
-            return xr.apply_ufunc(
+            return erlab.utils.array._apply_parallel_ufunc(
                 remap,
                 *args,
                 kwargs={"method": interpolation},
                 vectorize=source.ndim > len(input_dims),
-                dask="parallelized",
                 input_core_dims=core_dims,
                 output_core_dims=[output_dims],
                 dask_gufunc_kwargs={
@@ -2076,7 +2068,7 @@ class MomentumAccessor(ERLabDataArrayAccessor):
                 {d: self._obj.sizes[d] for d in plane if d not in value.dims}
             )
 
-        kz_root = xr.apply_ufunc(
+        kz_root = erlab.utils.array._apply_parallel_ufunc(
             functools.partial(
                 _solve_hv_to_kz_roots_2d,
                 inner_potential=self.inner_potential,
@@ -2090,7 +2082,6 @@ class MomentumAccessor(ERLabDataArrayAccessor):
             input_core_dims=[("kz",), plane, plane, (self.slit_axis,), ()],
             output_core_dims=[(self.slit_axis,)],
             vectorize=True,
-            dask="parallelized",
             dask_gufunc_kwargs={"output_sizes": {self.slit_axis: slit_coord.size}},
             output_dtypes=[np.float64],
         )

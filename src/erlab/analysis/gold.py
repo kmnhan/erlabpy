@@ -31,6 +31,7 @@ import scipy
 import xarray as xr
 
 import erlab
+from erlab.analysis.fit._parameter import _fit_along
 
 if typing.TYPE_CHECKING:
     import joblib
@@ -838,13 +839,12 @@ def evaluate_edge(
                 "Fit result dataset does not seem to contain valid fit results."
             )
     if results is not None:
-        modelresult = xr.apply_ufunc(
+        modelresult = erlab.utils.array._apply_parallel_ufunc(
             _eval_edge,
             results,
             input_core_dims=[core_dims],
             output_core_dims=[[along]],
             output_dtypes=[float],
-            dask="parallelized",
             dask_gufunc_kwargs={"output_sizes": {along: darr.sizes[along]}},
             vectorize=True,
             kwargs={"evaluate_at": darr[along].values},
@@ -1182,20 +1182,20 @@ def edge(
                         **range_kwargs,
                     )
                 else:
-                    lower, upper = xr.apply_ufunc(
+                    lower, upper = erlab.utils.array._apply_parallel_ufunc(
                         _guess_edge_fit_range_or_default,
                         data["eV"],
                         data,
                         input_core_dims=[["eV"], ["eV"]],
                         output_core_dims=[[], []],
                         vectorize=True,
-                        dask="parallelized",
                         output_dtypes=[float, float],
                         kwargs=range_kwargs,
                     )
                 energy = data["eV"]
                 data = data.where((energy >= lower) & (energy <= upper))
-            return data.xlm.modelfit(
+            return _fit_along(
+                data,
                 "eV",
                 model=model,
                 params=params,
@@ -1299,7 +1299,8 @@ def poly_from_edge(
         polynomial coefficients and fit result. The input `center` is not modified.
     """
     model = erlab.analysis.fit.models.PolynomialModel(degree=degree)
-    return center.xlm.modelfit(
+    return _fit_along(
+        center,
         along,
         model=model,
         guess=True,
@@ -1805,7 +1806,8 @@ def quick_fit(
         params["center"]["vary"] = False
 
     kwargs.setdefault("guess", True)
-    fit_result = data_fit.xlm.modelfit(
+    fit_result = _fit_along(
+        data_fit,
         "eV",
         model=erlab.analysis.fit.models.FermiEdgeModel(),
         method=method,

@@ -7,6 +7,16 @@ import lmfit
 import numpy as np
 import xarray as xr
 
+from erlab.utils.array import _with_core_chunks
+
+
+def _fit_along(data: xr.DataArray, dim: Hashable, **kwargs: typing.Any) -> xr.Dataset:
+    """Supply one complete curve per fit to xarray-lmfit, including its weights."""
+    weights = kwargs.get("weights")
+    if isinstance(weights, xr.DataArray):
+        kwargs["weights"] = _with_core_chunks(weights, (dim,))
+    return _with_core_chunks(data, (dim,)).xlm.modelfit(dim, **kwargs)
+
 
 def _broadcast_uncertainty(
     data: xr.DataArray, uncertainty: xr.DataArray
@@ -304,7 +314,8 @@ def fit_parameter(
         if uncertainty is not None:
             uncertainty = uncertainty / abs(factor)
 
-    fit = data.xlm.modelfit(
+    fit = _fit_along(
+        data,
         dim,
         model=model,
         params=params,

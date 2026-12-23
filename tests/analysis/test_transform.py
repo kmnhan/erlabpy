@@ -462,7 +462,7 @@ def test_rotate_linear_numba_dask_matches_eager(monkeypatch) -> None:
     with dask.callbacks.Callback(
         pretask=lambda key, *args: construction_tasks.append(key)
     ):
-        actual = rotate(darr.chunk({"eV": 1, "y": -1, "x": -1}), **kwargs)
+        actual = rotate(darr.chunk({"eV": 1, "y": 3, "x": 4}), **kwargs)
 
     assert construction_tasks == []
     assert actual.chunks is not None
@@ -526,7 +526,7 @@ def test_rotate_reshape_dask_is_lazy_and_geometry_based() -> None:
             "x": np.arange(-2.0, 3.0),
         },
     )
-    lazy = darr.chunk({"eV": 1, "y": -1, "x": -1})
+    lazy = darr.chunk({"eV": 1, "y": 2, "x": 3})
     construction_tasks = []
 
     with dask.callbacks.Callback(
@@ -572,7 +572,7 @@ def test_shift(use_dask) -> None:
         np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]]).astype(float), dims=["x", "y"]
     )
     if use_dask:
-        darr = darr.chunk()
+        darr = darr.chunk(y=2)
 
     # Create a test shift DataArray
     shift_arr = xr.DataArray([1, 0, 2], dims=["x"])
@@ -680,7 +680,7 @@ def test_shift_coords_preserves_integer_samples_next_to_nans(use_dask) -> None:
 )
 def test_shift_preserves_eager_auxiliary_coordinates(shift_coords, labels) -> None:
     data = xr.DataArray(np.arange(20.0).reshape(4, 5), dims=("channel", "time"))
-    data = data.chunk({"channel": 2, "time": 2 if shift_coords else -1}).assign_coords(
+    data = data.chunk({"channel": 2, "time": 2}).assign_coords(
         label=("channel", labels)
     )
 
@@ -1126,7 +1126,7 @@ def test_symmetrize_nfold(use_dask) -> None:
     darr.loc[{"ky": 0.0, "kx": 1.0}] = 1
 
     if use_dask:
-        darr = darr.chunk()
+        darr = darr.chunk(ky=2, kx=3)
 
     expected = xr.DataArray(
         np.zeros((5, 5), dtype=float),
@@ -1268,7 +1268,7 @@ def test_symmetrize_nfold_reshape_dask_is_lazy_and_geometry_based() -> None:
             "x": np.arange(-2.0, 3.0),
         },
     )
-    lazy = darr.chunk({"eV": 1, "y": -1, "x": -1})
+    lazy = darr.chunk({"eV": 1, "y": 2, "x": 3})
     executed_tasks = []
 
     with dask.callbacks.Callback(pretask=lambda key, *args: executed_tasks.append(key)):

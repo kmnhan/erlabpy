@@ -301,7 +301,6 @@ top-level row, or replace the current row.
 - {menuselection}`Edit --> Denoise…` processes each plane defined by `eV`
   and the selected angle dimension. Choose the model and grid size.
   Leave {guilabel}`Restore original grid` checked to keep the input coordinates.
-  For Dask arrays, keep each of these two dimensions in one chunk.
 - {menuselection}`Edit --> Remove Mesh…` takes the center and two first-order
   peaks of the unpadded Fourier image. Enter indices starting at zero, with
   `alpha` first and `eV` second. Choose {guilabel}`Corrected Data` to keep

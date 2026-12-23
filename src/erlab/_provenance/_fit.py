@@ -14,7 +14,11 @@ import xarray as xr
 
 from erlab._provenance._settings import ExecutionSettings
 from erlab.analysis.fit import _serialization as fit_serialization
-from erlab.analysis.fit._parameter import _broadcast_uncertainty, _parameter_table
+from erlab.analysis.fit._parameter import (
+    _broadcast_uncertainty,
+    _fit_along,
+    _parameter_table,
+)
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -299,7 +303,8 @@ def fit_curve(
 ) -> xr.Dataset:
     """Finish all lazy work before the lifetime of the cancellation callback ends."""
     with fit_callback(time.perf_counter(), timeout, cancelled) as stop:
-        return data.xlm.modelfit(
+        return _fit_along(
+            data,
             coordinate,
             model=model,
             params=params,

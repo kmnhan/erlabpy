@@ -2194,6 +2194,57 @@ def test_rebuild_discarded_captures_on_execution_failure() -> None:
         assert store.revision_ids == initial
 
 
+def test_rebuild_denoise_from_split_checkpoint(monkeypatch):
+    from erlab.analysis.image.ml import _denoise
+    from tests.interactive.imagetool.manager.helpers import _exec_generated_code
+    from tests.interactive.imagetool.manager.provenance._common import (
+        _authorize_execution,
+    )
+
+    controller, store, _ = _staged_replay_controller()
+    controller._authorize_provenance_execution = lambda entries, **_: (
+        _authorize_execution(entries)
+    )
+    data = xr.DataArray(
+        np.arange(120.0).reshape(5, 3, 8),
+        coords={"alpha": np.arange(5), "hv": [20, 25, 30], "eV": np.arange(8)},
+        name="scan",
+    )
+    data[0, 0, 0] = np.nan
+    saved = data.chunk(alpha=3, hv=1, eV=2)
+    revision = store.add(saved)
+    spec = script(
+        ScriptCodeOperation(label="Fill gaps", code="derived = scan.fillna(0)"),
+        DenoiseOperation(resize=(6, 6), along="alpha", tta=True, restore_size=False),
+        start_label="Scan",
+        active_name="derived",
+        script_inputs=(
+            ScriptInput(name="scan", revision_id=revision, follow_source=False),
+        ),
+    )
+    monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(_denoise, "_predict", lambda session, image, *a, **kw: image)
+
+    result = controller._rebuild_script_provenance(
+        spec, prefer_recorded_revisions=True
+    ).data
+    code = spec.display_code(input_store=store)
+    assert code
+    copied = _exec_generated_code(code, {"scan": saved})["derived"]
+    expected = erlab.analysis.image.ml.denoise(
+        data.fillna(0),
+        along="alpha",
+        resize=(6, 6),
+        tta=True,
+        restore_size=False,
+        num_threads=1,
+    )
+    for actual in (result, copied):
+        assert actual.chunksizes["hv"] == (1, 1, 1)
+        xr.testing.assert_identical(actual.compute(), expected)
+    assert store.resolve_data(revision).chunks == saved.chunks
+
+
 def test_rebuild_captures_commit_only_when_result_is_adopted() -> None:
     from tests.interactive.imagetool.manager.provenance._common import (
         _authorize_execution,

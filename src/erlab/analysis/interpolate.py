@@ -865,11 +865,10 @@ def leading_edge(
     if on_failure not in {"nan", "raise"}:
         raise ValueError("on_failure must be 'nan' or 'raise'")
 
-    return xr.apply_ufunc(
+    return erlab.utils.array._apply_parallel_ufunc(
         _minimize_func,
         darr,
         input_core_dims=[[dim]],
-        dask="parallelized",
         output_dtypes=[float],
         vectorize=True,
         kwargs={

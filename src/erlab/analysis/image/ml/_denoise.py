@@ -19,6 +19,8 @@ import numpy as np
 import scipy
 import xarray as xr
 
+import erlab
+
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterator, Mapping
 
@@ -214,8 +216,6 @@ def _processing_grid(
     sizes = dict(zip(("eV", along), _parse_shape(resize), strict=True))
     coords: dict[Hashable, xr.DataArray] = {}
     for dim, size in sizes.items():
-        if data.chunks is not None and len(data.chunks[data.get_axis_num(dim)]) > 1:
-            raise ValueError(f"Rechunk {dim!r} into a single chunk before denoising.")
         if dim in data.coords:
             coords[dim] = _dimension_coordinate(
                 data.coords[dim], dim, size, data.sizes[dim] != size
@@ -638,10 +638,8 @@ def denoise(
         finite, and each slice must have a positive total intensity. Numeric coordinates
         on the two selected dimensions must be uniformly spaced; non-numeric ones are
         allowed only on axes that are not resized. Coordinates on other dimensions are
-        kept unchanged. Dask-backed arrays stay lazy. Each selected dimension must be
-        contained in one chunk; other dimensions can be split across chunks. For
-        example, use ``data.chunk({"eV": -1, "alpha": -1, "beta": 1})`` for one slice
-        per chunk.
+        kept unchanged. Dask-backed arrays stay lazy. Denoising joins chunks along
+        the two selected dimensions and keeps the other dimensions split as supplied.
     resize : int or (int, int), default (300, 300)
         Processing grid as ``(energy_pixels, along_pixels)``, independent of the input
         dimension order. An int means a square grid.
@@ -714,14 +712,13 @@ def denoise(
         for dim, size in sizes.items()
         if not restore_size and data.sizes[dim] != size
     }
-    result = xr.apply_ufunc(
+    result = erlab.utils.array._apply_parallel_ufunc(
         _denoise_2d,
         xr.Variable(data.dims, data.data),
         input_core_dims=[core_dims],
         output_core_dims=[core_dims],
         exclude_dims=resized_dims,
         vectorize=True,
-        dask="parallelized",
         output_dtypes=[np.float64],
         dask_gufunc_kwargs={
             "output_sizes": {
@@ -750,9 +747,10 @@ def denoise(
         denoising_restore_size=int(restore_size),
         denoising_provider=provider,
     )
-    return xr.DataArray(
+    denoised = xr.DataArray(
         result,
         coords=coords,
         attrs=attrs,
         name="denoised" if data.name is None else f"{data.name}_denoised",
     ).transpose(*data.dims)
+    return erlab.utils.array._match_coordinate_chunks(denoised)

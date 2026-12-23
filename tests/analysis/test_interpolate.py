@@ -646,9 +646,10 @@ def test_leading_edge_dask_parallelized() -> None:
         values,
         dims=("idx", "eV"),
         coords={"idx": np.arange(edges.size), "eV": eV},
-    ).chunk(eV=-1, idx="auto")
+    ).chunk(eV=300, idx=2)
 
     out = leading_edge(darr, fraction=0.5)
+    assert out.chunksizes["idx"] == (2, 1)
     np.testing.assert_allclose(out.compute().values, edges, atol=1e-3)
 
 

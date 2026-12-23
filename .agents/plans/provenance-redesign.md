@@ -4690,6 +4690,43 @@ in section 66, the median times were 107 ms for Save, 312 ms for Open
 and 11.4 ms for Refresh. All 72 tracked buffers were released. No jobs
 remained pending.
 
+#### Follow-up on replay failures
+
+An edit to the last step of an imported calculation reported a reload
+failure and suggested reverting later steps. The Manager had already
+found the recorded input. Its file split each energy–angle plane across
+storage chunks. The saved revision lacked a calculation layout. Denoise
+rejected this input before reading the option that had changed.
+
+1. Reproduce the failure with a small split array and a saved history.
+   Cover a different failing operation after an edit, a worker error,
+   native and imported histories, and successful replay from Python.
+2. Keep storage and calculation layouts separate. At each array operation
+   that needs complete axes, use its declared core dimensions to join
+   only split axes. Keep other dimensions lazy and preserve the input,
+   explicit Chunk steps and checkpoint metadata. Do not retry a failed
+   operation or combine the entire scan on workspace load.
+3. Preserve the failing operation and cause through execution. Show them
+   in the visible message. Keep the traceback in Details. Give recovery
+   advice only for a recognized condition. Preserve cancellation, missing
+   file repair, trust checks and atomic publication.
+4. Verify the original workspace on an isolated copy. Check lazy reads,
+   values and coordinates, generated Python, both Qt bindings and the
+   display save path.
+
+The regression tests reproduced both failures. The same split-axis error
+also affected Rotate, Shift, rotational symmetrization, Leading Edge and
+curve fitting. Array kernels now use their declared core dimensions.
+For xarray-lmfit, the fit dimension applies to the curve and its weights.
+Lazy coordinates retain the same chunk boundaries as the result.
+
+A saved-history edit now reports the downstream `isel` error and retains
+the original result. Worker and Auto failures identify the calculation
+that failed. The Denoise replay test executes copied Python on the same
+split input. On a separate recorded scan, both averaging settings gave
+identical results to an explicit rechunk of the two image axes. The scan
+kept its photon energy coordinates and original chunk layout.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

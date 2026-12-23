@@ -563,13 +563,17 @@ def test_checkpoints_and_nested_operation_settings_are_owned(graph) -> None:
     )
 
 
-def test_fit_refresh_keeps_the_recorded_uncertainty_until_requested(graph):
+@pytest.mark.parametrize("chunked", [False, True])
+def test_fit_refresh_keeps_the_recorded_uncertainty_until_requested(graph, chunked):
     import erlab.analysis as era
     from erlab._provenance._operations import ModelFitOperation
 
     x = np.linspace(-1.0, 1.0, 15)
     data = xr.DataArray(2.0 + 3 * x + 0.5 * x**2, coords={"x": x})
     sigma = xr.ones_like(data)
+    if chunked:
+        data = data.chunk(x=4)
+        sigma = sigma.chunk(x=3)
     source = graph.add_source("curve", data)
     errors = graph.add_source("errors", sigma)
     operation = ModelFitOperation(
@@ -599,11 +603,12 @@ def test_fit_refresh_keeps_the_recorded_uncertainty_until_requested(graph):
         namespace = {"curve": data, "sigma": error_data, "era": era, "xr": xr}
         exec(code, namespace)  # noqa: S102
         expected = (
-            data.xlm.modelfit(
+            data.compute()
+            .xlm.modelfit(
                 "x",
                 model=era.fit.models.PolynomialModel(degree=1),
                 params={"c0": 1.0, "c1": 1.0},
-                weights=1 / error_data,
+                weights=1 / error_data.compute(),
                 method="leastsq",
                 scale_covar=False,
             )
@@ -688,7 +693,9 @@ def _check_graph_workflows(tmp_path):
     test_replace_preserves_recorded_input_until_refresh(ProvenanceGraph())
     test_reload_from_memory_keeps_the_source_checkpoint(ProvenanceGraph())
     test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites()
-    test_fit_refresh_keeps_the_recorded_uncertainty_until_requested(ProvenanceGraph())
+    test_fit_refresh_keeps_the_recorded_uncertainty_until_requested(
+        ProvenanceGraph(), chunked=True
+    )
     test_tool_view_owns_only_its_group_across_copy_and_restore(ProvenanceGraph())
     test_accepted_tool_uses_one_selection_for_all_results(ProvenanceGraph())
     test_tool_output_reapplies_accepted_inputs_without_refresh()

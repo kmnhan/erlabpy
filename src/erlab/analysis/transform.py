@@ -521,13 +521,12 @@ def rotate(
         apply_kwargs = {}
         vectorize = True
 
-    rotated: xr.DataArray = xr.apply_ufunc(
+    rotated: xr.DataArray = erlab.utils.array._apply_parallel_ufunc(
         apply_affine,
         darr,
         input_core_dims=[[plane.ydim, plane.xdim]],
         output_core_dims=output_core_dims,
         kwargs=apply_kwargs,
-        dask="parallelized",
         output_dtypes=[darr.dtype],
         dask_gufunc_kwargs={"output_sizes": output_sizes},
         vectorize=vectorize,
@@ -782,13 +781,12 @@ def symmetrize_nfold(
         apply_kwargs = {}
         vectorize = True
 
-    out = xr.apply_ufunc(
+    out = erlab.utils.array._apply_parallel_ufunc(
         average_rotations,
         rotated_input,
         input_core_dims=[[plane.ydim, plane.xdim]],
         output_core_dims=output_core_dims,
         kwargs=apply_kwargs,
-        dask="parallelized",
         output_dtypes=[dtype],
         dask_gufunc_kwargs={"output_sizes": output_sizes},
         vectorize=vectorize,
@@ -1058,8 +1056,6 @@ def shift(
             )
         output_coords = out.coords.to_dataset().pad({along: (left, right)})
         output_coords = output_coords.assign_coords({along: new_along})
-        if out.chunks:
-            out = out.copy(deep=False, data=out.variable.chunk({along: -1}).data)
     else:
         shift = shift.fillna(0.0)
         output_grid = input_grid
@@ -1076,7 +1072,7 @@ def shift(
         if not (lower <= cval <= upper and int(cval) == cval):
             out = out.astype(float)
 
-    out = xr.apply_ufunc(
+    out = erlab.utils.array._apply_parallel_ufunc(
         _shift_1d,
         out,
         shift.variable,  # Already aligned by _align_shift_indexes.
@@ -1085,21 +1081,12 @@ def shift(
         output_core_dims=[[output_dim]],
         kwargs={"input_grid": input_grid, **shift_kwargs},
         vectorize=True,
-        dask="parallelized",
         output_dtypes=[out.dtype],
         keep_attrs=True,
     )
     if shift_coords:
         out = out.rename({output_dim: along}).assign_coords(output_coords.coords)
-    if out.chunks:
-        # Match lazy coordinates to the data without creating dimension indexes.
-        lazy_coords = {
-            name: var.chunk(out.variable.chunksizes)
-            for name, var in out.coords.variables.items()
-            if var.chunks is not None
-        }
-        if lazy_coords:
-            out.coords.update(xr.Coordinates(lazy_coords, indexes={}))
+    out = erlab.utils.array._match_coordinate_chunks(out)
     if keep_dim_order:
         out = out.transpose(*darr.dims)
     return out

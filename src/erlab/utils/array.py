@@ -21,11 +21,62 @@ __all__ = [
 
 import functools
 import typing
-from collections.abc import Callable, Collection, Hashable, Iterable, Mapping
+from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 
 import numpy as np
 import numpy.typing as npt
 import xarray as xr
+
+
+def _match_coordinate_chunks(data: xr.DataArray) -> xr.DataArray:
+    """Align lazy coordinates without chunking eager ones or creating indexes."""
+    if data.chunks is not None:
+        chunks = data.variable.chunksizes
+        coords = {
+            name: var.chunk(chunks)
+            for name, var in data.coords.variables.items()
+            if var.chunks is not None
+        }
+        if coords:
+            return data.assign_coords(xr.Coordinates(coords, indexes={}))
+    return data
+
+
+def _with_core_chunks(arg: typing.Any, dims: Sequence[Hashable]) -> typing.Any:
+    """Join only split axes required by one kernel. Keep independent scans lazy."""
+    if (
+        not dims
+        or not isinstance(arg, (xr.DataArray, xr.Variable))
+        or arg.chunks is None
+    ):
+        return arg
+    chunks = {
+        dim: -1
+        for dim in dims
+        if dim in arg.dims and len(arg.chunks[arg.get_axis_num(dim)]) > 1
+    }
+    if not chunks:
+        return arg
+    if isinstance(arg, xr.Variable):
+        return arg.chunk(chunks)
+    data = arg.variable.chunk(chunks).data
+    return _match_coordinate_chunks(arg.copy(deep=False, data=data))
+
+
+def _apply_parallel_ufunc(
+    func: Callable[..., typing.Any],
+    *args: typing.Any,
+    input_core_dims: Sequence[Sequence[Hashable]],
+    **kwargs: typing.Any,
+) -> typing.Any:
+    """Use the kernel's declared dimensions for both chunking and evaluation."""
+    inputs = [
+        _with_core_chunks(arg, dims)
+        for arg, dims in zip(args, input_core_dims, strict=True)
+    ]
+    return xr.apply_ufunc(
+        func, *inputs, input_core_dims=input_core_dims, dask="parallelized", **kwargs
+    )
 
 
 def _coord_inc(darr: xr.DataArray, dim: Hashable) -> float:

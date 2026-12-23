@@ -514,7 +514,7 @@ def test_edge_adaptive_uses_per_edc_ranges(
     gold: xr.DataArray, use_dask: bool, normalize: bool
 ) -> None:
     if use_dask:
-        gold = gold.chunk(alpha=1)
+        gold = gold.chunk(alpha=1, eV=10)
 
     result = edge(
         gold,
@@ -1329,6 +1329,23 @@ def test_quick_fit_plot_fwhm_span_matches_resolution(gold) -> None:
     plt.close(fig)
 
 
+def test_poly_from_edge_split_angles() -> None:
+    alpha = np.linspace(-12, 12, 9)
+    centers = xr.DataArray(
+        [0.1 + 0.002 * alpha, 0.2 - 0.003 * alpha],
+        coords={"hv": [20, 25], "alpha": alpha},
+    )
+    weights = xr.ones_like(centers)
+    expected = gold_mod.poly_from_edge(centers, weights=weights, degree=1)
+    result = gold_mod.poly_from_edge(
+        centers.chunk(hv=1, alpha=3), weights=weights.chunk(hv=1, alpha=4), degree=1
+    )
+    assert result.modelfit_coefficients.chunksizes["hv"] == (1, 1)
+    xr.testing.assert_allclose(
+        result.modelfit_coefficients.compute(), expected.modelfit_coefficients
+    )
+
+
 def test_quick_fit_descending_eV_range_selection_matches_ascending(gold) -> None:
     gold_desc = gold.isel(eV=slice(None, None, -1)).assign_coords(eV=gold.eV[::-1])
 
@@ -1342,7 +1359,7 @@ def test_quick_fit_descending_eV_range_selection_matches_ascending(gold) -> None
         plot=False,
     )
     desc = quick_fit(
-        gold_desc,
+        gold_desc.chunk(eV=10),
         eV_range=(-0.2, 0.2),
         temp=100.0,
         resolution=1e-2,
@@ -1351,6 +1368,8 @@ def test_quick_fit_descending_eV_range_selection_matches_ascending(gold) -> None
         plot=False,
     )
 
+    assert desc.modelfit_data.chunks is not None
+    desc = desc.compute()
     assert desc.modelfit_data.sizes["eV"] == asc.modelfit_data.sizes["eV"]
 
     center = float(desc.modelfit_coefficients.sel(param="center"))
