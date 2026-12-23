@@ -560,9 +560,11 @@ def test_automatic_named_input_refresh_uses_published_checkpoint(
             )
         else:
             assert parent.current_revision_id == original_revision
-            # The tool has released the edited checkpoint after Auto. The
-            # restored parent and its reader share the original revision.
-            assert current_parent_revisions == {original_revision}
+            assert current_parent_revisions == parent_revisions
+            manager._workspace_controller._discard_unreachable_provenance_revisions()
+            assert store.revision_ids.intersection(parent_revisions) == {
+                original_revision
+            }
 
 
 class _DeferredManagedSumTool(_ManagedSumTool):

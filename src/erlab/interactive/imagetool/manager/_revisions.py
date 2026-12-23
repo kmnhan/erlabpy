@@ -399,13 +399,10 @@ class _ProvenanceRevisionStore:
         provenance_spec: ToolProvenanceSpec | None = None,
     ) -> str:
         """Keep the original owner's revision and share its values with other owners."""
-        if self.has_native_producer(revision_id):
-            # Native operands already have fixed identities in the graph.
-            return revision_id
         record = self._records[revision_id]
         if record.checkpoint is None:
             raise ValueError("Cannot share a revision without a checkpoint")
-        if provenance_spec is not None and provenance_spec != record.provenance_spec:
+        if provenance_spec is not None:
             # Imported copies can bind the same calculation to different scans.
             record = replace(
                 record, provenance_spec=provenance_spec.model_copy(deep=True)

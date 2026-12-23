@@ -4809,8 +4809,9 @@ changes during review, the previous code approval remains in effect.
 When two windows restore the same revision together, their entries retain
 one graph record. Imported copies of a script can refer to different scans.
 Each copy gets its own input bindings and shares the saved array. A
-metadata edit retains the preceding checkpoint needed for Revert. After
-Revert, an Auto update releases the superseded value with its last reader.
+metadata edit retains the preceding checkpoint needed for Revert. Using
+that checkpoint in a duplicate does not transfer ownership. The workspace
+can discard it once no history or active reader needs it.
 
 The regression tests reproduced all three failures on `585770155`.
 They now check both completion orders for concurrent calculations and

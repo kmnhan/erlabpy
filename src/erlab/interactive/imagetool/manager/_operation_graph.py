@@ -1101,6 +1101,12 @@ class _ManagedOperations(QtCore.QObject):
 
     def _retain_host_revision(self, revision: str, uid: str | None) -> None:
         """Keep the host projection until the graph and its current row release it."""
+        if not self.revisions.is_graph_owned(revision) and not self.graph.has_producer(
+            revision
+        ):
+            # An existing checkpoint can still be part of another window's
+            # history. Only the workspace knows all its independent readers.
+            return
         self.revisions.use_graph_history(revision)
         self.graph.on_release(
             revision,

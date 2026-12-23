@@ -1298,7 +1298,7 @@ def test_manager_checkpoint_batch_materializes_all_targets_before_restoring(
             xr.testing.assert_identical(node.current_source_data(), data + 10)
 
 
-@pytest.mark.parametrize("lifecycle", ["original", "duplicate", "promote"])
+@pytest.mark.parametrize("lifecycle", ["original", "duplicate", "shared", "promote"])
 def test_manager_repeated_shift_restores_primary_checkpoints_after_sources_close(
     qtbot, monkeypatch, manager_context, lifecycle
 ) -> None:
@@ -1346,35 +1346,40 @@ def test_manager_repeated_shift_restores_primary_checkpoints_after_sources_close
             shifted = erlab.analysis.transform.shift(current, correction, along="eV")
             node.replace_with_detached_data(shifted, spec, replay_source_data=current)
         manager._remove_imagetool(auxiliary)
-        if lifecycle == "duplicate":
+        if lifecycle in {"duplicate", "shared"}:
             original = target
             target = manager.duplicate_imagetool(target)
-            manager._remove_imagetool(original)
+            if lifecycle == "duplicate":
+                manager._remove_imagetool(original)
             node = manager._node_for_target(target)
         elif lifecycle == "promote":
             target = manager.promote_child_imagetool(node.uid)
             node = manager._node_for_target(target)
-        manager._metadata_node_uid = node.uid
         controller = manager._provenance_edit_controller
         monkeypatch.setattr(controller, "_confirm_revert", lambda: True)
         monkeypatch.setattr(
             manager._lineage_controller,
             "_authorize_provenance_execution",
-            lambda *args, **kwargs: (_ for _ in ()).throw(
-                AssertionError("exact restoration must not execute provenance")
+            lambda *args, **kwargs: pytest.fail(
+                "Restoring a checkpoint ran provenance"
             ),
         )
-        row = next(
-            row
-            for row in node.derivation_display_rows
-            if row.revision_id == normalized_revision
-        )
-        assert controller.can_revert_row(row) == (True, "")
-        controller.revert_row(row)
-        xr.testing.assert_identical(node.data_for_role("source"), normalized)
+
+        def revert_to_normalized(window):
+            manager._metadata_node_uid = window.uid
+            row = next(
+                row
+                for row in window.derivation_display_rows
+                if row.revision_id == normalized_revision
+            )
+            assert controller.can_revert_row(row) == (True, "")
+            controller.revert_row(row)
+            xr.testing.assert_identical(window.current_source_data(), normalized)
+            assert window.current_revision_id == normalized_revision
+            assert window.provenance_spec == normalized_spec
+
+        revert_to_normalized(node)
         store = manager._provenance_revisions
-        assert node.current_revision_id == normalized_revision
-        assert node.provenance_spec == normalized_spec
         store.bind(node.current_revision_id, node.provenance_spec)
         saved_input = node.provenance_spec.root_input
         assert saved_input is not None
@@ -1391,6 +1396,12 @@ def test_manager_repeated_shift_restores_primary_checkpoints_after_sources_close
             not isinstance(step.operation, ShiftFromInputOperation)
             for step in node.provenance_spec.steps
         )
+        if lifecycle == "shared":
+            # The copy releases its restored revision. The original still needs
+            # that checkpoint to undo both shifts without running either one.
+            node.slicer_area.replace_source_data(data * 5)
+            assert node.current_revision_id != normalized_revision
+            revert_to_normalized(manager._node_for_target(original))
         for index in tuple(manager._tool_graph.root_wrappers):
             manager._remove_imagetool(index)
         assert manager._provenance_revisions.revision_ids == frozenset()

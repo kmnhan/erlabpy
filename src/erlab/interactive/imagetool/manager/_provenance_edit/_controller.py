@@ -4272,12 +4272,17 @@ class _ProvenanceEditController:
             )
             restored = None
             if unchanged_recipe:
-                store = self._manager._provenance_revisions
-                key = edit.recorded_revision.revision_id
-                restored = store.checkpoint_for_owner(
-                    key, owner=edit.node.uid, provenance_spec=original_spec
-                )
-                if restored != key:
+                restored = edit.recorded_revision.revision_id
+                # A duplicate can still use the exact checkpoint. Only a
+                # different binding needs a new record for the same array.
+                if (
+                    original_spec is not None
+                    and original_spec != edit.recorded_revision.revision.provenance_spec
+                ):
+                    store = self._manager._provenance_revisions
+                    restored = store.checkpoint_for_owner(
+                        restored, owner=edit.node.uid, provenance_spec=original_spec
+                    )
                     installation.callback(store.discard_unpublished, restored)
             edit.node.replace_with_detached_data(
                 edit.data,
