@@ -2501,13 +2501,9 @@ def _fit_rows(manager, qtbot, scan, source):
     return editor, output
 
 
-def _open_fit_scan(manager, tmp_path):
+def _open_file_scan(manager, tmp_path, scan):
     from erlab._provenance._model import FileDataSelection
 
-    x = np.linspace(-1, 1, 21)
-    scan = xr.DataArray(
-        [1 + x, 2 + x, 3 + x], coords={"y": [1, 2, 3], "x": x}, name="scan"
-    )
     path = tmp_path / "scan.nc"
     scan.to_netcdf(path, engine="h5netcdf")
     source = manager.add_imagetool(
@@ -2525,6 +2521,114 @@ def _open_fit_scan(manager, tmp_path):
         show=False,
     )
     return source, scan, path
+
+
+def _open_fit_scan(manager, tmp_path):
+    x = np.linspace(-1, 1, 21)
+    scan = xr.DataArray(
+        [1 + x, 2 + x, 3 + x], coords={"y": [1, 2, 3], "x": x}, name="scan"
+    )
+    return _open_file_scan(manager, tmp_path, scan)
+
+
+def test_reload_checks_the_resampled_grid_after_denoising(
+    manager_context, qtbot, monkeypatch, accept_dialog, tmp_path
+):
+    from erlab._provenance._document import GraphDocument
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    with manager_context() as manager:
+        tool, scan = _output_tool(DenoiseTool, None, None)
+        source, _, path = _open_file_scan(manager, tmp_path, scan)
+        editor = add_source_childtool(manager, tool, source, show=False)
+        tool.size_check.setChecked(False)
+        _calculate(tool, qtbot, monkeypatch)
+        window = tool._launch_output_imagetool(output_id=tool.Output.RESULT)
+        view = manager._node_uid_from_window(window)
+        area = window.slicer_area
+        area.set_index(0, 1)
+        area.set_index(1, 2)
+        graph = manager._operations.graph
+        original = GraphDocument.capture(graph)
+        grid = area.displayed_data.copy(deep=True)
+        # The source keeps every angle. The denoised image has new pixel centers.
+        extra = scan.isel(beta=[-1]).assign_coords(beta=[5.0])
+        xr.concat([scan, extra], dim="beta").to_netcdf(path, engine="h5netcdf")
+        manager.tree_view.clearSelection()
+        select_child_tool(manager, view)
+        accept_dialog(manager.reload_selected, accept_call=lambda box: box.reject())
+        qtbot.wait_until(lambda: graph.pending_request(editor) is None)
+        assert GraphDocument.capture(graph) == original
+        assert list(area.array_slicer.get_indices(0)) == [1, 2]
+        xr.testing.assert_identical(area.displayed_data, grid)
+
+
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_open_reloaded_edge_separately_keeps_original_fit(
+    manager_context, qtbot, gold, accept_dialog, tmp_path
+):
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    reference = gold.rename("reference")
+    sample = (2 * reference).rename("sample")
+    with manager_context() as manager:
+        target = manager.add_imagetool(
+            itool(sample, manager=False, execute=False), show=False
+        )
+        source, _, path = _open_file_scan(manager, tmp_path, reference)
+        tool = GoldTool(reference, data_corr=sample)
+        tool.set_script_inputs(
+            (ScriptInput(name="data"), ScriptInput(name="data_corr")),
+            primary_input="data",
+        )
+        editor = manager.add_childtool(
+            tool,
+            script_inputs={"data": source, "data_corr": target},
+            parent=target,
+            show=False,
+        )
+        _fit_reference(tool, qtbot)
+        tool.open_edge_itool()
+        (edge,) = manager._child_node(editor)._childtool_indices
+        tool.refit_on_source_update_check.setChecked(True)
+        manager.remove_imagetool(source)
+        graph = manager._operations.graph
+        revisions = {key: graph.current_revision(key) for key in graph.entry_ids}
+        report = graph.tool_report(editor)
+        coefficients = graph.data(revisions[editor])
+        original = tool.edge.copy(deep=True)
+        replacement = reference.assign_coords(alpha=reference.alpha + 0.125)
+        replacement.to_netcdf(path, engine="h5netcdf")
+        manager.tree_view.clearSelection()
+        select_child_tool(manager, edge)
+        # Open as New is the default action on a changed grid.
+        accept_dialog(manager.reload_selected, timeout=20)
+        qtbot.wait_until(lambda: graph.pending_request(editor) is None)
+        (new,) = set(graph.entry_ids) - revisions.keys()
+
+        def check():
+            current = manager._operations.graph
+            for key, revision in revisions.items():
+                assert current.current_revision(key) == revision
+                assert not current.is_stale(key)
+            xr.testing.assert_identical(current.tool_report(editor), report)
+            xr.testing.assert_identical(current.data(revisions[editor]), coefficients)
+            restored = manager.get_childtool(editor)
+            restored._flush_restore_work()
+            xr.testing.assert_identical(restored.tool_data, reference)
+            xr.testing.assert_identical(restored.edge, original)
+            result = current.data(current.current_revision(new))
+            np.testing.assert_array_equal(result.alpha, replacement.alpha)
+            assert not current.followed_entries(new)
+
+        check()
+        controller = manager._workspace_controller
+        saved = tmp_path / "two-edges.itws"
+        controller.saving._save_workspace_document(saved)
+        assert controller.loading._load_workspace_file(
+            saved, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        check()
 
 
 @pytest.mark.usefixtures("_collect_qt_cycles_before_refit")

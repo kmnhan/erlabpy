@@ -360,9 +360,8 @@ class _PreparedUpdate:
     result: _Evaluation
     steps: Iterator[tuple[str, _ToolStep]]
     resources: ExitStack
-    publication: _Publication
     waiting: dict[str, _Update] = field(default_factory=dict)
-    prompted: bool = False
+    reviewed: frozenset[str] | None = None
 
     def committed(self) -> None:
         """Finish the whole command before notifying any of its views."""
@@ -649,14 +648,17 @@ class _Evaluation:
     approvals: list[CodeTrustEntry] = field(default_factory=list)
 
     def fork(
-        self, destinations: Mapping[str, str]
+        self, destinations: Mapping[str, str], existing: Mapping[str, _StoredRevision]
     ) -> dict[str, Recipe | FileLoad | None]:
         """Retain shared prerequisites within the independently opened results."""
         self.entries = {
             new: replace(self.entries[old], forked_from=old)
             for old, new in destinations.items()
         }
-        for stored in self.revisions.values():
+        for key, stored in self.revisions.items():
+            if key in existing:
+                # An editor without a preview can still hold its previous input.
+                continue
             # New origins must not share a future evaluation with the original branch.
             stored.producer_id = stored.record.revision_id
             recipe = stored.recipe
@@ -2256,8 +2258,8 @@ class ProvenanceGraph:
             if operations and execution != request.execution:
                 raise ValueError("Execution settings changed during the calculation")
             stale = self._entries[entry_id].tool_invalidation is not None
-        self._stage_tool_result(
-            update,
+        entry, data = self._stage_tool_result(
+            update.revisions,
             entry_id,
             tracked_inputs,
             operations,
@@ -2268,6 +2270,12 @@ class ProvenanceGraph:
             outputs=outputs,
             report=report,
         )
+        self._bind_tool(update, entry, data)
+        update.fresh.add(entry_id)
+        if stale or self._tool_inputs_changed(tracked_inputs):
+            update.stale.add(entry_id)
+            if entry.auto:
+                update.auto.add(entry_id)
         self._bind_tool_views(update, entry_id)
         update.invalidate((entry_id,))
         self._commit_tool_edit(update, request, on_commit)
@@ -2291,7 +2299,7 @@ class ProvenanceGraph:
 
     def _stage_tool_result(
         self,
-        update: _Publication,
+        staged: dict[str, _StoredRevision],
         entry_id: str,
         tracked_inputs: tuple[ToolInput, ...],
         operations: tuple[ToolProvenanceOperation, ...],
@@ -2299,17 +2307,16 @@ class ProvenanceGraph:
         preview: tuple[str, xr.DataArray],
         *,
         stale: bool = False,
-        resolved: bool = False,
         retain: bool = False,
         report: xr.Dataset | None = None,
         outputs: Mapping[str, tuple[str, xr.DataArray, ToolProvenanceOperation | None]]
         | None = None,
-    ) -> None:
+    ) -> tuple[ImageToolEntry, xr.DataArray]:
+        """Build the accepted calculation without binding it to an editor."""
         key, data = preview
         check_id(key)
         if key in self._revisions or any(i.revision_id == key for i in tracked_inputs):
             raise ValueError("A tool preview needs a new revision")
-        staged = update.revisions
         if operations:
             applied, parents = self._stage_preview_application(
                 tool_operands(tracked_inputs, operations[-1].input_slots()),
@@ -2377,17 +2384,31 @@ class ProvenanceGraph:
                 result.parents,
             )
             additional.append((name, output_key))
-        self._publish_adopted(
+        staged[key] = result
+        current = self._entries.get(entry_id)
+        invalidated = None if current is None else current.tool_invalidation
+        entry = ImageToolEntry(
             entry_id,
-            result,
-            data,
-            resolved=resolved,
-            stale=stale,
-            auto=entry_id in self._entries and self._entries[entry_id].auto,
-            tracked_inputs=tracked_inputs,
+            key,
+            None,
+            current is not None and current.auto,
+            key,
             outputs=tuple(additional),
-            publication=update,
+            tracked_inputs=tracked_inputs,
+            tool_invalidation=(invalidated or "stale") if stale else None,
+            report_variables=()
+            if report is None
+            else tuple(map(str, report.data_vars)),
+            recalculate=current is None or current.recalculate,
         )
+        return entry, data
+
+    def _bind_tool(
+        self, update: _Publication, entry: ImageToolEntry, data: _Payload
+    ) -> None:
+        sources = self._tool_sources(entry.tracked_inputs)
+        self._check_cycle(entry.entry_id, sources)
+        update.bind(entry, data, data, sources)
 
     def _bind_tool_views(self, update: _Publication, entry_id: str) -> None:
         """Bind current followers at publication. Other workers may have paused."""
@@ -2439,7 +2460,12 @@ class ProvenanceGraph:
         ):
             self._commit_tool_edit(None, request, on_commit)
             return
-        self._stage_empty_tool(update, entry_id, tracked_inputs)
+        entry = self._empty_tool_entry(entry_id, tracked_inputs)
+        key = entry.revision_id
+        payload = update._stored(key).checkpoint
+        if payload is None:
+            payload = self._displayed[key].payload
+        self._bind_tool(update, entry, payload)
         if self._tool_inputs_changed(tracked_inputs):
             update.stale.add(entry_id)
         else:
@@ -2447,45 +2473,32 @@ class ProvenanceGraph:
         update.invalidate((entry_id,))
         self._commit_tool_edit(update, request, on_commit)
 
-    def _stage_empty_tool(
-        self,
-        update: _Publication,
-        entry_id: str,
-        tracked_inputs: tuple[ToolInput, ...],
-    ) -> None:
+    def _empty_tool_entry(
+        self, entry_id: str, tracked_inputs: tuple[ToolInput, ...]
+    ) -> ImageToolEntry:
         current = self._entries.get(entry_id)
-        sources = self._tool_sources(tracked_inputs)
-        self._check_cycle(entry_id, sources)
-        if tracked_inputs and not self.has_followers(entry_id):
-            # No view needs the previous result. Hold only the current inputs.
-            if current is None:
-                self._check_new_entry(entry_id)
-            raw = next(item.revision_id for item in tracked_inputs if item.primary)
-            current = ImageToolEntry(
-                entry_id,
-                raw,
-                None,
-                current is not None and current.auto,
-                raw,
-                recalculate=current is None or current.recalculate,
+        if current is not None and self.has_followers(entry_id):
+            # Existing views retain their last accepted result until the next run.
+            return replace(
+                current,
+                preview_unavailable=True,
+                report_variables=(),
+                tracked_inputs=tracked_inputs,
+                tool_invalidation=None,
             )
-            payload = update._stored(raw).checkpoint
-            if payload is None:
-                payload = (update.visible.get(raw) or self._displayed[raw]).payload
-            source = displayed = payload
-        elif current is not None:
-            source = self._displayed[current.source_revision_id].payload
-            displayed = self._displayed[current.revision_id].payload
-        else:
-            return
-        entry = replace(
-            current,
+        raw = next((item.revision_id for item in tracked_inputs if item.primary), None)
+        if raw is None:
+            raise ValueError("Expected one primary tool input")
+        return ImageToolEntry(
+            entry_id,
+            raw,
+            None,
+            current is not None and current.auto,
+            raw,
+            recalculate=current is None or current.recalculate,
             preview_unavailable=True,
-            report_variables=(),
             tracked_inputs=tracked_inputs,
-            tool_invalidation=None,
         )
-        update.bind(entry, source, displayed, sources)
 
     def adopt_file_view(
         self,
@@ -2553,10 +2566,7 @@ class ProvenanceGraph:
         ancestors: Sequence[_StoredRevision] = (),
         sources: dict[str, set[str]] | None = None,
         stale: bool = False,
-        outputs: tuple[tuple[str, str], ...] = (),
-        tracked_inputs: tuple[ToolInput, ...] = (),
         publication: _Publication | None = None,
-        resolved: bool = False,
     ) -> None:
         source_id = stored.record.revision_id
         stored = self._revisions.get(source_id, stored)
@@ -2575,51 +2585,11 @@ class ProvenanceGraph:
             ancestors = (*ancestors, *staged[:-1])
             shown = staged[-1]
         revision_id = shown.record.revision_id
-        current = self._entries.get(entry_id)
-        recipe = stored.recipe
-        invalidated: typing.Literal["stale", "unavailable"] | None = None
-        if tracked_inputs:
-            sources = self._tool_sources(tracked_inputs)
-            self._check_cycle(entry_id, sources)
-            if stale:
-                invalidated = (
-                    None if current is None else current.tool_invalidation
-                ) or "stale"
-            if not resolved and self._tool_inputs_changed(tracked_inputs):
-                stale = True
-        elif sources is None:
-            sources = self._sources(recipe)
-        report_variables = (
-            tuple(str(name) for name in stored.report.data_vars)
-            if isinstance(stored.report, xr.Dataset)
-            else ()
-        )
-        if current is None:
+        if entry_id not in self._entries:
             self._check_new_entry(entry_id)
-            entry = ImageToolEntry(
-                entry_id,
-                revision_id,
-                recipe,
-                auto,
-                source_id,
-                outputs=outputs,
-                tracked_inputs=tracked_inputs,
-                tool_invalidation=invalidated,
-                report_variables=report_variables,
-            )
-        else:
-            entry = replace(
-                current,
-                revision_id=revision_id,
-                outputs=outputs,
-                tracked_inputs=tracked_inputs,
-                tool_invalidation=invalidated,
-                report_variables=report_variables,
-                preview_unavailable=False,
-                source_revision_id=source_id,
-                recipe=recipe,
-                auto=auto,
-            )
+        if sources is None:
+            sources = self._sources(stored.recipe)
+        entry = ImageToolEntry(entry_id, revision_id, stored.recipe, auto, source_id)
         revisions = {item.record.revision_id: item for item in ancestors}
         revisions[source_id] = stored
         revisions[revision_id] = shown
@@ -5125,7 +5095,6 @@ class ProvenanceGraph:
                     result,
                     self._evaluate_steps(plan, result, command.is_cancelled),
                     resources.pop_all(),
-                    _Publication(self, result.revisions),
                 )
             )
 
@@ -5143,31 +5112,30 @@ class ProvenanceGraph:
             for target in forks:
                 self._check_new_entry(target)
 
-        def choose() -> bool:
-            nonlocal destination, forks
-            if (
-                not pending.prompted
-                and result.entries
-                and command.choose_destination is not None
-            ):
-                pending.prompted = True
-                targets = self._reload_targets(command, result)
-                check_current()
-                if targets:
-                    forks = result.fork(targets)
-                    destination = targets.get(uid, next(iter(targets.values())))
-            return bool(forks)
-
         try:
             check_current()
             for worker, step in pending.steps:
-                if choose():
-                    break
-                check_current()
+                if command.choose_destination is not None and pending.reviewed is None:
+                    # Let the user keep an incompatible scan before a long refit.
+                    targets = self._reload_targets(command, result, frozenset())
+                    check_current()
+                    if targets:
+                        break
+                    pending.reviewed = frozenset(result.entries)
+                else:
+                    check_current()
                 if not self._start_tool(worker, step, pending):
                     paused = True
                     return None
-            choose()
+            else:
+                # Resampling can change a result grid even on a compatible scan.
+                targets = self._reload_targets(
+                    command, result, pending.reviewed or frozenset()
+                )
+                check_current()
+            if targets:
+                forks = result.fork(targets, self._revisions)
+                destination = targets.get(uid, next(iter(targets.values())))
 
             # Installing a host checkpoint replaces its previous revision.
             # Check that revision once, before the reversible installation.
@@ -5184,13 +5152,13 @@ class ProvenanceGraph:
                 check_current()
 
             validate()
-            if result.entries or pending.publication.entries:
+            if result.entries:
                 self._publish(
                     result,
                     recipes=forks,
                     historical=set(),
                     check_current=validate,
-                    pending=pending,
+                    on_commit=pending.committed,
                 )
         except Exception:
             self._check_current(plan)
@@ -5241,13 +5209,22 @@ class ProvenanceGraph:
             raise exc
 
     @staticmethod
-    def _reload_targets(command: _Update, result: _Evaluation) -> Mapping[str, str]:
+    def _reload_targets(
+        command: _Update, result: _Evaluation, reviewed: frozenset[str]
+    ) -> Mapping[str, str]:
         choose = command.choose_destination
         if choose is None:
             return {}
-        destination = choose(
-            {uid: staged.displayed[1] for uid, staged in result.entries.items()}
-        )
+        views = {
+            uid: value.displayed[1]
+            for uid, value in result.entries.items()
+            if uid not in reviewed
+            and value.calculation is None
+            and value.preview is None
+        }
+        if not views:
+            return {}
+        destination = choose(views)
         if destination is None:
             raise CancelledError("The reloaded data was not published")
         uid = command.entry_id
@@ -5256,8 +5233,8 @@ class ProvenanceGraph:
         targets = {uid: destination} if isinstance(destination, str) else destination
         if (
             not targets
-            or (uid in result.entries and uid not in targets)
-            or not targets.keys() <= result.entries.keys()
+            or (uid in views and uid not in targets)
+            or not targets.keys() <= views.keys()
             or len(set(targets.values())) != len(targets)
         ):
             raise ValueError("Each requested result needs its own destination")
@@ -5284,8 +5261,9 @@ class ProvenanceGraph:
             if not item.target:
                 binding = next(sources)
                 key, raw = pending.result.values[binding]
-                if key in pending.result.revisions:
-                    pending.publication._visible(key, raw)
+                # The calculation may use a selection. Keep its exact raw operand
+                # until we know which editors will receive the new result.
+                pending.result.values[Pin(key)] = key, raw
                 item = self._resolved_operand(item, binding, key)
                 data[item.name] = self.read_operand(
                     item, raw, approvals=pending.result.approvals
@@ -5311,7 +5289,6 @@ class ProvenanceGraph:
         pending.resources.callback(self._release_worker, job)
         try:
             if not entry.recalculate or entry.preview_unavailable:
-                self._stage_empty_tool(pending.publication, uid, request.inputs)
                 self._accept_step(job, pending, data)
                 return True
             operations: tuple[ToolProvenanceOperation, ...] = ()
@@ -5364,8 +5341,17 @@ class ProvenanceGraph:
         request = job.request
         uid = request.entry_id
         self._check_tool_target(uid, request)
-        update = pending.publication
-        if result is not None:
+        staged = pending.result.revisions
+        if result is None:
+            entry = self._empty_tool_entry(uid, request.inputs)
+            key = entry.revision_id
+            if key not in staged:
+                staged[key] = self._revisions[key]
+            if key in self._displayed:
+                data = self._displayed[key].data
+            else:
+                data = pending.result.values[Pin(key)][1]
+        else:
             work = job.calculation
             if work is None:
                 raise ValueError("Unexpected calculation result")
@@ -5375,25 +5361,20 @@ class ProvenanceGraph:
                 and work.report.data_vars.keys() != result.report.data_vars.keys()
             ):
                 raise ValueError("The calculation did not return its complete report")
-            self._stage_tool_result(
-                update,
+            entry, data = self._stage_tool_result(
+                staged,
                 uid,
                 request.inputs,
                 work.operations,
                 work.execution,
                 (uuid.uuid4().hex, result.data),
-                resolved=True,
                 retain=True,
                 report=result.report,
             )
-
-        entry = update.entries[uid]
         key = entry.revision_id
-        payload = (update.visible.get(key) or self._displayed[key]).payload
-        value = key, payload() if callable(payload) else payload
-        stored = update._stored(key)
+        value = key, data
+        stored = staged[key]
         pending.result.values[Follow(uid)] = value
-        update.revisions.setdefault(key, stored)
         producer = stored.record.producer
         application = (
             producer
@@ -5458,7 +5439,7 @@ class ProvenanceGraph:
         check_current: Callable[[], None],
         install_peers: AbstractContextManager[HistoryInstallation] | None = None,
         auto: Mapping[str, bool] | None = None,
-        pending: _PreparedUpdate | None = None,
+        on_commit: Callable[[], None] | None = None,
     ) -> None:
         sources = {
             uid: self._sources(recipe, staged=result.revisions)
@@ -5505,17 +5486,16 @@ class ProvenanceGraph:
             installation = nullcontext()
         with installation as after_commit, ExitStack() as peers:
             check_current()
-            update = (
-                pending.publication
-                if pending is not None
-                else _Publication(self, result.revisions)
-            )
+            update = _Publication(self, result.revisions)
             for target, value in result.entries.items():
-                if (
-                    value.calculation is not None
-                    and value.calculation.application is not None
-                ):
-                    self._bind_tool_views(update, target)
+                if value.calculation is not None:
+                    for item in value.calculation.entry.tracked_inputs:
+                        key = item.revision_id
+                        if not item.target and key in result.revisions:
+                            update._visible(key, result.values[Pin(key)][1])
+                    self._bind_tool(update, value.calculation.entry, value.source[1])
+                    if value.calculation.application is not None:
+                        self._bind_tool_views(update, target)
             update.fresh.update(result.entries)
             update.stale.difference_update(result.entries)
             source_changes.update(
@@ -5593,7 +5573,7 @@ class ProvenanceGraph:
                 with update.review_history():
                     installed.review()
         update.commit(
-            pending.committed if pending is not None else None,
+            on_commit,
             after_commit,
             installed.after_commit if installed is not None else None,
         )

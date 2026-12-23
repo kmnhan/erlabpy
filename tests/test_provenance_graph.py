@@ -2521,6 +2521,44 @@ def test_prompt_before_replacing_a_worker_input(file_graph, destination):
 
 
 @pytest.mark.parametrize("closed", [False, True])
+def test_open_after_worker_does_not_change_original_branch(file_graph, closed):
+    from erlab._provenance._document import GraphDocument
+
+    graph, path, _, reads = file_graph
+    jobs = _file_calculations(file_graph, "fit")
+    if closed:
+        graph.remove_entry("scan")
+    before = GraphDocument.capture(graph)
+    published = set()
+    reviewed = []
+
+    def choose(updates):
+        reviewed.extend(updates)
+        if "view-fit" in updates:
+            return {"view-fit": "new"}
+        return "view-fit"
+
+    xr.DataArray([3, 6]).to_netcdf(path, engine="h5netcdf")
+    assert (
+        graph.reload("view-fit", choose_destination=choose, reloaded_uids=published)
+        is None
+    )
+    ((job, run),) = jobs
+    run()
+    graph.finish_worker(job)
+    assert published == {"new"}
+    assert reviewed.count("view-fit") == 1
+    assert reviewed.count("scan") == int(not closed)
+    assert not graph.followed_entries("new")
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("new")), xr.DataArray([6, 12], name="view")
+    )
+    graph.remove_entry("new")
+    assert GraphDocument.capture(graph) == before
+    assert reads == [str(path)] * 2
+
+
+@pytest.mark.parametrize("closed", [False, True])
 def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, closed):
     from erlab._provenance._document import GraphDocument
 
@@ -2568,6 +2606,81 @@ def test_worker_reload_keeps_prerequisites_private_until_acceptance(file_graph, 
         graph.data(graph.current_revision("view-fit")), result.rename("view")
     )
     assert reads == [str(path)] * 4
+
+
+@pytest.mark.parametrize("choice", ["replace", "new", "cancel", "file_changed"])
+def test_review_resolved_views_together_after_both_workers(
+    file_graph, choice, monkeypatch
+):
+    from erlab._provenance import _graph
+    from erlab._provenance._document import GraphDocument
+
+    graph, path, _, reads = file_graph
+    jobs = _file_calculations(file_graph, "left", "right")
+    before = GraphDocument.capture(graph)
+    reviewed = []
+    published = set()
+    destinations = {"view-left": "a", "view-right": "b"}
+    updated = xr.DataArray([3, 4, 5])
+    updated.to_netcdf(path, engine="h5netcdf")
+    publications = []
+
+    class Publication(_graph._Publication):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            publications.append(self.entries)
+
+    monkeypatch.setattr(_graph, "_Publication", Publication)
+
+    def choose(views):
+        assert not publications
+        reviewed.append(set(views))
+        assert GraphDocument.capture(graph) == before
+        if "scan" in views:
+            return "view-left"
+        if choice == "file_changed":
+            (updated * 2).to_netcdf(path, engine="h5netcdf")
+        if choice == "new":
+            return destinations
+        return None if choice == "cancel" else "view-left"
+
+    assert (
+        graph.reload(
+            "view-left",
+            additional=("view-right",),
+            choose_destination=choose,
+            reloaded_uids=published,
+        )
+        is None
+    )
+    for i in range(2):
+        assert reviewed == [{"scan"}]
+        ((request, run),) = jobs
+        jobs.clear()
+        run()
+        if i == 1 and choice == "file_changed":
+            with pytest.raises(OSError, match="changed"):
+                graph.finish_worker(request)
+        else:
+            graph.finish_worker(request)
+    assert reviewed == [{"scan"}, set(destinations)]
+    assert reads == [str(path)] * 2
+    if choice in ("new", "replace"):
+        results = set(destinations.values()) if choice == "new" else set(destinations)
+        assert published == (results if choice == "new" else set(graph.entry_ids))
+        (entries,) = publications
+        assert entries.keys() == published
+        for uid in results:
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(uid)), (updated * 2).rename("view")
+            )
+            if choice == "new":
+                graph.remove_entry(uid)
+    else:
+        assert not publications
+        assert not published
+    if choice != "replace":
+        assert GraphDocument.capture(graph) == before
 
 
 def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():

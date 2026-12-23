@@ -33,6 +33,9 @@ recovery. [Section 65](#65-calculations-independent-of-editors) supersedes
 its assumptions about editor inputs, background jobs and saved fit reports.
 [Section 66](#66-graph-owned-execution-and-atomic-publication) makes the
 complete command the unit of publication, including when a worker runs.
+[Section 67](#67-execution-isolation-and-atomic-publication) separates
+calculation settings from the Manager process and defers publication
+until Reload has resolved every destination.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -4730,6 +4733,62 @@ The Denoise replay test executes copied Python on the same split input.
 On a separate recorded scan, both averaging settings gave
 identical results to an explicit rechunk of the two image axes. The scan
 kept its photon energy coordinates and original chunk layout.
+
+### 67. Execution isolation and atomic publication
+
+Review of `585770155` found three failures. Two concurrent Denoise runs
+could change the coordinate alignment of an unrelated calculation.
+Opening a reloaded gold edge separately could replace the original fit
+in the graph while its editor still displayed the old one. Reload could
+also reset a cursor without asking when the source retained its original
+coordinates but a resampled result did not.
+
+#### Contract
+
+The graph records the calculation and its settings at submission. A
+calculation must not install process-wide xarray options in the Manager.
+Keep ordinary numerical work local. Use explicit arguments where possible
+and a private interpreter when execution requires global options. Include
+imports and deferred computation in the isolation boundary. Keep code
+approval tied to the exact work that runs.
+
+Only evaluation can span a worker pause. It owns the proposed revisions,
+operands, arrays and reports. Determine the destinations before preparing
+any changes to graph entries, readers, dependencies or windows. Derive
+the reversible installation and the graph commit from the same results.
+Open as New must leave every original result, report and editor intact,
+including after Save and reopen. A decision about an incompatible scan
+covers only the views reviewed so far.
+
+#### Implementation order
+
+1. **Regressions.** Reproduce the three failures first. Use barriers for
+   concurrent execution. Compare coordinates, values and attributes with
+   independent expectations. Exercise the actual Reload choices and reopen
+   a workspace with a closed reference and a separate correction target.
+2. **Publication.** Remove the publication held by a suspended command.
+   Share construction of tool results between edits and updates. Bind only
+   the final entries, retain their required ancestors, check inputs, files,
+   approval and cancellation, install reversibly and commit once. Notify
+   observers only after the group is current.
+3. **Reload.** Keep an early choice for incompatible inputs. Check new
+   results through the end of evaluation, including filtered displays.
+   Recheck the plan after dialogs. Cancel discards the group. Opening
+   separately creates only the selected new roots and their history.
+4. **Execution.** Measure local and isolated calls before choosing the
+   boundary. Remove shared option scopes. Reuse the existing interpreter
+   and deferred task support for work that needs it. Preserve lazy input
+   layouts, cancellation and the protection for native reductions in Qt.
+5. **Workflows.** Apply the same rules to initial runs, Refresh, Auto,
+   Reload, selections, filters, history edits, fits, stored Python and
+   extensions. Check generated Python and deferred results under different
+   ambient settings.
+6. **Enforcement and performance.** Check both completion orders, errors,
+   cancellation, supersession, a second worker and installation failure.
+   Save while paused and from the first notification. Compare against
+   `585770155` and main. Check large lazy scans, worker startup and reuse,
+   memory and section 60 display saves with 64, 384 and 1,536 signed inputs.
+   Run the affected workflows on both Qt bindings.
 
 ## Review priorities
 
