@@ -4059,49 +4059,34 @@ def test_manager_reload_script_inputs_normalizes_derived_1d_stack_dim(
 
 
 def test_manager_reload_script_derived_target_reports_runtime_error(
-    qtbot,
-    monkeypatch: pytest.MonkeyPatch,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
+    accept_dialog, manager_context
 ) -> None:
-    data = xr.DataArray(
-        np.arange(9.0).reshape(3, 3),
-        dims=("x", "y"),
-        coords={"x": np.arange(3.0), "y": np.arange(3.0)},
-    )
-    critical_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-
-    def _critical(*args: object, **kwargs: object) -> int:
-        critical_calls.append((args, kwargs))
-        return 0
-
-    monkeypatch.setattr(
-        erlab.interactive.utils.MessageDialog,
-        "critical",
-        staticmethod(_critical),
-    )
-
+    data = xr.DataArray(np.arange(9.0).reshape(3, 3), dims=("x", "y"))
     with manager_context() as manager:
-        manager.show()
-        itool(data, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-        assert (
-            show_legacy_script_result(
-                manager,
-                data.copy(deep=True),
-                (0,),
-                operation_label="Runtime failure",
-                operation_code="derived = data_0.isel(not_a_dim=0)",
-            )
-            == 1
+        source = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
         )
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+        target = show_legacy_script_result(
+            manager,
+            data.copy(deep=True),
+            (source,),
+            operation_label="Select a point",
+            operation_code="derived = data_0.isel(not_a_dim=0)",
+        )
+        node = manager._node_for_target(target)
+        original = node.snapshot_token
 
-        assert not manager._lineage_controller._reload_script_derived_target(1)
+        def reload_result():
+            assert not manager._lineage_controller._reload_script_derived_target(target)
 
-    assert len(critical_calls) == 1
-    assert "ValueError" in str(critical_calls[0][1].get("detailed_text", ""))
+        def check_error(dialog):
+            assert "derived" in dialog.text()
+            assert "not_a_dim" in dialog.text()
+            assert "ValueError" in dialog.detailedText()
+            assert "not_a_dim" in dialog.detailedText()
+
+        accept_dialog(reload_result, pre_call=check_error)
+        assert node.snapshot_token == original
 
 
 def test_manager_reload_script_derived_target_honors_trust_cancel(
