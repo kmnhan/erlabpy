@@ -95,10 +95,9 @@ class _DenoiseTask(QtCore.QRunnable):
         result: xr.DataArray | None = None
         error: Exception | None = None
         try:
-            with self.settings.scope():
-                result = self.operation.apply(self.data)
-                if result.chunks is not None:
-                    result = result.compute()
+            result = self.operation.apply(self.data)
+            if result.chunks is not None:
+                result = result.compute()
         except Exception as exc:
             error = exc
         self.signals.finished.emit(self, result, error)

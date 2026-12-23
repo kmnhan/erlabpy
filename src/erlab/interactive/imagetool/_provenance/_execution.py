@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
-import contextlib
-import importlib
 import pathlib
 import typing
 from collections import Counter
@@ -15,13 +12,9 @@ import numpy as np
 import xarray as xr
 
 import erlab
+from erlab._code_trust import execution_capability_allows
+from erlab._provenance._calls import WorkerCallOperation
 from erlab._provenance._checkpoint import FileReads
-from erlab._provenance._code import (
-    _SCRIPT_REPLAY_ALLOWED_BUILTINS,
-    _code_uses_name_any_scope,
-    _compile_untrusted_script_replay_code,
-    _script_replay_import_names,
-)
 from erlab._provenance._files import (
     _load_file_source_data,
     _registered_local_callable_loader,
@@ -35,8 +28,8 @@ from erlab._provenance._model import (
     operation_context,
     parse_tool_provenance_spec,
 )
+from erlab._provenance._records import recorded_operation
 from erlab._provenance._replay import (
-    _REPLAY_ALIASES,
     LiveInputResolver,
     ReplayGraph,
     ReplayGraphError,
@@ -45,15 +38,17 @@ from erlab._provenance._replay import (
     _memoized_by_identity,
     _ReplayInputs,
     _reserved_names_from_spec,
+    _run_script,
     _validate_script_provenance,
     compile_replay_graph,
 )
+from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import (
     provenance_replay_graph_code_trust_entries,
     provenance_replay_node_code_trust_entries,
 )
 from erlab.extensions._api import _registered_script_capability_status
-from erlab.interactive._code_trust import execution_capability_allows
+from erlab.extensions._routine import run_isolated
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
@@ -98,37 +93,14 @@ def execute_replay_graph(
     files: FileReads | None = None,
     _on_value: Callable[[str, xr.DataArray], None] | None = None,
 ) -> xr.DataArray:
-    # Replay runs from manager actions; avoid optional native reduction accelerators
-    # that can crash PySide6/Python 3.14 while Qt threads are alive.
     if authorization is None:
         authorization = _authorize_replay_graph(graph, authorize)
     reads = files if files is not None else FileReads()
-    with xr.set_options(use_numbagg=False):
-        output = _execute_replay_graph(
-            graph,
-            cache=cache,
-            extension_executor=extension_executor,
-            extension_loader_executor=extension_loader_executor,
-            authorization=authorization,
-            on_value=_on_value,
-            files=reads,
-        )
-    if files is None:
-        reads.verify()
-    return output
-
-
-def _execute_replay_graph(
-    graph: ReplayGraph,
-    *,
-    cache: dict[str, xr.DataArray] | None = None,
-    extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
-    | None = None,
-    extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
-    authorization: object | None = None,
-    files: FileReads,
-    on_value: Callable[[str, xr.DataArray], None] | None = None,
-) -> xr.DataArray:
+    # Old programs did not record calculation options. Keep the reduction
+    # default used by Qt replay without installing it in the Manager.
+    replay_settings = ExecutionSettings.from_options(
+        ExecutionSettings.capture().as_dict() | {"use_numbagg": False}
+    )
     values: dict[str, xr.DataArray] = {}
     live_values: list[xr.DataArray] = []
     remaining_uses = Counter(parent for node in graph.nodes for parent in node.parents)
@@ -137,8 +109,8 @@ def _execute_replay_graph(
         values[node.key] = data
         if node.kind == "live_input":
             live_values.append(data)
-        if on_value is not None:
-            on_value(node.key, data)
+        if _on_value is not None:
+            _on_value(node.key, data)
         for parent in node.parents:
             remaining_uses[parent] -= 1
             if remaining_uses[parent] == 0 and parent != graph.output_key:
@@ -155,9 +127,9 @@ def _execute_replay_graph(
             source = node.payload["load_source"]
             backing = node.payload.get("backing")
             if backing is None:
-                files.watch(source.path)
+                reads.watch(source.path)
             else:
-                files.record(backing)
+                reads.record(backing)
             with operation_context("Load file"):
                 data = _load_file_source_data(
                     source,
@@ -172,15 +144,17 @@ def _execute_replay_graph(
         elif node.kind == "relay" or node.kind == "source_view":
             data = values[node.parents[0]].copy(deep=False)
         elif node.kind == "operation":
-            settings = node.payload.get("execution_settings")
             operation = node.payload["operation"]
-            with (
-                operation_context(operation),
-                settings.scope() if settings is not None else contextlib.nullcontext(),
-            ):
+            settings = node.payload.get("execution_settings")
+            if settings is None or not settings.options:
+                settings = replay_settings
+            if isinstance(operation, WorkerCallOperation):
+                operation, _ = recorded_operation(operation, settings)
+                settings = ExecutionSettings()
+            with operation_context(operation):
                 if (
                     extension_executor is not None
-                    and operation.op == "extension_routine"
+                    and getattr(operation, "op", None) == "extension_routine"
                 ):
                     data = extension_executor(operation, values[node.parents[0]])
                 else:
@@ -195,7 +169,8 @@ def _execute_replay_graph(
                         )
                     input_bindings = node.payload.get("input_bindings", ())
                     if input_bindings:
-                        data = operation.apply_with_inputs(
+                        data = settings.run(
+                            operation.apply_with_inputs,
                             values[node.parents[0]],
                             {
                                 slot: values[input_key]
@@ -204,18 +179,23 @@ def _execute_replay_graph(
                             authorization=authorization,
                         )
                     elif node.payload.get("legacy_parent_context", False):
-                        data = operation._apply_schema_v2(
+                        data = settings.run(
+                            operation._apply_schema_v2,
                             values[node.parents[0]],
                             parent_data=values[node.parents[1]],
                             authorization=authorization,
                         )
                     elif entries:
-                        data = operation.apply(
+                        trusted_apply = typing.cast(
+                            "Callable[..., xr.DataArray]", operation.apply
+                        )
+                        data = settings.run(
+                            trusted_apply,
                             values[node.parents[0]],
                             authorization=authorization,
                         )
                     else:
-                        data = operation.apply(values[node.parents[0]])
+                        data = settings.run(operation.apply, values[node.parents[0]])
         elif node.kind == "script":
             entries = provenance_replay_node_code_trust_entries(
                 node,
@@ -223,66 +203,15 @@ def _execute_replay_graph(
             )
             if not execution_capability_allows(authorization, entries):
                 raise ReplayGraphError("Recorded Python code is not trusted")
-            codes = typing.cast("tuple[str, ...]", node.payload["codes"])
-            compiled_codes = tuple(
-                compile(
-                    code, "<ImageTool script provenance>", "exec", dont_inherit=True
-                )
-                if graph.trusted_user_code
-                else _compile_untrusted_script_replay_code(code)
-                for code in codes
+            data = run_isolated(
+                replay_settings,
+                _run_script,
+                node.payload["codes"],
+                node.payload["active_name"],
+                {name: values[key] for name, key in node.payload["bindings"]},
+                node.payload.get("shared_inputs", {}),
+                graph.trusted_user_code,
             )
-            replay_builtins = (
-                vars(builtins)
-                if graph.trusted_user_code
-                else _SCRIPT_REPLAY_ALLOWED_BUILTINS
-            )
-            namespace: dict[str, typing.Any] = {
-                "__builtins__": replay_builtins,
-                "erlab": erlab,
-                "np": np,
-                "numpy": np,
-                "xr": xr,
-                "xarray": xr,
-                "__erlab_replay_import_erlab": erlab,
-                "__erlab_replay_import_numpy": np,
-                "__erlab_replay_import_xarray": xr,
-            }
-            if not graph.trusted_user_code and any(
-                "lmfit" in _script_replay_import_names(code) for code in codes
-            ):
-                namespace["__erlab_replay_import_lmfit"] = importlib.import_module(
-                    "lmfit"
-                )
-            for alias, target in _REPLAY_ALIASES.items():
-                if not any(_code_uses_name_any_scope(code, alias) for code in codes):
-                    continue
-                value: typing.Any = erlab
-                for attr in target.split(".")[1:]:
-                    value = getattr(value, attr)
-                namespace[alias] = value
-            shared_inputs = node.payload.get("shared_inputs", {})
-            for name, key in node.payload["bindings"]:
-                if name in shared_inputs:
-                    namespace[name] = namespace[shared_inputs[name]]
-                else:
-                    namespace[name] = values[key].copy(deep=True)
-            active_name = typing.cast("str", node.payload["active_name"])
-            for index, compiled in enumerate(compiled_codes, start=1):
-                with operation_context(f"Python block {index} for {active_name}"):
-                    exec(compiled, namespace, namespace)  # noqa: S102
-            if active_name not in namespace:
-                raise ReplayGraphError(
-                    f"Script provenance did not create active variable {active_name!r}"
-                )
-            result = namespace[active_name]
-            if not isinstance(result, xr.DataArray):
-                raise ReplayGraphError(
-                    "Script provenance did not produce an xarray.DataArray for "
-                    f"{active_name!r}"
-                )
-            data = result
-            del result, namespace
         else:
             raise ReplayGraphError(f"Unknown replay graph node kind {node.kind!r}")
 
@@ -293,6 +222,8 @@ def _execute_replay_graph(
 
     if graph.output_key is None:
         raise ReplayGraphError("Replay graph has no output")
+    if files is None:
+        reads.verify()
     output = values[graph.output_key]
     if (cache is not None and graph.output_key in cache) or any(
         _shares_array_memory(output, live) for live in live_values

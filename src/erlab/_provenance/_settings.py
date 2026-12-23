@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import textwrap
 import typing
 from dataclasses import dataclass
@@ -10,7 +9,10 @@ from dataclasses import dataclass
 import xarray as xr
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Mapping
+
+_P = typing.ParamSpec("_P")
+_T = typing.TypeVar("_T")
 
 # Xarray adds options between releases. Record only options supported by the
 # installed version, and reject a replay that requires an unavailable option.
@@ -60,11 +62,30 @@ class ExecutionSettings:
             statement, "    "
         )
 
-    @contextlib.contextmanager
-    def scope(self) -> Iterator[None]:
-        """Install the options in an interpreter owned by the calculation."""
+    def matches_current(self) -> bool:
+        """Check the options needed by this step, including partial old records."""
+        current = xr.get_options()
+        return all(current.get(name) == value for name, value in self.options)
+
+    def run(
+        self, function: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T:
+        """Run a native call without changing any other calculation's options.
+
+        Native calls resolve xarray options when they build the array. Stored
+        Python can read options at any time and always runs in the worker.
+        """
         if not self.options:
-            yield
-            return
-        with xr.set_options(**self.as_dict()):
-            yield
+            return function(*args, **kwargs)
+        if not self.matches_current():
+            from erlab.extensions._routine import run_isolated
+
+            # Old records can specify only a subset of the options. Resolve
+            # their remaining defaults before handing the call to another process.
+            settings = self.from_options(self.capture().as_dict() | self.as_dict())
+            arguments: dict[str, typing.Any] = dict(kwargs)
+            return run_isolated(settings, function, *args, **arguments)
+        result = function(*args, **kwargs)
+        if not self.matches_current():
+            raise RuntimeError("Xarray options changed during the calculation")
+        return result

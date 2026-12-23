@@ -2276,7 +2276,7 @@ def _native_copy(graph, **options):
 
 
 @pytest.fixture(scope="module")
-def headless_refresh():
+def headless_refresh(pytestconfig):
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
 
@@ -2286,8 +2286,12 @@ def headless_refresh():
     with ProcessPoolExecutor(
         1,
         mp_context=multiprocessing.get_context("spawn"),
-        initializer=_headless.block_gui,
     ) as worker:
+        # Pytest's importlib loader can find the test helper without putting
+        # the checkout on sys.path. The spawned interpreter needs it at startup.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.syspath_prepend(pytestconfig.rootpath)
+            worker.submit(_headless.block_gui).result(timeout=60)
 
         def run(graph, editor, views=(), source=None):
             return worker.submit(

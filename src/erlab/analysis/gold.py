@@ -1768,13 +1768,12 @@ def quick_fit(
         The input is not modified.
 
     """
-    with xr.set_options(keep_attrs=True):
-        data = darr.mean([d for d in darr.dims if d != "eV"])
-        data_fit = (
-            data.sel(eV=_range_slice_for_coord(data["eV"], eV_range))
-            if eV_range is not None
-            else data
-        )
+    data = darr.mean([d for d in darr.dims if d != "eV"], keep_attrs=True)
+    data_fit = (
+        data.sel(eV=_range_slice_for_coord(data["eV"], eV_range))
+        if eV_range is not None
+        else data
+    )
 
     if temp is None:
         temp = data.qinfo.get_value("sample_temp")

@@ -139,8 +139,8 @@ class DisplayFilter:
     def apply(self, data: xr.DataArray) -> xr.DataArray:
         if data.dims != self.input_dims:
             data = data.transpose(*self.input_dims)
-        with operation_context(self.operation), self.execution.scope():
-            return self.operation.apply(data)
+        with operation_context(self.operation):
+            return self.execution.run(self.operation.apply, data)
 
     def steps(self, dims: tuple[Hashable, ...]) -> tuple[ToolProvenanceOperation, ...]:
         if dims == self.input_dims:
@@ -2118,14 +2118,14 @@ class ProvenanceGraph:
         if approvals is not None:
             approvals.extend(entries)
         authorization = self._approval(entries)
-        with item.selection_settings.scope():
-            selected = apply_live_operations(
-                data,
-                item.selection,
-                sort_coords=item.source_kind in (None, "selection"),
-                authorization=authorization,
-                extension_executor=self._extension_executor,
-            )
+        selected = apply_live_operations(
+            data,
+            item.selection,
+            sort_coords=item.source_kind in (None, "selection"),
+            authorization=authorization,
+            extension_executor=self._extension_executor,
+            execution=item.selection_settings,
+        )
         return protected_data(selected)
 
     @staticmethod
@@ -2192,13 +2192,13 @@ class ProvenanceGraph:
         _, steps = self._tool_setup(application, (item,))
         operation = application.operation
         execution = application.execution
-        with operation_context(operation), execution.scope():
+        with operation_context(operation):
             setup = operation.preview_setup(data, copy.deepcopy(steps))
             processed = data
             for step in setup:
                 with operation_context(step):
-                    processed = step.apply(processed)
-            result = operation.apply(processed)
+                    processed = execution.run(step.apply, processed)
+            result = execution.run(operation.apply, processed)
         return EvaluatedPreview(
             data, result, processed, source, (*setup, operation), execution
         )

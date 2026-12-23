@@ -1,4 +1,4 @@
-"""Run a recorded extension without changing the caller's xarray options."""
+"""Isolate recorded Python and its deferred work in a private interpreter."""
 
 from __future__ import annotations
 
@@ -37,7 +37,10 @@ def _run_with_context(
     sys.path[:] = context.search_path
     token = _worker_context.set(context)
     try:
-        with context.settings.scope(), dask.config.set(scheduler="synchronous"):
+        with (
+            xr.set_options(**context.settings.as_dict()),
+            dask.config.set(scheduler="synchronous"),
+        ):
             return function(*args)
     finally:
         _worker_context.reset(token)
@@ -91,6 +94,7 @@ class RoutineProcesses:
         context: WorkerContext,
         function: Callable[..., _T],
         *args: typing.Any,
+        cancelled: Callable[[], bool] | None = None,
     ) -> _T:
         # Bound queued IPC payloads. The private interpreter also works in
         # daemonic distributed workers and do not need a resource tracker.
@@ -103,7 +107,7 @@ class RoutineProcesses:
                     self._worker = SubprocessWorker(context)
                 worker = self._worker
             try:
-                return worker.run(function, *args)
+                return worker.run(function, *args, cancelled=cancelled)
             except WorkerStopped:
                 self._retire()
                 raise
@@ -119,7 +123,10 @@ if hasattr(os, "register_at_fork"):
 
 
 def _run_isolated(
-    context: WorkerContext, function: Callable[..., _T], *args: typing.Any
+    context: WorkerContext,
+    function: Callable[..., _T],
+    *args: typing.Any,
+    cancelled: Callable[[], bool] | None = None,
 ) -> _T:
     # A nested call can reuse this interpreter while its imports still belong to
     # the same context. User code can change the directory or module search path.
@@ -128,7 +135,42 @@ def _run_isolated(
         and WorkerContext.capture(context.settings) == context
     ):
         return _run_with_context(context, function, *args)
-    return routine_processes.run(context, function, *args)
+    return routine_processes.run(context, function, *args, cancelled=cancelled)
+
+
+def _evaluate(
+    function: Callable[..., _T],
+    args: tuple[typing.Any, ...],
+    kwargs: dict[str, typing.Any],
+) -> _T:
+    result = function(*args, **kwargs)
+    if isinstance(result, xr.DataArray):
+        from erlab.extensions._chunks import bind_result
+
+        return typing.cast("_T", bind_result(result, _worker_context.get()))
+    return result
+
+
+def run_isolated(
+    settings: ExecutionSettings,
+    function: Callable[..., _T],
+    /,
+    *args: typing.Any,
+    cancelled: Callable[[], bool] | None = None,
+    **kwargs: typing.Any,
+) -> _T:
+    """Run the calculation in the worker and keep cancellation in the caller."""
+    if cancelled is not None:
+        # A fit still checks its own timeout. Cancellation stops the process.
+        kwargs["cancelled"] = lambda: False
+    return _run_isolated(
+        WorkerContext.capture(settings),
+        _evaluate,
+        function,
+        args,
+        kwargs,
+        cancelled=cancelled,
+    )
 
 
 def _copied_xindexes(data: xr.DataArray) -> dict[typing.Hashable, xr.Index]:
@@ -242,9 +284,7 @@ def _invoke(
         # returned Dask graph owns any functions it still needs. With this private
         # module unregistered cloudpickle transports those functions by value.
         sys.modules.pop(loaded.erlab.module.__name__, None)
-    from erlab.extensions._chunks import bind_result
-
-    return bind_result(result, _worker_context.get())
+    return result
 
 
 def run_recorded_routine(
@@ -257,8 +297,8 @@ def run_recorded_routine(
     parameters: Mapping[str, typing.Any],
     settings: ExecutionSettings,
 ) -> xr.DataArray:
-    return _run_isolated(
-        WorkerContext.capture(settings),
+    return run_isolated(
+        settings,
         _invoke,
         source,
         path,

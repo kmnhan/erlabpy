@@ -1583,7 +1583,12 @@ def test_symmetrize(mode, part, expected):
         dims="x",
         coords={"x": np.linspace(-6, 5, 12)},
     )
-    sym_da = symmetrize(da, "x", center=0.0, mode=mode, part=part)
+    da.attrs["sample"] = "Au"
+    da.x.attrs["units"] = "eV"
+    with xr.set_options(keep_attrs=False):
+        sym_da = symmetrize(da, "x", center=0.0, mode=mode, part=part)
+    assert sym_da.attrs == da.attrs
+    assert sym_da.x.attrs == da.x.attrs
     expected = np.array(expected, dtype=float)
     np.testing.assert_allclose(sym_da.values, expected, rtol=1e-5)
 

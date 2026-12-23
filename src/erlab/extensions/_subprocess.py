@@ -1,4 +1,4 @@
-"""Keep one private interpreter available for recorded extension work."""
+"""Keep a private interpreter available for recorded calculations."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import pickle
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import threading
 import time
 import traceback
 import typing
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from multiprocessing.connection import Connection, answer_challenge, deliver_challenge
 
@@ -48,7 +50,7 @@ class WorkerContext:
 class WorkerStopped(ExtensionExecutionError):
     """The interpreter stopped before it returned a complete reply."""
 
-    def __init__(self, message="The extension process stopped. Run the routine again."):
+    def __init__(self, message="The worker stopped. Run the calculation again."):
         super().__init__(message)
 
 
@@ -175,7 +177,7 @@ class SubprocessWorker:
             self._close()
             if timed_out:
                 raise WorkerStopped(
-                    "The extension interpreter did not connect before the startup "
+                    "The worker did not connect before the startup "
                     "timeout. Check its startup logs and run the routine again."
                 )
             raise WorkerStopped
@@ -226,8 +228,19 @@ class SubprocessWorker:
             else:
                 self._close()
 
-    def run(self, function: Callable[..., _T], *args: typing.Any) -> _T:
+    def run(
+        self,
+        function: Callable[..., _T],
+        *args: typing.Any,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> _T:
         with self._lock:
+
+            def check_cancelled() -> None:
+                if cancelled is not None and cancelled():
+                    raise CancelledError
+
+            check_cancelled()
             if self._process is None:
                 self._start()
             process = typing.cast("subprocess.Popen", self._process)
@@ -236,6 +249,11 @@ class SubprocessWorker:
             try:
                 cloudpickle.dump((function, args), requests)
                 requests.flush()
+                if cancelled is not None:
+                    # The caller owns the cancellation event. Do not serialize
+                    # it or a callback to a running editor with the calculation.
+                    while not select.select([replies], [], [], 0.05)[0]:
+                        check_cancelled()
                 ok, value = pickle.load(replies)
             except (EOFError, ConnectionError) as error:
                 self._close()

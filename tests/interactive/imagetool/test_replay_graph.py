@@ -2755,21 +2755,15 @@ def test_rebuild_cache_separates_detached_recorded_inputs(
     xr.testing.assert_identical(displayed_result, displayed.mean("x"))
 
 
-def test_rebuild_executes_nested_script_once(monkeypatch) -> None:
-    calls = 0
-
-    def counted_random():
-        nonlocal calls
-        calls += 1
-        return float(calls)
-
-    monkeypatch.setattr(np.random, "random", counted_random)
+def test_rebuild_executes_nested_script_once(tmp_path) -> None:
+    marker = tmp_path / "executed"
     nested = script(
         ScriptCodeOperation(
             label="Create data",
             code=(
-                "derived = xr.DataArray("
-                "[np.random.random(), np.random.random()], dims=('x',))"
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).touch(exist_ok=False)\n"
+                "derived = xr.DataArray([1.0, 2.0], dims=('x',))"
             ),
         ),
         start_label="Create input",
@@ -2790,26 +2784,23 @@ def test_rebuild_executes_nested_script_once(monkeypatch) -> None:
 
     result, _ = rebuild_script_provenance(spec, authorize=_authorize_execution)
 
-    assert calls == 2
+    assert marker.exists()
     xr.testing.assert_identical(
         result,
         xr.DataArray([1.0, 2.0], dims=("x",)),
     )
 
 
-def test_rebuild_validates_all_inputs_before_nested_execution(monkeypatch) -> None:
-    calls = 0
-
-    def counted_random():
-        nonlocal calls
-        calls += 1
-        return 1.0
-
-    monkeypatch.setattr(np.random, "random", counted_random)
+def test_rebuild_validates_all_inputs_before_nested_execution(tmp_path) -> None:
+    marker = tmp_path / "executed"
     nested = script(
         ScriptCodeOperation(
             label="Create data",
-            code=("left = xr.DataArray([np.random.random(), 2.0], dims=('x',))"),
+            code=(
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).touch()\n"
+                "left = xr.DataArray([1.0, 2.0], dims=('x',))"
+            ),
         ),
         start_label="Create left input",
         active_name="left",
@@ -2832,7 +2823,7 @@ def test_rebuild_validates_all_inputs_before_nested_execution(monkeypatch) -> No
     with pytest.raises(ReplayGraphError, match="not valid Python"):
         rebuild_script_provenance(spec, authorize=_authorize_execution)
 
-    assert calls == 0
+    assert not marker.exists()
 
 
 def test_replay_graph_file_script_input_and_rebuild_edges(
@@ -5114,6 +5105,28 @@ def test_replay_graph_structured_script_inputs_keep_execution_copy_boundary(
     assert not np.shares_memory(replayed.data, data.data)
 
 
+def test_replay_unrecorded_reduction_keeps_the_qt_default():
+    from erlab._provenance._operations import ReductionOperation
+
+    # These float32 values distinguish the reduction orders on supported builds.
+    values = np.ones(17, dtype=np.float32)
+    values[:2] = [1e8, -1e8]
+    scan = xr.DataArray(values, dims="x")
+    spec = script(
+        ReductionOperation(method="mean", dim="x"),
+        start_label="Average",
+        active_name="result",
+        primary_input="scan",
+        script_inputs=(ScriptInput(name="scan"),),
+    )
+    graph = compile_replay_graph(spec, external_inputs={"scan": scan})
+    with xr.set_options(use_numbagg=False):
+        expected = scan.mean("x")
+    with xr.set_options(use_numbagg=True):
+        xr.testing.assert_identical(execute_replay_graph(graph), expected)
+        assert xr.get_options()["use_numbagg"]
+
+
 def test_replay_graph_disables_numbagg_only_during_execution() -> None:
     data = xr.DataArray(np.arange(3.0), dims=("x",))
     spec = script(
@@ -5140,6 +5153,44 @@ def test_replay_graph_disables_numbagg_only_during_execution() -> None:
         assert xr.get_options()["use_numbagg"] is True
 
     assert replayed.attrs["use_numbagg_during_replay"] is False
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_script_options_are_private_through_failure_and_compute(fail):
+    from erlab._provenance._model import failure_message
+
+    data = xr.DataArray(np.arange(6), dims="x").chunk(x=2)
+    code = """
+xr.set_options(arithmetic_join="outer")
+def calculate(block):
+    options = xr.get_options()
+    return block + int(options["keep_attrs"]) + 10 * int(options["use_numbagg"])
+derived = data_0.copy(data=data_0.data.map_blocks(calculate, dtype=int))
+"""
+    if fail:
+        code += 'raise ValueError("bad selection")'
+    spec = script(
+        ScriptCodeOperation(label="Calculate", code=code),
+        start_label="Run script",
+        active_name="derived",
+        script_inputs=(ScriptInput(name="data_0", label="Input"),),
+    )
+    graph = compile_replay_graph(
+        spec, external_inputs={"data_0": data}, trusted_user_code=True
+    )
+    with xr.set_options(arithmetic_join="inner", keep_attrs=True, use_numbagg=True):
+        if fail:
+            with pytest.raises(ValueError, match="bad selection") as error:
+                execute_replay_graph(graph, authorize=_authorize_execution)
+            assert "Python block" in failure_message(error.value)
+        else:
+            result = execute_replay_graph(graph, authorize=_authorize_execution)
+            assert result.chunks == data.chunks
+        assert xr.get_options()["arithmetic_join"] == "inner"
+        assert xr.get_options()["use_numbagg"]
+    if not fail:
+        with xr.set_options(keep_attrs=False, use_numbagg=True):
+            xr.testing.assert_identical(result.compute(), data.compute() + 1)
 
 
 def test_replay_graph_display_preserves_whole_array_rename(
@@ -6644,7 +6695,9 @@ def test_gold_operations_replay_and_code_fit_once_on_reference(
     assert not provenance_requires_code_trust(restored)
     inputs = {"reference": reference, "spectrum": target}
     graph = compile_replay_graph(restored, external_inputs=inputs)
-    xr.testing.assert_identical(execute_replay_graph(graph), expected)
+    # Match the Qt replay default so the instrumented fit runs in this process.
+    with xr.set_options(use_numbagg=False):
+        xr.testing.assert_identical(execute_replay_graph(graph), expected)
     assert len(calls) == 1
 
     code = emit_replay_code(

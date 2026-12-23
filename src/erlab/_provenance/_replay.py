@@ -6,6 +6,7 @@ import __future__
 import ast
 import builtins
 import hashlib
+import importlib
 import io
 import json
 import keyword
@@ -25,14 +26,17 @@ from erlab._provenance._code import (
     _BindingState,
     _code_stores_name,
     _code_uses_name,
+    _code_uses_name_any_scope,
     _CodeAnalysis,
     _CodeAnalyzer,
     _CodeBindingEffects,
+    _compile_untrusted_script_replay_code,
     _CurrentScopeNames,
     _expression_starts_with_name,
     _incoming_binding_names,
     _replace_code_identifiers,
     _script_codes_output_name,
+    _script_replay_import_names,
     _simplify_display_code,
     _statement_load_count,
     _statement_store_count,
@@ -46,6 +50,7 @@ from erlab._provenance._model import (
     _assignment_code,
     _normalize_legacy_script_input,
     _script_input_reference_text,
+    operation_context,
     parse_tool_provenance_spec,
 )
 
@@ -59,6 +64,69 @@ if typing.TYPE_CHECKING:
 
 class ReplayGraphError(Exception):
     """Raised when provenance cannot be compiled, emitted, or replayed."""
+
+
+def _run_script(
+    codes: tuple[str, ...],
+    active_name: str,
+    inputs: dict[str, xr.DataArray],
+    shared_inputs: Mapping[str, str],
+    trusted: bool,
+) -> xr.DataArray:
+    """Execute approved script blocks in one private namespace without Qt."""
+    import numpy as np
+    import xarray as xr
+
+    import erlab
+
+    compiled_codes = tuple(
+        compile(code, "<ImageTool script provenance>", "exec", dont_inherit=True)
+        if trusted
+        else _compile_untrusted_script_replay_code(code)
+        for code in codes
+    )
+    replay_builtins = vars(builtins) if trusted else _SCRIPT_REPLAY_ALLOWED_BUILTINS
+    namespace: dict[str, typing.Any] = {
+        "__builtins__": replay_builtins,
+        "erlab": erlab,
+        "np": np,
+        "numpy": np,
+        "xr": xr,
+        "xarray": xr,
+        "__erlab_replay_import_erlab": erlab,
+        "__erlab_replay_import_numpy": np,
+        "__erlab_replay_import_xarray": xr,
+    }
+    if not trusted and any(
+        "lmfit" in _script_replay_import_names(code) for code in codes
+    ):
+        namespace["__erlab_replay_import_lmfit"] = importlib.import_module("lmfit")
+    for alias, target in _REPLAY_ALIASES.items():
+        if not any(_code_uses_name_any_scope(code, alias) for code in codes):
+            continue
+        value: typing.Any = erlab
+        for attr in target.split(".")[1:]:
+            value = getattr(value, attr)
+        namespace[alias] = value
+    for name, value in inputs.items():
+        namespace[name] = (
+            namespace[shared_inputs[name]]
+            if name in shared_inputs
+            else value.copy(deep=True)
+        )
+    for index, compiled in enumerate(compiled_codes, start=1):
+        with operation_context(f"Python block {index} for {active_name}"):
+            exec(compiled, namespace, namespace)  # noqa: S102
+    if active_name not in namespace:
+        raise ReplayGraphError(
+            f"Script provenance did not create active variable {active_name!r}"
+        )
+    result = namespace[active_name]
+    if not isinstance(result, xr.DataArray):
+        raise ReplayGraphError(
+            f"Script provenance did not produce an xarray.DataArray for {active_name!r}"
+        )
+    return result
 
 
 class ReplayStore(typing.Protocol):

@@ -576,6 +576,13 @@ def test_manager_console_queued_show_callback_ignores_shutdown_kernel(
         assert initialized == []
 
 
+def test_console_startup_preserves_calculation_options(manager_context):
+    with manager_context() as manager, xr.set_options(keep_attrs=False):
+        manager.ensure_console_initialized()
+        manager.console._console_widget.initialize_kernel()
+        assert xr.get_options()["keep_attrs"] is False
+
+
 def test_manager_console_shutdown_blocks_late_kernel_start(
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]

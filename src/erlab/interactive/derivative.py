@@ -487,12 +487,14 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         request = None if restoring else self._calculation_request()
         settings = self._result_settings if restoring else ExecutionSettings.capture()
         with (
-            settings.scope(),
             self._coalesce_provenance_changes(),
             self._install_calculation(request) as undo,
         ):
             preview = self._calculate_preview(
-                self._data, self.data_has_nan, preprocess=self._preprocess_changed
+                self._data,
+                self.data_has_nan,
+                preprocess=self._preprocess_changed,
+                settings=settings,
             )
             if request is not None:
                 undo.callback(self._undo_history_reset())
@@ -505,16 +507,18 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         has_nan: bool | None = None,
         *,
         preprocess: bool = True,
+        settings: ExecutionSettings | None = None,
     ) -> _DerivativePreview:
         if has_nan is None:
             has_nan = bool(data.isnull().any())
         derivative = self._derivative_operation()
-        settings = ExecutionSettings.capture()
+        if settings is None:
+            settings = ExecutionSettings.capture()
         if preprocess:
             operations = self._preprocess_operations(data, has_nan)
             processed = data
             for operation in operations:
-                processed = operation.apply(processed)
+                processed = settings.run(operation.apply, processed)
         else:
             operations = self._result_operations[:-1]
             processed = self._processed_data
@@ -522,7 +526,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             data,
             has_nan,
             processed,
-            derivative.apply(processed),
+            settings.run(derivative.apply, processed),
             settings,
             (*operations, derivative),
         )

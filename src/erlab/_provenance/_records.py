@@ -358,7 +358,7 @@ class Application:
 
     @property
     def local_execution(self) -> ExecutionSettings:
-        """Options this application must install in the calling interpreter."""
+        """Settings for the call itself. Worker calls carry their own options."""
         from erlab._provenance._calls import WorkerCallOperation
 
         if isinstance(self.operation, WorkerCallOperation):
@@ -370,10 +370,11 @@ class Application:
         from erlab._provenance._model import _SourceViewOperation, operation_context
 
         (_, primary), *others = self.inputs
-        with operation_context(self.operation), self.local_execution.scope():
+        execution = self.local_execution
+        with operation_context(self.operation):
             if isinstance(self.operation, CallOperation):
                 operands = {slot: values[node] for slot, node in self.inputs}
-                result = self.operation.evaluate(operands)
+                result = execution.run(self.operation.evaluate, operands)
             else:
                 # Legacy callbacks can write into any operand. Repeated uses of the
                 # same revision share one isolated copy. Assignments and source
@@ -387,12 +388,13 @@ class Application:
                         for node in dict.fromkeys(node for _, node in self.inputs)
                     }
                 if others:
-                    result = self.operation.apply_with_inputs(
+                    result = execution.run(
+                        self.operation.apply_with_inputs,
                         operands[primary],
                         {slot: operands[node] for slot, node in others},
                     )
                 else:
-                    result = self.operation.apply(operands[primary])
+                    result = execution.run(self.operation.apply, operands[primary])
             if not isinstance(result, xr.DataArray):
                 raise TypeError("An operation must produce a DataArray")
         return result

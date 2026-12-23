@@ -45,19 +45,28 @@ def _following(uid, *operations):
     return {uid: [(op, settings) for op in operations]}
 
 
-def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph):
+def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph, monkeypatch):
+    from erlab._provenance._operations import ArithmeticOperation
+    from erlab._provenance._records import Application
+
     calls = []
+    apply = Application.apply
 
-    class RecordScale(Scale):
-        def apply(self, data):
-            calls.append((data.item(), xr.get_options()["keep_attrs"]))
-            return super().apply(data)
+    def record(application, values):
+        output = apply(application, values)
+        calls.append(output)
+        return output
 
+    monkeypatch.setattr(Application, "apply", record)
     source = graph.add_source("scan", xr.DataArray(2))
     with xr.set_options(keep_attrs=True):
-        doubled = CapturedCalculation(RecordScale(2), (graph.capture("scan"),))
-    total = CapturedCalculation(Add(), (doubled, doubled))
-    graph.adopt_checkpoint("scan", "changed", xr.DataArray(3))
+        doubled = CapturedCalculation(
+            ArithmeticOperation(symbol="*", scalar=2), (graph.capture("scan"),)
+        )
+        total = CapturedCalculation(ArithmeticOperation(symbol="+"), (doubled, doubled))
+    graph.adopt_checkpoint(
+        "scan", "changed", xr.DataArray(3, attrs={"units": "counts"})
+    )
     result = xr.DataArray(8)
     key = graph.publish_calculation("result", total, result)
     result.values[...] = -1
@@ -72,7 +81,8 @@ def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph):
     with xr.set_options(keep_attrs=False):
         refreshed = graph.refresh("result")
     assert graph.data(refreshed).item() == 12
-    assert calls == [(3, True)]
+    assert [array.item() for array in calls] == [6, 12]
+    assert calls[0].attrs == {"units": "counts"}
     assert not graph.is_stale("result")
 
 
@@ -1553,15 +1563,18 @@ def test_unrelated_publication_during_calculation_is_allowed(graph):
 
 def test_reverting_a_recipe_preserves_other_reasons_to_refresh(graph):
     from erlab._provenance import Pin
+    from erlab._provenance._operations import ArithmeticOperation
+
+    scale = ArithmeticOperation(symbol="*", scalar=2)
 
     graph.add_source("scan", xr.DataArray(2))
     other = graph.add_source("other", xr.DataArray(2))
     with xr.set_options(keep_attrs=True):
-        original = Recipe.bind(Scale(2), Follow("scan"))
-        source_role = Recipe.bind(Scale(2), Follow("scan", "source"))
-        different_input = Recipe.bind(Scale(2), Pin(other))
+        original = Recipe.bind(scale, Follow("scan"))
+        source_role = Recipe.bind(scale, Follow("scan", "source"))
+        different_input = Recipe.bind(scale, Pin(other))
     with xr.set_options(keep_attrs=False):
-        different_execution = Recipe.bind(Scale(2), Follow("scan"))
+        different_execution = Recipe.bind(scale, Follow("scan"))
     graph.derive("cut", original)
     result = graph.derive("result", Recipe.bind(Scale(3), Follow("cut")))
 
@@ -1699,6 +1712,107 @@ def _worker_graph(**kwargs):
         requests.append((request, run))
 
     return ProvenanceGraph(schedule_tool=schedule, **kwargs), requests
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_overlapping_calculations_leave_unrelated_arithmetic_alone(monkeypatch, order):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from erlab._provenance._operations import DenoiseOperation
+    from erlab._provenance._settings import ExecutionSettings
+    from erlab.analysis.image.ml import _denoise
+
+    entered = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+
+    def predict(plane, **kwargs):
+        i = int(plane[0, 0]) - 1
+        entered[i].set()
+        if not release[i].wait(10):
+            raise TimeoutError
+        return plane * 2
+
+    monkeypatch.setattr(_denoise, "_denoise_2d", predict)
+    first = xr.DataArray([2, 3, 4], coords={"eV": [0, 1, 2]}, attrs={"units": "counts"})
+    second = xr.DataArray([5, 6, 7], coords={"eV": [1, 2, 3]})
+    scan = xr.DataArray(np.ones((8, 8)), dims=("eV", "alpha"))
+    operation = DenoiseOperation(resize=8, tta=False)
+    jobs = []
+    for i, join in enumerate(("outer", "left")):
+        with xr.set_options(
+            arithmetic_join=join, arithmetic_broadcast=False, keep_attrs=False
+        ):
+            jobs.append(
+                Calculation(
+                    {"data": scan + i}, (operation,), ExecutionSettings.capture(), None
+                )
+            )
+
+    observed = []
+    with (
+        xr.set_options(
+            arithmetic_join="inner", arithmetic_broadcast=True, keep_attrs=True
+        ),
+        ThreadPoolExecutor(2) as pool,
+    ):
+        expected = ExecutionSettings.capture()
+        futures = []
+        try:
+            for i, job in enumerate(jobs):
+                futures.append(pool.submit(job.run, lambda: False))
+                assert entered[i].wait(10)
+                observed.append((ExecutionSettings.capture(), first + second))
+            for i in order:
+                release[i].set()
+                result = futures[i].result(timeout=10)
+                np.testing.assert_array_equal(result.data, 2 * (i + 1))
+                observed.append((ExecutionSettings.capture(), first + second))
+        finally:
+            for gate in release:
+                gate.set()
+    for settings, value in observed:
+        assert settings == expected
+        xr.testing.assert_identical(
+            value, xr.DataArray([8, 10], coords={"eV": [1, 2]}, attrs=first.attrs)
+        )
+
+
+def test_cancel_isolated_calculation_and_reuse_worker(tmp_path):
+    import threading
+    import time
+    from concurrent.futures import CancelledError
+
+    from erlab._provenance._settings import ExecutionSettings
+
+    started = tmp_path / "fitting"
+    cancel = threading.Event()
+
+    def fit(*, cancelled):
+        started.touch()
+        # The test must finish even if the parent stops observing cancellation.
+        deadline = time.monotonic() + 5
+        while not cancelled() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        raise AssertionError("The cancelled fit was allowed to finish")
+
+    def interrupted():
+        if started.exists():
+            cancel.set()
+        return cancel.is_set()
+
+    with xr.set_options(arithmetic_join="inner", keep_attrs=False):
+        saved = ExecutionSettings.from_options({"arithmetic_join": "outer"})
+        with pytest.raises(CancelledError):
+            saved.run(fit, cancelled=interrupted)
+        assert cancel.is_set()
+        left = xr.DataArray([1, 2], coords={"x": [0, 1]}, attrs={"sample": "Au"})
+        right = xr.DataArray([4, 5], coords={"x": [1, 2]})
+        xr.testing.assert_identical(
+            saved.run(left.__add__, right),
+            xr.DataArray([np.nan, 6, np.nan], coords={"x": [0, 1, 2]}),
+        )
+        xr.testing.assert_identical(left + right, xr.DataArray([6], coords={"x": [1]}))
 
 
 def test_refit_rejects_ambiguous_report_before_approval():
@@ -3697,7 +3811,9 @@ def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, monkeypatch, s
     graph.adopt_checkpoint("scan", "updated", updated)
     before = graph.revision_ids
     previous = graph.current_revision("map")
-    with monkeypatch.context() as patch:
+    # Exercise the local memory check with the captured options. The successful
+    # Refresh below also runs with different ambient options.
+    with monkeypatch.context() as patch, xr.set_options(keep_attrs=True):
         patch.setattr(
             _kspace_memory,
             "system_memory_budget",

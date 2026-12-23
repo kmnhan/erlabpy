@@ -1190,126 +1190,112 @@ def symmetrize(
     is_increasing = darr[dim].values[1] > darr[dim].values[0]
     out = darr if is_increasing else darr.isel({dim: slice(None, None, -1)})
 
-    with xr.set_options(keep_attrs=True):
-        coord: xr.DataArray = out[dim]
+    coord: xr.DataArray = out[dim]
 
-        step = float(np.abs(coord[1] - coord[0]))
-        closest_val = (
-            float(typing.cast("xr.DataArray", np.abs(coord - center)).idxmin(dim))
-            - center
-        )  # displacement relative to nearest grid point
+    step = float(np.abs(coord[1] - coord[0]))
+    closest_val = (
+        float(typing.cast("xr.DataArray", np.abs(coord - center)).idxmin(dim)) - center
+    )  # displacement relative to nearest grid point
 
-        shifted_coords = coord.values - closest_val - step / 2
-        shifted_coords = np.append(shifted_coords, shifted_coords[-1] + step)
+    shifted_coords = coord.values - closest_val - step / 2
+    shifted_coords = np.append(shifted_coords, shifted_coords[-1] + step)
 
-        # Prevent interpolation outside of original coordinate range
-        if shifted_coords[0] < coord[0]:
-            shifted_coords = shifted_coords[1:]
-        if shifted_coords[-1] > coord[-1]:
-            shifted_coords = shifted_coords[:-1]
+    # Prevent interpolation outside of original coordinate range
+    if shifted_coords[0] < coord[0]:
+        shifted_coords = shifted_coords[1:]
+    if shifted_coords[-1] > coord[-1]:
+        shifted_coords = shifted_coords[:-1]
 
-        # Interpolate to shifted coordinate grid
-        out_shifted = out.interp({dim: shifted_coords}, **interp_kw)
+    # Interpolate to shifted coordinate grid
+    out_shifted = out.interp({dim: shifted_coords}, **interp_kw)
 
-        # Split into parts below and above center
-        shifted_values = out_shifted[dim].values
-        below = out_shifted.isel(
-            {
-                dim: slice(
-                    None, int(np.searchsorted(shifted_values, center, side="left"))
-                )
-            }
-        )
-        above = out_shifted.isel(
-            {
-                dim: slice(
-                    int(np.searchsorted(shifted_values, center, side="right")), None
-                )
-            }
-        )
+    # Split into parts below and above center
+    shifted_values = out_shifted[dim].values
+    below = out_shifted.isel(
+        {dim: slice(None, int(np.searchsorted(shifted_values, center, side="left")))}
+    )
+    above = out_shifted.isel(
+        {dim: slice(int(np.searchsorted(shifted_values, center, side="right")), None)}
+    )
 
-        n_below, n_above = len(below[dim]), len(above[dim])
-        if n_below == 0 or n_above == 0:
-            raise ValueError("Center does not lie within the coordinate range")
+    n_below, n_above = len(below[dim]), len(above[dim])
+    if n_below == 0 or n_above == 0:
+        raise ValueError("Center does not lie within the coordinate range")
 
-        if mode == "valid":
-            len_valid = min(n_below, n_above)
-            below = below.isel({dim: slice(-len_valid, None)})
-            above = above.isel({dim: slice(0, len_valid)})
+    if mode == "valid":
+        len_valid = min(n_below, n_above)
+        below = below.isel({dim: slice(-len_valid, None)})
+        above = above.isel({dim: slice(0, len_valid)})
 
-        # Reflect above
-        above = above.assign_coords({dim: center - (above[dim] - center)}).isel(
-            {dim: slice(None, None, -1)}
-        )
+    # Reflect above
+    above = above.assign_coords({dim: center - (above[dim] - center)}).isel(
+        {dim: slice(None, None, -1)}
+    )
 
-        # Ensure flipped coord matches exactly with original
-        match mode:
-            case "valid":
-                above = above.assign_coords({dim: below[dim]})
-            case "full":
-                if n_below > n_above:
-                    above = (
-                        above.assign_coords(
-                            {dim: below[dim].isel({dim: slice(-n_above, None)})}
-                        )
-                        .reindex({dim: below[dim]}, fill_value=0.0)
-                        .fillna(0.0)
+    # Ensure flipped coord matches exactly with original
+    match mode:
+        case "valid":
+            above = above.assign_coords({dim: below[dim]})
+        case "full":
+            if n_below > n_above:
+                above = (
+                    above.assign_coords(
+                        {dim: below[dim].isel({dim: slice(-n_above, None)})}
                     )
-                else:
-                    below = (
-                        below.assign_coords(
-                            {dim: above[dim].isel({dim: slice(-n_below, None)})}
-                        )
-                        .reindex({dim: above[dim]}, fill_value=0.0)
-                        .fillna(0.0)
+                    .reindex({dim: below[dim]}, fill_value=0.0)
+                    .fillna(0.0)
+                )
+            else:
+                below = (
+                    below.assign_coords(
+                        {dim: above[dim].isel({dim: slice(-n_below, None)})}
                     )
+                    .reindex({dim: above[dim]}, fill_value=0.0)
+                    .fillna(0.0)
+                )
 
-        # Symmetrize
-        sym_below = (below - above) if subtract else (below + above)
-        del out_shifted, below, above
-        if average:
-            overlap_size = min(n_below, n_above)
-            overlap_divisor = np.ones(sym_below.sizes[dim], dtype=float)
-            overlap_divisor[-overlap_size:] = 2.0
-            sym_below = sym_below / xr.DataArray(
-                overlap_divisor,
-                dims=(dim,),
-                coords={dim: sym_below[dim]},
-                name=sym_below.name,
-            )
-
-        # Retain coordinate attributes
-        sym_below = sym_below.assign_coords(
-            {dim: sym_below[dim].assign_attrs(coord.attrs)}
+    # Symmetrize
+    sym_below = (below - above) if subtract else (below + above)
+    del out_shifted, below, above
+    if average:
+        overlap_size = min(n_below, n_above)
+        overlap_divisor = np.ones(sym_below.sizes[dim], dtype=float)
+        overlap_divisor[-overlap_size:] = 2.0
+        sym_below = sym_below / xr.DataArray(
+            overlap_divisor,
+            dims=(dim,),
+            coords={dim: sym_below[dim]},
+            name=sym_below.name,
         )
 
-        if part == "below":
-            return (
-                sym_below
-                if is_increasing
-                else sym_below.isel({dim: slice(None, None, -1)})
-            )
+    sym_below.attrs = darr.attrs
+    sym_below = sym_below.assign_coords({dim: sym_below[dim].assign_attrs(coord.attrs)})
 
-        # Flip symmetrized data
-        sym_above = sym_below.assign_coords(
-            {dim: center - (sym_below[dim] - center)}
-        ).isel({dim: slice(None, None, -1)})
-        if subtract:
-            sym_above = -sym_above
+    if part == "below":
+        return (
+            sym_below if is_increasing else sym_below.isel({dim: slice(None, None, -1)})
+        )
 
-        if part == "above":
-            return (
-                sym_above
-                if is_increasing
-                else sym_above.isel({dim: slice(None, None, -1)})
-            )
+    # Flip symmetrized data
+    sym_above = sym_below.assign_coords({dim: center - (sym_below[dim] - center)}).isel(
+        {dim: slice(None, None, -1)}
+    )
+    if subtract:
+        sym_above = -sym_above
+    sym_above.attrs = darr.attrs
+    sym_above[dim].attrs = coord.attrs
 
-        out = xr.concat([sym_below, sym_above], dim=dim)
+    if part == "above":
+        return (
+            sym_above if is_increasing else sym_above.isel({dim: slice(None, None, -1)})
+        )
 
-        if not is_increasing:
-            out = out.isel({dim: slice(None, None, -1)})
+    out = xr.concat([sym_below, sym_above], dim=dim)
 
-        return out
+    if not is_increasing:
+        out = out.isel({dim: slice(None, None, -1)})
+
+    return out
 
 
 def rotateinplane(data: xr.DataArray, rotate, **interp_kwargs):  # pragma: no cover

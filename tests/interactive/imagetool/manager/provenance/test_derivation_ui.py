@@ -4594,7 +4594,7 @@ def test_derivative_editor_refresh_uses_recorded_calculation(
         assert refreshed.operation == accepted.operation
         assert refreshed.inputs != accepted.inputs
         assert editor.source_state == "fresh"
-        with accepted.execution.scope():
+        with xr.set_options(**accepted.execution.as_dict()):
             expected = accepted.operation.apply(expected)
         xr.testing.assert_identical(editor.result, expected)
 

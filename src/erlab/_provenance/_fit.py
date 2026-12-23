@@ -456,10 +456,16 @@ def refit(
             name: value.isel({row: index}) if rows and row in value.dims else value
             for name, value in inputs.items()
         }
-        with execution.scope():
-            ds = _fit_again(
-                operands["data"], coord, model, initial, config, operands, cancelled
-            )
+        ds = execution.run(
+            _fit_again,
+            operands["data"],
+            coord,
+            model,
+            initial,
+            config,
+            operands,
+            cancelled=cancelled,
+        )
         config["weighting_values"] = token
         # Keep the submitted figure recipe for export. Its replay inputs are
         # rebound to the current graph branch only when a figure is copied.

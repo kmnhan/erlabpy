@@ -160,13 +160,16 @@ class EdgeFitTask(QtCore.QRunnable):
             self.signals.sigIterated.emit(0)
             if self._aborted.is_set():
                 return
-            with (
-                self.settings.scope(),
-                erlab.utils.parallel.joblib_progress_qt(self.signals.sigIterated),
-            ):
-                edge_center, edge_stderr = self.operation.fit_edge(
-                    self.data, parallel_obj=self.parallel_obj
-                )
+            with erlab.utils.parallel.joblib_progress_qt(self.signals.sigIterated):
+                # A live joblib pool and Qt callbacks belong to this interpreter.
+                if self.settings.matches_current():
+                    edge_center, edge_stderr = self.operation.fit_edge(
+                        self.data, parallel_obj=self.parallel_obj
+                    )
+                else:
+                    edge_center, edge_stderr = self.settings.run(
+                        self.operation.fit_edge, self.data
+                    )
             if self._aborted.is_set():
                 return
             self.signals.sigFinished.emit(edge_center, edge_stderr)
@@ -1592,15 +1595,13 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             if model.attrs["gold_edge_model"] == "spline":
                 self._result = erlab.analysis.gold._spline_from_model(model)
             elif self._accepted_fit is not None:
-                with self._fit_settings.scope():
-                    self._result = self._fit_model(self._accepted_fit)
+                self._result = self._fit_model(self._accepted_fit)
             elif "gold_edge_method" in model.attrs:
-                with self._fit_settings.scope():
-                    self._result = self._fit_polynomial(
-                        model.sizes["param"] - 1,
-                        model.attrs["gold_edge_method"],
-                        bool(model.attrs["gold_edge_scale_covar"]),
-                    )
+                self._result = self._fit_polynomial(
+                    model.sizes["param"] - 1,
+                    model.attrs["gold_edge_method"],
+                    bool(model.attrs["gold_edge_scale_covar"]),
+                )
         if self._input_owner is not None:
             return copy.deepcopy(self._result)
         return self._result
@@ -1665,7 +1666,8 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _fit_polynomial(
         self, degree: int, method: str, scale_covar: bool
     ) -> xr.Dataset:
-        return erlab.analysis.gold.poly_from_edge(
+        return self._fit_settings.run(
+            erlab.analysis.gold.poly_from_edge,
             center=self._edge_center,
             weights=1 / self._edge_stderr,
             degree=degree,
@@ -1677,7 +1679,9 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _fit_model(
         self, operation: GoldFitOperation
     ) -> "scipy.interpolate.BSpline | xr.Dataset":
-        return operation.fit_model(self._edge_center, self._edge_stderr)
+        return self._fit_settings.run(
+            operation.fit_model, self._edge_center, self._edge_stderr
+        )
 
     def _model_controls_changed(self, changes: Mapping[str, typing.Any]) -> None:
         if changes.keys() <= {"Corrected", "Residuals", "Shift coords"}:
@@ -1706,8 +1710,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             request = self._calculation_request(execution=self._fit_settings)
         previous = self._accepted_fit, self._model_data, self._result
         try:
-            with self._fit_settings.scope():
-                result = self._fit_model(operation)
+            result = self._fit_model(operation)
             self._model_data = erlab.analysis.gold.edge_model_data(result)
             self._result = result
             if self._accepted_fit is not None:
@@ -2095,6 +2098,9 @@ class ResolutionFitThread(QtCore.QThread):
         self.setStackSize(erlab.interactive.utils._python_thread_stack_size())
         self._fit_data = fit_data.copy()
         self._fit_params = dict(fit_params)
+        self._execution = (
+            request.execution if request is not None else ExecutionSettings.capture()
+        )
         self._timeout = timeout
         self._cancel = threading.Event()
 
@@ -2112,7 +2118,8 @@ class ResolutionFitThread(QtCore.QThread):
     def run(self) -> None:
         start = time.perf_counter()
         try:
-            result = fit_resolution_curve(
+            result = self._execution.run(
+                fit_resolution_curve,
                 self._fit_data,
                 self._fit_params,
                 start=start,
@@ -2659,10 +2666,9 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
 
     def _update_edc(self) -> None:
         """Calculate averaged EDC and update the plot."""
-        with xr.set_options(keep_attrs=True):
-            self.averaged_edc = self._data.sel({self.y_dim: slice(*self.y_range)}).mean(
-                self.y_dim
-            )
+        self.averaged_edc = self._data.sel({self.y_dim: slice(*self.y_range)}).mean(
+            self.y_dim, keep_attrs=True
+        )
         self.edc_curve.setData(
             x=self.averaged_edc["eV"].values, y=self.averaged_edc.values
         )
@@ -2677,8 +2683,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def _guessed_params(self) -> "lmfit.Parameters":
-        with xr.set_options(keep_attrs=True):
-            target = self.averaged_edc.sel(eV=slice(*self.x_range))
+        target = self.averaged_edc.sel(eV=slice(*self.x_range))
         return erlab.analysis.fit.models.FermiEdgeModel().guess(
             target, target.eV.values
         )

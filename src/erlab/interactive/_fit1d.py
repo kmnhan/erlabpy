@@ -999,6 +999,7 @@ class _FitWorker(threading.Thread):
         self._timeout = timeout
         self._completion_callback = completion_callback
         self._cancel = threading.Event()
+        self._execution = ExecutionSettings.capture()
         self._outcome = _FitWorkerOutcome("not_finished")
 
     def cancel(self) -> None:
@@ -1018,7 +1019,8 @@ class _FitWorker(threading.Thread):
     def _run_fit(self) -> None:
         self._outcome = _FitWorkerOutcome("not_finished")
         try:
-            result_ds = recorded_fit.fit_curve(
+            result_ds = self._execution.run(
+                recorded_fit.fit_curve,
                 self._fit_data,
                 self._coord_name,
                 self._model,

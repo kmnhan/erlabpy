@@ -5090,10 +5090,17 @@ def apply_live_operations(
     extension_executor: Callable[[ToolProvenanceOperation, xr.DataArray], xr.DataArray]
     | None,
     authorization: object | None,
+    execution: ExecutionSettings | None = None,
 ) -> xr.DataArray:
     """Evaluate live unary operations on a resolved input."""
+    from erlab._provenance._records import recorded_operation
+
     data = parent_data.copy(deep=False)
+    if execution is None:
+        execution = ExecutionSettings()
     for operation in operations:
+        if execution.options:
+            operation, _ = recorded_operation(operation, execution)
         with operation_context(operation):
             if (
                 extension_executor is not None
@@ -5101,7 +5108,8 @@ def apply_live_operations(
             ):
                 data = extension_executor(operation, data)
             else:
-                data = operation._apply_schema_v2(
+                data = execution.run(
+                    operation._apply_schema_v2,
                     data,
                     parent_data=parent_data,
                     authorization=authorization,

@@ -560,12 +560,12 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
                 ExecutionSettings.capture() if request is None else request.execution
             )
             try:
-                with settings.scope():
-                    corrected, mesh, shift, original_fft, corrected_fft, _, mask = (
-                        operation.invocation(full_output=True).evaluate(
-                            {"data": self._data}
-                        )
+                corrected, mesh, shift, original_fft, corrected_fft, _, mask = (
+                    settings.run(
+                        operation.invocation(full_output=True).evaluate,
+                        {"data": self._data},
                     )
+                )
                 if not self._request_current(request):
                     return
                 result = _MeshResult(

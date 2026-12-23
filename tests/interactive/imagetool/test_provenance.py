@@ -1464,10 +1464,11 @@ def test_tool_provenance_migrates_legacy_top_level_operation_context(
     assert spec is not None
     assert spec.steps[0].legacy_context is not None
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
-    xr.testing.assert_identical(
-        replay_script_provenance(spec, {"data": data}),
-        data.mean("x"),
-    )
+    with xr.set_options(use_numbagg=False):
+        xr.testing.assert_identical(
+            replay_script_provenance(spec, {"data": data}),
+            data.mean("x"),
+        )
     assert len(seen_contexts) == 1
     xr.testing.assert_identical(seen_contexts[0][0], data)
     xr.testing.assert_identical(seen_contexts[0][1], data)

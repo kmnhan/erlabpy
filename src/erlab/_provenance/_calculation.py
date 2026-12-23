@@ -76,16 +76,18 @@ class ResolutionFit(typing.NamedTuple):
         params = self._asdict()
         for key in ("y_range", "timeout", "options"):
             del params[key]
-        with ExecutionSettings.from_options(self.options).scope():
-            with xr.set_options(keep_attrs=True):
-                curve = data.sel({along: slice(*self.y_range)}).mean([along])
-            ds = fit_resolution_curve(
-                curve,
-                params,
-                start=time.perf_counter(),
-                timeout=self.timeout,
-                cancelled=cancelled,
-            )
+        settings = ExecutionSettings.from_options(self.options)
+        curve = settings.run(
+            data.sel({along: slice(*self.y_range)}).mean, [along], keep_attrs=True
+        )
+        ds = settings.run(
+            fit_resolution_curve,
+            curve,
+            params,
+            start=time.perf_counter(),
+            timeout=self.timeout,
+            cancelled=cancelled,
+        )
         if not ds.modelfit_results.item().success:
             raise ValueError("The energy resolution fit did not converge")
         return ds
@@ -157,7 +159,11 @@ class Calculation:
     ) -> CalculationResult:
         from erlab._provenance._calls import CallOperation
         from erlab._provenance._model import operation_context
-        from erlab._provenance._operations import GoldFitOperation, ModelFitOperation
+        from erlab._provenance._operations import (
+            DenoiseOperation,
+            GoldFitOperation,
+            ModelFitOperation,
+        )
 
         if cancelled():
             raise CancelledError
@@ -170,14 +176,24 @@ class Calculation:
             and isinstance(operation, CallOperation)
             and not isinstance(operation, GoldFitOperation | ModelFitOperation)
         ):
-            with operation_context(operation), self.execution.scope():
-                return CalculationResult(operation.evaluate(self.inputs).compute())
-        if self.report is not None and isinstance(operation, GoldFitOperation):
-            with operation_context(operation), self.execution.scope():
-                centers, errors = operation.fit_edge(self.inputs["data"])
+            with operation_context(operation):
+                # Denoise supplies its own core dimensions, coordinates and attrs.
+                if isinstance(operation, DenoiseOperation):
+                    data = operation.evaluate(self.inputs)
+                else:
+                    data = self.execution.run(operation.evaluate, self.inputs)
+                data = data.compute()
                 if cancelled():
                     raise CancelledError
-                model = operation.fit_model(centers, errors)
+                return CalculationResult(data)
+        if self.report is not None and isinstance(operation, GoldFitOperation):
+            with operation_context(operation):
+                centers, errors = self.execution.run(
+                    operation.fit_edge, self.inputs["data"]
+                )
+                if cancelled():
+                    raise CancelledError
+                model = self.execution.run(operation.fit_model, centers, errors)
                 return CalculationResult(
                     erlab.analysis.gold.edge_model_data(model),
                     edge_report(centers[operation.along], centers, errors),

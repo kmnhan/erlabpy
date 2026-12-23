@@ -1398,11 +1398,6 @@ class _JupyterConsoleWidget(qtconsole.inprocess.QtInProcessRichJupyterWidget):
                 if isinstance(tools_namespace, ToolsNamespace):
                     self._tools_namespace = tools_namespace
                     tools_namespace.bind_shell(self.kernel_manager.kernel.shell)
-                super().execute(
-                    r"xr.set_options(keep_attrs=True)",
-                    hidden=True,
-                    interactive=False,
-                )
             self._register_erlab_io_hooks()
         finally:
             self._kernel_initializing = False

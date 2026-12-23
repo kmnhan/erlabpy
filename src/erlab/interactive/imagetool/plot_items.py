@@ -13,7 +13,6 @@ import weakref
 import numpy as np
 import numpy.typing as npt
 import pyqtgraph as pg
-import xarray as xr
 from pyqtgraph.GraphicsScene import mouseEvents
 from qtpy import QtCore, QtGui, QtWidgets
 
@@ -56,6 +55,7 @@ if typing.TYPE_CHECKING:
 
     import dask.array
     import qtawesome
+    import xarray as xr
 
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
@@ -232,8 +232,7 @@ class ItoolDisplayObject:
 
     @property
     def sliced_data(self) -> xr.DataArray:
-        with xr.set_options(keep_attrs=True):
-            return self.array_slicer.xslice(self.cursor_index, self.display_axis)
+        return self.array_slicer.xslice(self.cursor_index, self.display_axis)
 
     def fetch_new_data(
         self,
