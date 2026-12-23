@@ -177,6 +177,13 @@ def _calculate(tool, qtbot, monkeypatch):
 
 @pytest.fixture(params=list(_OUTPUTS), ids=lambda cls: cls.__name__)
 def calculation(request, qtbot, manager_context, monkeypatch, anglemap, gold):
+    def unexpected_dialog(_parent, title, message, *args, **kwargs):
+        pytest.fail(f"{title}: {message}")
+
+    # An unexpected modal dialog would hide the exception until CI times out.
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog, "critical", unexpected_dialog
+    )
     cls = request.param
     if cls in (GoldTool, Fit2DTool):
         request.getfixturevalue("_collect_qt_cycles_before_refit")

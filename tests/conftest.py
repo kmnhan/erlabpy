@@ -953,7 +953,7 @@ def cover_qthreads(monkeypatch, qtbot, pytestconfig):
 @pytest.fixture(autouse=True)
 def cover_qthreadpool(monkeypatch, qtbot, pytestconfig):
     # https://github.com/nedbat/coveragepy/issues/686#issuecomment-2435049275
-    from qtpy.QtCore import QThreadPool
+    from qtpy.QtCore import QRunnable, QThreadPool
 
     base_start = QThreadPool.start
     QThreadPool.globalInstance().setMaxThreadCount(1)
@@ -962,13 +962,17 @@ def cover_qthreadpool(monkeypatch, qtbot, pytestconfig):
         return
 
     def start_with_trace(self, runnable, *args, **kwargs):
-        original_run = runnable.run
+        # Qt accepts both a QRunnable and a zero-argument callable.
+        original_run = runnable.run if isinstance(runnable, QRunnable) else runnable
 
-        def wrapped_run(*a, **kw):
-            sys.settrace(threading._trace_hook)
-            return original_run(*a, **kw)
+        def wrapped_run():
+            sys.settrace(threading.gettrace())
+            return original_run()
 
-        runnable.run = wrapped_run
+        if isinstance(runnable, QRunnable):
+            runnable.run = wrapped_run
+        else:
+            runnable = wrapped_run
         return base_start(self, runnable, *args, **kwargs)
 
     monkeypatch.setattr(QThreadPool, "start", start_with_trace)
