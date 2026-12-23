@@ -7292,8 +7292,14 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     from erlab._provenance._graph import CapturedCheckpoint, HistoryInstallation
 
     stale = []
-    graph = ProvenanceGraph(source_state_changed=stale.append)
+    inputs = {}
+    graph = ProvenanceGraph(
+        source_state_changed=stale.append,
+        checkpoint_inputs=lambda key: inputs.get(key, ()),
+    )
     graph.add_source("source", xr.DataArray(2))
+    operand = graph.add_source("reference", xr.DataArray(4))
+    inputs["new"] = (operand,)
     initial = graph.derive("native", Recipe.bind(Scale(2), Follow("source")))
     original = graph.add_source("external", xr.DataArray(5))
     graph.derive("dependent", Recipe.bind(Scale(3), Follow("external")))
@@ -7340,6 +7346,35 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     assert graph.workspace_version[0] == before[0] + 1
     assert graph.data(graph.current_revision("native")).item() == 8
     assert graph.data(graph.refresh("dependent")).item() == 24
+    graph.remove_entry("reference")
+    assert operand in graph.checkpoint_ids
+    xr.testing.assert_identical(graph.data(operand), xr.DataArray(4))
+
+
+def test_history_review_rechecks_shared_files_before_commit(graph, tmp_path):
+    from contextlib import nullcontext
+
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._checkpoint import FileReads
+    from erlab._provenance._graph import HistoryInstallation
+
+    path = tmp_path / "scan.dat"
+    path.write_bytes(b"one")
+    reads = FileReads()
+    reads.watch(str(path))
+    graph.add_source("source", xr.DataArray(2))
+    original = graph.derive("native", Recipe.bind(Scale(2), Follow("source")))
+    before = graph.workspace_version
+    change = HistoryChange("native", original, "edit", Scale(4))
+    published = []
+    review = HistoryInstallation(
+        (), lambda: path.write_bytes(b"changed"), lambda: published.append(True)
+    )
+    with pytest.raises(OSError, match=r"scan\.dat"):
+        graph.change_history([change], files=reads, install_peers=nullcontext(review))
+    assert graph.workspace_version == before
+    assert graph.current_revision("native") == original
+    assert not published
 
 
 def test_history_batch_evaluates_all_windows_before_publication(graph):

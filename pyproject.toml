@@ -354,6 +354,12 @@ pydocstyle.convention = "numpy"
 flake8-builtins.allowed-modules = ["array", "io"]
 isort.split-on-trailing-comma = false
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"xarray.set_options" = { msg = "Xarray options affect every thread. Use explicit arguments or ExecutionSettings.run." }
+
+[tool.ruff.lint.per-file-ignores]
+"!src/**" = ["TID251"]  # Tests and probes exercise different ambient options.
+
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"

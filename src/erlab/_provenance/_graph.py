@@ -990,6 +990,7 @@ class _Publication:
         self.entries: dict[str, ImageToolEntry] = {}
         self.roots: dict[str, tuple[_VisibleRevision | _StoredRevision, ...]] = {}
         self.visible: dict[str, _VisibleRevision] = {}
+        self.readers: dict[_StoredRevision, dict[str, _VisibleRevision]] = {}
         self.edges: dict[str, dict[str, set[str] | None]] = {}
         self.fresh: set[str] = set()
         self.stale: set[str] = set()
@@ -1043,11 +1044,9 @@ class _Publication:
         ):
             # A window can close while a recorded script still supplies a
             # calculation. The checkpoint then owns its own input values.
-            self.graph.retain_inputs(
-                source.stored,
-                self.graph._checkpoint_inputs(entry.source_revision_id),
-                staged=self.visible,
-            )
+            keys = self.graph._checkpoint_inputs(entry.source_revision_id)
+            if inputs := self.graph._reader_inputs(keys, self):
+                self.readers[source.stored] = inputs
         displayed = self._visible(entry.revision_id, displayed_data)
         roots: tuple[_VisibleRevision | _StoredRevision, ...] = (source, displayed)
         if entry.recipe is not None and entry.recipe is not source.stored.recipe:
@@ -1174,8 +1173,12 @@ class _Publication:
             graph._revisions.update(self.revisions)
             graph._entries.update(self.entries)
             graph._entry_roots.update(self.roots)
+            for owner, inputs in self.readers.items():
+                graph._readers[owner] = inputs
             yield
         finally:
+            for owner in self.readers:
+                graph._readers.pop(owner, None)
             graph._entries.update(previous)
             graph._entry_roots.update(roots)
             for key in added:
@@ -1198,6 +1201,8 @@ class _Publication:
         graph._revisions.update(self.revisions)
         for key, visible in self.visible.items():
             graph._register_visible(key, visible)
+        for owner, inputs in self.readers.items():
+            graph._set_reader_inputs(owner, inputs)
         graph._entries.update(self.entries)
         graph._entry_roots.update(self.roots)
         for source, changes in self.edges.items():
@@ -1379,26 +1384,26 @@ class ProvenanceGraph:
             if key in required or self._revisions[key].record.checkpointed
         )
 
-    def retain_inputs(
-        self,
-        owner: object,
-        keys: Iterable[str],
-        *,
-        staged: Mapping[str, _VisibleRevision] | None = None,
-    ) -> None:
-        """Replace one reader's operands only after acquiring all the new values."""
+    def _reader_inputs(
+        self, keys: Iterable[str], publication: _Publication | None = None
+    ) -> dict[str, _VisibleRevision]:
+        hold = self._hold_visible if publication is None else publication._visible
         pending = {}
         for key in keys:
-            if staged is not None and key in staged:
-                pending[key] = staged[key]
+            if publication is not None and key in publication.visible:
+                pending[key] = publication.visible[key]
                 continue
             if key not in self._revisions or key in pending:
                 continue
             payload = self._checkpoint_payload(key)
             if payload is None:
                 payload = protected_data(self.data(key))
-            pending[key] = self._hold_visible(key, payload)
-        self._set_reader_inputs(owner, pending)
+            pending[key] = hold(key, payload)
+        return pending
+
+    def retain_inputs(self, owner: object, keys: Iterable[str]) -> None:
+        """Replace one reader's operands only after acquiring all the new values."""
+        self._set_reader_inputs(owner, self._reader_inputs(keys))
 
     def _set_reader_inputs(
         self, owner: object, pending: dict[str, _VisibleRevision]
@@ -5572,6 +5577,8 @@ class ProvenanceGraph:
             if installed is not None:
                 with update.review_history():
                     installed.review()
+                # The user can leave a review dialog open while the scan changes.
+                result.files.verify()
         update.commit(
             on_commit,
             after_commit,

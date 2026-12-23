@@ -48,7 +48,7 @@ def _run_with_context(
     token = _worker_context.set(context)
     try:
         with (
-            xr.set_options(**context.settings.as_dict()),
+            xr.set_options(**context.settings.as_dict()),  # noqa: TID251 - private process
             dask.config.set(scheduler="synchronous"),
         ):
             return function(*args)
