@@ -5625,21 +5625,18 @@ def test_fit2d_parameter_output_provenance_preserves_standalone_data_name(
         coords={"y": np.arange(3), "x": x},
     )
     model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    params = model.make_params(c0=0.0, c1=0.0)
     win = erlab.interactive.ftool(
         source_spectrum,
         model=model,
-        params=model.make_params(c0=0.0, c1=0.0),
+        params=params,
         data_name="source_spectrum",
         execute=False,
     )
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
 
-    for index in range(source_spectrum.sizes["y"]):
-        win._set_current_index(index)
-        assert win._run_fit()
-        qtbot.waitUntil(lambda: win._fit_thread is None, timeout=10000)
-        assert win._last_result_ds.modelfit_results.item().success
+    _seed_fit2d_full_results(win, model, params)
     win.param_plot_combo.setCurrentText("c1")
     values = win.output_imagetool_data(Fit2DTool.Output.PARAMETER_VALUES)
     assert values is not None
