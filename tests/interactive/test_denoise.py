@@ -502,7 +502,7 @@ def test_dntool_saved_result_does_not_require_original_model(
     qtbot.addWidget(tool)
     tool._model_path = str(model_file)
     tool.size_check.setChecked(False)
-    assert tool._graph_preview() is None
+    assert tool._initial_calculation() == ()
     with pytest.raises(ValueError, match="Denoise the data first"):
         tool.open_itool()
     with xr.set_options(keep_attrs=False):
@@ -530,12 +530,9 @@ def test_dntool_saved_result_does_not_require_original_model(
     # Edits to the controls and the model file do not change the saved output.
     restored.size_check.setChecked(True)
     with xr.set_options(keep_attrs=True):
-        preview = restored._graph_preview()
-        assert preview is not None
-        assert preview.retain
-        assert preview.settings.as_dict()["keep_attrs"] is False
-        assert preview.operations == (calls[0],)
-        xr.testing.assert_identical(preview.data, expected)
+        assert restored._result_settings.as_dict()["keep_attrs"] is False
+        assert restored._result_provenance() == (calls[0],)
+        xr.testing.assert_identical(restored.result, expected)
         restored.open_itool()
     output = restored._output_imagetool_target(restored.Output.RESULT)
     qtbot.addWidget(output)
@@ -999,9 +996,7 @@ def test_dntool_aborted_input_transaction_discards_late_result(qtbot, monkeypatc
     assert tool.run_btn.isEnabled()
     assert tool.script_inputs == (original,)
     xr.testing.assert_identical(tool.tool_data, data)
-    preview = tool._graph_preview()
-    assert preview is not None
-    xr.testing.assert_identical(preview.data, data * 2)
+    xr.testing.assert_identical(tool.result, data * 2)
 
 
 def test_dntool_failed_input_update_preserves_current_input_and_result(

@@ -5446,8 +5446,7 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
             view = graph.revision(graph.current_revision(uid)).producer
             result = graph.revision(view.inputs[0][1])
             assert result.checkpointed
-            store = manager._provenance_revisions
-            assert store.get(result.revision_id).provenance_spec is None
+            xr.testing.assert_identical(graph.data(result.revision_id), expected)
             operation = result.producer.operation
             assert isinstance(operation, RemoveMeshOperation)
             assert (operation.output, operation.method) == (name, method)
@@ -6182,7 +6181,7 @@ def test_manager_fit2d_parameter_outputs_survive_range_and_model_changes(
         child_uid, child = make_fit2d_child(manager, 0, model)
         child._set_current_index(0)
         assert child._run_fit()
-        qtbot.wait_until(lambda: child._fit_thread is None, timeout=10000)
+        qtbot.wait_until(lambda: not child._fit_running(), timeout=10000)
         child.param_plot_combo.setCurrentText("c1")
         child.param_plot._show_parameter_values()
         child.param_plot._show_parameter_stderr()
@@ -6258,7 +6257,7 @@ def test_manager_fit2d_auto_follows_partial_results(qtbot, manager_context) -> N
         def fit_row(index):
             fit._set_current_index(index)
             assert fit._run_fit()
-            qtbot.wait_until(lambda: fit._fit_thread is None, timeout=10000)
+            qtbot.wait_until(lambda: not fit._fit_running(), timeout=10000)
             manager._flush_idle_work(force=True)
 
         fit_row(0)
@@ -6266,7 +6265,12 @@ def test_manager_fit2d_auto_follows_partial_results(qtbot, manager_context) -> N
         fit.param_plot._show_parameter_values()
         (output,) = manager._child_node(uid)._childtool_indices
         assert graph.has_recipe(output)
-        assert not graph.has_recorded_derivation(uid)
+        assert graph.has_recorded_derivation(uid)
+        partial = graph.tool_application(uid).operation
+        assert [row.index for row in partial.rows] == [0]
+        xr.testing.assert_identical(
+            partial.apply(scan), graph.data(graph.current_revision(uid))
+        )
         assert graph.revision(graph.current_revision(uid)).checkpointed
         initial = fetch(output)
         np.testing.assert_allclose(initial, [1.0, np.nan, np.nan])

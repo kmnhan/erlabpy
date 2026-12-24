@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
+import copy
 import time
 import typing
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 
 import numpy as np
@@ -22,6 +22,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._model import ToolProvenanceOperation
+    from erlab._provenance._records import Application
     from erlab._provenance._settings import ExecutionSettings
 
 
@@ -76,6 +77,8 @@ class ResolutionFit(typing.NamedTuple):
         params = self._asdict()
         for key in ("y_range", "timeout", "options"):
             del params[key]
+        if not self.max_nfev:
+            del params["max_nfev"]
         settings = ExecutionSettings.from_options(self.options)
         curve = settings.run(
             data.sel({along: slice(*self.y_range)}).mean, [along], keep_attrs=True
@@ -111,6 +114,10 @@ class CalculationResult:
     fit: xr.Dataset | None = None
     # Let the editor distinguish an unchanged fitted value from a draft.
     previous_params: tuple[lmfit.Parameters, ...] = ()
+    processed: xr.DataArray | None = None
+    parts: tuple[xr.Dataset, ...] = ()
+    secondary: tuple[xr.DataArray, ...] = ()
+    auxiliary: tuple[typing.Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -120,70 +127,177 @@ class Calculation:
     inputs: Mapping[str, xr.DataArray]
     operations: tuple[ToolProvenanceOperation, ...]
     execution: ExecutionSettings
-    report: xr.Dataset | None
+    # Optional, private numerical results for the *same* revision of each input.
+    # Dropping them can change latency only. They never carry a recipe.
+    previous: tuple[ToolProvenanceOperation, tuple[xr.Dataset, ...]] | None = None
 
     def __post_init__(self) -> None:
-        if not self.operations and self.report is None:
-            raise ValueError(
-                "This checkpoint needs an explicit calculation in the tool"
+        if not self.operations:
+            raise ValueError("This run has no native operation")
+        if len(self.operations) > 1:
+            from erlab._provenance._operations import (
+                BoxcarFilterOperation,
+                FillNaOperation,
+                GaussianFilterOperation,
+                ImageDerivativeOperation,
+                UniformInterpolationOperation,
             )
+
+            allowed = (
+                BoxcarFilterOperation,
+                FillNaOperation,
+                GaussianFilterOperation,
+                UniformInterpolationOperation,
+            )
+            if not isinstance(self.operations[-1], ImageDerivativeOperation) or not all(
+                isinstance(step, allowed) for step in self.operations[:-1]
+            ):
+                raise ValueError("Invalid derivative preprocessing")
+
+    def processed_input(self) -> xr.DataArray:
+        """Recreate the display input without rerunning a selection or derivative."""
+        from erlab._provenance._model import operation_context
+        from erlab._provenance._records import apply_preview_step
+
+        data = self.inputs["data"]
+        if data.chunks is not None:
+            data = data.compute()
+        for step in self.operations[:-1]:
+            with operation_context(step):
+                data = apply_preview_step(step, data, self.execution)
+        return data
+
+    def edited(
+        self,
+        accepted: Application,
+        parts: tuple[xr.Dataset, ...],
+        read_report: Callable[[], xr.Dataset | None],
+    ) -> Calculation:
+        """Reuse numerical work only for an edit on exactly the accepted inputs."""
+        from erlab._provenance._operations import FitRowsOperation, GoldFitOperation
+
+        old, current = accepted.operation, self.operations[-1]
+        if isinstance(old, FitRowsOperation) and parts:
+            return replace(self, previous=(old, parts))
+        if (
+            isinstance(old, GoldFitOperation)
+            and isinstance(current, GoldFitOperation)
+            and old != current
+            and old.edge_kwargs() == current.edge_kwargs()
+        ):
+            # The edge centers and uncertainties are numerical operands.
+            # All fit instructions still come from the two operations.
+            report = read_report()
+            if report is not None:
+                return replace(
+                    self, execution=accepted.execution, previous=(old, (report,))
+                )
+        return self
+
+    def secondary_steps(self) -> tuple[tuple[str, ToolProvenanceOperation], ...]:
+        """Identify the other arrays from this run before interpreting any result."""
+        from erlab._provenance._operations import RemoveMeshOperation
+
+        op = self.operations[-1]
+        if isinstance(op, RemoveMeshOperation):
+            return ((op.secondary_id, op.model_copy(update={"output": "mesh"})),)
+        return ()
+
+    @property
+    def synchronous(self) -> bool:
+        from erlab._provenance._operations import GoldFitOperation
+
+        operation = self.operations[-1]
+        if isinstance(operation, GoldFitOperation) and self.previous is not None:
+            # Only the model through the fitted edge positions has changed.
+            return True
+        return not self.needs_worker(operation)
 
     @staticmethod
     def needs_worker(operation: ToolProvenanceOperation) -> bool:
         """Keep costly recorded steps off the GUI thread after the editor closes."""
         from erlab._provenance._operations import (
             DenoiseOperation,
+            FitRowsOperation,
             GoldFitOperation,
             ModelFitOperation,
+            ResolutionOperation,
         )
 
         return isinstance(
-            operation, DenoiseOperation | GoldFitOperation | ModelFitOperation
+            operation,
+            DenoiseOperation
+            | GoldFitOperation
+            | ModelFitOperation
+            | FitRowsOperation
+            | ResolutionOperation,
         )
-
-    @cached_property
-    def _fit_payload(self) -> xr.DataArray | None:
-        """Select the same saved result for code review and refitting."""
-        if self.report is None:
-            return None
-        from erlab._provenance._fit import FIT_CURVE, FIT_ROWS
-
-        keys = self.report.data_vars.keys() & {FIT_CURVE, FIT_ROWS}
-        if len(keys) > 1:
-            raise ValueError("Cannot refit an ambiguous fit report")
-        return self.report[keys.pop()].compute() if keys else None
 
     @cached_property
     def code_entries(self) -> tuple[CodeTrustEntry, ...]:
         from erlab._provenance._trust import selection_code_trust_entries
 
-        entries = selection_code_trust_entries(
+        return selection_code_trust_entries(
             self.operations, location_prefix="workspace/provenance"
         )
-        if self._fit_payload is not None:
-            from erlab._provenance._fit import fit_code_entry
-
-            if (entry := fit_code_entry(self._fit_payload.values)) is not None:
-                return (*entries, entry)
-        return entries
 
     def run(
-        self, cancelled: Callable[[], bool], *, authorization: object | None = None
+        self,
+        cancelled: Callable[[], bool],
+        *,
+        authorization: object | None = None,
+        parallel_obj: typing.Any = None,
+        n_jobs: int = 1,
     ) -> CalculationResult:
         from erlab._provenance._calls import CallOperation
-        from erlab._provenance._model import operation_context
-        from erlab._provenance._operations import GoldFitOperation, ModelFitOperation
-        from erlab._provenance._records import operation_call
+        from erlab._provenance._model import _SourceViewOperation, operation_context
+        from erlab._provenance._operations import (
+            FitRowsOperation,
+            GoldFitOperation,
+            ImageDerivativeOperation,
+            ModelFitOperation,
+            RemoveMeshOperation,
+            ResolutionOperation,
+        )
+        from erlab._provenance._records import apply_preview_step, operation_call
 
         if cancelled():
             raise CancelledError
         if not execution_capability_allows(authorization, self.code_entries):
             raise PermissionError("The recorded fit requires approval")
-        operation = self.operations[-1] if self.operations else None
+        operation = self.operations[-1]
+        if isinstance(operation, RemoveMeshOperation):
+            with operation_context(operation):
+                corrected, mesh, shift, original_fft, corrected_fft, _, mask = (
+                    self.execution.run(
+                        operation.invocation(full_output=True).evaluate, self.inputs
+                    )
+                )
+                return CalculationResult(
+                    corrected,
+                    secondary=(mesh,),
+                    auxiliary=(shift, original_fft, corrected_fft, mask),
+                )
+        if isinstance(operation, _SourceViewOperation):
+            return CalculationResult(operation.apply(self.inputs["data"]))
+        if isinstance(operation, ResolutionOperation):
+            with operation_context("Fit resolution"):
+                return operation.calculate(self.inputs, cancelled)
+        if isinstance(operation, FitRowsOperation):
+            with operation_context("Fit rows"):
+                return operation.calculate(
+                    self.inputs, cancelled, self.previous, authorization=authorization
+                )
+        if isinstance(operation, ImageDerivativeOperation):
+            data = self.processed_input()
+            with operation_context(operation):
+                return CalculationResult(
+                    apply_preview_step(operation, data, self.execution), processed=data
+                )
         if (
-            self.report is None
-            and len(self.operations) == 1
+            len(self.operations) == 1
             and isinstance(operation, CallOperation)
+            and not isinstance(operation, GoldFitOperation)
         ):
             with operation_context(operation):
                 call, settings = operation_call(operation, self.execution)
@@ -192,56 +306,127 @@ class Calculation:
                         call.evaluate, self.inputs, authorization=authorization
                     )
                 else:
-                    data = settings.run(
-                        typing.cast("CallOperation", call).evaluate, self.inputs
-                    )
+                    if len(self.inputs) == 1:
+                        data = settings.run(call.apply, self.inputs["data"])
+                    else:
+                        data = settings.run(
+                            typing.cast("CallOperation", call).evaluate, self.inputs
+                        )
                 data = data.compute()
                 if cancelled():
                     raise CancelledError
                 return CalculationResult(data)
-        if self.report is not None and isinstance(operation, GoldFitOperation):
+        if isinstance(operation, GoldFitOperation):
             with operation_context(operation):
-                centers, errors = self.execution.run(
-                    operation.fit_edge, self.inputs["data"], cancelled=cancelled
-                )
+                if self.previous is not None:
+                    (edge,) = self.previous[1]
+                    axis = {operation.along: edge["__goldtool_fit_along__"].values}
+                    centers = xr.DataArray(
+                        edge["__goldtool_edge_center__"].values, coords=axis
+                    )
+                    errors = xr.DataArray(
+                        edge["__goldtool_edge_stderr__"].values, coords=axis
+                    )
+                else:
+                    centers, errors = self.execution.run(
+                        operation.fit_edge,
+                        self.inputs["data"],
+                        cancelled=cancelled,
+                        parallel_obj=parallel_obj,
+                        n_jobs=n_jobs if parallel_obj is None else None,
+                    )
                 model = self.execution.run(operation.fit_model, centers, errors)
                 return CalculationResult(
                     erlab.analysis.gold.edge_model_data(model),
                     edge_report(centers[operation.along], centers, errors),
+                    auxiliary=(centers, errors, model),
                 )
-        if self.report is not None:
-            if operation is None and "__resolution_modelfit_best_fit" in self.report:
-                signature = self.report["__resolution_modelfit_best_fit"].attrs[
-                    "fit_settings"
-                ]
-                settings = ResolutionFit(*json.loads(signature))
-                with operation_context("Energy resolution"):
-                    result = settings.run(self.inputs["data"], cancelled)
-                return CalculationResult(
-                    result.modelfit_best_fit,
-                    resolution_report(result, signature),
-                    result,
-                )
-            if self._fit_payload is not None and (
-                operation is None or isinstance(operation, ModelFitOperation)
-            ):
-                from erlab._provenance._fit import refit
-
-                with operation_context(operation or "Fit"):
-                    # Deserialize custom fits in the same private interpreter as
-                    # the fit itself. The caller retains the approval and cancellation.
-                    run = (
-                        self.execution.run_isolated
-                        if self.code_entries
-                        else self.execution.run
-                    )
-                    return CalculationResult(
-                        *run(
-                            refit,
-                            self.inputs,
-                            self._fit_payload,
-                            operation,
-                            cancelled=cancelled,
-                        )
-                    )
         raise ValueError("This checkpoint needs an explicit calculation in the tool")
+
+
+@typing.final
+class CompletedCalculation:
+    """A standalone native calculation that can be attached without a second run.
+
+    An external result can be imported as data. Only a calculation that ran here
+    can contribute a producer. The editor never supplies the accepted values.
+    """
+
+    def __init__(
+        self,
+        data: xr.DataArray,
+        operation: ToolProvenanceOperation,
+        execution: ExecutionSettings,
+        *,
+        cancelled: Callable[[], bool] = lambda: False,
+        parallel_obj: typing.Any = None,
+        n_jobs: int = 1,
+        previous: CompletedCalculation | None = None,
+    ) -> None:
+        from erlab._provenance._checkpoint import protected_data
+        from erlab._provenance._operations import (
+            DenoiseOperation,
+            GoldFitOperation,
+            RemoveMeshOperation,
+            ResolutionOperation,
+        )
+
+        if type(operation) not in (
+            DenoiseOperation,
+            GoldFitOperation,
+            RemoveMeshOperation,
+            ResolutionOperation,
+        ):
+            raise TypeError("Expected a standalone native calculation")
+        self._operation = copy.deepcopy(operation)
+        self._data = protected_data(data)
+        self._execution = execution
+        work = Calculation({"data": self._data}, (self._operation,), execution)
+        if previous is not None:
+            from erlab._provenance._records import Application
+
+            previous._check_input(self._data)
+            accepted = Application(
+                previous._operation, (("data", "data"),), previous._execution
+            )
+            work = work.edited(accepted, (), lambda: previous._result.report)
+            self._execution = work.execution
+        self._result = work.run(cancelled, parallel_obj=parallel_obj, n_jobs=n_jobs)
+
+    @property
+    def operation(self) -> ToolProvenanceOperation:
+        return copy.deepcopy(self._operation)
+
+    @property
+    def execution(self) -> ExecutionSettings:
+        return self._execution
+
+    def _check_input(self, data: xr.DataArray) -> None:
+        from erlab._provenance._checkpoint import same_input
+        from erlab._provenance._operations import GoldFitOperation, ResolutionOperation
+
+        if isinstance(self._operation, GoldFitOperation | ResolutionOperation):
+            # These two operations identify their axes by name. Their editors
+            # display the energy axis in a fixed orientation.
+            data = data.transpose(*self._data.dims)
+        if not same_input(data, self._data):
+            raise ValueError("The calculation belongs to a different input")
+
+    def view(self) -> CalculationResult:
+        from erlab._provenance._checkpoint import protected_data
+
+        result = self._result
+        return replace(
+            result,
+            data=protected_data(result.data),
+            report=None if result.report is None else result.report.copy(deep=True),
+            fit=None if result.fit is None else result.fit.copy(deep=True),
+            secondary=tuple(protected_data(data) for data in result.secondary),
+            auxiliary=copy.deepcopy(result.auxiliary),
+        )
+
+    def accept(self, work: Calculation) -> CalculationResult:
+        if work.operations != (self._operation,) or work.execution != self._execution:
+            raise ValueError("The calculation settings have changed")
+        self._check_input(work.inputs["data"])
+        return self.view()

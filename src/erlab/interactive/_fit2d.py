@@ -40,6 +40,7 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AssignCoord1DOperation,
     FitParameterSelectionOperation,
+    FitRangeEdit,
     IselOperation,
     ModelFitOperation,
     ScriptCodeOperation,
@@ -389,19 +390,6 @@ class _Fit2DParameterPlotItem(pg.PlotItem):
         self._tool._add_parameter_plot_to_figure()
 
 
-@dataclasses.dataclass
-class _RowFit:
-    """A multi-row fit in progress. Keep completed runs available to readers."""
-
-    rows: list[xr.Dataset | None]
-    params: list[lmfit.Parameters | None]
-    coords: list[dict[str, str]]
-    restored: set[int]
-    status: Fit1DTool.StateModel
-    current: bool
-    blob: np.ndarray | None
-
-
 class Fit2DTool(Fit1DTool):
     """Interactive tool for fitting 1D curves to images."""
 
@@ -693,7 +681,6 @@ class Fit2DTool(Fit1DTool):
         self._result_ds_full: list[xr.Dataset | None] = [None] * y_size
         self._data_name_full: str = data_name
         self._fit_2d_indices: list[int] = []
-        self._row_fit: _RowFit | None = None
         self._fit_2d_total: int = 0
         self._fit_2d_direction: typing.Literal["down", "up"] | None = None
         self._fit_2d_start_idx: int = 0
@@ -1001,16 +988,6 @@ class Fit2DTool(Fit1DTool):
             return slice(fit_max, fit_min)
         return slice(fit_min, fit_max)
 
-    @property
-    def _plot_rows(self) -> list[xr.Dataset | None]:
-        """The live plot may show progress before the run is accepted."""
-        return self._result_ds_full if self._row_fit is None else self._row_fit.rows
-
-    def _saved_tool_status(self) -> Fit1DTool.StateModel:
-        if self._row_fit is not None:
-            return self._row_fit.status
-        return super()._saved_tool_status()
-
     def _sync_fit_result_state(self, *, notify: bool = True) -> None:
         previous = self._params_full[self._current_idx]
         expressions_changed = (
@@ -1018,7 +995,7 @@ class Fit2DTool(Fit1DTool):
         ) != self._live_parameter_expressions(self._params)
         self._params_full[self._current_idx] = self._params
         self._params_from_coord_full[self._current_idx] = self._params_from_coord
-        self._plot_rows[self._current_idx] = self._last_result_ds
+        self._result_ds_full[self._current_idx] = self._last_result_ds
         if expressions_changed:
             self._refresh_fit_code_entries()
         if self._fit_2d_sequence_active():
@@ -1043,6 +1020,8 @@ class Fit2DTool(Fit1DTool):
         self._sync_active_multi_fit_result_state()
 
     def _fit_2d_sequence_active(self) -> bool:
+        if (owner := self._input_owner) is not None:
+            return owner.graph.pending_request(owner.uid) is not None
         return self._fit_2d_total > 0
 
     def _fit_2d_live_refresh_due(self) -> bool:
@@ -1693,8 +1672,12 @@ class Fit2DTool(Fit1DTool):
 
     def _do_transpose(self) -> None:
         """Transpose the full 2D data (swap axes)."""
-        self._transpose_full_data()
-        self._notify_data_changed(request=self._calculation_request())
+        if (owner := self._input_owner) is not None:
+            owner.graph.apply_tool(owner.uid)
+            self._transpose_full_data()
+        else:
+            self._transpose_full_data()
+            self._notify_data_changed()
 
     @_rebuild_ui(mark_fresh=False)
     def _transpose_full_data(self) -> None:
@@ -1958,7 +1941,9 @@ class Fit2DTool(Fit1DTool):
         if y_vals is None or params_list is None:
             y_range_slice = self._y_range_slice()
             y_vals = self._y_values()[y_range_slice]
-            params_list = self._fit_result_params_list(self._plot_rows[y_range_slice])
+            params_list = self._fit_result_params_list(
+                self._result_ds_full[y_range_slice]
+            )
 
         plot_y = []
         param_values = []
@@ -2024,7 +2009,7 @@ class Fit2DTool(Fit1DTool):
         names: list[str] = []
         seen: set[str] = set()
         for params in self._fit_result_params_list(
-            self._plot_rows[self._y_range_slice()]
+            self._result_ds_full[self._y_range_slice()]
         ):
             if params is None:
                 continue
@@ -2090,6 +2075,12 @@ class Fit2DTool(Fit1DTool):
             )
         )
 
+    def _parameter_range(self):
+        rows = self._y_range_slice()
+        if rows.start == 0 and rows.stop == self._data_full.sizes[self._y_dim_name]:
+            return None
+        return self._y_dim_name, rows.start, rows.stop
+
     def _graph_output_step(self, output_id: str) -> FitParameterSelectionOperation:
         parts = self._parameter_output_parts(output_id)
         if parts is None or not parts[1]:
@@ -2097,6 +2088,7 @@ class Fit2DTool(Fit1DTool):
         output = parts[0]
         return FitParameterSelectionOperation(
             parameter=parts[1],
+            selection=self._parameter_range(),
             output="stderr"
             if output == self.Output.PARAMETER_STDERR
             else "value_valid_stderr"
@@ -2104,38 +2096,48 @@ class Fit2DTool(Fit1DTool):
             else "value",
         )
 
-    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview | None:
-        self._flush_restore_work()
-        selected = self._y_range_slice()
-        results = self._result_ds_full[selected]
-        params = self._fit_result_params_list(self._result_ds_full)
-        table = recorded_fit.parameter_table(
-            self._data_full, self._y_dim_name, selected, params
-        )
-        if table is None:
-            return None
-        operations: tuple[ToolProvenanceOperation, ...] = ()
-        settings = ExecutionSettings()
-        if all(row is not None for row in results):
-            settings, operations = self._accepted_fit_operations(results)
-        # An output can outlive the editor. Keep the small table so that a
-        # later Refresh never needs to run a numerical fit to read a column.
-        return erlab.interactive.utils._ToolPreview(
-            data=table,
-            settings=settings,
-            operations=operations,
-            report=self._calculation_report(),
-        )
+    def _run_fit(self) -> bool:
+        if self._calculation_node is None:
+            return super()._run_fit()
+        self._submit_rows((self._current_idx,))
+        return True
 
-    def _calculation_report(self) -> xr.Dataset | None:
-        report = super()._calculation_report()
-        if report is not None:
-            selected = self._y_range_slice()
-            report[self._PERSISTED_FIT_RESULT_VAR].attrs["row_range"] = (
-                selected.start,
-                selected.stop,
+    def _submit_fit(self, count):
+        self._submit_rows((self._current_idx,), iterations=count)
+
+    def _submit_rows(self, indices, iterations=1) -> None:
+        from erlab._provenance._operations import FitRowsOperation
+
+        owner = self._calculation_node
+        if owner is None:
+            raise RuntimeError("There is no managed fit")
+        previous = owner.graph.tool_application(owner.uid)
+        rows = {}
+        if previous is not None:
+            if not isinstance(previous.operation, FitRowsOperation):
+                raise ValueError("Imported fits need explicit settings")
+            rows = {r.index: r for r in previous.operation.rows}
+        mode = self.fill_mode_combo.currentText()
+        for pos, index in enumerate(indices):
+            count = {"Previous": 1, "Extrapolate": 2, "None": 0}[mode]
+            seeds = tuple(reversed(indices[max(0, pos - count) : pos]))
+            params = (
+                self._params
+                if seeds or index == self._current_idx
+                else self._params_full[index]
             )
-        return report
+            if params is None:
+                params = self._params
+            rows[index] = self._fit_row(index, params, seeds, iterations)
+        if rows:
+            owner.graph.apply_tool(
+                owner.uid,
+                FitRowsOperation(
+                    row_dim=self._y_dim_name,
+                    weighting=self._fit_weighting(),
+                    rows=tuple(rows[key] for key in sorted(rows)),
+                ),
+            )
 
     @staticmethod
     def _row_settings(row: xr.Dataset | None) -> ExecutionSettings | None:
@@ -2298,7 +2300,7 @@ class Fit2DTool(Fit1DTool):
 
         y_range_slice = self._y_range_slice()
         y_vals = self._y_values()[y_range_slice]
-        params_list = self._fit_result_params_list(self._plot_rows[y_range_slice])
+        params_list = self._fit_result_params_list(self._result_ds_full[y_range_slice])
         available_names = set(self._param_plot_names())
         enabled = []
         for name, checked in self._param_plot_overlay_states.items():
@@ -2380,7 +2382,7 @@ class Fit2DTool(Fit1DTool):
         self._load_row_inputs()
         params = self._params_full[self._current_idx]
         params_from_coord = self._params_from_coord_full[self._current_idx]
-        last_ds = self._plot_rows[self._current_idx]
+        last_ds = self._result_ds_full[self._current_idx]
         self._last_result_ds = last_ds
         if self._initial_params_template is not None:
             if not self._current_fit_execution_allowed():
@@ -2567,11 +2569,49 @@ class Fit2DTool(Fit1DTool):
         self._update_param_plot_options()
         self._update_param_plot()
 
+    def _initial_calculation(self):
+        from erlab._provenance._graph import ImportedResult
+
+        if (
+            self._fit_running()
+            or self._fit_running_multi
+            or self._fit_2d_sequence_active()
+        ):
+            raise ValueError("Cannot register the tool while a fit is running")
+        self._flush_restore_work()
+        if (completed := self._completed_fits()) is not None:
+            return completed
+        table = recorded_fit.parameter_table(
+            self._data_full,
+            self._y_dim_name,
+            slice(0, len(self._result_ds_full)),
+            self._fit_result_params_list(self._result_ds_full),
+        )
+        return (
+            () if table is None else ImportedResult(table, self._calculation_report())
+        )
+
+    def _install_fit_parameters(self, updates) -> None:
+        for index, fitted in updates:
+            self._params_full[index] = fitted.copy()
+
+    def _displayed_fits(self):
+        return self._result_ds_full
+
     def _publish_selected_rows(self) -> None:
-        # Selecting existing rows reuses the fit's execution settings.
-        rows = self._result_ds_full[self._y_range_slice()]
-        settings = self._row_settings(rows[0]) if rows else None
-        self._notify_data_changed(request=self._calculation_request(execution=settings))
+        if (node := self._input_owner) is None:
+            self._notify_data_changed()
+        elif not (
+            self._restoring_from_dataset
+            or self._flushing_restore_work
+            or self._source_refreshing
+            or node._suspend_descendant_signal_propagation
+        ):
+            node.graph.update_tool_output(
+                node.uid,
+                FitRangeEdit(self._parameter_range()),
+                remember=self._remember_output_changes,
+            )
 
     @QtCore.Slot()
     def _y_range_edited(self) -> None:
@@ -2815,7 +2855,10 @@ class Fit2DTool(Fit1DTool):
             self._refresh_contents_from_index()
             self._update_param_plot_options()
             self._update_param_plot()
-            self._notify_data_changed(request=self._calculation_request())
+            if (owner := self._input_owner) is not None:
+                owner.graph.apply_tool(owner.uid)
+            else:
+                self._notify_data_changed()
             self._mark_fit_stale()
 
         self._apply_local_code_inventory_change(
@@ -2911,6 +2954,10 @@ class Fit2DTool(Fit1DTool):
             end_idx = self.y_max_spin.value()
         else:
             end_idx = self.y_min_spin.value()
+        if self._calculation_node is not None:
+            step = 1 if direction == "up" else -1
+            self._submit_rows(range(start_idx, end_idx + step, step))
+            return
         self._fit_2d_initial_range = (
             self.y_min_spin.value(),
             self.y_max_spin.value(),
@@ -2922,16 +2969,6 @@ class Fit2DTool(Fit1DTool):
             else range(start_idx, end_idx + 1, 1)
         )
         self._fit_2d_job = super()._fit_job()
-        if self._calculation_node is not None:
-            self._row_fit = _RowFit(
-                self._result_ds_full.copy(),
-                self._params_full.copy(),
-                self._params_from_coord_full.copy(),
-                self._figure_fit_restored_indices.copy(),
-                self._saved_tool_status(),
-                self._fit_is_current,
-                self._serialized_fit_result_blob,
-            )
         self._fit_2d_indices = list(indices)
         self._fit_2d_total = len(self._fit_2d_indices)
         self._fit_2d_direction = direction
@@ -2969,7 +3006,7 @@ class Fit2DTool(Fit1DTool):
         full_expressions_changed = (
             () if previous is None else self._live_parameter_expressions(previous)
         ) != self._live_parameter_expressions(self._params)
-        self._plot_rows[idx] = self._last_result_ds
+        self._result_ds_full[idx] = self._last_result_ds
         self._params_full[idx] = self._params.copy()
         self._invalidate_fit_result_payload()
         if full_expressions_changed:
@@ -2979,8 +3016,7 @@ class Fit2DTool(Fit1DTool):
         self._fit_2d_last_completed_elapsed = time.perf_counter() - t0
         self._fit_2d_live_refresh_pending = True
         self._fit_2d_param_plot_refresh_pending = True
-        if self._row_fit is None:
-            self.sigFitFinished.emit(self._params.copy())
+        self.sigFitFinished.emit(self._params.copy())
         return result
 
     def _start_next_fit_2d(self, generation: int) -> None:
@@ -2995,7 +3031,7 @@ class Fit2DTool(Fit1DTool):
             self._finish_fit_2d_sequence()
             return
         if not self._fit_2d_indices:
-            self._finish_fit_2d_sequence(completed=True)
+            self._finish_fit_2d_sequence()
             return
         if self._fit_2d_initial_range is not None:
             current_range = (
@@ -3046,94 +3082,38 @@ class Fit2DTool(Fit1DTool):
             self._fit_errored(message)
             self._finish_fit_2d_sequence()
 
-        try:
-            fit_data = self._fit_data()
-            weights = self._fit_weights()
-        except Exception:
-            self._fit_start_errored(multi=True)
-            self._finish_fit_2d_sequence()
-            return
-
-        if weights is None:
-            started = self._start_fit_worker(
-                fit_data,
-                self._params,
-                multi=True,
-                step=step,
-                total=self._fit_2d_total,
-                on_success=_on_success,
-                on_timeout=_on_timeout,
-                on_error=_on_error,
-            )
-        else:
-            started = self._start_fit_worker(
-                fit_data,
-                self._params,
-                weights=weights,
-                multi=True,
-                step=step,
-                total=self._fit_2d_total,
-                on_success=_on_success,
-                on_timeout=_on_timeout,
-                on_error=_on_error,
-            )
+        started = self._start_fit_worker(
+            self._params,
+            multi=True,
+            step=step,
+            total=self._fit_2d_total,
+            on_success=_on_success,
+            on_timeout=_on_timeout,
+            on_error=_on_error,
+        )
         if not started:
             self._finish_fit_2d_sequence()
 
-    def _finish_fit_2d_sequence(self, *, completed: bool = False) -> None:
-        batch, self._row_fit = self._row_fit, None
-        job, self._fit_2d_job = self._fit_2d_job, None
-        accepted = self._result_ds_full
+    def _finish_fit_2d_sequence(self) -> None:
+        self._fit_2d_job = None
         final_idx = self._fit_2d_last_completed_idx
-        start = self._fit_2d_start_idx
-
-        def restore(previous: _RowFit) -> None:
-            self._result_ds_full = accepted
-            self._params_full = previous.params
-            self._params_from_coord_full = previous.coords
-            self._figure_fit_restored_indices = previous.restored
-            self._serialized_fit_result_blob = previous.blob
-            self._refresh_fit_code_entries()
-            if start is not None:
-                self._sync_fit_2d_sequence_view(
-                    start, mark_fit_stale=not previous.current
-                )
-            self._flush_fit_2d_sequence_param_plot(force=True, notify=False)
-
         try:
-            if batch is not None and not completed:
-                restore(batch)
-                return
-            if batch is not None:
-                self._result_ds_full = batch.rows
             if final_idx is None and self._data_full.sizes[self._y_dim_name] > 0:
                 final_idx = self._current_idx
-            with (
-                QtCore.QSignalBlocker(self)
-                if batch is not None
-                else contextlib.nullcontext()
-            ):
-                if final_idx is not None:
-                    self._sync_fit_2d_sequence_view(
-                        final_idx,
-                        mark_fit_stale=self._result_ds_full[final_idx] is None,
-                    )
-                if self._serialized_fit_result_blob is None:
-                    self._cache_fit_result_payload()
-                self._flush_fit_2d_sequence_param_plot(force=True, notify=False)
+            if final_idx is not None:
+                self._sync_fit_2d_sequence_view(
+                    final_idx, mark_fit_stale=self._result_ds_full[final_idx] is None
+                )
+            if self._serialized_fit_result_blob is None:
+                self._cache_fit_result_payload()
+            self._flush_fit_2d_sequence_param_plot(force=True, notify=False)
             self._fit_2d_total = 0
-            self._notify_data_changed(request=None if job is None else job.request)
-            if batch is not None:
-                self.sigFitFinished.emit(self._params.copy())
+            self._notify_data_changed()
         except Exception:
-            if batch is not None:
-                restore(batch)
             self._fit_errored(
                 erlab.interactive.utils._format_traceback(traceback.format_exc())
             )
         finally:
-            if job is not None:
-                self._abort_calculation(job.request)
             self._fit_running_multi = False
             self._fit_2d_indices = []
             self._fit_2d_total = 0
@@ -3197,8 +3177,6 @@ class Fit2DTool(Fit1DTool):
         return self._validate_weighting(data, inputs)
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-        if self._fit_running() or self._fit_running_multi:
-            raise ValueError("Cannot register the tool while a fit is running")
         self._data_full = inputs["data"]
         if "weights" in inputs:
             self._direct_weights_full = inputs["weights"]
@@ -3228,6 +3206,8 @@ class Fit2DTool(Fit1DTool):
         return restore
 
     def _clear_previous_fit(self) -> None:
+        self._invalidate_fit_result_payload()
+        self._result_ds_full = [None] * len(self._result_ds_full)
         self._refresh_contents_from_index()
         self._update_param_plot()
         self._mark_fit_stale()
@@ -4151,22 +4131,34 @@ class Fit2DTool(Fit1DTool):
             raise ValueError("Completed fits are required to plot fit parameters")
         if (node := self._managed_node) is not None:
             table, spec = node.manager._operations.preview_snapshot(node)
+            if self._parameter_range() is not None:
+                selection = IselOperation(
+                    kwargs={self._y_dim_name: self._y_range_slice()}
+                )
+                table = selection.apply(table)
+                if spec is not None:
+                    spec = spec.append_operations(selection)
             use_graph = True
         else:
             use_graph = self._uses_parameter_graph()
-            preview = typing.cast(
-                "erlab.interactive.utils._ToolPreview", self._graph_preview()
+            selected = self._y_range_slice()
+            results = self._result_ds_full[selected]
+            table = recorded_fit.parameter_table(
+                self._data_full,
+                self._y_dim_name,
+                selected,
+                self._fit_result_params_list(self._result_ds_full),
             )
-            table = preview.data
-            spec = (
-                self._model_fit_provenance(preview.operations)
-                if use_graph and preview.operations
-                else None
-            )
+            if table is None:
+                raise ValueError("The selected rows do not contain a fitted parameter")
+            spec = None
+            if use_graph and all(row is not None for row in results):
+                _, operations = self._accepted_fit_operations(results)
+                if operations:
+                    spec = self._model_fit_provenance(operations)
 
-        # The graph also keeps empty columns for open ImageTools. Offer only
-        # parameters that occur in at least one accepted row in this figure.
-        table = table.sel({table.dims[-2]: self._param_plot_names()})
+        # A parameter may only occur in rows outside the selected range.
+        table = table.dropna(table.dims[-2], how="all")
         data = erlab.analysis.fit.parameter_dataset(table)
         if use_graph:
             return FigureFitParameterSourceSnapshot(
@@ -4277,7 +4269,7 @@ class Fit2DTool(Fit1DTool):
             else self._result_ds_full[typing.cast("int", index)]
         )
         return self._figure_fit_snapshot_from_dataset(
-            typing.cast("xr.Dataset", result_ds)
+            typing.cast("xr.Dataset", result_ds), typing.cast("int", index)
         )
 
     def current_provenance_spec(

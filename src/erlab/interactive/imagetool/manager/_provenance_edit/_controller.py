@@ -2360,11 +2360,7 @@ class _ProvenanceEditController:
                     continue
                 notify_after_commit(node._publish_snapshot_token, defer_refresh=True)
                 notify_after_commit(node._set_source_state, "fresh")
-                notify_after_commit(
-                    self._manager._lineage_controller._propagate_source_change_from_uid,
-                    node.uid,
-                    updated_uids=installed.keys(),
-                )
+                operations.propagate_changes(node.uid, installed.keys())
                 notify_after_commit(self._manager._update_info, uid=node.uid)
 
         with (

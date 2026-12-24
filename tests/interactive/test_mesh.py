@@ -110,6 +110,38 @@ def test_managed_mesh_records_input_role_for_both_results(
             xr.testing.assert_identical(applied.apply({key: graph.data(key)}), expected)
 
 
+def test_standalone_mesh_attaches_both_results_without_repeating_the_fft(
+    manager_context, meshy_data, monkeypatch
+):
+    from erlab._provenance._calculation import Calculation
+
+    with manager_context() as manager:
+        source = manager.add_imagetool(
+            erlab.interactive.itool(meshy_data, manager=False, execute=False),
+            show=False,
+        )
+        tool = MeshTool(meshy_data)
+        _set_mesh_peaks(tool)
+        with xr.set_options(keep_attrs=True):
+            tool.update()
+        corrected = tool._corrected.copy(deep=True)
+        mesh = tool._mesh.copy(deep=True)
+        tool.feather_spin.setValue(0.0)
+        monkeypatch.setattr(
+            Calculation, "run", lambda *a, **kw: pytest.fail("Repeated mesh removal")
+        )
+        from tests.interactive.imagetool.manager.workspace._support import (
+            add_source_childtool,
+        )
+
+        uid = add_source_childtool(manager, tool, source, show=False)
+        graph = manager._operations.graph
+        assert graph.tool_application(uid).execution.as_dict()["keep_attrs"] is True
+        xr.testing.assert_identical(graph.data(graph.current_revision(uid)), corrected)
+        outputs = dict(graph.entry(uid).outputs)
+        xr.testing.assert_identical(graph.data(outputs[tool.Output.MESH]), mesh)
+
+
 def test_completed_mesh_allows_unrelated_display_save(
     qtbot, manager_context, meshy_data, tmp_path, monkeypatch
 ):
@@ -322,7 +354,7 @@ def test_meshtool_keeps_accepted_pair_after_edits_and_reopen(
 ) -> None:
     win = MeshTool(meshy_data, data_name="scan")
     qtbot.addWidget(win)
-    assert win._graph_preview() is None
+    assert win._initial_calculation() == ()
     assert (
         win.detached_output_imagetool_provenance(
             win.mesh_image._imagetool_data(), source=win.mesh_image
@@ -365,8 +397,8 @@ def test_meshtool_keeps_accepted_pair_after_edits_and_reopen(
         assert restored.tool_status == win.tool_status
         assert restored.itool_corr_btn.isEnabled()
         assert restored.itool_mesh_btn.isEnabled()
-        preview = restored._graph_preview()
-        assert preview is not None
+        accepted = restored._result
+        assert accepted is not None
         assert restored.corr_fft_image.image is None
         restored.show()
         qtbot.wait_until(lambda: restored.corr_fft_image.image is not None)
@@ -384,19 +416,13 @@ def test_meshtool_keeps_accepted_pair_after_edits_and_reopen(
             xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
 
     inputs = {"era": erlab.analysis, "scan": meshy_data}
-    assert preview.retain
-    assert preview.settings.as_dict()["keep_attrs"] is True
-    for output_id, name, (data, operation, alias), expected in (
-        (
-            MeshTool.Output.CORRECTED,
-            "corrected",
-            (preview.data, preview.operations[-1], preview.output_alias),
-            corrected,
-        ),
-        (MeshTool.Output.MESH, "mesh", preview.outputs[MeshTool.Output.MESH], mesh),
+    assert accepted.settings.as_dict()["keep_attrs"] is True
+    for output_id, name, data, expected in (
+        (MeshTool.Output.CORRECTED, "corrected", accepted.corrected, corrected),
+        (MeshTool.Output.MESH, "mesh", accepted.mesh, mesh),
     ):
+        operation = accepted.operation
         assert isinstance(operation, RemoveMeshOperation)
-        assert operation.output == alias == name
         assert operation.method == "constant"
         assert operation.n_pad == 0
         assert operation.undo_edge_correction == undo_edge_correction
@@ -816,7 +842,7 @@ def test_meshtool_update_inputs_preserves_state(qtbot, meshy_data) -> None:
     xr.testing.assert_identical(win.tool_data, new_data)
     assert win._corrected is None
     assert win._mesh is None
-    assert win._graph_preview() is None
+    assert win._initial_calculation() == ()
     assert not win.itool_corr_btn.isEnabled()
     assert not win.itool_mesh_btn.isEnabled()
     assert win.main_image.data_array is not None

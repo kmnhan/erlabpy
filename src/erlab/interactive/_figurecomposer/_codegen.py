@@ -132,8 +132,12 @@ def _fit_table_sources(
         spec = parse_tool_provenance_spec(source.provenance_spec)
         if spec is None or not spec.steps:
             continue
+        # Native histories always produce arrays, including a selection
+        # from a larger fit table. A standalone fit may return a Dataset.
         fit = spec.steps[-1].operation
-        if isinstance(fit, ModelFitOperation) and fit.parameter is None:
+        if spec._recording is not None or (
+            isinstance(fit, ModelFitOperation) and fit.parameter is None
+        ):
             names.append(source_name_map[source.name])
     return names
 

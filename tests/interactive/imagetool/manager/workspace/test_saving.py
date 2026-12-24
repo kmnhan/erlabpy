@@ -210,7 +210,7 @@ def test_first_output_from_released_editor(
         assert uid in manager._operations.graph
         monkeypatch.setattr(
             restored,
-            "_graph_preview",
+            "_initial_calculation",
             lambda: pytest.fail("Opening a view read the tool input again"),
         )
         result = restored._launch_output_imagetool(output_id=restored.Output.CONVERTED)
@@ -281,9 +281,9 @@ def test_declared_result_saved_without_recipe_or_output_window(
         tool.sigInfoChanged.connect(
             lambda: observed.append(graph.tool_result_revisions(uid))
         )
-        with tool._install_calculation(tool._calculation_request()):
-            tool.result = expected.copy(deep=True)
-            tool.error = error.copy(deep=True)
+        tool._import_results(
+            calibrated=expected.copy(deep=True), error=error.copy(deep=True)
+        )
         assert observed[0] == graph.tool_result_revisions(uid)
         controller.saving._save_workspace_document(workspace)
         assert not manager._child_node(uid)._childtool_indices
@@ -320,8 +320,7 @@ def test_declared_result_saved_without_recipe_or_output_window(
         assert graph.followed_entries(plot_uid) == {uid}
         xr.testing.assert_identical(plot.slicer_area.data, expected + 1)
         assert restored.plot_calls == 0
-        with restored._install_calculation(restored._calculation_request()):
-            restored.result = restored.error = None
+        restored._import_results()
         controller.saving._save_workspace_document(workspace)
         assert manager._operations.graph.entry(uid).preview_unavailable
         assert restored.plot_calls == 0

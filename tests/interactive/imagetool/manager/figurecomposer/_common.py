@@ -108,7 +108,7 @@ def _delete_test_widgets(*widgets: QtWidgets.QWidget | None) -> None:
 def _fit_current_curve(qtbot, tool) -> xr.Dataset:
     with qtbot.waitSignal(tool.sigFitFinished, timeout=10000):
         assert tool._run_fit()
-    qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+    qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
     result = tool._last_result_ds
     assert np.isfinite(result.modelfit_best_fit).any()
     return result

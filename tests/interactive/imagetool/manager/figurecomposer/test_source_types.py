@@ -783,7 +783,7 @@ def test_fit2d_parameter_source_replays_only_complete_accepted_fits(qtbot):
     def fit_row(index):
         tool._set_current_index(index)
         assert tool._run_fit()
-        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
 
     fit_row(0)
     partial = tool.figure_parameter_source_snapshot()

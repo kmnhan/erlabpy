@@ -4580,7 +4580,7 @@ def test_derivative_editor_refresh_uses_recorded_calculation(
 
         monkeypatch.setattr(editor, "_derivative_operation", unexpected)
         monkeypatch.setattr(editor, "_preprocess_operations", unexpected)
-        monkeypatch.setattr(editor, "_graph_preview", unexpected)
+        monkeypatch.setattr(editor, "_initial_calculation", unexpected)
         with xr.set_options(keep_attrs=True):
             parent.slicer_area.replace_source_data(scan * 2)
             if not auto:
@@ -4726,10 +4726,10 @@ def test_derivative_preview_survives_downstream_refresh_failure(
 
             def fail_after_install(*args, **kwargs):
                 install(*args, **kwargs)
-                xr.testing.assert_identical(editor.result, preview * 2)
-                xr.testing.assert_identical(
-                    output.current_source_data(), editor.result.T
-                )
+                # The image is still reversible. The editor is painted only
+                # after the graph accepts every dependent image.
+                xr.testing.assert_identical(editor.result, preview)
+                xr.testing.assert_identical(output.current_source_data(), preview.T * 2)
                 raise RuntimeError("Failed to install the selection")
 
             with monkeypatch.context() as patch:

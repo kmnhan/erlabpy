@@ -1135,6 +1135,7 @@ class RemoveMeshOperation(TupleOutputOperation):
     """Remove a mesh pattern and select one of the two DataArray outputs."""
 
     op: typing.Literal["remove_mesh"] = "remove_mesh"
+    secondary_id: typing.ClassVar[str] = "meshtool.mesh_output"
     batch_available: typing.ClassVar[bool] = True
     first_order_peaks: tuple[tuple[int, int], tuple[int, int], tuple[int, int]]
     order: int = pydantic.Field(default=3, ge=0)

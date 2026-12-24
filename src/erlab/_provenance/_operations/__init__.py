@@ -46,6 +46,7 @@ from erlab._provenance._operations._coordinates import (
 )
 from erlab._provenance._operations._core import (
     FitParameterSelectionOperation,
+    FitRangeEdit,
     ModelFitOperation,
     ScriptCodeOperation,
     _model_fit_parameters_code,
@@ -60,6 +61,11 @@ from erlab._provenance._operations._kspace import (
     KspaceWorkFunctionOperation,
     MaskWithPolygonOperation,
     SliceAlongPathOperation,
+)
+from erlab._provenance._operations._rows import (
+    FitRow,
+    FitRowsOperation,
+    ResolutionOperation,
 )
 from erlab._provenance._operations._selection import (
     ChunkOperation,
@@ -100,6 +106,9 @@ __all__ = (
     "ExtensionRoutineOperation",
     "FillNaOperation",
     "FitParameterSelectionOperation",
+    "FitRangeEdit",
+    "FitRow",
+    "FitRowsOperation",
     "Float64Operation",
     "GaussianFilterOperation",
     "GoldCorrectionOperation",
@@ -125,6 +134,7 @@ __all__ = (
     "RemoveMeshOperation",
     "RenameDimsCoordsOperation",
     "RenameOperation",
+    "ResolutionOperation",
     "RotateOperation",
     "ScriptCodeOperation",
     "SelOperation",

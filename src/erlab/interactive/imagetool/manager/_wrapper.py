@@ -69,7 +69,7 @@ if typing.TYPE_CHECKING:
     import os
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
-    from erlab._provenance._graph import DisplayFilter, ProvenanceGraph, ToolRequest
+    from erlab._provenance._graph import DisplayFilter, ProvenanceGraph
     from erlab._provenance._model import ToolOutputEdit, ToolProvenanceOperation
     from erlab._provenance._replay import ReplayGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -351,6 +351,7 @@ class _ManagedWindowNode(QtCore.QObject):
         window: QtWidgets.QWidget | None,
         *,
         window_kind: typing.Literal["imagetool", "tool"] | None = None,
+        defer_tool_binding: bool = False,
         name: str | None = None,
         provenance_spec: ToolProvenanceSpec | None = None,
         source_spec: ToolProvenanceSpec | None = None,
@@ -470,7 +471,14 @@ class _ManagedWindowNode(QtCore.QObject):
         self._note = _coerce_note(note)
         self._suspend_snapshot_token_updates = True
 
-        self.window = window
+        if defer_tool_binding:
+            # Validate the first graph result before sharing any workspace
+            # capabilities, installing shortcuts or connecting signals.
+            self._tool_window = typing.cast(
+                "erlab.interactive.utils.ToolWindow", window
+            )
+        else:
+            self.window = window
         try:
             if source_spec is not None or source_binding is not None:
                 self.set_source_binding(
@@ -721,6 +729,10 @@ class _ManagedWindowNode(QtCore.QObject):
         tool = typing.cast("erlab.interactive.utils.ToolWindow", value)
         self._window_kind = "tool"
         self._tool_window = tool
+        self._connect_tool_window(tool)
+        self._notify_info_and_type_badge_change(previous_type_badge)
+
+    def _connect_tool_window(self, tool: erlab.interactive.utils.ToolWindow) -> None:
         # This tool can now finish deferred work at save time.
         self.manager._workspace_state.binding_generation += 1
         self._tool_provenance_revision_key = (tool, tool.provenance_revision)
@@ -753,7 +765,6 @@ class _ManagedWindowNode(QtCore.QObject):
         for secondary_window, _title in tool._managed_secondary_windows():
             self._configure_tool_secondary_window(secondary_window)
         self._sync_manager_window_reference()
-        self._notify_info_and_type_badge_change(previous_type_badge)
 
     def _sync_manager_window_reference(self) -> None:
         manager = self._manager()
@@ -3348,25 +3359,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 ("tool-output-refresh", self.uid, output_id),
                 functools.partial(self._flush_tool_data_changed, self.uid, output_id),
             )
-
-    def _publish_calculation(
-        self,
-        preview: erlab.interactive.utils._ToolPreview | None,
-        request: ToolRequest,
-    ) -> None:
-        manager = self.manager
-
-        def committed() -> None:
-            self._sync_tool_provenance_revision()
-            manager._mark_node_data_dirty(self.uid)
-            self._stage_snapshot_token()
-            self._schedule_snapshot_token_refresh(defer_refresh=True)
-            if not self._suspend_descendant_signal_propagation:
-                self._queue_tool_data_refresh()
-
-        manager._operations.publish_tool_result(
-            self.uid, preview, request=request, on_commit=committed
-        )
 
     def _handle_tool_data_changed(self) -> None:
         """Handle sigDataChanged from tools that use output callbacks."""

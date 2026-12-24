@@ -19,12 +19,14 @@ import xarray as xr
 from qtpy import QtCore, QtWidgets
 
 import erlab
+from erlab._provenance._calculation import CompletedCalculation
 from erlab._provenance._checkpoint import checkpoint_data
 from erlab._provenance._model import ToolProvenanceSpec, script
 from erlab._provenance._operations import RemoveMeshOperation, TransposeOperation
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
+    from erlab._provenance._calculation import CalculationResult
     from erlab._provenance._records import Application
 
 
@@ -39,6 +41,24 @@ class _MeshResult:
     shift: xr.DataArray | None
     log_magnitude_corr: npt.NDArray
     mask: npt.NDArray
+
+    @classmethod
+    def from_calculation(
+        cls,
+        operation: RemoveMeshOperation,
+        settings: ExecutionSettings,
+        result: "CalculationResult",
+    ) -> typing.Self:
+        shift, _, corrected_fft, mask = result.auxiliary
+        return cls(
+            operation,
+            settings,
+            result.data,
+            result.secondary[0],
+            shift,
+            corrected_fft,
+            mask,
+        )
 
 
 class MeshTool(erlab.interactive.utils.ToolWindow):
@@ -55,7 +75,7 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
 
     class Output(enum.StrEnum):
         CORRECTED = "meshtool.corrected_output"
-        MESH = "meshtool.mesh_output"
+        MESH = RemoveMeshOperation.secondary_id
 
     IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
         Output.CORRECTED: erlab.interactive.utils.ToolImageOutputDefinition(
@@ -555,33 +575,19 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         self._flush_restore_work(self._restore_initial_preview)
         with erlab.interactive.utils.wait_dialog(self, "Removing mesh..."):
             operation = RemoveMeshOperation(**self.get_params_dict())
-            request = self._calculation_request()
-            settings = (
-                ExecutionSettings.capture() if request is None else request.execution
-            )
-            try:
-                corrected, mesh, shift, original_fft, corrected_fft, _, mask = (
-                    settings.run(
-                        operation.invocation(full_output=True).evaluate,
-                        {"data": self._data},
-                    )
-                )
-                if not self._request_current(request):
-                    return
-                result = _MeshResult(
-                    operation, settings, corrected, mesh, shift, corrected_fft, mask
-                )
-                with self._install_calculation(request) as undo:
-                    if request is not None:
-                        undo.callback(self._update_output_controls)
-                        undo.callback(self._restore_initial_preview)
-                        undo.callback(setattr, self, "_result", self._result)
-                    self._show_result(result)
-                    self.main_fft_image.setImage(original_fft)
-                    self._result = result
-                    self._update_output_controls()
-            finally:
-                self._abort_calculation(request)
+            if (owner := self._calculation_node) is not None:
+                owner.graph.apply_tool(owner.uid, operation)
+                return
+            settings = ExecutionSettings.capture()
+            completed = CompletedCalculation(self._data, operation, settings)
+            view = completed.view()
+            result = _MeshResult.from_calculation(operation, settings, view)
+            with self._standalone_calculation():
+                self._show_result(result)
+                self.main_fft_image.setImage(view.auxiliary[1])
+                self._result = result
+                self._completed_calculation = completed
+                self._update_output_controls()
 
     def _show_result(self, result: _MeshResult) -> None:
         corrected = self.reduce_to_cut(result.corrected).compute()
@@ -642,6 +648,7 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         settings: ExecutionSettings,
         data_items: Mapping[str, xr.DataArray],
     ) -> None:
+        self._completed_calculation = None
         self._result = _MeshResult(
             operation,
             settings,
@@ -658,15 +665,40 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         # Mesh removal starts only when the user runs it with confirmed settings.
         return False
 
+    def _initial_calculation(self):
+        if self._result is None:
+            return ()
+        if self._completed_calculation is not None:
+            return self._completed_calculation
+        self._result.settings.check_current()
+        return (self._result.operation,)
+
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self._data = inputs["data"]
         self.__dict__.pop("_data_averaged", None)
 
-    def _install_graph_calculation(self, calculation, data, undo) -> None:
+    def _prepare_graph_view(self, calculation):
         status = self.tool_status
-        undo.callback(self._install_scan, self._data, status, self._result)
-        self._install_scan(calculation.inputs["data"], status, None)
-        self._reset_history_stack()
+        result = calculation.result
+        prepared = None
+        if result is not None:
+            prepared = _MeshResult.from_calculation(
+                calculation.application.operation,
+                calculation.application.execution,
+                result,
+            )
+
+        def draw():
+            if prepared is None:
+                self._install_scan(calculation.inputs["data"], status, None)
+                self._reset_history_stack()
+            else:
+                self._result = prepared
+                self._update_output_controls()
+                self._show_result(prepared)
+                self.main_fft_image.setImage(result.auxiliary[1])
+
+        return draw
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         status = self.tool_status
@@ -685,6 +717,7 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         self, data: xr.DataArray, status: StateModel, result: _MeshResult | None
     ) -> None:
         self._data = data
+        self._completed_calculation = None
         self._result = result
         self._update_output_controls()
         self.__dict__.pop("_data_averaged", None)
@@ -724,11 +757,6 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
             tool = self._launch_output_imagetool(output_id=self.Output.MESH)
             if tool is not None:
                 self._itool_mesh = tool
-
-    def _accepted_result_settings(self) -> ExecutionSettings:
-        if self._result is None:
-            raise ValueError("Run mesh removal first")
-        return self._result.settings
 
     def detached_output_imagetool_provenance(
         self, data: xr.DataArray, *, source: QtCore.QObject | None = None

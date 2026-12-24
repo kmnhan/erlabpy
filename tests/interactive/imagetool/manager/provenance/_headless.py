@@ -64,3 +64,41 @@ def refresh(document, arrays, reports, editor, views, source):
         uid: graph.data(graph.current_revision(uid)).compute()
         for uid in (editor, *views)
     }
+
+
+def blocking_line(directory, manager_pid):
+    """Keep the function's module importable in a worker without the Qt tests."""
+
+    def line(x, slope=1.0, offset=0.0):
+        import os
+        import threading
+        import time
+        from pathlib import Path
+
+        import xarray as xr
+
+        # Synchronize across interpreters. Only the first model evaluation in
+        # the background job needs to overlap the unrelated calculation.
+        root = Path(directory)
+        with (root / "evaluations").open("a") as log:
+            print(os.getpid(), file=log)
+        if (root / "armed").exists() and (
+            os.getpid() != manager_pid
+            or threading.current_thread() is not threading.main_thread()
+        ):
+            (root / "armed").unlink()
+            with xr.set_options(arithmetic_join="outer"):
+                (root / "started").touch()
+                deadline = time.monotonic() + 10
+                while not (root / "release").exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError
+                    time.sleep(0.01)
+        return x * slope + offset
+
+    return line
+
+
+def custom_line(x, slope=1.0, intercept=0.0):
+    """Return a line from a model that a worker can import."""
+    return slope * x + intercept

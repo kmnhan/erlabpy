@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import typing
+from dataclasses import dataclass
 
 import numpy as np
 import pydantic
@@ -19,7 +20,7 @@ from erlab._provenance._model import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Hashable, Mapping
+    from collections.abc import Hashable, Iterator, Mapping
 
     import xarray as xr
 
@@ -283,12 +284,40 @@ class FitParameterSelectionOperation(CallOperation):
     parameter: str = pydantic.Field(min_length=1)
     output: typing.Literal["value", "stderr", "value_valid_stderr"] = "value"
 
+    selection: tuple[ProvenanceHashable, int, int] | None = None
+
+    @classmethod
+    def tool_edit_type(cls) -> type[FitRangeEdit]:
+        return FitRangeEdit
+
     def invocation(self) -> Call:
+        data = InputRef("data")
+        if self.selection is not None:
+            row, lo, hi = self.selection
+            data = InputRef(
+                "data", (Call.indexed_method("isel", {row: slice(lo, hi)}),)
+            )
         return Call.function(
             erlab.analysis.fit.select_parameter,
-            args=(InputRef("data"), self.parameter),
+            args=(data, self.parameter),
             kwargs={} if self.output == "value" else {"output": self.output},
         )
+
+    def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        result = super().evaluate(operands)
+        if self.selection is not None:
+            # The full table has the union of the fitted parameter names. Keep
+            # an unfitted range blank, but reject a parameter that is available
+            # only in rows outside the range. Errors can be missing for valid fits.
+            axis, lo, hi = self.selection
+            selected = operands["data"].isel({axis: slice(lo, hi)})
+            values = selected.isel({selected.dims[-1]: 0})
+            column = values.sel({values.dims[-1]: self.parameter})
+            if bool(column.isnull().all()) and bool(values.notnull().any()):
+                raise ValueError(
+                    f"The selected fits have no parameter {self.parameter!r}"
+                )
+        return result
 
     def preferred_replay_output_name(self) -> str:
         return "parameter_stderr" if self.output == "stderr" else "parameter_values"
@@ -303,6 +332,29 @@ class FitParameterSelectionOperation(CallOperation):
             "value_valid_stderr": "values with valid standard errors",
         }[self.output]
         return f"Select {self.parameter!r} parameter {label}"
+
+
+@dataclass(frozen=True)
+class FitRangeEdit:
+    """Change the plotted row range without invalidating any fitted curve."""
+
+    selection: tuple[ProvenanceHashable, int, int] | None
+
+    def history(
+        self,
+        before: tuple[ToolProvenanceOperation, ...],
+        after: tuple[ToolProvenanceOperation, ...],
+    ) -> Iterator[tuple[str, FitRangeEdit, FitRangeEdit]]:
+        previous = typing.cast("FitParameterSelectionOperation", before[0]).selection
+        if previous != self.selection:
+            yield "range", FitRangeEdit(previous), self
+
+    def apply(
+        self, group: tuple[ToolProvenanceOperation, ...]
+    ) -> tuple[FitParameterSelectionOperation]:
+        if len(group) != 1 or not isinstance(group[0], FitParameterSelectionOperation):
+            raise ValueError("Expected a fitted parameter view")
+        return (group[0].model_copy(update={"selection": self.selection}),)
 
 
 class ModelFitOperation(_FitOperation):
@@ -374,20 +426,6 @@ class ModelFitOperation(_FitOperation):
         if self.weighting == "uncertainty" and "uncertainty" not in inputs:
             raise ValueError("Weighted model fits require a bound uncertainty input")
         return super().apply_with_inputs(data, inputs, authorization=authorization)
-
-    def row_parameters(self, index: int, size: int) -> dict[str, typing.Any]:
-        """Select the same starting values, bounds and constraints as the batch."""
-
-        def select(value):
-            if isinstance(value, dict):
-                return {key: select(item) for key, item in value.items()}
-            if isinstance(value, tuple):
-                if len(value) != size:
-                    raise ValueError("The parameter count does not match the fit rows")
-                return value[index]
-            return value
-
-        return {name: select(spec.argument()) for name, spec in self.parameters.items()}
 
     def _model_call(self) -> Call:
         return Call.function(

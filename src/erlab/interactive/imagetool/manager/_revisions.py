@@ -1073,7 +1073,9 @@ class _ProvenanceRevisionStore:
             raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
         if revision_id not in self._data:
             source = typing.cast("_RevisionCheckpointSource", record.checkpoint.source)
-            data = source.read_data()
+            # Released checkpoints have no recorded chunk layout. Do not pass
+            # the storage chunks to numerical operations as calculation chunks.
+            data = source.read_data(load_data=source.legacy_layout)
             self._data[revision_id] = data.copy(deep=True)
         return self._data[revision_id]
 

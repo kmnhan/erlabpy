@@ -5335,6 +5335,53 @@ all values and its native operation after worker exit and reopen on both
 routes and both bindings. A separate small array check verifies the exact
 revision ID and counts one invocation across publication and reopen.
 
+#### Editor execution and result views
+
+Use the existing graph plan for Apply, Refresh, Auto and the first editor
+calculation. An edit pins the accepted input revisions. Refresh follows the
+bindings. The editor supplies operations and can schedule a callback. The
+graph owns its completion, checks permissions and publishes the values,
+fit report and secondary outputs together. Reuse numerical fit results
+only when the input revisions and relevant settings match.
+
+Treat completed work from outside the graph as an import. Check the input
+values before binding an existing result. Do not infer an operation from
+a fit report or attach unrelated values to a new operation. Keep supported
+standalone fits, supplied edge positions and declared third-party results.
+
+Prepare the view before commit. Update widgets only after the document and
+the workspace state agree. A nested edit waits for the current notifications.
+Test a Save from the first signal and a failed or superseded calculation.
+Apply the same ownership check to single and batch display filters.
+
+The eight built-in editors now submit typed operations. A managed
+calculation uses the same evaluator for an edit, an update and a refresh
+with its editor closed. An edit reads the last accepted revisions. It
+cannot silently switch to a newer scan. Clearing a result cancels the
+pending run and leaves existing views on the last accepted values.
+
+Fit2D records each fitted row and its starting values, including a
+dependency on a preceding row when the fit uses Previous or Extrapolate.
+A refresh recalculates those starting values from the new scan. A change
+to the plot range selects from the accepted table. GoldTool reuses the
+measured edge positions and uncertainties for a model change. MeshTool
+gets both outputs from one run.
+
+A standalone run can supply its private result when the operation,
+settings and input arrays match. A tool cannot supply a recipe for an
+external array. Binding the inputs of a new editor can reject admission.
+The Manager registers all accepted windows before sending result signals.
+A drawing failure leaves the accepted calculation intact and disables
+the affected display until it can redraw the current revision.
+
+The regression cases include a failed initial binding and a retry, a
+Save from a result listener, a child control that starts another edit,
+a stale scan, nonconvergence, cancellation and a failed group update.
+They also check a graph without the original Qt windows. A released
+checkpoint without a calculation layout now supplies in-memory values
+when read for calculation. Its storage chunks do not define the input
+layout.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

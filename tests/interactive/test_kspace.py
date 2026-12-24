@@ -3188,11 +3188,11 @@ def test_ktool_restores_source_scale_when_conversion_resets_it(qtbot, anglemap):
     _add_hidden_tool(qtbot, win)
     win._angle_scale_spins["alpha"].setValue(1.0)
     data.values[...] += 1.0
-    xr.testing.assert_identical(win._graph_preview().data, source)
+    xr.testing.assert_identical(win._calculation_inputs()["data"], source)
 
     restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
     _add_hidden_tool(qtbot, restored)
-    assert restored._graph_preview().data.kspace.alpha_scale == 1.25
+    assert restored._calculation_inputs()["data"].kspace.alpha_scale == 1.25
     assert restored.tool_data.kspace.alpha_scale == 1.0
     code = restored.copy_code()
     assert "alpha_scale=1.0" in code

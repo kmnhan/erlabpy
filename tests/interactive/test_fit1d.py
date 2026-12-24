@@ -567,6 +567,19 @@ def test_expression_model_keeps_initialized_constants_outside_the_console(qtbot)
     assert tool._last_result_ds is not None
     result = tool._last_result_ds.modelfit_results.item()
     np.testing.assert_allclose(result.eval(x=x), result.params["a"].value * x + 4)
+    completed = tool._completed_fits()
+    exported = completed.operation
+    exported.rows[0].parameters.clear()
+    assert completed.operation.rows[0].parameters.keys() == {"a"}
+    result.model.asteval.symtable["offset"] = 1000
+    result.params["a"].value = 1000
+    from erlab._provenance._calculation import Calculation
+
+    work = Calculation({"data": data}, (completed.operation,), completed.execution)
+    _, (curve,) = completed.bind(work).previous
+    replay = curve.modelfit_results.item()
+    np.testing.assert_allclose(replay.eval(x=x), replay.params["a"].value * x + 4)
+    assert replay.params["a"].value != 1000
 
 
 def test_fit1d_import_fit_setup_rejected_code_edit_keeps_state(
@@ -2065,7 +2078,9 @@ def test_lmfit_builtin_metadata_keeps_custom_code_visible(case, expected_code) -
 
 def test_expression_model_local_entry_matches_saved_model_identity() -> None:
     expression = "amplitude * exp(-x / decay)"
-    model = lmfit.models.ExpressionModel(expression)
+    from erlab.analysis.fit._serialization import dumps_model
+
+    model = lmfit.models.ExpressionModel(expression, init_script="constant = 1")
     local_entries = lmfit_expression_model_code_entries(
         expression,
         "constant = 1",
@@ -2073,14 +2088,16 @@ def test_expression_model_local_entry_matches_saved_model_identity() -> None:
         location="model",
     )
     saved_entry = lmfit_model_code_entry(
-        model.dumps(),
+        dumps_model(model),
         feature="test.lmfit-model",
         location="model",
     )
-
-    assert saved_entry is not None
-    assert local_entries[0] == saved_entry
-    assert local_entries[1].code == "constant = 1"
+    assert local_entries == (saved_entry,)
+    assert "constant = 1" in saved_entry.code
+    changed = lmfit_expression_model_code_entries(
+        expression, "constant = 2", feature="test.lmfit-model", location="model"
+    )
+    assert changed[0].execution_identity() != saved_entry.execution_identity()
 
 
 def test_lmfit_code_trust_tracks_every_saved_parameter_expression() -> None:
@@ -3028,7 +3045,6 @@ def test_fit1d_direct_update_discards_and_releases_old_worker(
     data = _make_1d_data()
     win = erlab.interactive.ftool(data, execute=False)
     qtbot.addWidget(win)
-    fit_data = win._fit_data()
     worker_started = threading.Event()
     release_worker = threading.Event()
 
@@ -3037,10 +3053,9 @@ def test_fit1d_direct_update_discards_and_releases_old_worker(
         release_worker.wait(timeout=5)
         return xr.Dataset()
 
-    monkeypatch.setattr(fit_data.xlm, "modelfit", _modelfit)
+    monkeypatch.setattr(fit1d.recorded_fit, "_fit_along", _modelfit)
 
     assert win._start_fit_worker(
-        fit_data,
         win._params,
         multi=False,
         on_success=lambda _result: pytest.fail("old result was delivered"),
@@ -3508,7 +3523,6 @@ def test_fit1d_next_multi_step_is_deferred(qtbot, monkeypatch) -> None:
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -3518,7 +3532,7 @@ def test_fit1d_next_multi_step_is_deferred(qtbot, monkeypatch) -> None:
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         win._fit_start_time = 0.0
         if step == 1:
@@ -3548,7 +3562,6 @@ def test_fit1d_stale_deferred_step_does_not_modify_new_sequence(
     monkeypatch.setattr(win, "_defer_next_fit_step", deferred.append)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -3558,7 +3571,7 @@ def test_fit1d_stale_deferred_step_does_not_modify_new_sequence(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append((phase[0], step))
         win._fit_start_time = 0.0
         if phase[0] == "old":
@@ -3599,7 +3612,6 @@ def test_fit1d_multi_step_requests_paint_before_deferred_next_step(
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -3609,7 +3621,7 @@ def test_fit1d_multi_step_requests_paint_before_deferred_next_step(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         events.append(f"start-{step}")
         win._fit_start_time = 0.0
         if step == 1:
@@ -3651,7 +3663,6 @@ def test_fit1d_multi_fit_throttles_visible_refreshes(qtbot, monkeypatch) -> None
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -3661,7 +3672,7 @@ def test_fit1d_multi_fit_throttles_visible_refreshes(qtbot, monkeypatch) -> None
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         win._fit_start_time = 0.0
         on_success(_fit_result_dataset(win._params))
@@ -3796,7 +3807,6 @@ def test_fit1d_cancelled_before_deferred_multi_step_stops_sequence(
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -3806,7 +3816,7 @@ def test_fit1d_cancelled_before_deferred_multi_step_stops_sequence(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         win._fit_start_time = 0.0
         if step == 1:
@@ -4723,7 +4733,6 @@ def test_fit1d_start_worker_start_exception_resets_buttons(qtbot, monkeypatch) -
     monkeypatch.setattr(fit1d, "_FitWorker", _FailingWorker)
 
     assert not win._start_fit_worker(
-        win._fit_data(),
         win._params,
         multi=False,
         on_success=lambda _result: None,
@@ -4751,8 +4760,8 @@ def test_fit1d_workers_use_one_scale_covar_snapshot(qtbot, monkeypatch) -> None:
     captured: list[bool] = []
 
     class _Worker:
-        def __init__(self, *_args, scale_covar: bool, **_kwargs) -> None:
-            captured.append(scale_covar)
+        def __init__(self, operation, *_args, **_kwargs) -> None:
+            captured.append(operation.rows[0].scale_covar)
 
         def start(self) -> None:
             return None
@@ -4771,13 +4780,13 @@ def test_fit1d_workers_use_one_scale_covar_snapshot(qtbot, monkeypatch) -> None:
     }
 
     win.scale_covar_check.setChecked(False)
-    assert win._start_fit_worker(win._fit_data(), win._params, multi=True, **callbacks)
+    assert win._start_fit_worker(win._params, multi=True, **callbacks)
     first_worker = win._fit_thread
     assert not win.scale_covar_check.isEnabled()
 
     win.scale_covar_check.setChecked(True)
     win._fit_thread = None
-    assert win._start_fit_worker(win._fit_data(), win._params, multi=True, **callbacks)
+    assert win._start_fit_worker(win._params, multi=True, **callbacks)
     second_worker = win._fit_thread
 
     assert captured == [False, False]
@@ -4805,10 +4814,10 @@ def test_fit1d_run_fit_preparation_error_resets_buttons(qtbot, monkeypatch) -> N
         ),
     )
 
-    def _raise_fit_data() -> xr.DataArray:
+    def _raise_inputs():
         raise RuntimeError("unexpected preparation failure")
 
-    monkeypatch.setattr(win, "_fit_data", _raise_fit_data)
+    monkeypatch.setattr(win, "_calculation_inputs", _raise_inputs)
 
     assert win._run_fit() is False
 
@@ -4833,10 +4842,10 @@ def test_fit1d_run_fit_multiple_preparation_error_finishes(qtbot, monkeypatch) -
         ),
     )
 
-    def _raise_fit_data() -> xr.DataArray:
+    def _raise_inputs():
         raise RuntimeError("unexpected preparation failure")
 
-    monkeypatch.setattr(win, "_fit_data", _raise_fit_data)
+    monkeypatch.setattr(win, "_calculation_inputs", _raise_inputs)
 
     win._run_fit_multiple(2)
 
@@ -5356,147 +5365,76 @@ def test_expression_init_script_dialog_get_script(qtbot) -> None:
     assert dialog.get_script() is None
 
 
-def test_fit_worker_honors_cancel_before_run(qtbot, exp_decay_model) -> None:
-    t = np.linspace(0.0, 1.0, 11)
-    data = xr.DataArray(np.exp(-t), dims=("t",), coords={"t": t}, name="decay")
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
-    worker = fit1d._FitWorker(
-        data,
-        "t",
-        exp_decay_model,
-        params,
-        execute=fit1d.ExecutionSettings.capture().run,
-        max_nfev=5,
-        method="least_squares",
-        timeout=1.0,
-    )
+def _curve_worker(*, completion=None, weights=None):
+    from erlab._provenance._operations import FitRow, FitRowsOperation
 
+    row = FitRow(
+        index=0,
+        fit_dim="x",
+        domain=None,
+        timeout=1.0,
+        model="PolynomialModel",
+        model_kwargs={"degree": 1},
+        parameters={"c0": {"value": 1.0}, "c1": {"value": 0.0}},
+        method="least_squares",
+        options=fit1d.ExecutionSettings.capture().as_dict(),
+    )
+    inputs = {"data": _make_1d_data()}
+    if weights is not None:
+        inputs["weights"] = weights
+    operation = FitRowsOperation(
+        rows=(row,), weighting=None if weights is None else "weights"
+    )
+    return fit1d._FitWorker(operation, inputs, None, completion_callback=completion)
+
+
+def test_fit_worker_honors_cancel_before_run() -> None:
+    worker = _curve_worker()
     worker.cancel()
     worker.run()
     assert worker._outcome.kind == "cancelled"
 
 
-def test_fit_worker_timeout_and_cancelled(qtbot, exp_decay_model, monkeypatch) -> None:
-    t = np.linspace(0.0, 1.0, 11)
-    data = xr.DataArray(np.exp(-t), dims=("t",), coords={"t": t}, name="decay")
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
+def test_fit_worker_finishes_loading_before_completion(monkeypatch) -> None:
+    loaded = []
+    fit_along = fit1d.recorded_fit._fit_along
 
-    worker = fit1d._FitWorker(
-        data,
-        "t",
-        exp_decay_model,
-        params,
-        execute=fit1d.ExecutionSettings.capture().run,
-        max_nfev=5,
-        method="least_squares",
-        timeout=1.0,
-    )
-
-    def _modelfit_cancel(*_args, **kwargs):
-        worker._cancel.set()
-        kwargs["iter_cb"]()
-        raise RuntimeError("cancel")
-
-    def _modelfit_timeout(*_args, **kwargs):
-        kwargs["iter_cb"]()
-        raise RuntimeError("timeout")
-
-    worker._cancel.set()
-    monkeypatch.setattr(data.xlm, "modelfit", _modelfit_cancel)
-    worker.run()
-    assert worker._outcome.kind == "cancelled"
-
-    worker = fit1d._FitWorker(
-        data,
-        "t",
-        exp_decay_model,
-        params,
-        execute=fit1d.ExecutionSettings.capture().run,
-        max_nfev=5,
-        method="least_squares",
-        timeout=1.0,
-    )
-    timer = iter([0.0, 2.0])
-    monkeypatch.setattr(fit1d.time, "perf_counter", lambda: next(timer))
-    monkeypatch.setattr(data.xlm, "modelfit", _modelfit_timeout)
-    worker.run()
-    assert worker._outcome.kind == "timed_out"
-
-
-def test_fit_worker_records_loaded_result(qtbot, exp_decay_model, monkeypatch) -> None:
-    t = np.linspace(0.0, 1.0, 11)
-    data = xr.DataArray(np.exp(-t), dims=("t",), coords={"t": t}, name="decay")
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
+    def _modelfit(*args, **kwargs):
+        result = fit_along(*args, **kwargs)
+        result["modelfit_best_fit"] = result.modelfit_best_fit.chunk().map_blocks(
+            lambda block: loaded.append(block.size) or block,
+            template=result.modelfit_best_fit.chunk(),
+        )
+        return result
 
     def _deleted_emitter(_worker) -> None:
-        raise RuntimeError("wrapped C/C++ object has been deleted")
+        raise RuntimeError("deleted emitter")
 
-    worker = fit1d._FitWorker(
-        data,
-        "t",
-        exp_decay_model,
-        params,
-        execute=fit1d.ExecutionSettings.capture().run,
-        max_nfev=5,
-        method="least_squares",
-        timeout=1.0,
-        completion_callback=_deleted_emitter,
-    )
-
-    class _DummyResult:
-        def __init__(self) -> None:
-            self.loaded = False
-
-        def load(self):
-            self.loaded = True
-            return self
-
-    dummy = _DummyResult()
-
-    def _modelfit(*_args, **_kwargs):
-        return dummy
-
-    monkeypatch.setattr(data.xlm, "modelfit", _modelfit)
-
+    worker = _curve_worker(completion=_deleted_emitter)
+    monkeypatch.setattr(fit1d.recorded_fit, "_fit_along", _modelfit)
     worker.run()
-
     assert not worker.daemon
-    assert dummy.loaded
-    assert worker._outcome.result is dummy
+    assert worker._outcome.kind == "success"
+    assert loaded == [_make_1d_data().size]
+    assert worker._outcome.result.modelfit_best_fit.chunks is None
 
 
-def test_fit_worker_rejects_payload_release_while_alive(
-    exp_decay_model, monkeypatch
-) -> None:
-    data = _make_1d_data()
-    weights = xr.ones_like(data)
-    worker = fit1d._FitWorker(
-        data,
-        "x",
-        exp_decay_model,
-        exp_decay_model.make_params(n0=1.0, tau=1.0),
-        execute=fit1d.ExecutionSettings.capture().run,
-        weights=weights,
-        max_nfev=5,
-        method="least_squares",
-        timeout=1.0,
-        completion_callback=lambda _worker: None,
+def test_fit_worker_rejects_payload_release_while_alive(monkeypatch) -> None:
+    worker = _curve_worker(
+        weights=xr.ones_like(_make_1d_data()), completion=lambda _worker: None
     )
-    payload = (worker._fit_data, worker._model, worker._params, worker._weights)
+    operation, inputs = worker._operation, worker._inputs
     monkeypatch.setattr(worker, "is_alive", lambda: True)
-
     with pytest.raises(RuntimeError, match="running fit worker"):
         worker.release_payload()
-
-    assert (worker._fit_data, worker._model, worker._params, worker._weights) == payload
-    assert worker._outcome.kind == "not_finished"
+    assert worker._operation is operation
+    assert worker._inputs is inputs
+    assert worker._completion_callback is not None
 
     monkeypatch.setattr(worker, "is_alive", lambda: False)
     worker.release_payload()
-    assert worker._fit_data is None
-    assert worker._model is None
-    assert worker._params is None
-    assert worker._weights is None
+    assert worker._operation is None
+    assert not worker._inputs
     assert worker._completion_callback is None
     assert worker._outcome.kind == "not_finished"
 
@@ -5543,19 +5481,11 @@ def test_fit1d_fit_job_tracks_fit_configuration(qtbot, change) -> None:
     assert not win._fit_job_is_current(job)
 
 
-def test_fit1d_published_outcome_is_rejected_after_configuration_change(
-    qtbot, monkeypatch
-) -> None:
+def test_fit1d_published_outcome_is_rejected_after_configuration_change(qtbot) -> None:
     win = erlab.interactive.ftool(_make_1d_data(), execute=False)
     qtbot.addWidget(win)
     completed: list[xr.Dataset] = []
-    fit_data = win._fit_data()
-    monkeypatch.setattr(
-        fit_data.xlm, "modelfit", lambda *_args, **_kwargs: xr.Dataset()
-    )
-
     assert win._start_fit_worker(
-        fit_data,
         win._params,
         multi=False,
         on_success=completed.append,
@@ -5580,7 +5510,6 @@ def test_detached_fit_worker_payload_is_released_on_gui_thread(
 ) -> None:
     win = erlab.interactive.ftool(_make_1d_data(), execute=False)
     qtbot.addWidget(win)
-    fit_data = win._fit_data()
     worker_started = threading.Event()
     release_worker = threading.Event()
     release_threads: list[QtCore.QThread] = []
@@ -5590,9 +5519,8 @@ def test_detached_fit_worker_payload_is_released_on_gui_thread(
         release_worker.wait(timeout=5)
         return xr.Dataset()
 
-    monkeypatch.setattr(fit_data.xlm, "modelfit", _modelfit)
+    monkeypatch.setattr(fit1d.recorded_fit, "_fit_along", _modelfit)
     assert win._start_fit_worker(
-        fit_data,
         win._params,
         multi=False,
         on_success=lambda _result: pytest.fail("detached result was delivered"),
@@ -5628,19 +5556,9 @@ def test_detached_fit_worker_payload_is_released_on_gui_thread(
 
 @pytest.mark.parametrize("load_raises", [False, True])
 def test_fit_worker_cancel_during_result_load_discards_result(
-    qtbot, exp_decay_model, monkeypatch, *, load_raises
+    monkeypatch, *, load_raises
 ) -> None:
-    data = _make_1d_data()
-    worker = fit1d._FitWorker(
-        data,
-        "x",
-        exp_decay_model,
-        exp_decay_model.make_params(n0=1.0, tau=1.0),
-        execute=fit1d.ExecutionSettings.capture().run,
-        max_nfev=5,
-        method="least_squares",
-        timeout=1.0,
-    )
+    worker = _curve_worker()
 
     class _Result:
         def load(self):
@@ -5649,7 +5567,9 @@ def test_fit_worker_cancel_during_result_load_discards_result(
                 raise RuntimeError("result load failed after cancellation")
             return self
 
-    monkeypatch.setattr(data.xlm, "modelfit", lambda *_args, **_kwargs: _Result())
+    monkeypatch.setattr(
+        fit1d.recorded_fit, "_fit_along", lambda *_args, **_kwargs: _Result()
+    )
 
     worker.run()
 
@@ -5658,41 +5578,29 @@ def test_fit_worker_cancel_during_result_load_discards_result(
 
 
 @pytest.mark.parametrize("outcome", ["success", "error", "cancelled", "timed_out"])
-def test_fit_worker_records_each_terminal_outcome(
-    qtbot, exp_decay_model, monkeypatch, outcome
-) -> None:
-    data = _make_1d_data()
-    published_outcomes: list[str] = []
-    worker = fit1d._FitWorker(
-        data,
-        "x",
-        exp_decay_model,
-        exp_decay_model.make_params(n0=1.0, tau=1.0),
-        execute=fit1d.ExecutionSettings.capture().run,
-        max_nfev=5,
-        method="least_squares",
-        timeout=1.0,
-        completion_callback=lambda completed: published_outcomes.append(
-            completed._outcome.kind
-        ),
+def test_fit_worker_records_each_terminal_outcome(monkeypatch, outcome) -> None:
+    published_outcomes = []
+    worker = _curve_worker(
+        completion=lambda completed: published_outcomes.append(completed._outcome.kind)
     )
-
-    class _Result:
-        def load(self):
-            return self
 
     def _modelfit(*_args, **kwargs):
         if outcome == "error":
             raise RuntimeError("fit failed")
         if outcome == "cancelled":
-            worker._cancel.set()
+            worker.cancel()
         kwargs["iter_cb"]()
-        return _Result()
+        raise RuntimeError("optimizer stopped")
 
     if outcome == "timed_out":
         elapsed = iter([0.0, 2.0])
-        monkeypatch.setattr(fit1d.time, "perf_counter", lambda: next(elapsed))
-    monkeypatch.setattr(data.xlm, "modelfit", _modelfit)
+        monkeypatch.setattr(
+            fit1d.recorded_fit,
+            "time",
+            types.SimpleNamespace(perf_counter=elapsed.__next__),
+        )
+    if outcome != "success":
+        monkeypatch.setattr(fit1d.recorded_fit, "_fit_along", _modelfit)
 
     worker.run()
 
@@ -5701,20 +5609,9 @@ def test_fit_worker_records_each_terminal_outcome(
     assert published_outcomes == [outcome]
 
 
-def test_fit_worker_publishes_unexpected_failure(exp_decay_model, monkeypatch) -> None:
-    data = _make_1d_data()
-    published_workers: list[fit1d._FitWorker] = []
-    worker = fit1d._FitWorker(
-        data,
-        "x",
-        exp_decay_model,
-        exp_decay_model.make_params(n0=1.0, tau=1.0),
-        execute=fit1d.ExecutionSettings.capture().run,
-        max_nfev=5,
-        method="least_squares",
-        timeout=1.0,
-        completion_callback=published_workers.append,
-    )
+def test_fit_worker_publishes_unexpected_failure(monkeypatch) -> None:
+    published_workers = []
+    worker = _curve_worker(completion=published_workers.append)
 
     def _fail() -> None:
         raise RuntimeError("unexpected worker failure")
@@ -5731,23 +5628,9 @@ def test_fit_worker_publishes_unexpected_failure(exp_decay_model, monkeypatch) -
 
 
 def test_running_fit_worker_registry_tracks_concurrent_workers(
-    qtbot, exp_decay_model, monkeypatch
+    qtbot, monkeypatch
 ) -> None:
-    data = _make_1d_data()
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
-    workers = [
-        fit1d._FitWorker(
-            data,
-            "x",
-            exp_decay_model,
-            params,
-            execute=fit1d.ExecutionSettings.capture().run,
-            max_nfev=5,
-            method="least_squares",
-            timeout=1.0,
-        )
-        for _ in range(2)
-    ]
+    workers = [_curve_worker() for _ in range(2)]
     owners = [QtWidgets.QWidget(), QtWidgets.QWidget()]
     for owner in owners:
         qtbot.addWidget(owner)
@@ -5963,6 +5846,8 @@ def test_fit_worker_outcomes_dispatch_on_gui_thread(
             types.SimpleNamespace(perf_counter=clock.__next__),
         )
 
+    fit_along = fit1d.recorded_fit._fit_along
+
     def _modelfit(*_args, **kwargs):
         assert worker_ready.wait(timeout=5)
         worker = worker_holder["worker"]
@@ -5970,17 +5855,17 @@ def test_fit_worker_outcomes_dispatch_on_gui_thread(
             raise RuntimeError("fit failed")
         if outcome == "cancelled":
             worker.cancel()
-        kwargs["iter_cb"]()
-        return xr.Dataset()
+        if kwargs["iter_cb"]():
+            raise RuntimeError("optimizer stopped")
+        return fit_along(*_args, **kwargs)
 
     def _record_event(name: str) -> None:
         events.append((name, QtCore.QThread.currentThread()))
 
-    monkeypatch.setattr(data.xlm, "modelfit", _modelfit)
+    monkeypatch.setattr(fit1d.recorded_fit, "_fit_along", _modelfit)
     monkeypatch.setattr(win, "_fit_cancelled", lambda: _record_event("cancelled"))
 
     assert win._start_fit_worker(
-        data,
         win._params,
         multi=False,
         on_success=lambda _result: _record_event("success"),
@@ -6105,21 +5990,24 @@ def test_fit_worker_survives_forced_collection_while_running(
 ) -> None:
     data = _make_1d_data()
     win = erlab.interactive.ftool(data, execute=False)
+    # The worker deliberately waits for three full garbage collections.
+    win.timeout_spin.setValue(30.0)
     worker_started = threading.Event()
     release_worker = threading.Event()
     outcomes: list[xr.Dataset] = []
     execution_threads: list[threading.Thread] = []
 
+    fit_along = fit1d.recorded_fit._fit_along
+
     def _modelfit(*_args, **_kwargs) -> xr.Dataset:
         execution_threads.append(threading.current_thread())
         worker_started.set()
         release_worker.wait()
-        return xr.Dataset()
+        return fit_along(*_args, **_kwargs)
 
-    monkeypatch.setattr(data.xlm, "modelfit", _modelfit)
+    monkeypatch.setattr(fit1d.recorded_fit, "_fit_along", _modelfit)
 
     assert win._start_fit_worker(
-        data,
         win._params,
         multi=False,
         on_success=outcomes.append,
@@ -6156,7 +6044,7 @@ def test_fit_worker_survives_forced_collection_while_running(
             timeout=5000,
         )
         assert len(outcomes) == 1
-        xr.testing.assert_equal(outcomes[0], xr.Dataset())
+        xr.testing.assert_allclose(outcomes[0].modelfit_data, data)
     finally:
         release_worker.set()
         retained_owner = owner_ref()

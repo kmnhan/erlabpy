@@ -1251,13 +1251,15 @@ def test_workspace_manifest_includes_serialized_fit_callables(qtbot) -> None:
     from erlab.interactive._fit1d import Fit1DTool
 
     data = xr.DataArray(np.arange(3.0), dims="x", name="data")
-    model = lmfit.Model(lambda x, slope=1.0, intercept=0.0: slope * x + intercept)
+    from tests.interactive.imagetool.manager.provenance._headless import custom_line
+
+    model = lmfit.Model(custom_line)
     params = model.make_params()
     params["intercept"].expr = "2 * slope"
     tool = Fit1DTool(data, model=model, params=params)
     qtbot.addWidget(tool)
     assert tool._run_fit()
-    qtbot.wait_until(lambda: tool._fit_thread is None)
+    qtbot.wait_until(lambda: not tool._fit_running())
     saved = tool.to_dataset()
     manifest = workspace_code_trust_manifest(
         _workspace_manifest_from_attrs(saved.attrs, kind="tool", path="tools/0")
@@ -2156,7 +2158,7 @@ def test_trusting_legacy_pending_fit_payload_completes_manifest_before_save(
         )
         qtbot.wait_until(
             lambda: (
-                fit_tool._fit_thread is None
+                not fit_tool._fit_running()
                 and fit_tool._fit_2d_total == 0
                 and not fit_tool._fit_2d_indices
             ),
@@ -2621,12 +2623,12 @@ def test_signed_workspace_materializes_unchanged_fit_payload(
     with manager_context() as manager:
         manager.add_imagetool(ImageTool(data), show=False)
         # A user-defined model makes the saved result subject to code review.
-        fit_tool = Fit1DTool(
-            data, model=lmfit.Model(lambda x, slope=1.0: 1.0 + slope * x)
-        )
+        from tests.interactive.imagetool.manager.provenance._headless import custom_line
+
+        fit_tool = Fit1DTool(data, model=lmfit.Model(custom_line))
         fit_uid = add_source_childtool(manager, fit_tool, 0, show=False)
         assert fit_tool._run_fit()
-        qtbot.wait_until(lambda: fit_tool._fit_thread is None)
+        qtbot.wait_until(lambda: not fit_tool._fit_running())
         report = manager._operations.graph.tool_report(fit_uid)
         assert report is not None
 

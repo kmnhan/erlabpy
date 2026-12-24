@@ -1184,7 +1184,9 @@ def test_fit2d_figure_reuses_accepted_parameter_outputs(
             tool.param_plot._show_parameter_stderr()
             values_uid, stderr_uid = manager._child_node(fit_uid)._childtool_indices
             with patch.object(
-                tool, "_graph_preview", side_effect=AssertionError("Rebuilt fit table")
+                tool,
+                "_accepted_fit_operations",
+                side_effect=AssertionError("Rebuilt fit table"),
             ):
                 tool.param_plot._add_parameter_plot_to_figure()
         [figure_uid] = manager._figure_uids()
@@ -1214,7 +1216,7 @@ def test_fit2d_figure_reuses_accepted_parameter_outputs(
             spec = parse_tool_provenance_spec(source.provenance_spec)
             assert spec is not None
             assert all(op.op != "script_code" for op in spec.operations)
-            [fit] = [op for op in spec.operations if op.op == "model_fit"]
+            [fit] = [op for op in spec.operations if op.op == "fit_rows"]
             selection = graph.revision(graph.current_revision(values_uid)).producer
             assert fit == graph.revision(selection.inputs[0][1]).producer.operation
             return saved

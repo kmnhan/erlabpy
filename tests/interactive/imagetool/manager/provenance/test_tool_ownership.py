@@ -1,5 +1,6 @@
 """Every named ImageTool result must work from its recorded calculation."""
 
+import contextlib
 import dataclasses
 import json
 import shutil
@@ -159,7 +160,7 @@ def _calculate(tool, qtbot, monkeypatch):
         for i in range(3):
             tool._set_current_index(i)
             assert tool._run_fit()
-            qtbot.wait_until(lambda: tool._fit_thread is None, timeout=15000)
+            qtbot.wait_until(lambda: not tool._fit_running(), timeout=15000)
             assert tool._result_ds_full[i].modelfit_results.item().success
     elif cls is GoldTool:
         _fit_reference(tool, qtbot)
@@ -356,7 +357,6 @@ def test_recorded_output_owns_calculation(
             assert graph.revision(key).checkpointed
     refresh = graph.plan_update(editor, command="refresh")
     for method in (
-        "_graph_preview",
         "current_provenance_spec",
         "_accepted_result_items",
         "_graph_output_operations",
@@ -366,8 +366,8 @@ def test_recorded_output_owns_calculation(
         "output_imagetool_provenance",
     ):
         monkeypatch.setattr(cls, method, unexpected)
-    for method in ("adopt_tool_preview", "clear_tool_preview", "update_tool_output"):
-        monkeypatch.setattr(type(graph), method, unexpected)
+    assert not hasattr(cls, "_graph_preview")
+    monkeypatch.setattr(type(graph), "update_tool_output", unexpected)
 
     # Display notifications and snapshot changes cannot submit a result.
     manager.get_childtool(editor).sigDataChanged.emit()
@@ -487,30 +487,23 @@ def test_late_notification_does_not_replace_a_calculation(calculation):
     graph = manager._operations.graph
     tool = manager.get_childtool(editor)
     original = graph.current_revision(editor)
-    request = graph.tool_request(editor)
-    # A duplicate completion from a previous Refresh has no work to commit.
     tool.finalize_source_refresh()
     assert graph.current_revision(editor) == original
-    assert graph.request_current(request)
-    with pytest.raises(ValueError, match="graph request"):
+    assert not hasattr(tool, "_install_calculation")
+    with pytest.raises(RuntimeError, match="managed"):
         tool._notify_data_changed()
-    with (
-        pytest.raises(ValueError, match="graph request"),
-        tool._install_calculation(None),
-    ):
-        pytest.fail("A worker altered the editor without a request")
-    assert graph.request_current(request)
-    graph.abort_tool(request)
+    assert graph.pending_request(editor) is None
+    assert graph.current_revision(editor) == original
 
 
 @pytest.mark.parametrize("calculation", [Fit2DTool, GoldTool], indirect=True)
-def test_manager_cannot_replace_report_after_submission(calculation, monkeypatch):
+def test_manager_cannot_replace_report_after_submission(
+    calculation, monkeypatch, qtbot
+):
     manager, editor, _ = calculation
     graph = manager._operations.graph
     node = manager._node_for_target(editor)
     expected = graph.tool_report(editor)
-    request = graph.tool_request(editor)
-    result = node.tool_window._graph_preview()
     monkeypatch.setattr(
         node.tool_window,
         "_calculation_report",
@@ -519,9 +512,9 @@ def test_manager_cannot_replace_report_after_submission(calculation, monkeypatch
     previous = graph.current_revision(editor)
     # Suppressing window bookkeeping cannot silently drop the result.
     with node._suspend_snapshot_updates():
-        node._publish_calculation(result, request)
+        graph.apply_tool(editor, *graph.tool_steps(editor))
+        qtbot.wait_until(lambda: graph.pending_request(editor) is None, timeout=20000)
     assert graph.current_revision(editor) != previous
-    assert not graph.request_current(request)
     xr.testing.assert_identical(graph.tool_report(editor), expected)
 
 
@@ -529,15 +522,9 @@ def test_manager_cannot_replace_report_after_submission(calculation, monkeypatch
 def test_publication_rejects_a_result_that_needs_an_unrequested_operand(calculation):
     manager, editor, _ = calculation
     graph = manager._operations.graph
-    node = manager._node_for_target(editor)
     prior = graph.current_revision(editor)
-    request = graph.tool_request(editor)
-    preview = dataclasses.replace(
-        node.tool_window._graph_preview(),
-        operations=(ConcatOperation(dim="run", input_count=2),),
-    )
     with pytest.raises(ValueError, match="operand"):
-        node._publish_calculation(preview, request)
+        graph.apply_tool(editor, ConcatOperation(dim="run", input_count=2))
     assert graph.current_revision(editor) == prior
 
 
@@ -549,68 +536,37 @@ def test_publication_rejects_a_result_that_needs_an_unrequested_operand(calculat
 def test_editor_keeps_last_result_on_rejected_publication(
     calculation, monkeypatch, qtbot
 ):
-    from qtpy import QtCore
-
-    from erlab.interactive._dntool import _denoise_coordinator
-
     manager, editor, results = calculation
     graph = manager._operations.graph
     tool = manager.get_childtool(editor)
     original = graph.entry(editor)
-    previous = tool._graph_preview()
     report = graph.tool_report(editor)
-    submitted = []
-    changed = []
-    tool.sigDataChanged.connect(lambda: changed.append(graph.current_revision(editor)))
+    accepted = graph.tool_steps(editor)
+    observed = []
+    tool.sigDataChanged.connect(lambda: observed.append(graph.current_revision(editor)))
+    rejected = []
 
-    def reject(*args, request, **kwargs):
-        submitted.append(request)
+    def reject(*args):
+        rejected.append(graph.pending_request(editor))
         raise ValueError("Rejected result")
 
-    monkeypatch.setattr(graph, "adopt_tool_preview", reject)
-    messages = []
-
-    def error(*args, **kwargs):
-        messages.append(args)
-
-    monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", error)
-    if isinstance(tool, Fit2DTool):
-        monkeypatch.setattr(tool, "_show_error", error)
-        tool.domain_min_line.setValue(-0.2)
-        assert tool._run_fit()
-        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
-        assert messages
-    elif isinstance(tool, GoldTool):
-        tool.params_roi.modify_roi(x0=-10, x1=10, y0=-0.204, y1=0.276)
-        tool.perform_edge_fit()
-        qtbot.wait_until(lambda: tool._fit_task is None, timeout=20000)
-        assert messages
-    elif isinstance(tool, DenoiseTool):
-        jobs = []
-        monkeypatch.setattr(_denoise_coordinator(), "start", jobs.append)
-        monkeypatch.setattr(tool, "_show_denoise_error", error)
-        tool.denoise()
-        (job,) = jobs
-        tool._finish_denoise(job, tool.result * 2, None)
-        assert messages
-    elif isinstance(tool, MeshTool):
-        tool.order_spin.setValue(2)
-        with pytest.raises(ValueError, match="Rejected result"):
-            tool.update()
+    monkeypatch.setattr(graph, "_stage_tool_result", reject)
+    failures = []
+    monkeypatch.setattr(graph, "_update_failed", failures.append)
+    if isinstance(tool, (Fit2DTool, GoldTool, DenoiseTool)):
+        graph.apply_tool(editor, *accepted)
+        qtbot.wait_until(lambda: graph.pending_request(editor) is None, timeout=20000)
+        assert len(failures) == 1
     else:
-        with QtCore.QSignalBlocker(tool.tab_widget):
-            tool.tab_widget.setCurrentIndex(1)
         with pytest.raises(ValueError, match="Rejected result"):
-            tool._update_result_now()
-    (request,) = submitted
+            graph.apply_tool(editor, *accepted)
+    (request,) = rejected
     assert not graph.request_current(request)
-    assert not changed
+    assert not observed
     assert graph.entry(editor) == original
+    assert graph.tool_steps(editor) == accepted
     if report is not None:
         xr.testing.assert_identical(graph.tool_report(editor), report)
-    current = tool._graph_preview()
-    assert current.operations == previous.operations
-    xr.testing.assert_identical(current.data, previous.data)
     for uid, expected in results.items():
         assert not graph.is_stale(uid)
         output = manager._node_for_target(uid).output_id
@@ -829,9 +785,6 @@ def test_reverted_refit_restores_the_accepted_scan(calculation, monkeypatch, tmp
 def test_late_editor_fit_cannot_abort_a_view_refresh(
     calculation, action, monkeypatch, qtbot
 ):
-    from erlab.interactive._fit1d import _FitWorker
-    from erlab.interactive.fermiedge import EdgeFitTask
-
     manager, editor, results = calculation
     tool = manager.get_childtool(editor)
     tool.refit_on_source_update_check.setChecked(True)
@@ -840,44 +793,43 @@ def test_late_editor_fit_cannot_abort_a_view_refresh(
 
     graph = manager._operations.graph
     view = next(iter(results))
-    gate = threading.Event()
-    worker_type = _FitWorker if isinstance(tool, Fit2DTool) else EdgeFitTask
-    fit = worker_type.run
-
-    def wait(worker):
-        gate.wait(15)
-        fit(worker)
-
     jobs = []
-    monkeypatch.setattr(worker_type, "run", wait)
     monkeypatch.setattr(manager._operations._pool, "start", jobs.append)
-    try:
-        if isinstance(tool, Fit2DTool):
-            if action == "repeat":
-                tool._run_fit_multiple(2)
-            elif action == "rows":
-                tool._set_current_index(0)
-                tool._run_fit_2d("up")
-            else:
-                assert tool._run_fit()
-            assert tool._fit_thread is not None
-            button = tool.fit_button
+    if isinstance(tool, Fit2DTool):
+        if action == "repeat":
+            tool._run_fit_multiple(2)
+        elif action == "rows":
+            tool._set_current_index(0)
+            tool._run_fit_2d("up")
         else:
-            tool.perform_edge_fit()
-            assert tool._fit_task is not None
-            button = tool.params_edge.widgets["go"]
-        source = manager._node_for_target(0)
-        source.slicer_area.replace_source_data(source.current_public_data() * 2)
-        manager._workspace_controller._drain_workspace_deferred_events()
-        graph.refresh(view)
-        assert not jobs
-    finally:
-        gate.set()
-    qtbot.wait_until(lambda: bool(jobs), timeout=15000)
-    assert graph.pending_request(editor) is not None
-    assert not button.isEnabled()
+            assert tool._run_fit()
+        button = tool.fit_button
+    else:
+        tool.perform_edge_fit()
+        button = tool.params_edge.widgets["go"]
+    first = graph.pending_request(editor)
+    assert first is not None
     (run,) = jobs
+    jobs.clear()
+    source = manager._node_for_target(0)
+    source.slicer_area.replace_source_data(source.current_public_data() * 2)
+    manager._workspace_controller._drain_workspace_deferred_events()
+    graph.refresh(view)
+    # The graph can release a cancelled calculation before the stale
+    # worker exits. Its late completion must leave the new request alone.
+    second = graph.pending_request(editor)
+    assert second is not None
+    assert second is not first
+    (refresh,) = jobs
     run()
+    from qtpy import QtCore
+
+    QtCore.QCoreApplication.sendPostedEvents(
+        manager._operations, QtCore.QEvent.Type.MetaCall
+    )
+    assert graph.pending_request(editor) is second
+    assert not button.isEnabled()
+    refresh()
     qtbot.wait_until(lambda: not graph.is_stale(view))
     if isinstance(tool, Fit2DTool):
         np.testing.assert_allclose(graph.data(graph.current_revision(view)), [2, -2, 2])
@@ -890,23 +842,23 @@ def test_late_editor_fit_cannot_abort_a_view_refresh(
 
 @pytest.mark.parametrize("calculation", [DenoiseTool], indirect=True)
 def test_denoising_started_in_editor_rejects_changed_operand(calculation, monkeypatch):
-    from erlab.interactive._dntool import _denoise_coordinator
-
     manager, editor, results = calculation
     graph = manager._operations.graph
     tool = manager.get_childtool(editor)
     jobs = []
-    monkeypatch.setattr(_denoise_coordinator(), "start", jobs.append)
+    monkeypatch.setattr(
+        graph, "_schedule_tool", lambda request, run: jobs.append((request, run))
+    )
     before = graph.entry(editor)
     accepted = tool.result.copy(deep=True)
     tool.angle_spin.setValue(10)
     tool.denoise()
-    (job,) = jobs
+    ((request, run),) = jobs
     source = manager._node_for_target(0)
     source.slicer_area.replace_source_data(tool.tool_data * 3)
     manager._workspace_controller._drain_workspace_deferred_events()
-    job.signals.finished.connect(tool._finish_denoise)
-    job.run()
+    run()
+    graph.finish_worker(request)
     assert graph.entry(editor) == before
     assert all(graph.is_stale(uid) for uid in (editor, *results))
     xr.testing.assert_identical(tool.result, accepted)
@@ -1015,11 +967,15 @@ def test_superseded_denoising_keeps_the_accepted_scan(
     elif action == "undo":
         tool.angle_spin.setValue(10)
         tool.denoise()
-        qtbot.wait_until(lambda: bool(changes))
+        assert len(jobs) == 2
+        request, run = jobs[-1]
+        run()
+        graph.finish_worker(request)
+        assert changes
         assert graph.current_revision(editor) != before[editor]
         assert changes == [graph.current_revision(editor)]
         manager._workspace_controller._drain_workspace_deferred_events()
-        assert len(jobs) == 1
+        assert len(jobs) == 2
     assert not tool._source_refresh_deferred
 
 
@@ -1033,6 +989,12 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
         manager._node_for_target(uid)._set_source_auto_update(auto)
 
     def check(selection):
+        current = manager.get_childtool(editor)
+        snapshot = current.figure_parameter_source_snapshot()
+        table = graph.data(graph.current_revision(editor)).isel(y=selection)
+        xr.testing.assert_allclose(
+            snapshot.dataset, erlab.analysis.fit.parameter_dataset(table)
+        )
         if auto:
             qtbot.wait_until(lambda: all(not graph.is_stale(k) for k in results))
         for uid, expected in results.items():
@@ -1044,9 +1006,12 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
 
     qtbot.wait_until(lambda: not tool._history_write_pending)
     execution = graph.tool_application(editor).execution
-    # Reusing fitted rows must keep the options used for the fit.
+    fitted = graph.current_revision(editor)
+    # The view range must not submit another fit or change the fitted table.
     with xr.set_options(keep_attrs=execution.as_dict()["keep_attrs"] is not True):
         tool.y_min_spin.setValue(1)
+    assert graph.pending_request(editor) is None
+    assert graph.current_revision(editor) == fitted
     assert graph.tool_application(editor).execution == execution
     check(slice(1, None))
     tool.undo()
@@ -1071,6 +1036,14 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
         path, replace=True, associate=True, mark_dirty=False, select=False
     )
     graph = manager._operations.graph
+    check(slice(None))
+    tool = manager.get_childtool(editor)
+    tool._flush_restore_work()
+    tool.y_min_spin.setValue(1)
+    assert graph.pending_request(editor) is None
+    assert graph.current_revision(editor) == fitted
+    check(slice(1, None))
+    tool.y_min_spin.setValue(0)
     check(slice(None))
     for uid, expected in results.items():
         _check_export(manager, monkeypatch, uid, expected)
@@ -1257,7 +1230,7 @@ def test_fit_owns_weighting_without_a_second_window(
             _check_export(manager, monkeypatch, output, result)
         else:
             assert restored._run_fit()
-            qtbot.wait_until(lambda: restored._fit_thread is None, timeout=10000)
+            qtbot.wait_until(lambda: not restored._fit_running(), timeout=10000)
             result = graph.data(graph.current_revision(editor))
             np.testing.assert_allclose(result, intercept + slope * x, rtol=1e-5)
 
@@ -1303,6 +1276,29 @@ def test_fit_owns_weighting_without_a_second_window(
         )
 
 
+def _standalone_result(tool):
+    """Read a standalone result before the Manager can change its contents."""
+    if isinstance(tool, Fit2DTool):
+        return tool._param_plot_dataarray("c1")
+    if isinstance(tool, Fit1DTool):
+        return tool._last_result_ds.modelfit_best_fit
+    if isinstance(tool, ResolutionTool):
+        return tool._result_ds.modelfit_best_fit
+    if isinstance(tool, GoldTool):
+        return erlab.analysis.gold.edge_model_data(tool.result)
+    if isinstance(tool, MeshTool):
+        return tool._corrected
+    return tool.result
+
+
+def _check_attached_result(manager, editor, tool, expected):
+    graph = manager._operations.graph
+    result = graph.data(graph.current_revision(editor))
+    if isinstance(tool, Fit2DTool):
+        result = result.sel(param="c1", statistic="value", drop=True)
+    xr.testing.assert_allclose(result, expected)
+
+
 @pytest.mark.parametrize(
     "cls",
     [cls for cls in _OUTPUTS if cls is not KspaceTool] + [Fit1DTool, ResolutionTool],
@@ -1316,11 +1312,11 @@ def test_cannot_bind_a_completed_run_to_a_reused_buffer(
         if cls in (Fit1DTool, ResolutionTool):
             tool, scan = _curve_tool(cls, gold, deferred=deferred)
             assert tool._run_fit() if cls is Fit1DTool else tool.do_fit()
-            qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+            qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
         else:
             tool, scan = _output_tool(cls, anglemap, gold, deferred=deferred)
             _calculate(tool, qtbot, monkeypatch)
-        assert tool._graph_preview() is not None
+        result = _standalone_result(tool).copy(deep=True)
         original = scan.copy(deep=True)
         scan.values[:] *= 5
         if deferred:
@@ -1339,9 +1335,7 @@ def test_cannot_bind_a_completed_run_to_a_reused_buffer(
         xr.testing.assert_identical(
             graph.read_operand(graph.tracked_inputs(editor)[0]), original
         )
-        xr.testing.assert_identical(
-            graph.data(graph.current_revision(editor)), tool._graph_preview().data
-        )
+        _check_attached_result(manager, editor, tool, result)
 
 
 def test_replacing_a_standalone_scan_owns_the_new_values(qtbot):
@@ -1401,15 +1395,34 @@ def test_register_after_the_standalone_worker_finishes(
                 )
                 if pending:
                     pending.pop()()
+        elif isinstance(tool, GoldTool):
+            qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
+        elif isinstance(tool, ResolutionTool):
+            qtbot.wait_until(lambda: not tool._fit_running(), timeout=20000)
         else:
-            qtbot.wait_until(lambda: tool._graph_preview() is not None, timeout=20000)
-        editor = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+            qtbot.wait_until(tool.open_btn.isEnabled, timeout=20000)
+        expected = _standalone_result(tool).copy(deep=True)
+        if isinstance(tool, Fit2DTool):
+            assert [row is not None for row in tool._result_ds_full] == [
+                True
+            ] * scan.sizes["y"]
+        with monkeypatch.context() as no_repeat:
+            from erlab._provenance import _fit
+
+            no_repeat.setattr(
+                _fit,
+                "fit_curve",
+                lambda *a, **kw: pytest.fail("Repeated an accepted fit"),
+            )
+            editor = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
         graph = manager._operations.graph
-        result = graph.data(graph.current_revision(editor))
-        xr.testing.assert_identical(result, tool._graph_preview().data)
+        _check_attached_result(manager, editor, tool, expected)
+        assert graph.has_recorded_derivation(editor)
         if isinstance(tool, Fit2DTool):
             assert all(row is not None for row in tool._result_ds_full)
-            assert graph.has_recorded_derivation(editor)
+        operation = graph.tool_application(editor).operation
+        replay = operation.apply(scan)
+        xr.testing.assert_allclose(replay, graph.data(graph.current_revision(editor)))
 
 
 def test_external_derivative_cannot_claim_a_builtin_recipe(
@@ -1568,31 +1581,51 @@ def test_restore_selection_uses_managed_extension(
         coords={"alpha": np.arange(5.0), "eV": np.arange(6.0)},
         name="scan",
     )
-    routine = ExtensionRoutineOperation(
-        script_name="normalize.py",
-        source_hash="d" * 64,
-        routine_id="normalize",
-        routine_name="Normalize",
-        parameters={},
-    )
     from erlab._provenance._settings import ExecutionSettings
-
-    applied = routine.model_copy(
-        update={"execution_options": ExecutionSettings.capture().as_dict()}
+    from erlab.interactive.imagetool.manager._extensions._execution import (
+        _validate_script_snapshot,
     )
-    runs = []
 
-    def normalize(operation, data):
-        runs.append(operation)
-        return data / 2
+    script = tmp_path / "normalize.py"
+    script.write_text(
+        """import xarray as xr
+from erlab.extensions import routine
 
+@routine(name="Normalize")
+def normalize(data: xr.DataArray) -> xr.DataArray:
+    return data / 2
+"""
+    )
     with manager_context() as manager:
-        monkeypatch.setattr(manager._extensions.execution, "run_operation", normalize)
-        monkeypatch.setattr(
-            manager._extensions,
-            "notify_unavailable_workspace_requirements",
-            lambda: None,
+        catalog = manager._extensions.catalog
+        records, digest = catalog.store.register_script(script)
+        _validate_script_snapshot(
+            catalog.store,
+            catalog.store.resolve_script(script.name, digest),
+            expected_record_generation=records.extensions[
+                script.name
+            ].record_generation,
+            settings=ExecutionSettings.capture(),
         )
+        catalog.refresh()
+        routine = ExtensionRoutineOperation(
+            script_name=script.name,
+            source_hash=digest,
+            routine_id="normalize",
+            routine_name="Normalize",
+            parameters={},
+        )
+        applied = routine.model_copy(
+            update={"execution_options": ExecutionSettings.capture().as_dict()}
+        )
+        runs = []
+        run_operation = manager._extensions.execution.run_operation
+
+        def normalize(operation, data):
+            runs.append(operation)
+            return run_operation(operation, data)
+
+        monkeypatch.setattr(manager._extensions.execution, "run_operation", normalize)
         monkeypatch.setattr(
             ExtensionRoutineOperation,
             "apply",
@@ -1688,7 +1721,10 @@ def test_only_graph_restores_accepted_settings(calculation, tmp_path, visible):
     controller = manager._workspace_controller
     tool = manager.get_childtool(editor)
     tool.setVisible(visible)
-    accepted = tool._graph_preview()
+    graph = manager._operations.graph
+    accepted = graph.tool_application(editor)
+    previous = graph.data(graph.current_revision(editor))
+    steps = graph.tool_steps(editor)
     path = tmp_path / "settings.itws"
     controller.saving._save_workspace_document(path)
     with WorkspaceStore(path) as store:
@@ -1706,13 +1742,13 @@ def test_only_graph_restores_accepted_settings(calculation, tmp_path, visible):
     )
     restored = manager.get_childtool(editor)
     restored._flush_restore_work()
-    preview = restored._graph_preview()
-    assert preview.operations == accepted.operations
-    assert preview.settings == accepted.settings
-    xr.testing.assert_identical(preview.data, accepted.data)
+    graph = manager._operations.graph
+    assert graph.tool_steps(editor) == steps
+    assert graph.tool_application(editor).execution == accepted.execution
+    xr.testing.assert_identical(restored._recorded_preview_data(), previous)
     if isinstance(restored, DenoiseTool):
         assert restored.angle_spin.value() == 12
-        assert preview.operations[-1].resize == (8, 10)
+        assert graph.tool_steps(editor)[-1].resize == (8, 10)
 
 
 @pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
@@ -1837,7 +1873,7 @@ def test_new_input_without_a_result_survives_reopen(calculation, qtbot, tmp_path
         qtbot.wait_until(lambda: tool.result is not None, timeout=20000)
     else:
         assert tool._run_fit()
-        qtbot.wait_until(lambda: tool._fit_thread is None)
+        qtbot.wait_until(lambda: not tool._fit_running())
     graph = manager._operations.graph
     assert len(graph.tool_result_revisions(editor)) == (
         2 if isinstance(tool, MeshTool) else 1
@@ -1958,7 +1994,7 @@ def test_recover_fit_and_keep_its_report(calculation, tmp_path, qtbot, missing):
         tool._set_current_index(1)
         tool.domain_min_line.setValue(-0.5)
         assert tool._run_fit()
-        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
     controller.saving._save_workspace_document(path)
     path = shutil.copyfile(path, tmp_path / "damaged.itws")
     last = _current_workspace_payload_path(path, f"0/childtools/{editor}")
@@ -2389,33 +2425,9 @@ def test_custom_fit_never_changes_other_calculations(
     directory = str(tmp_path)
     manager_pid = os.getpid()
 
-    def line(x, slope=1.0, offset=0.0):
-        import os
-        import threading
-        import time
-        from pathlib import Path
+    from tests.interactive.imagetool.manager.provenance._headless import blocking_line
 
-        import xarray as xr
-
-        # Synchronize across interpreters. Only the first model evaluation in
-        # the background job needs to overlap the unrelated calculation.
-        root = Path(directory)
-        with (root / "evaluations").open("a") as log:
-            print(os.getpid(), file=log)
-        if (root / "armed").exists() and (
-            os.getpid() != manager_pid
-            or threading.current_thread() is not threading.main_thread()
-        ):
-            (root / "armed").unlink()
-            with xr.set_options(arithmetic_join="outer"):
-                (root / "started").touch()
-                deadline = time.monotonic() + 10
-                while not (root / "release").exists():
-                    if time.monotonic() > deadline:
-                        raise TimeoutError
-                    time.sleep(0.01)
-        return x * slope + offset
-
+    line = blocking_line(directory, manager_pid)
     with manager_context() as manager, xr.set_options(arithmetic_join="inner"):
         x = np.linspace(-1, 1, 31)
         scan = xr.DataArray(2 + x + 0.01 * x**2, coords={"x": x}, name="scan")
@@ -2430,7 +2442,7 @@ def test_custom_fit_never_changes_other_calculations(
         tool.refit_on_source_update_check.setChecked(True)
         if reopened:
             assert tool._run_fit()
-            qtbot.wait_until(lambda: tool._fit_thread is None, timeout=15000)
+            qtbot.wait_until(lambda: not tool._fit_running(), timeout=15000)
             saved = tmp_path / "fit.itws"
             workspace = manager._workspace_controller
             workspace.saving._save_workspace_document(saved)
@@ -2471,14 +2483,7 @@ def test_custom_fit_never_changes_other_calculations(
             )
         finally:
             (tmp_path / "release").touch()
-        qtbot.wait_until(
-            lambda: (
-                graph.pending_request(editor) is None
-                if reopened
-                else tool._fit_thread is None
-            ),
-            timeout=15000,
-        )
+        qtbot.wait_until(lambda: graph.pending_request(editor) is None, timeout=15000)
         assert graph.tool_report(editor) is not None
         assert not graph.is_stale(editor)
         xr.testing.assert_identical(
@@ -2512,7 +2517,7 @@ def test_refit_checks_expression_approval_before_reading_and_publishing(
         editor = add_source_childtool(manager, tool, 0, show=False)
         tool.refit_on_source_update_check.setChecked(True)
         assert tool._run_fit()
-        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
         jobs = []
         graph = _native_copy(
             manager._operations.graph,
@@ -2542,7 +2547,7 @@ def test_refit_checks_expression_approval_before_reading_and_publishing(
         xr.testing.assert_identical(graph.tool_report(editor), report)
         assert graph.is_stale(editor)
 
-        # The worker must use the exact bytes inspected during approval.
+        # The operation contains the constraint. A refit must not read the old report.
         (name,) = report.data_vars
         blob = report[name]
         reads = []
@@ -2554,7 +2559,7 @@ def test_refit_checks_expression_approval_before_reading_and_publishing(
         request, run = jobs.pop()
         run()
         graph.finish_worker(request)
-        assert len(reads) == 1
+        assert not reads
         x = scan.x.values + 2
         expected = (3 * scan.values @ x) / (x @ x)
         np.testing.assert_allclose(
@@ -2577,7 +2582,7 @@ def test_sparse_refit_preserves_gaps_ranges_and_constraints(
                 tool.domain_min_line.setValue(0)
                 tool._params["c1"].set(value=1.0, max=1.5)
             assert tool._run_fit()
-            qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+            qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
         tool.refit_on_source_update_check.setChecked(True)
         tool._set_current_index(1)
         key = tool._parameter_output_id(tool.Output.PARAMETER_VALUES, "c1")
@@ -3746,6 +3751,34 @@ def test_reload_defers_source_until_fit_acceptance(
         xr.testing.assert_identical(manager.get_childtool(editor).tool_data, expected)
 
 
+@contextlib.contextmanager
+def _pause_fit(monkeypatch, after):
+    """Block after a real optimizer call, while its result is still private."""
+    from erlab._provenance import _fit
+
+    reached = threading.Event()
+    resume = threading.Event()
+    fit = _fit.fit_curve
+    count = 0
+
+    def run(*args, **kwargs):
+        nonlocal count
+        result = fit(*args, **kwargs)
+        count += 1
+        if count == after:
+            reached.set()
+            if not resume.wait(30):
+                raise TimeoutError("The test did not release the fit")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_fit, "fit_curve", run)
+        try:
+            yield reached.is_set, resume.set
+        finally:
+            resume.set()
+
+
 @pytest.mark.parametrize(
     "finish",
     ["complete", "cancel", "failure", "superseded", "report_error", "settings"],
@@ -3779,53 +3812,52 @@ def test_save_during_sequence_uses_one_completed_fit(
         tool.sigFitFinished.connect(
             lambda _: finished.append(graph.current_revision(editor))
         )
-        pending = []
-        defer = tool._defer_next_fit_step
+        from erlab._provenance import _fit
+        from erlab.analysis.fit import _serialization
 
-        def pause_after_seven(callback):
-            if tool._fit_2d_last_completed_idx == 6:
-                pending.append(callback)
-            else:
-                defer(callback)
-
-        monkeypatch.setattr(tool, "_defer_next_fit_step", pause_after_seven)
-        tool._run_fit_2d("up")
-        qtbot.wait_until(lambda: bool(pending), timeout=10000)
-        assert not finished
-        assert graph.current_revision(editor) == accepted
         controller = manager._workspace_controller
         path = tmp_path / "during-fit.itws"
-        controller.saving._save_workspace_document(path)
         errors = []
-        monkeypatch.setattr(tool, "_show_error", lambda *a, **kw: errors.append(a))
+        monkeypatch.setattr(graph, "_update_failed", errors.append)
         source_area = manager._node_for_target(source).slicer_area
 
-        def fail(*args):
+        def fail(*args, **kwargs):
             raise ValueError("Fit interrupted")
 
-        if finish == "cancel":
-            tool.cancel_fit_button.click()
-        elif finish == "superseded":
-            source_area.apply_filter_operation(
-                BoxcarFilterOperation(size={"x": 3}), emit_edited=True
-            )
-            controller._drain_workspace_deferred_events()
-            assert graph.is_stale(editor)
-        elif finish == "failure":
-            monkeypatch.setattr(tool, "_fit_data", fail)
-        elif finish == "report_error":
-            monkeypatch.setattr(tool, "_cache_fit_result_payload", fail)
-        # A change to xarray options between rows supersedes the whole batch.
-        options = (
-            {"keep_attrs": xr.get_options()["keep_attrs"] is not True}
-            if finish == "settings"
-            else {}
-        )
-        with xr.set_options(**options):
-            pending.pop()()
-            qtbot.wait_until(lambda: not tool._fit_2d_sequence_active(), timeout=10000)
-
-        assert bool(errors) == (finish in {"failure", "report_error"})
+        with _pause_fit(monkeypatch, 7) as (paused, resume):
+            tool._run_fit_2d("up")
+            qtbot.wait_until(paused, timeout=15000)
+            assert not finished
+            assert graph.current_revision(editor) == accepted
+            controller.saving._save_workspace_document(path)
+            if finish == "cancel":
+                tool.cancel_fit_button.click()
+            elif finish == "superseded":
+                source_area.apply_filter_operation(
+                    BoxcarFilterOperation(size={"x": 3}), emit_edited=True
+                )
+                controller._drain_workspace_deferred_events()
+                assert graph.is_stale(editor)
+            with monkeypatch.context() as patch:
+                if finish == "failure":
+                    patch.setattr(_fit, "fit_curve", fail)
+                elif finish == "report_error":
+                    patch.setattr(_serialization, "serialize_dataset", fail)
+                options = (
+                    {"keep_attrs": xr.get_options()["keep_attrs"] is not True}
+                    if finish == "settings"
+                    else {}
+                )
+                with xr.set_options(**options):
+                    resume()
+                    qtbot.wait_until(
+                        lambda: graph.pending_request(editor) is None, timeout=15000
+                    )
+                    qtbot.wait_until(
+                        lambda: manager._operations._pool.activeThreadCount() == 0,
+                        timeout=15000,
+                    )
+        assert bool(errors) == (finish in {"failure", "report_error", "settings"})
         assert finished == (
             [graph.current_revision(editor)] if finish == "complete" else []
         )
@@ -3876,7 +3908,10 @@ def test_unapplied_model_keeps_the_fitted_rows(calculation, monkeypatch, tmp_pat
     output = next(iter(outputs))
     accepted = graph.current_revision(editor)
     previous = graph.data(graph.current_revision(output))
-    assert graph.tool_application(editor).operation.model_kwargs["degree"] == 1
+    assert all(
+        row.model_kwargs["degree"] == 1
+        for row in graph.tool_application(editor).operation.rows
+    )
     tool.poly_degree_spin.setValue(2)
     assert graph.current_revision(editor) == accepted
     assert not graph.is_stale(output)
@@ -3892,7 +3927,10 @@ def test_unapplied_model_keeps_the_fitted_rows(calculation, monkeypatch, tmp_pat
     restored._flush_restore_work()
     assert restored.poly_degree_spin.value() == 2
     current = manager._operations.graph
-    assert current.tool_application(editor).operation.model_kwargs["degree"] == 1
+    assert all(
+        row.model_kwargs["degree"] == 1
+        for row in current.tool_application(editor).operation.rows
+    )
     expected = previous.isel(y=slice(1, None))
     xr.testing.assert_allclose(current.data(current.current_revision(output)), expected)
     _check_export(manager, monkeypatch, output, expected)
@@ -4220,7 +4258,7 @@ def test_refit_ignores_unsubmitted_controls(calculation, qtbot, tmp_path):
     if isinstance(tool, GoldTool):
         assert current.operation.angle_range == accepted.angle_range
     else:
-        assert current.operation.model_kwargs == accepted.model_kwargs
+        assert current.operation == accepted
     assert manager._node_for_target(editor).tool_window is None
 
     # A window opened during the next worker must observe the same reservation.
@@ -4626,7 +4664,7 @@ def test_managed_result_is_a_view(calculation):
         applied = tool.tool_status.applied
         applied.resize = (16, 20)
         assert tool.tool_status.applied.resize == (8, 10)
-        assert tool._graph_preview().operations[-1].resize == (8, 10)
+        assert manager._operations.graph.tool_steps(editor)[-1].resize == (8, 10)
 
 
 @pytest.mark.parametrize("spline", [False, True])
@@ -4663,7 +4701,7 @@ def test_supplied_edge_positions_do_not_claim_a_fit(
 
 
 @pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
-def test_gold_model_access_cannot_change_the_accepted_fit(calculation):
+def test_gold_model_access_cannot_change_the_accepted_fit(calculation, qtbot):
     manager, editor, _ = calculation
     tool = manager.get_childtool(editor)
     polynomial = tool.result
@@ -4673,12 +4711,13 @@ def test_gold_model_access_cannot_change_the_accepted_fit(calculation):
 
     tool.params_tab.setCurrentIndex(1)
     graph = manager._operations.graph
+    qtbot.wait_until(lambda: graph.pending_request(editor) is None, timeout=15000)
     model = graph.data(graph.current_revision(editor))
     expected_edge = tool.edge.copy(deep=True)
     spline = tool.edge_func
     spline.c[:] += 1
     tool.result.c[:] += 2
-    xr.testing.assert_identical(tool._graph_preview().data, model)
+    xr.testing.assert_identical(tool._recorded_preview_data(), model)
     xr.testing.assert_identical(tool.edge, expected_edge)
     np.testing.assert_allclose(tool.result(tool.data.alpha.values), expected_edge)
 
@@ -4691,22 +4730,25 @@ def test_gold_submission_freezes_both_fit_stages(calculation, monkeypatch):
     tool = manager.get_childtool(editor)
     graph = manager._operations.graph
     submitted = []
-    monkeypatch.setattr(tool._threadpool, "start", submitted.append)
+    monkeypatch.setattr(
+        graph, "_schedule_tool", lambda request, run: submitted.append((request, run))
+    )
     tool.perform_edge_fit()
-    (task,) = submitted
+    ((request, run),) = submitted
     degree = tool.params_poly.widgets["Degree"]
     assert degree.value() == 2
     with QtCore.QSignalBlocker(degree):
         degree.setValue(3)
-    task.run()
-    assert tool._fit_task is None
+    run()
+    graph.finish_worker(request)
+    assert graph.pending_request(editor) is None
     assert degree.value() == 3
     assert graph.tool_application(editor).operation.degree == 2
     assert tool.result.sizes["param"] == 3
 
 
 @pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
-def test_only_the_requested_worker_can_replace_the_edge_fit(calculation):
+def test_only_the_requested_worker_can_replace_the_edge_fit(calculation, qtbot):
     manager, editor, _ = calculation
     tool = manager.get_childtool(editor)
     graph = manager._operations.graph
@@ -4730,6 +4772,7 @@ def test_only_the_requested_worker_can_replace_the_edge_fit(calculation):
     execution = graph.tool_application(editor).execution
     with xr.set_options(keep_attrs=execution.as_dict()["keep_attrs"] is not True):
         tool.params_poly.widgets["Degree"].setValue(3)
+    qtbot.wait_until(lambda: graph.pending_request(editor) is None, timeout=15000)
     assert graph.current_revision(editor) != accepted
     assert graph.tool_application(editor).execution == execution
 
@@ -4913,7 +4956,7 @@ def _reject_input_change(manager, editor, monkeypatch):
         tool.refit_on_source_update_check.setChecked(False)
     source = manager._node_for_target(0)
     data = tool.tool_data.copy(deep=True)
-    previous = tool._graph_preview()
+    previous = tool._recorded_preview_data()
     entry = graph.entry(editor)
     report = graph.tool_report(editor)
     source.slicer_area.replace_source_data(source.current_public_data() * 2)
@@ -4936,7 +4979,7 @@ def _reject_input_change(manager, editor, monkeypatch):
     assert graph.is_stale(editor)
     xr.testing.assert_identical(tool.tool_data, data)
     if previous is not None:
-        xr.testing.assert_identical(tool._graph_preview().data, previous.data)
+        xr.testing.assert_identical(tool._recorded_preview_data(), previous)
     if report is not None:
         xr.testing.assert_identical(tool._calculation_report(), report)
 
@@ -4968,7 +5011,7 @@ def test_rejected_input_keeps_curve_without_refit(
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         editor = add_source_childtool(manager, tool, 0, show=False)
         assert tool._run_fit() if cls is Fit1DTool else tool.do_fit()
-        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
         _reject_input_change(manager, editor, monkeypatch)
 
 
@@ -4983,29 +5026,32 @@ def test_rejected_fit_keeps_accepted_curve(
         graph = manager._operations.graph
         start = tool._run_fit if cls is Fit1DTool else tool.do_fit
         assert start()
-        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
-        expected = tool._graph_preview()
+        qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
+        expected = tool._recorded_preview_data()
         report = graph.tool_report(editor)
         before = graph.entry(editor)
         submitted = []
 
-        def reject(*args, request, **kwargs):
-            submitted.append(request)
+        def reject(*args):
+            submitted.append(graph.pending_request(editor))
             raise ValueError("Rejected curve")
 
-        monkeypatch.setattr(graph, "adopt_tool_preview", reject)
+        monkeypatch.setattr(graph, "_stage_tool_result", reject)
+        failures = []
+        monkeypatch.setattr(graph, "_update_failed", failures.append)
         if cls is Fit1DTool:
             monkeypatch.setattr(tool, "_show_error", lambda *a, **kw: None)
             tool.domain_min_line.setValue(-0.2)
         else:
             tool.res_spin.setValue(0.03)
         assert start()
-        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
         (request,) = submitted
         assert not graph.request_current(request)
         assert graph.entry(editor) == before
         xr.testing.assert_identical(graph.tool_report(editor), report)
-        xr.testing.assert_identical(tool._graph_preview().data, expected.data)
+        assert len(failures) == 1
+        xr.testing.assert_identical(tool._recorded_preview_data(), expected)
         xr.testing.assert_identical(tool._calculation_report(), report)
 
 
@@ -5024,7 +5070,7 @@ def test_accept_fit_without_image_output(
             tool.update_inputs({"data": scan * 2})
         tool.refit_on_source_update_check.setChecked(True)
         assert tool._run_fit() if cls is Fit1DTool else tool.do_fit()
-        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
 
         def curve(window):
             ds = window._last_result_ds if cls is Fit1DTool else window._result_ds
@@ -5127,37 +5173,45 @@ def test_repeated_fit_publishes_one_result(
         )
         editor = add_source_childtool(manager, tool, 0, show=False)
         assert tool._run_fit()
-        qtbot.wait_until(lambda: tool._fit_thread is None, timeout=10000)
+        qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
         graph = manager._operations.graph
         old = graph.current_revision(editor)
         report = graph.tool_report(editor)
         assert report is not None
         original = tool._last_result_ds
-        pending = []
         publications = []
         tool.sigFitFinished.connect(
             lambda _: publications.append(graph.current_revision(editor))
         )
         tool.domain_min_line.setValue(-0.2)
-        monkeypatch.setattr(tool, "_defer_next_fit_step", pending.append)
-        tool._run_fit_multiple(2)
-        qtbot.wait_until(lambda: bool(pending), timeout=10000)
-        assert publications == []
-        assert graph.current_revision(editor) == old
-        xr.testing.assert_identical(graph.tool_report(editor), report)
+        controls = tool.centralWidget()
         path = tmp_path / "between.itws"
         controller = manager._workspace_controller
-        controller.saving._save_workspace_document(path)
-        if finish == "cancel":
-            tool.cancel_fit_button.click()
-        elif finish == "supersede":
-            source = manager._node_for_target(0)
-            source.slicer_area.replace_source_data(source.current_public_data() * 2)
-            controller._drain_workspace_deferred_events()
-        pending.pop()()
-        qtbot.wait_until(lambda: not tool._fit_multi_sequence_active(), timeout=10000)
+        with _pause_fit(monkeypatch, 1) as (paused, resume):
+            tool._run_fit_multiple(2)
+            qtbot.wait_until(paused, timeout=15000)
+            assert publications == []
+            assert graph.current_revision(editor) == old
+            xr.testing.assert_identical(graph.tool_report(editor), report)
+            controller.saving._save_workspace_document(path)
+            if finish == "cancel":
+                tool.cancel_fit_button.click()
+            elif finish == "supersede":
+                source = manager._node_for_target(0)
+                source.slicer_area.replace_source_data(source.current_public_data() * 2)
+                controller._drain_workspace_deferred_events()
+            resume()
+            qtbot.wait_until(
+                lambda: graph.pending_request(editor) is None, timeout=15000
+            )
+            qtbot.wait_until(
+                lambda: manager._operations._pool.activeThreadCount() == 0,
+                timeout=15000,
+            )
+        assert tool.centralWidget() is controls
         if finish == "complete":
             assert publications == [graph.current_revision(editor)]
+            assert tool._params["c1"].value == pytest.approx(1.08)
             assert publications[0] != old
             assert tool._last_result_ds.modelfit_coefficients.sel(
                 param="c1"
@@ -5175,3 +5229,661 @@ def test_repeated_fit_publishes_one_result(
             restored._last_result_ds.modelfit_coefficients,
             original.modelfit_coefficients,
         )
+
+
+@pytest.mark.parametrize("cls", [*_OUTPUTS, Fit1DTool, ResolutionTool])
+def test_editor_computes_its_recorded_result(
+    manager_context, qtbot, monkeypatch, anglemap, gold, cls
+):
+    from erlab._provenance._calculation import Calculation
+
+    with manager_context() as manager:
+        if cls in (Fit1DTool, ResolutionTool):
+            tool, data = _curve_tool(cls, gold)
+        else:
+            tool, data = _output_tool(cls, anglemap, gold)
+        source = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        results = []
+        run = Calculation.run
+
+        def compute(work, *args, **kwargs):
+            result = run(work, *args, **kwargs)
+            results.append((work.operations, result))
+            return result
+
+        monkeypatch.setattr(Calculation, "run", compute)
+        editor = add_source_childtool(manager, tool, source, show=False)
+        if cls is DerivativeTool:
+            tool.tab_widget.setCurrentIndex(1)
+        elif cls in (Fit1DTool, ResolutionTool):
+            assert tool._run_fit() if cls is Fit1DTool else tool.do_fit()
+            qtbot.wait_until(lambda: not tool._fit_running(), timeout=15_000)
+        else:
+            _calculate(tool, qtbot, monkeypatch)
+        graph = manager._operations.graph
+        assert results
+        steps, accepted = results[-1]
+        assert graph.tool_application(editor).operation == steps[-1]
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(editor)), accepted.data
+        )
+        if accepted.report is not None:
+            xr.testing.assert_identical(graph.tool_report(editor), accepted.report)
+
+
+def _derivative(manager):
+    tool, scan = _output_tool(DerivativeTool, None, None)
+    idx = manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+    editor = add_source_childtool(manager, tool, idx, show=False)
+    manager._node_for_target(editor)._set_source_auto_update(False)
+    return tool, scan, editor, manager._node_for_target(idx)
+
+
+def _value(graph, uid):
+    return graph.data(graph.current_revision(uid))
+
+
+def _reopen(manager, path):
+    assert manager._workspace_controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    return manager._operations.graph
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_save_from_preview(qtbot, manager_context, monkeypatch, tmp_path, existing):
+    with manager_context() as manager:
+        tool, _, uid, _ = _derivative(manager)
+        controller = manager._workspace_controller
+        graph = manager._operations.graph
+        path = tmp_path / "image.itws"
+        monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **kw: path)
+        if existing:
+            assert _request_workspace_save_as_and_wait(qtbot, manager, native=False)
+            _wait_for_workspace_cleanup(qtbot, controller)
+        finished, seen = [], []
+
+        def save():
+            if not seen:
+                seen.append(
+                    (
+                        graph.tool_application(uid).operation.method,
+                        _value(graph, uid).copy(deep=True),
+                    )
+                )
+                controller.save(native=False, on_finished=finished.append)
+
+        tool.images[1].sigImageChanged.connect(save)
+        tool.tab_widget.setCurrentIndex(1)
+        qtbot.wait_until(lambda: bool(finished))
+        assert finished == [True]
+        _wait_for_workspace_cleanup(qtbot, controller)
+        assert not manager._workspace_state.dirty_events
+        expected = tool.result.copy(deep=True)
+        graph = _reopen(manager, path)
+        restored = manager.get_childtool(uid)
+        restored.show()
+        restored._flush_restore_work()
+        assert graph.tool_application(uid).operation.method == "scaled_laplace"
+        xr.testing.assert_allclose(_value(graph, uid), expected)
+        xr.testing.assert_allclose(restored.result, expected)
+        assert seen[0][0] == "scaled_laplace"
+        xr.testing.assert_allclose(seen[0][1], expected)
+
+
+def test_edit_from_child_during_draw(manager_context, qtbot, tmp_path, monkeypatch):
+    with manager_context() as manager:
+        tool, _, uid, _ = _derivative(manager)
+        graph = manager._operations.graph
+        controller = manager._workspace_controller
+        path = tmp_path / "nested.itws"
+        monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **kw: path)
+        assert _request_workspace_save_as_and_wait(qtbot, manager, native=False)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        events, finished = [], []
+
+        def edit_again():
+            if not events:
+                events.append(graph.current_revision(uid))
+                tool.tab_widget.setCurrentIndex(2)
+                controller.save(native=False, on_finished=finished.append)
+
+        tool.images[0].sigImageChanged.connect(edit_again)
+        tool.tab_widget.setCurrentIndex(1)
+        assert events
+        qtbot.wait_until(lambda: graph.current_revision(uid) != events[0], timeout=2000)
+        expected = _value(graph, uid)
+        assert tool.tab_widget.currentIndex() == 2
+        before = tool.result.copy(deep=True)
+        qtbot.wait_until(lambda: bool(finished))
+        assert finished == [True]
+        _wait_for_workspace_cleanup(qtbot, controller)
+        assert not manager._workspace_state.dirty_events
+        graph = _reopen(manager, path)
+        restored = manager.get_childtool(uid)
+        restored.show()
+        restored._flush_restore_work()
+        xr.testing.assert_allclose(_value(graph, uid), expected)
+        xr.testing.assert_allclose(restored.result, expected)
+        xr.testing.assert_allclose(before, expected)
+
+
+def test_stale_apply_and_follow(manager_context, monkeypatch, tmp_path):
+    with manager_context() as manager:
+        tool, scan, uid, source = _derivative(manager)
+        graph = manager._operations.graph
+        accepted = graph.tracked_inputs(uid)[0].revision_id
+        expected_input = tool._processed_data.copy(deep=True)
+        source.slicer_area.replace_source_data(2 * scan, emit_edited=True)
+        assert graph.is_stale(uid)
+        tool.tab_widget.setCurrentIndex(1)
+        expected = erlab.analysis.image.scaled_laplace(
+            expected_input, factor=tool.lapl_factor_spin.value()
+        )
+        assert graph.is_stale(uid)
+        assert graph.tracked_inputs(uid)[0].revision_id == accepted
+        xr.testing.assert_allclose(_value(graph, uid), expected)
+        xr.testing.assert_allclose(tool.result, expected)
+        path = tmp_path / "stale.itws"
+        manager._workspace_controller.saving._save_workspace_document(path)
+        graph = _reopen(manager, path)
+        assert graph.is_stale(uid)
+        assert manager._node_for_target(uid).tool_window is None
+        xr.testing.assert_allclose(_value(graph, uid), expected)
+        graph.refresh(uid)
+        xr.testing.assert_allclose(_value(graph, uid), 2 * expected)
+        assert not graph.is_stale(uid)
+
+
+def _attach_fit(manager, tmp_path):
+    index, scan, path = _open_fit_scan(manager, tmp_path)
+    tool = erlab.interactive.ftool(
+        scan, model=erlab.analysis.fit.models.PolynomialModel(degree=1), execute=False
+    )
+    editor = add_source_childtool(manager, tool, index, show=False)
+    tool.refit_on_source_update_check.setChecked(True)
+    return tool, editor, scan, path, manager._node_for_target(index).uid
+
+
+def _fit_row(tool, graph, editor, index, qtbot):
+    tool._set_current_index(index)
+    if index == 2:
+        tool.domain_min_line.setValue(0)
+        tool._params["c1"].set(value=1.0, max=1.5)
+    previous = graph.current_revision(editor)
+    assert tool._run_fit()
+    qtbot.wait_until(lambda: graph.current_revision(editor) != previous, timeout=15000)
+
+
+@pytest.mark.parametrize("end", ["complete", "cancel", "supersede", "reject"])
+def test_pending_fit_is_private(manager_context, qtbot, tmp_path, monkeypatch, end):
+    from erlab._provenance._graph import _Publication
+
+    with manager_context() as manager:
+        tool, uid, scan, _, src = _attach_fit(manager, tmp_path)
+        graph = manager._operations.graph
+        _fit_row(tool, graph, uid, 0, qtbot)
+        held, failures, commits = [], [], []
+        original = _Publication.commit
+
+        def count(changes, *args, **kwargs):
+            if uid in changes.entries:
+                commits.append(changes.entries[uid].revision_id)
+            return original(changes, *args, **kwargs)
+
+        monkeypatch.setattr(_Publication, "commit", count)
+        monkeypatch.setattr(
+            graph, "_schedule_tool", lambda request, run: held.append((request, run))
+        )
+        monkeypatch.setattr(graph, "_update_failed", failures.append)
+        old = graph.current_revision(uid)
+        report = graph.tool_report(uid)
+        tool._set_current_index(2)
+        assert tool._run_fit()
+        ((request, run),) = held
+        assert graph.current_revision(uid) == old
+        run()
+        path = tmp_path / "during.itws"
+        manager._workspace_controller.saving._save_workspace_document(path)
+        if end == "cancel":
+            graph.abort_tool(request)
+        elif end == "supersede":
+            manager._node_for_target(src).slicer_area.replace_source_data(scan * 3)
+        elif end == "reject":
+
+            def fail(*a, **kw):
+                raise ValueError("injected preparation failure")
+
+            monkeypatch.setattr(manager._operations, "_install_row", fail)
+        graph.finish_worker(request)
+        graph.finish_worker(request)
+        assert len(commits) == int(end == "complete")
+        assert (graph.current_revision(uid) != old) == (end == "complete")
+        if end != "complete":
+            xr.testing.assert_identical(graph.tool_report(uid), report)
+            assert tool._result_ds_full[2] is None
+        if end == "reject":
+            assert len(failures) == 1
+        graph = _reopen(manager, path)
+        xr.testing.assert_identical(graph.tool_report(uid), report)
+        assert graph.current_revision(uid) == old
+
+
+def test_sparse_work_only_for_changed_rows(
+    manager_context, qtbot, monkeypatch, tmp_path
+):
+    from erlab._provenance import _fit
+
+    with manager_context() as manager:
+        tool, editor, scan, _, source = _attach_fit(manager, tmp_path)
+        graph = manager._operations.graph
+        rows = []
+        original = _fit.fit_curve
+
+        def count(data, *args, **kwargs):
+            rows.append(int(data.y))
+            return original(data, *args, **kwargs)
+
+        monkeypatch.setattr(_fit, "fit_curve", count)
+        _fit_row(tool, graph, editor, 0, qtbot)
+        _fit_row(tool, graph, editor, 2, qtbot)
+        assert rows == [1, 3]
+        accepted = graph.current_revision(editor)
+        tool.y_min_spin.setValue(1)
+        assert graph.pending_request(editor) is None
+        assert rows == [1, 3]
+        assert graph.current_revision(editor) == accepted
+        assert _value(graph, editor).sizes["y"] == scan.sizes["y"]
+        manager._node_for_target(source).slicer_area.replace_source_data(
+            scan * 2, emit_edited=True
+        )
+        graph.refresh(editor)
+        qtbot.wait_until(lambda: graph.pending_request(editor) is None)
+        assert rows == [1, 3, 1, 3]
+        np.testing.assert_allclose(
+            erlab.analysis.fit.select_parameter(_value(graph, editor), "c1"),
+            [2.0, np.nan, 1.5],
+            rtol=1e-5,
+        )
+
+
+def test_worker_cannot_complete_twice(manager_context, tmp_path, monkeypatch):
+    from erlab._provenance._calculation import Calculation
+
+    with manager_context() as manager:
+        tool, uid, _, _, _ = _attach_fit(manager, tmp_path)
+        graph = manager._operations.graph
+        calls, held = [], []
+        original = Calculation.run
+
+        def observed(self, *args, **kwargs):
+            calls.append(self)
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(Calculation, "run", observed)
+        monkeypatch.setattr(
+            graph, "_schedule_tool", lambda request, run: held.append((request, run))
+        )
+        assert tool._run_fit()
+        ((request, run),) = held
+        run()
+        run()
+        graph.finish_worker(request)
+        run()
+        assert len(calls) == 1
+        assert graph.pending_request(uid) is None
+
+
+def test_cancel_from_fit_controls(manager_context, qtbot, tmp_path, monkeypatch):
+    with manager_context() as manager:
+        tool, uid, _, _, _ = _attach_fit(manager, tmp_path)
+        graph = manager._operations.graph
+        before = graph.current_revision(uid)
+        held = []
+        monkeypatch.setattr(
+            graph, "_schedule_tool", lambda request, run: held.append((request, run))
+        )
+        tool._run_fit_2d("up")
+        assert tool._fit_2d_sequence_active()
+        assert tool._cancel_fit(wait=True)
+        request, run = held[0]
+        run()
+        graph.finish_worker(request)
+        assert graph.pending_request(uid) is None
+        assert graph.current_revision(uid) == before
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_save_during_admission(qtbot, manager_context, monkeypatch, tmp_path, reject):
+    with manager_context() as manager:
+        tool, scan = _output_tool(DerivativeTool, None, None)
+        qtbot.addWidget(tool)
+        idx = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        controller = manager._workspace_controller
+        graph = manager._operations.graph
+        path = tmp_path / "initial.itws"
+        monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **kw: path)
+        finished, reads = [], []
+        initial = (manager._node_for_target(idx).uid,)
+        original = graph.read_operand
+
+        def read(item, *args, **kwargs):
+            reads.append(
+                (
+                    item.name,
+                    graph.entry_ids,
+                    tuple(manager._node_for_target(idx)._childtool_indices),
+                )
+            )
+            if len(reads) == 1:
+                controller.save(native=False, on_finished=finished.append)
+                if reject:
+                    raise ValueError("rejected selection")
+            return original(item, *args, **kwargs)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(graph, "read_operand", read)
+            if reject:
+                with pytest.raises(ValueError, match="rejected selection"):
+                    add_source_childtool(manager, tool, idx, show=False)
+                assert tool._calculation_node is None
+                assert not manager._node_for_target(idx)._childtool_indices
+            else:
+                uid = add_source_childtool(manager, tool, idx, show=False)
+                expected = _value(graph, uid).copy(deep=True)
+        qtbot.wait_until(lambda: bool(finished))
+        _wait_for_workspace_cleanup(qtbot, controller)
+        assert finished == [True]
+        assert reads == [("data", initial, ())]
+        graph = _reopen(manager, path)
+        children = manager._node_for_target(idx)._childtool_indices
+        if reject:
+            assert not children
+        elif children:
+            assert tuple(children) == (uid,)
+            assert graph.tool_application(uid) is not None
+            xr.testing.assert_identical(_value(graph, uid), expected)
+
+
+def test_install_cannot_edit_the_graph_snapshot(manager_context, monkeypatch):
+    with manager_context() as manager:
+        tool, _, uid, _ = _derivative(manager)
+        graph = manager._operations.graph
+        before = tool.result.copy(deep=True)
+        original = manager._operations._install_row
+
+        def tamper(update, *args, **kwargs):
+            original(update, *args, **kwargs)
+            update.data.data = np.zeros_like(update.data)
+            update.calculation.application.operation.kwargs.clear()
+            update.calculation.steps[-1].kwargs.clear()
+            update.calculation.result.data.attrs["leak"] = True
+
+        monkeypatch.setattr(manager._operations, "_install_row", tamper)
+        graph.apply_tool(uid, *graph.tool_steps(uid))
+        assert graph.tool_application(uid).operation.kwargs
+        xr.testing.assert_identical(_value(graph, uid), before)
+
+
+def test_host_cannot_change_input_selection(manager_context, monkeypatch, qtbot):
+    from erlab._provenance._model import ScriptInput, selection
+    from erlab._provenance._operations import IselOperation
+
+    with manager_context() as manager:
+        original, scan = _output_tool(DerivativeTool, None, None)
+        qtbot.addWidget(original)
+        stack = xr.concat([scan, scan * 10], dim=xr.IndexVariable("angle", [0, 1]))
+        manager.add_imagetool(itool(stack, manager=False, execute=False), show=False)
+        tool = DerivativeTool(stack.isel(angle=0), data_name="scan")
+        spec = selection(IselOperation(kwargs={"angle": 0}))
+        tool.set_script_inputs(
+            (ScriptInput(name="data", source_spec=spec.model_dump(mode="json")),),
+            primary_input="data",
+        )
+        install = manager._operations._install_row
+
+        def change_selection(update, *args):
+            install(update, *args)
+            (operand,) = update.calculation.entry.tracked_inputs
+            operand.selection[0].kwargs["angle"] = 1
+
+        monkeypatch.setattr(manager._operations, "_install_row", change_selection)
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        graph = manager._operations.graph
+        (item,) = graph.tracked_inputs(uid)
+        xr.testing.assert_identical(graph.read_operand(item), stack.isel(angle=0))
+        before = _value(graph, uid)
+        graph.apply_tool(uid, *graph.tool_steps(uid))
+        xr.testing.assert_identical(_value(graph, uid), before)
+
+
+def test_newer_revision_recovers_before_draw_retry(manager_context, monkeypatch, qtbot):
+    with manager_context() as manager:
+        tool, _, uid, _ = _derivative(manager)
+        graph = manager._operations.graph
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("simulated paint failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tool, "_show_preview", fail)
+            tool.tab_widget.setCurrentIndex(1)
+            assert not tool.isEnabled()
+        failed = graph.current_revision(uid)
+        tool.tab_widget.setCurrentIndex(2)
+        assert failed != graph.current_revision(uid)
+        qtbot.wait_until(tool.isEnabled, timeout=1000)
+        xr.testing.assert_allclose(tool.result, _value(graph, uid))
+
+
+def test_clear_while_stale_never_installs_a_new_input(
+    manager_context, qtbot, monkeypatch, tmp_path
+):
+    with manager_context() as manager:
+        tool, scan = _output_tool(DenoiseTool, None, None)
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        uid = add_source_childtool(manager, tool, index, show=False)
+        manager._node_for_target(uid)._set_source_auto_update(False)
+        before = tool.tool_status
+        graph = manager._operations.graph
+        _calculate(tool, qtbot, monkeypatch)
+        accepted = graph.tracked_inputs(uid)
+        source = manager._node_for_target(index)
+        source.slicer_area.replace_source_data(2 * scan, emit_edited=True)
+        tool.tool_status = before
+        assert graph.tool_application(uid) is None
+        assert graph.tracked_inputs(uid) == accepted
+        assert graph.is_stale(uid)
+        assert tool._result is None
+        file = tmp_path / "clear.itws"
+        manager._workspace_controller.saving._save_workspace_document(file)
+        graph = _reopen(manager, file)
+        assert graph.tool_application(uid) is None
+        assert graph.is_stale(uid)
+
+
+@pytest.mark.parametrize("reopen", [True, False])
+def test_model_edit_uses_accepted_edge(
+    manager_context, monkeypatch, qtbot, gold, tmp_path, reopen
+):
+    from erlab._provenance._operations import GoldFitOperation
+
+    with manager_context() as manager:
+        tool, scan = _output_tool(GoldTool, None, gold)
+        idx = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        uid = add_source_childtool(manager, tool, idx, show=False)
+        _fit_reference(tool, qtbot)
+        graph = manager._operations.graph
+        if reopen:
+            path = tmp_path / "gold-model.itws"
+            manager._workspace_controller.saving._save_workspace_document(path)
+            graph = _reopen(manager, path)
+            tool = manager.get_childtool(uid)
+            tool.show()
+            tool._flush_restore_work()
+        old = graph.tool_application(uid)
+        report = graph.tool_report(uid)
+
+        calls = []
+        fit_edge = GoldFitOperation.fit_edge
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return fit_edge(*args, **kwargs)
+
+        monkeypatch.setattr(GoldFitOperation, "fit_edge", counted)
+        tool.params_roi.modify_roi(x0=-10, x1=10, y0=-0.15, y1=0.18)
+        with xr.set_options(
+            keep_attrs=old.execution.as_dict()["keep_attrs"] is not True
+        ):
+            tool.params_poly.widgets["Degree"].setValue(3)
+        qtbot.wait_until(lambda: graph.pending_request(uid) is None, timeout=15000)
+        assert not calls
+        assert graph.tool_application(uid).operation == old.operation.model_copy(
+            update={"degree": 3}
+        )
+        assert graph.tool_application(uid).execution == old.execution
+        assert tool.result.sizes["param"] == 4
+        xr.testing.assert_identical(report, graph.tool_report(uid))
+
+
+@pytest.mark.parametrize(
+    ("direction", "fill"), [("up", "Previous"), ("down", "Extrapolate")]
+)
+def test_fit_sequence_seeds_come_from_the_scan(
+    manager_context, qtbot, tmp_path, direction, fill
+):
+    with manager_context() as manager:
+        tool, uid, scan, _, source = _attach_fit(manager, tmp_path)
+        graph = manager._operations.graph
+        indices = [0, 1, 2] if direction == "up" else [2, 1, 0]
+        tool.fill_mode_combo.setCurrentText(fill)
+        tool._set_current_index(indices[0])
+        tool._params["c1"].set(value=0.2)
+        tool._run_fit_2d(direction)
+        qtbot.wait_until(lambda: graph.pending_request(uid) is None, timeout=10000)
+
+        def check(scale, result):
+            fits = {
+                int(idx): fit
+                for idx, fit in zip(
+                    result.coords[ROW_INDEX].values,
+                    result.modelfit_results.values,
+                    strict=True,
+                )
+            }
+            assert len(fits) == 3
+            previous = fits[indices[0]].params["c1"].value
+            assert previous == pytest.approx(scale)
+            assert fits[indices[1]].init_params["c1"].value == pytest.approx(previous)
+            first = fits[indices[0]].params["c0"].value
+            second = fits[indices[1]].params["c0"].value
+            expected = 2 * second - first if fill == "Extrapolate" else second
+            assert fits[indices[2]].init_params["c0"].value == pytest.approx(
+                expected, abs=1e-6
+            )
+
+        from erlab._provenance._fit import FIT_ROWS, ROW_INDEX
+        from erlab.analysis.fit._serialization import deserialize_dataset
+
+        check(1.0, deserialize_dataset(graph.tool_report(uid)[FIT_ROWS].values))
+        other = _native_copy(graph)
+        other.adopt_checkpoint(source, "twice", 2 * scan)
+        other.refresh(uid)
+        check(2.0, deserialize_dataset(other.tool_report(uid)[FIT_ROWS].values))
+
+
+def test_fit_limit_does_not_hide_optimizer_failure(manager_context, qtbot, monkeypatch):
+    from erlab._provenance import _fit
+
+    tool, scan = _curve_tool(Fit1DTool, None)
+    with manager_context() as manager:
+        source = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        uid = add_source_childtool(manager, tool, source, show=False)
+        graph = manager._operations.graph
+        tool.nfev_spin.setValue(2)
+        assert tool._run_fit()
+        qtbot.wait_until(lambda: graph.pending_request(uid) is None, timeout=10000)
+        assert graph.tool_application(uid) is not None
+        accepted = graph.current_revision(uid)
+        report = graph.tool_report(uid)
+        failures = []
+        fit = _fit.fit_curve
+
+        def fail_early(*args, **kwargs):
+            result = fit(*args, **kwargs)
+            model = result.modelfit_results.item()
+            assert model.nfev < kwargs["max_nfev"]
+            model.success = False
+            return result
+
+        monkeypatch.setattr(_fit, "fit_curve", fail_early)
+        monkeypatch.setattr(graph, "_update_failed", failures.append)
+        tool.nfev_spin.setValue(500)
+        assert tool._run_fit()
+        qtbot.wait_until(lambda: graph.pending_request(uid) is None, timeout=10000)
+        assert len(failures) == 1
+        assert graph.current_revision(uid) == accepted
+        xr.testing.assert_identical(graph.tool_report(uid), report)
+
+
+def test_failed_editor_binding_does_not_admit_a_window(
+    manager_context, qtbot, monkeypatch
+):
+    with manager_context() as manager:
+        tool, scan = _output_tool(DerivativeTool, None, None)
+        qtbot.addWidget(tool)
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        parent = manager._node_for_target(index)
+        graph = manager._operations.graph
+        entries = graph.entry_ids
+        revisions = graph.revision_ids
+        bind = tool._bind_calculation_inputs
+        original = tool.tool_data
+        attempts = []
+
+        def reject(inputs):
+            bind(inputs)
+            attempts.append(tool._calculation_node)
+            if len(attempts) == 1:
+                raise ValueError("Rejected editor inputs")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tool, "_bind_calculation_inputs", reject)
+            with pytest.raises(ValueError, match="Rejected editor inputs"):
+                add_source_childtool(manager, tool, index, show=False)
+        assert graph.entry_ids == entries
+        assert graph.revision_ids == revisions
+        assert not parent._childtool_indices
+        assert tool._calculation_node is None
+        assert attempts
+        assert all(owner is None for owner in attempts)
+        xr.testing.assert_identical(tool.tool_data, original)
+        visible = []
+
+        def observe():
+            owner = tool._calculation_node
+            visible.append(
+                (
+                    graph.current_revision(owner.uid),
+                    owner.uid in manager._workspace_state.dirty_added,
+                    tuple(parent._childtool_indices),
+                )
+            )
+
+        tool.sigDataChanged.connect(observe)
+        uid = add_source_childtool(manager, tool, index, show=False)
+        assert visible == [(graph.current_revision(uid), True, (uid,))]
+        xr.testing.assert_identical(_value(graph, uid), tool.result)

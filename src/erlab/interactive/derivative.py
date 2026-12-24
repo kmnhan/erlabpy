@@ -27,7 +27,6 @@ from erlab._provenance._settings import ExecutionSettings
 
 __all__ = ["dtool"]
 
-import contextlib
 import enum
 import importlib.resources
 import typing
@@ -46,7 +45,6 @@ from erlab._provenance._checkpoint import checkpoint_data, protected_data
 if typing.TYPE_CHECKING:
     import varname
 
-    from erlab._provenance._graph import EvaluatedPreview
     from erlab._provenance._records import Application
 else:
     import lazy_loader as _lazy
@@ -483,25 +481,52 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
                 run_on_show=True,
             )
 
+    def _initial_calculation(self) -> tuple[ToolProvenanceOperation, ...]:
+        if (
+            self._calculation_node is None
+            and not self._result_operations
+            and self._result is not self._data
+        ):
+            raise ValueError("Run the derivative before registering a supplied result")
+        return (
+            *self._preprocess_operations(self._data, self.data_has_nan),
+            self._derivative_operation(),
+        )
+
     def _update_result_now(self) -> None:
         restoring = self._dataset_restore_in_progress or self._flushing_restore_work
-        request = None if restoring else self._calculation_request()
+        if (owner := self._input_owner) is not None:
+            if restoring:
+                graph = owner.graph
+                application = graph.tool_application(owner.uid)
+                if application is None:
+                    raise ValueError("Missing the recorded derivative")
+                from erlab._provenance._calculation import Calculation
+
+                steps = graph.tool_steps(owner.uid)
+                work = Calculation({"data": self._data}, steps, application.execution)
+                self._show_preview(
+                    _DerivativePreview(
+                        self._data,
+                        isinstance(steps[0], FillNaOperation),
+                        work.processed_input(),
+                        graph.data(graph.current_revision(owner.uid)),
+                        application.execution,
+                        steps,
+                    ),
+                    preprocess=True,
+                )
+            else:
+                owner.graph.apply_tool(owner.uid, *self._initial_calculation())
+            return
         settings = self._result_settings if restoring else None
-        if request is not None:
-            settings = request.execution
-        with (
-            self._coalesce_provenance_changes(),
-            self._install_calculation(request) as undo,
-        ):
+        with self._coalesce_provenance_changes(), self._standalone_calculation():
             preview = self._calculate_preview(
                 self._data,
                 self.data_has_nan,
                 preprocess=self._preprocess_changed,
                 settings=settings,
             )
-            if request is not None:
-                undo.callback(self._undo_history_reset())
-                undo.callback(self._undo_preview_installation())
             self._show_preview(preview, preprocess=self._preprocess_changed)
 
     def _calculate_preview(
@@ -574,73 +599,26 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self._show_preview(preview, preprocess=True)
         self._reset_history_stack()
 
-    def _install_graph_preview(
-        self,
-        preview: "EvaluatedPreview",
-        undo: contextlib.ExitStack,
-    ) -> None:
-        undo.callback(self._undo_preview_installation())
-        self._replace_preview(
-            _DerivativePreview(
-                preview.input_data,
-                isinstance(preview.operations[0], FillNaOperation),
-                preview.processed,
-                preview.data,
-                preview.execution,
-                preview.operations,
-            )
+    def _prepare_graph_view(self, calculation) -> Callable[[], None]:
+        result = calculation.result
+        if result is None or result.processed is None:
+            raise ValueError("Incomplete derivative")
+        preview = _DerivativePreview(
+            calculation.inputs["data"],
+            isinstance(calculation.steps[0], FillNaOperation),
+            result.processed,
+            result.data,
+            calculation.application.execution,
+            calculation.steps,
         )
 
-    def _undo_preview_installation(self) -> Callable[[], None]:
-        # Reading the public properties would compute a deferred preview.
-        previous = _DerivativePreview(
-            self._data,
-            self.data_has_nan,
-            self._processed_data,
-            self._result,
-            self._result_settings,
-            self._result_operations,
-        )
-        axis = self.process_kwargs
-        changed = self._preprocess_changed
-        deferred = self._deferred_restore_work.copy()
-        images = [
-            (
-                image.data_array,
-                image.getLevels(),
-                plot.viewRect(),
-                plot.getViewBox().autoRangeEnabled(),
-            )
-            for image, plot in zip(self.images, self.plots, strict=True)
-        ]
+        def draw() -> None:
+            self._discard_restore_work(self._update_result_now)
+            self._show_preview(preview, preprocess=True)
+            if calculation.inputs_changed:
+                self._reset_history_stack()
 
-        def restore() -> None:
-            self._data = previous.data
-            self.data_has_nan = previous.has_nan
-            self.ydim, self.xdim = self._data.dims
-            self._restore_derivative_axis(axis)
-            self._processed_data = previous.processed
-            self._result = previous.result
-            self._result_settings = previous.settings
-            self._result_operations = previous.operations
-            self._preprocess_changed = changed
-            self._deferred_restore_work = deferred
-            for index, (array, levels, rect, auto) in enumerate(images):
-                image = self.images[index]
-                if array is None:
-                    # The first preview also sets the axis labels and ranges.
-                    image.clear()
-                    image.data_array = None
-                    self.hists[index].plot.clear()
-                    self.hists[index].setLevels(*levels)
-                    plot = self.plots[index]
-                    plot.setLabels(left="", bottom="")
-                    plot.setRange(rect, padding=0)
-                    plot.enableAutoRange(x=auto[0], y=auto[1])
-                else:
-                    image.setDataArray(array, levels=levels)
-
-        return restore
+        return draw
 
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]
@@ -724,18 +702,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         self._result_settings = application.execution
 
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
-
-    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
-        self._flush_restore_work(self._update_result_now)
-        if not self._result_operations:
-            raise ValueError(
-                "Recalculate the derivative before adding it to the Manager"
-            )
-        return erlab.interactive.utils._ToolPreview(
-            data=self._result,
-            settings=self._result_settings,
-            operations=self._result_operations,
-        )
 
     def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:
         self._image_output_definition(output_id)

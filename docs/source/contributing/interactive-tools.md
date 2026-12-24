@@ -148,7 +148,7 @@ Use the narrowest notification that describes the change.
 | A saved setting changes without an undo step | Emit {attr}`sigStateChanged <erlab.interactive.utils.ToolWindow.sigStateChanged>`. |
 | Only {attr}`preview_imageitem <erlab.interactive.utils.ToolWindow.preview_imageitem>` or {attr}`info_text <erlab.interactive.utils.ToolWindow.info_text>` changes | Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>`. |
 | A callback tool accepts new data | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
-| A tool accepts or discards a graph result | Use `_install_calculation(request)`. See {ref}`interactive-tool-accepted-results`. |
+| Run a managed calculation or clear its result | Use `graph.apply_tool()`. See {ref}`interactive-tool-accepted-results`. |
 | A setting changes one output of an existing calculation | Call `_notify_output_settings_changed(output_id, edit)` when the control changes. |
 
 {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
@@ -181,7 +181,7 @@ def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
     return True
 ```
 
-For a tool that declares a `result_key` or implements `_graph_preview()`,
+For a tool that declares a `result_key` or implements `_prepare_graph_view()`,
 implement `_update_inputs()` for standalone use. Leave `update_inputs()` to
 `ToolWindow`. When the tool joins the Manager, use `_bind_calculation_inputs()`
 to replace the caller's arrays with the supplied arrays. Include additional
@@ -213,13 +213,13 @@ result available for Save until the update succeeds.
    {meth}`abort_source_refresh() <erlab.interactive.utils.ToolWindow.abort_source_refresh>`
    on failure or cancellation.
 
-For a managed graph result, Refresh, Auto and Reload run the recorded
-calculation even if the editor is closed. Put the numerical work in the
-operation or in `erlab._provenance._calculation`. An open editor receives
-the result in `_install_graph_preview()` for a replayed preview or
-`_install_graph_calculation()` for a retained result. Use the supplied
-`undo.callback()` to restore the previous display if another view fails
-to update. The Manager sends notifications after the whole group succeeds.
+Refresh, Auto and Reload can run a recorded calculation with the editor
+closed. Put the numerical work in the operation or in
+`erlab._provenance._calculation`. In `_prepare_graph_view(calculation)`,
+prepare the display data and return a function that updates the widgets.
+The Manager calls this function after the graph accepts all the results.
+Use `calculation.inputs_changed` to distinguish a new scan from a new
+result for the same scan.
 
 ## Persistence
 
@@ -379,24 +379,27 @@ without a data argument.
 
 MeshTool saves the corrected scan under `result_key="corrected"`. For the
 mesh from the same run, it sets `result_key="mesh"` and `additional_result=True`.
-Both outputs must use the same inputs and preparation steps. Each
-`operations_method` specifies which array to return from the final step.
+The graph records both arrays from one call to the mesh removal operation.
 
-When the user starts a calculation in the editor, call `_calculation_request()`.
-A managed tool receives the input revisions and execution settings. A
-standalone tool receives `None`. Install all results from the run inside
-`with self._install_calculation(request) as undo:`. Register the actions
-that restore the previous results with `undo.callback()`. The context
-manager publishes the results before it sends notifications. See
-{class}`MeshTool <erlab.interactive._mesh.MeshTool>` for a synchronous run.
+When the user starts a calculation, submit the operation with the current
+settings. For example, {class}`DenoiseTool <erlab.interactive._dntool.DenoiseTool>`
+uses the following pattern.
 
-For background work, keep the request with the job. Check
-`_request_current(request)` before installing the result. Call
-`_abort_calculation(request)` if the job stops without publishing a result.
-See {class}`DenoiseTool <erlab.interactive._dntool.DenoiseTool>`.
+```python
+if (owner := self._calculation_node) is not None:
+    owner.graph.apply_tool(owner.uid, self._operation(params, data))
+    return
+```
 
-Return the execution settings from `_accepted_result_settings()`. The graph
-keeps the arrays as checkpoints if it cannot reproduce them from operations.
+The graph supplies the accepted inputs, runs the calculation and discards
+superseded results. Call `owner.graph.apply_tool(owner.uid)` without an
+operation to clear a result. For a standalone run, keep the completed
+calculation for `_initial_calculation()` if the tool can later join the
+Manager.
+
+If an external program supplies the arrays, declare a `result_key` for
+each one and call `_import_results()` with all the named arrays together.
+The Manager saves these results as checkpoints.
 
 Workspaces store accepted results in the graph. Standalone files embed
 the arrays. Both paths supply the same keys to `_restore_persistence_data_items()`.
@@ -405,16 +408,9 @@ mask. Reusing a result key there causes an error.
 
 ### Opening a view of a result
 
-When several outputs select part of one array, return a `_ToolPreview`
-from `_graph_preview()`. Include the accepted array, operations, execution
-settings and any fit report. The graph takes the input bindings from the
-request. Return `None` before the first calculation or after discarding
-the result. Leave `result_key` unset on the views.
-
-The graph keeps the result with its report or any additional arrays from
-the same run. For a single array without a report, set `retain=True` if
-you need to keep the values after the editor closes. Otherwise the graph
-can replay the recorded operations.
+When several outputs select part of one array, leave `result_key` unset
+on the views. Submit the calculation once and define how each view
+selects its data.
 
 {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` keeps one table of
 fit parameters with the fit report. Its `_graph_output_step()` selects a
@@ -435,8 +431,8 @@ For example, `GoldShiftEdit` applies {guilabel}`Shift coords` to the
 corrected spectrum. The fitted edge stays the same.
 
 For a calculation performed only when the output opens, see
-{class}`KspaceTool <erlab.interactive.kspace.KspaceTool>`. It returns the
-original angle scan from `_graph_preview()` and the conversion steps from
+{class}`KspaceTool <erlab.interactive.kspace.KspaceTool>`. It binds the
+original angle scan in `_initial_calculation()` and returns the conversion steps from
 `_graph_output_operations()`.
 
 ## Public integration

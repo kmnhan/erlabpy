@@ -4646,7 +4646,9 @@ def test_tool_window_rejects_ambiguous_results(first, second, additional, messag
         _InvalidTool._result_definitions()
 
 
-def test_tool_results_share_input_operations_and_keep_their_names(qtbot) -> None:
+def test_declared_outputs_import_values_without_executing_code(qtbot) -> None:
+    from erlab._provenance._graph import ImportedResult
+
     output = erlab.interactive.utils.ToolImageOutputDefinition
     declaration = erlab.interactive.utils.ToolScriptProvenanceDefinition(
         start_label="Start from input",
@@ -4664,7 +4666,6 @@ def test_tool_results_share_input_operations_and_keep_their_names(qtbot) -> None
                 additional_result=True,
             ),
         }
-        offset = 0
 
         def _first(self):
             return self.tool_data.isel(x=0).rename("first")
@@ -4676,21 +4677,17 @@ def test_tool_results_share_input_operations_and_keep_their_names(qtbot) -> None
             return data.name
 
         def _select(self, *, data, primary_input):
-            start = 0 if data.name == "first" else self.offset
-            index = 0 if data.name == "first" else -1
-            return (
-                IselOperation(kwargs={"x": slice(start, None)}),
-                IselOperation(kwargs={"x": index}),
-            )
+            pytest.fail("A code renderer cannot supply an operation for imported data")
 
-    tool = _PairTool(xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y")))
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    tool = _PairTool(data)
     qtbot.addWidget(tool)
-    preview = tool._graph_preview()
-    assert preview.output_alias == "first"
-    assert preview.outputs["pair.last"][2] == "last"
-    tool.offset = 1
-    with pytest.raises(ValueError, match="share their input"):
-        tool._graph_preview()
+    result = tool._initial_calculation()
+    assert isinstance(result, ImportedResult)
+    xr.testing.assert_identical(result.data, data.isel(x=0).rename("first"))
+    xr.testing.assert_identical(
+        result.outputs["pair.last"], data.isel(x=-1).rename("last")
+    )
 
 
 def test_tool_results_require_one_complete_calculation(qtbot) -> None:
@@ -4718,7 +4715,7 @@ def test_tool_results_require_one_complete_calculation(qtbot) -> None:
         tool.to_dataset()
     tool.deviation = 1.0
     with pytest.raises(TypeError, match="DataArray"):
-        tool._graph_preview()
+        tool._initial_calculation()
     tool.deviation = data.std("y")
     with (
         tool._save_tool_data_reference_context(graph_results=frozenset({"mean"})),

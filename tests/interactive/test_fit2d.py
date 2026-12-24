@@ -2210,7 +2210,6 @@ def test_fit2d_next_step_is_deferred(qtbot, monkeypatch) -> None:
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2220,7 +2219,7 @@ def test_fit2d_next_step_is_deferred(qtbot, monkeypatch) -> None:
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         win._fit_start_time = 0.0
         if step == 1:
@@ -2252,7 +2251,6 @@ def test_fit2d_stale_deferred_step_does_not_modify_new_sequence(
     monkeypatch.setattr(win, "_fill_params_from", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2262,7 +2260,7 @@ def test_fit2d_stale_deferred_step_does_not_modify_new_sequence(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append((phase[0], step))
         win._fit_start_time = 0.0
         if phase[0] == "old":
@@ -2313,7 +2311,6 @@ def test_fit2d_next_step_requests_paint_before_deferred_next_step(
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2323,7 +2320,7 @@ def test_fit2d_next_step_requests_paint_before_deferred_next_step(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         events.append(f"start-{step}")
         win._fit_start_time = 0.0
         if step == 1:
@@ -2360,7 +2357,6 @@ def test_fit2d_paints_once_between_finished_step_and_next_worker(
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2370,7 +2366,7 @@ def test_fit2d_paints_once_between_finished_step_and_next_worker(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         events.append(f"start-{step}")
         win._fit_start_time = 0.0
         if step == 1:
@@ -2412,7 +2408,6 @@ def test_fit2d_sequence_throttles_expensive_live_refreshes(qtbot, monkeypatch) -
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2422,7 +2417,7 @@ def test_fit2d_sequence_throttles_expensive_live_refreshes(qtbot, monkeypatch) -
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         events.append(f"start-{step}")
         win._fit_start_time = 0.0
         on_success(_fit_result_dataset(win._params))
@@ -2497,7 +2492,6 @@ def test_fit2d_sequence_skips_visible_refresh_for_hidden_steps(
     monkeypatch.setattr(erlab.interactive.utils, "single_shot", _queue_single_shot)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2507,7 +2501,7 @@ def test_fit2d_sequence_skips_visible_refresh_for_hidden_steps(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         win._fit_start_time = 0.0
         on_success(_fit_result_dataset(win._params))
@@ -2676,7 +2670,6 @@ def test_fit2d_cancelled_before_deferred_next_step_stops_sequence(
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2686,7 +2679,7 @@ def test_fit2d_cancelled_before_deferred_next_step_stops_sequence(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         win._fit_start_time = 0.0
         if step == 1:
@@ -3825,9 +3818,9 @@ def test_fit2d_worker_inputs_exclude_fit_range_coordinates(
     submitted: list[xr.DataArray] = []
     original_init = fit1d_module._FitWorker.__init__
 
-    def tracked_init(worker, fit_data, *args, **kwargs) -> None:
-        submitted.append(fit_data)
-        original_init(worker, fit_data, *args, **kwargs)
+    def tracked_init(worker, operation, inputs, *args, **kwargs) -> None:
+        submitted.append(inputs["data"])
+        original_init(worker, operation, inputs, *args, **kwargs)
 
     monkeypatch.setattr(fit1d_module._FitWorker, "__init__", tracked_init)
     monkeypatch.setattr(fit1d_module._FitWorker, "start", lambda _thread: None)
@@ -5061,10 +5054,10 @@ def test_fit2d_preparation_error_resets_sequence_state(qtbot, monkeypatch) -> No
         ),
     )
 
-    def _raise_fit_data() -> xr.DataArray:
+    def _raise_inputs():
         raise RuntimeError("unexpected preparation failure")
 
-    monkeypatch.setattr(win, "_fit_data", _raise_fit_data)
+    monkeypatch.setattr(win, "_calculation_inputs", _raise_inputs)
 
     win._run_fit_2d("up")
 
@@ -5684,15 +5677,14 @@ def test_refit_after_update_records_replacement_for_curves_and_parameters(
     )
     assert curve.script_inputs == (replacement,)
     if stack:
-        preview = tool._graph_preview()
-        assert preview is not None
+        fitted = tool._completed_fits().operation.apply(updated)
         spec = parse_tool_provenance_spec(
             tool.figure_parameter_source_snapshot().provenance_spec
         )
         assert spec.script_inputs == (replacement,)
         code = spec.display_code()
         replay = _exec_generated_code(code, data=updated)["fit_parameters"]
-        xr.testing.assert_allclose(replay, preview.data)
+        xr.testing.assert_allclose(replay, fitted.isel(scan=tool._y_range_slice()))
         np.testing.assert_allclose(
             erlab.analysis.fit.select_parameter(replay, "c1"), [3.0]
         )
@@ -5719,11 +5711,10 @@ def test_fit2d_sequence_keeps_the_options_submitted_for_the_first_row(
         qtbot.waitUntil(lambda: not tool._fit_running_multi, timeout=20000)
         assert xr.get_options()["keep_attrs"]
     assert not errors
-    preview = tool._graph_preview()
-    assert preview.operations
-    assert preview.settings.as_dict()["keep_attrs"] is False
+    operation = tool._completed_fits().operation
+    assert all(row.options["keep_attrs"] is False for row in operation.rows)
     # With x symmetric around zero the intercept is the mean of each row.
-    intercepts = erlab.analysis.fit.select_parameter(preview.data, "c0")
+    intercepts = erlab.analysis.fit.select_parameter(operation.apply(scan), "c0")
     np.testing.assert_allclose(intercepts, scan.mean("x"), rtol=1e-6)
 
 
@@ -5744,15 +5735,17 @@ def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None
     tool.normalize_check.setChecked(False)
     tool.nfev_spin.setValue(100)
     tool._params["c0"].set(value=8.0)
-    preview = tool._graph_preview()
-    table = preview.data
-    assert preview.settings.as_dict()["keep_attrs"] is False
-    fit = preview.operations[-1]
-    assert isinstance(fit, ModelFitOperation)
-    assert fit.parameter is None
-    assert fit.parameters["c0"].value == (2.00000001, 2.00000002)
-    assert fit.normalize
-    assert fit.max_nfev == 8
+    operation = tool._completed_fits().operation
+    assert [row.index for row in operation.rows] == [1, 2]
+    assert [r.parameters["c0"].value for r in operation.rows] == [
+        2.00000001,
+        2.00000002,
+    ]
+    for row in operation.rows:
+        assert row.options["keep_attrs"] is False
+        assert row.normalize
+        assert row.max_nfev == 8
+    table = operation.apply(data).isel(y=tool._y_range_slice())
     np.testing.assert_array_equal(table.y, [1, 2])
     spec = parse_tool_provenance_spec(
         tool.figure_parameter_source_snapshot().provenance_spec
@@ -5760,14 +5753,16 @@ def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None
     replay = _exec_generated_code(spec.display_code(), scan=data)["fit_parameters"]
     xr.testing.assert_allclose(replay, table)
 
-    # A new fit of just one curve uses different settings. There is no
-    # single model_fit operation that can reproduce both accepted results.
+    # A refit changes only the requested row. Both settings must replay.
     assert tool._run_fit()
     qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
-    mixed = tool._graph_preview()
-    assert not mixed.operations
-    xr.testing.assert_identical(
-        erlab.analysis.fit.select_parameter(mixed.data, "c0"),
+    mixed = tool._completed_fits().operation
+    assert mixed.rows[0] == operation.rows[0]
+    assert not mixed.rows[1].normalize
+    assert mixed.rows[1].max_nfev == 100
+    replay = mixed.apply(data).isel(y=tool._y_range_slice())
+    xr.testing.assert_allclose(
+        erlab.analysis.fit.select_parameter(replay, "c0"),
         tool._param_plot_dataarray("c0"),
     )
 
@@ -6383,7 +6378,7 @@ def test_fit2d_param_plot_rejects_unfitted_model_results(qtbot) -> None:
     ]
     win._update_param_plot_options()
 
-    assert win._graph_preview() is None
+    assert win._initial_calculation() == ()
     assert win._param_plot_names() == []
     assert win.param_plot_combo.count() == 0
     assert not win.param_plot_combo.isEnabled()
@@ -7045,7 +7040,6 @@ def test_fit2d_multi_fit_serializes_full_results_once_at_completion(
         return original_saved_tool_data_dataset()
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -7055,7 +7049,7 @@ def test_fit2d_multi_fit_serializes_full_results_once_at_completion(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         tool._fit_start_time = fit1d_module.time.perf_counter()
         on_success(_fit_result_dataset(tool._params, nfev=step))

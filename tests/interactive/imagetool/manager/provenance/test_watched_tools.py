@@ -1333,7 +1333,7 @@ def test_manager_weighted_fit2d_reuses_parameter_outputs(
 
             preview = graph.current_revision(fit_uid)
             producer = graph.revision(preview).producer
-            assert producer.operation.op == "model_fit"
+            assert producer.operation.op == "fit_rows"
             assert {
                 slot: graph.recorded_lineage(key)[0].revision_id
                 for slot, key in producer.inputs
@@ -2017,7 +2017,7 @@ def test_manager_dntool_uses_completed_results_after_reopen(
             exec(code, namespace)  # noqa: S102
             assert predictions == [tuple(expected.attrs["denoising_resize"])]
             predictions.clear()
-            xr.testing.assert_identical(namespace["result"], expected)
+            xr.testing.assert_identical(namespace["denoised"], expected)
 
         expected_input = tool.tool_data.copy(deep=True)
         original = run(8)
@@ -2137,7 +2137,7 @@ def test_manager_dntool_image_menu_source_and_result(qtbot, manager_context, tmp
         code = manager._selected_derivation_code()
         assert code is not None
         namespace = _exec_generated_code(code, {"data": tool.tool_data})
-        xr.testing.assert_identical(namespace["result"], tool.result)
+        xr.testing.assert_identical(namespace["denoised"], tool.result)
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
         assert manager._metadata_copy_selected_action.isEnabled()

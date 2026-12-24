@@ -48,13 +48,11 @@ from erlab.interactive.imagetool._dialog_widgets import (
 
 if typing.TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
-    from contextlib import ExitStack
 
     import matplotlib
     import varname
     import xarray as xr
 
-    from erlab._provenance._graph import EvaluatedPreview
     from erlab._provenance._model import ToolProvenanceOperation
     from erlab._provenance._operations import KspaceConvertOperation
     from erlab.interactive._options.schema import AppOptions
@@ -1369,13 +1367,19 @@ class KspaceTool(KspaceToolGUI):
             self.calculate_bounds(commit=False)
             self.calculate_resolution(commit=False)
 
-    def _install_graph_preview(
-        self,
-        preview: EvaluatedPreview,
-        undo: ExitStack,
-    ) -> None:
-        if not self._replace_scan(preview.input_data, undo=undo):
+    def _initial_calculation(self):
+        from erlab._provenance._model import _SourceViewOperation
+
+        return (_SourceViewOperation(source_kind="full_data"),)
+
+    def _prepare_graph_view(self, calculation):
+        replacement = self._prepare_scan(calculation.inputs["data"])
+        if replacement is None:
             raise CancelledError("Momentum conversion was cancelled")
+        data, source, status = replacement
+        return functools.partial(
+            self._install_scan, protected_data(data), source, status
+        )
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
         self._source_input_data = inputs["data"]
@@ -1390,12 +1394,16 @@ class KspaceTool(KspaceToolGUI):
         self._notify_data_changed()
         return True
 
-    def _replace_scan(
-        self,
-        parsed_new_data: xr.DataArray,
-        *,
-        undo: ExitStack | None = None,
-    ) -> bool:
+    def _replace_scan(self, data: xr.DataArray) -> bool:
+        replacement = self._prepare_scan(data)
+        if replacement is None:
+            return False
+        self._install_scan(*replacement)
+        return True
+
+    def _prepare_scan(
+        self, parsed_new_data: xr.DataArray
+    ) -> tuple[xr.DataArray, xr.DataArray, StateModel] | None:
         status = self.tool_status
         if not parsed_new_data.kspace._interactive_compatible:
             raise ValueError(
@@ -1411,7 +1419,7 @@ class KspaceTool(KspaceToolGUI):
                 parent=self,
             )
             if source_result is None:
-                return False
+                return None
             source_configuration, source_values, source_edited_names = source_result
             control_data = _kspace_conversion.assign_kspace_input_coordinates(
                 _kspace_conversion.assign_kspace_configuration(
@@ -1437,7 +1445,7 @@ class KspaceTool(KspaceToolGUI):
             parent=self,
         )
         if resolved_input_coordinates is None:
-            return False
+            return None
         _, input_coordinates, edited_names = resolved_input_coordinates
         edited_names = frozenset((*source_edited_names, *edited_names)) & set(
             input_coordinates
@@ -1472,13 +1480,7 @@ class KspaceTool(KspaceToolGUI):
             )
         )
 
-        if undo is not None:
-            previous = self._data, self._source_input_data, self.tool_status
-            undo.callback(self._install_scan, *previous)
-        self._install_scan(
-            new_data.copy(deep=self._input_owner is None), parsed_new_data, status
-        )
-        return True
+        return new_data.copy(deep=self._input_owner is None), parsed_new_data, status
 
     def _install_scan(
         self, data: xr.DataArray, source: xr.DataArray, status: StateModel
@@ -1893,17 +1895,6 @@ class KspaceTool(KspaceToolGUI):
 
     def _calculation_inputs(self) -> Mapping[str, xr.DataArray]:
         return {"data": self._source_input_data}
-
-    def _graph_preview(self) -> erlab.interactive.utils._ToolPreview:
-        from erlab._provenance._model import _SourceViewOperation
-
-        # The editor accepts an angle scan. Each output applies its own
-        # calibration and momentum conversion to that original scan.
-        return erlab.interactive.utils._ToolPreview(
-            data=self._source_input_data,
-            settings=self._accepted_result_settings(),
-            operations=(_SourceViewOperation(source_kind="full_data"),),
-        )
 
     def _graph_output_name(self, output_id: str) -> str:
         self._image_output_definition(output_id)

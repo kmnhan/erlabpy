@@ -1768,21 +1768,23 @@ class _ActionsController:
                 node_uid,
                 parent_node.uid,
                 tool,
+                defer_tool_binding=operands is not None,
                 snapshot_token=snapshot_token,
                 source_snapshot_token=source_snapshot_token,
                 created_time=created_time,
                 note=note,
             )
-            if operands is not None:
+            if not tool._tool_display_name:
+                tool._tool_display_name = parent_node.name
+            if operands is None:
+                self._manager._register_child_node(node)
+            else:
                 rollback.callback(node.deleteLater)
-                rollback.callback(node._detach_tool_window)
                 self._manager._operations.attach_tool(node, operands)
             rollback.pop_all()
-        if not tool._tool_display_name:
-            tool._tool_display_name = parent_node.name
-        self._manager._register_child_node(node)
-        self._manager.tree_view.childtool_added(node.uid, parent)
-        self._manager._mark_node_added(node.uid)
+        if operands is None:
+            self._manager.tree_view.childtool_added(node.uid, parent)
+            self._manager._mark_node_added(node.uid)
         if self._manager._is_figure_node(node):
             self._manager._figure_collection.sync(select_uid=node.uid if show else None)
         if show:

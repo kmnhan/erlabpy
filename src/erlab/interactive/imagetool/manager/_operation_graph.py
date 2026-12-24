@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 import pathlib
 import typing
 import uuid
@@ -44,7 +45,6 @@ from erlab._provenance._graph import (
     CheckpointStep,
     notify_after_commit,
     recorded_group,
-    tool_operands,
 )
 from erlab._provenance._model import (
     FileDataSelection,
@@ -73,7 +73,14 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import (
+        Callable,
+        Collection,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
     from contextlib import AbstractContextManager
 
     import xarray as xr
@@ -162,6 +169,7 @@ class _Placement:
     batch_label: str | None = None
     input_names: Mapping[str, str] | None = None
     layout: AbstractContextManager[None] | None = None
+    editor: _ManagedWindowNode | None = None
 
 
 @contextmanager
@@ -214,11 +222,7 @@ class _ManagedOperations(QtCore.QObject):
             checkpoint_sources=lambda uid: (
                 self.manager._lineage_controller._checkpoint_sources(uid)
             ),
-            source_state_changed=lambda uid: (
-                self.manager._lineage_controller._propagate_source_state_from_uid(
-                    uid, "stale" if self.graph.is_stale(uid) else "fresh"
-                )
-            ),
+            source_state_changed=self._source_state_changed,
         )
         self.revisions.bind_graph(self.graph)
         self._tokens: dict[str, str] = {}
@@ -227,6 +231,31 @@ class _ManagedOperations(QtCore.QObject):
         self._pending_checkpoints: dict[
             str, Callable[[ExitStack, str, ExitStack], ToolProvenanceSpec | None]
         ] = {}
+
+    def _source_state_changed(self, uid: str) -> None:
+        # A released workspace can still have children with a parent binding
+        # outside the graph. Propagating a state can update their checkpoints.
+        def propagate() -> None:
+            if self.manager._operations is self and self.graph.owns_inputs(uid):
+                self.manager._lineage_controller._propagate_source_state_from_uid(
+                    uid, "stale" if self.graph.is_stale(uid) else "fresh"
+                )
+
+        self.graph.dispatch(propagate)
+
+    def propagate_changes(self, uid: str, installed: Collection[str]) -> None:
+        """Refresh remaining parent bindings after all observers have returned."""
+
+        def propagate() -> None:
+            if (
+                self.manager._operations is self
+                and uid in self.manager._tool_graph.nodes
+            ):
+                self.manager._lineage_controller._propagate_source_change_from_uid(
+                    uid, updated_uids=installed
+                )
+
+        self.graph.dispatch(propagate)
 
     def _schedule_update(self, callback: Callable[[], None]) -> None:
         def run() -> None:
@@ -436,18 +465,39 @@ class _ManagedOperations(QtCore.QObject):
             auto = tool.source_auto_update
             recalculate = tool._can_recalculate()
             with ExitStack() as rollback:
-                stale = operands is None and tool.source_state != "fresh"
                 if operands is None:
                     operands = self.prepare_tool_inputs(node.uid, tool, None, rollback)
-                self.publish_tool_result(
-                    node.uid, tool._graph_preview(), operands=operands, stale=stale
-                )
+                initial = tool._initial_calculation()
+                captured = {
+                    item.revision_id: self.revisions._captured_data(item.revision_id)
+                    for item in operands
+                    if not self.graph.has_revision(item.revision_id)
+                }
+                if tool._calculation_node is None:
+                    self._placements[node.uid] = _Placement(
+                        node.parent_uid, None, None, editor=node
+                    )
+                try:
+                    steps, source = (
+                        (initial, None) if isinstance(initial, tuple) else ((), initial)
+                    )
+                    self.graph.register_tool(
+                        node.uid,
+                        operands,
+                        captured,
+                        *steps,
+                        source=source,
+                        recalculate=recalculate,
+                        auto=auto,
+                    )
+                finally:
+                    self._placements.pop(node.uid, None)
+                for key in captured:
+                    if self.revisions.is_graph_owned(key):
+                        self._retain_host_revision(key, node.uid)
                 rollback.pop_all()
-            if self.graph.owns_inputs(node.uid):
-                self.graph.set_recalculate(node.uid, enabled=recalculate)
-                if auto:
-                    self.graph.set_auto(node.uid, enabled=True)
-        tool._use_graph_inputs(restored=restored)
+        if restored:
+            tool._use_graph_inputs(restored=True)
         if self.graph.pending_request(node.uid) is not None:
             tool._show_graph_progress(True)
 
@@ -514,7 +564,7 @@ class _ManagedOperations(QtCore.QObject):
         input_nodes: Mapping[str, _ManagedWindowNode] | None,
         rollback: ExitStack,
     ) -> tuple[ToolInput, ...]:
-        """Resolve the actual operands before adopting a standalone result."""
+        """Declare the operands. The graph will resolve them during admission."""
         views: dict[str, list[tuple[str, str]]] = {}
         for view in tool._image_output_definitions():
             for slot, name in tool._graph_output_inputs(view).items():
@@ -524,7 +574,6 @@ class _ManagedOperations(QtCore.QObject):
         if not declared.keys() <= arrays.keys() or not views.keys() <= arrays.keys():
             raise ValueError("Missing calculation input")
         tracked = []
-        resolved = {}
         for name, value in arrays.items():
             item = declared.get(name)
             primary = name == tool.primary_input
@@ -553,7 +602,6 @@ class _ManagedOperations(QtCore.QObject):
                 # a recoverable source is a fixed operand, including fit weights.
                 key = self.revisions.add(value, source_owner_uid=uid, graph_owned=True)
                 rollback.callback(self.revisions.discard_unpublished, key)
-                arrays[name] = self.revisions._captured_data(key)
                 tracked.append(
                     ToolInput(
                         name,
@@ -570,98 +618,25 @@ class _ManagedOperations(QtCore.QObject):
                 item, source, key, primary=primary, views=slots, label=label
             )
             tracked.append(operand)
-            if input_nodes is not None:
-                raw = (
-                    None
-                    if self.graph.has_revision(key)
-                    else self.revisions._captured_data(key)
-                )
-                resolved[name] = self.graph.read_operand(operand, raw)
+        return tuple(tracked)
+
+    @staticmethod
+    def _bind_new_inputs(
+        tool: erlab.interactive.utils.ToolWindow,
+        resolved: Mapping[str, xr.DataArray],
+        rollback: ExitStack,
+    ) -> None:
+        """Bind the same values to the standalone editor before admitting it."""
+        arrays = dict(tool._calculation_inputs())
         if any(data.dims != arrays[name].dims for name, data in resolved.items()):
-            # A tool can normalize the order of the input dimensions.
-            resolved = dict(tool.validate_update_inputs(resolved))
+            resolved = tool.validate_update_inputs(resolved)
         for name, expected in resolved.items():
             if not same_input(expected, arrays[name]):
                 raise ValueError(f"Tool input {name!r} differs from the selected data")
-        arrays.update(resolved)
+        rollback.callback(tool._bind_calculation_inputs, arrays)
         tool._bind_calculation_inputs(
-            {name: protected_data(data) for name, data in arrays.items()}
+            {key: protected_data(value) for key, value in resolved.items()}
         )
-        return tuple(tracked)
-
-    def publish_tool_result(
-        self,
-        uid: str,
-        preview: erlab.interactive.utils._ToolPreview | None,
-        *,
-        operands: tuple[ToolInput, ...] = (),
-        request: ToolRequest | None = None,
-        on_commit: Callable[[], None] | None = None,
-        stale: bool = False,
-    ) -> None:
-        """Register display names and submit an initial or completed calculation."""
-        captured = {
-            item.revision_id: self.revisions._captured_data(item.revision_id)
-            for item in operands
-            if not self.graph.has_revision(item.revision_id)
-        }
-        if preview is None:
-            self.graph.clear_tool_preview(
-                uid,
-                tracked_inputs=operands,
-                captured_inputs=captured,
-                request=request,
-                on_commit=on_commit,
-            )
-            return
-        labels: _InputLabels = ()
-        if preview.operations:
-            tracked = request.inputs if request is not None else operands
-            slots = preview.operations[-1].input_slots()
-            labels = tuple(
-                (slot, _InputLabel(item.name, item.label, None))
-                for slot, item in tool_operands(tracked, slots).items()
-            )
-
-        with ExitStack() as rollback:
-
-            def result_id(alias: str | None) -> str:
-                # The host keeps names for display. The graph owns the numbers.
-                key = self.revisions.add(
-                    source_owner_uid=uid,
-                    graph_owned=True,
-                    input_labels=labels,
-                    output_alias=alias,
-                )
-                rollback.callback(self.revisions.discard_unpublished, key)
-                return key
-
-            key = result_id(preview.output_alias)
-            outputs = {
-                name: (result_id(alias), array, step)
-                for name, (array, step, alias) in preview.outputs.items()
-            }
-            self.graph.adopt_tool_preview(
-                uid,
-                operations=preview.operations,
-                execution=preview.settings,
-                preview=(key, preview.data),
-                request=request,
-                on_commit=on_commit,
-                report=preview.report,
-                retain=preview.retain,
-                outputs=outputs,
-                tracked_inputs=operands,
-                captured_inputs=captured,
-                stale=stale,
-            )
-            rollback.pop_all()
-        for revision in captured:
-            if self.revisions.is_graph_owned(revision):
-                self._retain_host_revision(revision, uid)
-        self._retain_host_revision(key, uid)
-        for output_key, _, _ in outputs.values():
-            self._retain_host_revision(output_key, uid)
 
     def preview_snapshot(
         self, node: _ManagedWindowNode
@@ -1070,18 +1045,9 @@ class _ManagedOperations(QtCore.QObject):
             node.restore_revision_bindings(bindings)
 
         undo.callback(restore)
-        with node._suspend_descendant_propagation():
-            if tool is not None:
-                undo.callback(tool._undo_history_reset())
-                if update.calculation is not None:
-                    tool._install_graph_calculation(
-                        update.calculation, update.data, undo
-                    )
-                elif update.preview is not None:
-                    tool._install_graph_preview(update.preview, undo)
-            elif update.calculation is not None:
-                self._stage_pending_calculation(node, update.calculation, undo)
-            node._stage_snapshot_token()
+        if tool is None and update.calculation is not None:
+            self._stage_pending_calculation(node, update.calculation, undo)
+        node._stage_snapshot_token()
 
     @staticmethod
     def _stage_pending_calculation(node, calculation, undo: ExitStack) -> None:
@@ -1769,6 +1735,60 @@ class _ManagedOperations(QtCore.QObject):
         alias = name if name != revision.history_output_name else None
         return alias, self._record_inputs(applications, revision.revision_id, update)
 
+    def _draw_accepted(
+        self,
+        node: _ManagedWindowNode,
+        draw: Callable[[], Callable[[], None] | None],
+        notifications: list[Callable[[], None]],
+    ) -> None:
+        """Disable a failed view until it displays the current calculation."""
+        tool = node.tool_window
+        if tool is None:
+            return
+
+        def refresh():
+            notify = draw()
+            if tool._disabled_for_draw:
+                tool._disabled_for_draw = False
+                tool.setEnabled(True)
+            return notify
+
+        try:
+            if (notify := refresh()) is not None:
+                notifications.append(notify)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Could not draw the accepted calculation"
+            )
+            if tool.isEnabled():
+                tool._disabled_for_draw = True
+                tool.setEnabled(False)
+            key = self.graph.current_revision(node.uid)
+
+            def retry() -> None:
+                if (
+                    self.manager._operations is not self
+                    or node.tool_window is not tool
+                    or not erlab.interactive.utils.qt_is_valid(tool)
+                    or node.uid not in self.graph
+                    or self.graph.current_revision(node.uid) != key
+                ):
+                    return
+                with (
+                    self.manager._workspace_controller.defer_saves(),
+                    self.graph.deliver(),
+                ):
+                    with (
+                        node._suspend_descendant_propagation(),
+                        node._suspend_snapshot_updates(),
+                        QtCore.QSignalBlocker(tool),
+                    ):
+                        completed = refresh()
+                    if completed is not None:
+                        completed()
+
+            QtCore.QTimer.singleShot(0, functools.partial(notify_after_commit, retry))
+
     @contextmanager
     def _install(
         self, updates: tuple[EvaluatedEntry, ...]
@@ -1782,10 +1802,13 @@ class _ManagedOperations(QtCore.QObject):
                         update.data
                     )
 
-        previews: list[_ManagedWindowNode] = []
+        previews: list[
+            tuple[_ManagedWindowNode, Callable[[], Callable[[], None] | None] | None]
+        ] = []
         views: list[Callable[[], None]] = []
         added: dict[str, None] = {}
 
+        @self.manager._workspace_controller.defer_saves()
         def after_commit() -> None:
             for script in scripts:
                 self.manager._workspace_state.extension_scripts.remember_verified_source(
@@ -1793,6 +1816,21 @@ class _ManagedOperations(QtCore.QObject):
                     script.record.source_hash,
                     script.source_bytes,
                 )
+            # A child QObject can signal even if its editor is blocked. Never
+            # change any live controls while an update can still be rejected.
+            completed: list[Callable[[], None]] = []
+            for node, draw in previews:
+                tool = node.tool_window
+                if tool is not None and node.uid in added:
+                    node._connect_tool_window(tool)
+                    tool._use_graph_inputs(restored=False)
+                if draw is not None and tool is not None:
+                    with (
+                        node._suspend_descendant_propagation(),
+                        node._suspend_snapshot_updates(),
+                        QtCore.QSignalBlocker(tool),
+                    ):
+                        notify_after_commit(self._draw_accepted, node, draw, completed)
             for key in published:
                 self.graph.on_release(key, self.revisions.release_graph_result)
             for update in updates:
@@ -1803,19 +1841,18 @@ class _ManagedOperations(QtCore.QObject):
                     notify_after_commit(self.manager._mark_node_data_dirty, uid)
                 else:
                     notify_after_commit(self.manager._mark_node_state_dirty, uid)
-            if added:
-                # A row or show event can itself request a workspace save.
-                with workspace.defer_saves():
-                    for uid in added:
-                        notify_after_commit(self.manager._insert_imagetool_row, uid)
-                    for uid in added:
-                        # A previous observer can close another result.
-                        window = self.manager._tool_graph.nodes.get(uid)
-                        if window is not None:
-                            notify_after_commit(window.show)
+            for uid in added:
+                notify_after_commit(self.manager._insert_imagetool_row, uid)
+            for uid in added:
+                # A previous observer can close another result.
+                window = self.manager._tool_graph.nodes.get(uid)
+                if window is not None and window.is_imagetool:
+                    notify_after_commit(window.show)
             for publish in views:
                 notify_after_commit(publish)
-            for node in previews:
+            for notify in completed:
+                notify_after_commit(notify)
+            for node, _ in previews:
                 notify_after_commit(self.manager.tree_view.refresh, node.uid)
                 tool = node.tool_window
                 if tool is None:
@@ -1831,11 +1868,7 @@ class _ManagedOperations(QtCore.QObject):
             for update in updates:
                 uid = update.entry_id
                 if update.source_changed:
-                    notify_after_commit(
-                        self.manager._lineage_controller._propagate_source_change_from_uid,
-                        uid,
-                        updated_uids=installed,
-                    )
+                    self.propagate_changes(uid, installed)
                 notify_after_commit(
                     self.manager._schedule_selected_details_refresh, changed_uid=uid
                 )
@@ -1861,18 +1894,36 @@ class _ManagedOperations(QtCore.QObject):
                     track_revision(update.revision.revision_id)
                 if update.display is not None:
                     track_revision(update.display.revision.revision_id)
+                placement = self._placements.get(uid)
+                if placement is not None and placement.editor is not None:
+                    node = placement.editor
+                    if update.calculation is None or node.tool_window is None:
+                        raise ValueError("The editor is no longer available")
+                    self._bind_new_inputs(
+                        node.tool_window, update.calculation.inputs, rollback
+                    )
+                    added[uid] = None
+                    self.manager._register_child_node(node)
+                    rollback.callback(self.manager._unregister_node_view, uid)
+                    application = update.calculation.application
+                    if application is None or application.is_source_view:
+                        # The window already displays this input and its calibration.
+                        previews.append((node, None))
+                        continue
                 if node is not None:
-                    if update.preview is not None or update.calculation is not None:
+                    if update.calculation is not None:
                         if (
                             node.tool_window is None
                             and node.pending_workspace_tool_payload is None
                         ):
                             raise ValueError("The calculation is no longer available")
-                        previews.append(node)
-                        if node.tool_window is not None:
-                            blockers.enter_context(
-                                QtCore.QSignalBlocker(node.tool_window)
-                            )
+                        tool = node.tool_window
+                        draw = (
+                            None
+                            if tool is None
+                            else tool._prepare_graph_view(update.calculation)
+                        )
+                        previews.append((node, draw))
                 else:
                     added[uid] = None
             with ExitStack() as notifications:
@@ -1894,9 +1945,9 @@ class _ManagedOperations(QtCore.QObject):
                             uid = update.entry_id
                             placement = self._placements.get(uid)
                             layout = placement.layout if placement else None
-                            if uid in added:
+                            if uid in added and update.calculation is None:
                                 rollback.callback(self._remove_uncommitted_window, uid)
-                            elif update.preview is None and update.calculation is None:
+                            elif update.calculation is None:
                                 node = self.manager._node_for_target(uid)
                                 if node.is_imagetool:
                                     if node.imagetool is None:
@@ -1930,7 +1981,11 @@ class _ManagedOperations(QtCore.QObject):
                                 )
                     for update in updates:
                         key = update.revision.revision_id
-                        if key in self.revisions and not self.revisions.has_data(key):
+                        if (
+                            update.calculation is None
+                            and key in self.revisions
+                            and not self.revisions.has_data(key)
+                        ):
                             # Revert can make an intermediate result the source again.
                             self.revisions.attach_checkpoint(key, update.data)
                             rollback.callback(self.revisions.release_checkpoint, key)
@@ -2023,11 +2078,12 @@ class _ManagedOperations(QtCore.QObject):
         node = self.manager._tool_graph.nodes.get(uid)
         if update.forked_from is not None:
             destination = _Placement(None, {}, self.output_name(update.forked_from))
-        name = (
-            destination.output_name
-            if destination is not None and destination.output_name is not None
-            else self.output_name(uid)
-        )
+        if destination is not None and destination.output_name is not None:
+            name = destination.output_name
+        elif update.calculation is not None:
+            name = update.revision.history_output_name or "result"
+        else:
+            name = self.output_name(uid)
         # An edited or refreshed step can have no window of its own. Its row
         # needs the recorded inputs while the graph owns the calculated array.
         earlier = {rev.revision_id: rev for rev, _ in update.earlier}
@@ -2051,17 +2107,14 @@ class _ManagedOperations(QtCore.QObject):
             )
         alias, labels = self._presentation(update.revision, name, earlier, update)
         checkpoint = self._pending_checkpoints.get(update.revision.revision_id)
-        if (
-            update.preview is not None or update.calculation is not None
-        ) and node is not None:
+        if update.calculation is not None and node is not None:
             self._install_preview(node, update, rollback)
             if update.revision.revision_id in self.revisions:
                 return
-            self.revisions.adopt_result(
-                update.revision.revision_id,
-                update.data,
-                None,
-                uid,
+            self.revisions.add(
+                revision_id=update.revision.revision_id,
+                source_owner_uid=uid,
+                graph_owned=True,
                 output_alias=alias,
                 input_labels=labels,
             )

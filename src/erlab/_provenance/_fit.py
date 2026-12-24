@@ -12,8 +12,6 @@ from concurrent.futures import CancelledError
 import numpy as np
 import xarray as xr
 
-from erlab._provenance._settings import ExecutionSettings
-from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.analysis.fit._parameter import (
     _broadcast_uncertainty,
     _fit_along,
@@ -25,7 +23,6 @@ if typing.TYPE_CHECKING:
 
     import lmfit
 
-    from erlab._provenance._operations import ModelFitOperation
 
 FIT_CURVE = "__ftool_fit_result__"
 FIT_ROWS = "__ftool_fit_results__"
@@ -329,12 +326,24 @@ def fit_code_entry(blob: np.ndarray):
 def _fit_again(
     data: xr.DataArray,
     coord: Hashable,
-    model: lmfit.Model,
+    model: lmfit.Model | None,
     params: lmfit.Parameters | dict[str, typing.Any],
     config: dict[str, typing.Any],
     inputs: Mapping[str, xr.DataArray],
     cancelled: Callable[[], bool],
 ) -> xr.Dataset:
+    if model is None:
+        import lmfit
+
+        from erlab.analysis.fit._serialization import loads_model
+
+        model = loads_model(config["model"][1])
+        # An expression closes over its evaluator. Keep process streams out of
+        # the fitted model, as lmfit already does for parameter expressions.
+        for component in model.components:
+            if isinstance(component, lmfit.models.ExpressionModel):
+                component.asteval.writer = lmfit.parameter.Writer()
+                component.asteval.err_writer = lmfit.parameter.Writer()
     if config["domain"] is not None:
         data = data.sel({coord: slice(*config["domain"])})
     if not data.sizes[coord]:
@@ -345,13 +354,20 @@ def _fit_again(
         if coord in weights.dims:
             weights = weights.sel({coord: data[coord]})
         if key == "uncertainty":
-            weights = 1.0 / _broadcast_uncertainty(data, weights)
+            weights = _broadcast_uncertainty(data, weights)
+            _validate_uncertainty_values(data, weights)
+        else:
+            _validate_weights_values(data, _broadcast_weights(data, weights))
     if config["normalize_mean"]:
         mean = float(np.nanmean(data.values))
         if np.isfinite(mean) and not np.isclose(mean, 0.0):
             data = data / mean
             if weights is not None:
-                weights = weights * abs(mean)
+                weights = (
+                    weights / abs(mean) if key == "uncertainty" else weights * abs(mean)
+                )
+    if key == "uncertainty" and weights is not None:
+        weights = 1.0 / weights
 
     ds = fit_curve(
         data,
@@ -365,150 +381,31 @@ def _fit_again(
         timeout=config["timeout"],
         cancelled=cancelled,
     )
-    if not ds.modelfit_results.item().success:
+    result = ds.modelfit_results.item()
+    limit = config["max_nfev"]
+    # lmfit returns a partial curve when the user limits the evaluations.
+    # A separate optimizer failure must leave the last accepted fit intact.
+    if not result.success and not (limit and result.aborted and result.nfev >= limit):
         raise ValueError("The fit did not converge")
     return ds
 
 
-def refit(
-    inputs: Mapping[str, xr.DataArray],
-    blob: xr.DataArray,
-    operation: ModelFitOperation | None,
-    cancelled: Callable[[], bool],
-) -> tuple[xr.DataArray, xr.Dataset, xr.Dataset, tuple[lmfit.Parameters, ...]]:
-    """Refit exactly the submitted curves, including those outside the current plot.
-
-    Only the graph calls this after authorization. The sparse report records
-    individual runs, including the starts of propagated fits. A native batch
-    operation specifies the model and parameters for its entire output range.
-    """
-    data = inputs["data"]
-    rows = blob.name == FIT_ROWS
-    old = fit_serialization.deserialize_dataset(blob.values)
-    if data.ndim != (2 if rows else 1):
-        raise ValueError("The fit input changed dimensions")
-    if rows:
-        if "row_range" not in blob.attrs or "__figure_fit_metadata__" not in old:
-            raise ValueError("Run a fit to record the fit settings and selected rows")
-        indices = [int(i) for i in old[ROW_INDEX].values]
-        first, last = map(int, blob.attrs["row_range"])
-        metadata = [
-            json.loads(value) for value in old["__figure_fit_metadata__"].values
-        ]
-    else:
-        indices, metadata = [0], [dict(old.attrs)]
-        first, last = 0, 1
-    if not indices or len(indices) != len(set(indices)):
-        raise ValueError("Invalid fitted row indices")
-    if not all(
-        "__figure_fit_configuration__" in m and "__figure_fit_execution__" in m
-        for m in metadata
-    ):
-        raise ValueError("Run a fit to record the fit settings")
-    configurations = [json.loads(m["__figure_fit_configuration__"]) for m in metadata]
-    (coord,) = (d for d in data.dims if str(d) == configurations[0]["coordinate"])
-    row = next((d for d in data.dims if d != coord), None)
-    size = data.sizes[row] if rows else 1
-    if min(indices) < 0 or max(indices) >= size or not 0 <= first < last <= size:
-        raise ValueError("The scan no longer contains all fitted rows")
-    if operation is not None and (
-        operation.fit_dim != coord
-        or operation.broadcast_dim != row
-        or not set(range(first, last)).issubset(indices)
-    ):
-        raise ValueError("The recorded batch does not cover the requested rows")
-    uncertainty = _validate_uncertainty_input(data, inputs.get("uncertainty"))
-    weights = _validate_weights_input(data, inputs.get("weights"))
-    weighting = (
-        "weights"
-        if weights is not None
-        else "uncertainty"
-        if uncertainty is not None
-        else None
-    )
-    token = weighting_token(inputs.get(weighting) if weighting else None)
-    params: list[lmfit.Parameters | None] = [None] * size
-    results, ranges = [], []
-    for i, (index, settings, config) in enumerate(
-        zip(indices, metadata, configurations, strict=True)
-    ):
-        if cancelled():
-            raise CancelledError
-        if config["coordinate"] != str(coord) or config["weighting"] != weighting:
-            raise ValueError("The fit operands do not match the submitted settings")
-        previous = old.modelfit_results.values.flat[i]
-        execution = ExecutionSettings.from_options(
-            json.loads(settings["__figure_fit_execution__"])
-        )
-        model, initial = previous.model, previous.init_params
-        if operation is not None and first <= index < last:
-            model = operation._model()
-            initial = operation.row_parameters(index - first, last - first)
-            config.update(
-                method=operation.method,
-                normalize_mean=operation.normalize,
-                scale_covar=operation.scale_covar,
-                max_nfev=operation.max_nfev or 0,
+def row_output(data, coord, row, params, results, ranges):
+    """Align the fitted curves and build the entire parameter table once."""
+    mixed = len(set(ranges)) > 1
+    if mixed or ranges[0] is not None:
+        full = (float(data[coord].min()), float(data[coord].max()))
+        results = [
+            ds.assign_coords(
+                {
+                    RANGE_MIN: (ROW_INDEX, [(domain or full)[0]]),
+                    RANGE_MAX: (ROW_INDEX, [(domain or full)[1]]),
+                }
             )
-        if initial is None:
-            raise ValueError("The fit has no recorded initial parameters")
-        operands = {
-            name: value.isel({row: index}) if rows and row in value.dims else value
-            for name, value in inputs.items()
-        }
-        ds = execution.run(
-            _fit_again,
-            operands["data"],
-            coord,
-            model,
-            initial,
-            config,
-            operands,
-            cancelled=cancelled,
-        )
-        config["weighting_values"] = token
-        # Keep the submitted figure recipe for export. Its replay inputs are
-        # rebound to the current graph branch only when a figure is copied.
-        if "__figure_fit_provenance__" in settings:
-            ds.attrs["__figure_fit_provenance__"] = settings[
-                "__figure_fit_provenance__"
-            ]
-        ds.attrs.update(
-            __figure_fit_captured__=1,
-            __figure_fit_configuration__=json.dumps(config),
-            __figure_fit_execution__=settings["__figure_fit_execution__"],
-        )
-        params[index] = ds.modelfit_results.item().params
-        if rows:
-            ds = ds.expand_dims({ROW_INDEX: [index]})
-            domain = config["domain"]
-            ranges.append(None if domain is None else tuple(sorted(domain)))
-        results.append(ds)
-    if rows:
-        mixed = len(set(ranges)) > 1
-        if mixed or ranges[0] is not None:
-            full = (float(data[coord].min()), float(data[coord].max()))
-            results = [
-                ds.assign_coords(
-                    {
-                        RANGE_MIN: (ROW_INDEX, [(domain or full)[0]]),
-                        RANGE_MAX: (ROW_INDEX, [(domain or full)[1]]),
-                    }
-                )
-                for ds, domain in zip(results, ranges, strict=True)
-            ]
-        combined = concat_results(data, coord, results, ROW_INDEX, mixed_ranges=mixed)
-        preview = parameter_table(data, row, slice(first, last), params)
-        if preview is None:
-            raise ValueError("The fit did not return any parameters")
-    else:
-        combined = results[0]
-        preview = combined.modelfit_best_fit
-    encoded = fit_serialization.serialize_dataset(combined)
-    updated = xr.Dataset({blob.name: (blob.dims, encoded, blob.attrs)})
-    return (
-        preview,
-        updated,
-        combined,
-        tuple(result.params for result in old.modelfit_results.values.flat),
-    )
+            for ds, domain in zip(results, ranges, strict=True)
+        ]
+    combined = concat_results(data, coord, results, ROW_INDEX, mixed_ranges=mixed)
+    preview = parameter_table(data, row, slice(None), params)
+    if preview is None:
+        raise ValueError("The fit did not return any parameters")
+    return preview, combined

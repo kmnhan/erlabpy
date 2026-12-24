@@ -16,7 +16,7 @@ task = win._edge_fit_task()
 results: list[tuple[xr.DataArray, xr.DataArray]] = []
 failures: list[str] = []
 task.signals.sigFinished.connect(
-    lambda center, stderr: results.append((center, stderr))
+    lambda completed: results.append(completed.view().auxiliary[:2])
 )
 task.signals.sigFailed.connect(failures.append)
 

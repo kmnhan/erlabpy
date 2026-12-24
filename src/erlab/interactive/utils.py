@@ -35,7 +35,7 @@ import warnings
 import weakref
 import webbrowser
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 import numpy.typing as npt
@@ -107,12 +107,12 @@ if typing.TYPE_CHECKING:
         CodeTrustEntrySource,
         CodeTrustManifest,
     )
+    from erlab._provenance._calculation import CompletedCalculation
     from erlab._provenance._document import _ToolOperand
     from erlab._provenance._graph import (
         EvaluatedCalculation,
-        EvaluatedPreview,
+        ImportedResult,
         ToolOutputChange,
-        ToolRequest,
     )
     from erlab._provenance._model import (
         ScriptInput,
@@ -122,7 +122,6 @@ if typing.TYPE_CHECKING:
     )
     from erlab._provenance._records import Application, ToolInput
     from erlab._provenance._replay import ReplayStore
-    from erlab._provenance._settings import ExecutionSettings
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -3508,21 +3507,6 @@ def _normalize_tool_output_id(output_id: str | enum.Enum) -> str:
     return output_id
 
 
-@dataclass(frozen=True, kw_only=True)
-class _ToolPreview:
-    """An accepted calculation shared by the named outputs of one tool."""
-
-    data: xr.DataArray
-    settings: ExecutionSettings
-    operations: tuple[ToolProvenanceOperation, ...]
-    report: xr.Dataset | None = None
-    retain: bool = False
-    outputs: Mapping[
-        str, tuple[xr.DataArray, ToolProvenanceOperation | None, str | None]
-    ] = field(default_factory=dict)
-    output_alias: str | None = None
-
-
 @dataclass(frozen=True)
 class _AcceptedCalculation:
     """Accepted scan, controls and report during an input change."""
@@ -3617,9 +3601,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
       ``_defer_source_refresh()`` before returning ``False``.
 
     - For a tool with graph results, implement ``_update_inputs`` for standalone
-      use. The graph runs managed updates. Install the supplied result in
-      ``_install_graph_preview`` or ``_install_graph_calculation`` and register
-      rollback actions with the supplied exit stack.
+      use. Submit managed calculations with ``graph.apply_tool``. Validate the
+      view in ``_prepare_graph_view`` and return a function that draws it after
+      the graph accepts all results.
 
     - `validate_update_inputs` can normalize or reject the complete input mapping
       before `update_inputs` runs. Raise an exception to mark the source as
@@ -3666,9 +3650,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
       signal also advances ``provenance_revision``.
 
     - A callback tool calls ``_notify_data_changed()`` when it accepts new data.
-      For a graph calculation started in the editor, call ``_calculation_request()``
-      and install the result with ``_install_calculation(request)``. Use
-      ``_notify_output_settings_changed`` to change one output of a calculation.
+      Use ``_notify_output_settings_changed`` to change one output of a calculation.
     """
 
     tool_name: str = "tool"
@@ -3734,6 +3716,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         restore_defer = _TOOL_WINDOW_RESTORE_DEFER.get()
+        self._completed_calculation: CompletedCalculation | None = None
 
         initialize_plot_defaults()
 
@@ -3811,6 +3794,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
         self._save_tool_data_references = False
         self._save_graph_results: frozenset[str] | None = None
+        self._disabled_for_draw = False
         self._save_tool_data_reference_node_uids: frozenset[str] | None = None
         self._save_tool_data_reference_validator: (
             Callable[[Mapping[str, typing.Any], xr.DataArray], bool] | None
@@ -4649,15 +4633,41 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @classmethod
     def _uses_graph(cls) -> bool:
         """Distinguish an accepted run from a tool with only output callbacks."""
-        return cls._graph_preview is not ToolWindow._graph_preview or bool(
+        return cls._prepare_graph_view is not ToolWindow._prepare_graph_view or bool(
             cls._result_definitions()
         )
 
-    def _accepted_result_settings(self) -> ExecutionSettings:
-        """Return the execution settings captured when the tool computed its results."""
-        from erlab._provenance._settings import ExecutionSettings
+    def _initial_calculation(
+        self,
+    ) -> tuple[ToolProvenanceOperation, ...] | ImportedResult | CompletedCalculation:
+        """Return the initial instructions or completed data from outside the graph."""
+        items = self._accepted_result_items()
+        return self._external_result(items) if items else ()
 
-        return ExecutionSettings()
+    def _external_result(self, items: Mapping[str, xr.DataArray]) -> ImportedResult:
+        from erlab._provenance._graph import ImportedResult
+
+        definitions = self._result_definitions()
+        if not items or items.keys() != definitions.keys():
+            raise ValueError("Supply all the declared results together")
+        results = {name: items[key] for key, (name, _) in definitions.items()}
+        return ImportedResult(
+            results.pop(None),
+            outputs={k: v for k, v in results.items() if k is not None},
+        )
+
+    def _import_results(self, **items: xr.DataArray) -> None:
+        """Import external data into a managed tool. No arguments clears the result."""
+        owner = self._calculation_node
+        if (
+            owner is None
+            or type(self)._prepare_graph_view is not ToolWindow._prepare_graph_view
+        ):
+            raise RuntimeError("Only managed external results can be imported")
+        if items:
+            owner.graph.import_tool_result(owner.uid, self._external_result(items))
+        else:
+            owner.graph.apply_tool(owner.uid)
 
     def _make_refit_control(
         self, parent: QtWidgets.QWidget | None = None
@@ -4670,7 +4680,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @QtCore.Slot(bool)
     def _set_refit_on_update(self, enabled: bool) -> None:
         # Undo and Redo can restore the control with its signals blocked.
-        if (owner := self._input_owner) is not None:
+        if (
+            owner := self._input_owner
+        ) is not None and owner.graph.recalculate_on_update(owner.uid) != enabled:
             owner.graph.set_recalculate(owner.uid, enabled=enabled)
         if self._refit_control is not None:
             self._refit_control.setChecked(enabled)
@@ -4731,31 +4743,28 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             else cls._code_trust_payload_entries_from_saved_dataset(report) or (),
         )
 
-    def _install_graph_calculation(
-        self,
-        calculation: EvaluatedCalculation,
-        data: xr.DataArray,
-        undo: contextlib.ExitStack,
-    ) -> None:
-        """Install a complete calculation in an already open editor."""
-        raise NotImplementedError
+    def _prepare_graph_view(
+        self, calculation: EvaluatedCalculation
+    ) -> Callable[[], Callable[[], None] | None]:
+        """Prepare a draw function. It can return a notification for after drawing."""
+        items = {}
+        result = calculation.result
+        if result is not None:
+            arrays = dict(
+                zip(
+                    (name for name, _ in calculation.entry.outputs),
+                    result.secondary,
+                    strict=True,
+                )
+            )
+            for key, (name, _) in self._result_definitions().items():
+                items[key] = result.data if name is None else arrays[name]
 
-    def _install_graph_preview(
-        self, preview: EvaluatedPreview, undo: contextlib.ExitStack
-    ) -> None:
-        """Install a result computed from the recorded operations during Refresh."""
-        raise NotImplementedError
+        def draw() -> None:
+            self._bind_calculation_inputs(calculation.inputs)
+            self._restore_persistence_data_items(items, xr.Dataset())
 
-    def _fit_curve_preview(self, result: xr.Dataset | None) -> _ToolPreview | None:
-        """Retain the fitted curve and its report even without a named view."""
-        if result is None:
-            return None
-        return _ToolPreview(
-            data=result.modelfit_best_fit,
-            settings=self._accepted_result_settings(),
-            operations=(),
-            report=self._calculation_report(),
-        )
+        return draw
 
     def _calculation_report(self) -> xr.Dataset | None:
         """Supply the report once, when accepting a completed calculation."""
@@ -4779,51 +4788,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             return None
         key = attached.graph.tool_result_revisions(attached.uid).get(output_id)
         return None if key is None else attached.graph.data(key)
-
-    def _graph_preview(self) -> _ToolPreview | None:
-        """Return the accepted arrays and operations without generating a script."""
-        items = self._accepted_result_items()
-        if not items:
-            return None
-        outputs = {}
-        setup = None
-        for key, (output_id, definition) in self._result_definitions().items():
-            data = items[key]
-            declaration = definition.provenance
-            steps = (
-                ()
-                if declaration is None or declaration.operations_method is None
-                else self._declared_operations(
-                    declaration.operations_method,
-                    primary_input=self.primary_input,
-                    data=data,
-                )
-            )
-            inputs = (steps[:-1], steps[-1].input_slots()) if steps else ()
-            if setup is not None and inputs != setup:
-                raise ValueError("Tool results must share their input operations")
-            setup = inputs
-            name = (
-                None
-                if declaration is None or not steps
-                else self._declared_active_name(
-                    declaration, primary_input=self.primary_input, data=data
-                )
-            )
-            if output_id is None:
-                primary = data
-                operations = steps
-                alias = name
-            else:
-                outputs[output_id] = (data, steps[-1] if steps else None, name)
-        return _ToolPreview(
-            data=primary,
-            settings=self._accepted_result_settings(),
-            operations=operations,
-            retain=True,
-            outputs=outputs,
-            output_alias=alias,
-        )
 
     def _graph_output_name(self, output_id: str) -> str | None:
         """Return a specific variable name for a calculated output."""
@@ -4886,53 +4850,23 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self.sigStateChanged.emit()
         self.sigInfoChanged.emit()
 
-    @typing.final
-    def _publish_accepted_data(self, request: ToolRequest | None = None) -> None:
-        # A listener may save or edit the tool from either public signal.
-        # Supply this run to the graph before notifying those listeners.
-        if (node := self._calculation_node) is not None:
-            if request is None:
-                raise ValueError("A managed calculation needs a graph request")
-            try:
-                node._publish_calculation(self._graph_preview(), request)
-            except Exception:
-                self._abort_calculation(request)
-                raise
-        self.sigDataChanged.emit()
-
     @contextlib.contextmanager
-    def _install_calculation(
-        self, request: ToolRequest | None
-    ) -> Iterator[contextlib.ExitStack]:
-        """Keep editor changes reversible until the graph accepts this run."""
-        if (
-            not self._restoring_from_dataset
-            and not self._flushing_restore_work
-            and not self._request_current(request)
-        ):
-            raise ValueError("A managed calculation needs a current graph request")
+    def _standalone_calculation(self) -> Iterator[None]:
+        """Complete a standalone update without a graph or a publication token."""
+        self._require_standalone()
         try:
-            with contextlib.ExitStack() as undo:
-                with (
-                    QtCore.QSignalBlocker(self)
-                    if request is not None
-                    else contextlib.nullcontext()
-                ):
-                    yield undo
-                if self._source_refresh_deferred:
-                    self.finalize_source_refresh()
-                else:
-                    self._notify_data_changed(request=request)
-                undo.pop_all()
+            yield
+            if self._source_refresh_deferred:
+                self.finalize_source_refresh()
+            else:
+                self._notify_data_changed()
         except Exception:
             if self._source_refresh_deferred:
                 self.abort_source_refresh()
-            else:
-                self._abort_calculation(request)
             raise
 
     @typing.final
-    def _notify_data_changed(self, *, request: ToolRequest | None = None) -> None:
+    def _notify_data_changed(self) -> None:
         """Report new input data or a completed or discarded calculation."""
         if not (
             self._source_refreshing
@@ -4940,7 +4874,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             or self._restoring_from_dataset
             or self._flushing_restore_work
         ):
-            self._publish_accepted_data(request)
+            self._require_standalone()
+            self.sigDataChanged.emit()
         self.sigInfoChanged.emit()
 
     def _prompt_existing_output_imagetool(
@@ -5152,6 +5087,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                         for name, data in self._calculation_inputs().items()
                     }
                 )
+            self._completed_calculation = None
             self._script_inputs = ()
             self._primary_input = None
             self._set_input_resolver(None)
@@ -5191,25 +5127,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def active_script_inputs(self) -> tuple[ScriptInput, ...]:
         """Return accepted inputs and inputs held by an active refresh."""
         return self._input_state().active_script_inputs
-
-    def _calculation_request(
-        self, *, execution: ExecutionSettings | None = None
-    ) -> ToolRequest | None:
-        """Capture a worker's operands before the worker starts."""
-        attached = self._calculation_node
-        if attached is None or attached.uid not in attached.graph:
-            return None
-        return attached.graph.tool_request(attached.uid, execution=execution)
-
-    def _request_current(self, request: ToolRequest | None) -> bool:
-        node = self._calculation_node
-        if request is None:
-            return node is None
-        return node is not None and node.graph.request_current(request)
-
-    def _abort_calculation(self, request: ToolRequest | None) -> None:
-        if request is not None and (node := self._calculation_node) is not None:
-            node.graph.abort_tool(request)
 
     def _retain_before_input_change(
         self,
@@ -5493,7 +5410,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 "stale" if rerun_requested and not self._source_auto_update else "fresh"
             )
             self._set_source_state(state)
-            self._publish_accepted_data()
+            self._require_standalone()
+            self.sigDataChanged.emit()
         if rerun_requested and self._source_auto_update:
             single_shot(self, 0, self._rerun_source_refresh)
 

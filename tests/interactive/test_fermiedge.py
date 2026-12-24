@@ -169,7 +169,7 @@ def test_fermi_fit_workers_use_python_stack_setting(qtbot, gold, monkeypatch) ->
     )
     win = goldtool(gold, execute=False)
     qtbot.addWidget(win)
-    thread = ResolutionFitThread(gold.mean("alpha"), {}, timeout=1.0)
+    thread = _resolution_thread(gold)
 
     assert win._threadpool.stackSize() == 8 * 1024 * 1024
     assert thread.stackSize() == 8 * 1024 * 1024
@@ -612,7 +612,7 @@ def test_goldtool_deferred_restore_legacy_fit_snapshot(
     assert restored._pending_persisted_fit_snapshot is None
     xr.testing.assert_equal(restored.edge_center, win.edge_center)
     xr.testing.assert_equal(restored.edge_stderr, win.edge_stderr)
-    preview = restored._graph_preview()
+    preview = restored._initial_calculation()
     assert preview is not None
     assert preview.report is not None
     np.testing.assert_array_equal(
@@ -621,7 +621,7 @@ def test_goldtool_deferred_restore_legacy_fit_snapshot(
     np.testing.assert_array_equal(
         preview.report[restored._PERSISTED_EDGE_STDERR_VAR], win.edge_stderr
     )
-    assert not preview.operations
+    assert restored._accepted_fit is None
 
 
 def test_goldtool_deferred_restore_resaves_fit_payload_before_show(
@@ -837,7 +837,7 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(
 ) -> None:
     win = goldtool(gold, execute=False, data_name="gold_input")
     qtbot.addWidget(win)
-    assert win._graph_preview() is None
+    assert win._initial_calculation() == ()
     win.params_edge.widgets["T (K)"].setValue(42)
     with xr.set_options(keep_attrs=True):
         task = win._edge_fit_task()
@@ -845,15 +845,17 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(
     win.params_edge.widgets["T (K)"].setValue(85)
     win.params_roi.modify_roi(x0=-8.0, x1=8.0, y0=-0.2, y1=0.1)
     center = win.data.mean("eV")
-    win.post_fit(center, xr.ones_like(center), task=task)
-    preview = win._graph_preview()
-    assert preview is not None
-    assert preview.report is not None
-    np.testing.assert_array_equal(
-        preview.report[win._PERSISTED_EDGE_CENTER_VAR], center
+    monkeypatch.setattr(
+        GoldFitOperation, "fit_edge", lambda *a, **kw: (center, xr.ones_like(center))
     )
-    assert preview.settings.as_dict()["keep_attrs"] is True
-    assert preview.operations == (task.operation,)
+    task.signals.sigFinished.connect(win._fit_completed)
+    with xr.set_options(keep_attrs=True):
+        task.run()
+    model = win._accepted_model()
+    report = win._calculation_report()
+    np.testing.assert_array_equal(report[win._PERSISTED_EDGE_CENTER_VAR], center)
+    assert task.settings.as_dict()["keep_attrs"] is True
+    assert win._accepted_fit == task.operation
     assert "temp=42" in win.current_provenance_spec().display_code()
 
     # Neither a display toggle nor a change of correction grid should fit again.
@@ -867,19 +869,19 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(
     assert not updates
     win.params_poly.widgets["Shift coords"].click()
     assert updates == [win.Output.CORRECTED]
-    assert win._graph_preview().data is preview.data
+    assert win._accepted_model() is model
 
     win.params_poly.widgets["Degree"].setValue(3)
     assert updates == [win.Output.CORRECTED, "fit"]
-    fit = win._graph_preview().operations[-1]
+    fit = win._accepted_fit
     assert isinstance(fit, GoldFitOperation)
     assert fit == task.operation.model_copy(update={"degree": 3})
     restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
     qtbot.addWidget(restored)
     assert isinstance(restored, GoldTool)
     assert restored.params_edge.values["T (K)"] == 85
-    assert restored._graph_preview().operations == (fit,)
-    assert restored._graph_preview().settings == preview.settings
+    assert restored._accepted_fit == fit
+    assert restored._fit_settings == task.settings
     xr.testing.assert_identical(restored.edge, win.edge)
 
 
@@ -893,8 +895,7 @@ def test_goldtool_named_target_uses_the_accepted_model(qtbot, gold, spline) -> N
     _configure_goldtool_state(win, spline=spline)
     center = 0.04 + 1e-5 * gold.alpha - 3e-4 * gold.alpha**2
     win.post_fit(center, xr.full_like(center, 0.001))
-    preview = win._graph_preview()
-    assert preview is not None
+    preview = win._initial_calculation()
     assert win._graph_output_inputs(win.Output.EDGE) == {"target": "data"}
     assert win._graph_output_inputs(win.Output.CORRECTED) == {"target": "data_corr"}
     (edge,) = win._graph_output_operations(win.Output.EDGE)
@@ -918,7 +919,7 @@ def test_goldtool_named_target_uses_the_accepted_model(qtbot, gold, spline) -> N
     assert restored.script_inputs == inputs
     xr.testing.assert_identical(restored.data_corr, target)
     xr.testing.assert_identical(restored.corrected, expected)
-    assert restored._graph_preview().operations == preview.operations
+    xr.testing.assert_identical(restored._accepted_model(), preview.data)
 
 
 def test_goldtool_ignores_worker_after_input_rebinding(
@@ -936,11 +937,10 @@ def test_goldtool_ignores_worker_after_input_rebinding(
     win.set_script_inputs(
         (ScriptInput(name="data", revision_id="changed"),), primary_input="data"
     )
-    center = win.data.mean("eV")
     with qtbot.assertNotEmitted(win.sigDataChanged):
-        task.signals.sigFinished.emit(center, xr.ones_like(center))
+        task.signals.sigFinished.emit(None)
     assert win._fit_task is None
-    assert win._graph_preview() is None
+    assert win._initial_calculation() == ()
 
 
 def test_goldtool_edge_output_uses_current_result_and_direct_provenance(
@@ -1192,9 +1192,8 @@ def test_goldtool_apply_inputs_ignores_late_results_from_aborted_task(
     assert not hasattr(win, "edge_center")
     assert win.result is None
 
-    stale_center = gold.mean("eV")
-    stale_stderr = xr.ones_like(stale_center)
-    win.post_fit(stale_center, stale_stderr, task=stale_task)
+    stale_task.signals.sigFinished.connect(win._fit_completed)
+    stale_task.signals.sigFinished.emit(None)
 
     assert not hasattr(win, "edge_center")
     assert win.result is None
@@ -1232,9 +1231,7 @@ def test_goldtool_abort_fit_task_ignores_late_worker_signals(
 
     win._abort_fit_task()
     task.signals.sigIterated.emit(1)
-    edge_center = gold.mean("eV")
-    edge_stderr = xr.ones_like(edge_center)
-    task.signals.sigFinished.emit(edge_center, edge_stderr)
+    task.signals.sigFinished.emit(None)
     task.signals.sigFailed.emit("late failure")
 
     assert win._fit_task is None
@@ -1295,25 +1292,30 @@ def test_edge_fit_task_rejects_changed_options(gold, monkeypatch) -> None:
 
 def test_edge_fit_task_keeps_cpu_count_in_private_worker(gold, monkeypatch) -> None:
     def observe(self, data, *, n_jobs=None, **kwargs):
-        return xr.DataArray(os.getpid()), xr.DataArray(n_jobs)
+        along = data[self.along]
+        return (
+            along.copy(data=np.full(along.shape, float(os.getpid()))),
+            along.copy(data=np.full(along.shape, float(n_jobs))),
+        )
 
     monkeypatch.setattr(GoldFitOperation, "fit_edge", observe)
     with xr.set_options(keep_attrs=False):
         task = _edge_fit_task(gold)
     results = []
-    task.signals.sigFinished.connect(lambda pid, jobs: results.append((pid, jobs)))
+    task.signals.sigFinished.connect(results.append)
     with xr.set_options(keep_attrs=True):
         task.run()
     (result,) = results
-    assert result[0].item() != os.getpid()
-    assert result[1].item() == task.num_cpu
+    pid, jobs, _ = result.view().auxiliary
+    assert (pid != os.getpid()).all()
+    assert (jobs == task.num_cpu).all()
 
 
 def test_edge_fit_task_aborted_before_run_skips_fit(gold, monkeypatch) -> None:
     task = _edge_fit_task(gold)
     events: list[str] = []
     task.signals.sigIterated.connect(lambda _n: events.append("iterated"))
-    task.signals.sigFinished.connect(lambda _center, _stderr: events.append("finished"))
+    task.signals.sigFinished.connect(lambda _result: events.append("finished"))
     task.signals.sigFailed.connect(lambda _message: events.append("failed"))
 
     def fail_edge(*_args, **_kwargs):
@@ -1336,7 +1338,7 @@ def test_edge_fit_task_aborted_after_progress_skips_fit(gold, monkeypatch) -> No
         task.abort_fit()
 
     task.signals.sigIterated.connect(abort_after_progress)
-    task.signals.sigFinished.connect(lambda _center, _stderr: events.append("finished"))
+    task.signals.sigFinished.connect(lambda _result: events.append("finished"))
     task.signals.sigFailed.connect(lambda _message: events.append("failed"))
 
     def fail_edge(*_args, **_kwargs):
@@ -1355,7 +1357,7 @@ def test_edge_fit_task_aborted_during_parallel_setup_skips_fit(
     task = _edge_fit_task(gold)
     events: list[str] = []
     task.signals.sigIterated.connect(lambda _n: events.append("iterated"))
-    task.signals.sigFinished.connect(lambda _center, _stderr: events.append("finished"))
+    task.signals.sigFinished.connect(lambda _result: events.append("finished"))
     task.signals.sigFailed.connect(lambda _message: events.append("failed"))
 
     original = joblib.Parallel.__init__
@@ -1378,7 +1380,7 @@ def test_edge_fit_task_aborted_after_fit_skips_finished_signal(
     task = _edge_fit_task(gold)
     events: list[str] = []
     task.signals.sigIterated.connect(lambda _n: events.append("iterated"))
-    task.signals.sigFinished.connect(lambda _center, _stderr: events.append("finished"))
+    task.signals.sigFinished.connect(lambda _result: events.append("finished"))
     task.signals.sigFailed.connect(lambda _message: events.append("failed"))
 
     edge_center = gold.mean("eV")
@@ -1402,9 +1404,8 @@ def test_goldtool_late_task_results_do_not_update_while_closing(qtbot, gold) -> 
     win._fit_task = task
     win._fit_closing = True
 
-    edge_center = gold.mean("eV")
-    edge_stderr = xr.ones_like(edge_center)
-    win.post_fit(edge_center, edge_stderr, task=task)
+    task.signals.sigFinished.connect(win._fit_completed)
+    task.signals.sigFinished.emit(None)
 
     assert win._fit_task is task
     assert not hasattr(win, "edge_center")
@@ -1501,7 +1502,7 @@ def test_goldtool_perform_edge_fit_skips_empty_selection(
     assert threadpool.started_tasks == []
 
 
-def test_goldtool_post_fit_accepts_current_task(qtbot, gold) -> None:
+def test_goldtool_accepts_current_task(qtbot, gold, monkeypatch) -> None:
     win: GoldTool = goldtool(gold, execute=False)
     qtbot.addWidget(win)
     task = win._edge_fit_task()
@@ -1512,7 +1513,11 @@ def test_goldtool_post_fit_accepts_current_task(qtbot, gold) -> None:
 
     edge_center = 0.0001 * gold[win._along_dim] ** 2
     edge_stderr = xr.full_like(edge_center, 0.001)
-    win.post_fit(edge_center, edge_stderr, task=task)
+    task.signals.sigFinished.connect(win._fit_completed)
+    monkeypatch.setattr(
+        GoldFitOperation, "fit_edge", lambda *a, **kw: (edge_center, edge_stderr)
+    )
+    task.run()
 
     assert win._fit_task is None
     assert win.result is not None
@@ -2120,228 +2125,97 @@ def test_restool_validate_update_inputs_transposes_and_rejects_invalid(qtbot) ->
         )
 
 
-def test_restool_fit_thread_loads_result_before_emit(monkeypatch) -> None:
-    eV = np.linspace(-0.2, 0.2, 31)
-    data = xr.DataArray(np.exp(-(eV**2)), dims=("eV",), coords={"eV": eV})
+def _resolution_thread(data, cls=ResolutionFitThread):
+    from erlab._provenance._calculation import ResolutionFit
+    from erlab._provenance._settings import ExecutionSettings
 
-    thread = ResolutionFitThread(
-        data,
-        {
-            "eV_range": (-0.1, 0.1),
-            "method": "least_squares",
-            "temp": 100.0,
-            "resolution": 0.02,
-            "center": 0.0,
-            "fix_temp": True,
-            "fix_center": False,
-            "fix_resolution": False,
-            "bkg_slope": True,
-            "max_nfev": 5,
-        },
-        timeout=1.0,
+    signature = ResolutionFit(
+        y_range=(float(data.alpha.min()), float(data.alpha.max())),
+        eV_range=(-0.1, 0.1),
+        method="least_squares",
+        temp=100.0,
+        resolution=0.02,
+        center=0.0,
+        fix_temp=True,
+        fix_center=False,
+        fix_resolution=False,
+        bkg_slope=True,
+        max_nfev=0,
+        timeout=10.0,
+        options=ExecutionSettings.capture().as_dict(),
     )
+    return cls(data, signature)
 
-    class _DummyResult:
-        def __init__(self) -> None:
-            self.loaded = False
 
-        def load(self):
-            self.loaded = True
-            return self
+def test_restool_fit_thread_loads_result_before_emit(monkeypatch, gold) -> None:
+    thread = _resolution_thread(gold)
+    fit = erlab.analysis.gold.quick_fit
+    loaded = []
+    completed = []
 
-    dummy = _DummyResult()
+    def fit_lazy(*args, **kwargs):
+        result = fit(*args, **kwargs)
+        curve = result.modelfit_best_fit.chunk()
+        result["modelfit_best_fit"] = curve.map_blocks(
+            lambda block: loaded.append(block.size) or block, template=curve
+        )
+        return result
 
-    def _quick_fit(*_args, **_kwargs):
-        return dummy
-
-    captured: dict[str, object | None] = {"result": None, "elapsed": None}
-
-    def _on_finished(result, elapsed: float) -> None:
-        captured["result"] = result
-        captured["elapsed"] = elapsed
-
-    thread.sigFinished.connect(_on_finished)
-    monkeypatch.setattr(erlab.analysis.gold, "quick_fit", _quick_fit)
-
+    errors = []
+    thread.sigErrored.connect(errors.append)
+    thread.sigFinished.connect(lambda result, _elapsed: completed.append(result))
+    monkeypatch.setattr(erlab.analysis.gold, "quick_fit", fit_lazy)
     thread.run()
-
-    assert dummy.loaded
-    assert captured["result"] is dummy
-    assert isinstance(captured["elapsed"], float)
-
-
-def test_restool_fit_thread_cancel_sets_event() -> None:
-    eV = np.linspace(-0.2, 0.2, 31)
-    data = xr.DataArray(np.exp(-(eV**2)), dims=("eV",), coords={"eV": eV})
-    thread = ResolutionFitThread(
-        data,
-        {
-            "eV_range": (-0.1, 0.1),
-            "method": "least_squares",
-            "temp": 100.0,
-            "resolution": 0.02,
-            "center": 0.0,
-            "fix_temp": True,
-            "fix_center": False,
-            "fix_resolution": False,
-            "bkg_slope": True,
-            "max_nfev": 5,
-        },
-        timeout=1.0,
-    )
-    thread.cancel()
-    assert thread._cancel.is_set()
+    assert not errors
+    (calculation,) = completed
+    curve = calculation.view().data
+    assert loaded == [curve.size]
+    assert curve.chunks is None
 
 
 def test_restool_fit_thread_runtimeerror_interruption_treated_as_cancelled(
-    monkeypatch,
+    gold,
 ) -> None:
-    eV = np.linspace(-0.2, 0.2, 31)
-    data = xr.DataArray(np.exp(-(eV**2)), dims=("eV",), coords={"eV": eV})
-
     class _ThreadWithInterruptedWrapper(ResolutionFitThread):
         def isInterruptionRequested(self) -> bool:
             raise RuntimeError("thread wrapper deleted")
 
-    thread = _ThreadWithInterruptedWrapper(
-        data,
-        {
-            "eV_range": (-0.1, 0.1),
-            "method": "least_squares",
-            "temp": 100.0,
-            "resolution": 0.02,
-            "center": 0.0,
-            "fix_temp": True,
-            "fix_center": False,
-            "fix_resolution": False,
-            "bkg_slope": True,
-            "max_nfev": 5,
-        },
-        timeout=1.0,
-    )
+    thread = _resolution_thread(gold, _ThreadWithInterruptedWrapper)
+    events = []
+    thread.sigCancelled.connect(lambda: events.append("cancelled"))
+    thread.run()
+    assert events == ["cancelled"]
 
-    events = {"cancelled": False}
 
-    def _quick_fit(*_args, **kwargs):
+@pytest.mark.parametrize("outcome", ["error", "cancelled", "timed_out"])
+def test_restool_fit_thread_terminal_signal(monkeypatch, gold, outcome) -> None:
+    import types
+
+    from erlab._provenance import _fit
+
+    thread = _resolution_thread(gold)
+    events = []
+    thread.sigCancelled.connect(lambda: events.append("cancelled"))
+    thread.sigErrored.connect(lambda error: events.append("error"))
+    thread.sigTimedOut.connect(lambda elapsed: events.append("timed_out"))
+    thread.sigFinished.connect(lambda *args: events.append("finished"))
+
+    def quick_fit(*_args, **kwargs):
+        if outcome == "error":
+            raise RuntimeError("fit failed")
+        if outcome == "cancelled":
+            thread.cancel()
+        else:
+            monkeypatch.setattr(
+                _fit, "time", types.SimpleNamespace(perf_counter=lambda: float("inf"))
+            )
         kwargs["iter_cb"]()
-        raise RuntimeError("cancel")
+        # Some optimizers return a partial dataset after interruption.
+        return xr.Dataset()
 
-    thread.sigCancelled.connect(lambda: events.__setitem__("cancelled", True))
-    monkeypatch.setattr(erlab.analysis.gold, "quick_fit", _quick_fit)
-
+    monkeypatch.setattr(erlab.analysis.gold, "quick_fit", quick_fit)
     thread.run()
-    assert events["cancelled"]
-
-
-def test_restool_fit_thread_error_emits_errored(monkeypatch) -> None:
-    eV = np.linspace(-0.2, 0.2, 31)
-    data = xr.DataArray(np.exp(-(eV**2)), dims=("eV",), coords={"eV": eV})
-    thread = ResolutionFitThread(
-        data,
-        {
-            "eV_range": (-0.1, 0.1),
-            "method": "least_squares",
-            "temp": 100.0,
-            "resolution": 0.02,
-            "center": 0.0,
-            "fix_temp": True,
-            "fix_center": False,
-            "fix_resolution": False,
-            "bkg_slope": True,
-            "max_nfev": 5,
-        },
-        timeout=1.0,
-    )
-    events = {"errored": False}
-
-    def _quick_fit(*_args, **_kwargs):
-        raise RuntimeError("boom")
-
-    thread.sigErrored.connect(lambda _msg: events.__setitem__("errored", True))
-    monkeypatch.setattr(erlab.analysis.gold, "quick_fit", _quick_fit)
-    thread.run()
-    assert events["errored"]
-
-
-def test_restool_fit_thread_cancelled_after_success_emits_cancelled(
-    monkeypatch,
-) -> None:
-    eV = np.linspace(-0.2, 0.2, 31)
-    data = xr.DataArray(np.exp(-(eV**2)), dims=("eV",), coords={"eV": eV})
-    thread = ResolutionFitThread(
-        data,
-        {
-            "eV_range": (-0.1, 0.1),
-            "method": "least_squares",
-            "temp": 100.0,
-            "resolution": 0.02,
-            "center": 0.0,
-            "fix_temp": True,
-            "fix_center": False,
-            "fix_resolution": False,
-            "bkg_slope": True,
-            "max_nfev": 5,
-        },
-        timeout=1.0,
-    )
-
-    class _DummyResult:
-        def load(self):
-            return self
-
-    events = {"cancelled": False}
-
-    def _quick_fit(*_args, **kwargs):
-        thread._cancel.set()
-        kwargs["iter_cb"]()
-        return _DummyResult()
-
-    thread.sigCancelled.connect(lambda: events.__setitem__("cancelled", True))
-    monkeypatch.setattr(erlab.analysis.gold, "quick_fit", _quick_fit)
-    thread.run()
-    assert events["cancelled"]
-
-
-def test_restool_fit_thread_timed_out_after_success_emits_timeout(
-    monkeypatch,
-) -> None:
-    eV = np.linspace(-0.2, 0.2, 31)
-    data = xr.DataArray(np.exp(-(eV**2)), dims=("eV",), coords={"eV": eV})
-    thread = ResolutionFitThread(
-        data,
-        {
-            "eV_range": (-0.1, 0.1),
-            "method": "least_squares",
-            "temp": 100.0,
-            "resolution": 0.02,
-            "center": 0.0,
-            "fix_temp": True,
-            "fix_center": False,
-            "fix_resolution": False,
-            "bkg_slope": True,
-            "max_nfev": 5,
-        },
-        timeout=1.0,
-    )
-
-    class _DummyResult:
-        def load(self):
-            return self
-
-    events = {"timed_out": False}
-
-    def _quick_fit(*_args, **kwargs):
-        kwargs["iter_cb"]()
-        return _DummyResult()
-
-    timer = iter([0.0, 2.0, 3.0])
-    monkeypatch.setattr(
-        "erlab.interactive.fermiedge.time.perf_counter", lambda: next(timer)
-    )
-    thread.sigTimedOut.connect(lambda _elapsed: events.__setitem__("timed_out", True))
-    monkeypatch.setattr(erlab.analysis.gold, "quick_fit", _quick_fit)
-    thread.run()
-    assert events["timed_out"]
+    assert events == [outcome]
 
 
 def test_restool_close_event_ignored_if_fit_thread_stuck(qtbot) -> None:

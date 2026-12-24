@@ -78,6 +78,12 @@ def provenance_operation_code_trust_entries(
     location_prefix: str,
 ):
     """Return executable lmfit content stored by one operation."""
+    if getattr(operation, "op", None) == "fit_rows":
+        entries = []
+        for row in operation.rows:
+            base = f"{location_prefix}/rows/{row.index}"
+            entries.extend(row.code_entries(base))
+        return tuple(entries)
     expressions = _model_fit_parameter_expressions(operation)
     entries = lmfit_parameter_expression_entries(
         expressions,

@@ -308,6 +308,15 @@ def _normalize_state(state: typing.Any, model: lmfit.Model) -> bool:
         left = _normalize_state(parts[0], model.left)
         right = _normalize_state(parts[1], model.right)
         return left or right
+    if type(model) is lmfit.models.ExpressionModel:
+        # lmfit omits the constructor script. The evaluator records it when
+        # it initializes the symbol table. Evaluating the model uses its AST.
+        scripts = model.asteval.code_text
+        if scripts:
+            item = _state_parts(state)[0]
+            item["opts"]["init_script"] = scripts[0]
+            return True
+        return False
     name = _builtin_name(model)
     if name is None:
         return False

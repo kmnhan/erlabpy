@@ -401,25 +401,18 @@ def lmfit_expression_model_code_entries(
     location: str,
 ):
     """Return exact entries for one locally authored ExpressionModel edit."""
-    model_entry = _entry(
-        _canonical_model_details(
-            [_detail("expression-model", "expression", expression)]
-        ),
+    details = [_detail("expression-model", "expression", expression)]
+    if init_script:
+        details.append(
+            _detail("expression-model-init-script", "init-script", init_script)
+        )
+    entry = _entry(
+        _canonical_model_details(details),
         feature=feature,
         location=location,
         malformed_fallback=expression.encode(),
     )
-    entries = [] if model_entry is None else [model_entry]
-    if init_script:
-        entries.append(
-            create_entry(
-                feature,
-                f"{location}/init-script",
-                init_script,
-                {"kind": "expression-model-init-script"},
-            )
-        )
-    return tuple(entries)
+    return () if entry is None else (entry,)
 
 
 def lmfit_parameter_expression_entries(
