@@ -255,7 +255,8 @@ markers = [
   "serial: tests with legacy process-isolation risk",
 ]
 minversion = "9.0"
-pythonpath = ["src"]
+# Private fit workers also import models defined by the test suite.
+pythonpath = ["src", "."]
 strict_xfail = true
 testpaths = ["tests"]
 qt_log_level_fail = "CRITICAL"

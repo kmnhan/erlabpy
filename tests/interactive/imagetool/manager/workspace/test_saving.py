@@ -2358,10 +2358,7 @@ def test_workspace_save_and_compaction_route_save_as_only_documents() -> None:
             save_in_progress=False,
         )
     )
-    controller = workspace_controller._WorkspaceController.__new__(
-        workspace_controller._WorkspaceController
-    )
-    controller._manager = manager
+    controller = workspace_controller._WorkspaceController(manager)
     controller._current_workspace_document_path = lambda: pathlib.Path("workspace.itws")
     controller.save_as = lambda **kwargs: (
         callbacks.append(kwargs.get("on_finished")) or True
@@ -4129,9 +4126,6 @@ def test_workspace_gc_completion_resumes_or_rejects_pending_save(
     workspace_gc_manager: QtCore.QObject,
 ) -> None:
     path = tmp_path / "workspace.itws"
-    controller = workspace_controller._WorkspaceController.__new__(
-        workspace_controller._WorkspaceController
-    )
     manager = workspace_gc_manager
     state = types.SimpleNamespace(
         save_in_progress=False,
@@ -4143,14 +4137,11 @@ def test_workspace_gc_completion_resumes_or_rejects_pending_save(
     manager._status_bar = types.SimpleNamespace(showMessage=lambda *_args: None)
     action_states: list[bool] = []
     manager._update_actions = lambda: action_states.append(state.save_in_progress)
-    controller._manager = manager
+    controller = workspace_controller._WorkspaceController(manager)
     controller._workspace_store = types.SimpleNamespace(closed=False, path=path)
     controller._workspace_gc_requested = True
-    controller._workspace_gc_worker = None
-    controller._workspace_gc_receiver = None
-    controller._workspace_save_after_gc = None
-    controller.saving = types.SimpleNamespace(
-        _workspace_reader_closers=lambda _path: ()
+    monkeypatch.setattr(
+        controller.saving, "_workspace_reader_closers", lambda _path: ()
     )
     workers: list[workspace_saving._WorkspaceGcWorker] = []
     pool = types.SimpleNamespace(start=workers.append)

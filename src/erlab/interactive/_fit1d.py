@@ -984,7 +984,7 @@ class _FitWorker(threading.Thread):
         max_nfev: int,
         method: str,
         timeout: float,
-        execution: ExecutionSettings,
+        execute: Callable[..., xr.Dataset],
         completion_callback: Callable[[object], None] | None = None,
     ) -> None:
         # The application registry owns every worker through completion. A
@@ -1001,7 +1001,7 @@ class _FitWorker(threading.Thread):
         self._timeout = timeout
         self._completion_callback = completion_callback
         self._cancel = threading.Event()
-        self._execution = execution
+        self._execute = execute
         self._outcome = _FitWorkerOutcome("not_finished")
 
     def cancel(self) -> None:
@@ -1021,7 +1021,7 @@ class _FitWorker(threading.Thread):
     def _run_fit(self) -> None:
         self._outcome = _FitWorkerOutcome("not_finished")
         try:
-            result_ds = self._execution.run(
+            result_ds = self._execute(
                 recorded_fit.fit_curve,
                 self._fit_data,
                 self._coord_name,
@@ -3719,6 +3719,11 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             return values
         return values * abs(norm)
 
+    def _evaluate_model(self, function: Callable[..., typing.Any], *args, **kwargs):
+        if self._fit_code_entries:
+            return ExecutionSettings.capture().run_isolated(function, *args, **kwargs)
+        return function(*args, **kwargs)
+
     def _guess_params(self) -> None:
         if not self._current_fit_execution_allowed(focus_on_block=True):
             return
@@ -3731,7 +3736,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                 x_vals = fit_data.coords[self._coord_name]
             else:
                 x_vals = np.arange(fit_data.size, dtype=float)
-            params = self._model.guess(fit_data, **{self._independent_var(): x_vals})
+            params = self._evaluate_model(
+                self._model.guess, fit_data, **{self._independent_var(): x_vals}
+            )
         except Exception:  # pragma: no cover - GUI feedback
             self._show_error("Guess failed", "Failed to estimate initial parameters.")
             return
@@ -3769,7 +3776,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if "y" in self._model.independent_vars:
             indep_var_kwargs["y"] = self._normalized_data_values()
         values = np.asarray(
-            self._model.eval(params=self._params, **indep_var_kwargs),
+            self._evaluate_model(
+                self._model.eval, params=self._params, **indep_var_kwargs
+            ),
             dtype=float,
         )
         if values.shape != xvals.shape:
@@ -4076,8 +4085,10 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._remove_component_legend(self.component_curves.keys())
             return
         try:
-            comps = self._model.eval_components(
-                params=self._params, **{self._independent_var(): xvals}
+            comps = self._evaluate_model(
+                self._model.eval_components,
+                params=self._params,
+                **{self._independent_var(): xvals},
             )
         except Exception:  # pragma: no cover - GUI feedback
             return
@@ -4584,8 +4595,15 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         entry = self._fit_result_code_trust_entry(blob)
         if entry is not None and not self._authorize_code_execution((entry,)):
             return
+        # lmfit evaluates the model again while decoding a saved result.
         result_ds = _load_lmfit_for_ftool_restore(
-            lambda: fit_serialization.deserialize_dataset(blob)
+            lambda: (
+                fit_serialization.deserialize_dataset(blob)
+                if entry is None
+                else ExecutionSettings.capture().run_isolated(
+                    fit_serialization.deserialize_dataset, blob
+                )
+            )
         )
         normalized_blob = fit_serialization.normalize_dataset(blob)
         normalized_entry = self._fit_result_code_trust_entry(normalized_blob)
@@ -4734,7 +4752,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                 max_nfev=self.nfev_spin.value(),
                 method=self.method_combo.currentText(),
                 timeout=self.timeout_spin.value(),
-                execution=job.execution,
+                execute=job.execution.run_isolated
+                if self._fit_code_entries
+                else job.execution.run,
                 completion_callback=self._fit_worker_registry.sigWorkerFinished.emit,
             )
         except Exception:

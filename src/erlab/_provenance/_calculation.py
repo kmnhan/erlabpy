@@ -189,7 +189,8 @@ class Calculation:
                 call, settings = operation_call(operation, self.execution)
                 if isinstance(call, ModelFitOperation):
                     invocation = call.invocation(authorization=authorization)
-                    data = settings.run(invocation.evaluate, self.inputs)
+                    run = settings.run_isolated if self.code_entries else settings.run
+                    data = run(invocation.evaluate, self.inputs)
                 else:
                     data = settings.run(
                         typing.cast("CallOperation", call).evaluate, self.inputs
@@ -227,7 +228,20 @@ class Calculation:
                 from erlab._provenance._fit import refit
 
                 with operation_context(operation or "Fit"):
+                    # Deserialize custom fits in the same private interpreter as
+                    # the fit itself. The caller retains the approval and cancellation.
+                    run = (
+                        self.execution.run_isolated
+                        if self.code_entries
+                        else self.execution.run
+                    )
                     return CalculationResult(
-                        *refit(self.inputs, self._fit_payload, operation, cancelled)
+                        *run(
+                            refit,
+                            self.inputs,
+                            self._fit_payload,
+                            operation,
+                            cancelled=cancelled,
+                        )
                     )
         raise ValueError("This checkpoint needs an explicit calculation in the tool")

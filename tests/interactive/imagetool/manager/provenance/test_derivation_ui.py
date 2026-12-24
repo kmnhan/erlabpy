@@ -6019,6 +6019,9 @@ def test_transform_submits_displayed_input_once(
             assert graph.is_stale(result.uid)
             check_result(result, displayed)
             graph.refresh(result.uid)
+            qtbot.wait_until(
+                lambda uid=result.uid: graph.pending_request(uid) is None, timeout=15000
+            )
             check_result(result, updated)
 
 

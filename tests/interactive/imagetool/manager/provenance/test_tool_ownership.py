@@ -2378,6 +2378,118 @@ def test_refit_timeout_stops_at_the_last_iteration(calculation, monkeypatch):
     assert elapsed == 300
 
 
+@pytest.mark.parametrize("reopened", [False, True])
+def test_custom_fit_never_changes_other_calculations(
+    manager_context, qtbot, tmp_path, reopened
+):
+    import os
+
+    import lmfit
+
+    from erlab._provenance._operations import ArithmeticOperation
+
+    directory = str(tmp_path)
+    manager_pid = os.getpid()
+
+    def line(x, slope=1.0, offset=0.0):
+        import os
+        import threading
+        import time
+        from pathlib import Path
+
+        import xarray as xr
+
+        # Synchronize across interpreters. Only the first model evaluation in
+        # the background job needs to overlap the unrelated calculation.
+        root = Path(directory)
+        with (root / "evaluations").open("a") as log:
+            print(os.getpid(), file=log)
+        if (root / "armed").exists() and (
+            os.getpid() != manager_pid
+            or threading.current_thread() is not threading.main_thread()
+        ):
+            (root / "armed").unlink()
+            with xr.set_options(arithmetic_join="outer"):
+                (root / "started").touch()
+                deadline = time.monotonic() + 10
+                while not (root / "release").exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError
+                    time.sleep(0.01)
+        return x * slope + offset
+
+    with manager_context() as manager, xr.set_options(arithmetic_join="inner"):
+        x = np.linspace(-1, 1, 31)
+        scan = xr.DataArray(2 + x + 0.01 * x**2, coords={"x": x}, name="scan")
+        tool = erlab.interactive.ftool(scan, model=lmfit.Model(line), execute=False)
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        editor = add_source_childtool(manager, tool, index, show=False)
+        tool.refit_on_source_update_check.setChecked(True)
+        if reopened:
+            assert tool._run_fit()
+            qtbot.wait_until(lambda: tool._fit_thread is None, timeout=15000)
+            saved = tmp_path / "fit.itws"
+            workspace = manager._workspace_controller
+            workspace.saving._save_workspace_document(saved)
+            assert workspace.loading._load_workspace_file(
+                saved, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            manager.get_imagetool(index).slicer_area.replace_source_data(scan * 2)
+            workspace._drain_workspace_deferred_events()
+
+        graph = manager._operations.graph
+        inputs = []
+        arrays = []
+        for shift in (0, 1):
+            data = xr.DataArray(
+                np.arange(9.0).reshape(3, 3) + 10 * shift,
+                coords={"y": range(3), "x": range(shift, shift + 3)},
+            )
+            idx = manager.add_imagetool(
+                itool(data, manager=False, execute=False), show=False
+            )
+            inputs.append(manager._node_for_target(idx).uid)
+            arrays.append(data)
+        expected = arrays[0] + arrays[1]
+        op = ArithmeticOperation(symbol="+")
+        (slot,) = op.input_slots()
+        (tmp_path / "armed").touch()
+        try:
+            if reopened:
+                graph.refresh(editor)
+            else:
+                assert tool._run_fit()
+            qtbot.wait_until((tmp_path / "started").exists, timeout=15000)
+            result = manager._operations.submit(
+                op,
+                {"data": Follow(inputs[0]), slot: Follow(inputs[1])},
+                placement="detach",
+                output_name="total",
+                make_window=lambda data: itool(data, manager=False, execute=False),
+            )
+        finally:
+            (tmp_path / "release").touch()
+        qtbot.wait_until(
+            lambda: (
+                graph.pending_request(editor) is None
+                if reopened
+                else tool._fit_thread is None
+            ),
+            timeout=15000,
+        )
+        assert graph.tool_report(editor) is not None
+        assert not graph.is_stale(editor)
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(result)), expected
+        )
+        xr.testing.assert_identical(graph.data(graph.refresh(result)), expected)
+        evaluations = (tmp_path / "evaluations").read_text().splitlines()
+        assert evaluations
+        assert str(manager_pid) not in evaluations
+
+
 def test_refit_checks_expression_approval_before_reading_and_publishing(
     manager_context, qtbot, gold, monkeypatch
 ):

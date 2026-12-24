@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import multiprocessing
 import os
@@ -90,6 +91,24 @@ def _authenticate(
     finally:
         timer.cancel()
     channel.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+class _RequestPickler(cloudpickle.CloudPickler):
+    """Replace console streams held by expression evaluators with worker streams."""
+
+    def reducer_override(self, obj):
+        # Notebook and GUI consoles can replace the usual TextIOWrapper.
+        if obj is sys.stdout:
+            return getattr, (sys, "stdout")
+        if obj is sys.stderr:
+            return getattr, (sys, "stderr")
+        # The parser shares these fieldless nodes across *all* expressions.
+        # Debuggers can attach the entire caller's syntax tree to one of them.
+        if isinstance(
+            obj, (ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.expr_context)
+        ):
+            return type(obj), ()
+        return super().reducer_override(obj)
 
 
 def _request(requests: typing.BinaryIO, replies: typing.BinaryIO) -> bool:
@@ -261,7 +280,7 @@ class SubprocessWorker:
             requests = typing.cast("typing.BinaryIO", self._requests)
             replies = typing.cast("typing.BinaryIO", self._replies)
             try:
-                cloudpickle.dump((function, args), requests)
+                _RequestPickler(requests).dump((function, args))
                 requests.flush()
                 if cancelled is not None:
                     # The caller owns the cancellation event. Do not serialize

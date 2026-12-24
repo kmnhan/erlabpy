@@ -3315,23 +3315,6 @@ def test_fit2d_deferred_restore_preserves_raw_fit_blob_until_needed(
         None if ds is None else ds.copy(deep=True) for ds in win._result_ds_full
     ]
     saved = win.to_dataset()
-    calls = []
-    fail_next_deserialize = {"value": False}
-    original = fit_serialization.deserialize_dataset
-
-    def _tracked_deserialize(blob):
-        calls.append(np.asarray(blob).size)
-        if fail_next_deserialize["value"]:
-            fail_next_deserialize["value"] = False
-            raise RuntimeError("fit deserialize failed")
-        return original(blob)
-
-    monkeypatch.setattr(
-        fit_serialization,
-        "deserialize_dataset",
-        _tracked_deserialize,
-    )
-
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
         saved,
         _defer_restore_work=True,
@@ -3339,34 +3322,39 @@ def test_fit2d_deferred_restore_preserves_raw_fit_blob_until_needed(
     )
     qtbot.addWidget(restored)
     assert isinstance(restored, Fit2DTool)
-    assert calls == []
+    assert all(ds is None for ds in restored._result_ds_full)
     assert restored._serialized_fit_result_blob is not None
     assert restored._pending_persisted_fit_is_current is True
 
+    from unittest.mock import Mock
+
+    load = Mock(wraps=restored._restore_persisted_fit_result_blob)
+    monkeypatch.setattr(restored, "_restore_persisted_fit_result_blob", load)
     resaved = restored.to_dataset()
-    assert calls == []
+    load.assert_not_called()
     np.testing.assert_array_equal(
         resaved[Fit2DTool._PERSISTED_FIT_RESULT_VAR].values,
         saved[Fit2DTool._PERSISTED_FIT_RESULT_VAR].values,
     )
 
-    fail_next_deserialize["value"] = True
+    load.side_effect = RuntimeError("fit deserialize failed")
     with pytest.raises(RuntimeError, match="fit deserialize failed"):
         restored._flush_restore_work()
-    assert len(calls) == 1
+    load.assert_called_once()
     assert restored._serialized_fit_result_blob is not None
     assert restored._pending_persisted_fit_is_current is True
 
     resaved_after_failure = restored.to_dataset()
-    assert len(calls) == 1
+    load.assert_called_once()
     np.testing.assert_array_equal(
         resaved_after_failure[Fit2DTool._PERSISTED_FIT_RESULT_VAR].values,
         saved[Fit2DTool._PERSISTED_FIT_RESULT_VAR].values,
     )
 
+    load.side_effect = None
     restored._flush_restore_work()
 
-    assert len(calls) == 2
+    assert load.call_count == 2
     assert restored._pending_persisted_fit_is_current is None
     _assert_fit_result_list_equivalent(restored._result_ds_full, expected_results)
 
@@ -7239,18 +7227,10 @@ def test_fit2d_reset_discards_pending_result_restore(qtbot, monkeypatch) -> None
     _seed_fit2d_full_results(tool, model, params)
     tool._cache_fit_result_payload()
     blob = np.array(tool._serialized_fit_result_blob, copy=True)
-    deserialize_calls: list[int] = []
-    original_deserialize = fit_serialization.deserialize_dataset
+    from unittest.mock import Mock
 
-    def tracked_deserialize(blob):
-        deserialize_calls.append(np.asarray(blob).size)
-        return original_deserialize(blob)
-
-    monkeypatch.setattr(
-        fit_serialization,
-        "deserialize_dataset",
-        tracked_deserialize,
-    )
+    load = Mock(wraps=fit1d_module._load_lmfit_for_ftool_restore)
+    monkeypatch.setattr(fit1d_module, "_load_lmfit_for_ftool_restore", load)
 
     tool._last_result_ds = None
     tool._result_ds_full = [None] * len(tool._result_ds_full)
@@ -7258,7 +7238,7 @@ def test_fit2d_reset_discards_pending_result_restore(qtbot, monkeypatch) -> None
     tool._restore_persisted_fit_result_blob(blob, fit_is_current=True)
     assert np.array_equal(tool._serialized_fit_result_blob, blob)
     assert tool._pending_persisted_fit_is_current is True
-    assert deserialize_calls == []
+    load.assert_not_called()
 
     monkeypatch.setattr(
         QtWidgets.QMessageBox,
@@ -7272,7 +7252,7 @@ def test_fit2d_reset_discards_pending_result_restore(qtbot, monkeypatch) -> None
 
     tool.set_document_trust(new_document_trust())
 
-    assert deserialize_calls == []
+    load.assert_not_called()
     assert tool._last_result_ds is None
     assert all(result is None for result in tool._result_ds_full)
     assert tool._PERSISTED_FIT_RESULT_VAR not in tool.to_dataset()

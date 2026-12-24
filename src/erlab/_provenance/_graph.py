@@ -474,7 +474,7 @@ class BatchCalculationError(RuntimeError):
 def _setting_key(value: typing.Any) -> Hashable:
     """Compare declared settings without computing arrays or invoking user equality."""
     cls = type(value)
-    if cls in (str, bytes, int, bool, type(None)):
+    if cls in (str, bytes, int, bool, type(None), ExecutionSettings):
         return cls, value
     if cls is float:
         return cls, struct.pack("!d", value)
@@ -5271,7 +5271,9 @@ class ProvenanceGraph:
             return None
         from erlab._code_trust import execution_capability_allows
 
-        capability = None if self._authorize is None else self._authorize(entries)
+        if self._authorize is None:
+            raise PermissionError("The calculation requires approval")
+        capability = self._authorize(entries)
         if not execution_capability_allows(capability, entries):
             raise CancelledError("The calculation requires approval")
         return capability
@@ -6172,17 +6174,17 @@ class ProvenanceGraph:
             if (
                 isinstance(primary, Follow)
                 and primary.view_id is not None
-                and (owner := result.entries.get(primary.entry_id)) is not None
-                and owner.calculation is not None
+                and (editor := result.entries.get(primary.entry_id)) is not None
+                and editor.calculation is not None
             ):
                 # A primary view follows its fit's *new* selected input. Separate
                 # correction targets keep their own Follow or Pin unchanged.
-                record = result.revisions[owner.source[0]].record
+                record = result.revisions[editor.source[0]].record
                 if isinstance(record.producer, Application):
                     selected = Pin(record.producer.inputs[0][1])
                     slots = {
                         slot
-                        for item in owner.calculation.entry.tracked_inputs
+                        for item in editor.calculation.entry.tracked_inputs
                         if item.primary
                         for view, slot in item.views
                         if primary.view_id == view

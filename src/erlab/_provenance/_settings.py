@@ -72,6 +72,15 @@ class ExecutionSettings:
         if not self.matches_current():
             raise RuntimeError("Xarray options changed during the calculation")
 
+    def run_isolated(
+        self, function: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T:
+        """Keep executable model code out of the caller even when options match."""
+        from erlab.extensions._routine import run_native
+
+        arguments: dict[str, typing.Any] = dict(kwargs)
+        return run_native(self, function, *args, **arguments)
+
     def run(
         self, function: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
     ) -> _T:
@@ -83,10 +92,7 @@ class ExecutionSettings:
         if not self.options:
             return function(*args, **kwargs)
         if not self.matches_current():
-            from erlab.extensions._routine import run_native
-
-            arguments: dict[str, typing.Any] = dict(kwargs)
-            return run_native(self, function, *args, **arguments)
+            return self.run_isolated(function, *args, **kwargs)
         result = function(*args, **kwargs)
         self.check_current()
         return result

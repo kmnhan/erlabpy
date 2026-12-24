@@ -553,6 +553,22 @@ def test_fit1d_import_fit_setup_dialog_keyboard(
         assert imported_sources == ([source] if accept else [])
 
 
+def test_expression_model_keeps_initialized_constants_outside_the_console(qtbot):
+    data = _make_1d_data()
+    model = lmfit.models.ExpressionModel("a * x + offset", init_script="offset = 4")
+    tool = erlab.interactive.ftool(
+        data, model=model, params=model.make_params(a=2.0), execute=False
+    )
+    qtbot.addWidget(tool)
+    x = np.linspace(-1, 1, 13)
+    np.testing.assert_allclose(tool._model_eval_values(x), 2 * x + 4)
+    assert tool._run_fit()
+    qtbot.wait_until(lambda: tool._fit_thread is None, timeout=15000)
+    assert tool._last_result_ds is not None
+    result = tool._last_result_ds.modelfit_results.item()
+    np.testing.assert_allclose(result.eval(x=x), result.params["a"].value * x + 4)
+
+
 def test_fit1d_import_fit_setup_rejected_code_edit_keeps_state(
     qtbot, monkeypatch
 ) -> None:
@@ -4874,22 +4890,12 @@ def test_fit1d_set_slider_position_invalid(qtbot) -> None:
     assert not win.param_value_slider.isEnabled()
 
 
-def test_fit1d_set_param_expr_without_asteval(qtbot, monkeypatch) -> None:
-    data = _make_1d_data()
-    win = erlab.interactive.ftool(data, execute=False)
+def test_fit1d_validate_param_expr_without_asteval(qtbot) -> None:
+    win = erlab.interactive.ftool(_make_1d_data(), execute=False)
     qtbot.addWidget(win)
-
+    param = lmfit.Parameter("center")
     win._params._asteval = None
-    center_row = win.param_model._param_names.index("p0_center")
-    warnings: list[tuple[str, str]] = []
-
-    def _warn(title: str, text: str) -> None:
-        warnings.append((title, text))
-
-    monkeypatch.setattr(win, "_show_warning", _warn)
-    win._set_param_expr(center_row, "1")
-    assert win.param_model.param_at(center_row).expr == "1"
-    assert not warnings
+    assert win._validate_param_expr(param, "1") == (True, "")
 
 
 def test_fit1d_set_model_resets_param_coord(qtbot) -> None:
@@ -5359,7 +5365,7 @@ def test_fit_worker_honors_cancel_before_run(qtbot, exp_decay_model) -> None:
         "t",
         exp_decay_model,
         params,
-        execution=fit1d.ExecutionSettings.capture(),
+        execute=fit1d.ExecutionSettings.capture().run,
         max_nfev=5,
         method="least_squares",
         timeout=1.0,
@@ -5380,7 +5386,7 @@ def test_fit_worker_timeout_and_cancelled(qtbot, exp_decay_model, monkeypatch) -
         "t",
         exp_decay_model,
         params,
-        execution=fit1d.ExecutionSettings.capture(),
+        execute=fit1d.ExecutionSettings.capture().run,
         max_nfev=5,
         method="least_squares",
         timeout=1.0,
@@ -5405,7 +5411,7 @@ def test_fit_worker_timeout_and_cancelled(qtbot, exp_decay_model, monkeypatch) -
         "t",
         exp_decay_model,
         params,
-        execution=fit1d.ExecutionSettings.capture(),
+        execute=fit1d.ExecutionSettings.capture().run,
         max_nfev=5,
         method="least_squares",
         timeout=1.0,
@@ -5430,7 +5436,7 @@ def test_fit_worker_records_loaded_result(qtbot, exp_decay_model, monkeypatch) -
         "t",
         exp_decay_model,
         params,
-        execution=fit1d.ExecutionSettings.capture(),
+        execute=fit1d.ExecutionSettings.capture().run,
         max_nfev=5,
         method="least_squares",
         timeout=1.0,
@@ -5469,7 +5475,7 @@ def test_fit_worker_rejects_payload_release_while_alive(
         "x",
         exp_decay_model,
         exp_decay_model.make_params(n0=1.0, tau=1.0),
-        execution=fit1d.ExecutionSettings.capture(),
+        execute=fit1d.ExecutionSettings.capture().run,
         weights=weights,
         max_nfev=5,
         method="least_squares",
@@ -5630,7 +5636,7 @@ def test_fit_worker_cancel_during_result_load_discards_result(
         "x",
         exp_decay_model,
         exp_decay_model.make_params(n0=1.0, tau=1.0),
-        execution=fit1d.ExecutionSettings.capture(),
+        execute=fit1d.ExecutionSettings.capture().run,
         max_nfev=5,
         method="least_squares",
         timeout=1.0,
@@ -5662,7 +5668,7 @@ def test_fit_worker_records_each_terminal_outcome(
         "x",
         exp_decay_model,
         exp_decay_model.make_params(n0=1.0, tau=1.0),
-        execution=fit1d.ExecutionSettings.capture(),
+        execute=fit1d.ExecutionSettings.capture().run,
         max_nfev=5,
         method="least_squares",
         timeout=1.0,
@@ -5703,7 +5709,7 @@ def test_fit_worker_publishes_unexpected_failure(exp_decay_model, monkeypatch) -
         "x",
         exp_decay_model,
         exp_decay_model.make_params(n0=1.0, tau=1.0),
-        execution=fit1d.ExecutionSettings.capture(),
+        execute=fit1d.ExecutionSettings.capture().run,
         max_nfev=5,
         method="least_squares",
         timeout=1.0,
@@ -5735,7 +5741,7 @@ def test_running_fit_worker_registry_tracks_concurrent_workers(
             "x",
             exp_decay_model,
             params,
-            execution=fit1d.ExecutionSettings.capture(),
+            execute=fit1d.ExecutionSettings.capture().run,
             max_nfev=5,
             method="least_squares",
             timeout=1.0,
@@ -6885,30 +6891,22 @@ def test_fit1d_result_deserialization_waits_for_approval(qtbot, monkeypatch) -> 
     unsafe_params = unsafe_model.make_params(slope=1.0, intercept=0.0)
     result_ds = data.xlm.modelfit("x", model=unsafe_model, params=unsafe_params).load()
     blob = fit_serialization.serialize_dataset(result_ds)
-    deserialize_calls: list[np.ndarray] = []
-    original_deserialize = fit_serialization.deserialize_dataset
+    from unittest.mock import Mock
 
-    def tracked_deserialize(payload):
-        deserialize_calls.append(np.asarray(payload))
-        return original_deserialize(payload)
-
-    monkeypatch.setattr(
-        fit_serialization,
-        "deserialize_dataset",
-        tracked_deserialize,
-    )
+    load = Mock(wraps=fit1d._load_lmfit_for_ftool_restore)
+    monkeypatch.setattr(fit1d, "_load_lmfit_for_ftool_restore", load)
 
     tool.set_document_trust(untrusted_document_trust())
     tool._restore_persisted_fit_result_blob(blob, fit_is_current=True)
 
-    assert deserialize_calls == []
+    load.assert_not_called()
     assert tool._last_result_ds is None
     assert np.array_equal(tool._serialized_fit_result_blob, blob)
     assert tool._pending_persisted_fit_is_current is True
 
     tool.set_document_trust(new_document_trust())
 
-    assert len(deserialize_calls) == 1
+    load.assert_called_once()
     assert tool._pending_persisted_fit_is_current is None
     assert tool._last_result_ds is not None
     _assert_fit_result_dataset_equivalent(
