@@ -5637,6 +5637,7 @@ def test_batch_filter_failure_preserves_prior_display(
 
         if failure == "installation":
             second = nodes[1].slicer_area
+            second.sigIndexChanged.connect(lambda *_: changes.append("cursor"))
             install = second._apply_filter_result
             failed = False
 

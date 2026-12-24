@@ -5043,6 +5043,20 @@ installation to commit or roll back. Requesting Save from the first row
 insertion records the final visibility of every result. Saving while a
 worker is still calculating records the previously accepted data.
 
+Tree and cursor observers also need this boundary. During installation
+the viewer keeps the old plot slices until it can publish the new ones.
+Rollback retains the source in its original dimension order and reuses
+the accepted filter result. Tests reject each of three replacements and
+check the displayed pixels, a transposed view, multiple cursors and both
+history directions. They also read the graph and windows from the first
+row and view notifications.
+
+Replacing data preserves the slicer and reconnects only the plots. A
+source update also draws its filter. Before this change, five successive
+filtered Reloads on a small scan triggered 3, 4, 5, 6 and 7 refreshes.
+Both Qt bindings now refresh once per Reload. The regression test counts
+image reads and checks the filtered values and the dependent result.
+
 Custom fits run in a private interpreter even when the caller has the
 same xarray options. This includes preview evaluation, loading saved
 results, applying an edge correction and evaluating deferred constraints.
@@ -5159,20 +5173,20 @@ caller and took 2.09 ms per warm call.
 
 #### Verification
 
-[All 64 CI jobs passed](https://github.com/kmnhan/erlabpy/actions/runs/51500592699)
-on `8649dc403`. The longest took 4 min 23 s, including checkout,
-installation, test collection, reporting and cleanup. The longest job
-on the [reviewed revision](https://github.com/kmnhan/erlabpy/actions/runs/51369151577)
-took 11 min 50 s. The new workflow took 8 min 42 s from creation to
-completion. At most 39 jobs ran concurrently. More jobs repeat setup
-and consume more total runner time.
+The longest job on the [reviewed revision](https://github.com/kmnhan/erlabpy/actions/runs/51369151577)
+took 11 min 50 s. All 64 jobs passed twice with the new partitions.
+The longest job took [4 min 23 s](https://github.com/kmnhan/erlabpy/actions/runs/51500592699)
+on `8649dc403` and [4 min 16 s](https://github.com/kmnhan/erlabpy/actions/runs/51503411527)
+on `107b2f1cf`, including setup, reporting and cleanup. The two workflows
+took 8 min 42 s and 8 min 26 s from creation to completion. At most 39
+jobs ran concurrently. Splitting the groups repeated setup. Total runner
+time rose from 112 to 184 minutes on the latter run.
 
 The coverage reports contained 14,304 distinct cases across 52 groups.
 I compared them with all 14,276 cases from the reviewed revision,
 accounting for one renamed test and one parameterized test. No cases
-were missing, duplicated or newly skipped. The last scheduling change
-puts the longest group first in the matrix. It leaves every partition
-unchanged.
+were missing, duplicated or newly skipped. The second run moved the
+longest group to the start of the matrix. Both runs covered the same cases.
 
 All 321 graph tests passed against the built wheel with Qt, pyqtgraph
 and `erlab.interactive` imports blocked. The focused window tests passed

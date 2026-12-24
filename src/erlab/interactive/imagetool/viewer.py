@@ -166,6 +166,12 @@ class _FileInput:
     dims: tuple[Hashable, ...]
 
 
+@dataclass
+class _PendingDisplay:
+    signals: dict[typing.Any, tuple[object, ...]]
+    clear_plots: bool = False
+
+
 class ImageSlicerArea(QtWidgets.QWidget):
     """An interactive tool based on :mod:`pyqtgraph` for exploring 3D data.
 
@@ -432,7 +438,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         # `self.apply_func` cause the data to detach.
         self._obj_shares_data_values: bool = False
 
-        self._staged_signals: dict[typing.Any, tuple[object, ...]] | None = None
+        self._pending_display: _PendingDisplay | None = None
 
         # Queues to handle undo and redo
         self._prev_states: collections.deque[_history.HistoryEntry] = collections.deque(
@@ -941,7 +947,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
             logger.debug("Restored plotitem states")
 
         with self._workspace_load_stage("imagetool state restore: cursors"):
-            self.make_cursors(state["cursor_colors"], update=False)
+            # During rollback the accepted curves and images are still on screen.
+            if self._pending_display is None or self.n_cursors != len(
+                state["cursor_colors"]
+            ):
+                self.make_cursors(state["cursor_colors"], update=False)
             self.sigCursorCountChanged.emit(self.n_cursors)
             self.sigCursorColorsChanged.emit()
             logger.debug("Restored cursor number and colors")
@@ -1666,6 +1676,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         darr._variable = darr.variable.copy(deep=False, data=values)
 
     def _clear_plot_data(self) -> None:
+        if self._pending_display is not None:
+            self._pending_display.clear_plots = True
+            return
         # Hidden plots and inactive cursors do not refresh. Their old slices can
         # keep an entire previous values buffer alive through a NumPy view.
         for plot in self._plots:
@@ -2590,7 +2603,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     def refresh_all(
         self, axes: tuple[int, ...] | None = None, only_plots: bool = False
     ) -> None:
-        self.sigIndexChanged.emit(tuple(c for c in range(self.n_cursors)), axes)
+        self._emit_change(self.sigIndexChanged, tuple(range(self.n_cursors)), axes)
         if not only_plots:
             for ax in self._materialized_axes():
                 ax.refresh_labels()
@@ -2842,7 +2855,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
         while self.n_cursors != n_cursors_old:
             self.array_slicer.add_cursor(update=False)
 
-        self.connect_signals()
+        if had_array_slicer:
+            # Only the plot connections were removed. The slicer survives Reload.
+            self.connect_axes_signals()
+        else:
+            self.connect_signals()
         self.axis_inversions = self._normalized_axis_inversions(self.axis_inversions)
         if had_array_slicer and ndim_changed:
             self._secondary_plots_materialized = False
@@ -2889,26 +2906,57 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._notify_source_replaced()
 
     def _emit_change(self, signal: typing.Any, *args: object) -> None:
-        if self._staged_signals is None:
+        if self._pending_display is None:
             signal.emit(*args)
         elif not self.signalsBlocked():
             # Reapplying a filter can replace the displayed source a second time.
-            self._staged_signals[signal] = args
+            self._pending_display.signals[signal] = args
+
+    def _data_restore_callback(self) -> Callable[[], None]:
+        """Retain the original input order and accepted filter for rollback."""
+        source, state = self._data, self.state
+        view, filtered = self._recorded_filter, self._accepted_filter_data
+        origin, loader = self._file_input, self._load_func
+        steps, dtype = self._load_preparation_operations, self._source_input_dtype
+
+        def restore() -> None:
+            # The controls still show the accepted state.
+            with QtCore.QSignalBlocker(self), QtCore.QSignalBlocker(self.array_slicer):
+                self.replace_source_data(source, auto_compute=False)
+                if view is not None and filtered is not None:
+                    self._apply_filter_result(
+                        filtered, view.apply, update=False, view=view, accept=True
+                    )
+                self._set_state(state)
+                self._file_input, self._load_func = origin, loader
+                self._load_preparation_operations, self._source_input_dtype = (
+                    steps,
+                    dtype,
+                )
+
+        return restore
 
     @contextlib.contextmanager
     def _stage_data_change(self) -> Iterator[Callable[[], None]]:
         """Keep changes private until the entire installation has succeeded."""
-        if self._staged_signals is not None:
+        if self._pending_display is not None:
             raise RuntimeError("This ImageTool is already receiving data.")
-        signals: dict[typing.Any, tuple[object, ...]] = {}
+        pending = _PendingDisplay({})
 
         def publish() -> None:
-            for signal, args in signals.items():
+            if not erlab.interactive.utils.qt_is_valid(self):
+                return
+            if pending.clear_plots:
+                self._clear_plot_data()
+            # A source refresh already draws the accepted filter for every cursor.
+            if self.sigDataChanged in pending.signals:
+                pending.signals.pop(self.sigIndexChanged, None)
+            for signal, args in pending.signals.items():
                 if not erlab.interactive.utils.qt_is_valid(self):
                     break
                 notify_after_commit(signal.emit, *args)
 
-        self._staged_signals = signals
+        self._pending_display = pending
         try:
             self.end_history_group()
             undo, redo = self._prev_states.copy(), self._next_states.copy()
@@ -2921,7 +2969,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 self._accepted_filter_revision = revision
                 raise
         finally:
-            self._staged_signals = None
+            self._pending_display = None
 
     def _notify_source_replaced(self) -> None:
         """Publish the source before its displayed values reach dependent windows."""
@@ -4422,7 +4470,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             im.set_pg_colormap(pg_colormap, update=update)
             if update and self.levels_robust != previous_levels_robust:
                 im.updateImage()
-        self.sigViewOptionChanged.emit()
+        self._emit_change(self.sigViewOptionChanged)
 
     @QtCore.Slot()
     def refresh_colormap(self) -> None:
@@ -4453,7 +4501,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             im.updateImage()
 
         self._colorbar.setVisible(self.levels_locked)
-        self.sigViewOptionChanged.emit()
+        self._emit_change(self.sigViewOptionChanged)
 
     @property
     def _manager_instance(

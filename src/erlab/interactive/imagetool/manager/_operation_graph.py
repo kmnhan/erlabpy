@@ -1815,6 +1815,7 @@ class _ManagedOperations(QtCore.QObject):
             for publish in views:
                 notify_after_commit(publish)
             for node in previews:
+                notify_after_commit(self.manager.tree_view.refresh, node.uid)
                 tool = node.tool_window
                 if tool is None:
                     continue
@@ -1966,7 +1967,6 @@ class _ManagedOperations(QtCore.QObject):
                 node.slicer_area._file_input = replace(origin, call=call)
             node.set_displayed_provenance(None, advance_snapshot=False)
         node._advance_snapshot_token(defer_refresh=True)
-        self.manager.tree_view.refresh(node.uid)
 
     def _install_row(
         self,
@@ -2022,7 +2022,6 @@ class _ManagedOperations(QtCore.QObject):
                 output_alias=alias,
                 input_labels=labels,
             )
-            self.manager.tree_view.refresh(uid)
             return
         if checkpoint is not None and node is not None:
             spec = checkpoint(rollback, uid, publication)
@@ -2033,7 +2032,6 @@ class _ManagedOperations(QtCore.QObject):
                 restored_revision_id=update.revision.revision_id,
                 materialize=False,
             )
-            self.manager.tree_view.refresh(uid)
         elif not update.source_changed and node is not None:
             spec = node.provenance_spec if update.revision.producer is None else None
         elif node is not None and isinstance(update.revision.producer, FileLoad):
@@ -2083,7 +2081,6 @@ class _ManagedOperations(QtCore.QObject):
                         update.data, restore_filter=False
                     )
                     node.set_displayed_provenance(spec, advance_snapshot=False)
-                self.manager.tree_view.refresh(uid)
             else:
                 node.replace_with_detached_data(
                     protected_data(update.data),
@@ -2094,7 +2091,6 @@ class _ManagedOperations(QtCore.QObject):
                     restored_revision_id=update.revision.revision_id,
                     materialize=False,
                 )
-                self.manager.tree_view.refresh(uid)
         if update.revision.revision_id not in self.revisions:
             self.revisions.adopt_result(
                 update.revision.revision_id,

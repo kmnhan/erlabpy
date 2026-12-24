@@ -422,6 +422,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._info_text_cache: str | None = None
         self._preview_image_cache: tuple[str, tuple[float, QtGui.QPixmap]] | None = None
         self._suspend_descendant_signal_propagation: bool = False
+        self._staged_change: _ManagedNodeChange | None = None
         self._pending_workspace_payload: tuple[pathlib.Path, str] | None = None
         self._pending_workspace_payload_kind: (
             typing.Literal["imagetool", "tool"] | None
@@ -766,6 +767,9 @@ class _ManagedWindowNode(QtCore.QObject):
         return self.manager._operations.graph
 
     def _notify_change(self, change: _ManagedNodeChange) -> None:
+        if self._staged_change is not None:
+            self._staged_change |= change
+            return
         manager = self._manager()
         if manager is None or not erlab.interactive.utils.qt_is_valid(manager):
             return
@@ -3038,10 +3042,9 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> Iterator[Callable[[], None]]:
         """Retain the accepted view and release its signals only after commit."""
         area = self.slicer_area
-        source, state = area.persistence_data_and_state()
+        restore_view = area._data_restore_callback()
         owners = self._provenance_owner_snapshot()
         restore_inputs = self.graph.restore_inputs_on_failure(self)
-        file_input = self.slicer_area._file_input
         snapshot = self._snapshot_token
         source_token = self._source_snapshot_token
         binding = self._source_binding
@@ -3055,9 +3058,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._suspend_descendant_propagation(),
                 self._suspend_snapshot_updates(),
             ):
-                area.replace_source_data(source, auto_compute=False)
-                area._set_state(state)
-                self.slicer_area._file_input = file_input
+                restore_view()
                 self._source_binding, self._source_auto_update = binding, auto
                 self._source_state, self._output_id = previous_state, output
                 self._snapshot_token, self._source_snapshot_token = (
@@ -3067,7 +3068,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._replay_source_data = replay_data
                 self.restore_provenance_owners(owners)
                 restore_inputs()
-            self.manager.tree_view.refresh(self.uid)
 
         def publish() -> None:
             if self.imagetool is None or self.slicer_area is not area:
@@ -3078,10 +3078,17 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._suspend_snapshot_updates(),
             ):
                 deliver()
+            self._notify_change(change)
 
         with area._stage_data_change() as deliver:
             rollback.callback(restore)
-            yield publish
+            # Tree and dependency observers must see the same result as the viewer.
+            self._staged_change = _ManagedNodeChange.ROW
+            try:
+                yield publish
+            finally:
+                change = self._staged_change
+                self._staged_change = None
 
     def _replace_imagetool_data(
         self,

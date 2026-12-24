@@ -2733,9 +2733,41 @@ def test_save_while_installing_waits_for_all_results(
         monkeypatch.setattr(operations, "_install_row", interrupt)
         monkeypatch.setattr(operations, "_update_failed", errors.append)
         (scan + 10).to_netcdf(path, engine="h5netcdf")
+        nodes = source, manager._node_for_target(child)
+        observed = []
+
+        def record(*_args):
+            observed.append(
+                tuple(
+                    (
+                        operations.graph.current_revision(node.uid),
+                        node.current_public_data().item(0),
+                    )
+                    for node in nodes
+                )
+            )
+
+        signals = (
+            manager.tree_view._model.dataChanged,
+            source.slicer_area.sigViewOptionChanged,
+            source.slicer_area.sigIndexChanged,
+            source.slicer_area.sigTwinChanged,
+        )
+        for signal in signals:
+            signal.connect(record)
         manager.reload_selected()
+        for signal in signals:
+            signal.disconnect(record)
         qtbot.wait_until(lambda: bool(finished))
         assert requested == finished == [True]
+        if accept:
+            expected = tuple(
+                (operations.graph.current_revision(node.uid), scan.item(0) + 10)
+                for node in nodes
+            )
+            assert set(observed) == {expected}
+        else:
+            assert not observed
         assert len(errors) == int(not accept)
         _wait_for_workspace_cleanup(qtbot, controller)
         assert controller.loading._load_workspace_file(
@@ -2753,6 +2785,40 @@ def test_save_while_installing_waits_for_all_results(
             )
 
 
+def test_filtered_reload_draws_each_result_once(manager_context, tmp_path, monkeypatch):
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    with manager_context() as manager:
+        index, scan, path = _open_fit_scan(manager, tmp_path)
+        source = manager._node_for_target(index)
+        area = source.slicer_area
+        operation = BoxcarFilterOperation(size={"x": 3})
+        area.apply_filter_operation(operation)
+        child = _renamed_child(manager, source.uid)
+        manager.tree_view.clearSelection()
+        select_child_tool(manager, child)
+        image = area.main_image.slicer_data_items[0]
+        fetch = image.fetch_new_data
+        reads = []
+
+        def read():
+            result = fetch()
+            reads.append(result[1])
+            return result
+
+        monkeypatch.setattr(image, "fetch_new_data", read)
+        for offset in (1, 2, 3):
+            updated = scan + offset
+            updated.to_netcdf(path, engine="h5netcdf")
+            manager.reload_selected()
+            expected = operation.apply(updated)
+            assert len(reads) == 1
+            np.testing.assert_allclose(reads.pop(), expected.values.T)
+            xr.testing.assert_allclose(
+                manager._node_for_target(child).current_public_data(), expected
+            )
+
+
 @pytest.mark.parametrize("failure", [1, 2, 3])
 def test_rejected_installation_keeps_image_history(
     manager_context, tmp_path, monkeypatch, failure
@@ -2761,29 +2827,42 @@ def test_rejected_installation_keeps_image_history(
 
     with manager_context() as manager:
         index, scan, path = _open_fit_scan(manager, tmp_path)
-        root = manager._node_for_target(index).uid
-        leaves = [_renamed_child(manager, root) for _ in range(2)]
-        areas = [manager._node_for_target(uid).slicer_area for uid in (root, *leaves)]
+        source = manager._node_for_target(index)
+        source.slicer_area.apply_filter_operation(BoxcarFilterOperation(size={"x": 3}))
+        leaves = [_renamed_child(manager, source.uid) for _ in range(2)]
+        areas = [
+            source.slicer_area,
+            *(manager._node_for_target(uid).slicer_area for uid in leaves),
+        ]
+        source.slicer_area.transpose_main_image()
+        accepted = source.slicer_area._accepted_filter_data
+        public = source.current_public_data()
+        areas[-1].add_cursor(color="cyan")
+        centers = [list(area.current_indices) for area in areas]
         signals = []
         for area in areas:
             area.set_index(0, 0)
-            area.set_index(1, 1)
+            area.set_index(1, 0)
             area.undo()
             assert area.undoable
             assert area.redoable
             area.sigSourceDataReplaced.connect(signals.append)
+
+        def image(area):
+            return area.main_image.slicer_data_items[area.current_cursor].image
+
+        before = [image(area).copy() for area in areas]
+        during = []
         manager.tree_view.clearSelection()
         for uid in leaves:
             select_child_tool(manager, uid)
         (scan + 10).to_netcdf(path, engine="h5netcdf")
         install = manager._operations._install_row
-        count = 0
 
         def fail(*args, **kwargs):
-            nonlocal count
-            count += 1
             install(*args, **kwargs)
-            if count == failure:
+            during.append([image(area) for area in areas])
+            if len(during) == failure:
                 raise RuntimeError("failed to install")
 
         monkeypatch.setattr(manager._operations, "_install_row", fail)
@@ -2791,15 +2870,23 @@ def test_rejected_installation_keeps_image_history(
         monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
         manager.reload_selected()
         assert len(errors) == 1
-        assert count == failure
-        for area in areas:
+        assert len(during) == failure
+        for frame in during:
+            for displayed, original in zip(frame, before, strict=True):
+                np.testing.assert_array_equal(displayed, original)
+        xr.testing.assert_identical(source.current_public_data(), public)
+        assert np.shares_memory(
+            accepted.data, source.slicer_area._accepted_filter_data.data
+        )
+        for area, original, center in zip(areas, before, centers, strict=True):
+            np.testing.assert_array_equal(image(area), original)
             assert area.undoable
             assert area.redoable
             area.redo()
-            assert area.current_indices[1] == 1
+            assert area.current_indices[1] == 0
             area.undo()
             area.undo()
-            assert list(area.current_indices) == [1, 10]
+            assert list(area.current_indices) == center
         assert not signals
 
 
