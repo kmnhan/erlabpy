@@ -79,7 +79,23 @@ PLATFORM_SPECIFIC_TARGETS: tuple[str, ...] = (
 )
 
 
+# Put the longest jobs first in the matrix. They can otherwise spend
+# several minutes waiting for a runner before the tests even start.
 COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
+    "cov-qt-tools": (
+        "tests/interactive/test_bzplot.py",
+        "tests/interactive/test_dask.py",
+        "tests/interactive/test_denoise.py",
+        "tests/interactive/test_derivative.py",
+        "tests/interactive/test_explorer.py",
+        "tests/interactive/test_fastbinning.py",
+        "tests/interactive/test_fermiedge.py",
+        "tests/interactive/test_fit1d.py",
+        "tests/interactive/test_fit2d.py",
+        "tests/interactive/test_kspace.py",
+        "tests/interactive/test_magic.py",
+        "tests/interactive/test_mesh.py",
+    ),
     "cov-core-a": (
         "tests/accessors",
         "tests/analysis/test_kspace.py",
@@ -148,20 +164,6 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/imagetool/manager/test_registry_server.py",
         "tests/interactive/imagetool/manager/test_warnings.py",
     ),
-    "cov-qt-tools": (
-        "tests/interactive/test_bzplot.py",
-        "tests/interactive/test_dask.py",
-        "tests/interactive/test_denoise.py",
-        "tests/interactive/test_derivative.py",
-        "tests/interactive/test_explorer.py",
-        "tests/interactive/test_fastbinning.py",
-        "tests/interactive/test_fermiedge.py",
-        "tests/interactive/test_fit1d.py",
-        "tests/interactive/test_fit2d.py",
-        "tests/interactive/test_kspace.py",
-        "tests/interactive/test_magic.py",
-        "tests/interactive/test_mesh.py",
-    ),
     "cov-qt-ux": (
         "tests/interactive/test_angle_calculator.py",
         "tests/interactive/test_angle_calculator_calculation.py",
@@ -182,6 +184,7 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
 # Split slow groups by collected case, including parameter values. Each job
 # still uses loadgroup to keep Qt modules and HDF5 caches on one worker.
 _PARTS = {
+    "cov-qt-tools": 4,
     "cov-core-a": 5,
     "cov-core-b": 3,
     "cov-qt-imagetool": 2,
@@ -190,7 +193,6 @@ _PARTS = {
     "cov-qt-manager-mainwindow": 4,
     "cov-qt-manager-workspace": 9,
     "cov-qt-manager-provenance-console": 6,
-    "cov-qt-tools": 4,
     "cov-qt-ux": 2,
 }
 
