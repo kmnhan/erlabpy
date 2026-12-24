@@ -45,6 +45,36 @@ def _following(uid, *operations):
     return {uid: [(op, settings) for op in operations]}
 
 
+def test_publication_cannot_pair_an_expression_with_unrelated_values(graph):
+    graph.add_source("scan", xr.DataArray([1.0, 2.0], dims="x", name="scan"))
+    result = CapturedCalculation(Scale(2), (graph.capture("scan"),))
+    other = xr.DataArray([10.0, 20.0], dims="x")
+    with pytest.raises(TypeError):
+        graph.publish_calculation("result", result, other)
+    assert "result" not in graph
+
+    copy = result.data
+    copy.data = other.data
+    copy.attrs["modified"] = True
+    key = graph.publish_calculation("result", result)
+    expected = xr.DataArray([2.0, 4.0], dims="x", name="scan")
+    xr.testing.assert_identical(graph.data(key), expected)
+    xr.testing.assert_identical(graph.data(graph.refresh("result")), expected)
+
+
+def test_shared_expression_releases_intermediate_values(graph):
+    import weakref
+
+    graph.add_source("scan", xr.DataArray(3))
+    doubled = CapturedCalculation(Scale(2), (graph.capture("scan"),))
+    value = weakref.ref(doubled)
+    result = CapturedCalculation(Add(), (doubled, doubled))
+    del doubled
+    assert value() is None
+    key = graph.publish_calculation("result", result)
+    assert graph.data(key).item() == 12
+
+
 def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph, monkeypatch):
     from erlab._provenance._operations import ArithmeticOperation
     from erlab._provenance._records import Application
@@ -67,9 +97,9 @@ def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph, monke
     graph.adopt_checkpoint(
         "scan", "changed", xr.DataArray(3, attrs={"units": "counts"})
     )
-    result = xr.DataArray(8)
-    key = graph.publish_calculation("result", total, result)
-    result.values[...] = -1
+    assert [array.item() for array in calls] == [4, 8]
+    calls.clear()
+    key = graph.publish_calculation("result", total)
     assert graph.is_stale("result")
     assert graph.followed_entries("result") == {"scan"}
     assert graph.data(key).item() == 8
@@ -108,7 +138,8 @@ def test_publish_preserves_two_revisions_and_closed_inputs_across_restore(graph)
     )
     assert stack.entry_ids == {"scan", "reference"}
     data = xr.concat([raw + 10, raw, (raw + 20).fillna(3), raw + 10], dim="scan")
-    graph.publish_calculation("stack", stack, data)
+    graph.publish_calculation("stack", stack)
+    xr.testing.assert_identical(graph.data(graph.current_revision("stack")), data)
     assert not graph.is_stale("stack")
     assert graph.followed_entries("stack") == {"scan"}
     assert {first, reference} <= graph.checkpoint_ids
@@ -140,7 +171,7 @@ def test_only_latest_of_two_delayed_reads_follows_on_refresh(graph):
     graph.adopt_checkpoint("scan", "second", xr.DataArray(2))
     total = CapturedCalculation(Add(), (graph.capture("scan"), old))
     graph.adopt_checkpoint("scan", "third", xr.DataArray(4))
-    graph.publish_calculation("total", total, xr.DataArray(3))
+    graph.publish_calculation("total", total)
     assert graph.is_stale("total")
     assert graph.entry("total").recipe.inputs == (
         ("data", Follow("scan")),
@@ -156,7 +187,7 @@ def test_published_replacement_owns_earlier_display_and_keeps_live_inputs(graph)
     graph.set_display_operation("result", Scale(3))
     scaled = CapturedCalculation(Scale(5), (graph.capture("result"),))
     total = CapturedCalculation(Add(), (graph.capture("offset"), scaled))
-    graph.publish_calculation("result", total, xr.DataArray(34), replace_existing=True)
+    graph.publish_calculation("result", total, replace_existing=True)
     assert graph.followed_entries("result") == {"scan", "offset"}
     graph.adopt_checkpoint("scan", "changed", xr.DataArray(2))
     graph.adopt_checkpoint("offset", "updated", xr.DataArray(7))
@@ -165,7 +196,7 @@ def test_published_replacement_owns_earlier_display_and_keeps_live_inputs(graph)
 
     past = CapturedCalculation(Scale(2), (graph.capture("result"),))
     graph.adopt_checkpoint("result", "later", xr.DataArray(99))
-    graph.publish_calculation("result", past, xr.DataArray(134), replace_existing=True)
+    graph.publish_calculation("result", past, replace_existing=True)
     assert not graph.followed_entries("result")
     assert graph.data(graph.refresh("result")).item() == 134
 
@@ -184,9 +215,7 @@ def test_replace_from_descendant_keeps_the_previous_recipe_but_no_cycle(graph):
     captured = CapturedCalculation(
         _SourceViewOperation(source_kind="public_data"), (graph.capture("last"),)
     )
-    key = graph.publish_calculation(
-        "first", captured, graph.data(last), replace_existing=True
-    )
+    key = graph.publish_calculation("first", captured, replace_existing=True)
     assert graph.revision(key).producer.inputs == (("data", last),)
     assert graph.followed_entries("first") == {"scan", "offset"}
     assert not graph.is_stale("first")
@@ -219,13 +248,13 @@ def test_temporary_capture_lifetime_and_failed_publication():
     assert graph.revision_ids == {source}
     assert not graph.workspace_revision_ids
     with pytest.raises(RuntimeError, match="installation failed"):
-        graph.publish_calculation("result", total, xr.DataArray(12))
+        graph.publish_calculation("result", total)
     assert graph.revision_ids == {source}
     assert not graph.entry_ids
     other = ProvenanceGraph()
     other.adopt_checkpoint("scan", source, xr.DataArray(7))
     with pytest.raises(ValueError, match="another graph"):
-        other.publish_calculation("result", total, xr.DataArray(12))
+        other.publish_calculation("result", total)
     del held, total
     assert not graph.revision_ids
     graph.add_source("next", xr.DataArray(1))
@@ -1461,7 +1490,7 @@ def test_reload_closed_calculation_requires_only_closed_files(file_graph, other)
     calculation = CapturedCalculation(
         RenameOperation(name="result"), (graph.capture("stack"),)
     )
-    graph.publish_calculation("result", calculation, original)
+    graph.publish_calculation("result", calculation)
     graph.derive(
         "sibling", Recipe.bind(RenameOperation(name="result"), Follow("stack"))
     )

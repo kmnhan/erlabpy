@@ -17,6 +17,7 @@ import erlab
 from erlab._provenance import (
     Application,
     CapturedCalculation,
+    CapturedInput,
     EarlierStep,
     EvaluatedEntry,
     FileLoad,
@@ -1462,10 +1463,17 @@ class _ManagedOperations(QtCore.QObject):
                 self._placements.pop(uid, None)
         return uid
 
+    def capture_displayed(self, node: _ManagedWindowNode) -> CapturedInput:
+        """Read a displayed revision and its label together before running a command."""
+        self.observe(node)
+        return self.graph.capture(
+            node.uid,
+            presentation=(node.display_text.strip(), node.snapshot_token),
+        )
+
     def publish_calculation(
         self,
         calculation: CapturedCalculation,
-        data: xr.DataArray,
         *,
         destination: str | None = None,
         window_options: Mapping[str, typing.Any] | None = None,
@@ -1492,7 +1500,7 @@ class _ManagedOperations(QtCore.QObject):
             )
             try:
                 self.graph.publish_calculation(
-                    uid, calculation, data, replace_existing=destination is not None
+                    uid, calculation, replace_existing=destination is not None
                 )
                 rollback.pop_all()
             finally:

@@ -2078,7 +2078,19 @@ def test_console_captures_high_dimensional_selection(manager_context, monkeypatc
             return True
 
         monkeypatch.setattr(dialog, "exec", choose)
-        tools.itool(stack)
+        with monkeypatch.context() as capture:
+            from erlab._provenance._operations import IselOperation
+
+            calls = []
+            select = IselOperation.evaluate
+
+            def tracked_select(operation, data):
+                calls.append(operation)
+                return select(operation, data)
+
+            capture.setattr(IselOperation, "evaluate", tracked_select)
+            tools.itool(stack)
+            assert len(calls) == 1
         expected = stack.data.isel(scan=1)
         xr.testing.assert_identical(tools[1].data, expected)
         xr.testing.assert_identical(

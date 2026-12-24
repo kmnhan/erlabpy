@@ -256,66 +256,45 @@ class CapturedInput:
 
     entry_id: str
     role: ScriptInputDataRole
-    _stored: _StoredRevision = field(repr=False)
+    _visible: _VisibleRevision = field(repr=False)
     _generation: int = field(repr=False)
     presentation: tuple[str, str] | None = None
 
     @property
     def revision_id(self) -> str:
-        return self._stored.record.revision_id
-
-
-@dataclass(frozen=True, eq=False, slots=True, init=False)
-class CapturedCalculation:
-    """One evaluated step, shared by identity within an expression."""
-
-    _operation: ToolProvenanceOperation
-    inputs: tuple[CapturedInput | CapturedCalculation, ...]
-    execution: ExecutionSettings
-    source_slots: tuple[str, ...]
-
-    def __init__(
-        self,
-        operation: ToolProvenanceOperation,
-        inputs: tuple[CapturedInput | CapturedCalculation, ...],
-        execution: ExecutionSettings | None = None,
-        *,
-        source_slots: tuple[str, ...] = (),
-    ) -> None:
-        if len(inputs) != 1 + len(operation.input_slots()):
-            raise ValueError("Expected one operand per operation input")
-        object.__setattr__(self, "_operation", copy.deepcopy(operation))
-        object.__setattr__(self, "inputs", tuple(inputs))
-        object.__setattr__(self, "execution", execution or ExecutionSettings.capture())
-        slots = ("data", *operation.input_slots())
-        object.__setattr__(
-            self,
-            "source_slots",
-            tuple(
-                slot
-                for slot, operand in zip(slots, inputs, strict=True)
-                if (
-                    operand.role == "source"
-                    if isinstance(operand, CapturedInput)
-                    else slot in source_slots
-                )
-            ),
-        )
+        return self._visible.stored.record.revision_id
 
     @property
-    def operation(self) -> ToolProvenanceOperation:
-        return copy.deepcopy(self._operation)
+    def data(self) -> xr.DataArray:
+        return protected_data(self._visible.data)
 
-    def _walk(self) -> Iterator[CapturedInput | CapturedCalculation]:
+    def current(self, graph: ProvenanceGraph) -> bool:
+        return (
+            self.entry_id in graph
+            and graph._bound_revision(Follow(self.entry_id, self.role))
+            == self.revision_id
+            and graph._revisions.get(self.revision_id) is self._visible.stored
+        )
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class _ExpressionStep:
+    """A step keeps the operand history without retaining intermediate results."""
+
+    operation: ToolProvenanceOperation
+    inputs: tuple[CapturedInput | _ExpressionStep, ...]
+    execution: ExecutionSettings
+
+    def _walk(self) -> Iterator[CapturedInput | _ExpressionStep]:
         """Visit each step and read once, including shared subexpressions."""
-        pending: list[CapturedInput | CapturedCalculation] = [self]
-        seen: set[CapturedInput | CapturedCalculation] = set()
+        pending: list[CapturedInput | _ExpressionStep] = [self]
+        seen: set[CapturedInput | _ExpressionStep] = set()
         while pending:
             item = pending.pop()
             if item not in seen:
                 seen.add(item)
                 yield item
-                if isinstance(item, CapturedCalculation):
+                if isinstance(item, _ExpressionStep):
                     pending.extend(item.inputs)
 
     @property
@@ -324,6 +303,78 @@ class CapturedCalculation:
         return frozenset(
             item.entry_id for item in self._walk() if isinstance(item, CapturedInput)
         )
+
+
+def _conversion_group(
+    operation: ToolProvenanceOperation,
+    source: CapturedInput | _ExpressionStep,
+    execution: ExecutionSettings,
+) -> _ExpressionStep:
+    """Group a complete conversion without modifying a shared intermediate."""
+    from erlab._provenance import _kspace_conversion
+
+    previous = []
+    while isinstance(source, _ExpressionStep) and len(source.inputs) == 1:
+        if not _kspace_conversion._is_kspace_conversion_operation(source.operation):
+            break
+        previous.append(source)
+        source = source.inputs[0]
+    operations = _kspace_conversion.stamp_kspace_conversion_groups(
+        [*(step.operation for step in reversed(previous)), operation]
+    )
+    for step, stamped in zip(reversed(previous), operations[:-1], strict=True):
+        source = _ExpressionStep(stamped, (source,), step.execution)
+    return _ExpressionStep(operations[-1], (source,), execution)
+
+
+@dataclass(frozen=True, eq=False, slots=True, init=False, weakref_slot=True)
+class CapturedCalculation:
+    """An expression and the value computed from its exact input revisions."""
+
+    _step: _ExpressionStep
+    _data: xr.DataArray = field(repr=False)
+
+    def __init__(
+        self,
+        operation: ToolProvenanceOperation,
+        inputs: tuple[CapturedInput | CapturedCalculation, ...],
+        execution: ExecutionSettings | None = None,
+    ) -> None:
+        from erlab._provenance._operations import KspaceConvertOperation
+
+        history = tuple(
+            item._step if isinstance(item, CapturedCalculation) else item
+            for item in inputs
+        )
+        slots = ("data", *operation.input_slots())
+        if len(inputs) != len(slots):
+            raise ValueError("Expected one operand per operation input")
+        call = Application(
+            copy.deepcopy(operation),
+            tuple((slot, slot) for slot in slots),
+            execution or ExecutionSettings.capture(),
+        )
+        if isinstance(operation, KspaceConvertOperation):
+            (source,) = history
+            step = _conversion_group(call.operation, source, call.execution)
+        else:
+            step = _ExpressionStep(call.operation, history, call.execution)
+        values = {slot: item.data for slot, item in zip(slots, inputs, strict=True)}
+        result = call.apply(values)
+        object.__setattr__(self, "_step", step)
+        object.__setattr__(self, "_data", protected_data(result))
+
+    @property
+    def operation(self) -> ToolProvenanceOperation:
+        return copy.deepcopy(self._step.operation)
+
+    @property
+    def data(self) -> xr.DataArray:
+        return protected_data(self._data)
+
+    @property
+    def entry_ids(self) -> frozenset[str]:
+        return self._step.entry_ids
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
@@ -1482,16 +1533,11 @@ class ProvenanceGraph:
         if entry_id not in self._entries:
             raise KeyError(entry_id)
         key = self._bound_revision(Follow(entry_id, role))
-        return CapturedInput(
-            entry_id, role, self._revisions[key], self._generation, presentation
-        )
-
-    def capture_displayed(
-        self, entry_id: str, *, presentation: tuple[str, str]
-    ) -> tuple[xr.DataArray, CapturedInput]:
-        """Read a live operand and its exact revision without rerunning its producer."""
-        capture = self.capture(entry_id, presentation=presentation)
-        return protected_data(self._displayed[capture.revision_id].data), capture
+        visible = self._displayed[key]
+        # A queued call must not dereference a workspace reader on a worker.
+        if callable(visible.payload):
+            visible = _VisibleRevision(visible.stored, visible.data)
+        return CapturedInput(entry_id, role, visible, self._generation, presentation)
 
     def followed_entries(self, entry_id: str) -> set[str]:
         return set(self._entry_sources(self._entries[entry_id]))
@@ -2987,34 +3033,34 @@ class ProvenanceGraph:
     def _calculation_inputs(
         self,
         entry_id: str,
-        calculation: CapturedCalculation,
+        calculation: _ExpressionStep,
     ) -> tuple[
-        tuple[CapturedCalculation, ...],
-        dict[CapturedInput | CapturedCalculation, tuple[str, Binding]],
+        tuple[_ExpressionStep, ...],
+        dict[CapturedInput | _ExpressionStep, tuple[str, Binding]],
         bool,
     ]:
         """Resolve all reads together so distinct revisions stay distinct on refresh."""
-        order: TopologicalSorter[CapturedCalculation] = TopologicalSorter()
+        order: TopologicalSorter[_ExpressionStep] = TopologicalSorter()
         reads: dict[Follow, list[CapturedInput]] = {}
         for item in calculation._walk():
-            if isinstance(item, CapturedCalculation):
+            if isinstance(item, _ExpressionStep):
                 order.add(
                     item,
                     *(
                         operand
                         for operand in item.inputs
-                        if isinstance(operand, CapturedCalculation)
+                        if isinstance(operand, _ExpressionStep)
                     ),
                 )
             else:
-                if self._revisions.get(item.revision_id) is not item._stored:
+                if self._revisions.get(item.revision_id) is not item._visible.stored:
                     raise ValueError("The calculation belongs to another graph")
                 source = Follow(item.entry_id, item.role)
                 reads.setdefault(source, []).append(item)
 
         owned = self._replacement_bindings(entry_id, reads) if entry_id in self else {}
         historical = False
-        resolved: dict[CapturedInput | CapturedCalculation, tuple[str, Binding]] = {}
+        resolved: dict[CapturedInput | _ExpressionStep, tuple[str, Binding]] = {}
         for source, operands in reads.items():
             current = self._bound_revision(source) if source.entry_id in self else None
             # If the window has moved on, only the last read can keep following
@@ -3037,7 +3083,6 @@ class ProvenanceGraph:
         self,
         entry_id: str,
         calculation: CapturedCalculation,
-        data: xr.DataArray,
         *,
         replace_existing: bool = False,
     ) -> str:
@@ -3048,14 +3093,16 @@ class ProvenanceGraph:
                 raise KeyError(entry_id)
         else:
             self._check_new_entry(entry_id)
-        if not isinstance(data, xr.DataArray):
-            raise TypeError("Expected a DataArray result")
+        if not isinstance(calculation, CapturedCalculation):
+            raise TypeError("Expected an evaluated calculation")
 
-        steps, resolved, historical = self._calculation_inputs(entry_id, calculation)
+        steps, resolved, historical = self._calculation_inputs(
+            entry_id, calculation._step
+        )
         result = _Evaluation(sources=self._revisions)
         captured = {}
         for step in steps:
-            slots = ("data", *step._operation.input_slots())
+            slots = ("data", *step.operation.input_slots())
             operands = tuple(resolved[item] for item in step.inputs)
             used = tuple(
                 (slot, key) for slot, (key, _) in zip(slots, operands, strict=True)
@@ -3065,11 +3112,13 @@ class ProvenanceGraph:
                 for slot, (_, binding) in zip(slots, operands, strict=True)
             )
             recipe = Recipe._from_snapshot(
-                step._operation,
+                step.operation,
                 bindings,
                 execution=step.execution,
                 origins=tuple(
-                    InputOrigin(slot, "source") for slot in step.source_slots
+                    InputOrigin(slot, "source")
+                    for slot, item in zip(slots, step.inputs, strict=True)
+                    if isinstance(item, CapturedInput) and item.role == "source"
                 ),
             )
             producer = Application(
@@ -3084,10 +3133,10 @@ class ProvenanceGraph:
                     captured[key, slot] = item.presentation
             resolved[step] = key, EarlierStep(key)
 
-        revision_id, _ = resolved[calculation]
+        revision_id, _ = resolved[calculation._step]
         root = result.revisions[revision_id].recipe
         self._check_recipe(entry_id, root, staged=result.revisions)
-        raw = revision_id, protected_data(data)
+        raw = revision_id, calculation.data
         result.entries[entry_id] = _EntryResult(raw, raw, captured)
 
         def check_current() -> None:

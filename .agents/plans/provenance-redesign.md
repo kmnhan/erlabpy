@@ -5281,6 +5281,38 @@ for a completed calculation. Recheck the input and the approved script
 after window construction and before commit. Keep the queue, including
 cancellation, and verify that publication does not run the script twice.
 
+### 70. Execution and publication contracts
+
+A command that accepts a description and an independent result can record
+values that the description never produced. The extension queue used a
+second history writer. The console evaluated operations outside the graph
+and supplied the description and values separately. The editor interface
+also accepts arrays on completion. Fix the interfaces that make these
+states possible. Keep one graph in the application.
+
+1. Write negative tests at each boundary. Try to supply different values
+   for the same request, change a captured input, revoke permission during
+   installation, and read or save from the first notification. Check the
+   input revisions, the next Refresh and recovery in a fresh graph.
+2. Let the graph capture a revision and its value together. Evaluate each
+   expression once from those operands and the recorded settings. Retain
+   the expression and its final value together. Publication accepts only
+   that result. Do not retain every intermediate array. Keep console
+   expressions usable after a source changes or closes.
+3. Run queued routines against the captured operand and the approved
+   bytes. Reuse the same publication method. Reject stale jobs, also after
+   window construction. Make recovery bytes available to the first observer.
+   Remove the separate script history and window insertion code.
+4. Audit live editor calculations, filters, tool outputs and group commands.
+   Separate admission of external data and restore from computed results.
+   Close places where a caller can change the operation, values or report
+   independently. Use the existing execution and commit paths. Preserve
+   stale edit inputs, background cancellation, reusable fits and partial reads.
+5. Test the contracts across the affected workflows. Check code export,
+   Save and reopen, failures, reentrant commands and both Qt bindings.
+   Compare display saves and the cost of execution with the branch before
+   these changes. Record the remaining boundaries explicitly.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

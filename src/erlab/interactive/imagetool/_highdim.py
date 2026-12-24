@@ -23,7 +23,7 @@ from erlab.interactive.imagetool.dialogs import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Hashable
+    from collections.abc import Callable, Hashable
 
     import xarray as xr
 
@@ -140,8 +140,11 @@ class _HighDimensionalReductionDialog(QtWidgets.QDialog):
         self,
         parent: QtWidgets.QWidget | None,
         data: xr.DataArray,
+        *,
+        evaluate: Callable[[list[ToolProvenanceOperation]], xr.DataArray] | None = None,
     ) -> None:
         super().__init__(parent)
+        self._evaluate = evaluate
         self.setWindowTitle("Reduce Dimensions to Open")
         self.setModal(True)
         if parent is not None:
@@ -257,7 +260,10 @@ class _HighDimensionalReductionDialog(QtWidgets.QDialog):
         return operations
 
     def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        for operation in self.source_operations():
+        operations = self.source_operations()
+        if self._evaluate is not None:
+            return self._evaluate(operations)
+        for operation in operations:
             data = operation.apply(data)
         return data
 

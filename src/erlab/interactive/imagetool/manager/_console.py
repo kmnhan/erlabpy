@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from erlab._provenance import Application, CapturedCalculation, CapturedInput
-from erlab._provenance._checkpoint import editable_data, protected_data
+from erlab._provenance import CapturedCalculation, CapturedInput
+from erlab._provenance._checkpoint import editable_data
 from erlab._provenance._model import (
     ConsoleCall,
     ToolProvenanceOperation,
@@ -19,7 +19,6 @@ from erlab._provenance._operations import (
     ConcatOperation,
     Float64Operation,
     IselOperation,
-    KspaceConvertOperation,
     SelectCoordOperation,
     SetItemOperation,
     ShiftFromInputOperation,
@@ -40,7 +39,6 @@ import operator
 import types
 import typing
 import weakref
-from dataclasses import dataclass
 
 import numpy as np
 import qtconsole.inprocess
@@ -49,7 +47,6 @@ from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive.utils
-from erlab._provenance import _kspace_conversion
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -116,14 +113,6 @@ def _first_console_handle(value: typing.Any) -> _ConsoleDataHandleBase | None:
     return None
 
 
-@dataclass(frozen=True)
-class _ConsoleOperand:
-    """The value and the exact input that supplied it, captured in one read."""
-
-    value: xr.DataArray
-    capture: CapturedInput | CapturedCalculation
-
-
 def _unsupported(name: str) -> typing.NoReturn:
     raise TypeError(
         f"The Manager cannot record {name}. Use .snapshot() on each input "
@@ -139,43 +128,12 @@ def _operation(call: ConsoleCall) -> ToolProvenanceOperation:
     _unsupported(call.display_code)
 
 
-def _conversion_group(
-    operation: ToolProvenanceOperation, source: CapturedInput | CapturedCalculation
-) -> CapturedCalculation:
-    """Group a complete conversion without modifying a shared intermediate."""
-    previous = []
-    while isinstance(source, CapturedCalculation) and len(source.inputs) == 1:
-        if not _kspace_conversion._is_kspace_conversion_operation(source.operation):
-            break
-        previous.append(source)
-        source = source.inputs[0]
-    operations = _kspace_conversion.stamp_kspace_conversion_groups(
-        [*(step.operation for step in reversed(previous)), operation]
-    )
-    for step, stamped in zip(reversed(previous), operations[:-1], strict=True):
-        source = CapturedCalculation(stamped, (source,), step.execution)
-    return CapturedCalculation(operations[-1], (source,))
-
-
 def _calculate(
     tools: ToolsNamespace,
     operation: ToolProvenanceOperation,
-    *operands: _ConsoleOperand,
+    *operands: CapturedInput | CapturedCalculation,
 ) -> _DerivedDataNamespace:
-    """Evaluate once. The graph assigns revision IDs only on publication."""
-    inputs = tuple(operand.capture for operand in operands)
-    if isinstance(operation, KspaceConvertOperation):
-        calculation = _conversion_group(operation, inputs[0])
-    else:
-        calculation = CapturedCalculation(operation, inputs)
-    slots = ("data", *operation.input_slots())
-    application = Application(
-        operation, tuple((slot, slot) for slot in slots), calculation.execution
-    )
-    result = application.apply(
-        {slot: arg.value for slot, arg in zip(slots, operands, strict=True)}
-    )
-    return _DerivedDataNamespace(tools, result, calculation)
+    return _DerivedDataNamespace(tools, CapturedCalculation(operation, operands))
 
 
 class _ConsoleAccessorProxy:
@@ -217,7 +175,7 @@ class _ConsoleCoarsenProxy:
     def __init__(
         self,
         tools: ToolsNamespace,
-        source: _ConsoleOperand,
+        source: CapturedInput | CapturedCalculation,
         args: tuple[typing.Any, ...],
         kwargs: dict[str, typing.Any],
     ) -> None:
@@ -240,7 +198,7 @@ class _ConsoleCoarsenProxy:
                     kwargs={**self._kwargs, "_reducer": attr},
                     display_code=f"coarsen().{attr}",
                     has_extra_tracked_inputs=False,
-                    receiver_data=self._source.value,
+                    receiver_data=self._source.data,
                 )
             )
             return _calculate(self._tools, operation, self._source)
@@ -310,7 +268,7 @@ def _apply_function(
             kwargs=arguments,
             display_code=func.__name__,
             has_extra_tracked_inputs=_first_console_handle(arguments) is not None,
-            receiver_data=source.value,
+            receiver_data=source.data,
         )
     )
     return _calculate(owner._console_tools, operation, source)
@@ -374,7 +332,7 @@ class _ConsoleDataHandleBase:
     def _console_tools(self) -> ToolsNamespace:
         raise NotImplementedError
 
-    def _console_operand(self) -> _ConsoleOperand:
+    def _console_operand(self) -> CapturedInput | CapturedCalculation:
         raise NotImplementedError
 
     def _calculate(
@@ -388,26 +346,33 @@ class _ConsoleDataHandleBase:
         )
 
     def _publication(self) -> _DerivedDataNamespace | None:
-        from erlab.interactive.imagetool.viewer_state import _prepare_input_data
+        from erlab.interactive.imagetool.viewer_state import _supported_shape
 
         if not isinstance(self, _DerivedDataNamespace):
             return self._calculate(_SourceViewOperation(source_kind="public_data"))
         result = self
-        if self._data.ndim > 4:
-            # Let ImageTool collect high-dimensional selections before committing.
-            prepared = _prepare_input_data(self._data)
-            if prepared is None:
-                return None
-            (selection,) = prepared
-            calculation = self._calculation
-            for operation in selection.operations:
-                calculation = CapturedCalculation(operation, (calculation,))
-            result = _DerivedDataNamespace(
-                self._console_tools, selection.data, calculation
+        data = self.data
+        if data.ndim > 4 and not _supported_shape(data):
+            from erlab.interactive.imagetool._highdim import (
+                _HighDimensionalReductionDialog,
             )
+
+            def reduce_dimensions(steps: list[ToolProvenanceOperation]) -> xr.DataArray:
+                nonlocal result
+                # A retry in the dialog starts from the same expression.
+                result = self
+                for step in steps:
+                    result = result._calculate(step)
+                return result.data
+
+            dialog = _HighDimensionalReductionDialog(
+                None, data, evaluate=reduce_dimensions
+            )
+            if not dialog.exec():
+                return None
         # ImageTool displays masks and integer values as float64. Keep the
         # original dtype inside the calculation and convert only for display.
-        if result._data.dtype not in (np.float32, np.float64):
+        if result.data.dtype not in (np.float32, np.float64):
             return result._calculate(Float64Operation())
         return result
 
@@ -563,7 +528,7 @@ class _ConsoleDataHandleBase:
             indexers = key
         else:
             keys = key if isinstance(key, tuple) else (key,)
-            dims = source.value.dims
+            dims = source.data.dims
             # Match positional DataArray indexing, including an ellipsis.
             if sum(item is Ellipsis for item in keys) > 1:
                 raise IndexError("an index can only have a single ellipsis")
@@ -626,7 +591,7 @@ class _ConsoleDataHandleBase:
                 kwargs=kwargs,
                 display_code=".".join(path),
                 has_extra_tracked_inputs=False,
-                receiver_data=source.value,
+                receiver_data=source.data,
             )
         )
         return _calculate(self._console_tools, operation, source)
@@ -768,7 +733,7 @@ class ToolNamespace(_ConsoleDataHandleBase):
             if result is None:
                 return
             manager._operations.publish_calculation(
-                result._calculation, result.data, destination=self.uid
+                result._calculation, destination=self.uid
             )
         else:
             if not isinstance(value, xr.DataArray):
@@ -797,17 +762,8 @@ class ToolNamespace(_ConsoleDataHandleBase):
     def _console_label(self) -> str:
         return self._tools._node_label(self._wrapper, include_name=False)
 
-    def _console_operand(self) -> _ConsoleOperand:
-        operations = self._wrapper.manager._operations
-        operations.observe(self._wrapper)
-        data, capture = operations.graph.capture_displayed(
-            self.uid,
-            presentation=(
-                self._wrapper.display_text.strip(),
-                self._wrapper.snapshot_token,
-            ),
-        )
-        return _ConsoleOperand(data, capture)
+    def _console_operand(self) -> CapturedInput | CapturedCalculation:
+        return self._wrapper.manager._operations.capture_displayed(self._wrapper)
 
     def __setitem__(self, key: typing.Any, value: typing.Any) -> None:
         if isinstance(value, _ConsoleDataHandleBase):
@@ -1079,26 +1035,24 @@ class _DerivedDataNamespace(_ConsoleDataHandleBase):
     def __init__(
         self,
         tools: ToolsNamespace,
-        data: xr.DataArray,
         calculation: CapturedCalculation,
     ) -> None:
         self._tools = tools
-        self._data = protected_data(data)
         self._calculation = calculation
 
     @property
     def data(self) -> xr.DataArray:
-        return protected_data(self._data)
+        return self._calculation.data
 
     @property
     def _console_tools(self) -> ToolsNamespace:
         return self._tools
 
-    def _console_operand(self) -> _ConsoleOperand:
-        return _ConsoleOperand(self.data, self._calculation)
+    def _console_operand(self) -> CapturedCalculation:
+        return self._calculation
 
     def __repr__(self) -> str:
-        return repr(self._data)
+        return repr(self.data)
 
 
 class ToolsNamespace:
@@ -1230,7 +1184,7 @@ class ToolsNamespace:
             and result.error_before_exec is None
             and result.error_in_exec is None
             and isinstance(result.result, _DerivedDataNamespace)
-            and result.result._data.ndim > 0
+            and result.result.data.ndim > 0
         ):
             self.itool(result.result)
 
@@ -1296,7 +1250,7 @@ class ToolsNamespace:
         kwargs.pop("link", None)
         kwargs.pop("link_colors", None)
         self._manager._operations.publish_calculation(
-            result._calculation, result.data, window_options=kwargs
+            result._calculation, window_options=kwargs
         )
         return None
 
