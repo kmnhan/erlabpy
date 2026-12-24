@@ -133,25 +133,7 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/imagetool/manager/test_wrapper.py",
         "tests/interactive/imagetool/manager/test_extensions.py",
     ),
-    "cov-qt-manager-workspace-a": (
-        "tests/interactive/imagetool/manager/workspace/test_arrays.py",
-        "tests/interactive/imagetool/manager/workspace/test_format.py",
-        "tests/interactive/imagetool/manager/workspace/test_pending_persistence.py",
-        "tests/interactive/imagetool/manager/workspace/test_saving.py",
-        "tests/interactive/imagetool/manager/workspace/test_trust.py",
-    ),
-    "cov-qt-manager-workspace-b": (
-        "tests/interactive/imagetool/manager/workspace/test_document.py",
-        "tests/interactive/imagetool/manager/workspace/test_file_copy.py",
-        "tests/interactive/imagetool/manager/workspace/test_figure_repair_cache.py",
-        "tests/interactive/imagetool/manager/workspace/test_loading.py",
-        "tests/interactive/imagetool/manager/workspace/test_platform_files.py",
-        "tests/interactive/imagetool/manager/workspace/test_pending.py",
-        "tests/interactive/imagetool/manager/workspace/test_pending_preview.py",
-        "tests/interactive/imagetool/manager/workspace/test_released.py",
-        "tests/interactive/imagetool/manager/workspace/test_storage.py",
-        "tests/interactive/imagetool/manager/workspace/test_store.py",
-    ),
+    "cov-qt-manager-workspace": ("tests/interactive/imagetool/manager/workspace",),
     "cov-qt-manager-provenance-console": (
         "tests/interactive/imagetool/manager/provenance/test_clipboard.py",
         "tests/interactive/imagetool/manager/provenance/test_dependencies.py",
@@ -200,16 +182,15 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
 # Split slow groups by collected case, including parameter values. Each job
 # still uses loadgroup to keep Qt modules and HDF5 caches on one worker.
 _PARTS = {
-    "cov-core-a": 4,
+    "cov-core-a": 5,
     "cov-core-b": 2,
     "cov-qt-imagetool": 2,
     "cov-qt-manager-figurecomposer": 4,
-    "cov-qt-manager-operations": 9,
-    "cov-qt-manager-mainwindow": 3,
-    "cov-qt-manager-workspace-a": 3,
-    "cov-qt-manager-workspace-b": 3,
-    "cov-qt-manager-provenance-console": 5,
-    "cov-qt-tools": 3,
+    "cov-qt-manager-operations": 12,
+    "cov-qt-manager-mainwindow": 4,
+    "cov-qt-manager-workspace": 7,
+    "cov-qt-manager-provenance-console": 6,
+    "cov-qt-tools": 4,
 }
 
 

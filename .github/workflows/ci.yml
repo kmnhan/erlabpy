@@ -59,10 +59,13 @@ jobs:
 
       - name: Install Qt runtime and Xvfb
         run: |
-          sudo apt-get -o Acquire::Languages=none update
-          sudo apt-get install --yes --no-install-recommends xvfb xauth libegl1 libopengl0 \
-            libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 \
-            libxcb-xinput0 libxkbcommon-x11-0
+          packages=(xvfb xauth libegl1 libopengl0 libxcb-cursor0 libxcb-icccm4
+            libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-xinput0 libxkbcommon-x11-0)
+          # Use the runner's package index unless its packages have moved.
+          if ! sudo apt-get install --yes --no-install-recommends "${packages[@]}"; then
+            sudo apt-get -o Acquire::Languages=none update
+            sudo apt-get install --yes --no-install-recommends "${packages[@]}"
+          fi
 
       - name: Load test data configuration
         if: matrix.group == 'cov-io'
