@@ -189,7 +189,7 @@ _PARTS = {
     "cov-core-b": 3,
     "cov-qt-imagetool": 2,
     "cov-qt-manager-figurecomposer": 4,
-    "cov-qt-manager-operations": 12,
+    "cov-qt-manager-operations": 14,
     "cov-qt-manager-mainwindow": 4,
     "cov-qt-manager-workspace": 9,
     "cov-qt-manager-provenance-console": 6,

@@ -5521,6 +5521,16 @@ Test the revision visible during review and during delivery, rejection
 by a reviewer, a source changing during review and an observer failure.
 Skip review work for commands that have no reviewer.
 
+#### Operation test groups
+
+The editor checks increased the work in the Manager operation groups.
+Two jobs took 5 min 6 s and 4 min 57 s. Their test steps took 265 s
+and 262 s. Keep the same test selection and distribute it over 14 jobs.
+Project the load from the durations of both test modules, then check
+the collected cases and the time in CI. Keep Qt tests from each module
+on the same worker within a job. Collecting each group separately
+found all 714 cases exactly once. The other groups are unchanged.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
