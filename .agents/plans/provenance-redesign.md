@@ -5018,6 +5018,167 @@ checkout, dependency installation, collection, reporting and cleanup in
 the five-minute job target. Keep the platform and binding coverage and
 verify that the groups partition the tests. Measure the new jobs on the PR.
 
+#### Publication and execution
+
+The regression tests reproduced the seven failures on `f0ade7e4f`.
+The [graph](../../src/erlab/_provenance/_graph.py) checks the dependencies
+of every selected result before it asks the user about an incompatible
+scan. If every result needs a worker, the user can open the scan before a
+long refit. If the selection also contains a direct result, the graph
+waits for all results before asking. Selection order has no effect.
+
+An independent result keeps the operations and file inputs that produced
+it. The graph retains explicit pins and other live sources. A later Reload
+can repeat an expensive step on a worker after the original editor closes.
+The tests close the source, reopen the workspace, change the file again
+and compare the result with the public calculation.
+
+The [Manager](../../src/erlab/interactive/imagetool/manager/_operation_graph.py)
+keeps new windows hidden until commit. For existing windows it retains the
+previous data, filter and history until the last check succeeds. On
+failure it restores the views and discards their notifications. The graph
+commits the results together. The Manager then marks the windows
+as modified and publishes the rows and signals. Save waits for an active
+installation to commit or roll back. Requesting Save from the first row
+insertion records the final visibility of every result. Saving while a
+worker is still calculating records the previously accepted data.
+
+Custom fits run in a private interpreter even when the caller has the
+same xarray options. This includes preview evaluation, loading saved
+results, applying an edge correction and evaluating deferred constraints.
+Registered loaders retain the options from submission through history,
+Reload and Copy Full Code. A private interpreter can serve another
+request with the same options, working directory and import path.
+Two contexts can stay warm. A third can evict the least recently used
+idle interpreter. An active calculation keeps its interpreter.
+
+#### Signed workspace saves
+
+I compared main (`1c6baf62e`), section 67 (`f0ade7e4f`) and section 68
+(`9a115ad1c`) on macOS with Python 3.14.3, PyQt6 offscreen, xarray
+2026.7.0 and Dask 2026.8.0. Main wrote and signed 64 windows. Each
+averaged 1, 6 or 24 distinct file inputs. I alternated the builds and
+the file sizes. After two warm-ups per copy I changed the visibility
+of one window and timed Save through its completion callback. The table
+gives medians over 16 saves on each of four copies per build. The last
+column gives the 95th percentile.
+
+| Inputs | MiB | Main (ms) | Section 67 (ms) | Section 68 (ms) | Section 68 p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.99 | 263.17 | 3.34 | 3.31 | 4.13 |
+| 384 | 3.83 | 1,031.20 | 3.48 | 3.49 | 4.23 |
+| 1,536 | 13.58 | 3,805.59 | 3.50 | 3.47 | 4.54 |
+
+Eight additional saves per copy called `publish_display` eight times.
+They captured no graph, read no signal arrays, rebuilt no trust manifest
+and scheduled no cleanup. Reopening checked the visibility, note,
+current revision and signature.
+
+The first save converted the document from main. At 1,536 inputs this
+took 277 ms in section 68. Editing a note also wrote metadata and took
+273 ms. Opening the original took 4.74 s and reopening took 4.55 s.
+
+I repeated the largest case on `8649dc403` with four more copies per
+PR revision and 128 saves per copy. The median was 3.16 ms in section 68
+and 3.23 ms in section 67. The 95th percentiles were 3.97 and 6.95 ms.
+The first two visibility saves after reopening the converted file used
+the display path on every copy. They took 12.48 and 3.79 ms in section 68.
+
+#### Execution and recovery
+
+I ran the [provenance probes](../../scripts/benchmarks/provenance/README.md)
+in three orders against the same builds, using `8649dc403` for section 68.
+At both 1,000 and 10,000 entries a Refresh visited five inputs and ran
+four calculations. The median times were 0.49 and 0.48 ms in section 68,
+and 0.48 ms at both sizes in section 67.
+
+With the 32 GiB chunked scan, capture read no signal data. Computing one
+plane read four chunks and took 8.96 ms in section 68 and 9.19 ms in
+section 67. On main the read guard stopped capture at the first request
+for an unrelated plane.
+
+The nested aggregate test ran 54 save and reopen cycles on each build.
+Each cycle refreshed the result, cancelled a save and retried an injected
+write failure. After close, each section 68 process held 37 open file
+descriptors and no tracked buffers, workers or revisions. The table shows
+the median time across all cycles.
+
+| Action | Main (ms) | Section 67 (ms) | Section 68 (ms) |
+| --- | ---: | ---: | ---: |
+| Save | 102.0 | 101.9 | 103.1 |
+| Reopen | 297.6 | 300.0 | 297.6 |
+| Refresh | 15.5 | 10.7 | 10.2 |
+| Retry | 29.6 | 28.5 | 28.4 |
+
+After a cursor delay of more than 250 ms on each PR revision, I repeated
+the 24-pair live update test four more times per revision in both orders.
+The table gives median throughput across all seven runs. For section 68,
+it also gives the median of the per-run 95th percentiles and the longest
+gap between cursor updates. In the original three runs, main processed
+16.49 pairs/s with one Refresh and 10.65 pairs/s with Refresh on each pair.
+
+| Action | Section 67 pairs/s | Section 68 pairs/s | Cursor p95 (ms) | Maximum (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Refresh at the end | 16.37 | 16.47 | 81 | 101 |
+| Refresh each pair | 10.86 | 11.16 | 118 | 258 |
+| Auto | 10.61 | 10.70 | 108 | 129 |
+| Auto with a filter | 10.34 | 10.24 | 113 | 163 |
+
+The longest gap during Refresh on each pair was 298 ms in section 67.
+The cause of these occasional delays is unknown. Both revisions published
+only the last pair after a burst of three updates with Auto.
+
+For the lazy test, I combined two registered routines that read different
+values of `keep_attrs` inside each Dask block. Two threads computed the sum
+and I checked every element. Each run used four chunks per input, then
+16 chunks per input. The table lists the number of interpreter starts
+during computation and the median time over three runs.
+
+| Chunks per input | Section 67 starts | Section 68 starts | Section 67 (s) | Section 68 (s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 17–18 | 0 | 9.18 | 0.086 |
+| 16 | 62–63 | 0 | 33.29 | 0.015 |
+
+Preparing the first pair of results started two interpreters in section 68
+and took 1.35 s. The second pair reused both and took 4 ms to prepare.
+In a separate test I alternated two contexts four times on a 256 × 256
+array. The physical footprint rose by 155 MiB with one interpreter and
+307 MiB with two. Both exited after the last owner closed. The parent
+remained 3.5 MiB above the initial measurement. Workloads that alternate
+between more than two contexts can still pay for restarts.
+
+For a single registered mean over 256 × 256 values, validation took
+406 ms and the first call took 500 ms in section 68. Seven runs of
+25 warm calls gave medians of 3.28 ms in section 68 and 3.07 ms in
+section 67. I repeated the comparison with 240 calls per process
+and three processes per build. The medians were 3.01 and 2.96 ms.
+Alternating request serializers in the same interpreter added about
+0.003 ms to serialization. The differences in the shorter runs do
+not establish a sustained slowdown. Main ran the extension in the
+caller and took 2.09 ms per warm call.
+
+#### Verification
+
+[All 64 CI jobs passed](https://github.com/kmnhan/erlabpy/actions/runs/51500592699)
+on `8649dc403`. The longest took 4 min 23 s, including checkout,
+installation, test collection, reporting and cleanup. The longest job
+on the [reviewed revision](https://github.com/kmnhan/erlabpy/actions/runs/51369151577)
+took 11 min 50 s. The new workflow took 8 min 42 s from creation to
+completion. At most 39 jobs ran concurrently. More jobs repeat setup
+and consume more total runner time.
+
+The coverage reports contained 14,304 distinct cases across 52 groups.
+I compared them with all 14,276 cases from the reviewed revision,
+accounting for one renamed test and one parameterized test. No cases
+were missing, duplicated or newly skipped. The last scheduling change
+puts the longest group first in the matrix. It leaves every partition
+unchanged.
+
+All 321 graph tests passed against the built wheel with Qt, pyqtgraph
+and `erlab.interactive` imports blocked. The focused window tests passed
+under both PyQt6 and PySide6. They request Save from the first insertion
+of a root or child and check every result after reopening.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
