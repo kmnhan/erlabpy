@@ -43,8 +43,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      DISPLAY: ":99.0"
       QT_API: "pyqt6"
+      # Each of the two test workers has two logical CPUs.
+      NUMBA_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
       PYTEST_QT_API: "pyqt6"
       SHARD: ${{ matrix.group }}-${{ matrix.part }}
     strategy:
@@ -53,13 +56,13 @@ jobs:
         include: ${{ fromJSON(needs.partition-check.outputs.groups) }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
-      - uses: pyvista/setup-headless-display-action@v5
-        with:
-          pyvista: false
-          qt: true
+      - name: Install Qt runtime and Xvfb
+        run: |
+          sudo apt-get -o Acquire::Languages=none update
+          sudo apt-get install --yes --no-install-recommends xvfb xauth libegl1 libopengl0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 \
+            libxcb-xinput0 libxkbcommon-x11-0
 
       - name: Load test data configuration
         if: matrix.group == 'cov-io'
@@ -146,7 +149,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t targets < "$RUNNER_TEMP/targets.txt"
-          uv run pytest \
+          xvfb-run -a --server-args="-screen 0 1024x768x24 -noreset" uv run pytest \
             -n auto --dist=loadgroup --max-worker-restart=0 \
             --ci-shard ${{ matrix.part }} ${{ matrix.total }} \
             --capture=tee-sys \
@@ -212,8 +215,6 @@ jobs:
             qt-api: "pyside6"
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Install Qt runtime libraries
         run: |

@@ -200,15 +200,16 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
 # Split slow groups by collected case, including parameter values. Each job
 # still uses loadgroup to keep Qt modules and HDF5 caches on one worker.
 _PARTS = {
-    "cov-core-a": 2,
+    "cov-core-a": 4,
     "cov-core-b": 2,
     "cov-qt-imagetool": 2,
-    "cov-qt-manager-figurecomposer": 2,
-    "cov-qt-manager-operations": 5,
-    "cov-qt-manager-mainwindow": 2,
+    "cov-qt-manager-figurecomposer": 4,
+    "cov-qt-manager-operations": 9,
+    "cov-qt-manager-mainwindow": 3,
     "cov-qt-manager-workspace-a": 3,
     "cov-qt-manager-workspace-b": 3,
-    "cov-qt-manager-provenance-console": 3,
+    "cov-qt-manager-provenance-console": 5,
+    "cov-qt-tools": 3,
 }
 
 
