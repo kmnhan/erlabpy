@@ -88,7 +88,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument, RecordedHistory
-    from erlab._provenance._graph import DisplayFilter, ToolRequest
+    from erlab._provenance._graph import DisplayFilter, FilterPreview, ToolRequest
     from erlab._provenance._model import (
         ScriptInput,
         ScriptInputDataRole,
@@ -1210,6 +1210,17 @@ class _ManagedOperations(QtCore.QObject):
                 break
             key = previous
         return key
+
+    def preview_filter(
+        self, node: _ManagedWindowNode, view: DisplayFilter
+    ) -> FilterPreview | None:
+        # A preview must not capture a live frame or change accepted history.
+        if (
+            node.uid in self._installing
+            or self._tokens.get(node.uid) != node.snapshot_token
+        ):
+            return None
+        return self.graph.preview_filter(node.uid, view)
 
     def submit_filters(
         self,

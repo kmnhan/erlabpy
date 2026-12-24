@@ -49,7 +49,7 @@ from erlab._provenance._files import (
     _select_loaded_file_data,
     _serialize_loader_kwargs,
 )
-from erlab._provenance._graph import DisplayFilter, notify_after_commit
+from erlab._provenance._graph import DisplayFilter, FilterPreview, notify_after_commit
 from erlab._provenance._model import (
     FileDataSelection,
     FileReplayCall,
@@ -454,6 +454,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._applied_func: Callable[[xr.DataArray], xr.DataArray] | None = None
         self._applied_filter: DisplayFilter | None = None
         self._applied_filter_data: xr.DataArray | None = None
+        self._filter_preview: FilterPreview | None = None
         self._recorded_filter: DisplayFilter | None = None
         self._accepted_filter_data: xr.DataArray | None = None
         self._accepted_filter_revision = 0
@@ -1770,6 +1771,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         )
         self._clear_plot_data()
         self._applied_filter_data = None
+        self._filter_preview = None
         self.array_slicer.set_array(
             self._data,
             reset=False,
@@ -2955,6 +2957,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._applied_func = None
         self._applied_filter = None
         self._applied_filter_data = None
+        self._filter_preview = None
         self._set_accepted_filter(None, None)
 
         # Save color limits so we may restore them later
@@ -3832,6 +3835,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             and np.may_share_memory(self._rendered_data.data, accepted.data)
         )
         self._applied_filter_data = None
+        self._filter_preview = None
         if (
             not self._obj_shares_data_values
             and self._rendered_data.chunks is None
@@ -3986,6 +3990,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._applied_func = func
         self._applied_filter = view
         self._applied_filter_data = filtered.copy(deep=False)
+        self._filter_preview = None
         if accept:
             self._set_accepted_filter(view, filtered.copy(deep=False))
         self._notify_filter_change(accepted=accept, edited=emit_edited)
@@ -4112,10 +4117,19 @@ class ImageSlicerArea(QtWidgets.QWidget):
     def _apply_recorded_filter(
         self, view: DisplayFilter, *, update: bool, emit_edited: bool, preview: bool
     ) -> None:
-        filtered = self._filter_operation_result_for_data(
-            self._data,
-            view,
-            tuple(self._rendered_data.dims),
+        candidate = None
+        if (
+            preview
+            and self._in_manager
+            and (manager := self._manager_instance) is not None
+            and (node := manager.node_from_slicer_area(self)) is not None
+        ):
+            candidate = manager._operations.preview_filter(node, view)
+        dims = tuple(self._rendered_data.dims)
+        filtered = (
+            self._normalize_filter_result_for_dims(candidate.data, dims)
+            if candidate is not None
+            else self._filter_operation_result_for_data(self._data, view, dims)
         )
         self._apply_filter_result(
             filtered,
@@ -4125,6 +4139,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             accept=not preview,
             emit_edited=emit_edited,
         )
+        self._filter_preview = candidate
 
     def set_manual_limits(self, manual_limits: dict[str, list[float]]) -> None:
         """Set manual limits for the axes.

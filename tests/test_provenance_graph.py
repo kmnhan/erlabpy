@@ -6929,6 +6929,52 @@ def test_observer_failure_keeps_the_commit_and_auto(action, caplog):
     assert not graph.is_stale("b")
 
 
+@pytest.mark.parametrize(
+    "change", ["none", "source", "operation", "axes", "settings", "cancel"]
+)
+def test_only_reuse_a_filter_for_its_exact_calculation(graph, monkeypatch, change):
+    import weakref
+    from dataclasses import replace
+
+    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._settings import ExecutionSettings
+
+    evaluated = []
+    apply = Scale.apply
+
+    def record(self, data):
+        evaluated.append(data.dims)
+        return apply(self, data)
+
+    monkeypatch.setattr(Scale, "apply", record)
+    raw = xr.DataArray([[2.0, 3.0]], dims=("x", "y"))
+    key = graph.add_source("scan", raw)
+    view = DisplayFilter(Scale(3), ("y", "x"))
+    preview = graph.preview_filter("scan", view)
+    shown = preview.data
+    xr.testing.assert_identical(shown, raw * 3)
+    shown.data = np.zeros_like(shown.data)
+    assert graph.current_revision("scan") == key
+
+    if change == "source":
+        raw = raw + 5
+        graph.adopt_checkpoint("scan", "new", raw)
+    elif change == "operation":
+        view = replace(view, operation=Scale(5))
+    elif change == "axes":
+        view = replace(view, input_dims=raw.dims)
+    elif change == "settings":
+        view = replace(view, execution=ExecutionSettings())
+    elif change == "cancel":
+        ref = weakref.ref(preview)
+        del preview
+        assert ref() is None
+
+    accepted = graph.set_display_operation("scan", view)
+    xr.testing.assert_identical(graph.data(accepted), raw * view.operation.factor)
+    assert evaluated == [("y", "x")] + ([] if change == "none" else [view.input_dims])
+
+
 def test_display_batch_publishes_before_invalidating_selected_followers():
     callbacks = []
     observed = []

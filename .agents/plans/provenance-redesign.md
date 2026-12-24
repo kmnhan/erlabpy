@@ -5427,6 +5427,12 @@ row. Check the report and the parameter table. Repeat after rejecting
 the view. Keep the private fit objects in the graph and pass the editor
 only the detached values it needs. Verify that rows still fit once.
 
+Keep a filter preview private to the graph while the window shows it.
+Use that value once if the source revision, arguments, axis order and
+execution settings still match. Test that changing the plot pixels
+cannot change a result and changing the source or settings invalidates
+it. Canceling a preview must release its data without publishing a step.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

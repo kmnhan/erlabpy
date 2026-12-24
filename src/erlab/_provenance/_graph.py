@@ -265,6 +265,19 @@ class _StoredRevision:
         )
 
 
+@dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class FilterPreview:
+    """A private filter result kept alive only while its preview is shown."""
+
+    _source: _StoredRevision
+    _view: DisplayFilter
+    _data: xr.DataArray = field(repr=False)
+
+    @property
+    def data(self) -> xr.DataArray:
+        return protected_data(self._data)
+
+
 @dataclass(frozen=True, eq=False, slots=True)
 class CapturedInput:
     """Keep the exact revision read by a calculation, even after its window closes."""
@@ -1460,6 +1473,9 @@ class ProvenanceGraph:
             str, tuple[_VisibleRevision | _StoredRevision, ...]
         ] = {}
         self._displayed: weakref.WeakValueDictionary[str, _VisibleRevision] = (
+            weakref.WeakValueDictionary()
+        )
+        self._filter_previews: weakref.WeakValueDictionary[str, FilterPreview] = (
             weakref.WeakValueDictionary()
         )
         # An owner can be a host window or a checkpoint used by another
@@ -2696,6 +2712,44 @@ class ProvenanceGraph:
             data = self._apply(application, {application.inputs[0][1]: data})
         return protected_data(data)
 
+    def _prepare_filter(
+        self, entry: ImageToolEntry, operation: ToolProvenanceOperation | DisplayFilter
+    ) -> tuple[list[_StoredRevision], xr.DataArray]:
+        base_id = entry.source_revision_id
+        raw = self._displayed[base_id].data
+        steps = self._record_display(
+            self._revisions[base_id],
+            self._previous_step(base_id, entry.recipe),
+            uuid.uuid4().hex,
+            operation,
+            raw.dims,
+        )
+        return steps, raw
+
+    def preview_filter(self, entry_id: str, view: DisplayFilter) -> FilterPreview:
+        """Calculate a preview without publishing it or invalidating readers."""
+        entry = self._entries[entry_id]
+        steps, raw = self._prepare_filter(entry, view)
+        result = FilterPreview(
+            self._revisions[entry.source_revision_id],
+            copy.deepcopy(view),
+            self._apply_display_steps(steps, raw),
+        )
+        self._filter_previews[entry_id] = result
+        return result
+
+    def _calculate_filter(
+        self, entry: ImageToolEntry, steps: list[_StoredRevision], raw: xr.DataArray
+    ) -> xr.DataArray:
+        preview = self._filter_previews.pop(entry.entry_id, None)
+        if (
+            preview is not None
+            and preview._source is self._revisions[entry.source_revision_id]
+            and preview._view == steps[-1].display_filter
+        ):
+            return preview._data
+        return self._apply_display_steps(steps, raw)
+
     def set_display_operation(
         self, entry_id: str, operation: ToolProvenanceOperation | DisplayFilter | None
     ) -> str:
@@ -2724,15 +2778,8 @@ class ProvenanceGraph:
                     raw = self._displayed[base_id].data
                     updates[uid] = (raw, raw)
                 continue
-            key = uuid.uuid4().hex
-            raw = self._displayed[base_id].data
-            staged = self._record_display(
-                self._revisions[base_id],
-                self._previous_step(base_id, entry.recipe),
-                key,
-                operation,
-                raw.dims,
-            )
+            staged, raw = self._prepare_filter(entry, operation)
+            key = staged[-1].record.revision_id
             for step in staged:
                 target = step.record.revision_id
                 if target in self._revisions or target in revisions:
@@ -2756,10 +2803,13 @@ class ProvenanceGraph:
             try:
                 for index, (uid, (steps, raw)) in enumerate(pending.items()):
                     if directory is None:
-                        updates[uid] = (raw, self._apply_display_steps(steps, raw))
+                        updates[uid] = (
+                            raw,
+                            self._calculate_filter(entries[uid], steps, raw),
+                        )
                     else:
                         batch[uid] = _BatchFilterResult(
-                            self._apply_display_steps(steps, raw),
+                            self._calculate_filter(entries[uid], steps, raw),
                             pathlib.Path(directory) / f"{index}.npy",
                         )
                 for uid, item in batch.items():
