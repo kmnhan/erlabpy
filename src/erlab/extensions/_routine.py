@@ -156,21 +156,47 @@ def _run_isolated(
     return routine_processes.run(context, function, *args, cancelled=cancelled)
 
 
-def _evaluate_python(function: Callable[..., _T], *args: typing.Any) -> _T:
+def _evaluate_python(function: Callable[..., _T], defer: bool, *args: typing.Any) -> _T:
     result = function(*args)
-    if isinstance(result, xr.DataArray | xr.Dataset | xr.DataTree):
+    if not isinstance(result, xr.DataArray | xr.Dataset | xr.DataTree):
+        return result
+    if defer:
         from erlab.extensions._chunks import bind_result
 
         return typing.cast("_T", bind_result(result, _worker_context.get()))
-    return result
+
+    # A Dask task can depend on state set by the script in this interpreter.
+    # Complete it here, while failure can still reject the whole command.
+    if isinstance(result, xr.DataArray):
+        from erlab._provenance._checkpoint import (
+            checkpoint_data,
+            has_deferred_variables,
+        )
+
+        if has_deferred_variables(result):
+            return typing.cast("_T", checkpoint_data(result))
+        return result
+
+    # Multi-variable loaders may share tasks between variables. Persist
+    # them together, keeping each variable's own chunks.
+    from erlab.extensions._chunks import _variables
+
+    for variable in _variables(result):
+        if variable.chunks is None and not variable._in_memory:
+            variable.load()
+    return typing.cast("_T", result.persist(scheduler="synchronous"))
 
 
 def run_stored_python(
-    settings: ExecutionSettings, function: Callable[..., _T], /, *args: typing.Any
+    settings: ExecutionSettings,
+    function: Callable[..., _T],
+    /,
+    *args: typing.Any,
+    defer: bool = False,
 ) -> _T:
-    """Keep imports, the call and any deferred Python in the same context."""
+    """Finish managed results in the worker. Standalone calls may stay lazy."""
     return _run_isolated(
-        WorkerContext.capture(settings), _evaluate_python, function, *args
+        WorkerContext.capture(settings), _evaluate_python, function, defer, *args
     )
 
 
@@ -353,6 +379,7 @@ def run_recorded_routine(
     routine_id: str,
     parameters: Mapping[str, typing.Any],
     settings: ExecutionSettings,
+    defer: bool = False,
 ) -> xr.DataArray:
     return run_stored_python(
         settings,
@@ -363,4 +390,5 @@ def run_recorded_routine(
         routine_id,
         parameters,
         data,
+        defer=defer,
     )

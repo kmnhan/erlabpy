@@ -742,6 +742,38 @@ def test_registration_distinguishes_shared_and_independent_dask_inputs():
     assert not same_input(left, right)
 
 
+@pytest.mark.parametrize("ufunc", [False, True])
+def test_alignment_is_fixed_inside_a_recorded_call(graph, monkeypatch, ufunc):
+    from erlab._provenance._operations import ArithmeticOperation, UfuncOperation
+
+    left = xr.DataArray([1, 2, 3], coords={"x": [0, 1, 2]}, name="scan")
+    right = xr.DataArray([4, 5, 6], coords={"x": [1, 2, 3]}, name="scan")
+    graph.add_source("left", left.chunk(x=2))
+    graph.add_source("right", right.chunk(x=2))
+    operation = UfuncOperation(name="add") if ufunc else ArithmeticOperation(symbol="+")
+    method = "__array_ufunc__" if ufunc else "__add__"
+    original = getattr(xr.DataArray, method)
+
+    def overlap(*args, **kwargs):
+        # A competing thread can install and restore this setting entirely
+        # between the checks at entry to and exit from the calculation.
+        with xr.set_options(arithmetic_join="outer"):
+            return original(*args, **kwargs)
+
+    with xr.set_options(arithmetic_join="inner"):
+        recipe = Recipe.bind(operation, Follow("left"), other=Follow("right"))
+        with monkeypatch.context() as changed:
+            changed.setattr(xr.DataArray, method, overlap)
+            key = graph.derive("sum", recipe)
+        actual = graph.data(key)
+        assert actual.chunks is not None
+        expected = xr.DataArray([6, 8], coords={"x": [1, 2]}, name="scan")
+        xr.testing.assert_identical(actual.compute(), expected)
+        application = graph.revision(key).producer
+        replay = application.apply({k: graph.data(k) for _, k in application.inputs})
+        xr.testing.assert_identical(replay.compute(), expected)
+
+
 def test_native_replay_with_other_settings_shares_lazy_input_reads(tmp_path):
     import dask.array as da
     from dask import compute, delayed

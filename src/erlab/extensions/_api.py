@@ -906,6 +906,7 @@ def run_routine(
             settings=ExecutionSettings.capture()
             if execution_options is None
             else ExecutionSettings.from_options(execution_options),
+            defer=registered_script is None,
         )
     loaded = _load_script_bytes(source, path, expected_source_hash=source_hash)
     return _invoke_routine(loaded, data, routine_id, parameters or {})
@@ -1012,6 +1013,7 @@ def run_loader(
             loader_id,
             pathlib.Path(path),
             parameters or {},
+            defer=registered_script is None,
         )
     loaded = _load_script_bytes(source, source_path, expected_source_hash=source_hash)
     entry = loaded.erlab.loaders.get(loader_id)

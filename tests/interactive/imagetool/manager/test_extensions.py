@@ -10277,6 +10277,120 @@ def test_completed_routine_remains_in_use_until_gui_delivery(
         xr.testing.assert_identical(manager._get_imagetool_data(1), data * 3.0)
 
 
+@pytest.fixture
+def block_routine(tmp_path, manager_context):
+    script = tmp_path / "offset.py"
+    script.write_text(
+        """import os
+import numpy as np
+import xarray as xr
+from erlab.extensions import routine
+
+def offset(block, fail):
+    if fail and np.any(block == 31):
+        raise ValueError("bad final block")
+    return block + int(os.environ.get("ERLAB_TEST_OFFSET", "0"))
+
+@routine()
+def shift(data: xr.DataArray, fail: bool = False) -> xr.DataArray:
+    os.environ["ERLAB_TEST_OFFSET"] = "7"
+    values = data.data.map_blocks(offset, fail=fail, dtype=data.dtype)
+    return data.copy(data=values)
+"""
+    )
+    with manager_context() as manager:
+        catalog = manager._extensions.catalog
+        records, digest = catalog.store.register_script(script)
+        _validate_and_enable(
+            catalog.store,
+            script.name,
+            expected_record_generation=records.extensions[
+                script.name
+            ].record_generation,
+        )
+        catalog.refresh()
+        data = xr.DataArray(
+            np.arange(32.0).reshape(8, 4), dims=("x", "y"), name="scan"
+        ).chunk(x=2)
+        operation = ExtensionRoutineOperation(
+            script_name=script.name,
+            source_hash=digest,
+            routine_id="shift",
+            routine_name="shift",
+            parameters={"fail": False},
+        )
+        yield manager, operation, data
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_managed_routine_keeps_values_after_worker_exit(
+    block_routine, queued, qtbot, tmp_path, monkeypatch
+):
+    from erlab._provenance import Follow
+    from erlab.extensions._routine import routine_processes
+
+    manager, operation, data = block_routine
+    options = erlab.interactive.options.model
+    options.io.dask.compute_threshold = 0
+    monkeypatch.setattr(
+        type(erlab.interactive.options), "model", property(lambda _: options)
+    )
+    manager.add_imagetool(erlab.interactive.imagetool.ImageTool(data), show=False)
+    if queued:
+        manager._extensions.execution.queue_routine(
+            script_name=operation.script_name,
+            source_hash=operation.source_hash,
+            routine_id=operation.routine_id,
+            parameters=operation.parameters,
+            target=0,
+        )
+        qtbot.wait_until(lambda: manager.ntools == 2, timeout=20_000)
+        node = manager._node_for_target(1)
+    else:
+        uid = manager._operations.submit(
+            operation,
+            {"data": Follow(manager._node_for_target(0).uid)},
+            placement="detach",
+            output_name="result",
+        )
+        node = manager._node_for_target(uid)
+    uid = node.uid
+    expected = (data + 7).compute()
+    first = node.current_public_data()
+    assert first.chunks == data.chunks
+    xr.testing.assert_identical(first.compute(), expected)
+    for worker in tuple(routine_processes._workers.values()):
+        worker.close()
+    xr.testing.assert_identical(node.current_public_data().compute(), expected)
+    workspace = manager._workspace_controller
+    path = tmp_path / "offset.itws"
+    workspace.saving._save_workspace_document(path)
+    assert workspace.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    manager.get_imagetool(uid)
+    xr.testing.assert_identical(
+        manager._node_for_target(uid).current_public_data().compute(), expected
+    )
+
+
+def test_managed_routine_rejects_incomplete_revision(block_routine):
+    from erlab._provenance import Follow, ProvenanceGraph, Recipe
+    from erlab._provenance._operations import RenameOperation
+
+    _, operation, data = block_routine
+    graph = ProvenanceGraph()
+    graph.add_source("scan", data)
+    previous = graph.add_source("result", data - 1)
+    graph.derive("view", Recipe.bind(RenameOperation(name="view"), Follow("result")))
+    fail = operation.model_copy(update={"parameters": {"fail": True}})
+    with pytest.raises(ValueError, match="bad final block"):
+        graph.replace("result", Recipe.bind(fail, Follow("scan")))
+    assert graph.current_revision("result") == previous
+    xr.testing.assert_identical(graph.data(previous), data - 1)
+    assert not graph.is_stale("view")
+
+
 def test_routine_submission_replay_and_copy_use_recorded_settings(
     manager_context, qtbot, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

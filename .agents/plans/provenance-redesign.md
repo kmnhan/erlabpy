@@ -5219,6 +5219,36 @@ and `erlab.interactive` imports blocked. The focused window tests passed
 under both PyQt6 and PySide6. They request Save from the first insertion
 of a root or child and check every result after reopening.
 
+### 69. Stable calculations and linked commands
+
+A separate experiment on `fa9717a4a` reproduced three failures in the
+Manager. A concurrent change of xarray options changed the coordinates of
+a sum. A deferred Python routine gave different values for the same
+revision after worker eviction. Saving from the first linked Transpose
+notification wrote only part of the command. Removing older publishers
+alone reproduced all three failures.
+
+Keep the existing graph, batch submission, worker pool and workspace
+format. Make the following changes in place.
+
+1. Reproduce each failure with real operations. Check the graph, the first
+   notification, the displayed result and the saved document. Include a
+   failed last block and a rejected last window.
+2. Use the recorded options throughout native alignment. A temporary
+   change by another thread can escape entry and exit checks. Verify
+   the coordinates against replay, including a lazy input.
+3. Complete arbitrary Python work that supplies a managed result before
+   accepting it. Keep the chunk layout, fail before publication and leave
+   ordinary lazy array operations and public lazy calls alone. Check reads
+   after the original interpreter exits and reuse warm workers.
+4. Submit the whole linked action, including Undo and Redo. Finish history
+   and restore link synchronization before the next request starts.
+   Preserve cursor positions, bin widths, filters and live input bindings.
+   Keep standalone ImageTool behavior and loading released workspaces.
+5. Exercise Save, reopen, nested commands and failure on both Qt bindings.
+   Verify partial native reads, warm calls and signed display saves.
+   Record concrete limitations below.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

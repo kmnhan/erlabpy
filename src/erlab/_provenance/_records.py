@@ -389,13 +389,22 @@ class Application:
     def apply(self, values: Mapping[str, xr.DataArray]) -> xr.DataArray:
         from erlab._provenance._calls import AssignmentOperation, CallOperation
         from erlab._provenance._model import _SourceViewOperation, operation_context
+        from erlab._provenance._operations import ArithmeticOperation, UfuncOperation
 
         (_, primary), *others = self.inputs
         execution = self.local_execution
         with operation_context(self.operation):
             if isinstance(self.operation, CallOperation):
                 operands = {slot: values[node] for slot, node in self.inputs}
-                result = execution.run(self.operation.evaluate, operands)
+                # Binary array operators consult process-wide xarray options
+                # during alignment. Another thread can change and restore them
+                # before an exit check can notice.
+                if others and isinstance(
+                    self.operation, ArithmeticOperation | UfuncOperation
+                ):
+                    result = execution.run_isolated(self.operation.evaluate, operands)
+                else:
+                    result = execution.run(self.operation.evaluate, operands)
             else:
                 # Legacy callbacks can write into any operand. Repeated uses of the
                 # same revision share one isolated copy. Assignments and source
