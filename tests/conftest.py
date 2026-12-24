@@ -105,6 +105,10 @@ _XDIST_WORKER_ERRORS: list[str] = []
 _QT_WIDGET_REFERENCES = pytest.StashKey[list[QtWidgets.QWidget]]()
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--ci-shard", nargs=2, type=int, metavar=("PART", "TOTAL"))
+
+
 def pytest_configure(config: pytest.Config) -> None:
     worker_id = os.environ.get("PYTEST_XDIST_WORKER", "main")
     catalog_directory = tempfile.TemporaryDirectory(
@@ -234,7 +238,22 @@ def _test_data_dir_ready(path: pathlib.Path) -> bool:
 
 
 @pytest.hookimpl(tryfirst=True)
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    if shard := config.getoption("ci_shard"):
+        part, total = shard
+        if not 1 <= part <= total:
+            raise pytest.UsageError("Expected 1 <= PART <= TOTAL for --ci-shard")
+        selected, deselected = [], []
+        for item in items:
+            if _CI_TEST_GROUPS.shard_for(item.nodeid, total) == part:
+                selected.append(item)
+            else:
+                deselected.append(item)
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
+
     for item in items:
         rel_path = pathlib.Path(item.path).resolve().relative_to(REPO_ROOT).as_posix()
 
