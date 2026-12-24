@@ -432,6 +432,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         # `self.apply_func` cause the data to detach.
         self._obj_shares_data_values: bool = False
 
+        self._staged_signals: dict[typing.Any, tuple[object, ...]] | None = None
+
         # Queues to handle undo and redo
         self._prev_states: collections.deque[_history.HistoryEntry] = collections.deque(
             maxlen=1000
@@ -978,7 +980,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._restore_serialized_load_func(state.get("load_func"))
 
             if file_path is not None and not self._state_refresh_deferred():
-                self.sigDataChanged.emit()
+                self._emit_change(self.sigDataChanged)
             logger.debug("Restored file path")
 
         with self._workspace_load_stage("imagetool state restore: filter"):
@@ -1023,7 +1025,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if self._rendered_data.dims != previous_dims:
             # State restoration preserves ROIs and guidelines from the history entry.
             # Publish the layout without triggering the plot reset in sigShapeChanged.
-            self.sigDisplayedLayoutChanged.emit()
+            self._emit_change(self.sigDisplayedLayoutChanged)
 
     def _restore_serialized_load_func(
         self,
@@ -1464,7 +1466,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._accepted_filter_data = data
         if provenance_changed:
             self._accepted_filter_revision += 1
-            self.sigDisplayedProvenanceChanged.emit()
+            self._emit_change(self.sigDisplayedProvenanceChanged)
 
     def _persistence_data(self) -> xr.DataArray:
         source = self._data_aligned_to_dims(self._data, tuple(self._rendered_data.dims))
@@ -1891,7 +1893,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._pending_history_committed = False
             if not erlab.interactive.utils.qt_is_valid(self):
                 return
-            self.sigHistoryChanged.emit()
+            self._emit_change(self.sigHistoryChanged)
             return
 
         if entry.changed_paths and not self._pending_history_committed:
@@ -1904,7 +1906,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._pending_history_committed = False
         if not erlab.interactive.utils.qt_is_valid(self):
             return
-        self.sigHistoryChanged.emit()
+        self._emit_change(self.sigHistoryChanged)
 
     def record_history_mutation(
         self,
@@ -2004,7 +2006,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._next_states.append(entry)
         else:
             self._prev_states.append(entry)
-        self.sigHistoryChanged.emit()
+        self._emit_change(self.sigHistoryChanged)
 
     def _propagate_history_entry(
         self, entry: _history.HistoryEntry, *, undo: bool
@@ -2055,7 +2057,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.end_history_group()
         self._prev_states.clear()
         self._next_states.clear()
-        self.sigHistoryChanged.emit()
+        self._emit_change(self.sigHistoryChanged)
 
     @QtCore.Slot()
     @suppress_history
@@ -2067,7 +2069,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._apply_history_entry(entry, undo=True)
             self._next_states.append(entry)
             self._propagate_history_entry(entry, undo=True)
-            self.sigHistoryChanged.emit()
+            self._emit_change(self.sigHistoryChanged)
 
     @QtCore.Slot()
     @suppress_history
@@ -2079,7 +2081,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._apply_history_entry(entry, undo=False)
             self._prev_states.append(entry)
             self._propagate_history_entry(entry, undo=False)
-            self.sigHistoryChanged.emit()
+            self._emit_change(self.sigHistoryChanged)
 
     def history_states(
         self, *, finalize_pending: bool = True
@@ -2860,7 +2862,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if self.current_cursor > self.n_cursors - 1:
             self.set_current_cursor(self.n_cursors - 1, update=False)
         if not self._update_delayed:
-            self.sigDataChanged.emit()
+            self._emit_change(self.sigDataChanged)
             logger.debug("Data refresh triggered")
 
         # self.refresh_current()
@@ -2886,10 +2888,45 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if source_replaced:
             self._notify_source_replaced()
 
+    def _emit_change(self, signal: typing.Any, *args: object) -> None:
+        if self._staged_signals is None:
+            signal.emit(*args)
+        elif not self.signalsBlocked():
+            # Reapplying a filter can replace the displayed source a second time.
+            self._staged_signals[signal] = args
+
+    @contextlib.contextmanager
+    def _stage_data_change(self) -> Iterator[Callable[[], None]]:
+        """Keep changes private until the entire installation has succeeded."""
+        if self._staged_signals is not None:
+            raise RuntimeError("This ImageTool is already receiving data.")
+        signals: dict[typing.Any, tuple[object, ...]] = {}
+
+        def publish() -> None:
+            for signal, args in signals.items():
+                if not erlab.interactive.utils.qt_is_valid(self):
+                    break
+                notify_after_commit(signal.emit, *args)
+
+        self._staged_signals = signals
+        try:
+            self.end_history_group()
+            undo, redo = self._prev_states.copy(), self._next_states.copy()
+            revision = self._accepted_filter_revision
+            try:
+                yield publish
+            except BaseException:
+                self._discard_pending_history_entry()
+                self._prev_states, self._next_states = undo, redo
+                self._accepted_filter_revision = revision
+                raise
+        finally:
+            self._staged_signals = None
+
     def _notify_source_replaced(self) -> None:
         """Publish the source before its displayed values reach dependent windows."""
-        self.sigSourceDataChanged.emit()
-        self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
+        self._emit_change(self.sigSourceDataChanged)
+        self._emit_change(self.sigSourceDataReplaced, self._tool_source_parent_data())
 
     def replace_source_data(
         self,
@@ -2924,7 +2961,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             _keep_layout=_keep_layout,
         )
         if emit_edited:
-            self.sigDataEdited.emit()
+            self._emit_change(self.sigDataEdited)
 
     def _replace_recorded_source(
         self,
@@ -2952,7 +2989,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             with self.history_suppressed(), self.link_sync_suppressed():
                 for ax in self._materialized_axes():
                     ax.set_active_cursor(self.current_cursor)
-                self.sigDataChanged.emit()
+                self._emit_change(self.sigDataChanged)
                 logger.debug("Data refresh triggered (delayed)")
 
                 self.refresh_colormap()
@@ -3521,7 +3558,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             accepted_filter_operation,
         )
         self.set_data(data, **kwargs)
-        self.sigSourceDataChanged.emit()
+        self._emit_change(self.sigSourceDataChanged)
         self._apply_filter_result(
             filtered,
             view.apply,
@@ -3761,9 +3798,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _notify_filter_change(self, *, accepted: bool, edited: bool) -> None:
         if edited or (accepted and self._in_manager):
-            self.sigSourceDataReplaced.emit(self._tool_source_parent_data())
+            self._emit_change(
+                self.sigSourceDataReplaced, self._tool_source_parent_data()
+            )
         if edited:
-            self.sigDataEdited.emit()
+            self._emit_change(self.sigDataEdited)
 
     def _accept_display_filter(
         self,
@@ -3804,8 +3843,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             ) as install:
                 install(node, view, result)
             return
-        with self._stage_display_filter(view, result, update=update):
+        with self._stage_display_filter(view, result, update=update) as publish:
             pass
+        publish()
         self._notify_filter_change(accepted=True, edited=emit_edited)
 
     @contextlib.contextmanager
@@ -3815,7 +3855,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         result: xr.DataArray | None,
         *,
         update: bool = True,
-    ) -> Iterator[None]:
+    ) -> Iterator[Callable[[], None]]:
         """Stage the rendered filter and undo entry without notifying other windows."""
         if view is not None and result is None:
             # The Manager has now captured the source. Use that same frame
@@ -3826,36 +3866,26 @@ class ImageSlicerArea(QtWidgets.QWidget):
         previous = self._applied_filter_data
         func, previous_view = self._applied_func, self._applied_filter
         accepted = self._recorded_filter, self._accepted_filter_data
-        revision = self._accepted_filter_revision
-        # Finish the previous interaction first. The filter only appends an
-        # entry and clears redo, so the history arrays do not need copying.
-        self.finalize_history_entry()
-        undo, redo = self._prev_states.copy(), self._next_states.copy()
-        try:
-            if view is None:
-                self._apply_filter_func(None, update=update)
-            elif result is not None:
-                self._apply_filter_result(result, view.apply, view=view, update=update)
-            with QtCore.QSignalBlocker(self):
+        with self._stage_data_change() as publish:
+            try:
+                if view is None:
+                    self._apply_filter_func(None, update=update)
+                elif result is not None:
+                    self._apply_filter_result(
+                        result, view.apply, view=view, update=update
+                    )
                 self.record_history_mutation(
                     None,
                     lambda: self._set_accepted_filter(view, self._applied_filter_data),
                 )
-            yield
-        except BaseException:
-            self._recorded_filter, self._accepted_filter_data = accepted
-            self._accepted_filter_revision = revision
-            self._discard_pending_history_entry()
-            self._prev_states, self._next_states = undo, redo
-            if previous is None or func is None:
-                self._apply_filter_func(None)
-            else:
-                self._apply_filter_result(previous, func, view=previous_view)
-            raise
-        if self._accepted_filter_revision != revision:
-            notify_after_commit(self.sigDisplayedProvenanceChanged.emit)
-        if self._write_history:
-            notify_after_commit(self.sigHistoryChanged.emit)
+                yield publish
+            except BaseException:
+                self._recorded_filter, self._accepted_filter_data = accepted
+                if previous is None or func is None:
+                    self._apply_filter_func(None)
+                else:
+                    self._apply_filter_result(previous, func, view=previous_view)
+                raise
 
     def apply_filter_operation(
         self,
@@ -4112,7 +4142,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             window = self.window()
             if isinstance(window, erlab.interactive.imagetool.ImageTool):
                 window.set_provenance_spec(spec.append_operations(operation))
-        self.sigDataBackingChanged.emit()
+        self._emit_change(self.sigDataBackingChanged)
 
     def _install_calculation_layout(
         self, data: xr.DataArray, *, restore_filter: bool = True

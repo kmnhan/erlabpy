@@ -2658,7 +2658,8 @@ def test_prompt_before_replacing_a_worker_input(file_graph, destination):
     latest.to_netcdf(path, engine="h5netcdf")
     old = GraphDocument.capture(graph)
 
-    def choose(updates):
+    def choose(updates, targets):
+        assert targets == ("scan",)
         assert set(updates) == {"scan"}
         xr.testing.assert_identical(updates["scan"], latest)
         return destination
@@ -2676,6 +2677,39 @@ def test_prompt_before_replacing_a_worker_input(file_graph, destination):
     assert GraphDocument.capture(graph) == old
 
 
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_open_as_new_requires_every_selected_result(file_graph, incomplete):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import ArithmeticOperation
+
+    graph, path, load, _ = file_graph
+    graph.derive("scan", load)
+    for name in ("left", "right"):
+        graph.derive(
+            name, Recipe.bind(ArithmeticOperation.from_scalar("*", 2), Follow("scan"))
+        )
+    before = GraphDocument.capture(graph)
+    xr.DataArray([4, 8]).to_netcdf(path, engine="h5netcdf")
+
+    def choose(views, targets):
+        assert set(views) == {"scan", "left", "right"}
+        assert targets == ("left", "right")
+        return {"left": "a"} if incomplete else {"left": "a", "right": "b"}
+
+    if incomplete:
+        with pytest.raises(ValueError, match="destination"):
+            graph.reload("left", additional=("right",), choose_destination=choose)
+        assert GraphDocument.capture(graph) == before
+    else:
+        graph.reload("left", additional=("right",), choose_destination=choose)
+        for uid in ("a", "b"):
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(uid)), xr.DataArray([8, 16])
+            )
+            graph.remove_entry(uid)
+        assert GraphDocument.capture(graph) == before
+
+
 @pytest.mark.parametrize("closed", [False, True])
 def test_open_after_worker_does_not_change_original_branch(file_graph, closed):
     from erlab._provenance._document import GraphDocument
@@ -2688,18 +2722,19 @@ def test_open_after_worker_does_not_change_original_branch(file_graph, closed):
     published = set()
     reviewed = []
 
-    def choose(updates):
+    def choose(updates, targets):
+        assert targets == (("view-fit",) if "view-fit" in updates else ("scan",))
         reviewed.extend(updates)
         if "view-fit" in updates:
             return {"view-fit": "new"}
-        return "view-fit"
+        return "replace"
 
     xr.DataArray([3, 6]).to_netcdf(path, engine="h5netcdf")
     assert (
         graph.reload("view-fit", choose_destination=choose, reloaded_uids=published)
         is None
     )
-    ((job, run),) = jobs
+    (job, run) = jobs.pop()
     run()
     graph.finish_worker(job)
     assert published == {"new"}
@@ -2709,9 +2744,18 @@ def test_open_after_worker_does_not_change_original_branch(file_graph, closed):
     xr.testing.assert_identical(
         graph.data(graph.current_revision("new")), xr.DataArray([6, 12], name="view")
     )
+    xr.DataArray([4, 8]).to_netcdf(path, engine="h5netcdf")
+    graph.reload("new")
+    while jobs:
+        request, calculate = jobs.pop()
+        calculate()
+        graph.finish_worker(request)
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("new")), xr.DataArray([8, 16], name="view")
+    )
     graph.remove_entry("new")
     assert GraphDocument.capture(graph) == before
-    assert reads == [str(path)] * 2
+    assert reads == [str(path)] * 3
 
 
 @pytest.mark.parametrize("closed", [False, True])
@@ -2788,17 +2832,19 @@ def test_review_resolved_views_together_after_both_workers(
 
     monkeypatch.setattr(_graph, "_Publication", Publication)
 
-    def choose(views):
+    def choose(views, targets):
         assert not publications
         reviewed.append(set(views))
         assert GraphDocument.capture(graph) == before
         if "scan" in views:
-            return "view-left"
+            assert targets == ("scan",)
+            return "replace"
+        assert targets == tuple(destinations)
         if choice == "file_changed":
             (updated * 2).to_netcdf(path, engine="h5netcdf")
         if choice == "new":
             return destinations
-        return None if choice == "cancel" else "view-left"
+        return None if choice == "cancel" else "replace"
 
     assert (
         graph.reload(
@@ -4339,7 +4385,9 @@ def test_edit_file_load_in_an_owned_auxiliary_input(file_graph):
 
     new_values = xr.DataArray([10, 20])
     new_values.to_netcdf(path, engine="h5netcdf")
-    graph.reload("original", choose_destination=lambda _updates: "fork")
+    graph.reload(
+        "original", choose_destination=lambda _updates, targets: {targets[0]: "fork"}
+    )
     (auxiliary,) = graph.owned_file_loads("fork")
     assert auxiliary.revision_id != graph.source_revision("fork")
     assert auxiliary.revision_id in graph.editable_history("fork")
@@ -6624,12 +6672,13 @@ def test_reload_destination_conflict_preserves_independent_publication(
     xr.DataArray([3, 5]).to_netcdf(path, engine="h5netcdf")
     active = True
 
-    def choose(updates):
+    def choose(updates, targets):
+        assert targets == ("source",)
         assert set(updates) == {"source"}
         xr.testing.assert_identical(updates["source"], xr.DataArray([3, 5]))
         if when == "choosing":
             graph.add_source("fork", xr.DataArray(19))
-        return "fork"
+        return {"source": "fork"}
 
     with pytest.raises(ValueError, match="already exists"):
         graph.reload("source", choose_destination=choose)
@@ -7372,7 +7421,9 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
             CapturedCheckpoint("first", "new", shared),
         )
         try:
-            yield HistoryInstallation(peers, review, published)
+            yield HistoryInstallation(
+                peers, review, lambda: events.append("bind"), published
+            )
         except ValueError:
             assert "first" not in graph
             assert graph.current_revision("external") == original
@@ -7390,7 +7441,7 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     assert not graph.is_stale("dependent")
 
     graph.change_history([change], install_peers=install(True))
-    assert events == ["review", "undo", "review", ("published", True)]
+    assert events == ["review", "undo", "review", "bind", ("published", True)]
     assert stale == ["dependent"]
     assert graph.workspace_version[0] == before[0] + 1
     assert graph.data(graph.current_revision("native")).item() == 8
@@ -7420,7 +7471,10 @@ def test_history_review_rechecks_shared_files_before_commit(graph, tmp_path):
     change = HistoryChange("native", original, "edit", Scale(4))
     published = []
     review = HistoryInstallation(
-        (), lambda: path.write_bytes(b"changed"), lambda: published.append(True)
+        (),
+        lambda: path.write_bytes(b"changed"),
+        lambda: published.append("bind"),
+        lambda: published.append("published"),
     )
     with pytest.raises(OSError, match=r"scan\.dat"):
         graph.change_history([change], files=reads, install_peers=nullcontext(review))
@@ -7590,14 +7644,17 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
 
         return CheckpointStep((source,), evaluate)
 
-    def choose(updates):
+    def choose(updates, targets):
+        assert targets == ("consumer",)
         assert updates.keys() == before.keys()
         xr.testing.assert_identical(updates["file"], xr.DataArray([10, 20]))
         xr.testing.assert_identical(updates["legacy"], xr.DataArray([30, 60]))
         xr.testing.assert_identical(updates["consumer"], xr.DataArray([40, 80]))
         for uid, old in before.items():
             assert graph.current_revision(uid) == old
-        return destination
+        if destination is None:
+            return None
+        return "replace" if destination == "consumer" else {"consumer": destination}
 
     monkeypatch.setattr(graph, "_plan_checkpoint", plan_checkpoint)
     xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
@@ -7668,7 +7725,8 @@ def test_reload_publishes_only_the_chosen_branch(file_graph, destination):
     xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
     published = set()
 
-    def choose(updates):
+    def choose(updates, targets):
+        assert targets == ("original",)
         assert set(updates) == {"file", "doubled", "original"}
         xr.testing.assert_identical(updates["file"], xr.DataArray([10, 20]))
         xr.testing.assert_identical(updates["doubled"], xr.DataArray([20, 40]))
@@ -7676,7 +7734,9 @@ def test_reload_publishes_only_the_chosen_branch(file_graph, destination):
         assert graph.source_revision("file") == file
         assert graph.source_revision("doubled") == doubled
         assert graph.source_revision("original") == original
-        return destination
+        if destination is None:
+            return None
+        return "replace" if destination == "original" else {"original": destination}
 
     if destination is None:
         before = graph.revision_ids
@@ -8008,9 +8068,9 @@ def test_reload_rechecks_files_after_choosing_destination(file_graph):
     graph, path, load, _ = file_graph
     initial = graph.derive("scan", load)
 
-    def replace_scan(_updates):
+    def replace_scan(_updates, targets):
         xr.DataArray([5, 6]).to_netcdf(path, engine="h5netcdf")
-        return "another"
+        return {targets[0]: "another"}
 
     with pytest.raises(OSError, match="changed"):
         graph.reload("scan", choose_destination=replace_scan)

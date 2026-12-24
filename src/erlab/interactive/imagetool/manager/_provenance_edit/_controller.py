@@ -2310,7 +2310,10 @@ class _ProvenanceEditController:
         files = FileReads()
         for edit in edits:
             files.include(edit.files)
-        with self._manager._workspace_ui_refresh_context():
+        with (
+            self._manager._workspace_controller.defer_saves(),
+            self._manager._workspace_ui_refresh_context(),
+        ):
             self._manager._operations.graph.change_history(
                 changes,
                 files=files,
@@ -2329,6 +2332,7 @@ class _ProvenanceEditController:
         installed: dict[str, str] = {}
         checkpoints = []
         bindings: list[Callable[[], None]] = []
+        views: list[Callable[[], None]] = []
         operations = self._manager._operations
         workspace = self._manager._workspace_controller
 
@@ -2342,16 +2346,21 @@ class _ProvenanceEditController:
             )
             approval.close()
 
-        def publish() -> None:
+        def bind_peers() -> None:
             for bind in bindings:
                 bind()
+            for uid in installed:
+                notify_after_commit(self._manager._mark_node_data_dirty, uid)
+
+        def publish() -> None:
+            for deliver in views:
+                notify_after_commit(deliver)
             for edit in edits:
                 node = edit.node
                 if node.snapshot_token != installed[node.uid]:
                     continue
                 notify_after_commit(node._publish_snapshot_token, defer_refresh=True)
                 notify_after_commit(node._set_source_state, "fresh")
-                notify_after_commit(self._manager._mark_node_data_dirty, node.uid)
                 notify_after_commit(
                     self._manager._lineage_controller._propagate_source_change_from_uid,
                     node.uid,
@@ -2361,6 +2370,7 @@ class _ProvenanceEditController:
 
         with (
             operations.installing_entries(edit.node.uid for edit in edits),
+            contextlib.ExitStack() as signals,
             contextlib.ExitStack() as rollback,
         ):
             revisions = rollback.enter_context(contextlib.ExitStack())
@@ -2372,13 +2382,15 @@ class _ProvenanceEditController:
                     raise RuntimeError(
                         "Could not read this ImageTool from the workspace."
                     )
-                rollback.callback(edit.node._undo_data_installation())
+                views.append(
+                    signals.enter_context(edit.node._stage_data_installation(rollback))
+                )
                 self._apply_validated_edit(edit, installation=revisions)
                 checkpoint, bind = operations.history_checkpoint(edit.node, revisions)
                 checkpoints.append(checkpoint)
                 bindings.append(bind)
                 installed[edit.node.uid] = edit.node.snapshot_token
-            yield HistoryInstallation(tuple(checkpoints), review, publish)
+            yield HistoryInstallation(tuple(checkpoints), review, bind_peers, publish)
             rollback.pop_all()
 
     def _approved_recorded_revision_entries(

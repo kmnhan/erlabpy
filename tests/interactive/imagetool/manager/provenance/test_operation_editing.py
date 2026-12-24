@@ -6503,6 +6503,14 @@ def test_history_batch_commits_windows_and_revisions_together(
         entries = graph.entry_ids
         original = [(node.current_revision_id, node.snapshot_token) for node in nodes]
 
+        dirty_at_first_signal = []
+        for node in nodes:
+            node.slicer_area.sigDataChanged.connect(
+                lambda: dirty_at_first_signal.append(
+                    set(manager._workspace_state.dirty_data)
+                )
+            )
+
         def apply():
             editor._apply_candidates(candidates, where="Edit", native_changes=changes)
 
@@ -6520,6 +6528,7 @@ def test_history_batch_commits_windows_and_revisions_together(
                     patch.setattr(nodes[-1], "set_displayed_provenance", fail)
                 with pytest.raises(RuntimeError, match="injected failure"):
                     apply()
+                assert not dirty_at_first_signal
                 assert manager._workspace_state.code_trust == trust
                 assert not manager.is_workspace_modified
                 assert graph.workspace_version == version
@@ -6534,6 +6543,8 @@ def test_history_batch_commits_windows_and_revisions_together(
                     xr.testing.assert_equal(node.current_public_data(), scan + 1)
         if failure != "observer":
             apply()
+        assert len(dirty_at_first_signal) == len(nodes)
+        assert {node.uid for node in nodes} <= dirty_at_first_signal[0]
         assert {node.uid for node in nodes} <= manager._workspace_state.dirty_data
         assert child.source_state == "stale"
         assert manager._workspace_state.code_trust.manifest_identity == (

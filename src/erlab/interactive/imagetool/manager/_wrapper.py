@@ -3032,9 +3032,13 @@ class _ManagedWindowNode(QtCore.QObject):
         finally:
             self._suspend_snapshot_token_updates = previous
 
-    def _undo_data_installation(self) -> Callable[[], None]:
-        """Retain the references needed to undo a pending graph installation."""
-        source, state = self.slicer_area.persistence_data_and_state()
+    @contextlib.contextmanager
+    def _stage_data_installation(
+        self, rollback: contextlib.ExitStack
+    ) -> Iterator[Callable[[], None]]:
+        """Retain the accepted view and release its signals only after commit."""
+        area = self.slicer_area
+        source, state = area.persistence_data_and_state()
         owners = self._provenance_owner_snapshot()
         restore_inputs = self.graph.restore_inputs_on_failure(self)
         file_input = self.slicer_area._file_input
@@ -3051,8 +3055,8 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._suspend_descendant_propagation(),
                 self._suspend_snapshot_updates(),
             ):
-                self.slicer_area.replace_source_data(source, auto_compute=False)
-                self.slicer_area._restore_state(state)
+                area.replace_source_data(source, auto_compute=False)
+                area._set_state(state)
                 self.slicer_area._file_input = file_input
                 self._source_binding, self._source_auto_update = binding, auto
                 self._source_state, self._output_id = previous_state, output
@@ -3065,7 +3069,19 @@ class _ManagedWindowNode(QtCore.QObject):
                 restore_inputs()
             self.manager.tree_view.refresh(self.uid)
 
-        return restore
+        def publish() -> None:
+            if self.imagetool is None or self.slicer_area is not area:
+                return
+            # The graph has already advanced these inputs and scheduled dependents.
+            with (
+                self._suspend_descendant_propagation(),
+                self._suspend_snapshot_updates(),
+            ):
+                deliver()
+
+        with area._stage_data_change() as deliver:
+            rollback.callback(restore)
+            yield publish
 
     def _replace_imagetool_data(
         self,

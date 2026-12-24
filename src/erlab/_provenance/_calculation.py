@@ -128,6 +128,19 @@ class Calculation:
                 "This checkpoint needs an explicit calculation in the tool"
             )
 
+    @staticmethod
+    def needs_worker(operation: ToolProvenanceOperation) -> bool:
+        """Keep costly recorded steps off the GUI thread after the editor closes."""
+        from erlab._provenance._operations import (
+            DenoiseOperation,
+            GoldFitOperation,
+            ModelFitOperation,
+        )
+
+        return isinstance(
+            operation, DenoiseOperation | GoldFitOperation | ModelFitOperation
+        )
+
     @cached_property
     def _fit_payload(self) -> xr.DataArray | None:
         """Select the same saved result for code review and refitting."""
@@ -171,13 +184,16 @@ class Calculation:
             self.report is None
             and len(self.operations) == 1
             and isinstance(operation, CallOperation)
-            and not isinstance(operation, GoldFitOperation | ModelFitOperation)
         ):
             with operation_context(operation):
                 call, settings = operation_call(operation, self.execution)
-                data = settings.run(
-                    typing.cast("CallOperation", call).evaluate, self.inputs
-                )
+                if isinstance(call, ModelFitOperation):
+                    invocation = call.invocation(authorization=authorization)
+                    data = settings.run(invocation.evaluate, self.inputs)
+                else:
+                    data = settings.run(
+                        typing.cast("CallOperation", call).evaluate, self.inputs
+                    )
                 data = data.compute()
                 if cancelled():
                     raise CancelledError

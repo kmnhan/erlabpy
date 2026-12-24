@@ -285,11 +285,12 @@ class _ManagedOperations(QtCore.QObject):
     def installing_entries(self, uids: Iterable[str]) -> Iterator[None]:
         """Keep each editor on its original inputs until the graph binds the result."""
         previous = self._installing
-        self._installing = previous.union(uids)
-        try:
-            yield
-        finally:
-            self._installing = previous
+        with self.manager._workspace_controller.defer_saves():
+            self._installing = previous.union(uids)
+            try:
+                yield
+            finally:
+                self._installing = previous
 
     def restore_document(
         self,
@@ -1255,8 +1256,12 @@ class _ManagedOperations(QtCore.QObject):
             extended = None if spec is None else spec.append_operations(operation)
             with operation_context(operation):
                 data = operation.apply(area._data)
-            with ExitStack() as rollback:
-                rollback.callback(node._undo_data_installation())
+            rollback = ExitStack()
+            with (
+                self.manager._workspace_controller.defer_saves(),
+                node._stage_data_installation(rollback) as publish,
+                rollback,
+            ):
                 area._install_calculation_layout(data)
                 if node.source_spec is not None:
                     node.set_source_binding(
@@ -1268,6 +1273,7 @@ class _ManagedOperations(QtCore.QObject):
                 elif extended is not None:
                     node.set_displayed_provenance(extended)
                 rollback.pop_all()
+            publish()
             return
         self.append_operations(node.uid, (operation,), input_role="source")
 
@@ -1288,6 +1294,7 @@ class _ManagedOperations(QtCore.QObject):
     ]:
         """Publish one or more rendered filters before notifying any followers."""
         targets: dict[str, _ManagedWindowNode] = {}
+        displays: list[Callable[[], None]] = []
         changes: dict[str, tuple[DisplayFilter, str, xr.DataArray] | None] = {}
 
         def install(
@@ -1311,7 +1318,11 @@ class _ManagedOperations(QtCore.QObject):
             renders.enter_context(
                 self.graph.retain(self.graph.current_revision(node.uid))
             )
-            renders.enter_context(area._stage_display_filter(view, data, update=update))
+            displays.append(
+                renders.enter_context(
+                    area._stage_display_filter(view, data, update=update)
+                )
+            )
             targets[node.uid] = node
             if view is None:
                 changes[node.uid] = None
@@ -1330,7 +1341,11 @@ class _ManagedOperations(QtCore.QObject):
             rollback.callback(self.revisions.discard_unpublished, key)
             changes[node.uid] = (view, key, self.revisions._captured_data(key))
 
-        with ExitStack() as renders, ExitStack() as rollback:
+        with (
+            self.manager._workspace_controller.defer_saves(),
+            ExitStack() as renders,
+            ExitStack() as rollback,
+        ):
             yield install
             for uid, node in targets.items():
                 change = changes[uid]
@@ -1343,8 +1358,11 @@ class _ManagedOperations(QtCore.QObject):
             for uid, key in keys.items():
                 if changes[uid] is not None:
                     self._retain_host_revision(key, uid)
+                notify_after_commit(self.manager._mark_node_data_dirty, uid)
 
         # An observer of one window must not suppress another window's signal.
+        for publish in displays:
+            notify_after_commit(publish)
         for node in targets.values():
             notify_after_commit(
                 node._schedule_snapshot_token_refresh, defer_refresh=True
@@ -1786,6 +1804,7 @@ class _ManagedOperations(QtCore.QObject):
                     )
 
         previews: list[_ManagedWindowNode] = []
+        views: list[Callable[[], None]] = []
         added: set[str] = set()
 
         def after_commit() -> None:
@@ -1799,6 +1818,8 @@ class _ManagedOperations(QtCore.QObject):
                     notify_after_commit(self.manager._mark_node_data_dirty, uid)
                 else:
                     notify_after_commit(self.manager._mark_node_state_dirty, uid)
+            for publish in views:
+                notify_after_commit(publish)
             for node in previews:
                 tool = node.tool_window
                 if tool is None:
@@ -1856,13 +1877,8 @@ class _ManagedOperations(QtCore.QObject):
                             blockers.enter_context(
                                 QtCore.QSignalBlocker(node.tool_window)
                             )
-                    elif node.is_imagetool:
-                        if node.imagetool is None:
-                            self.manager.get_imagetool(uid)
-                        rollback.callback(node._undo_data_installation())
                 else:
                     added.add(uid)
-                    rollback.callback(self._remove_uncommitted_window, uid)
             with ExitStack() as notifications:
                 try:
                     # Finalizing the workspace manifest can still fail. Finish it
@@ -1879,7 +1895,20 @@ class _ManagedOperations(QtCore.QObject):
                         )
                     with change:
                         for update in updates:
-                            placement = self._placements.get(update.entry_id)
+                            uid = update.entry_id
+                            if uid in added:
+                                rollback.callback(self._remove_uncommitted_window, uid)
+                            elif update.preview is None and update.calculation is None:
+                                node = self.manager._node_for_target(uid)
+                                if node.is_imagetool:
+                                    if node.imagetool is None:
+                                        self.manager.get_imagetool(uid)
+                                    views.append(
+                                        blockers.enter_context(
+                                            node._stage_data_installation(rollback)
+                                        )
+                                    )
+                            placement = self._placements.get(uid)
                             with batch_target(
                                 placement.batch_label if placement else None
                             ):
@@ -2216,23 +2245,13 @@ class _ManagedOperations(QtCore.QObject):
     ) -> bool:
 
         def choose_destination(
-            updates: Mapping[str, xr.DataArray],
-        ) -> str | dict[str, str] | None:
-            lineage = self.manager._lineage_controller
-            match lineage._choose_reload_commit(updates):
+            updates: Mapping[str, xr.DataArray], targets: tuple[str, ...]
+        ) -> typing.Literal["replace"] | dict[str, str] | None:
+            match self.manager._lineage_controller._choose_reload_commit(updates):
                 case "replace":
-                    return uid
+                    return "replace"
                 case "new":
-                    # A worker may first need approval to replace a source.
-                    # Opening that scan independently leaves the fit unchanged.
-                    requested = [key for key in (uid, *also_open) if key in updates]
-                    if not requested:
-                        requested = [
-                            key
-                            for key in updates
-                            if self.manager._node_for_target(key).is_imagetool
-                        ]
-                    return {key: self.manager._next_node_uid() for key in requested}
+                    return {key: self.manager._next_node_uid() for key in targets}
                 case _:
                     return None
 
@@ -2242,6 +2261,7 @@ class _ManagedOperations(QtCore.QObject):
                 choose_destination=choose_destination,
                 reloaded_uids=reloaded_uids,
                 additional=additional,
+                also_open=also_open,
             )
             is not None
         )

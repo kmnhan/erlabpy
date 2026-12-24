@@ -151,6 +151,7 @@ class _WorkspaceController:
             workspace_saving._WorkspaceSaveResultReceiver | None
         ) = None
         self._background_save_requested = False
+        self._deferred_saves: list[Callable[[], object]] | None = None
         self._workspace_store: workspace_store.WorkspaceStore | None = None
         self._workspace_sources: weakref.WeakValueDictionary[
             pathlib.Path, _WorkspaceDocumentLock
@@ -2270,8 +2271,46 @@ class _WorkspaceController:
         self._send_workspace_posted_events(QtCore.QEvent.Type.DeferredDelete)
 
     @contextlib.contextmanager
+    def defer_saves(self) -> Iterator[None]:
+        """Postpone reentrant saves until the changed views commit or roll back."""
+        if self._deferred_saves is not None:
+            yield
+            return
+        pending: list[Callable[[], object]] = []
+        self._deferred_saves = pending
+        try:
+            yield
+        finally:
+            self._deferred_saves = None
+            for request in pending:
+                QtCore.QTimer.singleShot(0, request)
+
+    def _defer_save(
+        self, request: Callable[[], bool], on_finished: Callable[[bool], None] | None
+    ) -> None:
+        document_id = self._manager._workspace_state.document_id
+
+        def resume() -> None:
+            if (
+                erlab.interactive.utils.qt_is_valid(self._manager)
+                and self._manager._workspace_state.document_id == document_id
+                and not self._manager._workspace_state.closing_document
+            ):
+                request()
+            elif on_finished is not None:
+                on_finished(False)
+
+        if self._deferred_saves is None:
+            raise RuntimeError("No publication in progress")
+        self._deferred_saves.append(resume)
+
+    @contextlib.contextmanager
     def _workspace_save_context(self) -> Iterator[None]:
         """Keep queued Qt events from replacing the document during capture."""
+        if self._deferred_saves is not None:
+            raise workspace_store.WorkspaceStoreConflictError(
+                "Wait for the current window update to finish before saving."
+            )
         state = self._manager._workspace_state
         document_id, path, store = state.document_id, state.path, self._workspace_store
         previous = state.save_in_progress
@@ -3007,6 +3046,17 @@ class _WorkspaceController:
         restore_focus: bool = True,
     ) -> bool:
         """Start a non-blocking save for the current workspace document."""
+        if self._deferred_saves is not None:
+            self._defer_save(
+                functools.partial(
+                    self.save,
+                    native=native,
+                    on_finished=on_finished,
+                    restore_focus=restore_focus,
+                ),
+                on_finished,
+            )
+            return True
         workspace_path = self._current_workspace_document_path()
         if workspace_path is None:
             return self.save_as(native=native, on_finished=on_finished)
@@ -3111,6 +3161,12 @@ class _WorkspaceController:
         on_finished: Callable[[bool], None] | None = None,
     ) -> bool:
         """Save the current workspace under a new path and bind to that path."""
+        if self._deferred_saves is not None:
+            self._defer_save(
+                functools.partial(self.save_as, native=native, on_finished=on_finished),
+                on_finished,
+            )
+            return True
         if self._manager._workspace_state.save_in_progress:
             self._manager._status_bar.showMessage(
                 "Workspace save already in progress", 3000

@@ -2535,6 +2535,246 @@ def _open_fit_scan(manager, tmp_path):
     return _open_file_scan(manager, tmp_path, scan)
 
 
+@pytest.mark.parametrize("save", ["new", "clean", "dirty"])
+def test_save_from_first_source_notification(
+    manager_context, qtbot, tmp_path, monkeypatch, save
+):
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    with manager_context() as manager:
+        index, scan, path = _open_fit_scan(manager, tmp_path)
+        source = manager._node_for_target(index)
+        child = _renamed_child(manager, source.uid)
+        uids = source.uid, child
+        workspace = manager._workspace_controller
+        saved = tmp_path / "reload.itws"
+        monkeypatch.setattr(workspace, "_workspace_save_dialog", lambda **kw: saved)
+        if save != "new":
+            assert _request_workspace_save_as_and_wait(qtbot, manager, native=False)
+            _wait_for_workspace_cleanup(qtbot, workspace)
+        manager.tree_view.clearSelection()
+        select_child_tool(manager, child)
+        if save == "dirty":
+            (scan + 5).to_netcdf(path, engine="h5netcdf")
+            manager.reload_selected()
+
+        observed = []
+        finished = []
+
+        def save_now(_data):
+            graph = manager._operations.graph
+            observed.append(tuple(graph.current_revision(k) for k in uids))
+            workspace.save(native=False, on_finished=finished.append)
+
+        source.slicer_area.sigSourceDataReplaced.connect(save_now)
+        (scan + 10).to_netcdf(path, engine="h5netcdf")
+        manager.reload_selected()
+        qtbot.wait_until(lambda: bool(finished))
+        assert finished == [True]
+        _wait_for_workspace_cleanup(qtbot, workspace)
+        graph = manager._operations.graph
+        accepted = tuple(graph.current_revision(k) for k in uids)
+        assert workspace.loading._load_workspace_file(
+            saved, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        for uid, name in zip(uids, ("scan", "dependent"), strict=True):
+            expected = (scan + 10).rename(name)
+            manager.get_imagetool(uid)
+            xr.testing.assert_identical(
+                manager._node_for_target(uid).current_public_data(), expected
+            )
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(uid)), expected
+            )
+            assert not graph.is_stale(uid)
+        assert observed == [accepted]
+
+
+@pytest.mark.parametrize("accept", [False, True])
+def test_save_while_installing_waits_for_all_results(
+    manager_context, qtbot, tmp_path, monkeypatch, accept
+):
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    with manager_context() as manager:
+        index, scan, path = _open_fit_scan(manager, tmp_path)
+        source = manager._node_for_target(index)
+        child = _renamed_child(manager, source.uid)
+        controller = manager._workspace_controller
+        saved = tmp_path / "interrupted.itws"
+        monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **kw: saved)
+        manager.tree_view.clearSelection()
+        select_child_tool(manager, child)
+        requested = []
+        finished = []
+        errors = []
+        operations = manager._operations
+        install = operations._install_row
+
+        def interrupt(*args, **kwargs):
+            install(*args, **kwargs)
+            if not requested:
+                requested.append(
+                    controller.save_as(native=False, on_finished=finished.append)
+                )
+                if not accept:
+                    raise RuntimeError("rejected after requesting save")
+
+        monkeypatch.setattr(operations, "_install_row", interrupt)
+        monkeypatch.setattr(operations, "_update_failed", errors.append)
+        (scan + 10).to_netcdf(path, engine="h5netcdf")
+        manager.reload_selected()
+        qtbot.wait_until(lambda: bool(finished))
+        assert requested == finished == [True]
+        assert len(errors) == int(not accept)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        assert controller.loading._load_workspace_file(
+            saved, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        for uid, name in ((source.uid, "scan"), (child, "dependent")):
+            expected = (scan + 10 if accept else scan).rename(name)
+            manager.get_imagetool(uid)
+            xr.testing.assert_identical(
+                manager._node_for_target(uid).current_public_data(), expected
+            )
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(uid)), expected
+            )
+
+
+@pytest.mark.parametrize("failure", [1, 2, 3])
+def test_rejected_installation_keeps_image_history(
+    manager_context, tmp_path, monkeypatch, failure
+):
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    with manager_context() as manager:
+        index, scan, path = _open_fit_scan(manager, tmp_path)
+        root = manager._node_for_target(index).uid
+        leaves = [_renamed_child(manager, root) for _ in range(2)]
+        areas = [manager._node_for_target(uid).slicer_area for uid in (root, *leaves)]
+        signals = []
+        for area in areas:
+            area.set_index(0, 0)
+            area.set_index(1, 1)
+            area.undo()
+            assert area.undoable
+            assert area.redoable
+            area.sigSourceDataReplaced.connect(signals.append)
+        manager.tree_view.clearSelection()
+        for uid in leaves:
+            select_child_tool(manager, uid)
+        (scan + 10).to_netcdf(path, engine="h5netcdf")
+        install = manager._operations._install_row
+        count = 0
+
+        def fail(*args, **kwargs):
+            nonlocal count
+            count += 1
+            install(*args, **kwargs)
+            if count == failure:
+                raise RuntimeError("failed to install")
+
+        monkeypatch.setattr(manager._operations, "_install_row", fail)
+        errors = []
+        monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
+        manager.reload_selected()
+        assert len(errors) == 1
+        assert count == failure
+        for area in areas:
+            assert area.undoable
+            assert area.redoable
+            area.redo()
+            assert area.current_indices[1] == 1
+            area.undo()
+            area.undo()
+            assert list(area.current_indices) == [1, 10]
+        assert not signals
+
+
+def _reload_independent_result(manager, qtbot, monkeypatch, uid):
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    graph = manager._operations.graph
+    previous = graph.current_revision(uid)
+    scheduled = []
+    schedule = graph._schedule_tool
+
+    def submit(request, run):
+        scheduled.append(request.entry_id)
+        return schedule(request, run)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "_schedule_tool", submit)
+        manager.tree_view.clearSelection()
+        select_child_tool(manager, uid)
+        manager.reload_selected()
+        qtbot.wait_until(lambda: graph.current_revision(uid) != previous, timeout=20000)
+    assert scheduled == [uid]
+    return graph.data(graph.current_revision(uid))
+
+
+@pytest.mark.parametrize("worker_first", [False, True])
+def test_independent_reload_keeps_all_selected_results(
+    manager_context, qtbot, monkeypatch, tmp_path, worker_first
+):
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    with manager_context() as manager:
+        tool, scan = _output_tool(DenoiseTool, None, None)
+        source, _, path = _open_file_scan(manager, tmp_path, scan)
+        editor = add_source_childtool(manager, tool, source, show=False)
+        tool.size_check.setChecked(False)
+        _calculate(tool, qtbot, monkeypatch)
+        window = tool._launch_output_imagetool(output_id=tool.Output.RESULT)
+        view = manager._node_uid_from_window(window)
+        dependent = _renamed_child(manager, manager._node_for_target(source).uid)
+        graph = manager._operations.graph
+        original = {uid: graph.current_revision(uid) for uid in graph.entry_ids}
+        # Only the resampled grid loses coordinates.
+        extra = scan.isel(beta=[-1]).assign_coords(beta=[5.0])
+        extended = xr.concat([scan, extra], dim="beta")
+        extended.to_netcdf(path, engine="h5netcdf")
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda resets: "new",
+        )
+        manager.tree_view.clearSelection()
+        for uid in (view, dependent) if worker_first else (dependent, view):
+            select_child_tool(manager, uid)
+        manager.reload_selected()
+        qtbot.wait_until(lambda: graph.pending_request(editor) is None)
+        for uid, revision in original.items():
+            assert graph.current_revision(uid) == revision
+        opened = {
+            graph.data(graph.current_revision(uid)).name: uid
+            for uid in set(graph.entry_ids) - original.keys()
+        }
+        assert set(opened) == {"scan_denoised", "dependent"}
+        new = opened["scan_denoised"]
+        assert not graph.followed_entries(new)
+        manager.remove_imagetool(source)
+        controller = manager._workspace_controller
+        saved = tmp_path / "independent.itws"
+        controller.saving._save_workspace_document(saved)
+        assert controller.loading._load_workspace_file(
+            saved, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert editor not in graph
+        latest = extended + 7
+        latest.to_netcdf(path, engine="h5netcdf")
+        result = _reload_independent_result(manager, qtbot, monkeypatch, new)
+        expected = erlab.analysis.image.ml.denoise(
+            latest, resize=(8, 10), along="beta", tta=False, restore_size=False
+        )
+        xr.testing.assert_allclose(result, expected)
+        _check_export(manager, monkeypatch, new, expected)
+
+
 def test_reload_checks_the_resampled_grid_after_denoising(
     manager_context, qtbot, monkeypatch, accept_dialog, tmp_path
 ):
@@ -2569,7 +2809,7 @@ def test_reload_checks_the_resampled_grid_after_denoising(
 
 @pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 def test_open_reloaded_edge_separately_keeps_original_fit(
-    manager_context, qtbot, gold, accept_dialog, tmp_path
+    manager_context, qtbot, gold, accept_dialog, tmp_path, monkeypatch
 ):
     from tests.interactive.imagetool.manager.helpers import select_child_tool
 
@@ -2633,6 +2873,59 @@ def test_open_reloaded_edge_separately_keeps_original_fit(
             saved, replace=True, associate=True, mark_dirty=False, select=False
         )
         check()
+        manager.remove_imagetool(target)
+        graph = manager._operations.graph
+        assert editor not in graph
+        previous = graph.current_revision(new)
+        edge = graph.data(previous)
+        latest = replacement.assign_coords(eV=replacement.eV + 0.01)
+        latest.to_netcdf(path, engine="h5netcdf")
+        result = _reload_independent_result(manager, qtbot, monkeypatch, new)
+        assert float((result - edge).mean()) == pytest.approx(0.01, abs=0.001)
+        _check_export(manager, monkeypatch, new, result)
+
+
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+def test_independent_parameter_map_refits_after_reopen(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    from tests.interactive.imagetool.manager.helpers import select_child_tool
+
+    with manager_context() as manager:
+        source, scan, path = _open_fit_scan(manager, tmp_path)
+        editor, output = _fit_rows(manager, qtbot, scan, source)
+        manager.get_childtool(editor).refit_on_source_update_check.setChecked(True)
+        graph = manager._operations.graph
+        original = set(graph.entry_ids)
+        manager.tree_view.clearSelection()
+        select_child_tool(manager, output)
+        (2 * scan).to_netcdf(path, engine="h5netcdf")
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                manager._lineage_controller,
+                "_choose_reload_commit",
+                lambda views: "new" if output in views else "replace",
+            )
+            manager.reload_selected()
+            qtbot.wait_until(
+                lambda: graph.pending_request(editor) is None, timeout=10000
+            )
+        (new,) = set(graph.entry_ids) - original
+        np.testing.assert_allclose(graph.data(graph.current_revision(new)), 2.0)
+        manager.remove_imagetool(source)
+        controller = manager._workspace_controller
+        saved = tmp_path / "parameter.itws"
+        controller.saving._save_workspace_document(saved)
+        assert controller.loading._load_workspace_file(
+            saved, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        assert editor not in graph
+        latest = scan * 3
+        latest.to_netcdf(path, engine="h5netcdf")
+        result = _reload_independent_result(manager, qtbot, monkeypatch, new)
+        np.testing.assert_allclose(result, 3.0)
+        _check_export(manager, monkeypatch, new, result)
 
 
 @pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
