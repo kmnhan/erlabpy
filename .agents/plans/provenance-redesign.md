@@ -36,6 +36,9 @@ complete command the unit of publication, including when a worker runs.
 [Section 67](#67-execution-isolation-and-atomic-publication) separates
 calculation settings from the Manager process and defers publication
 until Reload has resolved every destination.
+[Section 68](#68-enforced-publication-and-execution-boundaries) covers
+the first observable change, independent branches, custom models, registered
+loaders and concurrent deferred work.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -4964,6 +4967,56 @@ and PySide6. All 317 graph tests passed against the wheel with Qt,
 pyqtgraph and `erlab.interactive` imports blocked. The analysis tests,
 Ruff, mypy, test partition check and HTML build passed. All 30 GitHub
 checks passed on `ba7586c76`.
+
+### 68. Enforced publication and execution boundaries
+
+Review of `f0ade7e4f` found seven failures. Saving from an ImageTool
+notification could mix two generations. Rollback lost Undo and Redo.
+Open as New could omit a selected window or leave a new result unable to
+read its file again. A custom fit could change another calculation's
+alignment. Registered loaders lost their settings and combined lazy
+results could start a new interpreter for every few tasks.
+
+The native graph owns the submitted work, the destinations and the
+commit. The Manager supplies user choices, scheduling and reversible
+window changes. Store each scientific decision once. Keep the work
+proportional to the inputs and windows used by the command.
+
+#### Implementation order
+
+1. **Regressions.** Reproduce each failure on the reviewed revision.
+   Use real signals, controlled worker pauses, independent numerical
+   expectations, executed notebook code and reopened workspaces.
+2. **Publication.** Keep installation private through the last validation.
+   Retain history for touched windows and discard pending notifications on
+   rollback. Complete graph bindings and dirty state before observers run.
+   Defer reentrant saves during installation. A save during evaluation
+   still sees the last accepted state. Exercise filters, edits and batches.
+3. **Reload.** Keep the selected roots separate from the grids that need
+   review. Keep executable ancestry, settings, output selections and
+   explicit pins when branching. Test both selection orders and a second
+   Reload after closing the original editor and reopening. Check Denoise,
+   GoldTool and Fit2D as well as the graph without Qt.
+4. **Interpreter reuse.** Reuse a bounded number of private interpreters
+   keyed by execution and import context. Keep cancellation, expiry,
+   cleanup and lazy chunk selection. Count starts with interleaved tasks,
+   including more contexts than available interpreters.
+5. **Execution.** Keep known native work local when its settings permit.
+   Execute custom model code and recorded Python in the private process.
+   Capture loader options before queueing and carry them through validation,
+   history, Reload and Copy Full Code. Check approval against the work run.
+6. **Enforcement and performance.** Exercise initial runs, Refresh, Auto,
+   Reload, editing, independent results and recovery on both Qt bindings.
+   Compare with `f0ade7e4f` and main. Recheck signed display saves with 64,
+   384 and 1,536 inputs, lazy reads, warm and cold workers and live updates.
+   A visibility change must not visit the graph or rebuild the trust manifest.
+
+#### CI duration
+
+Use observed job and step durations to divide the slow test groups. Include
+checkout, dependency installation, collection, reporting and cleanup in
+the five-minute job target. Keep the platform and binding coverage and
+verify that the groups partition the tests. Measure the new jobs on the PR.
 
 ## Review priorities
 
