@@ -1255,13 +1255,14 @@ class _Publication:
             graph._auto_errors.pop(uid, None)
         graph._generation += 1
 
-        for callback in observers:
-            if callback is not None:
-                notify_after_commit(callback)
-        if graph._source_state_changed is not None:
-            for uid in self.notify:
-                if uid in graph._entries:
-                    notify_after_commit(graph._source_state_changed, uid)
+        with graph._ordered_commands():
+            for callback in observers:
+                if callback is not None:
+                    notify_after_commit(callback)
+            if graph._source_state_changed is not None:
+                for uid in self.notify:
+                    if uid in graph._entries:
+                        notify_after_commit(graph._source_state_changed, uid)
         if self.auto:
             graph._queue_auto(self.auto)
 
@@ -1343,6 +1344,7 @@ class ProvenanceGraph:
         self._followers: dict[str, dict[str, set[str]]] = {}
         self._stale: set[str] = set()
         self._generation = 0
+        self._requests: list[Callable[[], None]] | None = None
         self._reviewing_history = False
         self._schedule_tool = schedule_tool
         self._update_failed = update_failed
@@ -1953,42 +1955,6 @@ class ProvenanceGraph:
             display=display,
             ancestors=tuple(staged.values()),
             sources=sources,
-        )
-
-    def adopt_application(
-        self,
-        entry_id: str,
-        revision_id: str,
-        owned: xr.DataArray,
-        operation: ToolProvenanceOperation,
-        *,
-        input_role: ScriptInputDataRole,
-        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
-        | None = None,
-    ) -> None:
-        """Record an edit of the selected role and publish its source and display."""
-        self._write_generation()
-        check_id(revision_id)
-        if not isinstance(owned, xr.DataArray):
-            raise TypeError("An application result must be a DataArray")
-        entry = self._entries[entry_id]
-        binding = self._previous_input(entry, input_role)
-        if binding.revision_id == revision_id:
-            return
-        stored = self._record_unary(
-            self._revisions[binding.revision_id],
-            revision_id,
-            operation,
-            binding,
-            data_role=input_role,
-        )
-        self._publish_adopted(
-            entry_id,
-            stored,
-            owned,
-            display=display,
-            auto=entry.auto,
-            stale=entry_id in self._stale,
         )
 
     def _record_unary(
@@ -5081,6 +5047,31 @@ class ProvenanceGraph:
     def _check_current(self, plan: _Plan) -> None:
         if not self._plan_current(plan):
             raise _SupersededEvaluation("Provenance changed during evaluation")
+
+    @contextmanager
+    def _ordered_commands(self) -> Iterator[None]:
+        """Drain nested requests when the outer command has finished its history."""
+        if self._requests is not None:
+            yield
+            return
+        requests: list[Callable[[], None]] = []
+        self._requests = requests
+        try:
+            yield
+            # A callback can append another request during iteration.
+            for request in requests:
+                notify_after_commit(request)
+        finally:
+            self._requests = None
+
+    def dispatch(self, request: Callable[[], None]) -> None:
+        """Run a user command after earlier commands and their observers."""
+        self._write_generation()
+        if self._requests is not None:
+            self._requests.append(request)
+            return
+        with self._ordered_commands():
+            request()
 
     def _write_generation(self) -> int:
         if threading.get_ident() != self._owner:

@@ -1279,7 +1279,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @name.setter
     def name(self, name: str) -> None:
-        self._set_name(name, manual=True)
+        self.graph.dispatch(lambda: self._set_name(name, manual=True))
 
     def _set_name(self, name: str, *, manual: bool) -> None:
         name_changed = name != self.name
@@ -1291,17 +1291,25 @@ class _ManagedWindowNode(QtCore.QObject):
                 )
             self.manager._mark_node_state_dirty(self.uid)
             return
-        if self.imagetool is not None:
-            if name_changed and self.uid in self.graph:
-                from erlab._provenance._operations import RenameOperation
+        if (
+            manual
+            and name_changed
+            and self.is_imagetool
+            and self.uid in self.graph
+            and not self.manager._operations._uses_legacy_refresh(self)
+        ):
+            from erlab._provenance._operations import RenameOperation
 
-                operation = RenameOperation(name=_normalize_dataarray_name(name))
-                with self.manager._operations.authored_edit(
-                    self, operation, input_role="source"
-                ):
-                    self._rename_imagetool_data(name, record_provenance=manual)
-            else:
-                self._rename_imagetool_data(name, record_provenance=manual)
+            # A hidden recorded calculation still has an accepted graph value.
+            # Obtain its view without showing it. Untracked titles stay metadata.
+            area = self.manager.get_imagetool(self.uid).slicer_area
+            operation = RenameOperation(name=_normalize_dataarray_name(name))
+            self.manager._operations.apply_layout(
+                [(self, operation, area.history_suppressed())]
+            )
+            return
+        if self.imagetool is not None:
+            self._rename_imagetool_data(name, record_provenance=manual)
             return
         self._name = name
         self._invalidate_info_text_cache()
@@ -3038,7 +3046,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @contextlib.contextmanager
     def _stage_data_installation(
-        self, rollback: contextlib.ExitStack
+        self, rollback: contextlib.ExitStack, *, keep_history: bool = False
     ) -> Iterator[Callable[[], None]]:
         """Retain the accepted view and release its signals only after commit."""
         area = self.slicer_area
@@ -3080,7 +3088,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 deliver()
             self._notify_change(change)
 
-        with area._stage_data_change() as deliver:
+        with area._stage_data_change(keep_history=keep_history) as deliver:
             rollback.callback(restore)
             # Tree and dependency observers must see the same result as the viewer.
             self._staged_change = _ManagedNodeChange.ROW
@@ -3688,29 +3696,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @QtCore.Slot()
     def _handle_imagetool_displayed_layout_changed(self) -> None:
-        operations = self.manager._operations
-        if (
-            self._suspend_snapshot_token_updates
-            or operations.installing(self.uid)
-            or (self.uid not in operations.graph and self._source_spec is None)
-        ):
-            self._advance_displayed_snapshot_token(defer_refresh=True)
-            return
-        from erlab._provenance._operations import TransposeOperation
-
-        operation = TransposeOperation(
-            dims=self.slicer_area._public_source_dims_for_current_layout()
-        )
-        with operations.authored_edit(self, operation, input_role="source"):
-            if self._source_spec is not None:
-                self._source_spec = self._source_spec.append_operations(operation)
-            if (spec := self.provenance_spec) is not None:
-                self.set_displayed_provenance(
-                    spec.append_operations(operation), advance_snapshot=False
-                )
-            self._advance_snapshot_token(defer_refresh=True)
-            if self.slicer_area._accepted_filter_provenance_operation is not None:
-                self._advance_displayed_snapshot_token(defer_refresh=True)
+        self._advance_displayed_snapshot_token(defer_refresh=True)
 
     @QtCore.Slot()
     def _handle_imagetool_provenance_changed(self) -> None:

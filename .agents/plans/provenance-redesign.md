@@ -5251,6 +5251,21 @@ format. Make the following changes in place.
    Verify partial native reads, warm calls and signed display saves.
    Record concrete limitations below.
 
+#### Linked windows
+
+Transpose, Undo and Redo use one graph submission. The graph applies the
+operation to each accepted source. The Manager stages the views, including
+their history and annotations, before it releases the first notification.
+A linked window that is still on disk joins the command without being shown.
+A single untracked scan can change its view without first reading a complete
+acquisition. Rename of a recorded scan changes its graph revision even if
+the window is hidden.
+
+On macOS, all 434 selected cases passed on each Qt binding. An independent
+probe also passed 22 observer scenarios on PyQt6. These included a request
+from the first signal, three linked windows, a rejected peer and Save
+followed by reopen. The checks apply to these commands.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

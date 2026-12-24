@@ -6583,7 +6583,7 @@ def test_shared_revision_stays_displayed_until_the_last_window_closes(graph):
 
 
 @pytest.mark.parametrize("input_role", ["source", "displayed"])
-def test_authored_edit_keeps_pins_needed_only_by_pending_recipe(graph, input_role):
+def test_replacement_retains_pins_needed_only_by_pending_recipe(graph, input_role):
     from erlab._provenance import Pin
 
     graph.add_source("A", xr.DataArray(2))
@@ -6592,56 +6592,35 @@ def test_authored_edit_keeps_pins_needed_only_by_pending_recipe(graph, input_rol
     graph.set_display_operation("result", Scale(10))
     graph.set_recipe("result", Recipe.bind(Scale(5), Pin(pin)))
     graph.remove_entry("to_close")
-    if input_role == "source":
-        edited_source = xr.DataArray(12)
-        display = ("filtered", Scale(10), xr.DataArray(120))
-    else:
-        edited_source = xr.DataArray(120)
-        display = None
-    graph.adopt_application(
-        "result",
-        "edited",
-        edited_source,
-        Scale(3),
-        input_role=input_role,
-        display=display,
+    graph.submit(
+        {"result": Recipe.bind(Scale(3), Follow("result", input_role))},
+        replace_existing=True,
+        preserve_display=input_role == "source",
     )
     assert graph.is_stale("result")
     xr.testing.assert_identical(
         graph.data(graph.current_revision("result")), xr.DataArray(120)
     )
-    graph.adopt_application(
-        "result", "second", xr.DataArray(240), Scale(2), input_role="displayed"
-    )
+    graph.replace("result", Recipe.bind(Scale(2), Follow("result")))
     assert graph.is_stale("result")
     xr.testing.assert_identical(graph.data(graph.refresh("result")), xr.DataArray(900))
     graph.remove_entry("result")
     assert pin not in graph.revision_ids
 
 
-def test_adopted_application_retains_the_recorded_input(graph):
+def test_replacing_source_retains_the_recorded_input(graph):
     from erlab._provenance._operations import RenameOperation
 
     data = xr.DataArray([2, 3], dims="x", name="old")
     source = graph.add_source("source", data)
-    renamed = data.rename("new")
-    graph.adopt_application(
-        "source", "renamed", renamed, RenameOperation(name="new"), input_role="source"
+    key = graph.replace(
+        "source", Recipe.bind(RenameOperation(name="new"), Follow("source", "source"))
     )
-    with graph.retain("renamed"):
-        assert graph.revision("renamed").producer.inputs == (("data", source),)
-        with pytest.raises(TypeError, match="DataArray"):
-            graph.adopt_application(
-                "source",
-                "invalid",
-                [],
-                RenameOperation(name="bad"),
-                input_role="source",
-            )
-        assert graph.current_revision("source") == "renamed"
+    with graph.retain(key):
+        assert graph.revision(key).producer.inputs == (("data", source),)
         graph.adopt_checkpoint("source", "later", data + 100)
-        assert graph.is_virtual("renamed")
-        xr.testing.assert_identical(graph.data("renamed"), renamed)
+        assert graph.is_virtual(key)
+        xr.testing.assert_identical(graph.data(key), data.rename("new"))
 
 
 def test_admission_rechecks_row_after_copying_external_metadata(graph):

@@ -1256,6 +1256,18 @@ class _PendingWorkspacePayloads:
             for linked_node in self._manager._tool_graph.nodes.values()
         )
 
+    def _materialize_linked_windows(self, source: ImageSlicerArea) -> None:
+        """Bring the linked sources into the graph before an axis change."""
+        node = self._manager.node_from_slicer_area(source)
+        if node is None or node.workspace_link_key is None:
+            return
+        for peer in tuple(self._manager._tool_graph.nodes.values()):
+            if (
+                peer.workspace_link_key == node.workspace_link_key
+                and peer.pending_workspace_memory_payload is not None
+            ):
+                self._manager.get_imagetool(peer.uid)
+
     def _sync_pending_workspace_linked_slicers(
         self,
         source: ImageSlicerArea,

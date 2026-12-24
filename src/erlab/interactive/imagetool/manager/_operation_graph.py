@@ -149,6 +149,7 @@ class OperationTarget:
     window_options: Mapping[str, typing.Any] | None = None
     executions: Sequence[ExecutionSettings] | None = None
     input_names: Mapping[str, str] | None = None
+    layout: AbstractContextManager[None] | None = None
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,7 @@ class _Placement:
     output_name: str | None
     batch_label: str | None = None
     input_names: Mapping[str, str] | None = None
+    layout: AbstractContextManager[None] | None = None
 
 
 @contextmanager
@@ -1164,51 +1166,30 @@ class _ManagedOperations(QtCore.QObject):
     def installing(self, uid: str) -> bool:
         return uid in self._installing
 
-    @contextmanager
-    def authored_edit(
+    def apply_layout(
         self,
-        node: _ManagedWindowNode,
-        operation: ToolProvenanceOperation | None,
-        *,
-        input_role: ScriptInputDataRole,
-    ) -> Iterator[None]:
-        """Publish a recorded edit once the existing Manager command has succeeded."""
-        # A legacy child records renames and transposes on its live parent
-        # selection. A recipe built on its checkpoint would pin that selection.
-        if (
-            operation is None
-            or node.source_spec is not None
-            or (node.uid not in self.graph and node.slicer_area._file_input is None)
-        ):
-            yield
-            return
-        self.observe(node)
-        name = operation.preferred_replay_output_name() or self.output_name(node.uid)
-        with self.installing_entries((node.uid,)):
-            yield
-            key = node.revision_id_for_role(
-                "source", graph_owned=True, output_alias=name
+        edits: Sequence[
+            tuple[
+                _ManagedWindowNode,
+                RenameOperation | TransposeOperation,
+                AbstractContextManager[None],
+            ]
+        ],
+    ) -> None:
+        """Apply all edits to their accepted sources in one publication."""
+        targets = []
+        for node, operation, layout in edits:
+            uid = node.uid
+            if self.manager._tool_graph.nodes.get(uid) is not node:
+                raise RuntimeError("The destination window closed before the edit")
+            targets.append(
+                OperationTarget(
+                    (operation,), {"data": Follow(uid, "source")}, uid, layout=layout
+                )
             )
-            store = self.revisions
-            display = None
-            accepted = node.slicer_area._recorded_filter
-            if accepted is not None:
-                shown = node.revision_id_for_role("displayed", graph_owned=True)
-                display = (shown, accepted, store._captured_data(shown))
-            self.graph.adopt_application(
-                node.uid,
-                key,
-                store._captured_data(key),
-                operation,
-                input_role=input_role,
-                display=display,
-            )
-            if display is not None:
-                self._retain_host_revision(display[0], node.uid)
-            node.bind_displayed_revision(self.graph.current_revision(node.uid))
-            self._retain_host_revision(key, node.uid)
-            self._tokens[node.uid] = node.snapshot_token
-        self.manager._mark_node_state_dirty(node.uid)
+        self.submit_many(
+            targets, placement="replace", output_name=None, preserve_display=True
+        )
 
     def _observe_source(self, node: _ManagedWindowNode, rollback: ExitStack) -> None:
         if node.uid not in self.graph:
@@ -1678,6 +1659,7 @@ class _ManagedOperations(QtCore.QObject):
                 output_name,
                 label,
                 target.input_names,
+                target.layout,
             )
 
         try:
@@ -1891,6 +1873,8 @@ class _ManagedOperations(QtCore.QObject):
                     with change:
                         for update in updates:
                             uid = update.entry_id
+                            placement = self._placements.get(uid)
+                            layout = placement.layout if placement else None
                             if uid in added:
                                 rollback.callback(self._remove_uncommitted_window, uid)
                             elif update.preview is None and update.calculation is None:
@@ -1900,12 +1884,23 @@ class _ManagedOperations(QtCore.QObject):
                                         self.manager.get_imagetool(uid)
                                     views.append(
                                         blockers.enter_context(
-                                            node._stage_data_installation(rollback)
+                                            node._stage_data_installation(
+                                                rollback,
+                                                keep_history=layout is not None,
+                                            )
                                         )
                                     )
-                            placement = self._placements.get(uid)
-                            with batch_target(
-                                placement.batch_label if placement else None
+                                    if layout is not None:
+                                        # The graph has resolved all peers. Refreshing
+                                        # one window must not issue a second command.
+                                        blockers.enter_context(
+                                            node.slicer_area.link_sync_suppressed()
+                                        )
+                            with (
+                                batch_target(
+                                    placement.batch_label if placement else None
+                                ),
+                                layout if layout is not None else nullcontext(),
                             ):
                                 self._install_row(
                                     update,

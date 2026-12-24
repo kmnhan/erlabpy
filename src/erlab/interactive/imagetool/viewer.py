@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import copy
+import functools
 import logging
 import os
 import pathlib
@@ -92,7 +93,14 @@ from erlab.interactive.imagetool._viewer_dialogs import (
 
 if typing.TYPE_CHECKING:
     import datetime
-    from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
+    from collections.abc import (
+        Callable,
+        Hashable,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
     import qtawesome
 
@@ -170,6 +178,30 @@ class _FileInput:
 class _PendingDisplay:
     signals: dict[typing.Any, tuple[object, ...]]
     clear_plots: bool = False
+    keep_history: bool = False
+
+
+def _layout_command(command):
+    """Resolve the requested axes and start history on the accepted view."""
+
+    @functools.wraps(command)
+    def request(self, *args, **kwargs):
+        manager = self._manager_instance if self._in_manager else None
+        if manager is None:
+            return command(self, *args, **kwargs)
+        current = manager._operations
+
+        def run():
+            if (
+                manager._operations is not current
+                or not erlab.interactive.utils.qt_is_valid(self)
+            ):
+                raise RuntimeError("The destination closed before the edit")
+            return command(self, *args, **kwargs)
+
+        return current.graph.dispatch(run)
+
+    return request
 
 
 class ImageSlicerArea(QtWidgets.QWidget):
@@ -1388,11 +1420,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
         accepted = self._accepted_data_for_dims(tuple(self._rendered_data.dims))
         return self._public_data(self._restore_public_source_layout(accepted))
 
-    def _public_source_dims_for_current_layout(self) -> tuple[Hashable, ...]:
+    def _public_source_dims_for_current_layout(
+        self, order: Sequence[Hashable] | None = None
+    ) -> tuple[Hashable, ...]:
         """Merge the saved slicer order with source-only singleton dimensions."""
         layout_dims = tuple(
             dim
-            for dim in self.array_slicer.physical_dims
+            for dim in (self.array_slicer.physical_dims if order is None else order)
             if dim != "stack_dim" or dim in self._data.dims
         )
         if any(dim not in self._data.dims for dim in layout_dims):
@@ -1980,13 +2014,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             created_at=source_entry.created_at,
         )
 
-    def _apply_matching_linked_history_entry(
-        self,
-        source_entry: _history.HistoryEntry,
-        source_ndim: int,
-        *,
-        undo: bool,
-    ) -> None:
+    def _linked_history_entry(
+        self, source_entry: _history.HistoryEntry, *, undo: bool
+    ) -> _history.HistoryEntry | None:
         self.end_history_group()
         stack = self._prev_states if undo else self._next_states
         entry = next(
@@ -1997,8 +2027,22 @@ class ImageSlicerArea(QtWidgets.QWidget):
             ),
             None,
         )
-        current = self._history_state_snapshot()
+        if entry is not None and _history.entry_matches_current(
+            entry, self.state, undo=undo
+        ):
+            return entry
+        return None
+
+    def _apply_matching_linked_history_entry(
+        self,
+        source_entry: _history.HistoryEntry,
+        source_ndim: int,
+        *,
+        undo: bool,
+    ) -> None:
+        entry = self._linked_history_entry(source_entry, undo=undo)
         if entry is None:
+            current = self._history_state_snapshot()
             if (
                 self._rendered_data.ndim != source_ndim
                 or not self._is_splitter_history_entry(source_entry)
@@ -2011,8 +2055,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 undo=undo,
             )
         else:
-            if not _history.entry_matches_current(entry, current, undo=undo):
-                return
+            stack = self._prev_states if undo else self._next_states
             stack.remove(entry)
         self._apply_history_entry(entry, undo=undo)
         if undo:
@@ -2072,12 +2115,97 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._next_states.clear()
         self._emit_change(self.sigHistoryChanged)
 
+    @contextlib.contextmanager
+    def _stage_axis_change(
+        self,
+        order: Sequence[Hashable],
+        entry: _history.HistoryEntry | None,
+        *,
+        undo: bool | None = None,
+        keep_pending: bool = False,
+    ) -> Iterator[None]:
+        """Move the cursors, annotations and history before publishing a transpose."""
+        if undo is None and entry is not None:
+            self.begin_history_entry(entry.transaction_id)
+        with self.history_suppressed():
+            for plot in self._materialized_images():
+                plot.remove_guidelines()
+                plot.clear_rois()
+            slicer = self.array_slicer
+            with QtCore.QSignalBlocker(slicer):
+                for axis, dim in enumerate(order):
+                    old = slicer.physical_dims.index(dim)
+                    if axis != old:
+                        slicer.swap_axes(axis, old)
+            self._emit_change(self.sigDisplayedLayoutChanged)
+            yield
+        if entry is None:
+            return
+        if undo is None:
+            self.finalize_history_entry(keep_pending=keep_pending)
+            return
+        source, destination = (
+            (self._prev_states, self._next_states)
+            if undo
+            else (self._next_states, self._prev_states)
+        )
+        source.remove(entry)
+        destination.append(entry)
+        if not _history.entry_matches_current(entry, self.state, undo=not undo):
+            self._apply_history_entry(entry, undo=undo)
+        self._emit_change(self.sigHistoryChanged)
+
+    def _restore_layout(self, entry: _history.HistoryEntry, *, undo: bool) -> bool:
+        """Apply the inverse of a managed axis change to its original peers."""
+        from erlab._provenance._operations import TransposeOperation
+
+        manager = self._manager_instance if self._in_manager else None
+        if (
+            manager is None
+            or (target := manager.node_from_slicer_area(self)) is None
+            or target.uid not in manager._operations.graph
+            or entry.before_state["slice"]["dims"] == entry.after_state["slice"]["dims"]
+            or (
+                "stack_dim" not in self._data.dims
+                and "stack_dim" in self.array_slicer.physical_dims
+            )
+        ):
+            return False
+        targets = []
+        peers = tuple(self.linked_slicers) if entry.transaction_id is not None else ()
+        for area in (self, *peers):
+            node = manager.node_from_slicer_area(area)
+            if node is None:
+                continue
+            previous = (
+                entry if area is self else area._linked_history_entry(entry, undo=undo)
+            )
+            if previous is None:
+                continue
+            state = previous.before_state if undo else previous.after_state
+            physical = dict(
+                zip(
+                    area.array_slicer._obj.dims,
+                    area.array_slicer.physical_dims,
+                    strict=True,
+                )
+            )
+            order = [physical[k] for k in state["slice"]["dims"]]
+            dims = area._public_source_dims_for_current_layout(order)
+            change = area._stage_axis_change(order, previous, undo=undo)
+            targets.append((node, TransposeOperation(dims=dims), change))
+        manager._operations.apply_layout(targets)
+        return True
+
     @QtCore.Slot()
+    @_layout_command
     @suppress_history
     def undo(self) -> None:
         """Undo the most recent action."""
         self.end_history_group()
         if self.undoable:  # pragma: no branch
+            if self._restore_layout(self._prev_states[-1], undo=True):
+                return
             entry = self._prev_states.pop()
             self._apply_history_entry(entry, undo=True)
             self._next_states.append(entry)
@@ -2085,11 +2213,14 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._emit_change(self.sigHistoryChanged)
 
     @QtCore.Slot()
+    @_layout_command
     @suppress_history
     def redo(self) -> None:
         """Redo the most recently undone action."""
         self.end_history_group()
         if self.redoable:  # pragma: no branch
+            if self._restore_layout(self._next_states[-1], undo=False):
+                return
             entry = self._next_states.pop()
             self._apply_history_entry(entry, undo=False)
             self._prev_states.append(entry)
@@ -2894,7 +3025,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
             # This is needed if the data was reloaded and the levels were locked
             self.levels = cached_levels
 
-        self.flush_history()
+        if self._pending_display is None or not self._pending_display.keep_history:
+            self.flush_history()
         window = self.window()
         if (
             self._file_path is not None
@@ -2937,11 +3069,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
         return restore
 
     @contextlib.contextmanager
-    def _stage_data_change(self) -> Iterator[Callable[[], None]]:
+    def _stage_data_change(
+        self, *, keep_history: bool = False
+    ) -> Iterator[Callable[[], None]]:
         """Keep changes private until the entire installation has succeeded."""
         if self._pending_display is not None:
             raise RuntimeError("This ImageTool is already receiving data.")
-        pending = _PendingDisplay({})
+        pending = _PendingDisplay({}, keep_history=keep_history)
 
         def publish() -> None:
             if not erlab.interactive.utils.qt_is_valid(self):
@@ -2958,7 +3092,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
         self._pending_display = pending
         try:
-            self.end_history_group()
+            if not keep_history:
+                self.end_history_group()
             undo, redo = self._prev_states.copy(), self._next_states.copy()
             revision = self._accepted_filter_revision
             try:
@@ -4205,10 +4340,58 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.state = state
 
     @QtCore.Slot(int, int)
+    @_layout_command
     @link_slicer
     @record_history
-    def swap_axes(self, ax1: int, ax2: int) -> None:
-        self.array_slicer.swap_axes(ax1, ax2)
+    def swap_axes(self, ax1: int, ax2: int) -> LinkSyncResult | None:
+        manager = self._manager_instance if self._in_manager else None
+        if (
+            manager is None
+            or (source := manager.node_from_slicer_area(self)) is None
+            or (
+                source.uid not in manager._operations.graph
+                and not source.has_source_binding
+                and not self.is_linked
+                and not self._managed_link_sync_enabled(color=False)
+            )
+            or any(
+                self.array_slicer.physical_dims[i] not in self._data.dims
+                for i in (ax1, ax2)
+            )
+        ):
+            self.array_slicer.swap_axes(ax1, ax2)
+            return None
+
+        from erlab._provenance._operations import TransposeOperation
+
+        source_axes = tuple(self.data.dims)
+        pending = self._pending_history_entry
+        linked = not self._link_sync_suppressed and (
+            pending is None or pending.transaction_id is not None
+        )
+        if linked and self._managed_link_sync_enabled(color=False):
+            manager._workspace_controller.loading.pending._materialize_linked_windows(
+                self
+            )
+        peers = tuple(self.linked_slicers) if linked else ()
+        targets = []
+        for area in (self, *peers):
+            peer = manager.node_from_slicer_area(area)
+            if peer is None:
+                continue
+            first = SlicerLinkProxy.convert_axis(source_axes, area, ax1)
+            second = SlicerLinkProxy.convert_axis(source_axes, area, ax2)
+            if first is None or second is None:
+                continue
+            order = list(area.array_slicer.physical_dims)
+            order[first], order[second] = order[second], order[first]
+            dims = area._public_source_dims_for_current_layout(order)
+            change = area._stage_axis_change(
+                order, pending, keep_pending=self._history_group_active
+            )
+            targets.append((peer, TransposeOperation(dims=dims), change))
+        manager._operations.apply_layout(targets)
+        return LinkSyncResult(sync=False)
 
     @QtCore.Slot()
     def transpose_main_image(self) -> None:

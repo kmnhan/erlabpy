@@ -814,20 +814,20 @@ def test_replay_review_follows_a_closed_script_through_native_steps(manager_cont
 def test_replay_review_uses_the_recorded_fit_only():
     from erlab._provenance import ProvenanceGraph
     from erlab._provenance._document import GraphDocument
+    from erlab._provenance._records import Application, DataRevision
     from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 
     graph = ProvenanceGraph()
     store = _ProvenanceRevisionStore()
     store.bind_graph(graph)
-    data = xr.DataArray(np.arange(5.0), dims="x")
     for name in ("first", "other"):
-        graph.add_source(name, data)
-        graph.adopt_application(
+        result = f"{name}-fit"
+        fit = Application(_model_fit_operation(), (("data", name),))
+        graph.adopt_recorded(
             name,
-            f"{name}-fit",
             xr.DataArray(1.0),
-            _model_fit_operation(),
-            input_role="source",
+            (DataRevision(name, None, False), DataRevision(result, fit, True)),
+            revision_ids={name: name, result: result},
         )
     spec = script(
         ScriptCodeOperation(label="Offset", code="out = values + 3"),
