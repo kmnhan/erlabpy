@@ -2125,11 +2125,11 @@ def test_restool_validate_update_inputs_transposes_and_rejects_invalid(qtbot) ->
         )
 
 
-def _resolution_thread(data, cls=ResolutionFitThread):
+def _resolution_signature(data):
     from erlab._provenance._calculation import ResolutionFit
     from erlab._provenance._settings import ExecutionSettings
 
-    signature = ResolutionFit(
+    return ResolutionFit(
         along="alpha",
         y_range=(float(data.alpha.min()), float(data.alpha.max())),
         eV_range=(-0.1, 0.1),
@@ -2145,7 +2145,58 @@ def _resolution_thread(data, cls=ResolutionFitThread):
         timeout=10.0,
         options=ExecutionSettings.capture().as_dict(),
     )
-    return cls(data, signature)
+
+
+def _resolution_thread(data, cls=ResolutionFitThread):
+    return cls(data, _resolution_signature(data))
+
+
+@pytest.mark.parametrize("tool", ["gold", "resolution"])
+def test_fit_averages_use_recorded_backend(tool, monkeypatch):
+    from erlab._provenance._calculation import Calculation
+    from erlab._provenance._operations import GoldFitOperation, ResolutionOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    scan = (
+        generate_gold_edge(
+            (325, 150),
+            temp=100,
+            Eres=1e-2,
+            edge_coeffs=(0.04, 1e-5, -3e-4),
+            noise=False,
+        )
+        .astype("float32")
+        .transpose("eV", "alpha")
+    )
+
+    def overlap(function):
+        def run(*args, **kwargs):
+            with xr.set_options(use_numbagg=True, use_bottleneck=True):
+                return function(*args, **kwargs)
+
+        return run
+
+    with xr.set_options(use_numbagg=False, use_bottleneck=False):
+        if tool == "gold":
+            fit = GoldFitOperation(
+                mode="poly",
+                angle_range=(-20.0, 20.0),
+                eV_range=(-0.1, 0.1),
+                bin_size=(65, 1),
+                use_step_edge=True,
+                degree=2,
+            )
+        else:
+            fit = ResolutionOperation(signature=_resolution_signature(scan))
+
+        work = Calculation({"data": scan}, (fit,), ExecutionSettings.capture())
+        expected = work.run(lambda: False, n_jobs=1)
+        for name in ("reduce", "coarsen"):
+            monkeypatch.setattr(xr.Variable, name, overlap(getattr(xr.Variable, name)))
+        actual = work.run(lambda: False, n_jobs=1)
+    xr.testing.assert_identical(actual.data, expected.data)
+    if tool == "gold":
+        xr.testing.assert_identical(actual.report, expected.report)
 
 
 def test_restool_fit_thread_loads_result_before_emit(monkeypatch, gold) -> None:

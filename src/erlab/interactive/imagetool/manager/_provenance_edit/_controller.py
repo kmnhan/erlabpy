@@ -4237,8 +4237,8 @@ class _ProvenanceEditController:
             ),
         )
 
+    @staticmethod
     def _validate_filter_operation(
-        self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         data: xr.DataArray,
         operation: ToolProvenanceOperation,
@@ -4247,15 +4247,9 @@ class _ProvenanceEditController:
     ) -> None:
         try:
             with operation_context(operation):
-                if node.imagetool is not None:
-                    node.slicer_area._filter_operation_result_for_replacement(
-                        data, operation
-                    )
-                    return
-                if isinstance(operation, ExtensionRoutineOperation):
-                    self._manager._extensions.execution.run_operation(operation, data)
-                else:
-                    operation.apply(data)
+                node.slicer_area._filter_operation_result_for_replacement(
+                    data, operation
+                )
         except Exception as exc:
             raise _ProvenanceReplayFailure(
                 f"{where}: validating the active display filter",

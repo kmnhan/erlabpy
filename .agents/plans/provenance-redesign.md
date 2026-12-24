@@ -5565,6 +5565,35 @@ of Fermi edge positions and uncertainties also matched. The maximum
 absolute and relative errors were both zero. Read the sample temperature
 before binning, so discarding metadata cannot erase a fit input.
 
+#### Numerical backends
+
+A second overlap check changed the optional averaging backend during a
+call. For a float32 row with large terms of opposite signs, the mean
+changed from 0.753846 to 0.969231. The memory layout stayed the same.
+Passing the attribute policy to a reduction does not bind its numerical
+backend.
+
+Check averaging, binning, coordinate selection, normalization and the
+averages used in fits. Run backend-dependent operations with the recorded
+settings. Keep selection and display updates cheap. Compare the cold and
+warm cost before selecting the local calculations. Verify that the
+Manager checks permission before dispatch and that a permitted fit
+returns the constrained coefficient in a real worker.
+
+Recorded reductions now use the private interpreter. This includes
+binned selections, normalization by area, mean offsets for shifts and
+the averages for GoldTool and ResolutionTool. Keep the fitting loop in
+the host for progress and cancellation. A half pixel offset test checks
+the selected shift, in addition to the numerical comparisons above.
+Point selections stay local when unrelated settings change. Only the
+selected data reach the next calculation.
+
+A new operation must declare its own local policy, even if its base
+class can run locally. Live operations and replay dispatch registered
+routines in the same function. A filter edit requires its original
+display. Closing the window cannot switch the edit to a direct call in
+the Manager.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

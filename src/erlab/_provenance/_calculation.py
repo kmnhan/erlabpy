@@ -85,7 +85,7 @@ class ResolutionFit(typing.NamedTuple):
         if data.ndim != 2 or set(data.dims) != {"eV", self.along}:
             raise ValueError(f"Resolution fitting requires {self.along!r} and 'eV'")
         settings = ExecutionSettings.from_options(self.options)
-        curve = settings.run_local(
+        curve = settings.run_isolated(
             data.sel({self.along: slice(*self.y_range)}).mean,
             [self.along],
             keep_attrs=True,
@@ -328,9 +328,24 @@ class Calculation:
                         edge["__goldtool_edge_stderr__"].values, coords=axis
                     )
                 else:
+                    data = self.inputs["data"]
+                    if operation.bin_size != (1, 1):
+                        # Only binning needs xarray's numerical backend. The
+                        # host keeps the fit pool for progress and cancellation.
+                        data, temp = self.execution.run_isolated(
+                            erlab.analysis.gold._prepare_edge,
+                            data,
+                            operation.along,
+                            operation.bin_size,
+                            operation.temp,
+                            operation.use_step_edge,
+                        )
+                        operation = operation.model_copy(
+                            update={"temp": temp, "bin_size": (1, 1)}
+                        )
                     centers, errors = self.execution.run_local(
                         operation.fit_edge,
-                        self.inputs["data"],
+                        data,
                         cancelled=cancelled,
                         parallel_obj=parallel_obj,
                         n_jobs=n_jobs if parallel_obj is None else None,

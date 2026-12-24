@@ -12,7 +12,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
-import pydantic
 import xarray as xr
 
 from erlab._provenance._code import _code_uses_name_any_scope, _expression_receiver_code
@@ -21,7 +20,6 @@ from erlab._provenance._model import (
     _assignment_code,
     _xarray_payload,
 )
-from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Hashable, Sequence
@@ -326,12 +324,8 @@ class Reduction:
     windows: Call
     reducer: str
 
-    def evaluate(
-        self, inputs: Mapping[str, xr.DataArray], *, keep_attrs: bool | None = None
-    ) -> xr.DataArray:
-        return getattr(self.windows.evaluate(inputs), self.reducer)(
-            keep_attrs=keep_attrs
-        )
+    def evaluate(self, inputs: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        return getattr(self.windows.evaluate(inputs), self.reducer)()
 
     def expression(self, names: Mapping[str, str]) -> str:
         return f"{self.windows.expression(names)}.{self.reducer}()"
@@ -490,31 +484,6 @@ class ArrayMethodOperation(CallOperation):
         return Call.method(self.method, args=self.arguments())
 
 
-class WorkerCallOperation(CallOperation):
-    """A public call that installs its recorded options in the worker."""
-
-    # Older records used the options in effect at replay time.
-    execution_options: dict[str, bool | str] | None = pydantic.Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-
-    @pydantic.field_validator("execution_options")
-    @classmethod
-    def _valid_execution_options(
-        cls, options: dict[str, bool | str] | None
-    ) -> dict[str, bool | str] | None:
-        if options is None:
-            return None
-        return ExecutionSettings.from_options(options).as_dict()
-
-    def effective_settings(self, defaults: ExecutionSettings) -> ExecutionSettings:
-        if self.execution_options is None:
-            return defaults
-        return ExecutionSettings.from_options(
-            defaults.as_dict() | self.execution_options
-        )
-
-
 class TupleOutputOperation(CallOperation):
     """Select one returned array and retain the public tuple unpacking in notebooks."""
 
@@ -589,8 +558,6 @@ class TupleOutputOperation(CallOperation):
 
 class AssignmentOperation(ToolProvenanceOperation):
     """A Python assignment with its own copy semantics."""
-
-    option_independent = True
 
     def assignment(self) -> SetAttribute | MetadataMethod | SetItem:
         raise NotImplementedError

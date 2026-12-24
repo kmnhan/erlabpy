@@ -4936,7 +4936,7 @@ def test_manager_extension_routine_without_descriptor_is_not_editable() -> None:
     assert "descriptor" in reason
 
 
-def test_manager_extension_operation_uses_extension_executor_for_filter_and_replay(
+def test_closed_filter_rejects_validation_and_replay_uses_the_extension_executor(
     manager_context,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4981,17 +4981,18 @@ def test_manager_extension_operation_uses_extension_executor_for_filter_and_repl
         monkeypatch.setattr(
             manager._extensions.execution, "run_operation", run_operation
         )
-        controller._validate_filter_operation(
-            child, data, operation, where="validating filter"
-        )
+        # A window can close while its input is being replayed. Do not run
+        # the extension after losing the display and its filter settings.
+        with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure):
+            controller._validate_filter_operation(
+                child, data, operation, where="validating filter"
+            )
+        assert not calls
         # A live source without recorded options uses the settings at submission.
         with xr.set_options(arithmetic_join="outer", keep_attrs=False):
             submitted = ExecutionSettings.capture().as_dict()
             result = controller._replay_candidate_result(child, "source", spec)
-        assert calls == [
-            operation,
-            operation.model_copy(update={"execution_options": submitted}),
-        ]
+        assert calls == [operation.model_copy(update={"execution_options": submitted})]
         xr.testing.assert_identical(
             result.data, (data * 2.0).assign_attrs(units="counts")
         )

@@ -492,7 +492,6 @@ SHIFT_MODES: tuple[ShiftMode, ...] = (
 class _BaseShiftOperation(CallOperation):
     """Common interpolation options for scalar and bound-input shifts."""
 
-    option_independent = True
     batch_available: typing.ClassVar[bool] = False
     negate: bool = False
     along: ProvenanceHashable
@@ -553,6 +552,7 @@ class _BaseShiftOperation(CallOperation):
 class ShiftOperation(_BaseShiftOperation):
     """Shift data by one recorded scalar value along one dimension."""
 
+    option_independent = True
     history_output_name: typing.ClassVar[str] = "shifted"
 
     op: typing.Literal["shift"] = "shift"
@@ -594,7 +594,6 @@ class ShiftFromInputOperation(_BaseShiftOperation):
 
 
 class QSelAggregationOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["qsel_aggregate"] = "qsel_aggregate"
     history_output_name: typing.ClassVar[str] = "aggregated"
     batch_available: typing.ClassVar[bool] = True

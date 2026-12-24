@@ -27,7 +27,7 @@ from erlab._provenance._model import (
     operation_context,
     parse_tool_provenance_spec,
 )
-from erlab._provenance._records import apply_operation, recorded_operation
+from erlab._provenance._records import apply_operation
 from erlab._provenance._replay import (
     LiveInputResolver,
     ReplayGraph,
@@ -149,34 +149,28 @@ def execute_replay_graph(
                 settings = replay_settings
             operation = node.payload["operation"]
             with operation_context(operation):
-                if (
-                    extension_executor is not None
-                    and getattr(operation, "op", None) == "extension_routine"
-                ):
-                    operation, _ = recorded_operation(operation, settings)
-                    data = extension_executor(operation, values[node.parents[0]])
-                else:
-                    entries = provenance_replay_node_code_trust_entries(
-                        node,
-                        location_prefix=f"runtime/nodes/{node_index}",
+                entries = provenance_replay_node_code_trust_entries(
+                    node,
+                    location_prefix=f"runtime/nodes/{node_index}",
+                )
+                if not execution_capability_allows(authorization, entries):
+                    raise ReplayGraphError(
+                        "Recorded provenance contains Python content that is not "
+                        "trusted"
                     )
-                    if not execution_capability_allows(authorization, entries):
-                        raise ReplayGraphError(
-                            "Recorded provenance contains Python content that is not "
-                            "trusted"
-                        )
-                    input_bindings = node.payload.get("input_bindings", ())
-                    data = apply_operation(
-                        operation,
-                        values[node.parents[0]],
-                        settings,
-                        inputs={slot: values[key] for slot, key in input_bindings},
-                        parent_data=values[node.parents[1]]
-                        if node.payload.get("legacy_parent_context", False)
-                        and not input_bindings
-                        else None,
-                        authorization=authorization if entries else None,
-                    )
+                input_bindings = node.payload.get("input_bindings", ())
+                data = apply_operation(
+                    operation,
+                    values[node.parents[0]],
+                    settings,
+                    inputs={slot: values[key] for slot, key in input_bindings},
+                    parent_data=values[node.parents[1]]
+                    if node.payload.get("legacy_parent_context", False)
+                    and not input_bindings
+                    else None,
+                    authorization=authorization if entries else None,
+                    extension_executor=extension_executor,
+                )
         elif node.kind == "script":
             entries = provenance_replay_node_code_trust_entries(
                 node,

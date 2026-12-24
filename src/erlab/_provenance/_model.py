@@ -1200,6 +1200,11 @@ class ToolProvenanceOperation(pydantic.BaseModel):
     def __pydantic_on_complete__(cls) -> None:
         super().__pydantic_on_complete__()
 
+        # A subclass may replace the calculation. Only a concrete class
+        # that declares its own local policy can opt out of isolation.
+        if "option_independent" not in vars(cls):
+            cls.option_independent = False
+
         if "op" not in inspect.get_annotations(cls):
             return
 
@@ -5094,27 +5099,21 @@ def apply_live_operations(
     execution: ExecutionSettings | None = None,
 ) -> xr.DataArray:
     """Evaluate live unary operations on a resolved input."""
-    from erlab._provenance._records import apply_operation, recorded_operation
+    from erlab._provenance._records import apply_operation
 
     data = parent_data.copy(deep=False)
     if execution is None:
         execution = ExecutionSettings.capture()
     for step in operations:
         with operation_context(step):
-            if (
-                extension_executor is not None
-                and getattr(step, "op", None) == "extension_routine"
-            ):
-                operation, _ = recorded_operation(step, execution)
-                data = extension_executor(operation, data)
-            else:
-                data = apply_operation(
-                    step,
-                    data,
-                    execution,
-                    parent_data=parent_data,
-                    authorization=authorization,
-                )
+            data = apply_operation(
+                step,
+                data,
+                execution,
+                parent_data=parent_data,
+                authorization=authorization,
+                extension_executor=extension_executor,
+            )
     if sort_coords:
         # Coordinate dictionary order is presentation state, not a replay step.
         # Normalize it once at the live selection boundary so it cannot split or

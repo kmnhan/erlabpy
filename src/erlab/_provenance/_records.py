@@ -208,10 +208,10 @@ class Recipe:
         execution: ExecutionSettings,
         origins: tuple[InputOrigin, ...],
     ) -> None:
-        from erlab._provenance._calls import WorkerCallOperation
+        from erlab._provenance._operations import ExtensionRoutineOperation
 
         _check_slots(operation, tuple(slot for slot, _ in inputs))
-        if isinstance(operation, WorkerCallOperation):
+        if type(operation) is ExtensionRoutineOperation:
             execution = operation.effective_settings(execution)
         object.__setattr__(
             self,
@@ -295,9 +295,9 @@ def recorded_operation(
     operation: ToolProvenanceOperation, settings: ExecutionSettings
 ) -> tuple[ToolProvenanceOperation, ExecutionSettings]:
     """Resolve worker defaults once, including calls inside a tool selection."""
-    from erlab._provenance._calls import WorkerCallOperation
+    from erlab._provenance._operations import ExtensionRoutineOperation
 
-    if isinstance(operation, WorkerCallOperation):
+    if type(operation) is ExtensionRoutineOperation:
         settings = operation.effective_settings(settings)
         options = settings.as_dict()
         if operation.execution_options != options:
@@ -309,16 +309,33 @@ def operation_call(
     operation: ToolProvenanceOperation, settings: ExecutionSettings
 ) -> tuple[ToolProvenanceOperation, ExecutionSettings]:
     """Return the operation and the options needed by its local call."""
-    from erlab._provenance._calls import WorkerCallOperation
-    from erlab._provenance._operations import ChunkOperation, DenoiseOperation
+    from erlab._provenance._operations import (
+        ChunkOperation,
+        DenoiseOperation,
+        ExtensionRoutineOperation,
+        IselOperation,
+        QSelOperation,
+        SelectCoordOperation,
+        SelOperation,
+    )
 
-    if isinstance(operation, WorkerCallOperation):
+    if type(operation) is ExtensionRoutineOperation:
         # Resolve the catalog here. Only the approved snapshot enters the worker.
         operation, _ = recorded_operation(operation, settings)
         return operation, ExecutionSettings()
-    if isinstance(operation, ChunkOperation | DenoiseOperation):
-        # Both specify their own dimensions and metadata. In particular,
-        # changing xarray options must not transfer a scan to choose chunks.
+    # Point selection and slicing do not need calculation settings. Keep
+    # them local even if the recorded options differ from the caller's.
+    # A nonzero qsel width also averages the points in each interval.
+    if type(operation) in (
+        ChunkOperation,
+        DenoiseOperation,
+        IselOperation,
+        SelOperation,
+        SelectCoordOperation,
+    ) or (
+        type(operation) is QSelOperation
+        and not any(str(key).endswith("_width") for key in operation.kwargs)
+    ):
         return operation, ExecutionSettings()
     return operation, settings
 
@@ -331,17 +348,24 @@ def apply_operation(
     inputs: Mapping[str, xr.DataArray] | None = None,
     authorization: object | None = None,
     parent_data: xr.DataArray | None = None,
+    extension_executor: Callable[[ToolProvenanceOperation, xr.DataArray], xr.DataArray]
+    | None = None,
 ) -> xr.DataArray:
     """Use one execution policy for an operation in a graph, editor or replay."""
     from erlab._provenance._operations import (
+        ArithmeticOperation,
         ClipOperation,
-        CoarsenOperation,
+        ExtensionRoutineOperation,
         NormalizeOperation,
-        ReductionOperation,
+        UfuncOperation,
     )
-    from erlab._provenance._operations._analysis import _ArrayOperator
 
-    call, local = operation_call(operation, settings)
+    call, local = operation_call(
+        operation, settings if settings.options else ExecutionSettings.capture()
+    )
+    if type(call) is ExtensionRoutineOperation and extension_executor is not None:
+        return extension_executor(call, data)
+
     # Another thread can change and restore the options between checks.
     # Keep only operations that bind their settings explicitly in this process.
     run = (
@@ -353,18 +377,14 @@ def apply_operation(
         return run(call.apply_with_inputs, data, inputs, authorization=authorization)
 
     keep = local.keep_attrs
-    if isinstance(call, ClipOperation | ReductionOperation):
+    if type(call) is ClipOperation:
         if call.keep_attrs is not None or keep is not None:
             if call.keep_attrs is None:
                 call = call.model_copy(update={"keep_attrs": keep})
             return local.run_local(call.apply, data)
-    elif isinstance(call, CoarsenOperation):
-        if keep is not None:
-            return local.run_local(
-                call.invocation().evaluate, {"data": data}, keep_attrs=keep
-            )
-    elif isinstance(call, NormalizeOperation) or (
-        isinstance(call, _ArrayOperator) and call.scalar_dtype is None
+    elif (type(call) is NormalizeOperation and call.mode in {"min", "minmax"}) or (
+        (type(call) is ArithmeticOperation or type(call) is UfuncOperation)
+        and call.scalar_dtype is None
     ):
         # Python scalars and unary operators preserve the grid. NumPy scalars
         # are array operands and can depend on arithmetic_broadcast.

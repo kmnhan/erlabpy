@@ -984,6 +984,33 @@ def correct_with_edge(
     return corrected
 
 
+def _prepare_edge(
+    gold: xr.DataArray,
+    along: str,
+    bin_size: tuple[int, int],
+    temp: float | None,
+    use_step_edge: bool,
+) -> tuple[xr.DataArray, float]:
+    """Read the original temperature and bin the signal before fitting."""
+    if temp is None:
+        temp = gold.qinfo.get_value("sample_temp")
+        if temp is None:
+            if use_step_edge:
+                temp = 10.0
+            else:
+                raise ValueError(
+                    "Temperature not found in data attributes, please provide manually"
+                )
+
+    if any(b != 1 for b in bin_size):
+        gold_binned = gold.coarsen(
+            {along: bin_size[0], "eV": bin_size[1]}, boundary="trim"
+        )
+        gold = gold_binned.mean()  # type: ignore[attr-defined]
+
+    return gold, temp
+
+
 def edge(
     gold: xr.DataArray,
     *,
@@ -1087,22 +1114,7 @@ def edge(
     """
     use_step_edge = _parse_deprecated_fast(use_step_edge, kwargs)
 
-    if temp is None:
-        temp = gold.qinfo.get_value("sample_temp")
-        if temp is None:
-            if use_step_edge:
-                temp = 10.0
-            else:
-                raise ValueError(
-                    "Temperature not found in data attributes, please provide manually"
-                )
-
-    if any(b != 1 for b in bin_size):
-        gold_binned = gold.coarsen(
-            {along: bin_size[0], "eV": bin_size[1]}, boundary="trim"
-        )
-        gold = gold_binned.mean()  # type: ignore[attr-defined]
-
+    gold, temp = _prepare_edge(gold, along, bin_size, temp, use_step_edge)
     gold_sel = gold.sel(
         {
             along: _range_slice_for_coord(gold[along], angle_range),

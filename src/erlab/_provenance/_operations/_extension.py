@@ -7,9 +7,10 @@ import typing
 import pydantic
 
 import erlab
-from erlab._provenance._calls import Call, InputRef, WorkerCallOperation
+from erlab._provenance._calls import Call, CallOperation, InputRef
 from erlab._provenance._code import _provenance_value_code
 from erlab._provenance._model import DerivationEntry
+from erlab._provenance._settings import ExecutionSettings
 from erlab.extensions._models import (
     _require_finite_parameter_values,
     _script_name_key,
@@ -17,8 +18,13 @@ from erlab.extensions._models import (
 )
 
 
-class ExtensionRoutineOperation(WorkerCallOperation):
+class ExtensionRoutineOperation(CallOperation):
     """Apply a user extension routine from an identified source snapshot."""
+
+    # Older records used the options in effect at replay time.
+    execution_options: dict[str, bool | str] | None = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     op: typing.Literal["extension_routine"] = "extension_routine"
     script_name: str
@@ -26,6 +32,22 @@ class ExtensionRoutineOperation(WorkerCallOperation):
     routine_id: str
     routine_name: str
     parameters: dict[str, bool | int | float | str | None]
+
+    @pydantic.field_validator("execution_options")
+    @classmethod
+    def _valid_execution_options(
+        cls, options: dict[str, bool | str] | None
+    ) -> dict[str, bool | str] | None:
+        if options is None:
+            return None
+        return ExecutionSettings.from_options(options).as_dict()
+
+    def effective_settings(self, defaults: ExecutionSettings) -> ExecutionSettings:
+        if self.execution_options is None:
+            return defaults
+        return ExecutionSettings.from_options(
+            defaults.as_dict() | self.execution_options
+        )
 
     @pydantic.field_validator("script_name")
     @classmethod

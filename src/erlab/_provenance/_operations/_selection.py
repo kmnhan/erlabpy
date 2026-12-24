@@ -234,6 +234,7 @@ def _item_key(key) -> bool:
 class SetItemOperation(AssignmentOperation):
     """Assign a literal value or the array from another recorded calculation."""
 
+    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
 
     op: typing.Literal["set_item"] = "set_item"
@@ -337,7 +338,6 @@ class _SelectionOperation(CallOperation):
 
 
 class QSelOperation(_SelectionOperation):
-    option_independent = True
     op: typing.Literal["qsel"] = "qsel"
     method: typing.ClassVar[str] = "qsel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -351,7 +351,6 @@ class QSelOperation(_SelectionOperation):
 
 
 class IselOperation(_SelectionOperation):
-    option_independent = True
     op: typing.Literal["isel"] = "isel"
     method: typing.ClassVar[str] = "isel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -365,7 +364,6 @@ class IselOperation(_SelectionOperation):
 
 
 class SelOperation(_SelectionOperation):
-    option_independent = True
     op: typing.Literal["sel"] = "sel"
     method: typing.ClassVar[str] = "sel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -499,7 +497,6 @@ class SortByOperation(CallOperation):
 
 
 class SelectCoordOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["select_coord"] = "select_coord"
     history_output_name: typing.ClassVar[str] = "coordinate"
     coord_name: ProvenanceHashable

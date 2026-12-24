@@ -1497,9 +1497,7 @@ def test_tool_provenance_migrates_legacy_parent_data_script_context() -> None:
     )
 
 
-def test_tool_provenance_migrates_legacy_top_level_operation_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_tool_provenance_migrates_legacy_top_level_operation_context() -> None:
     payload = {
         "schema_version": 2,
         "kind": "script",
@@ -1508,21 +1506,6 @@ def test_tool_provenance_migrates_legacy_top_level_operation_context(
         "active_name": "derived",
         "operations": [{"op": "average", "dims": ["x"]}],
     }
-    seen_contexts: list[tuple[xr.DataArray, xr.DataArray]] = []
-    original_apply = QSelAggregationOperation.apply
-
-    def apply_schema_v2(
-        self: QSelAggregationOperation,
-        data: xr.DataArray,
-        *,
-        parent_data: xr.DataArray,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        seen_contexts.append((data, parent_data))
-        return original_apply(self, data)
-
-    monkeypatch.setattr(QSelAggregationOperation, "apply", apply_schema_v2)
-
     spec = parse_tool_provenance_spec(payload)
 
     assert spec is not None
@@ -1533,9 +1516,6 @@ def test_tool_provenance_migrates_legacy_top_level_operation_context(
             replay_script_provenance(spec, {"data": data}),
             data.mean("x"),
         )
-    assert len(seen_contexts) == 1
-    xr.testing.assert_identical(seen_contexts[0][0], data)
-    xr.testing.assert_identical(seen_contexts[0][1], data)
 
 
 def test_tool_provenance_replays_external_schema_v2_operation_contract() -> None:

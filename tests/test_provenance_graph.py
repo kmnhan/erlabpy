@@ -14,6 +14,7 @@ from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Reci
 from erlab._provenance._calculation import Calculation, CalculationResult
 from erlab._provenance._calls import Call, CallOperation
 from erlab._provenance._graph import Installation
+from erlab._provenance._operations import SqueezeOperation
 from erlab._provenance._records import ToolInput
 
 
@@ -872,29 +873,113 @@ def test_multi_output_calculations_use_recorded_options(gold, monkeypatch):
                 xr.testing.assert_identical(actual.report, expected.report)
 
 
-class NewMean(CallOperation):
+class NewMean(SqueezeOperation):
+    # A subclass that adds numerical work must not inherit the parent's local policy.
     def invocation(self):
         return Call.method("mean", args=("x",))
+
+
+@pytest.mark.parametrize("method", ["mean", "coarsen", "qsel", "window", "normalize"])
+def test_recorded_reductions_keep_the_numerical_backend(graph, monkeypatch, method):
+    from erlab._provenance._operations import (
+        CoarsenOperation,
+        NormalizeOperation,
+        QSelAggregationOperation,
+        QSelOperation,
+        ReductionOperation,
+    )
+
+    # Backends can add floating-point values in a different order.
+    values = np.ones((4, 65), dtype=np.float32)
+    values[:, :2] = (1e8, -1e8)
+    scan = xr.DataArray(values, coords={"x": np.arange(4), "eV": np.arange(65)})
+    operation = {
+        "mean": ReductionOperation(method="mean", dim="eV"),
+        "coarsen": CoarsenOperation(
+            dim={"eV": 65},
+            boundary="trim",
+            side="left",
+            coord_func="mean",
+            reducer="mean",
+        ),
+        "qsel": QSelAggregationOperation(dims=("eV",)),
+        "window": QSelOperation(kwargs={"eV": 32.0, "eV_width": 64.0}),
+        "normalize": NormalizeOperation(dims=("eV",), mode="area"),
+    }[method]
+
+    def overlap(function):
+        def run(*args, **kwargs):
+            with xr.set_options(use_numbagg=True, use_bottleneck=True):
+                return function(*args, **kwargs)
+
+        return run
+
+    graph.add_source("scan", scan)
+    with xr.set_options(keep_attrs=True, use_numbagg=False, use_bottleneck=False):
+        expected = operation.apply(scan)
+        for name in ("reduce", "coarsen"):
+            monkeypatch.setattr(xr.Variable, name, overlap(getattr(xr.Variable, name)))
+        key = graph.derive("output", Recipe.bind(operation, Follow("scan")))
+    xr.testing.assert_identical(graph.data(key), expected)
+
+
+def test_shift_grid_uses_the_recorded_mean_of_the_offsets(graph, monkeypatch):
+    from erlab._provenance._operations import ShiftFromInputOperation
+
+    # A rounding difference at half a pixel can change the integer grid offset.
+    scan = xr.DataArray(
+        np.arange(192.0).reshape(16, 12),
+        coords={"x": np.arange(16), "eV": np.arange(12.0)},
+    )
+    offsets = np.random.default_rng(18).uniform(-1.9, 1.9, 16)
+    offsets += 0.5 - offsets.mean()
+    shifts = xr.DataArray(offsets, coords={"x": scan.x})
+    graph.add_source("scan", scan)
+    graph.add_source("offsets", shifts)
+    op = ShiftFromInputOperation(along="eV", shift_coords=True)
+    reduce = xr.Variable.reduce
+
+    def overlap(*args, **kwargs):
+        with xr.set_options(use_numbagg=True):
+            return reduce(*args, **kwargs)
+
+    with xr.set_options(use_numbagg=False):
+        expected = op.apply_with_inputs(scan, {"shift": shifts})
+        monkeypatch.setattr(xr.Variable, "reduce", overlap)
+        recipe = Recipe.bind(op, Follow("scan"), shift=Follow("offsets"))
+        key = graph.derive("aligned", recipe)
+    xr.testing.assert_identical(graph.data(key), expected)
 
 
 def test_live_selection_transfers_only_the_selected_operand():
     import threading
 
     from erlab._provenance._model import apply_live_operations
-    from erlab._provenance._operations import SelectCoordOperation
+    from erlab._provenance._operations import QSelOperation, SelectCoordOperation
+    from erlab._provenance._settings import ExecutionSettings
 
     # The signal owns a resource that cannot be sent to another process.
     scan = xr.DataArray(
-        [3.0, 4.0], coords={"x": [1.0, 2.0]}, attrs={"lock": threading.Lock()}
+        [[3.0, 4.0], [5.0, 6.0]],
+        coords={"y": [1.0, 2.0], "x": [1.0, 2.0]},
+        attrs={"lock": threading.Lock()},
     )
-    result = apply_live_operations(
-        scan,
-        (SelectCoordOperation(coord_name="x"), NewMean()),
-        sort_coords=False,
-        extension_executor=None,
-        authorization=None,
-    )
-    xr.testing.assert_identical(result, scan.x.mean())
+    with xr.set_options(use_numbagg=False):
+        saved = ExecutionSettings.capture()
+    with xr.set_options(use_numbagg=True):
+        result = apply_live_operations(
+            scan,
+            (
+                QSelOperation(kwargs={"y": 1.0}),
+                SelectCoordOperation(coord_name="x"),
+                NewMean(),
+            ),
+            sort_coords=False,
+            extension_executor=None,
+            authorization=None,
+            execution=saved,
+        )
+    xr.testing.assert_identical(result, scan.qsel(y=1.0).x.mean())
 
 
 @pytest.mark.parametrize(
