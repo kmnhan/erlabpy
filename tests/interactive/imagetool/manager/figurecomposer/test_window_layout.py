@@ -9979,14 +9979,20 @@ def test_figure_composer_editor_widget_rebuilds_are_deferred(
     )
     assert dimension_combo is not None
     rebuild_calls.clear()
-    tool.operation_editor.eventFilter(
-        dimension_combo,
-        QtCore.QEvent(QtCore.QEvent.Type.MouseButtonPress),
-    )
+    # Updating the recipe can process events past the interaction timeout.
+    # Release the guard only after the queued rebuild has tried to run.
+    with mock.patch.object(erlab.interactive.utils, "single_shot") as timer:
+        tool.operation_editor.eventFilter(
+            dimension_combo,
+            QtCore.QEvent(QtCore.QEvent.Type.MouseButtonPress),
+        )
+    timer.assert_called_once_with(tool.operation_editor, mock.ANY, mock.ANY)
+    end_interaction = timer.call_args.args[2]
     assert tool.operation_editor.rebuild_must_wait()
     tool.operation_editor.request_update_rebuild(slice_values=(0.0, 1.0))
 
     check_rebuild_waits()
+    end_interaction()
     qtbot.waitUntil(lambda: rebuild_calls == [None], timeout=1000)
     assert tool._operation_editor_update_pending is False
 
