@@ -149,12 +149,7 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/imagetool/manager/test_warnings.py",
     ),
     "cov-qt-tools": (
-        "tests/interactive/test_angle_calculator.py",
-        "tests/interactive/test_angle_calculator_calculation.py",
-        "tests/interactive/test_angle_calculator_widgets.py",
         "tests/interactive/test_bzplot.py",
-        "tests/interactive/test_code_trust.py",
-        "tests/interactive/test_colors.py",
         "tests/interactive/test_dask.py",
         "tests/interactive/test_denoise.py",
         "tests/interactive/test_derivative.py",
@@ -166,6 +161,13 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/test_kspace.py",
         "tests/interactive/test_magic.py",
         "tests/interactive/test_mesh.py",
+    ),
+    "cov-qt-ux": (
+        "tests/interactive/test_angle_calculator.py",
+        "tests/interactive/test_angle_calculator_calculation.py",
+        "tests/interactive/test_angle_calculator_widgets.py",
+        "tests/interactive/test_code_trust.py",
+        "tests/interactive/test_colors.py",
         "tests/interactive/test_momentum_overlay_geometry.py",
         "tests/interactive/test_momentum_overlays.py",
         "tests/interactive/test_options.py",
@@ -181,14 +183,15 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
 # still uses loadgroup to keep Qt modules and HDF5 caches on one worker.
 _PARTS = {
     "cov-core-a": 5,
-    "cov-core-b": 2,
+    "cov-core-b": 3,
     "cov-qt-imagetool": 2,
     "cov-qt-manager-figurecomposer": 4,
     "cov-qt-manager-operations": 12,
     "cov-qt-manager-mainwindow": 4,
     "cov-qt-manager-workspace": 9,
     "cov-qt-manager-provenance-console": 6,
-    "cov-qt-tools": 5,
+    "cov-qt-tools": 4,
+    "cov-qt-ux": 2,
 }
 
 
