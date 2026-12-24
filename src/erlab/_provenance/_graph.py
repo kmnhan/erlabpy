@@ -36,6 +36,7 @@ from erlab._provenance._checkpoint import (
     editable_data,
     has_deferred_variables,
     protected_data,
+    readonly_data,
     same_input,
 )
 from erlab._provenance._model import failure_message, operation_context
@@ -283,6 +284,7 @@ class FilterPreview:
         return protected_data(self._data)
 
 
+@typing.final
 @dataclass(frozen=True, eq=False, slots=True)
 class CapturedInput:
     """Keep the exact revision read by a calculation, even after its window closes."""
@@ -360,6 +362,7 @@ def _conversion_group(
     return _ExpressionStep(operations[-1], (source,), execution)
 
 
+@typing.final
 @dataclass(frozen=True, eq=False, slots=True, init=False, weakref_slot=True)
 class CapturedCalculation:
     """An expression and the value computed from its exact input revisions."""
@@ -377,24 +380,40 @@ class CapturedCalculation:
     ) -> None:
         from erlab._provenance._operations import KspaceConvertOperation
 
-        history = tuple(
-            item._step if isinstance(item, CapturedCalculation) else item
-            for item in inputs
-        )
         slots = ("data", *operation.input_slots())
         if len(inputs) != len(slots):
             raise ValueError("Expected one operand per operation input")
+
+        # Match replay: repeated reads of one revision or intermediate
+        # expression refer to a single operand, even in different slots.
+        names: dict[_StoredRevision | _ExpressionStep, str] = {}
+        history: list[CapturedInput | _ExpressionStep] = []
+        values = {}
+        bindings = []
+        origin: _StoredRevision | _ExpressionStep
+        for slot, item in zip(slots, inputs, strict=True):
+            if type(item) is CapturedInput:
+                origin = item._visible.stored
+                history.append(item)
+            elif type(item) is CapturedCalculation:
+                origin = item._step
+                history.append(item._step)
+            else:
+                raise TypeError("Expected a captured input or calculation")
+            name = names.setdefault(origin, slot)
+            if name == slot:
+                values[slot] = item.data
+            bindings.append((slot, name))
         call = Application(
             copy.deepcopy(operation),
-            tuple((slot, slot) for slot in slots),
+            tuple(bindings),
             execution or ExecutionSettings.capture(),
         )
         if isinstance(operation, KspaceConvertOperation):
             (source,) = history
             step = _conversion_group(call.operation, source, call.execution)
         else:
-            step = _ExpressionStep(call.operation, history, call.execution)
-        values = {slot: item.data for slot, item in zip(slots, inputs, strict=True)}
+            step = _ExpressionStep(call.operation, tuple(history), call.execution)
         result = call.apply(values, routine_source=routine_source)
         object.__setattr__(self, "_step", step)
         object.__setattr__(self, "_data", protected_data(result))
@@ -3112,7 +3131,7 @@ class ProvenanceGraph:
                 raise KeyError(entry_id)
         else:
             self._check_new_entry(entry_id)
-        if not isinstance(calculation, CapturedCalculation):
+        if type(calculation) is not CapturedCalculation:
             raise TypeError("Expected an evaluated calculation")
 
         steps, resolved, historical = self._calculation_inputs(
@@ -5351,7 +5370,11 @@ class ProvenanceGraph:
             for uid, value in result.entries.items()
             if value.calculation is None
         }
-        views = {k: v for k, v in available.items() if k not in reviewed}
+        views = {
+            key: readonly_data(data)
+            for key, data in available.items()
+            if key not in reviewed
+        }
         if not views:
             return {}
         requested = tuple(
@@ -6215,7 +6238,10 @@ class ProvenanceGraph:
             elif isinstance(step, CheckpointStep):
                 uid = typing.cast("Follow", binding).entry_id
                 key = uuid.uuid4().hex
-                inputs = {source: result.values[source] for source in step.inputs}
+                inputs = {}
+                for source in step.inputs:
+                    revision, value = result.values[source]
+                    inputs[source] = revision, readonly_data(value)
                 data = protected_data(step.evaluate(key, inputs, result.files))
                 stored = _StoredRevision(
                     DataRevision(key, None, True), key, None, data, ()

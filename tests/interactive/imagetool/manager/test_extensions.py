@@ -7226,10 +7226,16 @@ def test_readonly_routine_input_preserves_lazy_array_backends() -> None:
 
     readonly = _readonly_array(source)
 
-    assert readonly.data is values
+    assert readonly.data.name == values.name
     assert isinstance(readonly.coords["aux"].data, da.Array)
     assert readonly.coords["aux"].data.name == coordinates.name
     xr.testing.assert_identical(readonly.compute(), source.compute())
+
+    # Dask implements assignment by replacing the array's task graph.
+    readonly.data[0] = 8.0
+    readonly.coords["aux"].data[0] = 12.0
+    np.testing.assert_array_equal(source.values, np.arange(3.0))
+    np.testing.assert_array_equal(source.coords["aux"].values, np.arange(3.0) + 10.0)
 
 
 def test_extension_log_fields_accept_generic_dimension_mappings() -> None:

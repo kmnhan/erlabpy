@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 import xarray as xr
 
-from erlab._provenance._checkpoint import editable_data
+from erlab._provenance._checkpoint import editable_data, readonly_data
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
@@ -310,10 +310,8 @@ def recorded_operation(
     return operation, settings
 
 
-def _local_settings(
-    operation: ToolProvenanceOperation, settings: ExecutionSettings
-) -> ExecutionSettings:
-    """Return the settings that the caller needs for this step."""
+def _direct_operation(operation: ToolProvenanceOperation) -> bool:
+    """Identify concrete calls that can read the input directly without options."""
     from erlab._provenance._operations import (
         ChunkOperation,
         DenoiseOperation,
@@ -324,24 +322,48 @@ def _local_settings(
         SelOperation,
     )
 
-    if type(operation) is ExtensionRoutineOperation:
-        # The routine installs its recorded options in its own interpreter.
-        return ExecutionSettings()
-    # Point selection and slicing do not need calculation settings. Keep
-    # them local even if the recorded options differ from the caller's.
-    # A nonzero qsel width also averages the points in each interval.
-    if type(operation) in (
+    # A registered routine installs its own settings in its interpreter.
+    # A point selection must not copy unrelated metadata from the whole
+    # scan. A nonzero qsel width also averages points in each interval.
+    return type(operation) in (
         ChunkOperation,
         DenoiseOperation,
+        ExtensionRoutineOperation,
         IselOperation,
         SelOperation,
         SelectCoordOperation,
     ) or (
         type(operation) is QSelOperation
         and not any(str(key).endswith("_width") for key in operation.kwargs)
-    ):
-        return ExecutionSettings()
-    return settings
+    )
+
+
+def _local_operands(
+    operation: ToolProvenanceOperation,
+    data: xr.DataArray,
+    inputs: Mapping[str, xr.DataArray] | None,
+) -> tuple[xr.DataArray, Mapping[str, xr.DataArray] | None]:
+    """Give a local call private metadata and one view per distinct operand."""
+    from erlab._provenance._calls import AssignmentOperation, CallOperation
+    from erlab._provenance._model import _SourceViewOperation
+
+    # External operations can write into an operand. Read-only calls
+    # can share numeric buffers with the graph.
+    isolate = (
+        readonly_data
+        if isinstance(
+            operation, CallOperation | AssignmentOperation | _SourceViewOperation
+        )
+        else editable_data
+    )
+    if not inputs:
+        return isolate(data), None
+
+    private = {id(data): isolate(data)}
+    for item in inputs.values():
+        if id(item) not in private:
+            private[id(item)] = isolate(item)
+    return private[id(data)], {key: private[id(item)] for key, item in inputs.items()}
 
 
 def apply_operation(
@@ -386,24 +408,28 @@ def apply_operation(
             )
         raise RuntimeError("The routine source suppressed an execution error")
 
-    local = _local_settings(call, settings)
+    if _direct_operation(call):
+        return call.apply(data)
 
     # Another thread can change and restore the options between checks.
     # Keep only operations that bind their settings explicitly in this process.
-    run = (
-        local.run_local
-        if not local.options or type(call).option_independent
-        else local.run_isolated
-    )
+    if type(call).option_independent:
+        # Frozen operations can contain mutable indexers and options.
+        # A worker already receives its own copy through serialization.
+        call = copy.deepcopy(call)
+        data, inputs = _local_operands(call, data, inputs)
+        run = settings.run_local
+    else:
+        run = settings.run_isolated
     if inputs:
         return run(call.apply_with_inputs, data, inputs, authorization=authorization)
 
-    keep = local.keep_attrs
+    keep = settings.keep_attrs
     if type(call) is ClipOperation:
         if call.keep_attrs is not None or keep is not None:
             if call.keep_attrs is None:
                 call = call.model_copy(update={"keep_attrs": keep})
-            return local.run_local(call.apply, data)
+            return settings.run_local(call.apply, data)
     elif (type(call) is NormalizeOperation and call.mode in {"min", "minmax"}) or (
         (type(call) is ArithmeticOperation or type(call) is UfuncOperation)
         and call.scalar_dtype is None
@@ -411,7 +437,7 @@ def apply_operation(
         # Python scalars and unary operators preserve the grid. NumPy scalars
         # are array operands and can depend on arithmetic_broadcast.
         if keep is True:
-            result = local.run_local(call.apply, data)
+            result = settings.run_local(call.apply, data)
             result.attrs = data.attrs
             for name, coord in data.coords.variables.items():
                 if coord.attrs:
@@ -431,8 +457,8 @@ def apply_operation(
     # Dropping attributes can affect coordinates, depending on the operator
     # and xarray release. Let xarray decide when there is metadata to lose.
     if data.attrs or any(coord.attrs for coord in data.coords.variables.values()):
-        return local.run_isolated(call.apply, data)
-    return local.run_local(call.apply, data)
+        return settings.run_isolated(call.apply, data)
+    return settings.run_local(call.apply, data)
 
 
 @dataclass(frozen=True)
@@ -490,7 +516,9 @@ class Application:
     @property
     def local_execution(self) -> ExecutionSettings:
         """Settings for the call itself. Worker calls carry their own options."""
-        return _local_settings(self.operation, self.execution)
+        return (
+            ExecutionSettings() if _direct_operation(self.operation) else self.execution
+        )
 
     def apply(
         self,
@@ -498,27 +526,15 @@ class Application:
         *,
         routine_source: RoutineSource | None = None,
     ) -> xr.DataArray:
-        from erlab._provenance._calls import AssignmentOperation, CallOperation
-        from erlab._provenance._model import _SourceViewOperation, operation_context
+        from erlab._provenance._model import operation_context
 
         (_, primary), *others = self.inputs
         with operation_context(self.operation):
-            # External operations can write into an operand. Repeated uses
-            # of one revision must share the same isolated copy.
-            operands = values
-            if not isinstance(
-                self.operation,
-                CallOperation | AssignmentOperation | _SourceViewOperation,
-            ):
-                operands = {
-                    node: editable_data(values[node])
-                    for node in dict.fromkeys(node for _, node in self.inputs)
-                }
             result = apply_operation(
                 self.operation,
-                operands[primary],
+                values[primary],
                 self.execution,
-                inputs={slot: operands[node] for slot, node in others},
+                inputs={slot: values[node] for slot, node in others},
                 routine_source=routine_source,
             )
             if not isinstance(result, xr.DataArray):

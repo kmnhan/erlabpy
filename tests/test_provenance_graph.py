@@ -69,6 +69,22 @@ def test_publication_cannot_pair_an_expression_with_unrelated_values(graph):
     xr.testing.assert_identical(graph.data(graph.refresh("result")), expected)
 
 
+def test_substituted_display_data_cannot_become_a_graph_result(graph):
+    class WithOffset(CapturedCalculation):
+        @property
+        def data(self):
+            return super().data + 1000
+
+    original = graph.add_source("scan", xr.DataArray(5))
+    altered = WithOffset(Scale(1), (graph.capture("scan"),))
+    with pytest.raises(TypeError):
+        graph.publish_calculation("scan", altered, replace_existing=True)
+    with pytest.raises(TypeError):
+        CapturedCalculation(Scale(2), (altered,))
+    assert graph.current_revision("scan") == original
+    assert graph.data(original).item() == 5
+
+
 def test_shared_expression_releases_intermediate_values(graph):
     import weakref
 
@@ -588,6 +604,124 @@ def test_invalid_ids_and_slots_are_rejected_before_publication(graph) -> None:
         Recipe(Add(), (("other", Pin(a)), ("data", Follow("A"))))
     with pytest.raises(KeyError, match="C"):
         graph.entry("C")
+
+
+def test_checkpoint_callback_cannot_mutate_a_stored_operand(graph, monkeypatch):
+    from erlab._provenance._graph import CheckpointStep
+
+    scan = Follow("scan")
+
+    def reject(key, inputs, files):
+        inputs[scan][1].attrs["notes"].append("edited")
+        raise ValueError("Rejected checkpoint")
+
+    source = graph.add_source("scan", xr.DataArray(1, attrs={"notes": []}))
+    previous = graph.add_source("external", xr.DataArray(2))
+    monkeypatch.setattr(
+        graph, "_plan_checkpoint", lambda *_: CheckpointStep((scan,), reject)
+    )
+    graph.set_checkpoint_stale("external", stale=True)
+    with pytest.raises(ValueError, match="Rejected checkpoint"):
+        graph.refresh("external")
+    assert graph.current_revision("external") == previous
+    assert graph.data(source).attrs["notes"] == []
+
+
+@pytest.mark.parametrize("route", ["derive", "editor", "filter", "selection", "parent"])
+def test_failed_call_cannot_change_the_input_metadata(graph, route):
+    from erlab._provenance._calls import InputRef
+    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._model import apply_live_operations
+
+    def edit(data):
+        data.attrs["labels"].append("edited")
+        data.x.attrs["units"] = "edited"
+        data.x.encoding["meta"].clear()
+        raise ValueError("Rejected selection")
+
+    class Edit(CallOperation):
+        option_independent = True
+
+        def invocation(self):
+            return Call.function(edit, args=(InputRef("data"),))
+
+    class ParentEdit(Edit):
+        option_independent = True
+
+        def apply(self, data, *, parent_data):
+            return edit(parent_data)
+
+    data = xr.DataArray([3.0, 4.0], coords={"x": [0, 1]}, attrs={"labels": ["scan"]})
+    data.x.attrs["units"] = "eV"
+    data.x.encoding["meta"] = [1]
+    source = graph.add_source("scan", data)
+    op = ParentEdit() if route == "parent" else Edit()
+
+    def run():
+        if route == "derive":
+            graph.derive("out", Recipe.bind(op, Follow("scan")))
+        elif route == "editor":
+            graph.register_tool(
+                "out",
+                (ToolInput("data", Follow("scan"), source, primary=True),),
+                {},
+                op,
+            )
+        elif route == "filter":
+            graph.preview_filter("scan", DisplayFilter(op, data.dims))
+        else:
+            apply_live_operations(
+                data, (op,), sort_coords=False, routine_source=None, authorization=None
+            )
+
+    with pytest.raises(ValueError, match="Rejected selection"):
+        run()
+    assert graph.entry_ids == ("scan",)
+    assert graph.current_revision("scan") == source
+    for original in (graph.data(source), data):
+        assert original.attrs["labels"] == ["scan"]
+        assert original.x.attrs["units"] == "eV"
+        assert original.x.encoding["meta"] == [1]
+
+
+@pytest.mark.parametrize("route", ["derive", "expression", "editor"])
+def test_running_a_call_cannot_consume_its_recorded_arguments(graph, route):
+    from erlab._provenance._operations import IselOperation
+
+    class Select(IselOperation):
+        option_independent = True
+
+        def invocation(self):
+            return Call.method("isel", kwargs={"x": self.kwargs.pop("x", [0])})
+
+    data = xr.DataArray([1, 2, 3], dims="x")
+    source = graph.add_source("scan", data)
+    operation = Select(kwargs={"x": [2, 1]})
+    if route == "derive":
+        key = graph.derive("out", Recipe.bind(operation, Follow("scan")))
+    elif route == "expression":
+        result = CapturedCalculation(operation, (graph.capture("scan"),))
+        key = graph.publish_calculation("out", result)
+    else:
+        graph.register_tool(
+            "out",
+            (ToolInput("data", Follow("scan"), source, primary=True),),
+            {},
+            operation,
+        )
+        key = graph.current_revision("out")
+    expected = data.isel(x=[2, 1])
+    xr.testing.assert_identical(graph.data(key), expected)
+    call = graph.revision(key).producer
+    xr.testing.assert_identical(call.apply({source: data}), expected)
+    assert call.operation.kwargs == {"x": [2, 1]}
+
+    graph.adopt_checkpoint("scan", "short", data[:1])
+    with pytest.raises(IndexError):
+        graph.refresh("out")
+    assert graph.current_revision("out") == key
+    graph.adopt_checkpoint("scan", "new", data + 10)
+    xr.testing.assert_identical(graph.data(graph.refresh("out")), expected + 10)
 
 
 def test_checkpoints_and_nested_operation_settings_are_owned(graph) -> None:
@@ -5367,8 +5501,8 @@ def test_snapshots_own_mutable_members_of_pandas_coordinates(graph, layout):
         assert saved.coords.keys() == incoming.coords.keys()
 
 
-@pytest.mark.parametrize("replace_source", [False, True])
-def test_mutating_repeated_operand_preserves_source_and_sibling(graph, replace_source):
+@pytest.mark.parametrize("route", ["derive", "replace", "expression"])
+def test_mutating_repeated_operand_preserves_source_and_sibling(graph, route):
     from dataclasses import field
 
     from erlab._provenance._operations import IselOperation
@@ -5404,8 +5538,18 @@ def test_mutating_repeated_operand_preserves_source_and_sibling(graph, replace_s
     sibling = graph.derive(
         "B", Recipe.bind(IselOperation(kwargs={"x": slice(None)}), Follow("A"))
     )
-    recipe = Recipe.bind(EditNotes(), Follow("A"), other=Follow("A"))
-    result = graph.replace("A", recipe) if replace_source else graph.derive("C", recipe)
+    if route == "expression":
+        calculation = CapturedCalculation(
+            EditNotes(), (graph.capture("A"), graph.capture("A"))
+        )
+        result = graph.publish_calculation("C", calculation)
+    else:
+        recipe = Recipe.bind(EditNotes(), Follow("A"), other=Follow("A"))
+        result = (
+            graph.replace("A", recipe)
+            if route == "replace"
+            else graph.derive("C", recipe)
+        )
     assert graph.revision(result).producer.inputs == (
         ("data", source),
         ("other", source),
@@ -8265,6 +8409,9 @@ def test_reload_publishes_only_the_chosen_branch(file_graph, destination):
         xr.testing.assert_identical(updates["file"], xr.DataArray([10, 20]))
         xr.testing.assert_identical(updates["doubled"], xr.DataArray([20, 40]))
         xr.testing.assert_identical(updates["original"], xr.DataArray([21, 41]))
+        # The host can change a preview while choosing where to open it.
+        updates["original"].data = np.array([-1, -1])
+        updates["original"].attrs["preview"] = True
         assert graph.source_revision("file") == file
         assert graph.source_revision("doubled") == doubled
         assert graph.source_revision("original") == original

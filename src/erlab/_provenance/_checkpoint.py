@@ -327,7 +327,9 @@ def _immutable_values(
     return result
 
 
-def _protected_variable(variable: xr.Variable, memo: _BufferMemo | None) -> xr.Variable:
+def _protected_variable(
+    variable: xr.Variable, numeric: Callable[[np.ndarray], np.ndarray]
+) -> xr.Variable:
     if not variable._in_memory:
         # A Dask Array supports assignment by replacing its graph. Give the caller
         # its own collection object. Keep unchunked backend variables deferred.
@@ -335,11 +337,13 @@ def _protected_variable(variable: xr.Variable, memo: _BufferMemo | None) -> xr.V
     else:
         values = variable.data
         if isinstance(values, np.ndarray) and not values.dtype.hasobject:
-            result = variable.copy(deep=False, data=_immutable_values(values, memo))
+            result = variable.copy(deep=False, data=numeric(values))
         else:
             result = variable.copy(deep=True)
-    result.attrs = copy.deepcopy(variable.attrs)
-    result.encoding = copy.deepcopy(variable.encoding)
+    if variable.attrs:
+        result.attrs = copy.deepcopy(variable.attrs)
+    if variable.encoding:
+        result.encoding = copy.deepcopy(variable.encoding)
     return result
 
 
@@ -347,10 +351,30 @@ def protected_data(
     data: xr.DataArray, *, memo: _BufferMemo | None = None
 ) -> xr.DataArray:
     """Isolate xarray metadata and indexes and share immutable eager buffers."""
+    return _private_array(data, lambda values: _immutable_values(values, memo))
+
+
+def readonly_data(data: xr.DataArray) -> xr.DataArray:
+    """Borrow numeric buffers for a call without giving it the caller's metadata."""
+
+    def borrow(values: np.ndarray) -> np.ndarray:
+        view = values.view()
+        view.flags.writeable = False
+        return view
+
+    return _private_array(data, borrow)
+
+
+def _private_array(
+    data: xr.DataArray, numeric: Callable[[np.ndarray], np.ndarray]
+) -> xr.DataArray:
+    variable = _protected_variable(data.variable, numeric)
+    if not data.coords and variable.dtype.kind not in {"O", "V"}:
+        return data._replace(variable, coords={}, indexes={})
     coords = dict(data.coords.variables)
     indexes = dict(data.xindexes)
     for key in coords.keys() - indexes.keys():
-        coords[key] = _protected_variable(coords[key], memo)
+        coords[key] = _protected_variable(coords[key], numeric)
     for index, variables in data.xindexes.group_by_index():
         if (
             type(index) is PandasIndex
@@ -360,9 +384,7 @@ def protected_data(
         ):
             idx = index.index
             owned = index._replace(
-                pd.Index(
-                    _immutable_values(idx.to_numpy(), memo), name=idx.name, copy=False
-                )
+                pd.Index(numeric(idx.to_numpy()), name=idx.name, copy=False)
             )
         else:
             owned = index.copy(deep=True)
@@ -375,9 +397,7 @@ def protected_data(
             coords[key] = coord
             indexes[key] = owned
     return _own_index_data(
-        data._replace(
-            _protected_variable(data.variable, memo), coords, indexes=indexes
-        ),
+        data._replace(variable, coords, indexes=indexes),
         copy_object_chunks=True,
     )
 

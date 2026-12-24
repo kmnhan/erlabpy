@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import copy
 import functools
 import os
 import sys
@@ -260,33 +259,24 @@ def _resident_array(variable: xr.Variable) -> np.ndarray | None:
     return None
 
 
-def _readonly_variable(variable: xr.Variable) -> xr.Variable:
-    result = variable.to_base_variable().copy(deep=False)
-    if (values := _resident_array(variable)) is not None:
-        view = values.view()
-        view.flags.writeable = False
-        result.data = view
-    result.attrs = copy.deepcopy(variable.attrs)
-    result.encoding = copy.deepcopy(variable.encoding)
-    return result
-
-
 def _readonly_array(data: xr.DataArray) -> xr.DataArray:
-    """Protect NumPy inputs and metadata without reading lazy backends."""
-    coordinates = {
-        name: _readonly_variable(variable)
-        for name, variable in data.coords.variables.items()
-    }
-    result = xr.DataArray(
-        _readonly_variable(data.variable),
-        coords=xr.Coordinates(coordinates, indexes=_copied_xindexes(data)),
-        name=data.name,
+    """Expose private metadata and read-only buffers to a registered routine."""
+    from erlab._provenance._checkpoint import readonly_data
+
+    def readonly(variable: xr.Variable) -> xr.Variable:
+        # A MultiIndex can produce a new writable array on every access.
+        values = _resident_array(variable)
+        if values is None or not values.flags.writeable:
+            return variable
+        result = variable.to_base_variable().copy(deep=False, data=values.view())
+        result.data.flags.writeable = False
+        return result
+
+    owned = readonly_data(data)
+    return owned._replace(
+        readonly(owned.variable),
+        coords={name: readonly(var) for name, var in owned.coords.variables.items()},
     )
-    result.encoding = copy.deepcopy(data.encoding)
-    for variable in result.coords.variables.values():
-        if (values := _resident_array(variable)) is not None:
-            values.flags.writeable = False
-    return result
 
 
 def _detached_routine_output(

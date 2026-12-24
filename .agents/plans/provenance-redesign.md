@@ -5653,6 +5653,70 @@ routine that only the owning Manager can resolve. All 34 focused cases
 passed on each Qt binding. The headless test blocks imports of the
 Manager and Qt and runs the same graph calculations in a fresh process.
 
+#### Input and result types for captured calculations
+
+An editor cannot supply an altered subclass of a completed calculation.
+The same check was missing for captured expressions. A subclass that
+added 1,000 in its data property published 1,005 from an input of 5.
+Refresh returned 5. A second calculation could also consume the altered
+value. Reject substitute inputs before evaluation and substitute results
+before publication. Keep custom computation in the operation.
+
+#### Settings used during local execution
+
+A local operation can consume a nested argument while preparing a call.
+A probe removed the factor from its options and returned 15 from an
+input of 5. Refresh then used the default factor and returned 5. Both
+captured expressions and derived results lost the argument.
+
+1. Exercise a local call that consumes one indexer. Compare the first
+   result, the recorded call and Refresh for each route into the graph.
+   Make the call fail and check the previous revision.
+2. Keep the recorded operation separate from the instance that runs.
+   Use the shared dispatch function. Avoid copying the input array and
+   avoid extra transfers to a private interpreter.
+3. Check the cost of small local calls, sparse graph updates and saves.
+
+#### Local operands
+
+A failed local call changed nested attributes of the original signal
+and its coordinates through a derived result and a display preview.
+The graph already protected numeric storage, but the operation still
+received the stored array object. A new operation can also call a
+function that consumes metadata.
+
+1. Change the signal and coordinate metadata, then fail. Check the
+   source and the published revision after a derived result, editor
+   update, filter preview and live selection. Test repeated inputs.
+2. Give a read-only operation its own array and index metadata. Share
+   numeric storage during the call and keep deferred variables lazy.
+   Use a private writable operand for operations that edit their input.
+   Bind repeated reads of one revision to a single operand in the
+   initial expression as well as on Refresh.
+   Apply this policy in the common dispatcher and protect checkpoint
+   inputs passed to the host. The dialog that chooses where to open
+   reloaded results receives a separate view. Setting the preview to
+   another array cannot replace the result in either destination.
+3. Verify object arrays, partial reads and the cost of the common
+   selection and Refresh paths. Avoid another copy for a worker that
+   already receives isolated data.
+
+The common dispatcher now protects the settings, array metadata and
+indexes of local calls. Dask inputs keep their task keys and use
+separate array objects. A routine that assigns a value to one of those
+arrays cannot replace the caller’s tasks. The built-in point selectors
+still read their operand directly. A test places a lock in the metadata
+of a scan and checks that only the selected coordinate goes to the
+worker.
+
+On a 16 MiB scan, point selection took about 12 µs and cropping took
+about 13 µs. Both results shared the numeric storage. Making metadata
+private added about 10 µs to Rename and Assign Attributes. A branch
+with four calculations still visited five entries at 1,000 and 10,000
+entries. The median Refresh time was about 0.56 ms in the local check.
+All 58 focused cases passed on both Qt bindings. The failure tests check
+the accepted values and settings again after a retry.
+
 #### Cost of execution and saves
 
 Compare main at `1c6baf62e`, the PR before this work at `fa9717a4a` and

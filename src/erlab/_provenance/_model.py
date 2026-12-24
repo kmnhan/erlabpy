@@ -1340,7 +1340,9 @@ class ToolProvenanceOperation(pydantic.BaseModel):
         if "authorization" in parameters:
             kwargs["authorization"] = authorization
         if "parent_data" in parameters:
-            kwargs["parent_data"] = parent_data
+            from erlab._provenance._checkpoint import readonly_data
+
+            kwargs["parent_data"] = readonly_data(parent_data)
         return functools.partial(self.apply, **kwargs) if kwargs else self.apply
 
     def derivation_entry(self) -> DerivationEntry:
