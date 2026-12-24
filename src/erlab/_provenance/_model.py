@@ -75,6 +75,7 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import functools
 import importlib
 import inspect
 import json
@@ -1162,6 +1163,9 @@ class ToolProvenanceOperation(pydantic.BaseModel):
     matches, the console directs the user to work on a snapshot.
     """
 
+    # Native calls use a private interpreter by default. A structural edit
+    # can opt out if it does not read any ambient calculation options.
+    option_independent: typing.ClassVar[bool] = False
     live_applicable: typing.ClassVar[bool] = True
     batch_available: typing.ClassVar[bool] = False
     statement_mutates_input: typing.ClassVar[bool] = False
@@ -1313,33 +1317,25 @@ class ToolProvenanceOperation(pydantic.BaseModel):
         del data, inputs, authorization
         raise NotImplementedError
 
-    def _apply_schema_v2(
+    def _schema_v2_call(
         self,
-        data: xr.DataArray,
         *,
         parent_data: xr.DataArray,
         authorization: object | None = None,
-    ) -> xr.DataArray:
-        """Apply an operation deserialized from a schema-v2 parent-data context.
+    ) -> Callable[[xr.DataArray], xr.DataArray]:
+        """Bind only the arguments requested by a schema-v2 operation.
 
-        All current operations are unary and ignore the legacy context. Third-party
-        operation classes written against schema v2 may still implement
-        ``apply(data, *, parent_data)``. Keep that signature adaptation isolated here
-        so normal operation replay remains unary. Remove this method,
-        ``ReplayStep.legacy_context``, and the schema-v2 migration together when old
-        saved workspace support is retired.
+        Older third-party operations can require the entire parent. Resolve
+        that signature before dispatch so a unary operation on a selection
+        never sends the rest of the scan to a worker.
         """
         parameters = inspect.signature(self.apply).parameters
         kwargs: dict[str, typing.Any] = {}
         if "authorization" in parameters:
             kwargs["authorization"] = authorization
         if "parent_data" in parameters:
-            # Schema-v2 compatibility shim for operation classes defined outside
-            # ERLab. Do not broaden the current unary apply() contract.
-            legacy_apply = typing.cast("Callable[..., xr.DataArray]", self.apply)
             kwargs["parent_data"] = parent_data
-            return legacy_apply(data, **kwargs)
-        return self.apply(data, **kwargs)
+        return functools.partial(self.apply, **kwargs) if kwargs else self.apply
 
     def derivation_entry(self) -> DerivationEntry:
         """Return the user-visible derivation entry for this operation.
@@ -2512,6 +2508,7 @@ class ReplayStage(pydantic.BaseModel):
 
 
 class _SourceViewOperation(ToolProvenanceOperation):
+    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
     op: typing.Literal["source_view"] = "source_view"
     source_kind: _SourceKind
@@ -5097,23 +5094,24 @@ def apply_live_operations(
     execution: ExecutionSettings | None = None,
 ) -> xr.DataArray:
     """Evaluate live unary operations on a resolved input."""
-    from erlab._provenance._records import operation_call
+    from erlab._provenance._records import apply_operation, recorded_operation
 
     data = parent_data.copy(deep=False)
     if execution is None:
         execution = ExecutionSettings.capture()
     for step in operations:
-        operation, local = operation_call(step, execution)
-        with operation_context(operation):
+        with operation_context(step):
             if (
                 extension_executor is not None
-                and getattr(operation, "op", None) == "extension_routine"
+                and getattr(step, "op", None) == "extension_routine"
             ):
+                operation, _ = recorded_operation(step, execution)
                 data = extension_executor(operation, data)
             else:
-                data = local.run(
-                    operation._apply_schema_v2,
+                data = apply_operation(
+                    step,
                     data,
+                    execution,
                     parent_data=parent_data,
                     authorization=authorization,
                 )

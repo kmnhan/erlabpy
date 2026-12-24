@@ -93,13 +93,14 @@ class ExecutionSettings:
         arguments: dict[str, typing.Any] = dict(kwargs)
         return run_native(self, function, *args, **arguments)
 
-    def run(
+    def run_local(
         self, function: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
     ) -> _T:
-        """Run a native call without changing any other calculation's options.
+        """Run a call that binds its options or works directly on array buffers.
 
-        Native calls resolve xarray options when they build the array. Stored
-        Python can read options at any time and always runs in the worker.
+        Entry and exit checks can detect a lasting change. They cannot detect
+        a temporary change during evaluation. Use run_isolated for calls
+        that depend on ambient xarray options.
         """
         if not self.options:
             return function(*args, **kwargs)

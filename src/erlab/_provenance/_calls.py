@@ -590,6 +590,8 @@ class TupleOutputOperation(CallOperation):
 class AssignmentOperation(ToolProvenanceOperation):
     """A Python assignment with its own copy semantics."""
 
+    option_independent = True
+
     def assignment(self) -> SetAttribute | MetadataMethod | SetItem:
         raise NotImplementedError
 

@@ -5475,32 +5475,6 @@ def test_scalar_shift_records_the_displayed_input(
     _assert_transform_copy(manager, result, "shifted", expected, monkeypatch)
 
 
-def _transform_call_target(operation):
-    if isinstance(operation, ImageDerivativeOperation):
-        return getattr(erlab.analysis.image, operation.method)
-    if isinstance(operation, DenoiseOperation):
-        return erlab.analysis.image.ml.denoise
-    if isinstance(operation, RemoveMeshOperation):
-        return erlab.analysis.mesh.remove_mesh
-    if isinstance(operation, InterpolationOperation):
-        return erlab.analysis.interpolate.interp
-    if isinstance(operation, UniformInterpolationOperation):
-        return erlab.analysis.interpolate.interp_uniform
-    if isinstance(operation, QSelAggregationOperation):
-        return f"qsel.{operation.func}"
-    if isinstance(operation, LeadingEdgeOperation):
-        return erlab.analysis.interpolate.leading_edge
-    if isinstance(operation, SwapDimsOperation):
-        return erlab.analysis.transform.swap_to_coords
-    if isinstance(operation, RenameDimsCoordsOperation):
-        return "rename"
-    if isinstance(operation, AssignCoordsOperation):
-        return erlab.analysis.transform.replace_coord
-    if isinstance(operation, (AssignScalarCoordOperation, AssignCoord1DOperation)):
-        return erlab.analysis.transform.assign_coord
-    return getattr(erlab.analysis.transform, operation.op, operation.op)
-
-
 def _image_scan():
     return xr.DataArray(
         np.random.default_rng(7).uniform(1.0, 20.0, (11, 11)),
@@ -5824,7 +5798,7 @@ def test_transform_submits_displayed_input_once(
     output_name,
     calculate,
 ):
-    from erlab._provenance._calls import Call
+    from erlab._provenance import Application
 
     manager, source, second = interpolation_tools
     area = source.slicer_area
@@ -5931,17 +5905,14 @@ def test_transform_submits_displayed_input_once(
         dialog.launch_mode_combo.findData(placement)
     )
 
-    transforms = [_transform_call_target(op) for op in operations]
-    evaluate = Call.evaluate
+    apply = Application.apply
     calls = []
     inputs = []
 
-    def record_call(call, operands):
-        if call.target in transforms:
-            calls.append(call.target)
-        if call.target == transforms[0]:
-            inputs.append(operands["data"])
-        return evaluate(call, operands)
+    def record_call(application, operands, **kwargs):
+        inputs.append(operands[dict(application.inputs)["data"]])
+        calls.append(application.operation)
+        return apply(application, operands, **kwargs)
 
     edits = []
     replacements = Mock()
@@ -5950,10 +5921,10 @@ def test_transform_submits_displayed_input_once(
         xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
         node.slicer_area.sigDataEdited.connect(lambda uid=node.uid: edits.append(uid))
     with monkeypatch.context() as patch:
-        patch.setattr(Call, "evaluate", record_call)
+        patch.setattr(Application, "apply", record_call)
         dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
-    assert calls == transforms * len(targets)
+    assert calls == list(operations) * len(targets)
     assert replacements.call_count == (1 if placement == "replace" else 0)
     assert edits == (
         [node.uid for node, _ in targets] if placement == "replace" else []
@@ -5974,7 +5945,7 @@ def test_transform_submits_displayed_input_once(
             assert tuple(shown.coords) == tuple(copied.coords) == (*retained, *added)
 
     for index, ((node, displayed), evaluated) in enumerate(
-        zip(targets, inputs, strict=True), start=2
+        zip(targets, inputs[:: len(operations)], strict=True), start=2
     ):
         xr.testing.assert_identical(evaluated, displayed)
         if placement == "replace":

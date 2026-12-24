@@ -33,6 +33,7 @@ if typing.TYPE_CHECKING:
 
 
 class KspaceConfigurationOperation(CallOperation):
+    option_independent = True
     op: typing.Literal["kspace_configuration"] = "kspace_configuration"
     history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True

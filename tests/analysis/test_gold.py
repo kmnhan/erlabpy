@@ -1403,3 +1403,18 @@ def test_quick_fit(
     )
     plt.close()
     assert ds.modelfit_results.item().success
+
+
+def test_binned_edge_reads_temperature_from_original_scan(gold):
+    scan = gold.assign_attrs(sample_temp=100.0)
+    options = {
+        "angle_range": (-12.0, 12.0),
+        "eV_range": (-0.1, 0.1),
+        "bin_size": (2, 1),
+        "progress": False,
+    }
+    with xr.set_options(keep_attrs=False):
+        measured = edge(scan, **options)
+        explicit = edge(scan, temp=100.0, **options)
+    for actual, expected in zip(measured, explicit, strict=True):
+        xr.testing.assert_identical(actual, expected)

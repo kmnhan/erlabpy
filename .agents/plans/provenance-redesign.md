@@ -5531,6 +5531,40 @@ the collected cases and the time in CI. Keep Qt tests from each module
 on the same worker within a job. Collecting each group separately
 found all 714 cases exactly once. The other groups are unchanged.
 
+#### Execution of native calls
+
+A thread can change the xarray options and restore them before a native
+function returns. A wider check reproduced lost units in normalization
+and leading edge extraction. It also made division by a coordinate and
+symmetrization fail when they needed broadcasting.
+
+Test the default for a new operation, then use one call site for graph
+evaluation, live selection and replay, including a released parent
+argument. Run calculations that can depend on ambient options in a
+worker with the recorded settings. Keep structural operations and
+operations that take their options explicitly local. Verify attributes,
+coordinates, values, partial reads and the cost of an active filter.
+
+Include multi-output calculations and NumPy scalar operands. Check both
+outputs of MeshTool and the fitted Fermi edge. Keep fit progress and
+cancellation working. Measure the cold call as well as repeated calls.
+
+The graph, live selection and replay now call `apply_operation`. A new
+operation uses the worker by default. A local operation must bind the
+settings it needs or be independent of them. Resolve an old operation's
+arguments before dispatch. A live selection of a coordinate must not
+transfer an unrelated signal or its open resources to a worker.
+
+A thread that changed and restored the options during a call no longer
+affected any of the four cases above. Across four xarray versions,
+4,320 operator comparisons covered eager and lazy inputs. Another
+1,728 comparisons checked normalization against the earlier implementation,
+including nonadjacent axes, extreme counts and missing values. All matched
+in values, names, coordinates, attributes and chunks. The 48 comparisons
+of Fermi edge positions and uncertainties also matched. The maximum
+absolute and relative errors were both zero. Read the sample temperature
+before binning, so discarding metadata cannot erase a fit input.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

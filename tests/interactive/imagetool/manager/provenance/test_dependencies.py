@@ -5392,8 +5392,9 @@ def test_manager_meshtool_output_itools_use_distinct_output_ids(
 def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
     qtbot, manager_context, monkeypatch, tmp_path
 ):
-    import functools
+    from unittest.mock import patch
 
+    from erlab._provenance._calculation import Calculation
     from erlab._provenance._operations import RemoveMeshOperation
 
     x = np.arange(32)
@@ -5406,15 +5407,16 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
     )
     path = tmp_path / "mesh.h5"
     data.to_netcdf(path, engine="h5netcdf")
-    remove = erlab.analysis.mesh.remove_mesh
+    run = Calculation.run
     calls = []
 
-    @functools.wraps(remove)
-    def counted(*args, **kwargs):
-        calls.append(kwargs.get("method"))
-        return remove(*args, **kwargs)
+    def counted(work, *args, **kwargs):
+        op = work.operations[-1]
+        if isinstance(op, RemoveMeshOperation):
+            calls.append(op.method)
+        return run(work, *args, **kwargs)
 
-    monkeypatch.setattr(erlab.analysis.mesh, "remove_mesh", counted)
+    monkeypatch.setattr(Calculation, "run", counted)
     with manager_context() as manager:
         open_netcdf_scans(qtbot, manager, [path])
         parent = manager.get_imagetool(0)
@@ -5454,8 +5456,14 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
             code = copy_full_code_for_uid(monkeypatch, manager, uid)
             assert len(calls) == before
             namespace = {}
-            exec(code, namespace)  # noqa: S102
-            assert calls[before:] == [method]
+            with patch.object(
+                erlab.analysis.mesh,
+                "remove_mesh",
+                wraps=erlab.analysis.mesh.remove_mesh,
+            ) as remove:
+                exec(code, namespace)  # noqa: S102
+            remove.assert_called_once()
+            assert remove.call_args.kwargs["method"] == method
             xr.testing.assert_identical(namespace[name], expected)
             return result.producer.inputs
 
@@ -5467,7 +5475,7 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
         assert all(not a.identical(b) for a, b in zip(original, updated, strict=True))
         assert graph.is_stale(corrected)
         assert graph.is_stale(mesh)
-        assert calls == ["constant"] * 3 + ["gaussian"]
+        assert calls == ["constant", "gaussian"]
         tool.k_spin.setValue(0.8)
         workspace = tmp_path / "paired.itws"
         controller = manager._workspace_controller
@@ -5485,7 +5493,7 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
         xr.testing.assert_identical(restored._mesh, updated[1])
         standalone = tmp_path / "mesh-tool.h5"
         restored.to_file(standalone)
-        assert len(calls) == 4
+        assert calls == ["constant", "gaussian"]
         check(mesh, "mesh", original[1], "constant")
         graph.refresh(mesh)
         assert not graph.is_stale(mesh)
@@ -5494,14 +5502,14 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
         check(corrected, "corrected", original[0], "constant")
         graph.refresh(corrected)
         check(corrected, "corrected", updated[0], "gaussian")
-        assert len(calls) == 8
+        assert calls == ["constant", "gaussian"]
 
     exported = erlab.interactive.utils.ToolWindow.from_file(standalone)
     qtbot.addWidget(exported)
     xr.testing.assert_identical(exported.tool_data, expected_input)
     xr.testing.assert_identical(exported._corrected, updated[0])
     xr.testing.assert_identical(exported._mesh, updated[1])
-    assert len(calls) == 8
+    assert calls == ["constant", "gaussian"]
 
 
 def test_manager_selection_dialog_opens_child_at_cursor(

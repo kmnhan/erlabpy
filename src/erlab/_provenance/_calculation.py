@@ -85,12 +85,12 @@ class ResolutionFit(typing.NamedTuple):
         if data.ndim != 2 or set(data.dims) != {"eV", self.along}:
             raise ValueError(f"Resolution fitting requires {self.along!r} and 'eV'")
         settings = ExecutionSettings.from_options(self.options)
-        curve = settings.run(
+        curve = settings.run_local(
             data.sel({self.along: slice(*self.y_range)}).mean,
             [self.along],
             keep_attrs=True,
         )
-        ds = settings.run(
+        ds = settings.run_local(
             fit_resolution_curve,
             curve,
             self.fit_arguments(),
@@ -275,7 +275,7 @@ class Calculation:
         if isinstance(operation, RemoveMeshOperation):
             with operation_context(operation):
                 corrected, mesh, shift, original_fft, corrected_fft, _, mask = (
-                    self.execution.run(
+                    self.execution.run_isolated(
                         operation.invocation(full_output=True).evaluate, self.inputs
                     )
                 )
@@ -328,14 +328,14 @@ class Calculation:
                         edge["__goldtool_edge_stderr__"].values, coords=axis
                     )
                 else:
-                    centers, errors = self.execution.run(
+                    centers, errors = self.execution.run_local(
                         operation.fit_edge,
                         self.inputs["data"],
                         cancelled=cancelled,
                         parallel_obj=parallel_obj,
                         n_jobs=n_jobs if parallel_obj is None else None,
                     )
-                model = self.execution.run(operation.fit_model, centers, errors)
+                model = self.execution.run_local(operation.fit_model, centers, errors)
                 return CalculationResult(
                     erlab.analysis.gold.edge_model_data(model),
                     edge_report(centers[operation.along], centers, errors),

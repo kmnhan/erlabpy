@@ -6693,17 +6693,15 @@ def test_replay_graph_raises_typed_errors_for_unsupported_script() -> None:
 @pytest.mark.parametrize("mode", ["poly", "spl"])
 @pytest.mark.parametrize("correct", [True, False])
 def test_gold_operations_replay_and_code_fit_once_on_reference(
-    monkeypatch: pytest.MonkeyPatch, mode: typing.Literal["poly", "spl"], correct: bool
+    gold, mode: typing.Literal["poly", "spl"], correct: bool
 ) -> None:
-    angle = np.linspace(-2.0, 2.0, 11)
-    reference = xr.DataArray(
-        np.arange(220.0).reshape(11, 20),
-        dims=("beta", "eV"),
-        coords={"beta": angle, "eV": np.linspace(-0.2, 0.2, 20)},
-    )
+    from unittest.mock import patch
+
+    from erlab.interactive.imagetool._provenance import _execution
+
+    reference = gold.isel(alpha=slice(0, 12)).rename(alpha="beta")
+    reference = reference.assign_coords(beta=np.linspace(-2.0, 2.0, 12))
     target = reference.isel(beta=slice(1, -1, 2)) + 1.0
-    center = 0.01 * reference.beta**2 + 0.001
-    stderr = xr.full_like(center, 0.001)
     fit = GoldFitOperation(
         mode=mode,
         along="beta",
@@ -6715,16 +6713,7 @@ def test_gold_operations_replay_and_code_fit_once_on_reference(
         use_step_edge=True,
         scale_covar_edge=False,
     )
-    calls = []
-
-    def fit_edcs(data, **kwargs):
-        xr.testing.assert_identical(data, reference)
-        for key, value in fit.edge_kwargs().items():
-            assert kwargs[key] == value
-        calls.append(data)
-        return center, stderr
-
-    monkeypatch.setattr(erlab.analysis.gold, "edge", fit_edcs)
+    center, stderr = fit.fit_edge(reference, n_jobs=1)
     if mode == "poly":
         result = erlab.analysis.gold.poly_from_edge(
             center, weights=1 / stderr, along="beta", degree=2
@@ -6754,17 +6743,26 @@ def test_gold_operations_replay_and_code_fit_once_on_reference(
     assert not provenance_requires_code_trust(restored)
     inputs = {"reference": reference, "spectrum": target}
     graph = compile_replay_graph(restored, external_inputs=inputs)
-    # Match the Qt replay default so the instrumented fit runs in this process.
-    with xr.set_options(use_numbagg=False):
-        xr.testing.assert_identical(execute_replay_graph(graph), expected)
+    with patch.object(
+        _execution, "apply_operation", wraps=_execution.apply_operation
+    ) as apply:
+        xr.testing.assert_allclose(execute_replay_graph(graph), expected)
+    calls = [call for call in apply.call_args_list if call.args[0] == fit]
     assert len(calls) == 1
+    xr.testing.assert_identical(calls[0].args[1], reference)
 
     code = emit_replay_code(
         compile_replay_graph(restored, display=True), output_name="derived"
     )
-    namespace = _exec_generated_code(code, {**inputs, "era": erlab.analysis})
-    xr.testing.assert_identical(namespace["derived"], expected)
-    assert len(calls) == 2
+    with patch.object(
+        erlab.analysis.gold, "edge", wraps=erlab.analysis.gold.edge
+    ) as edge:
+        namespace = _exec_generated_code(code, {**inputs, "era": erlab.analysis})
+    xr.testing.assert_allclose(namespace["derived"], expected)
+    edge.assert_called_once()
+    xr.testing.assert_identical(edge.call_args.args[0], reference)
+    for key, value in fit.edge_kwargs().items():
+        assert edge.call_args.kwargs[key] == value
 
 
 def test_replay_graph_emits_correct_with_edge_operation_code(

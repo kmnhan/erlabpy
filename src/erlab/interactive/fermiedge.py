@@ -1689,7 +1689,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _fit_polynomial(
         self, degree: int, method: str, scale_covar: bool
     ) -> xr.Dataset:
-        return self._fit_settings.run(
+        return self._fit_settings.run_local(
             erlab.analysis.gold.poly_from_edge,
             center=self._edge_center,
             weights=1 / self._edge_stderr,
@@ -1702,7 +1702,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _fit_model(
         self, operation: GoldFitOperation
     ) -> "scipy.interpolate.BSpline | xr.Dataset":
-        return self._fit_settings.run(
+        return self._fit_settings.run_local(
             operation.fit_model, self._edge_center, self._edge_stderr
         )
 

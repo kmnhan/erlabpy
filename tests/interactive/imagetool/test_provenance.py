@@ -1521,7 +1521,7 @@ def test_tool_provenance_migrates_legacy_top_level_operation_context(
         seen_contexts.append((data, parent_data))
         return original_apply(self, data)
 
-    monkeypatch.setattr(QSelAggregationOperation, "_apply_schema_v2", apply_schema_v2)
+    monkeypatch.setattr(QSelAggregationOperation, "apply", apply_schema_v2)
 
     spec = parse_tool_provenance_spec(payload)
 
@@ -2129,7 +2129,7 @@ def test_operation_replay_code_passes_source_context() -> None:
     )
     xr.testing.assert_identical(
         namespace["result"],
-        operation._apply_schema_v2(child, parent_data=parent),
+        erlab.utils.array.sort_coord_order(child, parent.coords.keys()),
     )
 
 
@@ -2211,7 +2211,8 @@ def test_operation_code_preserves_source_expression_grouping(chained: bool) -> N
         code = operation.replay_code("data", output_name="result", source_name="-data")
     namespace = _exec_generated_code(code, {"data": data, "erlab": erlab})
     xr.testing.assert_identical(
-        namespace["result"], operation._apply_schema_v2(data, parent_data=-data)
+        namespace["result"],
+        erlab.utils.array.sort_coord_order(data, data.coords.keys()),
     )
 
 
@@ -4925,23 +4926,11 @@ def test_tool_provenance_display_streamlining_is_metadata_only(
     data = _base_data()
     calls: list[str] = []
 
-    def record_apply(
-        self: ToolProvenanceOperation,
-        data: xr.DataArray,
-    ) -> xr.DataArray:
-        calls.append(self.op)
+    def record_apply(operation, data, *args, **kwargs):
+        calls.append(operation.op)
         return data
 
-    monkeypatch.setattr(
-        SymmetrizeNfoldOperation,
-        "apply",
-        record_apply,
-    )
-    monkeypatch.setattr(
-        KspaceConvertOperation,
-        "apply",
-        record_apply,
-    )
+    monkeypatch.setattr("erlab._provenance._records.apply_operation", record_apply)
     spec = full_data(
         SymmetrizeNfoldOperation(fold=4, axes=("x", "y")),
         KspaceConvertOperation(),
@@ -5664,59 +5653,47 @@ def test_tool_provenance_apply_analysis_operations(monkeypatch) -> None:
         erlab.analysis.mask, "mask_with_polygon", _record("mask_with_polygon")
     )
 
-    rotate_spec = full_data(
-        RotateOperation(
-            angle=45.0, axes=("x", "y"), center=(0.5, 1.5), reshape=False, order=3
-        )
+    op = RotateOperation(
+        angle=45.0, axes=("x", "y"), center=(0.5, 1.5), reshape=False, order=3
     )
-    assert rotate_spec.apply(data).attrs["last_op"] == "rotate"
+    assert op.apply(data).attrs["last_op"] == "rotate"
 
-    symmetrize_spec = full_data(
-        SymmetrizeOperation(
-            dim="x",
-            center=1.0,
-            subtract=True,
-            average=True,
-            mode="valid",
-            part="below",
-        )
+    op = SymmetrizeOperation(
+        dim="x",
+        center=1.0,
+        subtract=True,
+        average=True,
+        mode="valid",
+        part="below",
     )
-    assert symmetrize_spec.apply(data).attrs["last_op"] == "symmetrize"
+    assert op.apply(data).attrs["last_op"] == "symmetrize"
 
-    symmetrize_nfold_spec = full_data(
-        SymmetrizeNfoldOperation(
-            fold=4,
-            axes=("x", "y"),
-            center={"x": 1.0, "y": 11.0},
-            reshape=True,
-            order=2,
-        )
+    op = SymmetrizeNfoldOperation(
+        fold=4,
+        axes=("x", "y"),
+        center={"x": 1.0, "y": 11.0},
+        reshape=True,
+        order=2,
     )
-    assert symmetrize_nfold_spec.apply(data).attrs["last_op"] == "symmetrize_nfold"
+    assert op.apply(data).attrs["last_op"] == "symmetrize_nfold"
 
-    edge_spec = full_data(
-        CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=False)
-    )
-    assert edge_spec.apply(data).attrs["last_op"] == "correct_with_edge"
+    op = CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=False)
+    assert op.apply(data).attrs["last_op"] == "correct_with_edge"
 
-    path_spec = full_data(
-        SliceAlongPathOperation(
-            vertices={"x": [0.0, 1.0], "y": [10.0, 12.0]},
-            step_size=0.5,
-            dim_name="path",
-        )
+    op = SliceAlongPathOperation(
+        vertices={"x": [0.0, 1.0], "y": [10.0, 12.0]},
+        step_size=0.5,
+        dim_name="path",
     )
-    assert path_spec.apply(data).attrs["last_op"] == "slice_along_path"
+    assert op.apply(data).attrs["last_op"] == "slice_along_path"
 
-    mask_spec = full_data(
-        MaskWithPolygonOperation(
-            vertices=np.array([[0.0, 10.0], [1.0, 11.0], [2.0, 12.0]]),
-            dims=("x", "y"),
-            invert=True,
-            drop=False,
-        )
+    op = MaskWithPolygonOperation(
+        vertices=np.array([[0.0, 10.0], [1.0, 11.0], [2.0, 12.0]]),
+        dims=("x", "y"),
+        invert=True,
+        drop=False,
     )
-    assert mask_spec.apply(data).attrs["last_op"] == "mask_with_polygon"
+    assert op.apply(data).attrs["last_op"] == "mask_with_polygon"
 
     call_names = [name for name, _ in calls]
     assert call_names == [

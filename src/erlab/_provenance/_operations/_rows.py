@@ -183,7 +183,11 @@ class FitRow(pydantic.BaseModel):
         for iteration in range(self.iterations):
             if cancelled():
                 raise CancelledError
-            run = execution.run_isolated if isolated or model is None else execution.run
+            run = (
+                execution.run_isolated
+                if isolated or model is None
+                else execution.run_local
+            )
             ds = run(
                 _fit._fit_again,
                 operands["data"],

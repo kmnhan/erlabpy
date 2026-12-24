@@ -33,6 +33,7 @@ if typing.TYPE_CHECKING:
 
 
 class SwapDimsOperation(CallOperation):
+    option_independent = True
     op: typing.Literal["swap_dims"] = "swap_dims"
     history_output_name: typing.ClassVar[str] = "swapped"
     batch_available: typing.ClassVar[bool] = True
@@ -67,6 +68,7 @@ class SwapDimsOperation(CallOperation):
 
 
 class RenameDimsCoordsOperation(CallOperation):
+    option_independent = True
     op: typing.Literal["rename_dims_coords"] = "rename_dims_coords"
     history_output_name: typing.ClassVar[str] = "renamed"
     batch_available: typing.ClassVar[bool] = True
@@ -180,6 +182,7 @@ class AffineCoordOperation(CallOperation):
 class _CoordinateDataOperation(CallOperation):
     """Keep list-based records readable and retain the dtype of typed arrays."""
 
+    option_independent = True
     history_output_name: typing.ClassVar[str] = "edited"
 
     batch_available: typing.ClassVar[bool] = True
@@ -221,6 +224,7 @@ class _CoordinateValuesOperation(_CoordinateDataOperation):
 class AssignCoordFromInputOperation(CallOperation):
     """Attach a coordinate supplied by another recorded calculation."""
 
+    option_independent = True
     op: typing.Literal["assign_coord_from_input"] = "assign_coord_from_input"
     history_output_name: typing.ClassVar[str] = "edited"
     coord_name: ProvenanceHashable
@@ -322,6 +326,7 @@ class AssignScalarCoordOperation(_CoordinateDataOperation):
 
 
 class DropScalarCoordsOperation(CallOperation):
+    option_independent = True
     op: typing.Literal["drop_scalar_coords"] = "drop_scalar_coords"
     history_output_name: typing.ClassVar[str] = "edited"
     batch_available: typing.ClassVar[bool] = True
@@ -427,6 +432,7 @@ class AssignCoord1DOperation(_CoordinateValuesOperation):
 
 
 class AssignAttrsOperation(CallOperation):
+    option_independent = True
     op: typing.Literal["assign_attrs"] = "assign_attrs"
     history_output_name: typing.ClassVar[str] = "updated"
     batch_available: typing.ClassVar[bool] = True

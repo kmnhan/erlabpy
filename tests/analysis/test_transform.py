@@ -1832,3 +1832,33 @@ def test_normalize_min_full_int64_range(chunked):
     np.testing.assert_array_equal(
         result, np.array([[0, 2**64 - 1], [0, 1]], dtype=np.uint64)
     )
+
+
+@pytest.mark.parametrize("mode", ["area", "min", "minmax", "min_area"])
+def test_normalize_preserves_lazy_axes_and_name(mode):
+    scan = xr.DataArray(
+        np.arange(1.0, 25.0).reshape(2, 3, 4),
+        coords={"x": [2, 4], "eV": [0.0, 1.0, 2.0], "z": np.arange(4)},
+        name="intensity",
+        attrs={"units": "counts"},
+    )
+    scan.eV.attrs["units"] = "eV"
+    dims = ("x", "z")
+    with xr.set_options(keep_attrs=True):
+        shifted = scan if mode == "area" else scan - scan.min(dims)
+        if mode in {"area", "min_area"}:
+            expected = shifted / scan.mean(dims)
+        elif mode == "minmax":
+            expected = shifted / shifted.max(dims)
+        else:
+            expected = shifted
+        source = scan.chunk({"x": 1, "eV": 2, "z": 2})
+        tasks = []
+        with (
+            xr.set_options(arithmetic_broadcast=False),
+            dask.callbacks.Callback(pretask=lambda key, *args: tasks.append(key)),
+        ):
+            actual = erlab.analysis.transform.normalize(source, dims, mode=mode)
+        assert not tasks
+        assert actual.chunks == source.chunks
+        xr.testing.assert_identical(actual.compute(), expected)

@@ -330,58 +330,67 @@ def apply_operation(
     *,
     inputs: Mapping[str, xr.DataArray] | None = None,
     authorization: object | None = None,
+    parent_data: xr.DataArray | None = None,
 ) -> xr.DataArray:
     """Use one execution policy for an operation in a graph, editor or replay."""
     from erlab._provenance._operations import (
         ClipOperation,
         CoarsenOperation,
+        NormalizeOperation,
         ReductionOperation,
     )
     from erlab._provenance._operations._analysis import _ArrayOperator
 
     call, local = operation_call(operation, settings)
+    # Another thread can change and restore the options between checks.
+    # Keep only operations that bind their settings explicitly in this process.
+    run = (
+        local.run_local
+        if not local.options or type(call).option_independent
+        else local.run_isolated
+    )
     if inputs:
-        # Binary array operators read global options during alignment. Another
-        # thread can change and restore them between the entry and exit checks.
-        if isinstance(call, _ArrayOperator):
-            return local.run_isolated(call.evaluate, {"data": data, **inputs})
-        return local.run(
-            call.apply_with_inputs, data, inputs, authorization=authorization
-        )
-    if authorization is not None:
-        trusted_apply = typing.cast("Callable[..., xr.DataArray]", call.apply)
-        return local.run(trusted_apply, data, authorization=authorization)
-    if not isinstance(
-        call, _ArrayOperator | ClipOperation | CoarsenOperation | ReductionOperation
-    ):
-        return local.run(call.apply, data)
+        return run(call.apply_with_inputs, data, inputs, authorization=authorization)
 
     keep = local.keep_attrs
     if isinstance(call, ClipOperation | ReductionOperation):
         if call.keep_attrs is not None or keep is not None:
             if call.keep_attrs is None:
                 call = call.model_copy(update={"keep_attrs": keep})
-            return local.run(call.apply, data)
+            return local.run_local(call.apply, data)
     elif isinstance(call, CoarsenOperation):
         if keep is not None:
-            return local.run(
+            return local.run_local(
                 call.invocation().evaluate, {"data": data}, keep_attrs=keep
             )
-    elif keep is True:
-        # A scalar or unary operator cannot change coordinates. Preserve the
-        # input metadata without copying or reading the signal.
-        result = local.run(call.apply, data)
-        result.attrs = data.attrs
-        for name, coord in data.coords.variables.items():
-            if coord.attrs:
-                result.coords[name].attrs = coord.attrs
-        return result
+    elif isinstance(call, NormalizeOperation) or (
+        isinstance(call, _ArrayOperator) and call.scalar_dtype is None
+    ):
+        # Python scalars and unary operators preserve the grid. NumPy scalars
+        # are array operands and can depend on arithmetic_broadcast.
+        if keep is True:
+            result = local.run_local(call.apply, data)
+            result.attrs = data.attrs
+            for name, coord in data.coords.variables.items():
+                if coord.attrs:
+                    result.coords[name].attrs = coord.attrs
+            return result
+    else:
+        if parent_data is not None:
+            apply = call._schema_v2_call(
+                parent_data=parent_data, authorization=authorization
+            )
+            return run(apply, data)
+        if authorization is not None:
+            trusted_apply = typing.cast("Callable[..., xr.DataArray]", call.apply)
+            return run(trusted_apply, data, authorization=authorization)
+        return run(call.apply, data)
 
     # Dropping attributes can affect coordinates, depending on the operator
     # and xarray release. Let xarray decide when there is metadata to lose.
     if data.attrs or any(coord.attrs for coord in data.coords.variables.values()):
         return local.run_isolated(call.apply, data)
-    return local.run(call.apply, data)
+    return local.run_local(call.apply, data)
 
 
 @dataclass(frozen=True)

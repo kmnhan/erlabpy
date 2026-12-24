@@ -12,12 +12,14 @@ import xarray as xr
 
 from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Recipe
 from erlab._provenance._calculation import Calculation, CalculationResult
+from erlab._provenance._calls import Call, CallOperation
 from erlab._provenance._graph import Installation
 from erlab._provenance._records import ToolInput
 
 
 @dataclass(frozen=True)
 class Scale:
+    option_independent = True
     factor: int
 
     def input_slots(self):
@@ -28,6 +30,8 @@ class Scale:
 
 
 class Add:
+    option_independent = True
+
     def input_slots(self):
         return ("other",)
 
@@ -815,6 +819,130 @@ def test_alignment_is_fixed_inside_a_recorded_call(graph, monkeypatch, ufunc):
         application = graph.revision(key).producer
         replay = application.apply({k: graph.data(k) for _, k in application.inputs})
         xr.testing.assert_identical(replay.compute(), expected)
+
+
+def test_multi_output_calculations_use_recorded_options(gold, monkeypatch):
+    from erlab._provenance._operations import GoldFitOperation, RemoveMeshOperation
+    from erlab._provenance._settings import ExecutionSettings
+
+    scan = xr.DataArray(
+        np.random.default_rng(7).uniform(1.0, 20.0, (11, 11)),
+        coords={"alpha": np.arange(-5.0, 6.0), "eV": np.arange(11.0)},
+        attrs={"units": "counts"},
+    )
+    mesh = RemoveMeshOperation(
+        first_order_peaks=((5, 5), (5, 7), (3, 5)),
+        order=1,
+        n_pad=0,
+        roi_hw=2,
+        output="corrected",
+    )
+    fit = GoldFitOperation(
+        mode="poly",
+        angle_range=(-12.0, 12.0),
+        eV_range=(-0.1, 0.1),
+        bin_size=(2, 1),
+        use_step_edge=True,
+        degree=2,
+    )
+
+    def overlap(function):
+        def run(*args, **kwargs):
+            with xr.set_options(keep_attrs=False, arithmetic_broadcast=False):
+                return function(*args, **kwargs)
+
+        return run
+
+    with xr.set_options(keep_attrs=True, arithmetic_broadcast=True):
+        for operation, source in ((mesh, scan), (fit, gold)):
+            work = Calculation(
+                {"data": source}, (operation,), ExecutionSettings.capture()
+            )
+            expected = work.run(lambda: False)
+            with monkeypatch.context() as change:
+                for method in ("mean", "__mul__", "__sub__"):
+                    change.setattr(
+                        xr.DataArray, method, overlap(getattr(xr.DataArray, method))
+                    )
+                actual = work.run(lambda: False)
+            xr.testing.assert_identical(actual.data, expected.data)
+            for left, right in zip(actual.secondary, expected.secondary, strict=True):
+                xr.testing.assert_identical(left, right)
+            if expected.report is not None:
+                xr.testing.assert_identical(actual.report, expected.report)
+
+
+class NewMean(CallOperation):
+    def invocation(self):
+        return Call.method("mean", args=("x",))
+
+
+def test_live_selection_transfers_only_the_selected_operand():
+    import threading
+
+    from erlab._provenance._model import apply_live_operations
+    from erlab._provenance._operations import SelectCoordOperation
+
+    # The signal owns a resource that cannot be sent to another process.
+    scan = xr.DataArray(
+        [3.0, 4.0], coords={"x": [1.0, 2.0]}, attrs={"lock": threading.Lock()}
+    )
+    result = apply_live_operations(
+        scan,
+        (SelectCoordOperation(coord_name="x"), NewMean()),
+        sort_coords=False,
+        extension_executor=None,
+        authorization=None,
+    )
+    xr.testing.assert_identical(result, scan.x.mean())
+
+
+@pytest.mark.parametrize(
+    "method", ["normalize", "leading_edge", "divide", "symmetrize", "scalar", "new"]
+)
+def test_native_calls_use_recorded_options_during_execution(graph, monkeypatch, method):
+    from erlab._provenance._model import apply_live_operations
+    from erlab._provenance._operations import (
+        ArithmeticOperation,
+        DivideByCoordOperation,
+        LeadingEdgeOperation,
+        NormalizeOperation,
+        SymmetrizeOperation,
+    )
+
+    op = {
+        "normalize": NormalizeOperation(dims=("x",), mode="area"),
+        "leading_edge": LeadingEdgeOperation(fraction=0.5, dim="x"),
+        "divide": DivideByCoordOperation(coord_name="monitor"),
+        "symmetrize": SymmetrizeOperation(dim="x", center=1.0, average=True),
+        "scalar": ArithmeticOperation.from_scalar("+", np.int16(2)),
+        "new": NewMean(),
+    }[method]
+    scan = xr.DataArray(
+        np.arange(1.0, 49.0).reshape(12, 4),
+        coords={"x": np.arange(12.0), "y": np.arange(4.0)},
+        attrs={"units": "counts"},
+    ).assign_coords(monitor=("x", np.arange(1.0, 13.0)))
+    scan["y"].attrs["units"] = "degree"
+    source = graph.add_source("scan", scan)
+    evaluate = CallOperation.evaluate
+
+    def overlap(*args, **kwargs):
+        # The competing options disappear again before the caller regains control.
+        with xr.set_options(keep_attrs=False, arithmetic_broadcast=False):
+            return evaluate(*args, **kwargs)
+
+    with xr.set_options(keep_attrs=True, arithmetic_broadcast=True):
+        expected = op.apply(scan)
+        monkeypatch.setattr(CallOperation, "evaluate", overlap)
+        key = graph.derive("result", Recipe.bind(op, Follow("scan")))
+        xr.testing.assert_identical(graph.data(key), expected)
+        replay = graph.revision(key).producer
+        xr.testing.assert_identical(replay.apply({source: scan}), expected)
+        selected = apply_live_operations(
+            scan, (op,), sort_coords=False, extension_executor=None, authorization=None
+        )
+        xr.testing.assert_identical(selected, expected)
 
 
 @pytest.mark.parametrize("keep", ["default", True, False])
@@ -2016,12 +2144,12 @@ def test_cancel_isolated_calculation_and_reuse_worker(tmp_path):
     with xr.set_options(arithmetic_join="inner", keep_attrs=False):
         saved = ExecutionSettings.from_options({"arithmetic_join": "outer"})
         with pytest.raises(CancelledError):
-            saved.run(fit, cancelled=interrupted)
+            saved.run_isolated(fit, cancelled=interrupted)
         assert cancel.is_set()
         left = xr.DataArray([1, 2], coords={"x": [0, 1]}, attrs={"sample": "Au"})
         right = xr.DataArray([4, 5], coords={"x": [1, 2]})
         xr.testing.assert_identical(
-            saved.run(left.__add__, right),
+            saved.run_isolated(left.__add__, right),
             xr.DataArray([np.nan, 6, np.nan], coords={"x": [0, 1, 2]}),
         )
         xr.testing.assert_identical(left + right, xr.DataArray([6], coords={"x": [1]}))
@@ -3993,7 +4121,10 @@ def test_full_code_preserves_a_shared_auxiliary_input(graph):
 
 
 @pytest.mark.parametrize("scales", [{}, {"alpha_scale": 1.0, "beta_scale": 1.000001}])
-def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, monkeypatch, scales):
+def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, scales):
+    import dask.array as da
+    from dask import delayed
+
     from erlab._provenance import _kspace_memory
     from erlab._provenance._operations import (
         KspaceConfigurationOperation,
@@ -4062,26 +4193,32 @@ def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, monkeypatch, s
 
     check_result(source, data)
     updated = data.copy(data=data.values + 2).assign_attrs(alpha_scale=0.8)
-    graph.adopt_checkpoint("scan", "updated", updated)
-    before = graph.revision_ids
     previous = graph.current_revision("map")
-    # Exercise the local memory check with the captured options. The successful
-    # Refresh below also runs with different ambient options.
-    with monkeypatch.context() as patch, xr.set_options(keep_attrs=True):
-        patch.setattr(
-            _kspace_memory,
-            "system_memory_budget",
-            lambda: _kspace_memory.KspaceMemoryBudget(1000, 100, 50, 50),
-        )
-        with pytest.raises(_kspace_memory.KspaceConversionMemoryError) as err:
-            graph.refresh("map")
-        assert err.value.estimate.axis_sizes == {"kx": 3, "kz": 3}
-        assert graph.revision_ids == before
-        assert graph.current_revision("map") == previous
-        assert graph.is_stale("map")
+
+    # A larger repeat dimension can exceed the memory budget on Refresh.
+    # There is no payload to allocate. Only the shape and coordinates are needed.
+    @delayed
+    def unread():
+        pytest.fail("Conversion started before checking the size of the grid")
+
+    too_large = xr.DataArray(
+        da.from_delayed(unread(), (10**12, *updated.shape), updated.dtype),
+        dims=("repeat", *updated.dims),
+        coords=updated.coords,
+        attrs=updated.attrs,
+    )
+    graph.adopt_checkpoint("scan", "large", too_large)
+    before = graph.revision_ids
+    with pytest.raises(_kspace_memory.KspaceConversionMemoryError) as err:
+        graph.refresh("map")
+    assert err.value.estimate.axis_sizes == {"kx": 3, "kz": 3}
+    assert graph.revision_ids == before
+    assert graph.current_revision("map") == previous
+    assert graph.is_stale("map")
+    graph.adopt_checkpoint("scan", "current", updated)
     check_result(source, data)
     graph.refresh("map")
-    check_result("updated", updated)
+    check_result("current", updated)
 
 
 @pytest.mark.parametrize("after", [True, False])
@@ -5095,6 +5232,8 @@ def test_mutating_repeated_operand_preserves_source_and_sibling(graph, replace_s
         notes: list[str] = field(compare=False)
 
     class EditNotes:
+        option_independent = True
+
         def input_slots(self):
             return ("other",)
 
@@ -5635,6 +5774,8 @@ def test_public_read_detaches_objects_in_deferred_results(graph, structured):
     from dask import delayed
 
     class DeferredObjects:
+        option_independent = True
+
         def input_slots(self):
             return ()
 
@@ -7486,6 +7627,8 @@ def test_edit_an_earlier_application_keeps_recorded_and_live_inputs(graph):
 def test_edit_replaced_secondary_operand_used_in_two_slots(graph):
     @dataclass(frozen=True)
     class Combine:
+        option_independent = True
+
         def input_slots(self):
             return ("first", "second")
 

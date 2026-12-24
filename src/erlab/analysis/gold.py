@@ -1087,6 +1087,16 @@ def edge(
     """
     use_step_edge = _parse_deprecated_fast(use_step_edge, kwargs)
 
+    if temp is None:
+        temp = gold.qinfo.get_value("sample_temp")
+        if temp is None:
+            if use_step_edge:
+                temp = 10.0
+            else:
+                raise ValueError(
+                    "Temperature not found in data attributes, please provide manually"
+                )
+
     if any(b != 1 for b in bin_size):
         gold_binned = gold.coarsen(
             {along: bin_size[0], "eV": bin_size[1]}, boundary="trim"
@@ -1100,23 +1110,18 @@ def edge(
         }
     )
 
-    if temp is None:
-        temp = gold.qinfo.get_value("sample_temp")
-        if temp is None:
-            if use_step_edge:
-                temp = 10.0
-            else:
-                raise ValueError(
-                    "Temperature not found in data attributes, please provide manually"
-                )
-
     if adaptive and kwargs.get("skipna") is False:
         raise ValueError("adaptive fitting requires skipna=True")
 
     if normalize:
         # Normalize energy coordinates
-        avgx, stdx = gold_sel.eV.values.mean(), gold_sel.eV.values.std()
-        gold_sel = gold_sel.assign_coords(eV=(gold_sel.eV - avgx) / stdx)
+        energy = gold_sel.eV
+        avgx, stdx = energy.values.mean(), energy.values.std()
+        # Use the energy buffer directly. NumPy scalars otherwise trigger
+        # xarray's automatic broadcasting during the fit.
+        gold_sel = gold_sel.assign_coords(
+            eV=energy.copy(data=(energy.data - avgx) / stdx)
+        )
 
     if normalize:
         fit_temp = float(temp / stdx)
@@ -1256,8 +1261,8 @@ def edge(
         vals, errs = (vals.where(~mask, drop=True), errs.where(~mask, drop=True))
 
     if normalize:
-        vals = vals * stdx + avgx
-        errs = errs * stdx
+        vals = vals.copy(data=vals.data * stdx + avgx)
+        errs = errs.copy(data=errs.data * stdx)
 
     # Clear attrs to match previous behavior
     vals.attrs = {}

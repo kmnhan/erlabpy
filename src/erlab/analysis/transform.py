@@ -1626,12 +1626,14 @@ def _abs_extrema(minimum: xr.DataArray, maximum: xr.DataArray) -> xr.DataArray:
 
 def _finite_abs_scale(data: xr.DataArray, dims: tuple[Hashable, ...]) -> xr.DataArray:
     if data.dtype.kind in "iu":
-        return _abs_extrema(data.min(dims), data.max(dims))
+        return _abs_extrema(
+            data.min(dims, keepdims=True), data.max(dims, keepdims=True)
+        )
     if data.chunks is not None or data.dtype.kind != "f":
-        return abs(data).where(np.isfinite(data)).max(dims, skipna=True)
+        return abs(data).where(np.isfinite(data)).max(dims, skipna=True, keepdims=True)
     finite = np.isfinite(data.data)
-    minimum = data.reduce(np.min, dims, where=finite, initial=np.inf)
-    maximum = data.reduce(np.max, dims, where=finite, initial=-np.inf)
+    minimum = data.reduce(np.min, dims, keepdims=True, where=finite, initial=np.inf)
+    maximum = data.reduce(np.max, dims, keepdims=True, where=finite, initial=-np.inf)
     return _abs_extrema(minimum, maximum)
 
 
@@ -1640,9 +1642,9 @@ def _subtract_minimum(data: xr.DataArray, minimum: xr.DataArray) -> xr.DataArray
         if data.dtype.itemsize == 8:
             # The nonnegative difference fits exactly in uint64, even when
             # consecutive counts above 2**53 would round to the same float.
-            return data.astype(np.uint64) - minimum.astype(np.uint64)
+            return data.astype(np.uint64) - minimum.data.astype(np.uint64)
         minimum = minimum.astype(np.int64)
-    return data - minimum
+    return data - minimum.data
 
 
 def _subtract_and_divide(
@@ -1653,9 +1655,9 @@ def _subtract_and_divide(
         shifted.dtype.kind in "fc"
         and np.result_type(shifted.dtype, denominator.dtype) == shifted.dtype
     ):
-        shifted /= denominator
+        shifted /= denominator.data
         return shifted
-    return shifted / denominator
+    return shifted / denominator.data
 
 
 def normalize(
@@ -1677,34 +1679,31 @@ def normalize(
     if not dims:
         return data
 
-    if mode == "area":
-        finite_abs_scale = _finite_abs_scale(data, dims)
-        area = _safe_denominator(
-            data.mean(dims),
-            finite_abs_scale,
-            denominator_rtol,
-        )
-        return data / area
-
-    if mode == "minmax":
-        minimum = data.min(dims)
-        maximum = data.max(dims)
+    # Keep one element on each reduced axis. Arithmetic on the reduced
+    # buffers then broadcasts by position without aligning coordinates.
+    if mode in {"area", "min_area"}:
         denominator = _safe_denominator(
-            _subtract_minimum(maximum, minimum),
-            _abs_extrema(minimum, maximum),
+            data.mean(dims, keepdims=True),
+            _finite_abs_scale(data, dims),
             denominator_rtol,
         )
-        return _subtract_and_divide(data, minimum, denominator)
-
-    if mode == "min":
-        minimum = data.min(dims)
-        return _subtract_minimum(data, minimum)
-
-    minimum = data.min(dims)
-    finite_abs_scale = _finite_abs_scale(data, dims)
-    area = _safe_denominator(
-        data.mean(dims),
-        finite_abs_scale,
-        denominator_rtol,
-    )
-    return _subtract_and_divide(data, minimum, area)
+        if mode == "area":
+            result = data / denominator.data
+        else:
+            result = _subtract_and_divide(
+                data, data.min(dims, keepdims=True), denominator
+            )
+    else:
+        minimum = data.min(dims, keepdims=True)
+        if mode == "min":
+            result = _subtract_minimum(data, minimum)
+        else:
+            maximum = data.max(dims, keepdims=True)
+            denominator = _safe_denominator(
+                _subtract_minimum(maximum, minimum),
+                _abs_extrema(minimum, maximum),
+                denominator_rtol,
+            )
+            result = _subtract_and_divide(data, minimum, denominator)
+    # A Dask buffer has a task name of its own.
+    return result.rename(data.name)

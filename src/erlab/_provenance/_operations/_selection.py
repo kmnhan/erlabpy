@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import typing
-from collections.abc import Collection, Hashable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 
 import numpy as np
 import pydantic
@@ -336,6 +337,7 @@ class _SelectionOperation(CallOperation):
 
 
 class QSelOperation(_SelectionOperation):
+    option_independent = True
     op: typing.Literal["qsel"] = "qsel"
     method: typing.ClassVar[str] = "qsel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -349,6 +351,7 @@ class QSelOperation(_SelectionOperation):
 
 
 class IselOperation(_SelectionOperation):
+    option_independent = True
     op: typing.Literal["isel"] = "isel"
     method: typing.ClassVar[str] = "isel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -362,6 +365,7 @@ class IselOperation(_SelectionOperation):
 
 
 class SelOperation(_SelectionOperation):
+    option_independent = True
     op: typing.Literal["sel"] = "sel"
     method: typing.ClassVar[str] = "sel"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
@@ -383,6 +387,7 @@ class SortCoordOrderOperation(ToolProvenanceOperation):
     the schema-v2 provenance migration.
     """
 
+    option_independent = True
     op: typing.Literal["sort_coord_order"] = "sort_coord_order"
     coord_order: NullableProvenanceHashableTuple = None
 
@@ -393,17 +398,18 @@ class SortCoordOrderOperation(ToolProvenanceOperation):
             )
         return erlab.utils.array.sort_coord_order(data, self.coord_order)
 
-    def _apply_schema_v2(
+    def _schema_v2_call(
         self,
-        data: xr.DataArray,
         *,
         parent_data: xr.DataArray,
         authorization: object | None = None,
-    ) -> xr.DataArray:
-        """Replay the schema-v2 form that omitted ``coord_order``."""
+    ) -> Callable[[xr.DataArray], xr.DataArray]:
+        """Recover the coordinate order omitted by schema v2."""
         if self.coord_order is None:
-            return erlab.utils.array.sort_coord_order(data, parent_data.coords.keys())
-        return self.apply(data)
+            return functools.partial(
+                erlab.utils.array.sort_coord_order, keys=tuple(parent_data.coords)
+            )
+        return self.apply
 
     def derivation_label(self) -> str:
         return _SORT_COORD_ORDER_DERIVATION_LABEL
@@ -425,6 +431,7 @@ class SortCoordOrderOperation(ToolProvenanceOperation):
 
 
 class SortByOperation(CallOperation):
+    option_independent = True
     op: typing.Literal["sortby"] = "sortby"
     history_output_name: typing.ClassVar[str] = "sorted_data"
     batch_available: typing.ClassVar[bool] = True
@@ -492,6 +499,7 @@ class SortByOperation(CallOperation):
 
 
 class SelectCoordOperation(CallOperation):
+    option_independent = True
     op: typing.Literal["select_coord"] = "select_coord"
     history_output_name: typing.ClassVar[str] = "coordinate"
     coord_name: ProvenanceHashable
@@ -517,6 +525,7 @@ class SelectCoordOperation(CallOperation):
 
 
 class ComputeOperation(ArrayMethodOperation):
+    option_independent = True
     op: typing.Literal["compute"] = "compute"
     history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "compute"
@@ -531,6 +540,7 @@ class ComputeOperation(ArrayMethodOperation):
 class Float64Operation(ArrayMethodOperation):
     """Convert a calculated result to the numeric type used by ImageTool."""
 
+    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
     op: typing.Literal["float64"] = "float64"
     method: typing.ClassVar[str] = "astype"
@@ -685,6 +695,7 @@ class ChunkOperation(CallOperation):
 
 
 class TransposeOperation(ArrayMethodOperation):
+    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "transpose"
 
@@ -723,6 +734,7 @@ class TransposeOperation(ArrayMethodOperation):
 
 
 class SqueezeOperation(CallOperation):
+    option_independent = True
     op: typing.Literal["squeeze"] = "squeeze"
     history_output_name: typing.ClassVar[str] = "squeezed"
     batch_available: typing.ClassVar[bool] = True
@@ -779,6 +791,7 @@ class SqueezeOperation(CallOperation):
 
 
 class RenameOperation(ArrayMethodOperation):
+    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "rename"
 
