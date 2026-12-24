@@ -262,8 +262,11 @@ class _FitOperation(CallOperation):
         # Construct the call in the worker too. Decoding an lmfit result
         # evaluates its model before the correction itself starts.
         if authorization is not None and provenance_operation_requires_code_trust(self):
-            return ExecutionSettings.capture().run_isolated(
-                self._evaluate_fit, operands, authorization
+            from erlab.extensions._routine import run_stored_python
+
+            # A lazy fit evaluates its constraints only when its chunks run.
+            return run_stored_python(
+                ExecutionSettings.capture(), self._evaluate_fit, operands, authorization
             )
         return self._evaluate_fit(operands, authorization)
 

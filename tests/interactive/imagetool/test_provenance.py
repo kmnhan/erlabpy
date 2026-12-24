@@ -12103,6 +12103,36 @@ def test_model_fit_operation_omits_only_installed_default_constraints() -> None:
     ]
 
 
+def test_deferred_fit_runs_approved_constraints_in_the_worker(monkeypatch) -> None:
+    import lmfit
+
+    x = np.linspace(-1.0, 1.0, 21)
+    curves = xr.DataArray(
+        np.array([[1], [3]]) * (1 + 2 * x),
+        dims=("row", "x"),
+        coords={"x": x},
+    ).chunk(row=1)
+    operation = ModelFitOperation(
+        fit_dim="x",
+        model="PolynomialModel",
+        model_kwargs={"degree": 1},
+        parameters={"c0": {"value": 1.0}, "c1": {"expr": "2 * c0"}},
+        method="leastsq",
+        parameter="c1",
+    )
+    entries = provenance_operation_code_trust_entries(
+        operation, location_prefix="operation"
+    )
+    slopes = operation.apply(curves, authorization=_authorize_execution(entries))
+    assert slopes.chunks is not None
+
+    def local_fit(*_args, **_kwargs):
+        pytest.fail("A deferred model with stored expressions ran in the caller")
+
+    monkeypatch.setattr(lmfit.Model, "fit", local_fit)
+    np.testing.assert_allclose(slopes.compute(scheduler="synchronous"), [2, 6])
+
+
 def test_model_fit_operation_replays_fixed_and_expression_parameters() -> None:
     x = np.linspace(-1.0, 1.0, 21)
     data = xr.DataArray(
