@@ -27,7 +27,7 @@ from erlab._provenance._model import (
     operation_context,
     parse_tool_provenance_spec,
 )
-from erlab._provenance._records import operation_call
+from erlab._provenance._records import apply_operation, operation_call
 from erlab._provenance._replay import (
     LiveInputResolver,
     ReplayGraph,
@@ -147,12 +147,13 @@ def execute_replay_graph(
             settings = node.payload.get("execution_settings")
             if settings is None or not settings.options:
                 settings = replay_settings
-            operation, settings = operation_call(node.payload["operation"], settings)
+            operation = node.payload["operation"]
             with operation_context(operation):
                 if (
                     extension_executor is not None
                     and getattr(operation, "op", None) == "extension_routine"
                 ):
+                    operation, _ = operation_call(operation, settings)
                     data = extension_executor(operation, values[node.parents[0]])
                 else:
                     entries = provenance_replay_node_code_trust_entries(
@@ -165,34 +166,25 @@ def execute_replay_graph(
                             "trusted"
                         )
                     input_bindings = node.payload.get("input_bindings", ())
-                    if input_bindings:
-                        data = settings.run(
-                            operation.apply_with_inputs,
-                            values[node.parents[0]],
-                            {
-                                slot: values[input_key]
-                                for slot, input_key in input_bindings
-                            },
-                            authorization=authorization,
-                        )
-                    elif node.payload.get("legacy_parent_context", False):
-                        data = settings.run(
+                    if (
+                        node.payload.get("legacy_parent_context", False)
+                        and not input_bindings
+                    ):
+                        operation, local = operation_call(operation, settings)
+                        data = local.run(
                             operation._apply_schema_v2,
                             values[node.parents[0]],
                             parent_data=values[node.parents[1]],
                             authorization=authorization,
                         )
-                    elif entries:
-                        trusted_apply = typing.cast(
-                            "Callable[..., xr.DataArray]", operation.apply
-                        )
-                        data = settings.run(
-                            trusted_apply,
-                            values[node.parents[0]],
-                            authorization=authorization,
-                        )
                     else:
-                        data = settings.run(operation.apply, values[node.parents[0]])
+                        data = apply_operation(
+                            operation,
+                            values[node.parents[0]],
+                            settings,
+                            inputs={slot: values[key] for slot, key in input_bindings},
+                            authorization=authorization if entries else None,
+                        )
         elif node.kind == "script":
             entries = provenance_replay_node_code_trust_entries(
                 node,

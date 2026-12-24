@@ -13,7 +13,7 @@ from erlab._provenance._checkpoint import editable_data
 from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
     from pathlib import Path
 
     from erlab._provenance._checkpoint import FileVersion
@@ -323,11 +323,29 @@ def operation_call(
     return operation, settings
 
 
-def apply_preview_step(
-    operation: ToolProvenanceOperation, data: xr.DataArray, settings: ExecutionSettings
+def apply_operation(
+    operation: ToolProvenanceOperation,
+    data: xr.DataArray,
+    settings: ExecutionSettings,
+    *,
+    inputs: Mapping[str, xr.DataArray] | None = None,
+    authorization: object | None = None,
 ) -> xr.DataArray:
-    """Use the same dispatch for a filter or preview as for its recorded step."""
+    """Use one execution policy for an operation in a graph, editor or replay."""
+    from erlab._provenance._operations import ArithmeticOperation, UfuncOperation
+
     call, local = operation_call(operation, settings)
+    if inputs:
+        # Binary array operators read global options during alignment. Another
+        # thread can change and restore them between the entry and exit checks.
+        if isinstance(call, ArithmeticOperation | UfuncOperation):
+            return local.run_isolated(call.evaluate, {"data": data, **inputs})
+        return local.run(
+            call.apply_with_inputs, data, inputs, authorization=authorization
+        )
+    if authorization is not None:
+        trusted_apply = typing.cast("Callable[..., xr.DataArray]", call.apply)
+        return local.run(trusted_apply, data, authorization=authorization)
     return local.run(call.apply, data)
 
 
@@ -396,14 +414,9 @@ class Application:
     ) -> xr.DataArray:
         from erlab._provenance._calls import AssignmentOperation, CallOperation
         from erlab._provenance._model import _SourceViewOperation, operation_context
-        from erlab._provenance._operations import (
-            ArithmeticOperation,
-            ExtensionRoutineOperation,
-            UfuncOperation,
-        )
+        from erlab._provenance._operations import ExtensionRoutineOperation
 
         (_, primary), *others = self.inputs
-        execution = self.local_execution
         with operation_context(self.operation):
             if pinned_script is not None:
                 from erlab.extensions._routine import run_recorded_routine
@@ -420,37 +433,24 @@ class Application:
                     parameters=self.operation.parameters,
                     settings=self.execution,
                 )
-            elif isinstance(self.operation, CallOperation):
-                operands = {slot: values[node] for slot, node in self.inputs}
-                # Binary array operators consult process-wide xarray options
-                # during alignment. Another thread can change and restore them
-                # before an exit check can notice.
-                if others and isinstance(
-                    self.operation, ArithmeticOperation | UfuncOperation
-                ):
-                    result = execution.run_isolated(self.operation.evaluate, operands)
-                else:
-                    result = execution.run(self.operation.evaluate, operands)
             else:
-                # Legacy callbacks can write into any operand. Repeated uses of the
-                # same revision share one isolated copy. Assignments and source
-                # views already implement their own copy semantics.
+                # External operations can write into an operand. Repeated uses
+                # of one revision must share the same isolated copy.
                 operands = values
                 if not isinstance(
-                    self.operation, (AssignmentOperation, _SourceViewOperation)
+                    self.operation,
+                    CallOperation | AssignmentOperation | _SourceViewOperation,
                 ):
                     operands = {
                         node: editable_data(values[node])
                         for node in dict.fromkeys(node for _, node in self.inputs)
                     }
-                if others:
-                    result = execution.run(
-                        self.operation.apply_with_inputs,
-                        operands[primary],
-                        {slot: operands[node] for slot, node in others},
-                    )
-                else:
-                    result = execution.run(self.operation.apply, operands[primary])
+                result = apply_operation(
+                    self.operation,
+                    operands[primary],
+                    self.execution,
+                    inputs={slot: operands[node] for slot, node in others},
+                )
             if not isinstance(result, xr.DataArray):
                 raise TypeError("An operation must produce a DataArray")
         return result

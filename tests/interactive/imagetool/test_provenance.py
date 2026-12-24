@@ -1846,6 +1846,42 @@ def test_arithmetic_unary_expression_groups_input(symbol):
     xr.testing.assert_identical(copied["result"], operation.apply(values - 1))
 
 
+@pytest.mark.parametrize("ufunc", [False, True])
+def test_replay_aligns_operands_with_the_recorded_options(monkeypatch, ufunc):
+    from erlab._provenance._settings import ExecutionSettings
+
+    left = xr.DataArray([1, 2], coords={"x": [0, 1]})
+    right = xr.DataArray([3, 4], coords={"x": [1, 2]})
+    graph = ReplayGraph()
+    a = graph.add_node("left", "live_input", payload={"data": left})
+    b = graph.add_node("right", "live_input", payload={"data": right})
+    operation = (
+        UfuncOperation(name="subtract") if ufunc else ArithmeticOperation(symbol="-")
+    )
+    method = "__array_ufunc__" if ufunc else "__sub__"
+    original = getattr(xr.DataArray, method)
+
+    def overlap(*args, **kwargs):
+        with xr.set_options(arithmetic_join="outer"):
+            return original(*args, **kwargs)
+
+    with xr.set_options(arithmetic_join="inner"):
+        graph.output_key = graph.add_node(
+            "difference",
+            "operation",
+            parents=(a, b),
+            payload={
+                "operation": operation,
+                "execution_settings": ExecutionSettings.capture(),
+                "input_bindings": (("other", b),),
+            },
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(xr.DataArray, method, overlap)
+            actual = execute_replay_graph(graph)
+    xr.testing.assert_identical(actual, xr.DataArray([-1], coords={"x": [1]}))
+
+
 @pytest.mark.parametrize("repeat", [False, True])
 def test_arithmetic_ordered_revisions_and_options(repeat):
     signal = xr.DataArray([2, 4], coords={"x": [0, 1]}, attrs={"units": "counts"})

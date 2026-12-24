@@ -22,7 +22,7 @@ from erlab._provenance._operations import (
     TransposeOperation,
     UniformInterpolationOperation,
 )
-from erlab._provenance._records import apply_preview_step
+from erlab._provenance._records import apply_operation
 from erlab._provenance._settings import ExecutionSettings
 
 __all__ = ["dtool"]
@@ -546,7 +546,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             operations = self._preprocess_operations(data, has_nan)
             processed = data
             for operation in operations:
-                processed = apply_preview_step(operation, processed, settings)
+                processed = apply_operation(operation, processed, settings)
         else:
             operations = self._result_operations[:-1]
             processed = self._processed_data
@@ -554,7 +554,7 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             data,
             has_nan,
             processed,
-            apply_preview_step(derivative, processed, settings),
+            apply_operation(derivative, processed, settings),
             settings,
             (*operations, derivative),
         )

@@ -164,14 +164,14 @@ class Calculation:
     def processed_input(self) -> xr.DataArray:
         """Recreate the display input without rerunning a selection or derivative."""
         from erlab._provenance._model import operation_context
-        from erlab._provenance._records import apply_preview_step
+        from erlab._provenance._records import apply_operation
 
         data = self.inputs["data"]
         if data.chunks is not None:
             data = data.compute()
         for step in self.operations[:-1]:
             with operation_context(step):
-                data = apply_preview_step(step, data, self.execution)
+                data = apply_operation(step, data, self.execution)
         return data
 
     def edited(
@@ -262,11 +262,10 @@ class Calculation:
             FitRowsOperation,
             GoldFitOperation,
             ImageDerivativeOperation,
-            ModelFitOperation,
             RemoveMeshOperation,
             ResolutionOperation,
         )
-        from erlab._provenance._records import apply_preview_step, operation_call
+        from erlab._provenance._records import apply_operation
 
         if cancelled():
             raise CancelledError
@@ -299,7 +298,7 @@ class Calculation:
             data = self.processed_input()
             with operation_context(operation):
                 return CalculationResult(
-                    apply_preview_step(operation, data, self.execution), processed=data
+                    apply_operation(operation, data, self.execution), processed=data
                 )
         if (
             len(self.operations) == 1
@@ -307,19 +306,13 @@ class Calculation:
             and not isinstance(operation, GoldFitOperation)
         ):
             with operation_context(operation):
-                call, settings = operation_call(operation, self.execution)
-                if isinstance(call, ModelFitOperation):
-                    data = settings.run(
-                        call.evaluate, self.inputs, authorization=authorization
-                    )
-                else:
-                    if len(self.inputs) == 1:
-                        data = settings.run(call.apply, self.inputs["data"])
-                    else:
-                        data = settings.run(
-                            typing.cast("CallOperation", call).evaluate, self.inputs
-                        )
-                data = data.compute()
+                data = apply_operation(
+                    operation,
+                    self.inputs["data"],
+                    self.execution,
+                    inputs={k: v for k, v in self.inputs.items() if k != "data"},
+                    authorization=authorization if self.code_entries else None,
+                ).compute()
                 if cancelled():
                     raise CancelledError
                 return CalculationResult(data)

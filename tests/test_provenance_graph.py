@@ -778,8 +778,16 @@ def test_alignment_is_fixed_inside_a_recorded_call(graph, monkeypatch, ufunc):
 
     left = xr.DataArray([1, 2, 3], coords={"x": [0, 1, 2]}, name="scan")
     right = xr.DataArray([4, 5, 6], coords={"x": [1, 2, 3]}, name="scan")
-    graph.add_source("left", left.chunk(x=2))
-    graph.add_source("right", right.chunk(x=2))
+    source = graph.add_source("left", left.chunk(x=2))
+    other = graph.add_source("right", right.chunk(x=2))
+    graph.register_tool(
+        "editor",
+        (
+            ToolInput("signal", Follow("left"), source, primary=True),
+            ToolInput("reference", Follow("right"), other),
+        ),
+        {},
+    )
     operation = UfuncOperation(name="add") if ufunc else ArithmeticOperation(symbol="+")
     method = "__array_ufunc__" if ufunc else "__add__"
     original = getattr(xr.DataArray, method)
@@ -795,10 +803,14 @@ def test_alignment_is_fixed_inside_a_recorded_call(graph, monkeypatch, ufunc):
         with monkeypatch.context() as changed:
             changed.setattr(xr.DataArray, method, overlap)
             key = graph.derive("sum", recipe)
+            graph.apply_tool("editor", operation)
         actual = graph.data(key)
         assert actual.chunks is not None
         expected = xr.DataArray([6, 8], coords={"x": [1, 2]}, name="scan")
         xr.testing.assert_identical(actual.compute(), expected)
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision("editor")), expected
+        )
         application = graph.revision(key).producer
         replay = application.apply({k: graph.data(k) for _, k in application.inputs})
         xr.testing.assert_identical(replay.compute(), expected)
@@ -5014,7 +5026,7 @@ def test_mutating_repeated_operand_preserves_source_and_sibling(graph, replace_s
         def input_slots(self):
             return ("other",)
 
-        def apply_with_inputs(self, data, inputs):
+        def apply_with_inputs(self, data, inputs, *, authorization=None):
             other = inputs["other"]
             assert other is data
             other.values[0]["notes"].append("edited")

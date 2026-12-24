@@ -54,7 +54,7 @@ from erlab._provenance._records import (
     Recipe,
     ToolInput,
     _fixed_origins,
-    apply_preview_step,
+    apply_operation,
     check_id,
     check_output_id,
     recorded_operation,
@@ -162,7 +162,7 @@ class DisplayFilter:
         if data.dims != self.input_dims:
             data = data.transpose(*self.input_dims)
         with operation_context(self.operation):
-            return apply_preview_step(self.operation, data, self.execution)
+            return apply_operation(self.operation, data, self.execution)
 
     def steps(self, dims: tuple[Hashable, ...]) -> tuple[ToolProvenanceOperation, ...]:
         if dims == self.input_dims:

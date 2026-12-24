@@ -5455,6 +5455,17 @@ no widget or view callback. A retry checks the window token because two
 layout changes can keep the same data revision. Reset All can discard
 a pending, unapproved fit without running its model.
 
+#### One dispatch policy for array calculations
+
+The same sum had two coordinates as a derived result and four through
+an editor or stored replay when xarray options changed during alignment.
+Test an operator and a NumPy function through all three routes. Keep
+the recorded inputs lazy for graph operations. Check the values on the
+first evaluation and on replay. Centralize the dispatch decision for
+each operation, including any additional operands. Keep authorization
+and the schema v2 parent argument at the existing boundaries. Do not
+serialize an entire scan to handle an ordinary unary calculation.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
