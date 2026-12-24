@@ -5313,6 +5313,28 @@ states possible. Keep one graph in the application.
    Compare display saves and the cost of execution with the branch before
    these changes. Record the remaining boundaries explicitly.
 
+#### Evaluated expressions and registered routines
+
+An expression now evaluates its operands when the step runs. The host
+can read a protected copy, publish the expression or use it again. It
+cannot supply replacement values for publication. The dimension dialog
+validates the reduced array from that same calculation.
+
+The extension queue captures the graph input at submission. The native
+application uses the approved bytes. For synchronous execution the graph
+uses the Manager's catalog. Both routes validate new routine steps after
+constructing the windows. This includes steps without a window. The first
+row notification can read the revision and the verified source. A closing
+document can still discard a hidden window. Failure to install one result
+does not block the next job.
+
+On macOS, 419 graph and extension tests passed. The console, clipboard and
+dimension selection checks passed 248 cases per Qt binding. The extension
+and replay checks passed 246 cases per binding. A 256 MiB result retained
+all values and its native operation after worker exit and reopen on both
+routes and both bindings. A separate small array check verifies the exact
+revision ID and counts one invocation across publication and reopen.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

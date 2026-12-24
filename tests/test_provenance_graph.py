@@ -82,8 +82,8 @@ def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph, monke
     calls = []
     apply = Application.apply
 
-    def record(application, values):
-        output = apply(application, values)
+    def record(application, values, **kwargs):
+        output = apply(application, values, **kwargs)
         calls.append(output)
         return output
 

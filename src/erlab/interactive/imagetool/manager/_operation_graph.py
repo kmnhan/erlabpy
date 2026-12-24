@@ -88,6 +88,7 @@ if typing.TYPE_CHECKING:
         ToolProvenanceSpec,
     )
     from erlab.interactive.imagetool import ImageTool
+    from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
@@ -1479,6 +1480,7 @@ class _ManagedOperations(QtCore.QObject):
         window_options: Mapping[str, typing.Any] | None = None,
         output_name: str = "derived",
         input_names: Mapping[str, str] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> None:
         """Install an already calculated result through the usual graph transaction."""
         uid = destination if destination is not None else self.manager._next_node_uid()
@@ -1500,7 +1502,10 @@ class _ManagedOperations(QtCore.QObject):
             )
             try:
                 self.graph.publish_calculation(
-                    uid, calculation, replace_existing=destination is not None
+                    uid,
+                    calculation,
+                    replace_existing=destination is not None,
+                    is_cancelled=is_cancelled,
                 )
                 rollback.pop_all()
             finally:
@@ -1782,6 +1787,12 @@ class _ManagedOperations(QtCore.QObject):
         added: dict[str, None] = {}
 
         def after_commit() -> None:
+            for script in scripts:
+                self.manager._workspace_state.extension_scripts.remember_verified_source(
+                    script.record.script_name,
+                    script.record.source_hash,
+                    script.source_bytes,
+                )
             for key in published:
                 self.graph.on_release(key, self.revisions.release_graph_result)
             for update in updates:
@@ -1926,6 +1937,8 @@ class _ManagedOperations(QtCore.QObject):
                         self.manager._node_for_target(
                             update.entry_id
                         )._sync_input_readers()
+                    # Constructing a view can run Qt callbacks.
+                    scripts = self._check_routines(updates)
                     yield after_commit
                 except BaseException:
                     rollback.close()
@@ -1939,15 +1952,42 @@ class _ManagedOperations(QtCore.QObject):
                     raise
                 rollback.pop_all()
 
+    def _check_routines(
+        self, updates: tuple[EvaluatedEntry, ...]
+    ) -> tuple[_PinnedScript, ...]:
+        """Recheck each new routine once, including steps without a window."""
+        scripts = {}
+        for update in updates:
+            for revision in (update.revision, *(rev for rev, _ in update.earlier)):
+                step = revision.producer
+                if not isinstance(step, Application) or not isinstance(
+                    step.operation, ExtensionRoutineOperation
+                ):
+                    continue
+                op = step.operation
+                key = op.script_name, op.source_hash, op.routine_id
+                if key not in scripts and not self.graph.has_revision(
+                    revision.revision_id
+                ):
+                    scripts[key] = (
+                        self.manager._extensions.execution._require_current_capability(
+                            op.script_name, op.source_hash, "routine", op.routine_id
+                        )
+                    )
+        return tuple(scripts.values())
+
     def _remove_uncommitted_window(self, uid: str) -> None:
         node = self.manager._tool_graph.nodes.get(uid)
         if node is not None:
             from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
 
             if isinstance(node, _ImageToolWrapper):
-                self.manager.remove_imagetool(node.index, update_view=False)
+                # Rollback still owns this hidden window during document close.
+                self.manager._remove_imagetool(
+                    node.index, update_view=False, preflight=False
+                )
             else:
-                self.manager._remove_uid_target(uid, update_view=False)
+                self.manager._remove_uid_target(uid, update_view=False, preflight=False)
 
     def _install_file(
         self, node: _ManagedWindowNode, update: EvaluatedEntry, load: FileLoad

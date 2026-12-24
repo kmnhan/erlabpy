@@ -56,6 +56,7 @@ from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
+    from pathlib import Path
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import _ToolOperand
@@ -339,6 +340,8 @@ class CapturedCalculation:
         operation: ToolProvenanceOperation,
         inputs: tuple[CapturedInput | CapturedCalculation, ...],
         execution: ExecutionSettings | None = None,
+        *,
+        pinned_script: tuple[Path, bytes] | None = None,
     ) -> None:
         from erlab._provenance._operations import KspaceConvertOperation
 
@@ -360,7 +363,7 @@ class CapturedCalculation:
         else:
             step = _ExpressionStep(call.operation, history, call.execution)
         values = {slot: item.data for slot, item in zip(slots, inputs, strict=True)}
-        result = call.apply(values)
+        result = call.apply(values, pinned_script=pinned_script)
         object.__setattr__(self, "_step", step)
         object.__setattr__(self, "_data", protected_data(result))
 
@@ -2730,13 +2733,26 @@ class ProvenanceGraph:
         staged[-1].display_layout = view.input_dims if len(steps) == 1 else "transposed"
         return staged
 
-    @staticmethod
+    def _apply(
+        self, application: Application, values: Mapping[str, xr.DataArray]
+    ) -> xr.DataArray:
+        """Use the owning catalog for every registered routine in a managed plan."""
+        from erlab._provenance._operations import ExtensionRoutineOperation
+
+        if self._extension_executor is not None and isinstance(
+            application.operation, ExtensionRoutineOperation
+        ):
+            return self._extension_executor(
+                application.operation, values[application.inputs[0][1]]
+            )
+        return application.apply(values)
+
     def _apply_display_steps(
-        steps: Sequence[_StoredRevision], data: xr.DataArray
+        self, steps: Sequence[_StoredRevision], data: xr.DataArray
     ) -> xr.DataArray:
         for step in steps:
             application = typing.cast("Application", step.record.producer)
-            data = application.apply({application.inputs[0][1]: data})
+            data = self._apply(application, {application.inputs[0][1]: data})
         return protected_data(data)
 
     def set_display_operation(
@@ -3085,9 +3101,11 @@ class ProvenanceGraph:
         calculation: CapturedCalculation,
         *,
         replace_existing: bool = False,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> str:
         """Publish an evaluated expression without executing any of its steps again."""
         generation = self._write_generation()
+        _check_cancelled(is_cancelled)
         if replace_existing:
             if entry_id not in self._entries:
                 raise KeyError(entry_id)
@@ -3140,6 +3158,7 @@ class ProvenanceGraph:
         result.entries[entry_id] = _EntryResult(raw, raw, captured)
 
         def check_current() -> None:
+            _check_cancelled(is_cancelled)
             if generation != self._generation:
                 raise _SupersededEvaluation("Provenance changed during publication")
 
@@ -3258,7 +3277,7 @@ class ProvenanceGraph:
                 execution=execution,
             )
             application = typing.cast("Application", stored.record.producer)
-            data = protected_data(application.apply({previous: data}))
+            data = protected_data(self._apply(application, {previous: data}))
             result.revisions[key] = stored
             previous = key
             binding = EarlierStep(key)
@@ -6133,7 +6152,7 @@ class ProvenanceGraph:
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
                 values = {node: result.values[Pin(node)][1] for _, node in step.inputs}
-                result.values[binding] = revision_id, step.apply(values)
+                result.values[binding] = revision_id, self._apply(step, values)
             else:
                 try:
                     yield from self._evaluate_step(
@@ -6283,7 +6302,7 @@ class ProvenanceGraph:
                 values = dict(
                     result.values[source] for _, source in step._captured.inputs
                 )
-                data = protected_data(producer.apply(values))
+                data = protected_data(self._apply(producer, values))
             # The accepted earlier step supersedes its old revision. A pin
             # still names an explicit checkpoint and a Follow stays live.
             rebound = tuple(

@@ -14,6 +14,7 @@ from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
+    from pathlib import Path
 
     from erlab._provenance._checkpoint import FileVersion
     from erlab._provenance._model import (
@@ -386,15 +387,39 @@ class Application:
         """Settings for the call itself. Worker calls carry their own options."""
         return operation_call(self.operation, self.execution)[1]
 
-    def apply(self, values: Mapping[str, xr.DataArray]) -> xr.DataArray:
+    def apply(
+        self,
+        values: Mapping[str, xr.DataArray],
+        *,
+        pinned_script: tuple[Path, bytes] | None = None,
+    ) -> xr.DataArray:
         from erlab._provenance._calls import AssignmentOperation, CallOperation
         from erlab._provenance._model import _SourceViewOperation, operation_context
-        from erlab._provenance._operations import ArithmeticOperation, UfuncOperation
+        from erlab._provenance._operations import (
+            ArithmeticOperation,
+            ExtensionRoutineOperation,
+            UfuncOperation,
+        )
 
         (_, primary), *others = self.inputs
         execution = self.local_execution
         with operation_context(self.operation):
-            if isinstance(self.operation, CallOperation):
+            if pinned_script is not None:
+                from erlab.extensions._routine import run_recorded_routine
+
+                if not isinstance(self.operation, ExtensionRoutineOperation):
+                    raise TypeError("Only a registered routine can use a pinned script")
+                path, source = pinned_script
+                result = run_recorded_routine(
+                    values[primary],
+                    source=source,
+                    path=path,
+                    source_hash=self.operation.source_hash,
+                    routine_id=self.operation.routine_id,
+                    parameters=self.operation.parameters,
+                    settings=self.execution,
+                )
+            elif isinstance(self.operation, CallOperation):
                 operands = {slot: values[node] for slot, node in self.inputs}
                 # Binary array operators consult process-wide xarray options
                 # during alignment. Another thread can change and restore them
