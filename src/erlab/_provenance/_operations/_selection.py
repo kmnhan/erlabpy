@@ -542,6 +542,26 @@ class Float64Operation(ArrayMethodOperation):
         return "Convert to float64 for display"
 
 
+def _resolve_chunk_shapes(layouts, limit, *, tolerance=None):
+    """Resolve block sizes for each variable without transferring array values."""
+    import dask
+    from dask.array.core import normalize_chunks
+
+    # Only rechunking uses the tolerance. It has no per-call argument in
+    # Dask, so that case always runs in a private interpreter.
+    with (
+        contextlib.nullcontext()
+        if tolerance is None
+        else dask.config.set({"array.chunk-size-tolerance": tolerance})
+    ):
+        return tuple(
+            normalize_chunks(
+                chunks, shape=shape, limit=limit, dtype=dtype, previous_chunks=previous
+            )
+            for chunks, shape, dtype, previous in layouts
+        )
+
+
 class ChunkOperation(CallOperation):
     op: typing.Literal["chunk"] = "chunk"
     history_output_name: typing.ClassVar[str] = "derived"
@@ -591,10 +611,46 @@ class ChunkOperation(CallOperation):
     def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:
         if not self.auto_options:
             return super().evaluate(operands)
-        import dask
+        from erlab._provenance._settings import ExecutionSettings
 
-        with dask.config.set(self.auto_options):
-            return super().evaluate(operands)
+        data = operands["data"]
+        requested = (
+            dict.fromkeys(data.dims, "auto") if self.chunks == "auto" else self.chunks
+        )
+        if unknown := requested.keys() - set(data.dims):
+            raise ValueError(f"Missing dimensions for chunking: {unknown}")
+
+        # DataArray.chunk chooses a different grid for each auxiliary
+        # coordinate, even when it has the same dimensions as the scan.
+        coords = {
+            name: var
+            for name, var in data.coords.variables.items()
+            if var.ndim and name not in data.xindexes
+        }
+        layouts = []
+        for var in (data.variable, *coords.values()):
+            chunks = tuple(
+                requested.get(dim, var.chunksizes.get(dim, size))
+                for dim, size in var.sizes.items()
+            )
+            layouts.append((chunks, var.shape, var.dtype, var.chunks))
+        limit = self.auto_options["array.chunk-size"]
+        if any(previous for _, _, _, previous in layouts):
+            grids = ExecutionSettings().run_isolated(
+                _resolve_chunk_shapes,
+                layouts,
+                limit,
+                tolerance=self.auto_options["array.chunk-size-tolerance"],
+            )
+        else:
+            grids = _resolve_chunk_shapes(layouts, limit)
+        result = data.chunk(dict(zip(data.dims, grids[0], strict=True)))
+        updates = {
+            name: var.chunk(dict(zip(var.dims, grid, strict=True)))
+            for (name, var), grid in zip(coords.items(), grids[1:], strict=True)
+            if result.coords[name].chunks != grid
+        }
+        return result.assign_coords(updates) if updates else result
 
     def derivation_label(self) -> str:
         return f"Set chunks ({_provenance_value_code(self.chunks)})"

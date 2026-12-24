@@ -5298,11 +5298,25 @@ def test_tool_provenance_validation_helpers_and_error_branches() -> None:
         script(start_label="Start", active_name="derived")._display_operations()
 
 
-@pytest.mark.parametrize("sizes", ["auto", {"x": (6, 18), "y": "auto"}])
-def test_auto_chunk_replays_saved_options_and_preserves_input_names(sizes) -> None:
+@pytest.mark.parametrize("sizes", ["auto", {"x": (6, 18), "y": "auto"}, {"x": "auto"}])
+@pytest.mark.parametrize("previous", [None, {"x": 7, "y": 8}])
+def test_auto_chunk_replays_saved_options_and_preserves_input_names(
+    sizes, previous
+) -> None:
     import dask
 
-    scan = xr.DataArray(np.arange(288).reshape(24, 12), dims=("x", "y"), name="scan")
+    scan = xr.DataArray(
+        np.arange(288).reshape(24, 12),
+        dims=("x", "y"),
+        coords={
+            "x": np.arange(24),
+            "angle": ("x", np.linspace(0, 24, 24)),
+            "detector": (("x", "y"), np.arange(288, dtype=np.uint16).reshape(24, 12)),
+        },
+        name="scan",
+    )
+    if previous is not None:
+        scan = scan.chunk(previous)
     settings = {"array.chunk-size": "384 B", "array.chunk-size-tolerance": 1.0}
     with dask.config.set(settings):
         operation = ChunkOperation.capture(sizes)
@@ -5330,6 +5344,8 @@ def test_auto_chunk_replays_saved_options_and_preserves_input_names(sizes) -> No
         assert {key: dask.config.get(key) for key in current} == current
         for result in (actual, namespace["dask_"]):
             assert result.chunks == expected.chunks
+            for name, coord in expected.coords.items():
+                assert result.coords[name].chunks == coord.chunks
             xr.testing.assert_identical(result.compute(), expected.compute())
 
 

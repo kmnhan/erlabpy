@@ -3799,6 +3799,47 @@ def test_scheduling_failure_preserves_source_and_allows_retry():
     assert graph.auto_error("B") is None
 
 
+def test_concurrent_auto_chunks_do_not_change_caller(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import dask
+
+    from erlab._provenance._operations import ChunkOperation
+
+    data = xr.DataArray(
+        np.arange(24 * 24, dtype=float).reshape(24, 24), dims=("x", "y")
+    )
+
+    def recipe(size):
+        with dask.config.set({"array.chunk-size": size}):
+            return Recipe.bind(ChunkOperation.capture("auto"), Follow("s"))
+
+    recipes = [recipe("512 B"), recipe("128 B")]
+    base = dask.config.get("array.chunk-size")
+    barrier = threading.Barrier(2)
+    observed = []
+    original = xr.DataArray.chunk
+
+    def read_settings(self, *args, **kwargs):
+        observed.append(dask.config.get("array.chunk-size"))
+        return original(self, *args, **kwargs)
+
+    def run(plan):
+        graph = ProvenanceGraph()
+        graph.add_source("s", data)
+        barrier.wait(timeout=10)
+        key = graph.derive("r", plan)
+        return tuple(c[0] for c in graph.data(key).chunks)
+
+    monkeypatch.setattr(xr.DataArray, "chunk", read_settings)
+    with ThreadPoolExecutor(2) as pool:
+        chunks = list(pool.map(run, recipes))
+    assert chunks == [(8, 8), (4, 4)]
+    assert observed == [base, base]
+    assert base == dask.config.get("array.chunk-size")
+
+
 def test_full_code_shares_dask_import_across_automatic_chunks(graph):
     import dask
 

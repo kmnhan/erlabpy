@@ -310,14 +310,15 @@ def operation_call(
 ) -> tuple[ToolProvenanceOperation, ExecutionSettings]:
     """Return the operation and the options needed by its local call."""
     from erlab._provenance._calls import WorkerCallOperation
-    from erlab._provenance._operations import DenoiseOperation
+    from erlab._provenance._operations import ChunkOperation, DenoiseOperation
 
     if isinstance(operation, WorkerCallOperation):
         # Resolve the catalog here. Only the approved snapshot enters the worker.
         operation, _ = recorded_operation(operation, settings)
         return operation, ExecutionSettings()
-    if isinstance(operation, DenoiseOperation):
-        # Denoise supplies its own core dimensions, coordinates and attributes.
+    if isinstance(operation, ChunkOperation | DenoiseOperation):
+        # Both specify their own dimensions and metadata. In particular,
+        # changing xarray options must not transfer a scan to choose chunks.
         return operation, ExecutionSettings()
     return operation, settings
 
