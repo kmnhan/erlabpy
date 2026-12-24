@@ -248,9 +248,29 @@ class _FitOperation(CallOperation):
         *,
         authorization: object | None = None,
     ) -> xr.DataArray:
-        return self.invocation(authorization=authorization).evaluate(
-            {**inputs, "data": data}
-        )
+        return self.evaluate({**inputs, "data": data}, authorization=authorization)
+
+    def evaluate(
+        self,
+        operands: Mapping[str, xr.DataArray],
+        *,
+        authorization: object | None = None,
+    ) -> xr.DataArray:
+        from erlab._provenance._settings import ExecutionSettings
+        from erlab._provenance._trust import provenance_operation_requires_code_trust
+
+        # Construct the call in the worker too. Decoding an lmfit result
+        # evaluates its model before the correction itself starts.
+        if authorization is not None and provenance_operation_requires_code_trust(self):
+            return ExecutionSettings.capture().run_isolated(
+                self._evaluate_fit, operands, authorization
+            )
+        return self._evaluate_fit(operands, authorization)
+
+    def _evaluate_fit(
+        self, operands: Mapping[str, xr.DataArray], authorization: object | None
+    ) -> xr.DataArray:
+        return self.invocation(authorization=authorization).evaluate(operands)
 
 
 class FitParameterSelectionOperation(CallOperation):

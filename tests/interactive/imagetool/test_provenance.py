@@ -9762,6 +9762,44 @@ def test_fit_provenance_normalization_preserves_unauthorized_and_live_values(
     )
 
 
+def test_live_correction_keeps_custom_edge_fit_in_its_interpreter(tmp_path) -> None:
+    import os
+
+    import lmfit
+
+    evaluations = tmp_path / "evaluations"
+
+    def edge(x, slope=0.03):
+        import os
+
+        with evaluations.open("a") as log:
+            print(os.getpid(), file=log)
+        return slope * x
+
+    alpha = np.linspace(-1.0, 1.0, 9)
+    positions = xr.DataArray(0.03 * alpha, coords={"alpha": alpha})
+    fit = positions.xlm.modelfit("alpha", model=lmfit.Model(edge))
+    scan = xr.DataArray(
+        np.arange(189.0).reshape(9, 21),
+        coords={"alpha": alpha, "eV": np.linspace(-0.1, 0.1, 21)},
+    )
+    spec = full_data(CorrectWithEdgeOperation(edge_fit=fit, shift_coords=False))
+    entries = provenance_code_trust_entries(spec, location_prefix="source")
+    evaluations.unlink()
+    with pytest.raises(PermissionError):
+        spec.apply(scan)
+    assert not evaluations.exists()
+
+    corrected = spec.apply(scan, authorization=_authorize_execution(entries))
+    xr.testing.assert_allclose(
+        corrected,
+        erlab.analysis.transform.shift(scan, -positions, "eV", shift_coords=False),
+    )
+    processes = {int(pid) for pid in evaluations.read_text().splitlines()}
+    assert len(processes) == 1
+    assert os.getpid() not in processes
+
+
 def test_approved_custom_fit_provenance_stays_opaque(monkeypatch) -> None:
     import base64
     import io

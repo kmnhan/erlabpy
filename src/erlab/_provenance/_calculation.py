@@ -188,9 +188,9 @@ class Calculation:
             with operation_context(operation):
                 call, settings = operation_call(operation, self.execution)
                 if isinstance(call, ModelFitOperation):
-                    invocation = call.invocation(authorization=authorization)
-                    run = settings.run_isolated if self.code_entries else settings.run
-                    data = run(invocation.evaluate, self.inputs)
+                    data = settings.run(
+                        call.evaluate, self.inputs, authorization=authorization
+                    )
                 else:
                     data = settings.run(
                         typing.cast("CallOperation", call).evaluate, self.inputs
