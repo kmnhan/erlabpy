@@ -516,6 +516,7 @@ class _ToolStep:
     execution: ExecutionSettings | None = None
     imported: ImportedResult | None = None
     completed: CompletedCalculation | CompletedFits | None = None
+    recalculate: bool | None = None
 
     @classmethod
     def edit(
@@ -5134,11 +5135,22 @@ class ProvenanceGraph:
             raise RuntimeError("Cannot change provenance during result delivery")
         return self._generation
 
-    def apply_tool(self, uid: str, *steps: ToolProvenanceOperation) -> str | None:
-        """Apply to accepted inputs. An empty submission clears the result."""
+    def apply_tool(
+        self,
+        uid: str,
+        operation: ToolProvenanceOperation,
+        *more: ToolProvenanceOperation,
+    ) -> str | None:
+        """Apply the requested operations to the accepted inputs."""
         self._check_owner()
-        edit = _ToolStep.edit(self._entries[uid], steps)
+        edit = _ToolStep.edit(self._entries[uid], (operation, *more))
         return self.dispatch(lambda: self._apply_edit(edit))
+
+    def clear_tool(self, uid: str, *, recalculate: bool | None = None) -> None:
+        """Discard a result in the current command, retaining its accepted inputs."""
+        self._write_generation()
+        edit = _ToolStep.edit(self._entries[uid], ())
+        self._apply_edit(replace(edit, recalculate=recalculate))
 
     def import_tool_result(self, uid: str, result: ImportedResult) -> None:
         """Replace the checkpoints of an external tool with no native producer."""
@@ -5973,6 +5985,8 @@ class ProvenanceGraph:
                 raise _SupersededEvaluation(
                     "The selected inputs changed while an edit was waiting"
                 )
+            if submitted.recalculate is not None:
+                entry = replace(entry, recalculate=submitted.recalculate)
             requested[root] = replace(submitted, entry=entry)
         closed: dict[str, Binding] = {}
         checkpoints: dict[str, CheckpointStep | _ToolStep | None] = {}

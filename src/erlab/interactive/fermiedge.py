@@ -797,9 +797,22 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             # A history entry can describe a previous fit. Its arrays cannot
             # replace the accepted one. Submit only the operation.
             if state.fit_operation != self._accepted_fit:
-                owner.graph.apply_tool(
-                    owner.uid, *((state.fit_operation,) if state.fit_operation else ())
-                )
+                if state.fit_operation is None:
+                    cleared = state.model_copy(
+                        update={"fit_snapshot": None, "fit_options": {}}, deep=True
+                    )
+
+                    def clear() -> None:
+                        self._apply_status(cleared)
+
+                    def restore() -> None:
+                        self._clear_calculation(
+                            clear, recalculate=cleared.refit_on_source_update
+                        )
+
+                    self._dispatch_editor_change(restore)
+                    return
+                owner.graph.apply_tool(owner.uid, state.fit_operation)
             self._apply_status(
                 state.model_copy(
                     update={

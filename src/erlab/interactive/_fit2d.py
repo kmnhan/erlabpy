@@ -1672,30 +1672,30 @@ class Fit2DTool(Fit1DTool):
 
     def _do_transpose(self) -> None:
         """Transpose the full 2D data (swap axes)."""
-        if (owner := self._input_owner) is not None:
-            owner.graph.apply_tool(owner.uid)
-            self._transpose_full_data()
-        else:
-            self._transpose_full_data()
-            self._notify_data_changed()
+        self._dispatch_editor_change(self._transpose_data)
+
+    def _transpose_data(self) -> None:
+        # Retry with the same target if a redraw fails after changing the axes.
+        data = self._data_full.transpose()
+        weights = self._direct_weights_full
+        uncertainty = self._uncertainty_full
+        self._clear_calculation(
+            functools.partial(
+                self._transpose_full_data,
+                data,
+                uncertainty=(
+                    uncertainty.transpose()
+                    if uncertainty is not None and weights is None
+                    else None
+                ),
+                direct_weights=None if weights is None else weights.transpose(),
+                data_name=self._data_name_full,
+            )
+        )
 
     @_rebuild_ui(mark_fresh=False)
-    def _transpose_full_data(self) -> None:
-        self._init_full_data_state(
-            self._data_full.transpose(),
-            uncertainty=(
-                None
-                if self._uncertainty_full is None
-                or self._direct_weights_full is not None
-                else self._uncertainty_full.transpose()
-            ),
-            direct_weights=(
-                None
-                if self._direct_weights_full is None
-                else self._direct_weights_full.transpose()
-            ),
-            data_name=self._data_name_full,
-        )
+    def _transpose_full_data(self, data, **kwargs) -> None:
+        self._init_full_data_state(data, **kwargs)
 
     @QtCore.Slot()
     def _domain_changed(self) -> None:
@@ -2803,6 +2803,9 @@ class Fit2DTool(Fit1DTool):
             case _:
                 pass
 
+        self._dispatch_editor_change(self._reset_all_rows)
+
+    def _reset_all_rows(self) -> None:
         source_params_full: list[lmfit.Parameters | None]
         if self._initial_params_template is not None:
             if not self._current_fit_execution_allowed(focus_on_block=True):
@@ -2839,13 +2842,16 @@ class Fit2DTool(Fit1DTool):
             ),
         )
         code_changed = candidate_entries != self._fit_code_entries
-        self._invalidate_fit_result_payload()
 
-        def apply_change() -> None:
+        def prepare() -> None:
             params_full = [
                 None if params is None else params.copy()
                 for params in source_params_full
             ]
+            self._clear_calculation(functools.partial(reset, params_full))
+
+        def reset(params_full: list[lmfit.Parameters | None]) -> None:
+            self._invalidate_fit_result_payload()
             self._params_full = params_full
             self._params_from_coord_full = [{} for _ in range(len(params_full))]
             self._result_ds_full = [None] * len(params_full)
@@ -2855,19 +2861,19 @@ class Fit2DTool(Fit1DTool):
             self._refresh_contents_from_index()
             self._update_param_plot_options()
             self._update_param_plot()
-            if (owner := self._input_owner) is not None:
-                owner.graph.apply_tool(owner.uid)
-            else:
-                self._notify_data_changed()
             self._mark_fit_stale()
 
-        self._apply_local_code_inventory_change(
+        allowed = self._apply_local_code_inventory_change(
             self._fit_code_entries,
             candidate_entries,
             evaluation_entries,
-            apply_change,
+            prepare,
             focus_on_block=True,
         )
+        if not allowed and self._pending_persisted_fit_is_current is not None:
+            # Discarding a deferred fit needs no model evaluation. A later
+            # approval must not restore a result the user has cleared.
+            self._clear_calculation(self._invalidate_fit_result_payload)
 
     def _set_fit_running(
         self,

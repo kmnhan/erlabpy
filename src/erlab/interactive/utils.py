@@ -3795,6 +3795,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self._save_tool_data_references = False
         self._save_graph_results: frozenset[str] | None = None
         self._disabled_for_draw = False
+        self._pending_reset: Callable[[], None] | None = None
         self._save_tool_data_reference_node_uids: frozenset[str] | None = None
         self._save_tool_data_reference_validator: (
             Callable[[Mapping[str, typing.Any], xr.DataArray], bool] | None
@@ -4667,7 +4668,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if items:
             owner.graph.import_tool_result(owner.uid, self._external_result(items))
         else:
-            owner.graph.apply_tool(owner.uid)
+            owner.graph.dispatch(lambda: owner.graph.clear_tool(owner.uid))
 
     def _make_refit_control(
         self, parent: QtWidgets.QWidget | None = None
@@ -4742,6 +4743,47 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             if report is None
             else cls._code_trust_payload_entries_from_saved_dataset(report) or (),
         )
+
+    @typing.final
+    def _dispatch_editor_change(self, prepare: Callable[[], None]) -> None:
+        """Order the whole edit, including its choice of axes or parameters."""
+        owner = self._input_owner
+        if owner is None:
+            prepare()
+            return
+
+        def apply() -> None:
+            if owner.tool_window is self and qt_is_valid(self):
+                prepare()
+
+        owner.graph.dispatch(apply)
+
+    @typing.final
+    def _clear_calculation(
+        self, reset: Callable[[], None], *, recalculate: bool | None = None
+    ) -> None:
+        """Clear the accepted result and reset controls in the same command."""
+        owner = self._input_owner
+        if owner is None:
+            reset()
+            self._notify_data_changed()
+            return
+        # Clearing is synchronous. Only the view installer reads this function.
+        self._pending_reset = reset
+        try:
+            owner.graph.clear_tool(owner.uid, recalculate=recalculate)
+        finally:
+            self._pending_reset = None
+
+    @typing.final
+    def _prepare_editor_change(
+        self, calculation: EvaluatedCalculation
+    ) -> Callable[[], Callable[[], None] | None]:
+        if self._pending_reset is None:
+            return self._prepare_graph_view(calculation)
+        if calculation.result is not None or calculation.inputs_changed:
+            raise RuntimeError("Cannot reset an editor for a different calculation")
+        return self._pending_reset
 
     def _prepare_graph_view(
         self, calculation: EvaluatedCalculation

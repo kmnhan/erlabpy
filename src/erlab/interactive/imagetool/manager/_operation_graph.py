@@ -1750,7 +1750,9 @@ class _ManagedOperations(QtCore.QObject):
             if tool.isEnabled():
                 tool._disabled_for_draw = True
                 tool.setEnabled(False)
-            key = self.graph.current_revision(node.uid)
+            # Clearing a result keeps its revision for existing views. A later
+            # editor command can replace the view without changing that ID.
+            token = node.snapshot_token
 
             def retry() -> None:
                 if (
@@ -1758,7 +1760,7 @@ class _ManagedOperations(QtCore.QObject):
                     or node.tool_window is not tool
                     or not erlab.interactive.utils.qt_is_valid(tool)
                     or node.uid not in self.graph
-                    or self.graph.current_revision(node.uid) != key
+                    or node.snapshot_token != token
                 ):
                     return
                 with (
@@ -1908,7 +1910,7 @@ class _ManagedOperations(QtCore.QObject):
                         draw = (
                             None
                             if tool is None
-                            else tool._prepare_graph_view(update.calculation)
+                            else tool._prepare_editor_change(update.calculation)
                         )
                         previews.append((node, draw))
                 else:

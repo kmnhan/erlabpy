@@ -1886,11 +1886,135 @@ def test_new_input_without_a_result_survives_reopen(calculation, qtbot, tmp_path
         )
 
 
+@contextlib.contextmanager
+def _reject_installation(graph, monkeypatch):
+    install = graph._install
+
+    @contextlib.contextmanager
+    def reject(updates):
+        with install(updates):
+            raise ValueError("Rejected change")
+        yield
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "_install", reject)
+        with pytest.raises(ValueError, match="Rejected change"):
+            yield
+
+
 @pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
-def test_transpose_discards_accepted_fit(calculation, tmp_path):
+@pytest.mark.parametrize("action", ["transpose", "reset"])
+def test_rejected_clear_preserves_the_editor(calculation, monkeypatch, action):
+    from qtpy import QtWidgets
+
+    manager, editor, _ = calculation
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    original = graph.entry(editor)
+    scan = tool._data_full
+    fits = tuple(tool._result_ds_full)
+    status = tool._saved_tool_status()
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "question",
+        lambda *args, **kwargs: QtWidgets.QMessageBox.StandardButton.Yes,
+    )
+    change = tool._reset_params_all if action == "reset" else tool._do_transpose
+    with _reject_installation(graph, monkeypatch):
+        change()
+    assert graph.entry(editor) == original
+    assert tool._data_full is scan
+    assert tool._saved_tool_status() == status
+    assert all(a is b for a, b in zip(fits, tool._result_ds_full, strict=True))
+
+
+@pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
+def test_transpose_from_a_listener_runs_after_delivery(calculation):
+    manager, editor, _ = calculation
+    graph = manager._operations.graph
+    tool = manager.get_childtool(editor)
+    old = tool._data_full.dims
+    new = old[::-1]
+    observations = []
+
+    def transpose_again():
+        observations.append(tool._data_full.dims)
+        if len(observations) == 1:
+            tool._do_transpose()
+            observations.append(tool._data_full.dims)
+
+    tool.sigDataChanged.connect(transpose_again)
+    try:
+        tool._do_transpose()
+    finally:
+        tool.sigDataChanged.disconnect(transpose_again)
+
+    assert observations == [new, new, old]
+    assert tool._data_full.dims == old
+    assert not graph.tool_result_revisions(editor)
+
+
+@pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
+@pytest.mark.parametrize("supersede", [False, True])
+def test_transpose_retry_uses_only_the_latest_layout(
+    calculation, monkeypatch, qtbot, supersede
+):
+    from qtpy import QtCore
+
+    manager, editor, _ = calculation
+    tool = manager.get_childtool(editor)
+    graph = manager._operations.graph
+    original = tool._data_full
+    rebuild = tool._transpose_full_data
+    draws = []
+
+    def fail_once(*args, **kwargs):
+        rebuild(*args, **kwargs)
+        draws.append(tool._data_full.dims)
+        if len(draws) == 1:
+            raise RuntimeError("failed after drawing the axes")
+
+    monkeypatch.setattr(tool, "_transpose_full_data", fail_once)
+    tool._do_transpose()
+    assert not tool.isEnabled()
+    first = graph.current_revision(editor)
+    if supersede:
+        tool._do_transpose()
+        assert graph.current_revision(editor) == first
+        assert tool.isEnabled()
+    # Drain the queued retry even if the newer edit has already enabled the tool.
+    QtCore.QCoreApplication.processEvents()
+    qtbot.wait_until(tool.isEnabled)
+    expected = original if supersede else original.transpose()
+    assert draws == [original.dims[::-1], expected.dims]
+    xr.testing.assert_identical(tool._data_full, expected)
+
+
+@pytest.mark.parametrize("calculation", [Fit2DTool], indirect=True)
+def test_transpose_discards_accepted_fit(calculation, tmp_path, qtbot, monkeypatch):
     manager, editor, results = calculation
     tool = manager.get_childtool(editor)
-    tool._do_transpose()
+    expected = tool._data_full.transpose()
+    controller = manager._workspace_controller
+    path = tmp_path / "transposed.itws"
+    monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **kw: path)
+    seen = []
+    finished = []
+
+    def save():
+        if not seen:
+            seen.append(tool._data_full.dims)
+            controller.save(native=False, on_finished=finished.append)
+
+    tool.sigDataChanged.connect(save)
+    try:
+        tool._do_transpose()
+        qtbot.wait_until(lambda: bool(finished), timeout=10000)
+    finally:
+        tool.sigDataChanged.disconnect(save)
+    assert finished == [True]
+    _wait_for_workspace_cleanup(qtbot, controller)
+    assert seen == [expected.dims]
 
     def check():
         graph = manager._operations.graph
@@ -1903,13 +2027,12 @@ def test_transpose_discards_accepted_fit(calculation, tmp_path):
             )
 
     check()
-    path = tmp_path / "transposed.itws"
-    controller = manager._workspace_controller
-    controller.saving._save_workspace_document(path)
+    xr.testing.assert_identical(tool._data_full, expected)
     assert controller.loading._load_workspace_file(
         path, replace=True, associate=True, mark_dirty=False, select=False
     )
     tool = manager.get_childtool(editor)
+    xr.testing.assert_identical(tool._data_full, expected)
     check()
     tool.y_min_spin.setValue(1)
     check()
@@ -4964,18 +5087,7 @@ def _reject_input_change(manager, editor, monkeypatch):
     source.slicer_area.replace_source_data(source.current_public_data() * 2)
     manager._workspace_controller._drain_workspace_deferred_events()
 
-    from contextlib import contextmanager
-
-    install = graph._install
-
-    @contextmanager
-    def reject(updates):
-        with install(updates):
-            raise ValueError("Rejected input")
-        yield
-
-    monkeypatch.setattr(graph, "_install", reject)
-    with pytest.raises(ValueError, match="Rejected input"):
+    with _reject_installation(graph, monkeypatch):
         graph.refresh(editor)
     assert graph.entry(editor) == entry
     assert graph.is_stale(editor)
@@ -5731,6 +5843,70 @@ def test_newer_revision_recovers_before_draw_retry(manager_context, monkeypatch,
         assert failed != graph.current_revision(uid)
         qtbot.wait_until(tool.isEnabled, timeout=1000)
         xr.testing.assert_allclose(tool.result, _value(graph, uid))
+
+
+@pytest.mark.parametrize("calculation", [GoldTool], indirect=True)
+def test_removing_gold_fit_from_history_keeps_results_on_rejection(
+    calculation, monkeypatch
+):
+    manager, editor, _ = calculation
+    tool = manager.get_childtool(editor)
+    graph = manager._operations.graph
+    tool._flush_pending_history_write()
+    before = tool.tool_status
+    assert before.fit_operation is not None
+    target = before.model_copy(
+        update={
+            "fit_operation": None,
+            "fit_snapshot": None,
+            "refit_on_source_update": not before.refit_on_source_update,
+        }
+    )
+    with _reject_installation(graph, monkeypatch):
+        tool._restore_history_state(target)
+    assert tool.tool_status == before
+    assert graph.tool_application(editor).operation == before.fit_operation
+
+    tool._restore_history_state(target)
+    assert not graph.tool_result_revisions(editor)
+    assert tool.result is None
+    assert tool.tool_status.fit_operation is None
+    assert graph.recalculate_on_update(editor) is target.refit_on_source_update
+    assert tool.isEnabled()
+
+
+def test_rejected_undo_preserves_result_controls_and_history(
+    manager_context, qtbot, monkeypatch
+):
+    with manager_context() as manager:
+        tool, scan = _output_tool(DenoiseTool, None, None)
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        uid = add_source_childtool(manager, tool, index, show=False)
+        graph = manager._operations.graph
+        _start_denoising(tool, monkeypatch)
+        qtbot.wait_until(tool.open_btn.isEnabled)
+        tool._flush_pending_history_write()
+        before = tool.tool_status
+        result = tool.result
+        key = graph.current_revision(uid)
+        target = tool._prev_states[-2]
+        assert target.applied is None
+        assert target.parameters != before.parameters
+        with _reject_installation(graph, monkeypatch):
+            tool.undo()
+
+        assert graph.current_revision(uid) == key
+        xr.testing.assert_identical(tool.result, result)
+        assert tool.tool_status == before
+        assert tool.undoable
+        assert not tool.redoable
+        tool.undo()
+        assert not graph.tool_result_revisions(uid)
+        assert tool._result is None
+        assert tool.tool_status.parameters == target.parameters
+        assert tool.redoable
 
 
 def test_clear_while_stale_never_installs_a_new_input(

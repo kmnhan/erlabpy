@@ -5433,6 +5433,28 @@ execution settings still match. Test that changing the plot pixels
 cannot change a result and changing the source or settings invalidates
 it. Canceling a preview must release its data without publishing a step.
 
+#### Editor changes that clear a result
+
+Check actions that change the editor and discard a result together. A
+Save from the first notification must reopen with the new axis order
+and no current fit. A rejected reset must preserve the previous fit
+and its parameters. Submit these actions in the same order as other
+graph edits. Keep widget state in the view. Install it only for the
+accepted change and before the first notification. Include nested edits
+and verify that a failed redraw cannot apply a transpose twice.
+
+Check the same boundary when Undo clears the result of a worker. If
+installation fails, the controls, displayed result and Undo and Redo
+positions must still agree. A retry must clear exactly the intended
+result. Keep this command independent of the editor and its widgets.
+
+The graph has distinct commands for applying an operation and clearing
+a result. A clear can restore the refit setting with the same edit. The
+editor prepares its controls for the normal draw phase. The graph holds
+no widget or view callback. A retry checks the window token because two
+layout changes can keep the same data revision. Reset All can discard
+a pending, unapproved fit without running its model.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

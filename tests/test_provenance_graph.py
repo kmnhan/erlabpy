@@ -1786,7 +1786,7 @@ def test_tool_cannot_take_over_a_scan(graph):
 
     measured = graph.add_source("scan", xr.DataArray([1.0]))
     with pytest.raises(ValueError, match="calculation"):
-        graph.apply_tool("scan")
+        graph.clear_tool("scan")
     with pytest.raises(ValueError, match="already exists"):
         graph.register_tool(
             "scan", (ToolInput("data", Follow("scan"), measured, primary=True),), {}
@@ -2145,7 +2145,7 @@ def test_request_does_not_expose_mutable_selection_parameters(graph):
     xr.testing.assert_identical(
         graph.read_operand(graph.tracked_inputs("fit")[0]), raw[1:]
     )
-    graph.apply_tool("fit")
+    graph.clear_tool("fit")
     xr.testing.assert_identical(
         graph.read_operand(graph.entry("fit").tracked_inputs[0]), raw[1:]
     )
@@ -2441,7 +2441,7 @@ def test_refresh_does_not_duplicate_a_staged_worker(file_graph):
     graph.reload(f"view-{request.entry_id}")
     assert not jobs
     with pytest.raises(ValueError, match="refresh"):
-        graph.apply_tool(request.entry_id)
+        graph.clear_tool(request.entry_id)
     assert graph.pending_request(request.entry_id) is request
     graph.abort_tool(request)
     assert graph.pending_request(request.entry_id) is None
@@ -2578,7 +2578,7 @@ def test_plan_checks_later_calculations_before_reading_files(file_graph):
     assert graph.reload("view-left", additional=("view-right",)) is None
     ((request, _),) = jobs
     with pytest.raises(ValueError, match="refresh"):
-        graph.apply_tool(request.entry_id)
+        graph.clear_tool(request.entry_id)
     graph.abort_tool(request)
 
 
@@ -2965,7 +2965,7 @@ def test_refresh_waits_for_one_fit_and_resumes_only_requested_views():
     # A separate editor request cannot discard the planned inputs or
     # the requirement to produce a result for the two waiting views.
     with pytest.raises(ValueError, match="refresh"):
-        graph.apply_tool("fit")
+        graph.clear_tool("fit")
     assert len(jobs) == 2
     request, run = jobs[-1]
     assert request.inputs[0].revision_id == "new"
@@ -3142,7 +3142,7 @@ def test_tool_edits_cannot_replace_operations(graph, action):
             graph.register_tool("result", (), {})
     else:
         with pytest.raises(ValueError, match="calculation"):
-            graph.apply_tool("result")
+            graph.clear_tool("result")
     assert graph.entry("result") == before
     assert not graph.is_stale("result")
 
@@ -6408,7 +6408,7 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
     _first, other2 = accept("copy", 2)
     assert graph.next_inputs("result") == (("data", other2),)
     assert not graph.is_stale("window")
-    graph.apply_tool("copy")
+    graph.clear_tool("copy")
     with pytest.raises(ValueError, match="no result"):
         graph.refresh("result")
     xr.testing.assert_identical(
@@ -6451,7 +6451,7 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
     xr.testing.assert_identical(
         restored.data(restored.refresh("window")), scan.fillna(-1)
     )
-    graph.apply_tool("editor")
+    graph.clear_tool("editor")
     restored = restore()
     with pytest.raises(ValueError, match="no result"):
         restored.refresh("window")

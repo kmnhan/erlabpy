@@ -194,7 +194,11 @@ class StatefulWindow(QtWidgets.QMainWindow, typing.Generic[M]):
 
     def _undo_recorded_state(self) -> None:
         self._next_states.append(self._prev_states.pop())
-        self._history_state = self._prev_states[-1]
+        try:
+            self._history_state = self._prev_states[-1]
+        except Exception:
+            self._prev_states.append(self._next_states.pop())
+            raise
 
     @typing.final
     @QtCore.Slot()
@@ -210,7 +214,11 @@ class StatefulWindow(QtWidgets.QMainWindow, typing.Generic[M]):
     def _redo_recorded_state(self) -> None:
         next_state = self._next_states.pop()
         self._prev_states.append(next_state)
-        self._history_state = next_state
+        try:
+            self._history_state = next_state
+        except Exception:
+            self._next_states.append(self._prev_states.pop())
+            raise
 
     def _register_history_spinboxes(
         self, spins: Iterable[QtWidgets.QAbstractSpinBox]

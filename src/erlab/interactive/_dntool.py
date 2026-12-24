@@ -467,6 +467,34 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             self.abort_source_refresh(resume_pending=False)
         self._invalidate_denoise()
         self._discard_restore_work(self._recompute_applied)
+        if not self._restoring_from_dataset and status.applied is None:
+            target = status.model_copy(deep=True)
+
+            def clear() -> None:
+                self._restore_controls(target)
+                self._applied = None
+                self._result_settings = ExecutionSettings()
+                self._clear_result()
+
+            self._dispatch_editor_change(lambda: self._clear_calculation(clear))
+            return
+        self._restore_controls(status)
+        if self._restoring_from_dataset:
+            # Restore the saved result or recompute it if the array is missing.
+            self._applied = status.applied
+            self._result_settings = ExecutionSettings.from_options(
+                status.execution_options
+            )
+            self._clear_result()
+        elif reuse_result:
+            self._update_status()
+        elif status.applied is not None:
+            try:
+                self._start_denoise(status.applied, self._data, restore_history=True)
+            except Exception as exc:
+                self._show_denoise_error(exc)
+
+    def _restore_controls(self, status: StateModel) -> None:
         self.data_name = status.data_name
         widgets = (
             self.energy_spin,
@@ -492,27 +520,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         )
         del blockers
         self._failed = False
-        if self._restoring_from_dataset:
-            # Restore the saved result or recompute it if the array is missing.
-            self._applied = status.applied
-            self._result_settings = ExecutionSettings.from_options(
-                status.execution_options
-            )
-            self._clear_result()
-        elif reuse_result:
-            self._update_status()
-        elif status.applied is not None:
-            try:
-                self._start_denoise(status.applied, self._data, restore_history=True)
-            except Exception as exc:
-                self._show_denoise_error(exc)
-        elif (owner := self._input_owner) is not None:
-            owner.graph.apply_tool(owner.uid)
-        else:
-            self._applied = None
-            self._result_settings = ExecutionSettings()
-            self._clear_result()
-            self._notify_data_changed()
 
     def _operation(
         self, params: _Parameters, data: xr.DataArray | None = None
