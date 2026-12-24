@@ -314,7 +314,7 @@ def _descriptors(
 def _load(
     source: bytes,
     path: Path,
-    source_hash: str,
+    source_hash: str | None,
     loader_id: str,
     file_path: Path,
     parameters: Mapping[str, typing.Any],

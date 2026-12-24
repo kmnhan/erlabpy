@@ -7,7 +7,7 @@ import pathlib
 import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import xarray as xr
@@ -27,6 +27,7 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     file_load,
 )
+from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     import os
@@ -377,6 +378,8 @@ class _ResolvedLoadFunc:
     cast_float64: bool
     extension_source_hash: str | None = None
     extension_capability_id: str | None = None
+    extension_script: Path | None = None
+    execution: ExecutionSettings = field(default_factory=ExecutionSettings)
 
     @property
     def kwargs_text(self) -> str:
@@ -399,6 +402,7 @@ class _ResolvedLoadFunc:
             target=self.target,
             source_hash=self.extension_source_hash,
             capability_id=self.extension_capability_id,
+            execution=self.execution,
             kwargs=_serialize_loader_kwargs(self.kwargs),
             selection=self.selection,
             cast_float64=self.cast_float64,
@@ -413,7 +417,11 @@ class _ResolvedLoadFunc:
         if self.selection.kind == "parsed_index" or not self.loader_expr:
             return None
 
+        loader_expr = self.loader_expr
         imports = list(self.imports)
+        if self.extension_script is not None and self.execution.options:
+            loader_expr = "erlab.extensions.run_loader"
+            imports = ["import erlab"]
         call_args = self._call_args(file_path, recorded=backing is not None)
         if backing is not None:
             imports.append("import erlab")
@@ -421,7 +429,7 @@ class _ResolvedLoadFunc:
             "np." in argument for argument in call_args
         ):
             imports.append("import numpy as np")
-        call_expr = f"{self.loader_expr}({', '.join(call_args)})"
+        call_expr = f"{loader_expr}({', '.join(call_args)})"
 
         if self.selection.kind == "sequence_index":
             imports.append("import xarray as xr")
@@ -491,6 +499,18 @@ class _ResolvedLoadFunc:
     def _call_args(self, file_path: Path, *, recorded: bool = False) -> list[str]:
         """Return loader call arguments, using compact scan-number syntax when safe."""
         path_expr = "path" if recorded else repr(str(file_path))
+        if self.extension_script is not None and self.execution.options:
+            call_args = [
+                path_expr,
+                f"script={str(self.extension_script)!r}",
+                f"loader_id={self.extension_capability_id!r}",
+                f"source_hash={self.extension_source_hash!r}",
+            ]
+            if self.kwargs:
+                options = _provenance_value_code(_loader_kwargs_for_code(self.kwargs))
+                call_args.append(f"parameters={options}")
+            call_args.append(f"execution_options={self.execution.as_dict()!r}")
+            return call_args
         if self.kind == "extension_loader":
             call_args = [f"pathlib.Path({path_expr})"]
             call_args.extend(
@@ -750,6 +770,7 @@ def _extension_loader_load_code(
     *,
     assign: str,
     loader_expression: str,
+    script_path: Path,
     backing: FileVersion | None = None,
 ) -> str:
     """Build one structured file load from an existing script binding."""
@@ -768,6 +789,8 @@ def _extension_loader_load_code(
         cast_float64=replay_call.cast_float64,
         extension_source_hash=typing.cast("str", replay_call.source_hash),
         extension_capability_id=typing.cast("str", replay_call.capability_id),
+        extension_script=script_path,
+        execution=replay_call.execution,
     )
     code = resolved.load_code(
         pathlib.Path(load_source.path), assign=assign, backing=backing
@@ -855,6 +878,8 @@ def _resolve_load_func(
             cast_float64=cast_float64,
             extension_source_hash=extension_source_hash,
             extension_capability_id=extension_capability_id,
+            extension_script=None if registered is None else registered[0],
+            execution=getattr(source, "execution", None) or ExecutionSettings(),
         )
 
     func_instance = getattr(loader, "__self__", None)
@@ -987,6 +1012,8 @@ def _load_source_details_from_provenance(
                 cast_float64=replay_call.cast_float64,
                 extension_source_hash=replay_call.source_hash,
                 extension_capability_id=replay_call.capability_id,
+                extension_script=registered_path,
+                execution=replay_call.execution,
             )
             load_code = resolved.load_code(
                 pathlib.Path(load_source.path), assign="data"
@@ -1247,6 +1274,7 @@ def _load_file_source_object(
             source_hash=typing.cast("str", call.source_hash),
             loader_id=typing.cast("str", call.capability_id),
             parameters=_deserialize_loader_kwargs(call.kwargs),
+            execution_options=call.execution.as_dict(),
         )
     else:
         func = _registered_local_callable_loader(call.target)

@@ -2384,6 +2384,23 @@ class FileDataSelection(pydantic.BaseModel):
         return value
 
 
+_EXECUTION_OPTIONS = pydantic.TypeAdapter(dict[str, bool | str])
+
+
+def _parse_execution(value: typing.Any) -> ExecutionSettings:
+    if isinstance(value, ExecutionSettings):
+        return value
+    return ExecutionSettings.from_options(_EXECUTION_OPTIONS.validate_python(value))
+
+
+_RecordedSettings = typing.Annotated[
+    ExecutionSettings,
+    pydantic.BeforeValidator(_parse_execution),
+    pydantic.PlainSerializer(ExecutionSettings.as_dict),
+    pydantic.Field(exclude_if=lambda settings: not settings.options),
+]
+
+
 class FileReplayCall(pydantic.BaseModel):
     """Serializable call information used to reload file-backed provenance."""
 
@@ -2391,6 +2408,7 @@ class FileReplayCall(pydantic.BaseModel):
     target: str
     source_hash: str | None = None
     capability_id: str | None = None
+    execution: _RecordedSettings = ExecutionSettings()
     kwargs: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
     selection: FileDataSelection
     cast_float64: bool = False
@@ -2419,6 +2437,8 @@ class FileReplayCall(pydantic.BaseModel):
     def _validate_replay_call(self) -> typing.Self:
         if not self.target:
             raise ValueError("target must not be empty")
+        if self.execution.options and self.kind != "extension_loader":
+            raise ValueError("Only a registered loader has recorded options")
         if self.kind == "extension_loader" and (
             not self.source_hash or not self.capability_id
         ):
@@ -2527,17 +2547,12 @@ class _LegacyReplayContext(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
 
 
-_EXECUTION_OPTIONS = pydantic.TypeAdapter(dict[str, bool | str])
-
-
 class ReplayStep(pydantic.BaseModel):
     """One operation and its input bindings in a file or script."""
 
     operation: pydantic.SerializeAsAny[ToolProvenanceOperation]
     # A step copied out of the graph keeps the options of that application.
-    execution: ExecutionSettings = pydantic.Field(
-        default=ExecutionSettings(), exclude_if=lambda settings: not settings.options
-    )
+    execution: _RecordedSettings = ExecutionSettings()
     input_bindings: dict[str, str] = pydantic.Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -2562,17 +2577,6 @@ class ReplayStep(pydantic.BaseModel):
     @classmethod
     def _validate_operation(cls, value: typing.Any) -> ToolProvenanceOperation:
         return parse_tool_provenance_operation(value)
-
-    @pydantic.field_validator("execution", mode="before")
-    @classmethod
-    def _parse_execution(cls, value: typing.Any) -> ExecutionSettings:
-        if isinstance(value, ExecutionSettings):
-            return value
-        return ExecutionSettings.from_options(_EXECUTION_OPTIONS.validate_python(value))
-
-    @pydantic.field_serializer("execution")
-    def _execution_options(self, value: ExecutionSettings) -> dict[str, bool | str]:
-        return value.as_dict()
 
     @pydantic.field_validator("input_bindings", mode="before")
     @classmethod

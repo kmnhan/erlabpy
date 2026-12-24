@@ -213,6 +213,11 @@ class _ExtensionLoaderCall:
         repr=False, compare=False
     )
 
+    execution: ExecutionSettings | None = None
+
+    def for_submission(self, execution: ExecutionSettings) -> _ExtensionLoaderCall:
+        return dataclasses.replace(self, execution=execution)
+
     @property
     def script_name(self) -> str:
         return self.snapshot.record.script_name
@@ -315,7 +320,7 @@ class _ExtensionLoaderWorker(QtCore.QRunnable):
         self.path = path
         self.parameters = parameters
         self.catalog_store = catalog_store
-        self.settings = ExecutionSettings.capture()
+        self.settings = call.execution or ExecutionSettings.capture()
         self.source_is_healthy = source_is_healthy
         self.done = threading.Event()
         self.output: xr.DataArray | xr.Dataset | xr.DataTree | None = None
@@ -502,6 +507,15 @@ class _DecoratedLoaderAdapter(LoaderBase):
         self.name = call.manager_loader_name
         self.description = call.descriptor.summary
         self.extensions = set(call.descriptor.extensions) or None  # type: ignore[misc]
+
+    @property
+    def execution(self) -> ExecutionSettings | None:
+        return self._extension_call.execution
+
+    def for_submission(self, execution: ExecutionSettings) -> Callable:
+        return type(self)(
+            self._extension_call.for_submission(execution)
+        ).load_for_manager
 
     @property
     def script_name(self) -> str:

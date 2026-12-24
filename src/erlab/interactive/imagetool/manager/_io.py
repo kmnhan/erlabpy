@@ -20,7 +20,8 @@ from qtpy import QtCore, QtWidgets
 import erlab
 from erlab._provenance._checkpoint import _read_versioned_file
 from erlab._provenance._files import _capture_loader_file, _extension_loader_identity
-from erlab._provenance._model import FileDataSelection
+from erlab._provenance._model import FileDataSelection, FileReplayCall
+from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._acquisition_context import (
     ContextIngressSummary,
@@ -32,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 class _ExtensionLoaderPublication(typing.Protocol):
     """Publication controls retained by a pinned extension loader callable."""
+
+    def for_submission(self, execution: ExecutionSettings) -> Callable: ...
 
     def require_current_for_publication(self) -> None: ...
 
@@ -62,6 +65,24 @@ def _extension_loader_owner(
         return None
     owner = getattr(func, "__self__", func)
     return typing.cast("_ExtensionLoaderPublication", owner)
+
+
+def _submitted_loader(
+    func: Callable, previous: FileReplayCall | None = None
+) -> Callable:
+    """Bind a new submission or keep the settings of an edited file source."""
+    owner = _extension_loader_owner(func)
+    if owner is None:
+        return func
+    if (
+        previous is not None
+        and previous.kind == "extension_loader"
+        and previous.execution.options
+        and _extension_loader_identity(func)
+        == (previous.target, previous.source_hash, previous.capability_id)
+    ):
+        return owner.for_submission(previous.execution)
+    return owner.for_submission(ExecutionSettings.capture())
 
 
 class _DataIngressController:
@@ -629,7 +650,8 @@ class _MultiFileHandler(QtCore.QObject):
         self._manager = weakref.ref(manager)
         self.n_total: int = len(file_list)
         self._queue: collections.deque[pathlib.Path] = collections.deque(file_list)
-        self._func = func
+        # All files in this submission share the settings that the user chose.
+        self._func = _submitted_loader(func)
         self._kwargs = kwargs
 
         self.loaded: list[pathlib.Path] = []

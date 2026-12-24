@@ -802,6 +802,25 @@ def _resolve_registered_script_capability(
         ) from error
 
 
+def _execution_source(
+    script: os.PathLike[str] | str | None,
+    registered_script: str | None,
+    source_hash: str | None,
+    kind: typing.Literal["routine", "loader"],
+    capability_id: str,
+) -> tuple[pathlib.Path, bytes]:
+    if script is not None and registered_script is not None:
+        raise ValueError("script and registered_script cannot both be supplied")
+    if script is not None:
+        return _read_script_source(script)
+    if registered_script is None or source_hash is None:
+        raise ExtensionNotFoundError(
+            "script or both registered_script and source_hash are required"
+        )
+    reference = _registered_source(registered_script, source_hash, kind, capability_id)
+    return reference.registered_path, reference.source_bytes
+
+
 def run_routine(
     data: xr.DataArray,
     *,
@@ -870,19 +889,9 @@ def run_routine(
     """
     if not isinstance(data, xr.DataArray):
         raise TypeError("data must be an xarray.DataArray")
-    if script is not None and registered_script is not None:
-        raise ValueError("script and registered_script cannot both be supplied")
-    if script is not None:
-        path, source = _read_script_source(script)
-    else:
-        if registered_script is None or source_hash is None:
-            raise ExtensionNotFoundError(
-                "script or both registered_script and source_hash are required"
-            )
-        reference = _registered_source(
-            registered_script, source_hash, "routine", routine_id
-        )
-        path, source = reference.registered_path, reference.source_bytes
+    path, source = _execution_source(
+        script, registered_script, source_hash, "routine", routine_id
+    )
     if registered_script is not None or execution_options is not None:
         from erlab._provenance._settings import ExecutionSettings
         from erlab.extensions._routine import run_recorded_routine
@@ -935,6 +944,7 @@ def run_loader(
     registered_script: str | None = None,
     source_hash: str | None = None,
     parameters: Mapping[str, typing.Any] | None = None,
+    execution_options: Mapping[str, bool | str] | None = None,
 ) -> xr.DataArray | xr.Dataset | xr.DataTree:
     """Run one decorated loader without manager or Qt knowledge.
 
@@ -954,6 +964,10 @@ def run_loader(
         verify a direct script.
     parameters
         Loader parameter values.
+    execution_options
+        Xarray calculation options to apply when importing the script, loading
+        the file and computing lazy results. Supplying options also runs a direct
+        script in a separate process.
 
     Returns
     -------
@@ -980,30 +994,26 @@ def run_loader(
     ...     loader_id="load_scan",
     ... )
     """
-    if script is not None and registered_script is not None:
-        raise ValueError("script and registered_script cannot both be supplied")
-    if script is None:
-        if registered_script is None or source_hash is None:
-            raise ExtensionNotFoundError(
-                "script or both registered_script and source_hash are required"
-            )
+    source_path, source = _execution_source(
+        script, registered_script, source_hash, "loader", loader_id
+    )
+    if registered_script is not None or execution_options is not None:
         from erlab._provenance._settings import ExecutionSettings
         from erlab.extensions._routine import _load, run_stored_python
 
-        reference = _registered_source(
-            registered_script, source_hash, "loader", loader_id
-        )
         return run_stored_python(
-            ExecutionSettings.capture(),
+            ExecutionSettings.capture()
+            if execution_options is None
+            else ExecutionSettings.from_options(execution_options),
             _load,
-            reference.source_bytes,
-            reference.registered_path,
-            reference.source_hash,
+            source,
+            source_path,
+            source_hash,
             loader_id,
             pathlib.Path(path),
             parameters or {},
         )
-    loaded = load_script(script, expected_source_hash=source_hash)
+    loaded = _load_script_bytes(source, source_path, expected_source_hash=source_hash)
     entry = loaded.erlab.loaders.get(loader_id)
     if entry is None:
         raise ExtensionNotFoundError(f"Loader {loader_id!r} was not found")

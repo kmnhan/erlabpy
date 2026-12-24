@@ -3399,8 +3399,9 @@ def _extension_script_references(
                 "Extension call does not have a registered local script"
             ) from exc
         exact_source = preserve_versions or (
-            node.kind == "operation"
-            and node.payload["operation"].execution_options is not None
+            bool(node.payload["load_source"].replay_call.execution.options)
+            if _is_extension_loader_node(node)
+            else node.payload["operation"].execution_options is not None
         )
         if exact_source and recorded_hash != reference.source_hash:
             raise ReplayGraphError(
@@ -3617,8 +3618,9 @@ def emit_replay_code(
     for node in graph.nodes:
         reference = extension_references.get(node.key)
         if reference is None or (
-            node.kind == "operation"
-            and node.payload["operation"].execution_options is not None
+            bool(node.payload["load_source"].replay_call.execution.options)
+            if _is_extension_loader_node(node)
+            else node.payload["operation"].execution_options is not None
         ):
             continue
         source_path, _function_name, source_hash = reference
@@ -3752,11 +3754,16 @@ def emit_replay_code(
             if _is_extension_loader_node(node):
                 from erlab._provenance._files import _extension_loader_load_code
 
-                module_name, function_name = extension_binding(node.key)
+                script_path, _, _ = extension_references[node.key]
+                loader_expression = "erlab.extensions.run_loader"
+                if not node.payload["load_source"].replay_call.execution.options:
+                    module_name, function_name = extension_binding(node.key)
+                    loader_expression = f"{module_name}.{function_name}"
                 code = _extension_loader_load_code(
                     node.payload["load_source"],
                     assign=name,
-                    loader_expression=f"{module_name}.{function_name}",
+                    script_path=script_path,
+                    loader_expression=loader_expression,
                     backing=node.payload.get("backing"),
                 )
                 append_code(code, group_imports=True)

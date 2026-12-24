@@ -306,9 +306,12 @@ def test_file_load_edit_dialog_edits_extension_loader_parameters(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
+    from erlab._provenance._settings import ExecutionSettings
+
     data_path = tmp_path / "scan.txt"
     data_path.write_text("1\n")
     source_hash = "a" * 64
+    settings = ExecutionSettings.from_options({"arithmetic_join": "outer"})
     descriptor = erlab.extensions.LoaderDescriptor(
         id="load_lab_data",
         name="Load Lab Data",
@@ -331,9 +334,13 @@ def test_file_load_edit_dialog_edits_extension_loader_parameters(
         loader_id = "load_lab_data"
         __name__ = "load"
 
-        def __init__(self) -> None:
+        def __init__(self, execution=None) -> None:
             self.source_hash = source_hash
             self.descriptor = descriptor
+            self.execution = execution
+
+        def for_submission(self, execution):
+            return _LoaderCall(execution)
 
         def __call__(self, path: pathlib.Path, **kwargs: typing.Any) -> xr.DataArray:
             del path, kwargs
@@ -351,6 +358,7 @@ def test_file_load_edit_dialog_edits_extension_loader_parameters(
             target="lab_loader.py",
             source_hash=source_hash,
             capability_id="load_lab_data",
+            execution=settings,
             kwargs=_serialize_loader_kwargs({"scale": 2.0}),
             selection=FileDataSelection(kind="dataarray"),
         ),
@@ -404,6 +412,7 @@ def test_file_load_edit_dialog_edits_extension_loader_parameters(
     assert replay_call.target == "lab_loader.py"
     assert replay_call.source_hash == source_hash
     assert replay_call.capability_id == "load_lab_data"
+    assert replay_call.execution == settings
     assert _deserialize_loader_kwargs(replay_call.kwargs) == {"scale": 3.0}
 
     parameter_dialog_accepted = False

@@ -586,6 +586,7 @@ class _FileLoadEditDialog(QtWidgets.QDialog):
         replay_steps: tuple[ReplayStep, ...],
     ) -> ToolProvenanceSpec:
         return self._provenance_spec_for(
+            previous=self._replay_call,
             path=self.file_path(),
             selection=self._selection,
             cast_float64=(
@@ -606,6 +607,7 @@ class _FileLoadEditDialog(QtWidgets.QDialog):
         if peer.preserve_loader:
             return _relinked_file_load_spec(peer.spec, self._peer_path(peer))
         return self._provenance_spec_for(
+            previous=replay_call,
             path=self._peer_path(peer),
             selection=replay_call.selection,
             cast_float64=replay_call.cast_float64,
@@ -616,13 +618,17 @@ class _FileLoadEditDialog(QtWidgets.QDialog):
     def _provenance_spec_for(
         self,
         *,
+        previous: FileReplayCall | None,
         path: pathlib.Path,
         selection: FileDataSelection,
         cast_float64: bool,
         active_name: str,
         replay_steps: tuple[ReplayStep, ...],
     ) -> ToolProvenanceSpec:
+        from erlab.interactive.imagetool.manager._io import _submitted_loader
+
         _filter_name, func, kwargs = self.loader_options.checked_filter()
+        func = _submitted_loader(func, previous)
         if self._accepted_extension_parameters is not None:
             kwargs = self._accepted_extension_parameters
         selection = _migrate_legacy_file_data_selection(path, (func, kwargs, selection))

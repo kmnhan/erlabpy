@@ -1983,6 +1983,7 @@ def test_extension_loader_load_code_rejects_unmigrated_selection(
             load_source,
             assign="data",
             loader_expression="script.load_data",
+            script_path=pathlib.Path("lab_loader.py"),
         )
 
 

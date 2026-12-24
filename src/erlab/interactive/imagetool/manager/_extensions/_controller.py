@@ -250,7 +250,7 @@ class _ExtensionController(QtCore.QObject):
             typing.cast("str", replay_call.capability_id),
         )
         return self.execution.run_loader(
-            call,
+            call.for_submission(replay_call.execution),
             pathlib.Path(load_source.path),
             _deserialize_loader_kwargs(replay_call.kwargs),
         )

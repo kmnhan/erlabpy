@@ -5899,6 +5899,90 @@ def test_extensions_menu_is_before_dask(
         assert manager.extensions_menu.objectName() == "manager_extensions_menu"
 
 
+@pytest.mark.parametrize("queued", [False, True])
+def test_registered_loader_retains_submission_settings(
+    manager_context, tmp_path, qtbot, monkeypatch, queued
+):
+    from erlab.interactive.imagetool.manager import _io
+    from tests.interactive.imagetool.manager.helpers import (
+        _exec_generated_code,
+        select_tools,
+    )
+
+    script = tmp_path / "combine.py"
+    script.write_text(
+        """from pathlib import Path
+import numpy as np
+import xarray as xr
+from erlab.extensions import loader
+
+@loader(name="Combine", extensions=("scans",))
+def combine(path: Path) -> xr.DataArray:
+    a = xr.DataArray([2., 4.], coords={"scan": [1, 2]})
+    b = xr.DataArray([float(path.read_text()), 8.], coords={"scan": [2, 3]})
+    value = (a + b).fillna(0).mean().item()
+    return xr.DataArray(np.full((3, 4), value), dims=("beta", "eV"), name="signal")
+"""
+    )
+    path = tmp_path / "data.scans"
+    path.write_text("6")
+    expected = xr.DataArray(np.full((3, 4), 10 / 3), dims=("beta", "eV"), name="signal")
+    with manager_context() as manager, xr.set_options(arithmetic_join="inner"):
+        extensions = manager._extensions
+        catalog, source_hash = extensions.catalog.store.register_script(script)
+        extensions.execution.validate_script(
+            script.name,
+            source_hash,
+            expected_record_generation=catalog.extensions[
+                script.name
+            ].record_generation,
+        )
+        extensions.catalog.refresh()
+        queued_read = threading.Event()
+        release = threading.Event()
+        if queued:
+            run = _io._DataLoader.run
+
+            def wait_for_release(self):
+                queued_read.set()
+                release.wait(timeout=10)
+                run(self)
+
+            monkeypatch.setattr(_io._DataLoader, "run", wait_for_release)
+        with xr.set_options(arithmetic_join="outer"):
+            manager._data_load([str(path)], "combine.py:combine", {})
+            if queued:
+                qtbot.wait_until(queued_read.is_set)
+            else:
+                qtbot.wait_until(
+                    lambda: manager.ntools == 1 and not manager._file_handlers
+                )
+        if queued:
+            release.set()
+            qtbot.wait_until(lambda: manager.ntools == 1 and not manager._file_handlers)
+        node = manager._node_for_target(0)
+        xr.testing.assert_equal(node.current_public_data(), expected)
+        controller = manager._workspace_controller
+        workspace = tmp_path / "data.itws"
+        controller.saving._save_workspace_document(workspace)
+        assert controller.loading._load_workspace_file(
+            workspace, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        manager.get_imagetool(0)
+        node = manager._node_for_target(0)
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._set_metadata_node(node)
+        manager._metadata_copy_full_action.trigger()
+        result = _exec_generated_code(copied.pop(), {})["derived"]
+        xr.testing.assert_equal(result, expected)
+        select_tools(manager, [0])
+        path.write_text("8")
+        manager.reload_selected()
+        xr.testing.assert_equal(node.current_public_data(), xr.full_like(expected, 4))
+        assert xr.get_options()["arithmetic_join"] == "inner"
+
+
 @pytest.mark.parametrize("kind", ["array", "dataset", "tree"])
 def test_loader_options_are_private_from_validation_to_compute(
     manager_context, tmp_path: pathlib.Path, kind: str
