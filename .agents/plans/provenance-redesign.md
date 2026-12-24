@@ -5382,6 +5382,28 @@ checkpoint without a calculation layout now supplies in-memory values
 when read for calculation. Its storage chunks do not define the input
 layout.
 
+Include each type in the operation catalog tests. Check the stored form
+and execute the Python for an accepted curve and an energy resolution
+fit. The calculation and the Python must select the same input range and
+use the same fit parameters.
+
+#### Display filters and automatic chunks
+
+The graph must calculate a display from its accepted source. Submit the
+filter, dimension order and execution settings for each selected window.
+The view can show a preview. Its pixels cannot become an accepted result.
+Use the same command for one window and a selection. Stage the views and
+their undo entries before commit. On failure, restore the old views and
+discard the staged revisions. Notify the selection together. Test an
+altered preview, a failure in a later window, a nested edit and a Save
+during notification. Keep lazy arrays lazy and bound the working memory
+of large selections.
+
+Chunk selection is also part of replay. Resolve automatic chunks without
+changing Dask settings in the calling process. Check simultaneous jobs
+with different recorded settings and verify that a lazy source is not
+read to determine its chunk sizes.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

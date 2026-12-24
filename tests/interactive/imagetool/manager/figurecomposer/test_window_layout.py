@@ -8723,6 +8723,7 @@ def test_figure_composer_toolbar_axes_labels_offer_completion(qtbot, name) -> No
     assert _method_operations(tool, FigureMethodFamily.AXES, f"set_{name}") == ()
 
     edit.setFocus()
+    qtbot.waitUntil(edit.hasFocus)
     edit.completion_shortcut.activated.emit()
     assert edit.completion_completer.completionCount() == len(
         completion_values.LABEL_COMPLETIONS

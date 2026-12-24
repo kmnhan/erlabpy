@@ -2722,6 +2722,7 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
 
     def _current_fit_signature(self) -> ResolutionFit:
         return ResolutionFit(
+            self.y_dim,
             self.y_range,
             **self.fit_params,
             max_nfev=self.nfev_spin.value(),

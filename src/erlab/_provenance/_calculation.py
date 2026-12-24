@@ -56,6 +56,7 @@ def fit_resolution_curve(
 class ResolutionFit(typing.NamedTuple):
     """Arguments of the accepted average and energy resolution fit."""
 
+    along: str
     y_range: tuple[float, float]
     eV_range: tuple[float, float]
     method: str
@@ -70,23 +71,29 @@ class ResolutionFit(typing.NamedTuple):
     timeout: float
     options: dict[str, bool | str]
 
-    def run(self, data: xr.DataArray, cancelled: Callable[[], bool]) -> xr.Dataset:
-        from erlab._provenance._settings import ExecutionSettings
-
-        (along,) = [dim for dim in data.dims if dim != "eV"]
+    def fit_arguments(self) -> dict[str, typing.Any]:
         params = self._asdict()
-        for key in ("y_range", "timeout", "options"):
+        for key in ("along", "y_range", "timeout", "options"):
             del params[key]
         if not self.max_nfev:
             del params["max_nfev"]
+        return params
+
+    def run(self, data: xr.DataArray, cancelled: Callable[[], bool]) -> xr.Dataset:
+        from erlab._provenance._settings import ExecutionSettings
+
+        if data.ndim != 2 or set(data.dims) != {"eV", self.along}:
+            raise ValueError(f"Resolution fitting requires {self.along!r} and 'eV'")
         settings = ExecutionSettings.from_options(self.options)
         curve = settings.run(
-            data.sel({along: slice(*self.y_range)}).mean, [along], keep_attrs=True
+            data.sel({self.along: slice(*self.y_range)}).mean,
+            [self.along],
+            keep_attrs=True,
         )
         ds = settings.run(
             fit_resolution_curve,
             curve,
-            params,
+            self.fit_arguments(),
             start=time.perf_counter(),
             timeout=self.timeout,
             cancelled=cancelled,

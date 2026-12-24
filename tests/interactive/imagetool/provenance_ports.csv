@@ -19,6 +19,8 @@ drop_scalar_coords,erlab.analysis.transform.drop_scalar_coords
 extension_routine,Versioned erlab.extensions.run_routine with its registered routine and execution settings
 fillna,DataArray.fillna with the recorded finite scalar
 fit_parameter_selection,erlab.analysis.fit.select_parameter on the accepted parameter values and standard errors
+fit_resolution,erlab.analysis.gold.quick_fit over the selected angle or momentum range
+fit_rows,DataArray.xlm.modelfit for the recorded curves and starting values
 float64,DataArray.astype('float64') for ImageTool display
 gaussian_filter,erlab.analysis.image.gaussian_filter
 gold_correction,erlab.analysis.gold.correct_with_edge on a target spectrum with an accepted edge model

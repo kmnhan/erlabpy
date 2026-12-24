@@ -259,11 +259,12 @@ class FitRowsOperation(ToolProvenanceOperation):
         indices = [r.index for r in self.rows]
         if self.row_dim is None and indices != [0]:
             raise ValueError("A single curve requires one set of parameters")
-        if not indices or indices != sorted(set(indices)):
+        known = set(indices)
+        if not indices or indices != sorted(known):
             raise ValueError("Specify each fitted row once, in index order")
         if len({r.fit_dim for r in self.rows}) != 1:
             raise ValueError("All rows must use the same axes and inputs")
-        if any(set(row.seeds).difference(indices) for row in self.rows):
+        if any(index not in known for row in self.rows for index in row.seeds):
             raise ValueError("Missing a starting curve")
         self.ordered()
         return self
@@ -277,12 +278,17 @@ class FitRowsOperation(ToolProvenanceOperation):
         return () if self.weighting is None else (self.weighting,)
 
     def derivation_entry(self) -> DerivationEntry:
-        if self.row_dim is None:
-            return DerivationEntry("Fit a curve", None)
+        if any(not isinstance(row.model, str) for row in self.rows):
+            return DerivationEntry(self.derivation_label(), None)
         return super().derivation_entry()
 
     def derivation_label(self) -> str:
-        return f"Fit {len(self.rows)} curves"
+        return "Fit a curve" if len(self.rows) == 1 else f"Fit {len(self.rows)} curves"
+
+    def statement_code(
+        self, input_name: str, *, output_name: str, source_name: str | None = None
+    ) -> str:
+        return self._render(input_name, {}, output_name)
 
     def _render(
         self,
@@ -644,8 +650,24 @@ class ResolutionOperation(ToolProvenanceOperation):
     op: typing.Literal["fit_resolution"] = "fit_resolution"
     signature: ResolutionFit
 
-    def derivation_entry(self) -> DerivationEntry:
-        return DerivationEntry("Fit energy resolution", None)
+    def derivation_label(self) -> str:
+        return "Fit energy resolution"
+
+    def statement_code(
+        self, input_name: str, *, output_name: str, source_name: str | None = None
+    ) -> str:
+        import erlab
+        from erlab._provenance._calls import Call
+
+        fit = self.signature
+        selection = Call.indexed_method("sel", {fit.along: slice(*fit.y_range)})
+        call = Call.function(
+            erlab.analysis.gold.quick_fit, args=(selection,), kwargs=fit.fit_arguments()
+        )
+        expression = call.expression({"data": input_name}, multiline=True)
+        return ExecutionSettings.from_options(fit.options).wrap_code(
+            f"{output_name} = {expression}.modelfit_best_fit"
+        )
 
     def calculate(
         self, inputs: Mapping[str, xr.DataArray], cancelled: Callable[[], bool]

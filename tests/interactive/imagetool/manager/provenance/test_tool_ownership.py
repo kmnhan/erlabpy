@@ -4944,6 +4944,8 @@ def _curve_tool(cls, gold, *, deferred=False):
         tool = ResolutionTool(
             _delayed_scan(scan) if deferred else scan, data_name="scan"
         )
+        # A fresh headless process may compile fitting code on its first run.
+        tool.timeout_spin.setValue(10)
         tool.res_spin.setValue(0.02)
 
     return tool, scan

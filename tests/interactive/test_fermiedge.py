@@ -2130,6 +2130,7 @@ def _resolution_thread(data, cls=ResolutionFitThread):
     from erlab._provenance._settings import ExecutionSettings
 
     signature = ResolutionFit(
+        along="alpha",
         y_range=(float(data.alpha.min()), float(data.alpha.max())),
         eV_range=(-0.1, 0.1),
         method="least_squares",

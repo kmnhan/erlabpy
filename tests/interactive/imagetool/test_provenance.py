@@ -23,6 +23,7 @@ import erlab._provenance._files as imagetool_load_source
 import erlab.extensions._api as extension_api
 from erlab._provenance import Application, _code
 from erlab._provenance import _model as provenance_model
+from erlab._provenance._calculation import ResolutionFit
 from erlab._provenance._calls import Call
 from erlab._provenance._code import (
     _FIT_DATASET_MARKER,
@@ -132,6 +133,8 @@ from erlab._provenance._operations import (
     ExtensionRoutineOperation,
     FillNaOperation,
     FitParameterSelectionOperation,
+    FitRow,
+    FitRowsOperation,
     Float64Operation,
     GaussianFilterOperation,
     GoldFitOperation,
@@ -155,6 +158,7 @@ from erlab._provenance._operations import (
     RemoveMeshOperation,
     RenameDimsCoordsOperation,
     RenameOperation,
+    ResolutionOperation,
     RotateOperation,
     ScriptCodeOperation,
     SelectCoordOperation,
@@ -648,6 +652,42 @@ def _representative_structured_operations() -> tuple[ToolProvenanceOperation, ..
         ),
         MaskWithPolygonOperation(vertices=vertices, dims=("x", "y")),
         FitParameterSelectionOperation(parameter="c1"),
+        FitRowsOperation(
+            rows=(
+                FitRow(
+                    index=0,
+                    fit_dim="x",
+                    domain=(-0.75, 0.75),
+                    model="PolynomialModel",
+                    model_kwargs={"degree": 1},
+                    parameters={
+                        "c0": _ModelFitParameterSpec(value=0.0),
+                        "c1": _ModelFitParameterSpec(value=1.0),
+                    },
+                    method="leastsq",
+                    timeout=0.0,
+                    options={},
+                ),
+            ),
+        ),
+        ResolutionOperation(
+            signature=ResolutionFit(
+                along="alpha",
+                y_range=(-9.0, 10.0),
+                eV_range=(-0.2, 0.25),
+                method="leastsq",
+                temp=100.0,
+                resolution=0.02,
+                center=0.0,
+                fix_temp=True,
+                fix_center=False,
+                fix_resolution=False,
+                bkg_slope=True,
+                max_nfev=1000,
+                timeout=0.0,
+                options={"keep_attrs": False},
+            )
+        ),
         ModelFitOperation(
             fit_dim="x",
             model="PolynomialModel",
@@ -870,6 +910,30 @@ def test_structured_operations_generate_public_code(
 
     assert "erlab.interactive.imagetool" not in code
     assert "decode_provenance_value" not in code
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        op
+        for op in _representative_structured_operations()
+        if isinstance(op, FitRowsOperation | ResolutionOperation)
+    ],
+    ids=lambda op: op.op,
+)
+def test_accepted_fit_public_code(operation, gold):
+    if isinstance(operation, ResolutionOperation):
+        data = gold
+    else:
+        x = np.linspace(-1, 1, 11)
+        data = xr.DataArray(1 + 2 * x + x**2, coords={"x": x})
+    restored = parse_tool_provenance_operation(operation.model_dump(mode="json"))
+    expected = restored.apply(data)
+    code = restored.statement_code("scan", output_name="fitted")
+    namespace = _exec_generated_code(
+        code, {"scan": data, "erlab": erlab, "era": erlab.analysis, "xr": xr, "np": np}
+    )
+    xr.testing.assert_identical(namespace["fitted"], expected)
 
 
 def test_extension_routine_omits_code_without_a_registered_script() -> None:
