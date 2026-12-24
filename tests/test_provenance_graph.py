@@ -2710,6 +2710,43 @@ def test_open_as_new_requires_every_selected_result(file_graph, incomplete):
         assert GraphDocument.capture(graph) == before
 
 
+@pytest.mark.parametrize(
+    ("first", "second"), [("view-fit", "direct"), ("direct", "view-fit")]
+)
+def test_reload_mixed_selection_decides_together(file_graph, first, second):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    graph, path, _, _ = file_graph
+    jobs = _file_calculations(file_graph, "fit")
+    graph.derive(
+        "direct", Recipe.bind(ArithmeticOperation.from_scalar("*", 3), Follow("scan"))
+    )
+    original = {uid: graph.current_revision(uid) for uid in graph.entry_ids}
+    calibrated = xr.DataArray([3, 6], coords={"dim_0": [4, 5]})
+    calibrated.to_netcdf(path, engine="h5netcdf")
+    decisions = []
+
+    def choose(views, targets):
+        decisions.append((set(views), set(targets)))
+        return {uid: "new-" + uid for uid in targets}
+
+    graph.reload(first, additional=(second,), choose_destination=choose)
+    while jobs:
+        job, run = jobs.pop()
+        run()
+        graph.finish_worker(job)
+
+    assert decisions == [({"scan", first, second}, {first, second})]
+    assert all(graph.current_revision(uid) == rev for uid, rev in original.items())
+    for uid, expected in (
+        ("direct", calibrated * 3),
+        ("view-fit", (calibrated * 2).rename("view")),
+    ):
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision("new-" + uid)), expected
+        )
+
+
 @pytest.mark.parametrize("closed", [False, True])
 def test_open_after_worker_does_not_change_original_branch(file_graph, closed):
     from erlab._provenance._document import GraphDocument

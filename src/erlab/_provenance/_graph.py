@@ -591,6 +591,21 @@ class _Plan:
             if stale and entry is not None and entry.recipe is None
         )
 
+    def all_wait_for_workers(self, selected: tuple[str, ...]) -> bool:
+        """Decide from the dependencies, independent of the first worker to start."""
+        waiting: set[Binding] = set()
+        for key, step in self.steps:
+            if (
+                (isinstance(step, _ToolStep) and step.preview is None)
+                or (
+                    isinstance(step, Recipe)
+                    and Calculation.needs_worker(step._captured.operation)
+                )
+                or not waiting.isdisjoint(_step_inputs(step))
+            ):
+                waiting.add(key)
+        return all(Follow(uid) in waiting for uid in selected)
+
     def describe(self, graph: ProvenanceGraph) -> UpdatePlan:
         entries: dict[str, None] = {}
         earlier = []
@@ -5138,21 +5153,18 @@ class ProvenanceGraph:
             check_current()
             for work in pending.steps:
                 if command.choose_destination is not None and pending.reviewed is None:
-                    # Let the user keep an incompatible scan before a long refit.
-                    ready = result.entries.keys()
-                    selected = (uid, *command.also_open)
-                    if ready.isdisjoint(selected):
-                        targets = self._reload_targets(command, result, frozenset())
-                        check_current()
+                    # Offer the changed scan before a group of long refits.
+                    # Mixed selections need one decision for all of their results.
+                    pending.reviewed = frozenset()
+                    if plan.all_wait_for_workers((uid, *command.also_open)):
+                        targets = self._reload_targets(
+                            command, result, pending.reviewed
+                        )
                         if targets:
+                            check_current()
                             break
-                        pending.reviewed = frozenset(ready)
-                    else:
-                        # A partial selection cannot decide where its peers go.
-                        pending.reviewed = frozenset()
-                        check_current()
-                else:
-                    check_current()
+                        pending.reviewed = frozenset(result.entries)
+                check_current()
                 if not self._start_tool(work, pending):
                     paused = True
                     return None
