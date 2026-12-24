@@ -29,7 +29,7 @@ import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._window_layout as window_layout
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.utils
-from erlab._provenance import Follow, _kspace_conversion, _kspace_memory
+from erlab._provenance import Application, Follow, _kspace_conversion, _kspace_memory
 from erlab._provenance import _model as provenance_model
 from erlab._provenance._code import _FIT_DATASET_MARKER
 from erlab._provenance._files import _LoadSourceDetails
@@ -5477,19 +5477,17 @@ def test_batch_filter_computes_once_and_stages_results(
 ) -> None:
     sources = [_batch_data("scan0"), _batch_data("scan1", offset=100.0)]
     operation = NormalizeOperation(dims=("x",), mode="min")
-    apply = NormalizeOperation.evaluate
+    apply = Application.apply
     expected = [operation.apply(source) for source in sources]
-    calls: list[None] = []
     computed_values: list[weakref.ReferenceType] = []
     paths: list[pathlib.Path] = []
     save = np.save
 
-    def _apply(op, source):
+    def _apply(application, operands, **kwargs):
         if computed_values:
             gc.collect()
             assert computed_values[-1]() is None
-        calls.append(None)
-        result = apply(op, source)
+        result = apply(application, operands, **kwargs)
         computed_values.append(weakref.ref(result.data))
         return result
 
@@ -5500,12 +5498,12 @@ def test_batch_filter_computes_once_and_stages_results(
     with manager_context() as manager:
         _add_batch_tools(qtbot, manager, *sources)
         select_tools(manager, [0, 1])
-        monkeypatch.setattr(NormalizeOperation, "evaluate", _apply)
+        monkeypatch.setattr(Application, "apply", _apply)
         monkeypatch.setattr(np, "save", _save)
 
         assert manager.apply_batch_filter_dialog(_BatchFilterStub(operation))
 
-        assert len(calls) == 2
+        assert len(computed_values) == 2
         assert len(paths) == 2
         assert all(not path.exists() for path in paths)
         assert all(reference() is None for reference in computed_values)
@@ -5524,7 +5522,7 @@ def test_batch_filter_staging_failure_leaves_targets_unchanged(
     messages = _block_message_dialog(monkeypatch)
     sources = [_batch_data("scan0"), _batch_data("scan1", offset=100.0)]
     operation = NormalizeOperation(dims=("x",), mode="min")
-    apply = NormalizeOperation.evaluate
+    apply = Application.apply
     save = np.save
     load = np.load
     calls = 0
@@ -5536,10 +5534,10 @@ def test_batch_filter_staging_failure_leaves_targets_unchanged(
         if calls == 2:
             raise OSError("Cannot stage filter result")
 
-    def _apply(op, source):
+    def _apply(application, operands, **kwargs):
         if failure == "compute":
             _fail_on_second_call()
-        return apply(op, source)
+        return apply(application, operands, **kwargs)
 
     def _save(path, values, **kwargs):
         paths.append(pathlib.Path(path))
@@ -5555,7 +5553,7 @@ def test_batch_filter_staging_failure_leaves_targets_unchanged(
     with manager_context() as manager:
         _add_batch_tools(qtbot, manager, *sources)
         select_tools(manager, [0, 1])
-        monkeypatch.setattr(NormalizeOperation, "evaluate", _apply)
+        monkeypatch.setattr(Application, "apply", _apply)
         monkeypatch.setattr(np, "save", _save)
         monkeypatch.setattr(np, "load", _load)
 
@@ -5598,11 +5596,11 @@ def test_batch_filter_applies_in_place_only(
     )
     expected = [operation.apply(source) for source in sources]
     calls = []
-    evaluate = type(operation).evaluate
+    apply = Application.apply
 
-    def count_apply(op, operands):
-        calls.append(operands["data"].name)
-        return evaluate(op, operands)
+    def count_apply(application, operands, **kwargs):
+        calls.append(operands[dict(application.inputs)["data"]].name)
+        return apply(application, operands, **kwargs)
 
     with manager_context() as manager:
         manager.show()
@@ -5621,7 +5619,7 @@ def test_batch_filter_applies_in_place_only(
         qtbot.addWidget(dialog)
         dialog.restore_filter_operation(operation)
         with monkeypatch.context() as patch:
-            patch.setattr(type(operation), "evaluate", count_apply)
+            patch.setattr(Application, "apply", count_apply)
             dialog.accept()
         assert not messages
         assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted

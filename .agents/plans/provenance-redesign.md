@@ -5474,8 +5474,10 @@ argument to the call. Check that the source retains its units and that
 a lazy calculation does not read its inputs. Measure the cost on a
 16 MiB scan before choosing which calls require a worker.
 
-For clipping, reduction and coarsening, pass the effective option to
-xarray. For an elementwise operation that preserves attributes, keep
+The first comparison passed the effective attribute option to xarray
+for clipping, reduction and coarsening. Only clipping still uses this
+shortcut. The numerical backend checks below explain why. For an
+elementwise operation that preserves attributes, keep
 the signal and coordinate attributes on the result. Let a worker
 resolve ambiguous defaults or coordinate handling when attributes
 can be dropped. Binary array operators still require isolated alignment.
@@ -5486,8 +5488,8 @@ and 2026.12. All 4,320 results matched, including coordinate attributes.
 For 16 MiB of float64 values with a signal unit and the default settings
 in xarray 2026.7, the median time for scalar addition was 0.59 ms,
 compared with 0.58 ms for a direct call and 8.36 ms in a warm worker.
-The mean took 3.72 ms and clipping took 0.98 ms. Each median used
-nine calls after two warmups.
+Clipping took 0.98 ms. The local mean took 3.72 ms before the change
+to isolate averaging. Each median used nine calls after two warmups.
 
 #### Editor registration
 
@@ -5593,6 +5595,34 @@ class can run locally. Live operations and replay dispatch registered
 routines in the same function. A filter edit requires its original
 display. Closing the window cannot switch the edit to a direct call in
 the Manager.
+
+#### Choosing a tool output
+
+A direct graph test requested the mesh as a result. The tool calculation
+returned the corrected scan and recorded a mesh selection. Replay then
+returned the mesh. The MeshTool window normally requests the corrected
+scan and a second output, so testing the window alone missed this error.
+
+Compare each requested output with a direct call and replay. Verify
+both initial registration and a change to the selection. Use the
+specialized calculation only for the concrete operation and output
+that it implements. Use the ordinary call for a single selected array.
+Count applications in the graph whether the back end runs locally or in
+a worker.
+
+The graph now publishes both arrays when the tool requests the corrected
+scan. A request for the mesh alone uses the same selector as replay. Specialized
+tool calculations apply only to the concrete operations they implement.
+A subclass with a different call previously ran the parent fit and
+requested a sample temperature. It now runs its recorded call. The graph
+passes its catalog to the same routine dispatch as live edits and replay.
+
+On each Qt binding, 28 focused tests passed. They include changing the
+requested output twice, dispatch to a worker, fit averages and a filter
+that closes during an edit. All 23 batch filter tests passed on each
+binding. In a separate run, 152 comparisons across 38 local cases
+matched with eager and lazy data and both attribute policies. The
+22 linked window and observer checks passed on each Qt binding.
 
 ## Review priorities
 

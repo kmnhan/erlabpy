@@ -14,7 +14,7 @@ from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Reci
 from erlab._provenance._calculation import Calculation, CalculationResult
 from erlab._provenance._calls import Call, CallOperation
 from erlab._provenance._graph import Installation
-from erlab._provenance._operations import SqueezeOperation
+from erlab._provenance._operations import GoldFitOperation, SqueezeOperation
 from erlab._provenance._records import ToolInput
 
 
@@ -822,8 +822,47 @@ def test_alignment_is_fixed_inside_a_recorded_call(graph, monkeypatch, ufunc):
         xr.testing.assert_identical(replay.compute(), expected)
 
 
+def test_mesh_selection_matches_the_published_operation(graph):
+    from erlab._provenance._operations import RemoveMeshOperation
+
+    scan = xr.DataArray(
+        np.random.default_rng(7).uniform(1.0, 20.0, (11, 11)),
+        coords={"alpha": np.arange(-5.0, 6.0), "eV": np.arange(11.0)},
+    )
+    source = graph.add_source("scan", scan)
+    operation = RemoveMeshOperation(
+        first_order_peaks=((5, 5), (5, 7), (3, 5)), order=1, n_pad=0, roi_hw=2
+    )
+    selected = operation.model_copy(update={"output": "mesh"})
+    graph.register_tool(
+        "editor",
+        (ToolInput("data", Follow("scan"), source, primary=True),),
+        {},
+        selected,
+    )
+    mesh = selected.apply(scan)
+    corrected = operation.apply(scan)
+    assert not mesh.identical(corrected)
+
+    def check(expected):
+        outputs = graph.tool_result_revisions("editor")
+        for name, array in expected.items():
+            key = outputs[name]
+            result = graph.data(key)
+            xr.testing.assert_identical(result, array)
+            replay = graph.revision(key).producer.apply({source: scan})
+            xr.testing.assert_identical(result, replay)
+        assert outputs.keys() == expected.keys()
+
+    check({None: mesh})
+    graph.apply_tool("editor", operation)
+    check({None: corrected, operation.secondary_id: mesh})
+    graph.apply_tool("editor", selected)
+    check({None: mesh})
+
+
 def test_multi_output_calculations_use_recorded_options(gold, monkeypatch):
-    from erlab._provenance._operations import GoldFitOperation, RemoveMeshOperation
+    from erlab._provenance._operations import RemoveMeshOperation
     from erlab._provenance._settings import ExecutionSettings
 
     scan = xr.DataArray(
@@ -871,6 +910,28 @@ def test_multi_output_calculations_use_recorded_options(gold, monkeypatch):
                 xr.testing.assert_identical(left, right)
             if expected.report is not None:
                 xr.testing.assert_identical(actual.report, expected.report)
+
+
+class MeanSpectrum(GoldFitOperation):
+    # A new call can reuse the parent's fields without performing the parent fit.
+    def invocation(self):
+        return Call.method("mean", args=(self.along,))
+
+
+def test_tool_uses_the_recorded_call_for_a_subclass(graph):
+    scan = xr.DataArray(np.arange(24.0).reshape(3, 8), dims=("alpha", "eV"))
+    source = graph.add_source("scan", scan)
+    operation = MeanSpectrum(mode="poly", angle_range=(-1.0, 1.0), eV_range=(-0.1, 0.1))
+    graph.register_tool(
+        "editor", (ToolInput("data", Follow("scan"), source, primary=True),), {}
+    )
+    graph.apply_tool("editor", operation)
+    key = graph.current_revision("editor")
+    expected = scan.mean("alpha")
+    xr.testing.assert_identical(graph.data(key), expected)
+    xr.testing.assert_identical(
+        graph.revision(key).producer.apply({source: scan}), expected
+    )
 
 
 class NewMean(SqueezeOperation):
@@ -6633,7 +6694,7 @@ def _calculate_pair(graph, uid, primary, secondary, slot="second"):
 
     with (
         patch.object(Calculation, "run", pair),
-        patch.object(Calculation, "secondary_steps", return_value=((slot, secondary),)),
+        patch.object(Calculation, "secondary_steps", ((slot, secondary),)),
     ):
         graph.apply_tool(uid, primary)
     return graph.current_revision(uid), graph.tool_result_revisions(uid)[slot]

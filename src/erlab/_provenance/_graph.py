@@ -2374,7 +2374,7 @@ class ProvenanceGraph:
         )
         additional = []
         for (name, step), array in zip(
-            work.secondary_steps(), result.secondary, strict=True
+            work.secondary_steps, result.secondary, strict=True
         ):
             check_output_id(name)
             output_key = uuid.uuid4().hex
@@ -2694,16 +2694,7 @@ class ProvenanceGraph:
     def _apply(
         self, application: Application, values: Mapping[str, xr.DataArray]
     ) -> xr.DataArray:
-        """Use the owning catalog for every registered routine in a managed plan."""
-        from erlab._provenance._operations import ExtensionRoutineOperation
-
-        if self._extension_executor is not None and isinstance(
-            application.operation, ExtensionRoutineOperation
-        ):
-            return self._extension_executor(
-                application.operation, values[application.inputs[0][1]]
-            )
-        return application.apply(values)
+        return application.apply(values, extension_executor=self._extension_executor)
 
     def _apply_display_steps(
         self, steps: Sequence[_StoredRevision], data: xr.DataArray

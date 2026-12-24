@@ -156,8 +156,8 @@ class Calculation:
                 GaussianFilterOperation,
                 UniformInterpolationOperation,
             )
-            if not isinstance(self.operations[-1], ImageDerivativeOperation) or not all(
-                isinstance(step, allowed) for step in self.operations[:-1]
+            if type(self.operations[-1]) is not ImageDerivativeOperation or not all(
+                type(step) in allowed for step in self.operations[:-1]
             ):
                 raise ValueError("Invalid derivative preprocessing")
 
@@ -184,11 +184,15 @@ class Calculation:
         from erlab._provenance._operations import FitRowsOperation, GoldFitOperation
 
         old, current = accepted.operation, self.operations[-1]
-        if isinstance(old, FitRowsOperation) and parts:
+        if (
+            type(old) is FitRowsOperation
+            and type(current) is FitRowsOperation
+            and parts
+        ):
             return replace(self, previous=(old, parts))
         if (
-            isinstance(old, GoldFitOperation)
-            and isinstance(current, GoldFitOperation)
+            type(old) is GoldFitOperation
+            and type(current) is GoldFitOperation
             and old != current
             and old.edge_kwargs() == current.edge_kwargs()
         ):
@@ -201,12 +205,15 @@ class Calculation:
                 )
         return self
 
+    @cached_property
     def secondary_steps(self) -> tuple[tuple[str, ToolProvenanceOperation], ...]:
         """Identify the other arrays from this run before interpreting any result."""
         from erlab._provenance._operations import RemoveMeshOperation
 
         op = self.operations[-1]
-        if isinstance(op, RemoveMeshOperation):
+        # The full MeshTool calculation also publishes the extracted mesh.
+        # A request for the mesh alone is an ordinary single output call.
+        if type(op) is RemoveMeshOperation and op.selected_output == "corrected":
             return ((op.secondary_id, op.model_copy(update={"output": "mesh"})),)
         return ()
 
@@ -215,7 +222,7 @@ class Calculation:
         from erlab._provenance._operations import GoldFitOperation
 
         operation = self.operations[-1]
-        if isinstance(operation, GoldFitOperation) and self.previous is not None:
+        if type(operation) is GoldFitOperation and self.previous is not None:
             # Only the model through the fitted edge positions has changed.
             return True
         return not self.needs_worker(operation)
@@ -231,13 +238,12 @@ class Calculation:
             ResolutionOperation,
         )
 
-        return isinstance(
-            operation,
-            DenoiseOperation
-            | GoldFitOperation
-            | ModelFitOperation
-            | FitRowsOperation
-            | ResolutionOperation,
+        return type(operation) in (
+            DenoiseOperation,
+            GoldFitOperation,
+            ModelFitOperation,
+            FitRowsOperation,
+            ResolutionOperation,
         )
 
     @cached_property
@@ -272,7 +278,7 @@ class Calculation:
         if not execution_capability_allows(authorization, self.code_entries):
             raise PermissionError("The recorded fit requires approval")
         operation = self.operations[-1]
-        if isinstance(operation, RemoveMeshOperation):
+        if type(operation) is RemoveMeshOperation and self.secondary_steps:
             with operation_context(operation):
                 corrected, mesh, shift, original_fft, corrected_fft, _, mask = (
                     self.execution.run_isolated(
@@ -284,39 +290,23 @@ class Calculation:
                     secondary=(mesh,),
                     auxiliary=(shift, original_fft, corrected_fft, mask),
                 )
-        if isinstance(operation, _SourceViewOperation):
+        if type(operation) is _SourceViewOperation:
             return CalculationResult(operation.apply(self.inputs["data"]))
-        if isinstance(operation, ResolutionOperation):
+        if type(operation) is ResolutionOperation:
             with operation_context("Fit resolution"):
                 return operation.calculate(self.inputs, cancelled)
-        if isinstance(operation, FitRowsOperation):
+        if type(operation) is FitRowsOperation:
             with operation_context("Fit rows"):
                 return operation.calculate(
                     self.inputs, cancelled, self.previous, authorization=authorization
                 )
-        if isinstance(operation, ImageDerivativeOperation):
+        if type(operation) is ImageDerivativeOperation:
             data = self.processed_input()
             with operation_context(operation):
                 return CalculationResult(
                     apply_operation(operation, data, self.execution), processed=data
                 )
-        if (
-            len(self.operations) == 1
-            and isinstance(operation, CallOperation)
-            and not isinstance(operation, GoldFitOperation)
-        ):
-            with operation_context(operation):
-                data = apply_operation(
-                    operation,
-                    self.inputs["data"],
-                    self.execution,
-                    inputs={k: v for k, v in self.inputs.items() if k != "data"},
-                    authorization=authorization if self.code_entries else None,
-                ).compute()
-                if cancelled():
-                    raise CancelledError
-                return CalculationResult(data)
-        if isinstance(operation, GoldFitOperation):
+        if type(operation) is GoldFitOperation:
             with operation_context(operation):
                 if self.previous is not None:
                     (edge,) = self.previous[1]
@@ -356,6 +346,18 @@ class Calculation:
                     edge_report(centers[operation.along], centers, errors),
                     auxiliary=(centers, errors, model),
                 )
+        if len(self.operations) == 1 and isinstance(operation, CallOperation):
+            with operation_context(operation):
+                data = apply_operation(
+                    operation,
+                    self.inputs["data"],
+                    self.execution,
+                    inputs={k: v for k, v in self.inputs.items() if k != "data"},
+                    authorization=authorization if self.code_entries else None,
+                ).compute()
+                if cancelled():
+                    raise CancelledError
+                return CalculationResult(data)
         raise ValueError("This checkpoint needs an explicit calculation in the tool")
 
 

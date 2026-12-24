@@ -454,7 +454,7 @@ class Application:
     def is_source_view(self) -> bool:
         from erlab._provenance._model import _SourceViewOperation
 
-        return isinstance(self.operation, _SourceViewOperation)
+        return type(self.operation) is _SourceViewOperation
 
     def pinned_recipe(self) -> Recipe:
         """Start an independent edit with the exact operands of this application."""
@@ -475,6 +475,10 @@ class Application:
         values: Mapping[str, xr.DataArray],
         *,
         pinned_script: tuple[Path, bytes] | None = None,
+        extension_executor: Callable[
+            [ToolProvenanceOperation, xr.DataArray], xr.DataArray
+        ]
+        | None = None,
     ) -> xr.DataArray:
         from erlab._provenance._calls import AssignmentOperation, CallOperation
         from erlab._provenance._model import _SourceViewOperation, operation_context
@@ -485,7 +489,7 @@ class Application:
             if pinned_script is not None:
                 from erlab.extensions._routine import run_recorded_routine
 
-                if not isinstance(self.operation, ExtensionRoutineOperation):
+                if type(self.operation) is not ExtensionRoutineOperation:
                     raise TypeError("Only a registered routine can use a pinned script")
                 path, source = pinned_script
                 result = run_recorded_routine(
@@ -514,6 +518,7 @@ class Application:
                     operands[primary],
                     self.execution,
                     inputs={slot: operands[node] for slot, node in others},
+                    extension_executor=extension_executor,
                 )
             if not isinstance(result, xr.DataArray):
                 raise TypeError("An operation must produce a DataArray")
