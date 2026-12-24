@@ -6231,6 +6231,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             result.fit.modelfit_results.values.flat,
             strict=True,
         ):
+            if before is None:
+                continue
             current = rows is None or index == rows.current_idx
             controls = state.params if current else rows.params_full[index]
             # Compare values, constraints and bounds, ignoring estimated errors.

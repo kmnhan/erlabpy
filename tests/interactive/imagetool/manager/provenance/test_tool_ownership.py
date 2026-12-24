@@ -5419,6 +5419,57 @@ def _fit_row(tool, graph, editor, index, qtbot):
     qtbot.wait_until(lambda: graph.current_revision(editor) != previous, timeout=15000)
 
 
+@pytest.mark.parametrize("reject", [False, True])
+def test_installed_fit_cannot_change_reused_rows(
+    manager_context, qtbot, tmp_path, monkeypatch, reject
+):
+    from erlab._provenance._fit import FIT_ROWS
+    from erlab._provenance._operations import FitRow
+    from erlab.analysis.fit._serialization import deserialize_dataset
+
+    with manager_context() as manager:
+        tool, uid, _, _, _ = _attach_fit(manager, tmp_path)
+        graph = manager._operations.graph
+        rows = []
+        evaluate = FitRow.evaluate
+
+        def count(row, *args, **kwargs):
+            rows.append(row.index)
+            return evaluate(row, *args, **kwargs)
+
+        monkeypatch.setattr(FitRow, "evaluate", count)
+        _fit_row(tool, graph, uid, 0, qtbot)
+        install = manager._operations._install_row
+        delivered, failures = [], []
+        expected = _value(graph, uid).isel(y=0)
+
+        def remember(update, *args, **kwargs):
+            install(update, *args, **kwargs)
+            delivered.append(update.calculation.result)
+            if reject:
+                raise ValueError("Rejected second row")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager._operations, "_install_row", remember)
+            patch.setattr(graph, "_update_failed", failures.append)
+            tool._set_current_index(1)
+            assert tool._run_fit()
+            qtbot.wait_until(lambda: graph.pending_request(uid) is None, timeout=15000)
+        assert len(failures) == int(reject)
+        (result,) = delivered
+        for params in result.previous_params:
+            if params is not None:
+                params["c1"].set(value=12.0)
+        result.fit.modelfit_results.values[0].params["c1"].set(value=23.0)
+        _fit_row(tool, graph, uid, 2, qtbot)
+        assert rows == [0, 1, 2]
+        xr.testing.assert_identical(_value(graph, uid).isel(y=0), expected)
+        report = deserialize_dataset(graph.tool_report(uid)[FIT_ROWS].values)
+        assert report.modelfit_results.values[0].params["c1"].value == pytest.approx(
+            1.0
+        )
+
+
 @pytest.mark.parametrize("end", ["complete", "cancel", "supersede", "reject"])
 def test_pending_fit_is_private(manager_context, qtbot, tmp_path, monkeypatch, end):
     from erlab._provenance._graph import _Publication

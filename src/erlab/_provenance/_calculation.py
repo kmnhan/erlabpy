@@ -119,8 +119,8 @@ class CalculationResult:
     data: xr.DataArray
     report: xr.Dataset | None = None
     fit: xr.Dataset | None = None
-    # Let the editor distinguish an unchanged fitted value from a draft.
-    previous_params: tuple[lmfit.Parameters, ...] = ()
+    # Only a new fit can advance its controls. A reused row has no changes.
+    previous_params: tuple[lmfit.Parameters | None, ...] = ()
     processed: xr.DataArray | None = None
     parts: tuple[xr.Dataset, ...] = ()
     secondary: tuple[xr.DataArray, ...] = ()

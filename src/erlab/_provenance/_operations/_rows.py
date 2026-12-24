@@ -491,7 +491,9 @@ class FitRowsOperation(ToolProvenanceOperation):
             ):
                 ds = reused[index][1]
                 fitted = ds.modelfit_results.item()
-                initial.append(fitted.params)
+                # The cached model and its Parameters stay private, including
+                # when the new calculation fails during view installation.
+                initial.append(None)
                 if axis is None:
                     break
                 params[index] = fitted.params

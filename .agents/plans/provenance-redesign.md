@@ -5418,6 +5418,15 @@ recorded tolerance in a private worker. The worker receives geometry
 and dtypes for the array and auxiliary coordinates. It never needs the
 detector values.
 
+#### Isolation of reused numerical work
+
+A subsequent edit can use accepted fit results. Check that a view of
+one result cannot alter the next calculation. Change a fitted parameter
+and a previous value from the installation callback, then fit another
+row. Check the report and the parameter table. Repeat after rejecting
+the view. Keep the private fit objects in the graph and pass the editor
+only the detached values it needs. Verify that rows still fit once.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
