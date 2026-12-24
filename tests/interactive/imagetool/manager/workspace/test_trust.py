@@ -87,6 +87,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_path,
     _edit_current_workspace_payload_attrs,
     _legacy_tree_manifest,
+    _linear_edge,
     _released_workspace,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
@@ -1389,9 +1390,7 @@ def _released_fit_provenance_data(saved_kind):
     alpha = np.linspace(-1.0, 1.0, 9)
     energy = np.linspace(-0.5, 0.5, 21)
     model = (
-        lmfit.Model(lambda x, c0=0.01, c1=0.03: c0 + c1 * x)
-        if saved_kind == "callable"
-        else PolynomialModel(1)
+        lmfit.Model(_linear_edge) if saved_kind == "callable" else PolynomialModel(1)
     )
     if saved_kind == "expression":
         model.set_param_hint("c0", expr="2 * c1")
@@ -1561,7 +1560,7 @@ def test_released_fit_provenance_normalizes_only_after_approval(
         xr.testing.assert_identical(
             saved_operation.apply(data, authorization=capability), expected
         )
-        assert loads
+        assert bool(loads) is (saved_kind == "builtin")
         assert _load_workspace(manager, saveas_workspace, replace=False)
         assert document_trust_is_trusted(manager._workspace_state.code_trust)
 

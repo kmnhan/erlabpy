@@ -54,6 +54,11 @@ def write_image(group: h5py.Group, data=((0.0,),), **kwargs) -> h5py.Dataset:
     return array
 
 
+def _linear_edge(x, c0=0.01, c1=0.03):
+    """Use an importable custom model for saved fits in private workers."""
+    return c0 + c1 * x
+
+
 def _released_workspace(tmp_path: pathlib.Path, name: str) -> pathlib.Path:
     """Unpack a private copy of a workspace from a released writer."""
     archive = pathlib.Path(__file__).with_name("released") / f"{name}.itws.gz"

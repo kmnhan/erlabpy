@@ -1978,13 +1978,14 @@ def test_extension_loader_load_code_rejects_unmigrated_selection(
         ),
     )
 
-    with pytest.raises(ValueError, match="parsed-index"):
-        imagetool_load_source._extension_loader_load_code(
-            load_source,
-            assign="data",
-            loader_expression="script.load_data",
-            script_path=pathlib.Path("lab_loader.py"),
-        )
+    code = imagetool_load_source._extension_loader_load_code(
+        load_source,
+        assign="data",
+        function_name="load_data",
+        module_name="script",
+        script_path=pathlib.Path("lab_loader.py"),
+    )
+    assert code is None
 
 
 def test_extension_loader_resolution_rejects_missing_descriptor(

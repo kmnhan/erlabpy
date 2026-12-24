@@ -6664,7 +6664,7 @@ def test_standalone_tool_adopts_released_fit_provenance(
     )
     capability = restored._issue_code_execution_capability(entries)
     xr.testing.assert_identical(spec.apply(data, authorization=capability), expected)
-    assert loads
+    assert bool(loads) is (kind == "builtin")
     saved = tmp_path / "normalized-tool.h5"
     restored.to_file(saved)
     signed_copy = _PersistentTool.from_file(saved)
