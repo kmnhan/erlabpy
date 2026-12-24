@@ -68,10 +68,7 @@ from erlab._provenance._operations import (
     TransposeOperation,
 )
 from erlab._provenance._settings import ExecutionSettings
-from erlab._provenance._trust import (
-    provenance_operation_requires_code_trust,
-    provenance_requires_code_trust,
-)
+from erlab._provenance._trust import provenance_requires_code_trust
 from erlab.extensions._api import _registered_script_capability_status
 from erlab.interactive import _shortcut_sequences
 from erlab.interactive._options.runtime import (
@@ -1609,11 +1606,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         view: DisplayFilter,
         dims: tuple[Hashable, ...],
     ) -> xr.DataArray:
-        if provenance_operation_requires_code_trust(view.operation):
-            raise TypeError(
-                "Operations that can execute stored Python cannot be used as display "
-                "filters"
-            )
         return self._normalize_filter_result_for_source_dims(
             data,
             view.apply(data),
@@ -1695,7 +1687,17 @@ class ImageSlicerArea(QtWidgets.QWidget):
             or (operation is not None and self._accepted_filter_data is not None)
         ):
             return
-        if view is None:
+        # Undo and Redo already run as ordered commands with history suppressed.
+        manager = self._manager_instance if self._in_manager else None
+        if (
+            emit_edited
+            and manager is not None
+            and (node := manager.node_from_slicer_area(self)) is not None
+        ):
+            manager._operations.apply_filters(
+                {node.uid: view}, update=False, emit_edited=True
+            )
+        elif view is None:
             self._apply_filter_func(
                 None, update=False, accept=True, emit_edited=emit_edited
             )
@@ -1732,7 +1734,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             and not self.data_file_backed
         )
 
-    def _adopt_source_checkpoint(self, data: xr.DataArray) -> None:
+    def _adopt_source_checkpoint(
+        self, data: xr.DataArray, *, displayed: xr.DataArray | None = None
+    ) -> None:
         """Keep plotting the captured frame in the source's original axis order."""
         if data.dims != self._data.dims:
             data = data.transpose(*self._data.dims, transpose_coords=True)
@@ -1741,6 +1745,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if accepted is not None:
             self._accepted_filter_data = protected_data(
                 self._filter_operation_result_for_data(data, accepted, dims)
+                if displayed is None
+                else self._normalize_filter_result_for_source_dims(
+                    data, displayed, dims
+                )
             )
         if applied is not None:
             # A dialog may accept its preview after this capture. Rebuild
@@ -1975,7 +1983,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         source = entry.before_state if undo else entry.after_state
         patched = _history.patch_state(self.state, source, entry.changed_paths)
         emit_filter_edited = any(
-            bool(path) and path[0] == "filter_operation" for path in entry.changed_paths
+            bool(path)
+            and path[0] in {"filter_operation", "filter_input_dims", "filter_execution"}
+            for path in entry.changed_paths
         )
         with self.history_suppressed(), self.link_sync_suppressed():
             self._restore_state(
@@ -2041,6 +2051,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         undo: bool,
     ) -> None:
         entry = self._linked_history_entry(source_entry, undo=undo)
+        linked = entry is not None
         if entry is None:
             current = self._history_state_snapshot()
             if (
@@ -2054,10 +2065,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 current,
                 undo=undo,
             )
-        else:
+        self._apply_history_entry(entry, undo=undo)
+        if linked:
             stack = self._prev_states if undo else self._next_states
             stack.remove(entry)
-        self._apply_history_entry(entry, undo=undo)
         if undo:
             self._next_states.append(entry)
         else:
@@ -2206,9 +2217,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if self.undoable:  # pragma: no branch
             if self._restore_layout(self._prev_states[-1], undo=True):
                 return
-            entry = self._prev_states.pop()
+            entry = self._prev_states[-1]
             self._apply_history_entry(entry, undo=True)
-            self._next_states.append(entry)
+            self._next_states.append(self._prev_states.pop())
             self._propagate_history_entry(entry, undo=True)
             self._emit_change(self.sigHistoryChanged)
 
@@ -2221,9 +2232,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if self.redoable:  # pragma: no branch
             if self._restore_layout(self._next_states[-1], undo=False):
                 return
-            entry = self._next_states.pop()
+            entry = self._next_states[-1]
             self._apply_history_entry(entry, undo=False)
-            self._prev_states.append(entry)
+            self._prev_states.append(self._next_states.pop())
             self._propagate_history_entry(entry, undo=False)
             self._emit_change(self.sigHistoryChanged)
 
@@ -3997,19 +4008,12 @@ class ImageSlicerArea(QtWidgets.QWidget):
     ) -> None:
         """Accept a filter or reset the view in a single undo step."""
         view = None
-        result = None
         if operation is not None:
             view = (
                 operation
                 if isinstance(operation, DisplayFilter)
                 else DisplayFilter(operation, self._data.dims)
             )
-            if (
-                reuse_preview
-                and self._applied_filter == view
-                and self._applied_filter_data is not None
-            ):
-                result = self._applied_filter_data
         elif self._recorded_filter is None:
             # Deselecting all axes after a preview leaves the source current.
             if self._applied_func is not None:
@@ -4021,11 +4025,18 @@ class ImageSlicerArea(QtWidgets.QWidget):
             manager is not None
             and (node := manager.node_from_slicer_area(self)) is not None
         ):
-            with manager._operations.display_filters(
-                update=update, emit_edited=emit_edited
-            ) as install:
-                install(node, view, result)
+            manager._operations.submit_filters(
+                {node.uid: view}, update=update, emit_edited=emit_edited
+            )
             return
+        result = None
+        if view is not None:
+            if reuse_preview and self._applied_filter == view:
+                result = self._applied_filter_data
+            if result is None:
+                result = self._filter_operation_result_for_data(
+                    self._data, view, tuple(self._rendered_data.dims)
+                )
         with self._stage_display_filter(view, result, update=update) as publish:
             pass
         publish()
@@ -4040,12 +4051,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         update: bool = True,
     ) -> Iterator[Callable[[], None]]:
         """Stage the rendered filter and undo entry without notifying other windows."""
-        if view is not None and result is None:
-            # The Manager has now captured the source. Use that same frame
-            # when there is no reusable preview or staged batch result.
-            result = self._filter_operation_result_for_data(
-                self._data, view, tuple(self._rendered_data.dims)
-            )
+        if (view is None) != (result is None):
+            raise ValueError("A filter and its result must be staged together")
         previous = self._applied_filter_data
         func, previous_view = self._applied_func, self._applied_filter
         accepted = self._recorded_filter, self._accepted_filter_data

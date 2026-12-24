@@ -2400,7 +2400,12 @@ class _ManagedWindowNode(QtCore.QObject):
                 )
             # The first capture of an unversioned delayed scan has already
             # evaluated the acquisition. Keep the same frame in the window.
-            if delayed and area is not None and view is None:
+            if (
+                delayed
+                and area is not None
+                and view is None
+                and not (graph_owned and area._recorded_filter is not None)
+            ):
                 area._adopt_source_checkpoint(
                     self.manager._provenance_revisions._captured_data(revision_id)
                 )

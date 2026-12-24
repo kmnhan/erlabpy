@@ -5,13 +5,10 @@ import dataclasses
 import html
 import logging
 import pathlib
-import tempfile
 import traceback
 import typing
 import uuid
 
-import numpy as np
-import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
@@ -19,7 +16,11 @@ import erlab.interactive.imagetool.manager._workspace._saving as workspace_savin
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import Follow, _kspace_memory
 from erlab._provenance._checkpoint import protected_data
-from erlab._provenance._graph import DisplayFilter, notify_after_commit
+from erlab._provenance._graph import (
+    BatchCalculationError,
+    DisplayFilter,
+    notify_after_commit,
+)
 from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
@@ -60,6 +61,8 @@ if typing.TYPE_CHECKING:
     import datetime
     from collections.abc import Iterable, Mapping, Sequence
 
+    import xarray as xr
+
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
@@ -77,59 +80,6 @@ class _Replacement:
 
 class _DuplicateMaterializationError(RuntimeError):
     """A workspace payload already reported its materialization failure."""
-
-
-class _BatchFilterResult:
-    """Keep a lazy result or spill an eager result until all scans are ready."""
-
-    def __init__(
-        self,
-        node: _ManagedWindowNode,
-        operation: ToolProvenanceOperation | None,
-        execution: ExecutionSettings,
-        path: pathlib.Path,
-    ) -> None:
-        self._source = node.source_snapshot_token
-        self.view: DisplayFilter | None = None
-        self._data: xr.DataArray | None = None
-        self._path: pathlib.Path | None = None
-        if operation is None:
-            return
-        area = node.slicer_area
-        self.view = DisplayFilter(operation, area._data.dims, execution)
-        result = area._filter_operation_result_for_data(
-            area._data, self.view, tuple(area._rendered_data.dims)
-        )
-        if result.chunks is not None:
-            self._data = result
-            return
-
-        self._path = path
-        np.save(path, result.data, allow_pickle=False)
-        self._dims = result.dims
-        self._coords = {name: coord.variable for name, coord in result.coords.items()}
-        self._name = result.name
-        self._attrs = result.attrs
-        self._encoding = result.encoding.copy()
-        # Check the header and file size before touching any view. Release
-        # the mapping before cleanup on Windows.
-        staged = np.load(path, mmap_mode="r", allow_pickle=False)
-        staged._mmap.close()
-
-    def load(self, node: _ManagedWindowNode) -> xr.DataArray | None:
-        if node.source_snapshot_token != self._source:
-            raise ValueError("The source changed during batch filtering.")
-        if self._path is None:
-            return self._data
-        result = xr.DataArray(
-            np.load(self._path, allow_pickle=False),
-            dims=self._dims,
-            coords=self._coords,
-            name=self._name,
-            attrs=self._attrs,
-        )
-        result.encoding = self._encoding
-        return result
 
 
 class _ActionsController:
@@ -835,27 +785,26 @@ class _ActionsController:
         target: int | str | None = None
         try:
             execution = ExecutionSettings.capture()
-            with tempfile.TemporaryDirectory(prefix="erlab-filter-") as directory:
-                plan = {}
-                for index, target in enumerate(targets):
-                    self._manager.get_imagetool(target)
-                    node = self._manager._node_for_target(target)
-                    plan[target] = _BatchFilterResult(
-                        node,
-                        operation,
-                        execution,
-                        pathlib.Path(directory) / f"{index}.npy",
+            plan = {}
+            for target in targets:
+                self._manager.get_imagetool(target)
+                node = self._manager._node_for_target(target)
+                view = (
+                    None
+                    if operation is None
+                    else DisplayFilter(
+                        operation, node.slicer_area._data.dims, execution
                     )
-
-                error_text = "An error occurred while applying batch filter."
-                with self._manager._operations.display_filters() as install:
-                    for target, result in plan.items():
-                        node = self._manager._node_for_target(target)
-                        install(node, result.view, result.load(node))
+                )
+                plan[node.uid] = view
+            error_text = "An error occurred while applying batch filter."
+            self._manager._operations.submit_filters(plan)
         except Exception as exc:
             self._show_batch_error(
                 error_text,
-                target=target,
+                target=exc.entry_id
+                if isinstance(exc, BatchCalculationError)
+                else target,
                 error=exc,
             )
             return False

@@ -5889,3 +5889,20 @@ def test_failed_editor_binding_does_not_admit_a_window(
         uid = add_source_childtool(manager, tool, index, show=False)
         assert visible == [(graph.current_revision(uid), True, (uid,))]
         xr.testing.assert_identical(_value(graph, uid), tool.result)
+
+
+def test_accepted_filter_never_imports_plot_pixels(manager_context, tmp_path):
+    with manager_context() as manager:
+        index, scan, _ = _open_fit_scan(manager, tmp_path)
+        source = manager._node_for_target(index)
+        graph = manager._operations.graph
+        area = source.slicer_area
+        manager._operations.observe(source)
+        op = BoxcarFilterOperation(size={"x": 3})
+        correct = op.apply(scan)
+        area.apply_filter_operation(op, preview=True)
+        assert area._applied_filter_data is not None
+        area._applied_filter_data = xr.full_like(area._applied_filter_data, 999.0)
+        area._accept_display_filter(op, reuse_preview=True)
+        xr.testing.assert_allclose(_value(graph, source.uid), correct)
+        xr.testing.assert_allclose(source.current_public_data(), correct)

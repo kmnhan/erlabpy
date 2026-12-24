@@ -5399,10 +5399,24 @@ altered preview, a failure in a later window, a nested edit and a Save
 during notification. Keep lazy arrays lazy and bound the working memory
 of large selections.
 
+The same rule applies to a prefiltered window, a history edit and Undo.
+Capture the original source once. A file view can specify its name and
+axis order. Reconstruct these reversible changes in the graph. A host
+cannot attach a second array to the filter or supply arbitrary operations
+for a file view. Preserve an open preview when binding the accepted view.
+
 Chunk selection is also part of replay. Resolve automatic chunks without
 changing Dask settings in the calling process. Check simultaneous jobs
 with different recorded settings and verify that a lazy source is not
 read to determine its chunk sizes.
+
+A staged result now reserves its cleanup before the first write. An
+error after the second window has installed its data must leave no
+unclaimed checkpoint or undo entry. A failed Redo keeps the entry for
+another attempt. Rechunking uses the previous block sizes and the
+recorded tolerance in a private worker. The worker receives geometry
+and dtypes for the array and auxiliary coordinates. It never needs the
+detector values.
 
 ## Review priorities
 

@@ -4419,6 +4419,10 @@ def test_batch_filter_error_paths(
         )
 
         assert len(messages) == 2
+        assert (
+            manager._node_for_target(0).display_text
+            in messages[-1][1]["informative_text"]
+        )
 
 
 def test_batch_dialog_accept_wrappers(
@@ -5420,13 +5424,61 @@ def test_batch_filter_recomputes_child_after_parent_publication(
         assert manager._node_for_target(child_uid).source_state == "fresh"
 
 
+def test_batch_filter_notifies_the_selection_before_a_nested_edit(
+    qtbot, manager_context, monkeypatch, tmp_path
+):
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _wait_for_workspace_cleanup,
+    )
+
+    sources = (_batch_data("one"), _batch_data("two", offset=10.0))
+    operation = NormalizeOperation(dims=("y",), mode="min")
+    with manager_context() as manager:
+        _add_batch_tools(qtbot, manager, *sources)
+        select_tools(manager, [0, 1])
+        first, second = (manager._node_for_target(i) for i in (0, 1))
+        graph = manager._operations.graph
+        workspace = manager._workspace_controller
+        path = tmp_path / "filters.itws"
+        monkeypatch.setattr(workspace, "_workspace_save_dialog", lambda **kw: path)
+        finished = []
+        observed = []
+
+        def observe(_data):
+            observed.append(
+                tuple(graph.current_revision(node.uid) for node in (first, second))
+            )
+
+        def clear_second(data):
+            observe(data)
+            workspace.save(native=False, on_finished=finished.append)
+            second.slicer_area.apply_filter_operation(None, emit_edited=True)
+
+        first.slicer_area.sigSourceDataReplaced.connect(clear_second)
+        second.slicer_area.sigSourceDataReplaced.connect(observe)
+        assert manager.apply_batch_filter_dialog(_BatchFilterStub(operation))
+        qtbot.wait_until(lambda: bool(finished))
+        assert finished == [True]
+        _wait_for_workspace_cleanup(qtbot, workspace)
+        initial, same, changed = observed
+        assert initial == same
+        assert changed == (initial[0], graph.source_revision(second.uid))
+        assert initial[1] != changed[1]
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        for index, expected in enumerate((operation.apply(sources[0]), sources[1])):
+            area = manager.get_imagetool(index).slicer_area
+            xr.testing.assert_identical(area.displayed_data, expected)
+
+
 def test_batch_filter_computes_once_and_stages_results(
     qtbot, monkeypatch, manager_context
 ) -> None:
     sources = [_batch_data("scan0"), _batch_data("scan1", offset=100.0)]
     operation = NormalizeOperation(dims=("x",), mode="min")
-    apply = NormalizeOperation.apply
-    expected = [apply(operation, source) for source in sources]
+    apply = NormalizeOperation.evaluate
+    expected = [operation.apply(source) for source in sources]
     calls: list[None] = []
     computed_values: list[weakref.ReferenceType] = []
     paths: list[pathlib.Path] = []
@@ -5448,8 +5500,8 @@ def test_batch_filter_computes_once_and_stages_results(
     with manager_context() as manager:
         _add_batch_tools(qtbot, manager, *sources)
         select_tools(manager, [0, 1])
-        monkeypatch.setattr(NormalizeOperation, "apply", _apply)
-        monkeypatch.setattr(manager_actions.np, "save", _save)
+        monkeypatch.setattr(NormalizeOperation, "evaluate", _apply)
+        monkeypatch.setattr(np, "save", _save)
 
         assert manager.apply_batch_filter_dialog(_BatchFilterStub(operation))
 
@@ -5472,7 +5524,7 @@ def test_batch_filter_staging_failure_leaves_targets_unchanged(
     messages = _block_message_dialog(monkeypatch)
     sources = [_batch_data("scan0"), _batch_data("scan1", offset=100.0)]
     operation = NormalizeOperation(dims=("x",), mode="min")
-    apply = NormalizeOperation.apply
+    apply = NormalizeOperation.evaluate
     save = np.save
     load = np.load
     calls = 0
@@ -5503,9 +5555,9 @@ def test_batch_filter_staging_failure_leaves_targets_unchanged(
     with manager_context() as manager:
         _add_batch_tools(qtbot, manager, *sources)
         select_tools(manager, [0, 1])
-        monkeypatch.setattr(NormalizeOperation, "apply", _apply)
-        monkeypatch.setattr(manager_actions.np, "save", _save)
-        monkeypatch.setattr(manager_actions.np, "load", _load)
+        monkeypatch.setattr(NormalizeOperation, "evaluate", _apply)
+        monkeypatch.setattr(np, "save", _save)
+        monkeypatch.setattr(np, "load", _load)
 
         assert not manager.apply_batch_filter_dialog(_BatchFilterStub(operation))
 
@@ -5546,11 +5598,11 @@ def test_batch_filter_applies_in_place_only(
     )
     expected = [operation.apply(source) for source in sources]
     calls = []
-    apply = type(operation).apply
+    evaluate = type(operation).evaluate
 
-    def count_apply(op, source):
-        calls.append(source.name)
-        return apply(op, source)
+    def count_apply(op, operands):
+        calls.append(operands["data"].name)
+        return evaluate(op, operands)
 
     with manager_context() as manager:
         manager.show()
@@ -5569,7 +5621,7 @@ def test_batch_filter_applies_in_place_only(
         qtbot.addWidget(dialog)
         dialog.restore_filter_operation(operation)
         with monkeypatch.context() as patch:
-            patch.setattr(type(operation), "apply", count_apply)
+            patch.setattr(type(operation), "evaluate", count_apply)
             dialog.accept()
         assert not messages
         assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
@@ -5678,7 +5730,7 @@ def test_batch_filter_failure_preserves_prior_display(
         assert not changes
 
 
-@pytest.mark.parametrize("failure", ["conflict", "binding", "history"])
+@pytest.mark.parametrize("failure", ["retention", "binding", "history"])
 def test_batch_filter_first_publication_failure_releases_checkpoints(
     qtbot, monkeypatch, manager_context, failure
 ) -> None:
@@ -5694,13 +5746,12 @@ def test_batch_filter_first_publication_failure_releases_checkpoints(
         stored = manager._provenance_revisions.revision_ids
         assert all(node.uid not in graph for node in nodes)
         tokens = [node.snapshot_token for node in nodes]
-        publish = graph.set_display_operations
+        retain = manager._provenance_revisions.adopt_result
 
-        def conflict(changes):
-            # Reject the second display after both source captures and renders.
-            uid = nodes[1].uid
-            view, _, result = changes[uid]
-            return publish({**changes, uid: (view, graph.source_revision(uid), result)})
+        def adopt(key, data, spec, uid):
+            retain(key, data, spec, uid)
+            if uid == nodes[1].uid:
+                raise RuntimeError("Cannot retain second display")
 
         def reject(*args, **kwargs):
             raise RuntimeError("Cannot bind second filter")
@@ -5711,8 +5762,8 @@ def test_batch_filter_first_publication_failure_releases_checkpoints(
         qtbot.addWidget(dialog)
         dialog.dim_checks["x"].setChecked(True)
         with monkeypatch.context() as patch:
-            if failure == "conflict":
-                patch.setattr(graph, "set_display_operations", conflict)
+            if failure == "retention":
+                patch.setattr(manager._provenance_revisions, "adopt_result", adopt)
             elif failure == "binding":
                 patch.setattr(nodes[1], "bind_displayed_revision", reject)
             else:
@@ -12524,7 +12575,16 @@ def test_manager_adopts_filtered_eager_source_and_preserves_preview(
             area.apply_filter_operation(
                 NormalizeOperation(dims=("y",), mode="min"), preview=True
             )
+        # Only the source and accepted settings can enter the graph. The
+        # viewer cache may be stale independently of the current preview.
+        area._accepted_filter_data = xr.full_like(raw, -999.0)
         source = manager._node_for_target(manager.add_imagetool(window, show=False))
+        graph = manager._operations.graph
+        key = graph.current_revision(source.uid)
+        xr.testing.assert_identical(graph.data(key), accepted)
+        xr.testing.assert_identical(
+            manager._provenance_revisions.resolve_data(key), accepted
+        )
         raw.values[:] = -1000.0
         raw.detector.values[:] = 255.0
         captured = source.data_for_role("source")
@@ -12686,7 +12746,7 @@ def test_unrecorded_filter_preview_keeps_the_committed_input(manager_context):
 
 
 def test_accepted_filter_updates_followers_once_and_preview_keeps_history(
-    qtbot, manager_context
+    qtbot, manager_context, monkeypatch
 ) -> None:
     raw = _batch_data("source", offset=1.0)
     grid = raw.isel(x=[0, 2], y=[1, 3]).rename("grid")
@@ -12742,7 +12802,24 @@ def test_accepted_filter_updates_followers_once_and_preview_keeps_history(
         restored = check_display(filtered, cleared, 3)
         area.undo()
         reset = check_display(raw, restored, 4)
-        area.redo()
+        evaluate = NormalizeOperation.evaluate
+        attempts = []
+
+        def retry(op, operands):
+            attempts.append(operands["data"])
+            if len(attempts) == 1:
+                raise ValueError("Filter failed")
+            return evaluate(op, operands)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(NormalizeOperation, "evaluate", retry)
+            with pytest.raises(ValueError, match="Filter failed"):
+                area.redo()
+            assert area.redoable
+            assert graph.current_revision(source.uid) == reset
+            xr.testing.assert_identical(area.displayed_data, raw)
+            area.redo()
+            assert len(attempts) == 2
         check_display(filtered, reset, 5)
         assert graph.source_revision(source.uid) == original
         assert graph.display_filter(source.uid).operation == operation

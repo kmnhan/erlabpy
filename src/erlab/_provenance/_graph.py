@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import pathlib
 import struct
+import tempfile
 import threading
 import typing
 import uuid
@@ -16,6 +18,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 
+import numpy as np
 import pydantic
 import xarray as xr
 
@@ -145,6 +148,15 @@ class DisplayFilter:
     operation: ToolProvenanceOperation
     input_dims: tuple[Hashable, ...]
     execution: ExecutionSettings = field(default_factory=ExecutionSettings.capture)
+
+    def __post_init__(self) -> None:
+        from erlab._provenance._trust import provenance_operation_requires_code_trust
+
+        if provenance_operation_requires_code_trust(self.operation):
+            raise TypeError(
+                "Operations that can execute stored Python cannot be used as "
+                "display filters"
+            )
 
     def apply(self, data: xr.DataArray) -> xr.DataArray:
         if data.dims != self.input_dims:
@@ -824,15 +836,13 @@ class _RetainedCalculation:
 
 @dataclass(frozen=True)
 class CapturedCheckpoint:
-    """A protected source and its optional filtered display, supplied by a host."""
+    """A protected source and the settings for its optional display filter."""
 
     entry_id: str
     revision_id: str
     data: xr.DataArray
     file_load: FileLoad | None = None
-    display: (
-        tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray] | None
-    ) = None
+    display: ToolProvenanceOperation | DisplayFilter | None = None
     backing: FileVersion | None = None
 
 
@@ -1084,6 +1094,40 @@ def notify_after_commit(
         callback(*args, **kwargs)
     except Exception:
         logging.getLogger(__name__).exception("Could not notify a provenance observer")
+
+
+class _BatchFilterResult:
+    """Keep a lazy result or spill an eager result until all scans are ready."""
+
+    def __init__(self, result: xr.DataArray, path: pathlib.Path) -> None:
+        self._data: xr.DataArray | None = None
+        self._path: pathlib.Path | None = None
+        if result.chunks is not None:
+            self._data = result
+            return
+
+        self._path = path
+        np.save(path, result.data, allow_pickle=False)
+        self._dims = result.dims
+        self._coords = {name: coord.variable for name, coord in result.coords.items()}
+        self._name = result.name
+        self._attrs = result.attrs
+        self._encoding = result.encoding.copy()
+
+    def load(self) -> xr.DataArray:
+        if self._data is not None:
+            return self._data
+        if self._path is None:
+            raise RuntimeError("Missing the staged filter")
+        result = xr.DataArray(
+            np.load(self._path, allow_pickle=False),
+            dims=self._dims,
+            coords=self._coords,
+            name=self._name,
+            attrs=self._attrs,
+        )
+        result.encoding = self._encoding
+        return protected_data(result)
 
 
 class _Publication:
@@ -1921,8 +1965,7 @@ class ProvenanceGraph:
         *,
         file_load: FileLoad | None = None,
         backing: FileVersion | None = None,
-        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
-        | None = None,
+        display: ToolProvenanceOperation | DisplayFilter | None = None,
     ) -> None:
         """Bind an already protected checkpoint from the host revision store."""
         self._write_generation()
@@ -1945,7 +1988,8 @@ class ProvenanceGraph:
         if (
             current is not None
             and current.source_revision_id == revision_id
-            and current.revision_id == (revision_id if display is None else display[0])
+            and display is None
+            and current.revision_id == revision_id
         ):
             return
         self._publish_adopted(
@@ -1971,8 +2015,7 @@ class ProvenanceGraph:
         lineage: tuple[DataRevision, ...],
         *,
         revision_ids: Mapping[str, str],
-        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
-        | None = None,
+        display: ToolProvenanceOperation | DisplayFilter | None = None,
     ) -> None:
         """Import detached history without connecting to any live window.
 
@@ -2447,13 +2490,22 @@ class ProvenanceGraph:
         file_load: FileLoad,
         backing: FileVersion,
         *,
-        raw: xr.DataArray,
-        steps: Sequence[ToolProvenanceOperation],
+        file_name: Hashable | None,
+        file_dims: tuple[Hashable, ...],
         source: tuple[str, xr.DataArray],
-        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
-        | None,
+        display: ToolProvenanceOperation | DisplayFilter | None,
     ) -> None:
-        """Publish a prepared file source and its displayed value in one change."""
+        """Record the reversible changes between a file and its current view."""
+        from erlab._provenance._operations import RenameOperation, TransposeOperation
+
+        source_key, source_data = source
+        steps: list[ToolProvenanceOperation] = []
+        if source_data.name != file_name:
+            steps.append(
+                RenameOperation(name=typing.cast("str | None", source_data.name))
+            )
+        if source_data.dims != file_dims:
+            steps.append(TransposeOperation(dims=source_data.dims))
         if not steps:
             self.adopt_checkpoint(
                 entry_id, *source, file_load=file_load, backing=backing, display=display
@@ -2461,7 +2513,6 @@ class ProvenanceGraph:
             return
         self._write_generation()
         check_id(entry_id)
-        source_key, source_data = source
         check_id(source_key)
         # If the source has already been captured, its record is authoritative.
         # Otherwise stage the whole chain before exposing any of its revision IDs.
@@ -2470,6 +2521,7 @@ class ProvenanceGraph:
         if stored is None:
             sources = self._sources(file_load)
             raw_key = uuid.uuid4().hex
+            raw = source_data.rename(file_name).transpose(*file_dims)
             owned = checkpoint_data(raw, backing=backing)
             stored = _StoredRevision(
                 DataRevision(raw_key, file_load, True, backing),
@@ -2501,8 +2553,7 @@ class ProvenanceGraph:
         stored: _StoredRevision,
         owned: xr.DataArray,
         *,
-        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
-        | None = None,
+        display: ToolProvenanceOperation | DisplayFilter | None = None,
         auto: bool = False,
         ancestors: Sequence[_StoredRevision] = (),
         sources: dict[str, set[str]] | None = None,
@@ -2518,16 +2569,14 @@ class ProvenanceGraph:
         )
         shown, values = stored, owned
         if display is not None:
-            key, operation, values = display
-            if key == source_id:
-                raise ValueError("An accepted filter needs its own revision ID")
             staged = self._record_display(
                 stored,
                 Pin(source_id) if stored.recipe is None else EarlierStep(source_id),
-                key,
-                operation,
+                uuid.uuid4().hex,
+                display,
                 owned.dims,
             )
+            values = self._apply_display_steps(staged, owned)
             ancestors = (*ancestors, *staged[:-1])
             shown = staged[-1]
         revision_id = shown.record.revision_id
@@ -2648,45 +2697,34 @@ class ProvenanceGraph:
         return protected_data(data)
 
     def set_display_operation(
-        self,
-        entry_id: str,
-        operation: ToolProvenanceOperation | DisplayFilter | None,
-        *,
-        revision_id: str | None = None,
-        data: xr.DataArray | None = None,
+        self, entry_id: str, operation: ToolProvenanceOperation | DisplayFilter | None
     ) -> str:
-        """Publish an accepted filter or restore the source."""
-        change = None if operation is None else (operation, revision_id, data)
-        return self.set_display_operations({entry_id: change})[entry_id]
+        """Publish a filter or restore the source."""
+        return self.set_display_operations({entry_id: operation})[entry_id]
 
     def set_display_operations(
         self,
-        changes: Mapping[
-            str,
-            tuple[
-                ToolProvenanceOperation | DisplayFilter, str | None, xr.DataArray | None
-            ]
-            | None,
-        ],
+        changes: Mapping[str, ToolProvenanceOperation | DisplayFilter | None],
+        *,
+        stage: Callable[[str, str, xr.DataArray | None], None] | None = None,
     ) -> dict[str, str]:
-        """Publish a set of display filters and resets after all filters succeed."""
+        """Run each accepted filter once from its graph source."""
         generation = self._write_generation()
         entries = {uid: self._entries[uid] for uid in changes}
         keys: dict[str, str] = {}
         revisions: dict[str, _StoredRevision] = {}
         pending: dict[str, tuple[list[_StoredRevision], xr.DataArray]] = {}
         updates: dict[str, tuple[xr.DataArray, xr.DataArray]] = {}
-        for uid, change in changes.items():
+        for uid, operation in changes.items():
             entry = entries[uid]
             base_id = entry.source_revision_id
-            if change is None:
+            if operation is None:
                 keys[uid] = base_id
                 if entry.revision_id != base_id:
                     raw = self._displayed[base_id].data
                     updates[uid] = (raw, raw)
                 continue
-            operation, revision_id, data = change
-            key = uuid.uuid4().hex if revision_id is None else revision_id
+            key = uuid.uuid4().hex
             raw = self._displayed[base_id].data
             staged = self._record_display(
                 self._revisions[base_id],
@@ -2701,15 +2739,42 @@ class ProvenanceGraph:
                     raise ValueError("An accepted filter needs its own revision ID")
                 revisions[target] = step
             keys[uid] = key
-            if data is None:
-                pending[uid] = (staged, raw)
-            else:
-                updates[uid] = (raw, protected_data(data))
+            pending[uid] = (staged, raw)
 
-        for uid, (steps, raw) in pending.items():
-            updates[uid] = (raw, self._apply_display_steps(steps, raw))
-        if not updates:
+        if not pending and not updates:
             return keys
+
+        # Large selections keep one eager working array until every scan
+        # succeeds. A lazy filter only needs its task graph.
+        spill = stage is not None and len(pending) > 1
+        with (
+            tempfile.TemporaryDirectory(prefix="erlab-filter-")
+            if spill
+            else nullcontext()
+        ) as directory:
+            batch = {}
+            try:
+                for index, (uid, (steps, raw)) in enumerate(pending.items()):
+                    if directory is None:
+                        updates[uid] = (raw, self._apply_display_steps(steps, raw))
+                    else:
+                        batch[uid] = _BatchFilterResult(
+                            self._apply_display_steps(steps, raw),
+                            pathlib.Path(directory) / f"{index}.npy",
+                        )
+                for uid, item in batch.items():
+                    updates[uid] = (pending[uid][1], item.load())
+                if stage is not None:
+                    for uid, (_, displayed) in updates.items():
+                        stage(
+                            uid,
+                            keys[uid],
+                            protected_data(displayed) if uid in pending else None,
+                        )
+            except Exception as exc:
+                if len(entries) > 1:
+                    raise BatchCalculationError(uid, exc) from exc
+                raise
         if self._generation != generation and (
             any(self._entries.get(uid) is not entry for uid, entry in entries.items())
             or not revisions.keys().isdisjoint(self._revisions)

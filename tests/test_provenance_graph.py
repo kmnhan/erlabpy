@@ -6494,7 +6494,6 @@ def test_adopting_file_view_publishes_only_the_final_value(file_graph, monkeypat
     from contextlib import contextmanager
 
     from erlab._provenance import FileVersion
-    from erlab._provenance._operations import RenameOperation
 
     graph, path, load, _reads = file_graph
     raw = xr.load_dataarray(path, engine="h5netcdf")
@@ -6511,27 +6510,30 @@ def test_adopting_file_view_publishes_only_the_final_value(file_graph, monkeypat
     named = raw.rename("named")
     filtered = 3 * named
 
-    def adopt(display_id):
+    class Fail(Scale):
+        def apply(self, data):
+            raise ValueError("Cannot filter this source")
+
+    def adopt(operation):
         graph.adopt_file_view(
             "source",
             load,
             FileVersion.capture(path),
-            raw=raw,
-            steps=[RenameOperation(name="named")],
+            file_name=raw.name,
+            file_dims=raw.dims,
             source=("named", named),
-            display=(display_id, Scale(factor=3), filtered),
+            display=operation,
         )
 
     original = graph.revision_ids
-    with pytest.raises(ValueError, match="own revision ID") as rejected:
-        adopt("named")
-    assert rejected.value.__traceback__ is not None
+    with pytest.raises(ValueError, match="Cannot filter this source"):
+        adopt(Fail(3))
     assert graph.revision_ids == original
     assert not updates
-    adopt("filtered")
+    adopt(Scale(3))
     assert [row.entry_id for row in updates] == ["child"]
     assert graph.source_revision("source") == "named"
-    assert graph.current_revision("source") == "filtered"
+    xr.testing.assert_identical(graph.data(graph.current_revision("source")), filtered)
     xr.testing.assert_identical(updates[0].data, 2 * filtered)
 
 
@@ -6943,12 +6945,13 @@ def test_display_batch_publishes_before_invalidating_selected_followers():
     graph.derive("C", Recipe.bind(Scale(7), Follow("B", "source")), auto=True)
     keys = graph.set_display_operations(
         {
-            "B": (Scale(5), "filtered_b", None),
-            "A": (Scale(2), "filtered_a", xr.DataArray(4)),
+            "B": Scale(5),
+            "A": Scale(2),
             "raw": None,
         }
     )
-    assert keys == {"B": "filtered_b", "A": "filtered_a", "raw": raw}
+    assert keys["raw"] == raw
+    assert len({keys["A"], keys["B"], a, b, raw}) == 5
     assert graph.revision(keys["A"]).producer.inputs == (("data", a),)
     assert graph.revision(keys["B"]).producer.inputs == (("data", b),)
     assert graph.data(keys["B"]).item() == 30
@@ -6975,29 +6978,35 @@ def test_display_batch_publishes_before_invalidating_selected_followers():
     assert graph.data(graph.current_revision("C")).item() == 42
 
 
-@pytest.mark.parametrize("failure", ["duplicate", "existing", "invalid", "calculation"])
+@pytest.mark.parametrize("failure", ["staging", "calculation"])
 def test_failed_display_batch_keeps_filters_and_followers(graph, failure):
     class Fail(Scale):
         def apply(self, data):
             raise ValueError("filter failed")
 
-    a = graph.add_source("A", xr.DataArray(2))
+    def stage(uid, key, data):
+        if failure == "staging" and uid == "C":
+            raise ValueError("filter failed")
+
+    graph.add_source("A", xr.DataArray(2))
     graph.add_source("B", xr.DataArray(3))
     graph.add_source("C", xr.DataArray(4))
     graph.set_display_operation("A", Scale(5))
     graph.derive("follower", Recipe.bind(Scale(7), Follow("A")))
     before = {uid: graph.current_revision(uid) for uid in graph.entry_ids}
     revisions = graph.revision_ids
-    last, message = {
-        "duplicate": ((Scale(2), "first", None), "own revision ID"),
-        "existing": ((Scale(2), a, None), "own revision ID"),
-        "invalid": ((Scale(2), "bad/id", None), "Invalid provenance ID"),
-        "calculation": ((Fail(2), None, None), "filter failed"),
-    }[failure]
-    with pytest.raises(ValueError, match=message):
+    from erlab._provenance._graph import BatchCalculationError
+
+    with pytest.raises(BatchCalculationError, match="filter failed") as error:
         graph.set_display_operations(
-            {"A": None, "B": (Scale(2), "first", None), "C": last}
+            {
+                "A": None,
+                "B": Scale(2),
+                "C": Fail(2) if failure == "calculation" else Scale(2),
+            },
+            stage=stage,
         )
+    assert error.value.entry_id == "C"
     assert graph.revision_ids == revisions
     assert {uid: graph.current_revision(uid) for uid in graph.entry_ids} == before
     assert graph.data(before["A"]).item() == 10
@@ -7013,9 +7022,7 @@ def test_display_batch_rejects_a_replaced_input_during_calculation(graph):
     a = graph.add_source("A", xr.DataArray(1))
     graph.add_source("B", xr.DataArray(2))
     with pytest.raises(RuntimeError, match="filter source changed during evaluation"):
-        graph.set_display_operations(
-            {"A": (ReplaceLaterInput(2), None, None), "B": (Scale(3), None, None)}
-        )
+        graph.set_display_operations({"A": ReplaceLaterInput(2), "B": Scale(3)})
     assert graph.current_revision("A") == a
     assert graph.data(graph.current_revision("B")).item() == 20
 

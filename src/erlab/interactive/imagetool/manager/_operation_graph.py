@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import logging
 import pathlib
@@ -671,8 +672,7 @@ class _ManagedOperations(QtCore.QObject):
         self,
         node: _ManagedWindowNode,
         source: tuple[str, xr.DataArray],
-        display: tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray]
-        | None,
+        display: ToolProvenanceOperation | DisplayFilter | None,
     ) -> bool:
         tool = node.imagetool
         if tool is None or node.source_spec is not None:
@@ -746,26 +746,34 @@ class _ManagedOperations(QtCore.QObject):
     ) -> tuple[
         str,
         xr.DataArray,
-        tuple[str, ToolProvenanceOperation | DisplayFilter, xr.DataArray] | None,
+        ToolProvenanceOperation | DisplayFilter | None,
     ]:
-        revision = node.revision_id_for_role(
-            "displayed",
+        view = node.recorded_display_filter
+        source = node.revision_id_for_role(
+            "displayed" if view is None else "source",
             graph_owned=True,
             displayed_data=displayed_data,
             rollback=rollback,
         )
-        store = self.revisions
-        shown = store._captured_data(revision)
-        operation = node.recorded_display_filter
-        display = None
-        source_key, source_data = revision, shown
-        if operation is not None:
-            source_key = node.revision_id_for_role(
-                "source", graph_owned=True, rollback=rollback
-            )
-            source_data = store._captured_data(source_key)
-            display = (revision, operation, shown)
-        return source_key, source_data, display
+        return source, self.revisions._captured_data(source), view
+
+    def _bind_observed(self, node: _ManagedWindowNode) -> None:
+        uid = node.uid
+        source = self.graph.source_revision(uid)
+        if node.imagetool is not None:
+            node.bind_graph_source(source)
+        self._retain_host_revision(source, uid)
+        key = self.graph.current_revision(uid)
+        if key != source:
+            values = self.graph.checkpoint_snapshot(key)
+            self.revisions.adopt_result(key, values, None, uid)
+            self._retain_host_revision(key, uid)
+            node.bind_displayed_revision(key)
+            if node.imagetool is not None:
+                node.slicer_area._adopt_source_checkpoint(
+                    self.revisions._captured_data(source), displayed=values
+                )
+        self._tokens[uid] = node.snapshot_token
 
     def history_checkpoint(
         self, node: _ManagedWindowNode, rollback: ExitStack
@@ -780,14 +788,7 @@ class _ManagedOperations(QtCore.QObject):
             display=display,
         )
 
-        def bind() -> None:
-            node.bind_graph_source(source)
-            self._retain_host_revision(source, node.uid)
-            if display is not None:
-                self._retain_host_revision(display[0], node.uid)
-            self._tokens[node.uid] = node.snapshot_token
-
-        return checkpoint, bind
+        return checkpoint, functools.partial(self._bind_observed, node)
 
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
@@ -800,33 +801,18 @@ class _ManagedOperations(QtCore.QObject):
             # Only attachment and accepted runs can supply an editor revision.
             return
         source_key, source_data, display = self._checkpoint_values(node, displayed_data)
-        revision = source_key if display is None else display[0]
         area = node.slicer_area if node.imagetool is not None else None
         if (
             area is not None
             and (origin := area._file_input) is not None
             and origin.call is not None
         ):
-            source = area._data
-            steps: list[ToolProvenanceOperation] = []
-            if source.name != origin.name:
-                steps.append(
-                    RenameOperation(name=typing.cast("str | None", source.name))
-                )
-            dims = area._public_source_dims_for_current_layout()
-            if dims != origin.dims:
-                steps.append(TransposeOperation(dims=dims))
-            raw = (
-                source.rename(origin.name).transpose(*origin.dims)
-                if steps
-                else source_data
-            )
             self.graph.adopt_file_view(
                 uid,
                 FileLoad(self.graph.file_source(origin.backing.path), origin.call),
                 origin.backing,
-                raw=raw,
-                steps=steps,
+                file_name=origin.name,
+                file_dims=origin.dims,
                 source=(source_key, source_data),
                 display=display,
             )
@@ -839,12 +825,7 @@ class _ManagedOperations(QtCore.QObject):
                 display=display,
             )
             self.sync_checkpoint_state(node)
-        if display is not None:
-            self._retain_host_revision(source_key, uid)
-        if area is not None:
-            node.bind_graph_source(source_key)
-        self._retain_host_revision(revision, uid)
-        self._tokens[uid] = node.snapshot_token
+        self._bind_observed(node)
 
     def sync_checkpoint_state(self, node: _ManagedWindowNode) -> None:
         """Block a graph update until an older named input is current."""
@@ -1017,8 +998,8 @@ class _ManagedOperations(QtCore.QObject):
                 if value is not None:
                     key, data = value
                     if key not in self.revisions:
-                        self.revisions.adopt_result(key, data, None, owner)
                         undo.callback(self.revisions.discard_unpublished, key)
+                        self.revisions.adopt_result(key, data, None, owner)
                     item = item.model_copy(
                         update={
                             "node_uid": None,
@@ -1230,93 +1211,93 @@ class _ManagedOperations(QtCore.QObject):
             key = previous
         return key
 
-    @contextmanager
-    def display_filters(
-        self, *, update: bool = True, emit_edited: bool = True
-    ) -> Iterator[
-        Callable[[_ManagedWindowNode, DisplayFilter | None, xr.DataArray | None], None]
-    ]:
-        """Publish one or more rendered filters before notifying any followers."""
+    def submit_filters(
+        self,
+        changes: Mapping[str, DisplayFilter | None],
+        *,
+        update: bool = True,
+        emit_edited: bool = True,
+    ) -> None:
+        """Submit the selection together, also when a result listener edits it."""
+        captured = copy.deepcopy(dict(changes))
+        self.graph.dispatch(
+            lambda: self.apply_filters(captured, update=update, emit_edited=emit_edited)
+        )
+
+    def apply_filters(
+        self,
+        changes: Mapping[str, DisplayFilter | None],
+        *,
+        update: bool,
+        emit_edited: bool,
+    ) -> None:
+        """Calculate and install a selection within the current command."""
         targets: dict[str, _ManagedWindowNode] = {}
         displays: list[Callable[[], None]] = []
-        changes: dict[str, tuple[DisplayFilter, str, xr.DataArray] | None] = {}
 
-        def install(
-            node: _ManagedWindowNode,
-            view: DisplayFilter | None,
-            data: xr.DataArray | None,
-        ) -> None:
+        def stage(uid: str, key: str, data: xr.DataArray | None) -> None:
+            node = targets[uid]
             area = node.slicer_area
-            if view is None and not area.has_active_filter:
-                return
-            if node.uid in targets:
-                raise ValueError("Select each filter window only once.")
-            source = area._data
-            self._observe_source(node, rollback)
-            if data is not None and source is not area._data:
-                # Only the preview was rebound to the newly captured source.
-                data = (
-                    area._applied_filter_data if area._applied_filter == view else None
+            view = changes[uid]
+            if data is not None:
+                rollback.callback(self.revisions.discard_unpublished, key)
+                self.revisions.adopt_result(key, data, None, uid)
+                data = area._normalize_filter_result_for_dims(
+                    data, tuple(area._rendered_data.dims)
                 )
-            # Hold the previous projection until this row has the new binding.
-            renders.enter_context(
-                self.graph.retain(self.graph.current_revision(node.uid))
-            )
             displays.append(
                 renders.enter_context(
                     area._stage_display_filter(view, data, update=update)
                 )
             )
-            targets[node.uid] = node
-            if view is None:
-                changes[node.uid] = None
-                return
-            filtered = area._applied_filter_data
-            if filtered is None:
-                raise RuntimeError("The filter did not produce a display")
-            values = node._finalize_script_input_data(
-                area._restore_public_source_layout(filtered)
-            )
-            key = self.revisions.add(
-                values,
-                graph_owned=True,
-                source_owner_uid=node.uid,
-            )
-            rollback.callback(self.revisions.discard_unpublished, key)
-            changes[node.uid] = (view, key, self.revisions._captured_data(key))
+            node.stage_displayed_revision(key, rollback)
+            rollback.callback(self._tokens.__setitem__, uid, self._tokens[uid])
+            self._tokens[uid] = node.snapshot_token
 
         with (
             self.manager._workspace_controller.defer_saves(),
             ExitStack() as renders,
             ExitStack() as rollback,
         ):
-            yield install
-            for uid, node in targets.items():
-                change = changes[uid]
-                key = self.graph.source_revision(uid) if change is None else change[1]
-                node.stage_displayed_revision(key, rollback)
-                rollback.callback(self._tokens.__setitem__, uid, self._tokens[uid])
-                self._tokens[uid] = node.snapshot_token
-            keys = self.graph.set_display_operations(changes)
+            for uid, view in changes.items():
+                node = self.manager._node_for_target(uid)
+                if view is None and not node.slicer_area.has_active_filter:
+                    continue
+                self._observe_source(node, rollback)
+                renders.enter_context(
+                    self.graph.retain(self.graph.current_revision(uid))
+                )
+                targets[uid] = node
+            keys = self.graph.set_display_operations(
+                {uid: changes[uid] for uid in targets}, stage=stage
+            )
             rollback.pop_all()
             for uid, key in keys.items():
                 if changes[uid] is not None:
                     self._retain_host_revision(key, uid)
-                notify_after_commit(self.manager._mark_node_data_dirty, uid)
 
-        # An observer of one window must not suppress another window's signal.
-        for publish in displays:
-            notify_after_commit(publish)
-        for node in targets.values():
-            notify_after_commit(
-                node._schedule_snapshot_token_refresh, defer_refresh=True
-            )
-            with node._suspend_snapshot_updates():
+        with self.manager._workspace_controller.defer_saves(), self.graph.deliver():
+            for uid in keys:
+                notify_after_commit(self.manager._mark_node_data_dirty, uid)
+            # An observer of one window must not suppress another window's signal.
+            for publish in displays:
+                notify_after_commit(publish)
+            for node in targets.values():
                 notify_after_commit(
-                    node.slicer_area._notify_filter_change,
-                    accepted=True,
-                    edited=emit_edited,
+                    node._schedule_snapshot_token_refresh, defer_refresh=True
                 )
+                with (
+                    node._suspend_snapshot_updates(),
+                    node._suspend_descendant_propagation(),
+                ):
+                    notify_after_commit(
+                        node.slicer_area._notify_filter_change,
+                        accepted=True,
+                        edited=emit_edited,
+                    )
+                # Children with parent bindings still need the filtered source,
+                # even when they also received a filter in this selection.
+                self.propagate_changes(node.uid, ())
 
     def changed(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
@@ -1339,15 +1320,10 @@ class _ManagedOperations(QtCore.QObject):
         ):
             operation = node.slicer_area._recorded_filter
             if operation is not None or self.graph.current_revision(uid) != source:
-                store = self.revisions
-                if operation is None:
-                    key = self.graph.set_display_operation(uid, None)
-                else:
-                    key = node.revision_id_for_role(
-                        "displayed", graph_owned=True, displayed_data=displayed_data
-                    )
-                    self.graph.set_display_operation(
-                        uid, operation, revision_id=key, data=store._captured_data(key)
+                key = self.graph.set_display_operation(uid, operation)
+                if operation is not None:
+                    self.revisions.adopt_result(
+                        key, self.graph.checkpoint_snapshot(key), None, uid
                     )
                     self._retain_host_revision(key, uid)
                 node.bind_displayed_revision(key)
