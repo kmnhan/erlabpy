@@ -3448,11 +3448,11 @@ def test_manager_provenance_file_replay_validation_captures_loader_warnings(
     def _warn_then_fail(
         _spec: ToolProvenanceSpec,
         *,
-        extension_executor: typing.Any = None,
+        routine_source: typing.Any = None,
         extension_loader_executor: typing.Any = None,
         **_kwargs: typing.Any,
     ) -> xr.DataArray:
-        assert extension_executor is not None
+        assert routine_source is not None
         assert extension_loader_executor is not None
         warnings.warn(
             "Loading f_003_S001 with inferred index 3 resulted in an error.",

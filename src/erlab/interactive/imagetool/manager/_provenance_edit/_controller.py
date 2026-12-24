@@ -1207,8 +1207,8 @@ class _ProvenanceEditController:
                             local,
                             dict.fromkeys(input_names, current_data),
                             files=files,
-                            extension_executor=(
-                                self._manager._extensions.execution.run_operation
+                            routine_source=(
+                                self._manager._extensions.execution.routine_source
                             ),
                             extension_loader_executor=(
                                 self._manager._extensions.replay_loader
@@ -4450,8 +4450,8 @@ class _ProvenanceEditController:
                         spec,
                         replay_inputs,
                         files=files,
-                        extension_executor=(
-                            self._manager._extensions.execution.run_operation
+                        routine_source=(
+                            self._manager._extensions.execution.routine_source
                         ),
                         extension_loader_executor=(
                             self._manager._extensions.replay_loader
@@ -4493,9 +4493,7 @@ class _ProvenanceEditController:
                 return replay_file_provenance(
                     spec,
                     files=files,
-                    extension_executor=(
-                        self._manager._extensions.execution.run_operation
-                    ),
+                    routine_source=(self._manager._extensions.execution.routine_source),
                     extension_loader_executor=(self._manager._extensions.replay_loader),
                     authorize=functools.partial(
                         self._manager._lineage_controller._authorize_provenance_execution,

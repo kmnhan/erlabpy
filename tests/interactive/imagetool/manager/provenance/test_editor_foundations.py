@@ -1561,7 +1561,7 @@ def test_manager_selection_provenance_edit_restores_from_high_dimensional_source
             "built-in provenance must not use extension loader execution"
         ),
         execution=types.SimpleNamespace(
-            run_operation=lambda *_args, **_kwargs: pytest.fail(
+            routine_source=lambda *_args, **_kwargs: pytest.fail(
                 "built-in provenance must not use extension execution"
             ),
             capture_replay_sources=lambda: contextlib.nullcontext(
@@ -1875,7 +1875,7 @@ def test_manager_trust_required_script_can_reload_and_rebuilds_trusted(
                 "built-in provenance must not use extension loader execution"
             ),
             execution=types.SimpleNamespace(
-                run_operation=lambda *_args, **_kwargs: pytest.fail(
+                routine_source=lambda *_args, **_kwargs: pytest.fail(
                     "built-in provenance must not use extension execution"
                 )
             ),
@@ -2154,7 +2154,7 @@ def _staged_replay_controller():
         _provenance_revisions=store,
         _tool_graph=types.SimpleNamespace(nodes={}),
         _extensions=types.SimpleNamespace(
-            execution=types.SimpleNamespace(run_operation=None), replay_loader=None
+            execution=types.SimpleNamespace(routine_source=None), replay_loader=None
         ),
         _workspace_controller=types.SimpleNamespace(
             issue_code_execution_capability=lambda *_args, **_kwargs: None

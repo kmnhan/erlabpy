@@ -1502,6 +1502,7 @@ class _WorkspaceLoader:
                 )
 
             with _workspace_load_stage(profiler, "tool widget restore"):
+                routine_source = self._manager._extensions.execution.routine_source
                 tool: erlab.interactive.utils.ToolWindow = (
                     erlab.interactive.utils.ToolWindow.from_dataset(
                         ds,
@@ -1514,6 +1515,7 @@ class _WorkspaceLoader:
                         ),
                         _source_parent_data=source_parent_data,
                         _tool_data_reference_resolver=tool_data_reference_resolver,
+                        _routine_source=routine_source,
                         _materialize_tool_data_references=True,
                         _defer_restore_work=True,
                         _code_trust=self._manager._workspace_state.code_trust,

@@ -1177,6 +1177,7 @@ class _PendingWorkspacePayloads:
                     ),
                 )
                 graph = self._manager._operations.graph
+                routine_source = self._manager._extensions.execution.routine_source
                 tool: erlab.interactive.utils.ToolWindow = (
                     erlab.interactive.utils.ToolWindow.from_dataset(
                         ds,
@@ -1184,6 +1185,7 @@ class _PendingWorkspacePayloads:
                         _graph_calculation=graph.tool_application(node.uid),
                         _source_parent_data=source_parent_data,
                         _tool_data_reference_resolver=tool_data_reference_resolver,
+                        _routine_source=routine_source,
                         _materialize_tool_data_references=True,
                         _defer_restore_work=True,
                         _code_trust=self._manager._workspace_state.code_trust,

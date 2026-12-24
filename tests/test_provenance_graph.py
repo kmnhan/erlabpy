@@ -1036,7 +1036,7 @@ def test_live_selection_transfers_only_the_selected_operand():
                 NewMean(),
             ),
             sort_coords=False,
-            extension_executor=None,
+            routine_source=None,
             authorization=None,
             execution=saved,
         )
@@ -1086,7 +1086,7 @@ def test_native_calls_use_recorded_options_during_execution(graph, monkeypatch, 
         replay = graph.revision(key).producer
         xr.testing.assert_identical(replay.apply({source: scan}), expected)
         selected = apply_live_operations(
-            scan, (op,), sort_coords=False, extension_executor=None, authorization=None
+            scan, (op,), sort_coords=False, routine_source=None, authorization=None
         )
         xr.testing.assert_identical(selected, expected)
 
@@ -2341,9 +2341,10 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs():
         return CalculationResult(original(self, *args, **kwargs).data, report)
 
     graph.set_auto("fit", enabled=True)
-    graph.apply_tool("fit", step)
     with patch.object(Calculation, "run", measure):
-        first = _finish_one(graph, jobs)
+        graph.apply_tool("fit", step)
+    # The graph binds the calculation before the scheduler receives it.
+    first = _finish_one(graph, jobs)
     assert not graph.request_current(first)
     assert graph.entry("fit").auto
     accepted = graph.current_revision("fit")
@@ -2946,16 +2947,16 @@ def test_worker_cannot_supply_a_different_report(file_graph, monkeypatch):
     jobs = _file_calculations(file_graph, "fit")
     previous = graph.entry("fit")
     graph.set_checkpoint_stale("fit", stale=True)
-    assert graph.refresh("fit") is None
-    ((request, run),) = jobs
-    with pytest.raises(RuntimeError, match="not finished"):
-        graph.finish_worker(request)
     original = Calculation.run
 
     def wrong_report(self, *args, **kwargs):
         return CalculationResult(original(self, *args, **kwargs).data, xr.Dataset())
 
     monkeypatch.setattr(Calculation, "run", wrong_report)
+    assert graph.refresh("fit") is None
+    ((request, run),) = jobs
+    with pytest.raises(RuntimeError, match="not finished"):
+        graph.finish_worker(request)
     run()
     with pytest.raises(ValueError, match="report"):
         graph.finish_worker(request)
@@ -6190,6 +6191,93 @@ def test_recorded_code_preserves_each_steps_settings():
             exec(code, scope)  # noqa: S102
             xr.testing.assert_identical(scope["result"], expected)
         assert xr.get_options()["keep_attrs"] is False
+
+
+def test_graph_runs_only_the_recorded_routine_source(tmp_path):
+    import contextlib
+    import hashlib
+
+    from erlab._provenance._operations import ExtensionRoutineOperation
+    from erlab.extensions import ExtensionImportError
+
+    script = tmp_path / "scale.py"
+    payload = b"""import xarray as xr
+from erlab.extensions import routine
+
+@routine()
+def scale(data: xr.DataArray, factor: float) -> xr.DataArray:
+    return data * factor
+"""
+    digest = hashlib.sha256(payload).hexdigest()
+    operation = ExtensionRoutineOperation(
+        script_name=script.name,
+        source_hash=digest,
+        routine_id="scale",
+        routine_name="Scale",
+        parameters={"factor": 3.0},
+    )
+    raw = xr.DataArray([1.0, 4.0], dims="x", attrs={"units": "counts"})
+    supplied = payload
+    available = True
+    suppress_error = False
+
+    @contextlib.contextmanager
+    def source(name, source_hash, routine_id):
+        assert (name, source_hash, routine_id) == (script.name, digest, "scale")
+        try:
+            yield script, supplied
+        except ExtensionImportError:
+            if suppress_error:
+                return
+            raise
+        if not available:
+            raise PermissionError("Revoked during execution")
+
+    graph, jobs = _worker_graph(routine_source=source)
+    input_id = graph.add_source("input", raw)
+    with xr.set_options(keep_attrs=True):
+        recipe = Recipe.bind(operation, Follow("input"))
+    with xr.set_options(keep_attrs=False):
+        key = graph.derive("child", recipe)
+    xr.testing.assert_identical(graph.data(key), raw.copy(data=raw.values * 3))
+
+    with xr.set_options(keep_attrs=True):
+        graph.register_tool(
+            "editor",
+            (ToolInput("data", Follow("input"), input_id, primary=True),),
+            {},
+            operation,
+        )
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision("editor")), graph.data(key)
+        )
+
+        with patch.object(Calculation, "synchronous", False):
+            graph.apply_tool(
+                "editor", operation.model_copy(update={"parameters": {"factor": 4.0}})
+            )
+            _finish_one(graph, jobs)
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision("editor")), raw.copy(data=raw.values * 4)
+        )
+        graph.replace("input", Recipe.bind(Scale(2), Follow("input")))
+    supplied = payload.replace(b"data * factor", b"data / factor")
+
+    with pytest.raises(ExtensionImportError, match="hash"):
+        graph.refresh("child")
+    assert graph.current_revision("child") == key
+    suppress_error = True
+    with pytest.raises(RuntimeError, match="suppressed"):
+        graph.refresh("child")
+    assert graph.current_revision("child") == key
+    supplied = payload
+    available = False
+    with pytest.raises(PermissionError, match="Revoked"):
+        graph.refresh("child")
+    assert graph.current_revision("child") == key
+    available = True
+    updated = graph.refresh("child")
+    xr.testing.assert_identical(graph.data(updated), raw.copy(data=raw.values * 6))
 
 
 def test_worker_application_keeps_saved_options_at_dispatch():

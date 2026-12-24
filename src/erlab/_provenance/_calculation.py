@@ -22,7 +22,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._model import ToolProvenanceOperation
-    from erlab._provenance._records import Application
+    from erlab._provenance._records import Application, RoutineSource
     from erlab._provenance._settings import ExecutionSettings
 
 
@@ -259,6 +259,7 @@ class Calculation:
         cancelled: Callable[[], bool],
         *,
         authorization: object | None = None,
+        routine_source: RoutineSource | None = None,
         parallel_obj: typing.Any = None,
         n_jobs: int = 1,
     ) -> CalculationResult:
@@ -354,6 +355,7 @@ class Calculation:
                     self.execution,
                     inputs={k: v for k, v in self.inputs.items() if k != "data"},
                     authorization=authorization if self.code_entries else None,
+                    routine_source=routine_source,
                 ).compute()
                 if cancelled():
                     raise CancelledError

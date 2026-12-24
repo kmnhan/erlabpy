@@ -160,7 +160,7 @@ class _LineageController:
             raise _TrustedProvenanceReplayCancelled
         return spec.apply(
             data,
-            extension_executor=self._manager._extensions.execution.run_operation,
+            routine_source=self._manager._extensions.execution.routine_source,
             authorization=capability,
         )
 
@@ -1048,7 +1048,7 @@ class _LineageController:
             input_store=store,
             live_input_resolver=resolve_live,
             files=files,
-            extension_executor=self._manager._extensions.execution.run_operation,
+            routine_source=self._manager._extensions.execution.routine_source,
             extension_loader_executor=self._manager._extensions.replay_loader,
             authorize=self._provenance_execution_authorizer(
                 reason="reload this tool input"
@@ -1231,7 +1231,7 @@ class _LineageController:
             spec,
             input_store=self._manager._provenance_revisions,
             live_input_resolver=resolve_live,
-            extension_executor=self._manager._extensions.execution.run_operation,
+            routine_source=self._manager._extensions.execution.routine_source,
             extension_loader_executor=self._manager._extensions.replay_loader,
             authorize=authorize,
             files=files,
@@ -1861,7 +1861,7 @@ class _LineageController:
             data = replay_file_provenance(
                 spec,
                 files=files,
-                extension_executor=self._manager._extensions.execution.run_operation,
+                routine_source=self._manager._extensions.execution.routine_source,
                 extension_loader_executor=self._manager._extensions.replay_loader,
                 authorize=self._provenance_execution_authorizer(
                     reason="reload this file"

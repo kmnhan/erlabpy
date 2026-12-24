@@ -41,6 +41,7 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     ArithmeticOperation,
     AssignAttrsOperation,
+    ExtensionRoutineOperation,
     GaussianFilterOperation,
     ImageToolSelectionSourceBinding,
     InterpolationFromInputOperation,
@@ -3885,10 +3886,14 @@ def test_close_only_readers_of_the_target_workspace(manager_context, tmp_path):
         assert closed == [path]
 
 
+@pytest.mark.parametrize("registered", [False, True], ids=["selection", "routine"])
 def test_manager_node_reference_validation_applies_source_spec(
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
+    registered,
+    monkeypatch,
+    tmp_path,
 ) -> None:
     data = xr.DataArray(np.arange(4.0), dims="x", name="source")
     with manager_context() as manager:
@@ -3897,7 +3902,37 @@ def test_manager_node_reference_validation_applies_source_spec(
             show=False,
         )
         node = manager._tool_graph.root_wrappers[0]
-        source_spec = full_data(IselOperation(kwargs={"x": slice(1, None)}))
+        if registered:
+            source = b"""import xarray as xr
+from erlab.extensions import routine
+
+@routine()
+def tail(data: xr.DataArray) -> xr.DataArray:
+    return data.isel(x=slice(1, None))
+"""
+            op = ExtensionRoutineOperation(
+                script_name="select.py",
+                source_hash=hashlib.sha256(source).hexdigest(),
+                routine_id="tail",
+                routine_name="Tail",
+                parameters={},
+            )
+
+            @contextlib.contextmanager
+            def routine_source(name, digest, routine_id):
+                assert (name, digest, routine_id) == (
+                    op.script_name,
+                    op.source_hash,
+                    op.routine_id,
+                )
+                yield tmp_path / name, source
+
+            monkeypatch.setattr(
+                manager._extensions.execution, "routine_source", routine_source
+            )
+            source_spec = full_data(op)
+        else:
+            source_spec = full_data(IselOperation(kwargs={"x": slice(1, None)}))
         owner_tool = _AddedTimeChildTool(data.isel(x=slice(1, None)))
         owner_tool.set_script_inputs(
             (
@@ -3933,6 +3968,22 @@ def test_manager_node_reference_validation_applies_source_spec(
             data,
             owner_node=owner_node,
         )
+
+        with owner_tool._save_tool_data_reference_context(manager._tool_graph.nodes):
+            saved = owner_tool.to_dataset()
+        refs = owner_tool._saved_tool_data_references(saved)
+        assert (
+            refs[_persistence_constants.SAVED_TOOL_DATA_NAME]["kind"] == "manager_node"
+        )
+        restored = _AddedTimeChildTool.from_dataset(
+            saved,
+            _tool_data_reference_resolver=lambda ref: data,
+            _routine_source=manager._extensions.execution.routine_source,
+        )
+        try:
+            xr.testing.assert_identical(restored.tool_data, owner_tool.tool_data)
+        finally:
+            restored.close()
 
 
 @pytest.mark.parametrize(

@@ -120,7 +120,7 @@ if typing.TYPE_CHECKING:
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
-    from erlab._provenance._records import Application, ToolInput
+    from erlab._provenance._records import Application, RoutineSource, ToolInput
     from erlab._provenance._replay import ReplayStore
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
@@ -6176,28 +6176,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             payload["source_spec"] = script_input.source_spec
         return payload
 
-    @staticmethod
-    def _apply_saved_tool_data_reference(
-        reference: Mapping[str, typing.Any],
-        data: xr.DataArray,
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        """Apply the optional canonical transform stored on a data reference."""
-        from erlab._provenance._model import (
-            parse_tool_provenance_spec,
-            require_live_source_spec,
-        )
-
-        source_spec = require_live_source_spec(
-            parse_tool_provenance_spec(reference.get("source_spec"))
-        )
-        return (
-            data
-            if source_spec is None
-            else source_spec.apply(data, authorization=authorization)
-        )
-
     def _reference_saved_tool_data(
         self, variable_name: str, data: xr.DataArray
     ) -> dict[str, typing.Any] | None:
@@ -6509,6 +6487,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         source_parent_data: xr.DataArray | None,
         reference_resolver: Callable[[Mapping[str, typing.Any]], xr.DataArray | None]
         | None,
+        routine_source: RoutineSource | None = None,
         document_trust: _DocumentTrust | None = None,
         entry_locator: (
             Callable[[Iterable[CodeTrustEntry]], tuple[CodeTrustEntry, ...]] | None
@@ -6556,43 +6535,38 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     "Saved tool data references parent ImageTool data, but the "
                     "parent data is unavailable."
                 )
-            capability = cls._saved_provenance_capability(
-                source_spec,
-                location_prefix=location,
-                document_trust=document_trust,
-                entry_locator=entry_locator,
-            )
-            return source_spec.apply(source_parent_data, authorization=capability)
-        if kind == "manager_node":
+            resolved = source_parent_data
+        elif kind == "manager_node":
             if reference_resolver is None:
                 raise _MissingSavedToolDataReferenceError(
                     "Saved tool data references another manager node, but no "
                     "manager-node resolver is available."
                 )
-            resolved = reference_resolver(reference)
-            if resolved is None:
+            node_data = reference_resolver(reference)
+            if node_data is None:
                 node_uid = reference.get("node_uid")
                 raise _MissingSavedToolDataReferenceError(
                     "Saved tool data references a manager node that could not be "
                     f"resolved: {node_uid!r}"
                 )
+            resolved = node_data
             source_spec = require_live_source_spec(
                 parse_tool_provenance_spec(reference.get("source_spec"))
             )
             if source_spec is None:
                 return resolved
-            capability = cls._saved_provenance_capability(
-                source_spec,
-                location_prefix=f"tool-data-references/{variable_name}/source",
-                document_trust=document_trust,
-                entry_locator=entry_locator,
-            )
-            return cls._apply_saved_tool_data_reference(
-                reference,
-                resolved,
-                authorization=capability,
-            )
-        raise ValueError(f"Unsupported saved tool data reference kind: {kind!r}")
+            location = f"tool-data-references/{variable_name}/source"
+        else:
+            raise ValueError(f"Unsupported saved tool data reference kind: {kind!r}")
+        capability = cls._saved_provenance_capability(
+            source_spec,
+            location_prefix=location,
+            document_trust=document_trust,
+            entry_locator=entry_locator,
+        )
+        return source_spec.apply(
+            resolved, authorization=capability, routine_source=routine_source
+        )
 
     @classmethod
     def _missing_saved_tool_data_reference_optional(
@@ -6613,6 +6587,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         source_parent_data: xr.DataArray | None,
         reference_resolver: Callable[[Mapping[str, typing.Any]], xr.DataArray | None]
         | None,
+        routine_source: RoutineSource | None = None,
         document_trust: _DocumentTrust | None = None,
         entry_locator: (
             Callable[[Iterable[CodeTrustEntry]], tuple[CodeTrustEntry, ...]] | None
@@ -6636,6 +6611,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     ds,
                     source_parent_data=source_parent_data,
                     reference_resolver=reference_resolver,
+                    routine_source=routine_source,
                     document_trust=document_trust,
                     entry_locator=entry_locator,
                 )
@@ -6755,6 +6731,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             "Callable[[Mapping[str, typing.Any]], xr.DataArray | None] | None",
             kwargs.pop("_tool_data_reference_resolver", None),
         )
+        routine_source = typing.cast(
+            "RoutineSource | None", kwargs.pop("_routine_source", None)
+        )
         materialize_data_references = bool(
             kwargs.pop("_materialize_tool_data_references", False)
         )
@@ -6804,6 +6783,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             ds,
             source_parent_data=source_parent_data,
             reference_resolver=reference_resolver,
+            routine_source=routine_source,
             materialize_references=materialize_data_references,
             document_trust=document_trust,
             entry_locator=entry_locator,

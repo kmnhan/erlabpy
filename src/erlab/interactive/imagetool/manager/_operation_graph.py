@@ -218,8 +218,10 @@ class _ManagedOperations(QtCore.QObject):
                     entries, focus_on_block=True
                 )
             ),
-            extension_executor=lambda op, data: (
-                self.manager._extensions.execution.run_operation(op, data)
+            routine_source=lambda name, digest, routine_id: (
+                self.manager._extensions.execution.routine_source(
+                    name, digest, routine_id
+                )
             ),
             plan_checkpoint=self._plan_checkpoint,
             checkpoint_sources=lambda uid: (

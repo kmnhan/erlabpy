@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 import os
 import pathlib
@@ -63,7 +64,6 @@ from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
-    from pathlib import Path
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import _ToolOperand
@@ -74,6 +74,7 @@ if typing.TYPE_CHECKING:
         ToolProvenanceOperation,
     )
     from erlab._provenance._operations._rows import CompletedFits
+    from erlab._provenance._records import RoutineSource
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,11 +159,15 @@ class DisplayFilter:
                 "display filters"
             )
 
-    def apply(self, data: xr.DataArray) -> xr.DataArray:
+    def apply(
+        self, data: xr.DataArray, *, routine_source: RoutineSource | None = None
+    ) -> xr.DataArray:
         if data.dims != self.input_dims:
             data = data.transpose(*self.input_dims)
         with operation_context(self.operation):
-            return apply_operation(self.operation, data, self.execution)
+            return apply_operation(
+                self.operation, data, self.execution, routine_source=routine_source
+            )
 
     def steps(self, dims: tuple[Hashable, ...]) -> tuple[ToolProvenanceOperation, ...]:
         if dims == self.input_dims:
@@ -368,7 +373,7 @@ class CapturedCalculation:
         inputs: tuple[CapturedInput | CapturedCalculation, ...],
         execution: ExecutionSettings | None = None,
         *,
-        pinned_script: tuple[Path, bytes] | None = None,
+        routine_source: RoutineSource | None = None,
     ) -> None:
         from erlab._provenance._operations import KspaceConvertOperation
 
@@ -390,7 +395,7 @@ class CapturedCalculation:
         else:
             step = _ExpressionStep(call.operation, history, call.execution)
         values = {slot: item.data for slot, item in zip(slots, inputs, strict=True)}
-        result = call.apply(values, pinned_script=pinned_script)
+        result = call.apply(values, routine_source=routine_source)
         object.__setattr__(self, "_step", step)
         object.__setattr__(self, "_data", protected_data(result))
 
@@ -1443,10 +1448,7 @@ class ProvenanceGraph:
         | None = None,
         update_failed: Callable[[Exception], None] | None = None,
         authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None] | None = None,
-        extension_executor: Callable[
-            [ToolProvenanceOperation, xr.DataArray], xr.DataArray
-        ]
-        | None = None,
+        routine_source: RoutineSource | None = None,
         plan_checkpoint: Callable[[str, bool, ExitStack | None], CheckpointStep | None]
         | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
@@ -1494,7 +1496,7 @@ class ProvenanceGraph:
         self._schedule_tool = schedule_tool
         self._update_failed = update_failed
         self._authorize = authorize
-        self._extension_executor = extension_executor
+        self._routine_source = routine_source
         self._running: dict[str, _ToolRun] = {}
         self._plan_checkpoint = plan_checkpoint
         self._checkpoint_sources = checkpoint_sources
@@ -2262,7 +2264,7 @@ class ProvenanceGraph:
             item.selection,
             sort_coords=item.source_kind in (None, "selection"),
             authorization=authorization,
-            extension_executor=self._extension_executor,
+            routine_source=self._routine_source,
             execution=item.selection_settings,
         )
         return protected_data(selected)
@@ -2694,7 +2696,7 @@ class ProvenanceGraph:
     def _apply(
         self, application: Application, values: Mapping[str, xr.DataArray]
     ) -> xr.DataArray:
-        return application.apply(values, extension_executor=self._extension_executor)
+        return application.apply(values, routine_source=self._routine_source)
 
     def _apply_display_steps(
         self, steps: Sequence[_StoredRevision], data: xr.DataArray
@@ -5461,16 +5463,17 @@ class ProvenanceGraph:
                 return True
             if task.completed is not None:
                 work = task.completed.bind(work)
+            calculate = functools.partial(
+                work.run, authorization=capability, routine_source=self._routine_source
+            )
             if (
                 self._schedule_tool is None
                 or work.synchronous
                 or uid not in self._entries
             ):
-                result = work.run(
-                    pending.command.is_cancelled or job.cancel.is_set,
-                    authorization=capability,
+                task.future.set_result(
+                    calculate(pending.command.is_cancelled or job.cancel.is_set)
                 )
-                task.future.set_result(result)
                 return True
             # The scheduler can run the computation and signal completion. It
             # has no interface for supplying a different result or operation.
@@ -5484,7 +5487,7 @@ class ProvenanceGraph:
                 if not once.acquire(blocking=False) or cancelled():
                     return
                 try:
-                    future.set_result(work.run(cancelled, authorization=capability))
+                    future.set_result(calculate(cancelled))
                 except Exception as exc:
                     future.set_exception(exc)
 

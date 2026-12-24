@@ -53,6 +53,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Mapping
 
     from erlab._provenance._operations import ExtensionRoutineOperation
+    from erlab._provenance._records import RoutineSource
     from erlab.extensions._api import _CapabilityStatus
 
     _CapabilityStatusResolver = Callable[
@@ -84,8 +85,7 @@ def execute_replay_graph(
     graph: ReplayGraph,
     *,
     cache: dict[str, xr.DataArray] | None = None,
-    extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
-    | None = None,
+    routine_source: RoutineSource | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
     authorization: object | None = None,
     authorize: ExecutionAuthorizer | None = None,
@@ -169,7 +169,7 @@ def execute_replay_graph(
                     and not input_bindings
                     else None,
                     authorization=authorization if entries else None,
-                    extension_executor=extension_executor,
+                    routine_source=routine_source,
                 )
         elif node.kind == "script":
             entries = provenance_replay_node_code_trust_entries(
@@ -225,8 +225,7 @@ def replay_file_provenance(
     spec: typing.Any,
     *,
     cache: dict[str, xr.DataArray] | None = None,
-    extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
-    | None = None,
+    routine_source: RoutineSource | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
     files: FileReads | None = None,
     authorize: ExecutionAuthorizer | None = None,
@@ -243,7 +242,7 @@ def replay_file_provenance(
     return execute_replay_graph(
         graph,
         cache=cache,
-        extension_executor=extension_executor,
+        routine_source=routine_source,
         extension_loader_executor=extension_loader_executor,
         files=files,
         authorize=authorize,
@@ -515,8 +514,7 @@ def replay_script_provenance(
     spec: typing.Any,
     inputs: Mapping[str, xr.DataArray],
     *,
-    extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
-    | None = None,
+    routine_source: RoutineSource | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
     files: FileReads | None = None,
     authorize: ExecutionAuthorizer | None = None,
@@ -531,7 +529,7 @@ def replay_script_provenance(
         )
         return execute_replay_graph(
             graph,
-            extension_executor=extension_executor,
+            routine_source=routine_source,
             extension_loader_executor=extension_loader_executor,
             files=files,
             authorize=authorize,
@@ -547,7 +545,7 @@ def _execute_rebuilt_graph(
     spec: ToolProvenanceSpec,
     *,
     cache: dict[str, xr.DataArray] | None,
-    extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray] | None,
+    routine_source: RoutineSource | None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None,
     authorize: ExecutionAuthorizer | None,
     capture: _CaptureInput | None,
@@ -709,7 +707,7 @@ def _execute_rebuilt_graph(
     output = execute_replay_graph(
         graph,
         cache=cache,
-        extension_executor=extension_executor,
+        routine_source=routine_source,
         extension_loader_executor=extension_loader_executor,
         authorize=authorize,
         files=files,
@@ -724,8 +722,7 @@ def rebuild_script_provenance(
     live_input_resolver: LiveInputResolver | None = None,
     input_store: ReplayStore | None = None,
     cache: dict[str, xr.DataArray] | None = None,
-    extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
-    | None = None,
+    routine_source: RoutineSource | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
     files: FileReads | None = None,
     authorize: ExecutionAuthorizer | None = None,
@@ -746,7 +743,7 @@ def rebuild_script_provenance(
         graph,
         parsed,
         cache=cache,
-        extension_executor=extension_executor,
+        routine_source=routine_source,
         extension_loader_executor=extension_loader_executor,
         files=files,
         authorize=authorize,
@@ -765,8 +762,7 @@ def rebuild_script_inputs(
     cache: dict[str, xr.DataArray] | None = None,
     allow_recorded: bool = True,
     files: FileReads | None = None,
-    extension_executor: Callable[[typing.Any, xr.DataArray], xr.DataArray]
-    | None = None,
+    routine_source: RoutineSource | None = None,
     extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
     authorize: ExecutionAuthorizer | None = None,
     _capture_input_revision: _CaptureInput | None = None,
@@ -801,7 +797,7 @@ def rebuild_script_inputs(
         graph,
         spec,
         cache=cache,
-        extension_executor=extension_executor,
+        routine_source=routine_source,
         extension_loader_executor=extension_loader_executor,
         authorize=authorize,
         capture=_capture_input_revision,

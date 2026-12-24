@@ -850,6 +850,11 @@ class _WorkspaceController:
         *,
         owner_node: _ManagedWindowNode,
     ) -> bool:
+        from erlab._provenance._model import (
+            parse_tool_provenance_spec,
+            require_live_source_spec,
+        )
+
         if not self._tool_data_reference_matches_current_snapshot(reference):
             return False
         if reference.get("kind") != "manager_node":
@@ -865,6 +870,9 @@ class _WorkspaceController:
             tool = owner_node.tool_window
             if tool is None:
                 return False
+            source_spec = require_live_source_spec(
+                parse_tool_provenance_spec(reference.get("source_spec"))
+            )
             input_name = reference.get("input_name")
             script_input = next(
                 (
@@ -875,11 +883,11 @@ class _WorkspaceController:
                 None,
             )
             authorization = None
-            if script_input is not None:
+            if script_input is not None and source_spec is not None:
                 index, item = script_input
                 entries = tuple(
                     tool._source_spec_code_trust_entries(
-                        item.parsed_source_spec(),
+                        source_spec,
                         location_prefix=f"tool-inputs/{index}:{item.name}/source",
                     )
                 )
@@ -893,13 +901,12 @@ class _WorkspaceController:
                     authorization = self.issue_code_execution_capability(entries)
                     if authorization is None:
                         return False
-            resolved = (
-                erlab.interactive.utils.ToolWindow._apply_saved_tool_data_reference(
-                    reference,
+            if source_spec is not None:
+                resolved = source_spec.apply(
                     resolved,
                     authorization=authorization,
+                    routine_source=self._manager._extensions.execution.routine_source,
                 )
-            )
         except Exception:
             return False
         return erlab.interactive.utils.ToolWindow._reference_resolves_current_tool_data(
@@ -1728,6 +1735,7 @@ class _WorkspaceController:
                             replace_ds,
                             source_parent_data=source_parent_data,
                             reference_resolver=reference_resolver,
+                            routine_source=self._manager._extensions.execution.routine_source,
                             document_trust=self._manager._workspace_state.code_trust,
                             entry_locator=functools.partial(
                                 self._locate_tool_code_trust_entries,

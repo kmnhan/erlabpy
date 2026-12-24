@@ -18,7 +18,7 @@ import xarray as xr
 from qtpy import QtCore
 
 import erlab
-from erlab._provenance import Application, CapturedCalculation, CapturedInput
+from erlab._provenance import CapturedCalculation, CapturedInput
 from erlab._provenance._operations import ExtensionRoutineOperation
 from erlab._provenance._settings import ExecutionSettings
 from erlab.extensions import (
@@ -54,7 +54,6 @@ from erlab.io.dataloader import LoaderBase
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
-    from erlab._provenance._model import ToolProvenanceOperation
     from erlab.extensions._api import _CapabilityStatus
     from erlab.interactive.imagetool.manager._extensions._catalog import (
         _ExtensionCatalog,
@@ -134,7 +133,7 @@ class _ExtensionRoutineJob:
 
     snapshot: _PinnedScript
     operation: ExtensionRoutineOperation
-    input_data: CapturedInput | xr.DataArray
+    input_data: CapturedInput
     settings: ExecutionSettings = dataclasses.field(
         default_factory=ExecutionSettings.capture
     )
@@ -151,7 +150,7 @@ class _ExtensionRoutineJob:
 @dataclasses.dataclass(frozen=True)
 class _ExtensionRoutineResult:
     job: _ExtensionRoutineJob
-    output: CapturedCalculation | xr.DataArray | None
+    output: CapturedCalculation | None
     duration: float
     status: typing.Literal["success", "failed", "discarded"]
     traceback_text: str | None = None
@@ -686,12 +685,10 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
         self.catalog_store = catalog_store
         self.source_is_healthy = source_is_healthy
         self.signals = _ExtensionWorkerSignals()
-        self.result: _ExtensionRoutineResult | None = None
-        self.done = threading.Event()
 
     def run(self) -> None:
         started = time.perf_counter()
-        output: CapturedCalculation | xr.DataArray | None = None
+        output: CapturedCalculation | None = None
         status: typing.Literal["success", "failed", "discarded"] = "failed"
         traceback_text: str | None = None
         source_failure = False
@@ -704,12 +701,8 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
             "capability_id": self.job.operation.routine_id,
             "extension_source": str(self.job.snapshot.registered_path),
             "parameters": self.job.operation.parameters,
-            "input_uid": operand.entry_id
-            if isinstance(operand, CapturedInput)
-            else None,
-            "input_revision": operand.revision_id
-            if isinstance(operand, CapturedInput)
-            else None,
+            "input_uid": operand.entry_id,
+            "input_revision": operand.revision_id,
         }
         try:
             resolution = _resolve_execution_capability(
@@ -733,21 +726,13 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
             logger.info("Importing extension source", extra=fields)
             script = self.job.snapshot.registered_path, self.job.snapshot.source_bytes
             try:
-                if isinstance(operand, CapturedInput):
-                    result = CapturedCalculation(
-                        self.job.operation,
-                        (operand,),
-                        self.job.settings,
-                        pinned_script=script,
-                    )
-                    data = result.data
-                else:
-                    # A script replay already runs inside its parent evaluation.
-                    call = Application(
-                        self.job.operation, (("data", "data"),), self.job.settings
-                    )
-                    data = call.apply({"data": operand}, pinned_script=script)
-                    result = data
+                result = CapturedCalculation(
+                    self.job.operation,
+                    (operand,),
+                    self.job.settings,
+                    routine_source=lambda *_: contextlib.nullcontext(script),
+                )
+                data = result.data
             except (
                 ExtensionImportError,
                 ExtensionNotFoundError,
@@ -789,11 +774,7 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
                 traceback_text=traceback_text,
                 source_failure=source_failure,
             )
-            self.result = result
-            try:
-                self.signals.finished.emit(result)
-            finally:
-                self.done.set()
+            self.signals.finished.emit(result)
 
 
 class _ExtensionExecutionController(QtCore.QObject):
@@ -1249,12 +1230,11 @@ class _ExtensionExecutionController(QtCore.QObject):
         self.queue_changed.emit()
         self._start_next()
 
-    def run_operation(
-        self, operation: ToolProvenanceOperation, data: xr.DataArray
-    ) -> xr.DataArray:
-        """Replay one pinned routine without nested Qt event dispatch."""
-        if not isinstance(operation, ExtensionRoutineOperation):
-            raise TypeError("Expected extension routine provenance")
+    @contextlib.contextmanager
+    def routine_source(
+        self, script_name: str, source_hash: str, routine_id: str
+    ) -> collections.abc.Iterator[tuple[pathlib.Path, bytes]]:
+        """Pin the registered source through replay and recheck it before delivery."""
         if QtCore.QThread.currentThread() != self.thread():
             raise ExtensionExecutionError(
                 "Manager extension replay must start on the manager thread"
@@ -1266,48 +1246,20 @@ class _ExtensionExecutionController(QtCore.QObject):
                 "Wait for background extension routines to finish before replaying "
                 "provenance"
             )
-        job = self._routine_job(
-            script_name=operation.script_name,
-            source_hash=operation.source_hash,
-            routine_id=operation.routine_id,
-            parameters=operation.parameters,
-            input_data=data,
-            settings=operation.effective_settings(ExecutionSettings.capture()),
-        )
-        worker = self._routine_worker(job)
-        self._pool.start(worker)
-        worker.done.wait()
-        result = worker.result
-        if result is None:
-            raise ExtensionExecutionError("Extension replay ended without a result")
-        self._record_routine_result_health(result)
-        if result.status == "discarded":
-            raise ExtensionExecutionError("The extension is not enabled")
-        if result.status == "failed" or not isinstance(result.output, xr.DataArray):
-            raise ExtensionExecutionError(
-                f"Routine {operation.routine_id!r} could not complete"
-            )
+        snapshot, _ = self._resolve_routine(script_name, source_hash, routine_id)
+        try:
+            yield snapshot.registered_path, snapshot.source_bytes
+        except (ExtensionImportError, ExtensionNotFoundError, ExtensionSignatureError):
+            self._set_validation_error(script_name, source_hash, traceback.format_exc())
+            raise
         self._require_current_capability(
-            job.script_name,
-            job.source_hash,
-            "routine",
-            job.operation.routine_id,
+            script_name, source_hash, "routine", routine_id
         )
-        self.stage_replay_source(job.snapshot, "routine", job.operation.routine_id)
-        return result.output
+        self.stage_replay_source(snapshot, "routine", routine_id)
 
-    def _routine_job(
-        self,
-        *,
-        script_name: str,
-        source_hash: str,
-        routine_id: str,
-        parameters: Mapping[str, typing.Any],
-        input_data: CapturedInput | xr.DataArray,
-        settings: ExecutionSettings | None = None,
-    ) -> _ExtensionRoutineJob:
-        """Pin catalog state and input identity before queue admission."""
-        _require_finite_parameter_values(parameters)
+    def _resolve_routine(
+        self, script_name: str, source_hash: str, routine_id: str
+    ) -> tuple[_PinnedScript, RoutineDescriptor]:
         if self._catalog.load_error is not None:
             raise ExtensionExecutionError("The extension catalog is unavailable")
         catalog_store = self._catalog.store
@@ -1324,17 +1276,30 @@ class _ExtensionExecutionController(QtCore.QObject):
                 f"The extension is not enabled or available: {resolution.status}"
             )
         routine = typing.cast("RoutineDescriptor", resolution.descriptor)
+        return resolution.snapshot, routine
+
+    def _routine_job(
+        self,
+        *,
+        script_name: str,
+        source_hash: str,
+        routine_id: str,
+        parameters: Mapping[str, typing.Any],
+        input_data: CapturedInput,
+    ) -> _ExtensionRoutineJob:
+        """Pin catalog state and input identity before queue admission."""
+        _require_finite_parameter_values(parameters)
+        snapshot, routine = self._resolve_routine(script_name, source_hash, routine_id)
         return _ExtensionRoutineJob(
-            snapshot=resolution.snapshot,
+            snapshot=snapshot,
             operation=ExtensionRoutineOperation(
-                script_name=resolution.snapshot.record.script_name,
-                source_hash=resolution.snapshot.record.source_hash,
+                script_name=snapshot.record.script_name,
+                source_hash=snapshot.record.source_hash,
                 routine_id=routine.id,
                 routine_name=routine.name,
                 parameters=dict(parameters),
             ),
             input_data=input_data,
-            settings=ExecutionSettings.capture() if settings is None else settings,
         )
 
     def _routine_worker(self, job: _ExtensionRoutineJob) -> _ExtensionRoutineWorker:
@@ -1401,9 +1366,7 @@ class _ExtensionExecutionController(QtCore.QObject):
     def _insert_if_current(self, result: _ExtensionRoutineResult) -> None:
         job = result.job
         source = job.input_data
-        if not isinstance(source, CapturedInput) or not isinstance(
-            result.output, CapturedCalculation
-        ):
+        if not isinstance(result.output, CapturedCalculation):
             raise TypeError("A queued routine requires a captured calculation")
         manager = self._manager
         operations = manager._operations

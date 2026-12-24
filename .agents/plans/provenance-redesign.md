@@ -5624,6 +5624,62 @@ binding. In a separate run, 152 comparisons across 38 local cases
 matched with eager and lazy data and both attribute policies. The
 22 linked window and observer checks passed on each Qt binding.
 
+#### Registered routine sources
+
+A test pool could complete a synchronous replay by returning an array
+without running the recorded routine. Although the normal controller
+used the native operation, the interface still let the host supply
+values. Remove this route.
+
+1. Test the graph with a recorded routine and an approved source. Check
+   that an unrelated result, different script bytes, a disabled script
+   and a catalog change during the call cannot publish a revision.
+2. Let the Manager supply the registered path and approved bytes for a
+   script name, source hash and routine ID. The graph owns the operands,
+   parameters, settings and return value. Recheck the capability after
+   evaluation. Capture the source for recovery only on success.
+3. Use the same native routine for synchronous replay, live selection
+   and queued execution. Keep the queue for background submissions.
+   Remove the synchronous queue result and the separate completion event.
+   Verify busy, shutdown and failure handling and reopen the result.
+
+The Manager now supplies a source and checks that it is still approved
+when execution finishes. The graph binds one call before dispatch for
+both immediate and scheduled work. A context manager that suppresses
+an execution error cannot trigger another attempt with the default
+catalog. The registered source also applies to filter validation,
+saved input selections, delayed restore and Save As. Tests use a
+routine that only the owning Manager can resolve. All 34 focused cases
+passed on each Qt binding. The headless test blocks imports of the
+Manager and Qt and runs the same graph calculations in a fresh process.
+
+#### Cost of execution and saves
+
+Compare main at `1c6baf62e`, the PR before this work at `fa9717a4a` and
+the revised PR at `14503890a`. Each run uses a fresh copy of a workspace
+that main saved with 64 windows and 64 code trust entries. Show or hide
+one window and time Save through completion. Exclude the first save and
+two warmups. The table shows the median of 16 saves in milliseconds.
+
+| Inputs | Size (MB) | Main | Earlier PR | Revised PR | Revised 95th percentile |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.91 | 253.49 | 3.49 | 3.23 | 3.47 |
+| 384 | 2.98 | 953.91 | 3.74 | 3.19 | 3.51 |
+| 1,536 | 10.49 | 3,479.98 | 3.15 | 3.17 | 3.57 |
+
+Six more saves per size wrote only display changes. Main rebuilt both
+the workspace and code trust manifests on each save. The window visibility
+and trust checks passed on reopen. At 1,536 inputs the first save, including
+migration, took 407 ms on the revised PR and 401 ms on the earlier PR.
+
+Refreshing a branch with four calculations visited five entries at
+both 1,000 and 10,000 entries. The median stayed near 0.5 ms. A separate
+process has a cost for calculations that depend on numerical settings.
+Across two runs the first 64 KiB mean took 976 to 984 ms. With the worker
+running, a 16 MiB mean took 6.4 to 8.6 ms, up from 3.1 to 4.7 ms.
+Area normalization took 14.5 to 17.9 ms, up from 8.0 to 9.2 ms.
+Point selection and scalar arithmetic remained local.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

@@ -1,6 +1,7 @@
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import pathlib
 import types
 import typing
@@ -64,7 +65,6 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
-from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
@@ -4936,13 +4936,21 @@ def test_manager_extension_routine_without_descriptor_is_not_editable() -> None:
     assert "descriptor" in reason
 
 
-def test_closed_filter_rejects_validation_and_replay_uses_the_extension_executor(
+def test_closed_filter_rejects_validation_and_replay_uses_the_registered_source(
     manager_context,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
 ) -> None:
+    source = b"""import xarray as xr
+from erlab.extensions import routine
+
+@routine()
+def scale(data: xr.DataArray, scale: float) -> xr.DataArray:
+    return data * scale
+"""
     operation = ExtensionRoutineOperation(
         script_name="lab.py",
-        source_hash="a" * 64,
+        source_hash=hashlib.sha256(source).hexdigest(),
         routine_id="scale",
         routine_name="Scale",
         parameters={"scale": 2.0},
@@ -4974,12 +4982,13 @@ def test_closed_filter_rejects_validation_and_replay_uses_the_extension_executor
 
         calls = []
 
-        def run_operation(routine, source):
-            calls.append(routine)
-            return source * routine.parameters["scale"]
+        @contextlib.contextmanager
+        def registered_source(name, digest, routine_id):
+            calls.append((name, digest, routine_id))
+            yield tmp_path / name, source
 
         monkeypatch.setattr(
-            manager._extensions.execution, "run_operation", run_operation
+            manager._extensions.execution, "routine_source", registered_source
         )
         # A window can close while its input is being replayed. Do not run
         # the extension after losing the display and its filter settings.
@@ -4988,14 +4997,16 @@ def test_closed_filter_rejects_validation_and_replay_uses_the_extension_executor
                 child, data, operation, where="validating filter"
             )
         assert not calls
-        # A live source without recorded options uses the settings at submission.
-        with xr.set_options(arithmetic_join="outer", keep_attrs=False):
-            submitted = ExecutionSettings.capture().as_dict()
-            result = controller._replay_candidate_result(child, "source", spec)
-        assert calls == [operation.model_copy(update={"execution_options": submitted})]
+        result = controller._replay_candidate_result(child, "source", spec)
+        lookup = (operation.script_name, operation.source_hash, "scale")
+        assert calls == [lookup]
         xr.testing.assert_identical(
             result.data, (data * 2.0).assign_attrs(units="counts")
         )
+        controller._validate_filter_operation(
+            parent, data, operation, where="validating filter"
+        )
+        assert calls == [lookup, lookup]
 
 
 def test_manager_extension_operation_edit_raises_when_descriptor_is_unavailable() -> (
@@ -5051,7 +5062,7 @@ def test_manager_paste_detached_untrusted_script_propagates_cancel() -> None:
     controller._manager._extensions = types.SimpleNamespace(
         execution=types.SimpleNamespace(
             capture_replay_sources=lambda: contextlib.nullcontext(object()),
-            run_operation=lambda operation, value: operation.apply(value),
+            routine_source=None,
         ),
         replay_loader=lambda *_args, **_kwargs: None,
     )

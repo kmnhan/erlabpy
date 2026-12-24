@@ -1615,24 +1615,15 @@ def normalize(data: xr.DataArray) -> xr.DataArray:
             routine_name="Normalize",
             parameters={},
         )
-        applied = routine.model_copy(
-            update={"execution_options": ExecutionSettings.capture().as_dict()}
-        )
         runs = []
-        run_operation = manager._extensions.execution.run_operation
+        source = manager._extensions.execution.routine_source
 
-        def normalize(operation, data):
-            runs.append(operation)
-            return run_operation(operation, data)
+        def resolve(name, source_hash, routine_id):
+            runs.append((name, source_hash, routine_id))
+            return source(name, source_hash, routine_id)
 
-        monkeypatch.setattr(manager._extensions.execution, "run_operation", normalize)
-        monkeypatch.setattr(
-            ExtensionRoutineOperation,
-            "apply",
-            lambda *_args, **_kwargs: pytest.fail(
-                "Bypassed the managed extension executor"
-            ),
-        )
+        monkeypatch.setattr(manager._extensions.execution, "routine_source", resolve)
+        lookup = (script.name, digest, "normalize")
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         tool = cls(scan / 2)
         spec = selection(routine)
@@ -1641,7 +1632,7 @@ def normalize(data: xr.DataArray) -> xr.DataArray:
             primary_input="data",
         )
         uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=visible)
-        assert runs == [applied]
+        assert runs == [lookup]
         results = manager._operations.graph.tool_result_revisions(uid)
         assert bool(results) == (cls is DerivativeTool)
         (requirement,) = manager._extensions.collect_workspace_requirements()
@@ -1658,7 +1649,7 @@ def normalize(data: xr.DataArray) -> xr.DataArray:
         assert (manager._node_for_target(uid).tool_window is not None) == visible
         restored = manager.get_childtool(uid)
         xr.testing.assert_equal(restored.tool_data, scan / 2)
-        assert runs == [applied, applied]
+        assert runs == [lookup, lookup]
 
 
 def test_attach_before_first_run_retains_the_original_input(manager_context, tmp_path):
@@ -3728,6 +3719,17 @@ def test_incomplete_reload_keeps_saved_group(
             jobs.append((request, run))
             return dispatch(request, run) if len(jobs) == 1 else None
 
+        if finish == "worker":
+            from erlab._provenance._calculation import Calculation
+
+            calculate = Calculation.run
+
+            def fail_second(work, *args, **kwargs):
+                if len(jobs) == 2:
+                    raise ValueError("Rejected result")
+                return calculate(work, *args, **kwargs)
+
+            monkeypatch.setattr(Calculation, "run", fail_second)
         monkeypatch.setattr(graph, "_schedule_tool", pause_second)
         (scan * 2).to_netcdf(path, engine="h5netcdf")
         assert graph.reload(first[1], additional=(second[1],)) is None
@@ -3746,12 +3748,6 @@ def test_incomplete_reload_keeps_saved_group(
         if finish == "cancel":
             graph.abort_tool(request)
         elif finish == "worker":
-            from erlab._provenance._calculation import Calculation
-
-            def fail(*args, **kwargs):
-                raise ValueError("Rejected result")
-
-            monkeypatch.setattr(Calculation, "run", fail)
             run()
             graph.finish_worker(request)
         else:

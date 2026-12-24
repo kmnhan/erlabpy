@@ -14,6 +14,7 @@ from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from erlab._provenance._checkpoint import FileVersion
@@ -22,6 +23,10 @@ if typing.TYPE_CHECKING:
         ScriptInputDataRole,
         ToolProvenanceOperation,
     )
+
+    RoutineSource: typing.TypeAlias = Callable[
+        [str, str, str], AbstractContextManager[tuple[Path, bytes]]
+    ]
 
 
 def check_id(identifier: object) -> None:
@@ -305,10 +310,10 @@ def recorded_operation(
     return operation, settings
 
 
-def operation_call(
+def _local_settings(
     operation: ToolProvenanceOperation, settings: ExecutionSettings
-) -> tuple[ToolProvenanceOperation, ExecutionSettings]:
-    """Return the operation and the options needed by its local call."""
+) -> ExecutionSettings:
+    """Return the settings that the caller needs for this step."""
     from erlab._provenance._operations import (
         ChunkOperation,
         DenoiseOperation,
@@ -320,9 +325,8 @@ def operation_call(
     )
 
     if type(operation) is ExtensionRoutineOperation:
-        # Resolve the catalog here. Only the approved snapshot enters the worker.
-        operation, _ = recorded_operation(operation, settings)
-        return operation, ExecutionSettings()
+        # The routine installs its recorded options in its own interpreter.
+        return ExecutionSettings()
     # Point selection and slicing do not need calculation settings. Keep
     # them local even if the recorded options differ from the caller's.
     # A nonzero qsel width also averages the points in each interval.
@@ -336,8 +340,8 @@ def operation_call(
         type(operation) is QSelOperation
         and not any(str(key).endswith("_width") for key in operation.kwargs)
     ):
-        return operation, ExecutionSettings()
-    return operation, settings
+        return ExecutionSettings()
+    return settings
 
 
 def apply_operation(
@@ -348,8 +352,7 @@ def apply_operation(
     inputs: Mapping[str, xr.DataArray] | None = None,
     authorization: object | None = None,
     parent_data: xr.DataArray | None = None,
-    extension_executor: Callable[[ToolProvenanceOperation, xr.DataArray], xr.DataArray]
-    | None = None,
+    routine_source: RoutineSource | None = None,
 ) -> xr.DataArray:
     """Use one execution policy for an operation in a graph, editor or replay."""
     from erlab._provenance._operations import (
@@ -360,11 +363,30 @@ def apply_operation(
         UfuncOperation,
     )
 
-    call, local = operation_call(
+    call, settings = recorded_operation(
         operation, settings if settings.options else ExecutionSettings.capture()
     )
-    if type(call) is ExtensionRoutineOperation and extension_executor is not None:
-        return extension_executor(call, data)
+    if type(call) is ExtensionRoutineOperation and routine_source is not None:
+        from erlab.extensions._routine import run_recorded_routine
+
+        # The catalog owns the approved bytes. Only this call can supply
+        # the operand, arguments and result of the recorded operation.
+        with routine_source(call.script_name, call.source_hash, call.routine_id) as (
+            path,
+            source,
+        ):
+            return run_recorded_routine(
+                data,
+                source=source,
+                path=path,
+                source_hash=call.source_hash,
+                routine_id=call.routine_id,
+                parameters=call.parameters,
+                settings=settings,
+            )
+        raise RuntimeError("The routine source suppressed an execution error")
+
+    local = _local_settings(call, settings)
 
     # Another thread can change and restore the options between checks.
     # Keep only operations that bind their settings explicitly in this process.
@@ -468,58 +490,37 @@ class Application:
     @property
     def local_execution(self) -> ExecutionSettings:
         """Settings for the call itself. Worker calls carry their own options."""
-        return operation_call(self.operation, self.execution)[1]
+        return _local_settings(self.operation, self.execution)
 
     def apply(
         self,
         values: Mapping[str, xr.DataArray],
         *,
-        pinned_script: tuple[Path, bytes] | None = None,
-        extension_executor: Callable[
-            [ToolProvenanceOperation, xr.DataArray], xr.DataArray
-        ]
-        | None = None,
+        routine_source: RoutineSource | None = None,
     ) -> xr.DataArray:
         from erlab._provenance._calls import AssignmentOperation, CallOperation
         from erlab._provenance._model import _SourceViewOperation, operation_context
-        from erlab._provenance._operations import ExtensionRoutineOperation
 
         (_, primary), *others = self.inputs
         with operation_context(self.operation):
-            if pinned_script is not None:
-                from erlab.extensions._routine import run_recorded_routine
-
-                if type(self.operation) is not ExtensionRoutineOperation:
-                    raise TypeError("Only a registered routine can use a pinned script")
-                path, source = pinned_script
-                result = run_recorded_routine(
-                    values[primary],
-                    source=source,
-                    path=path,
-                    source_hash=self.operation.source_hash,
-                    routine_id=self.operation.routine_id,
-                    parameters=self.operation.parameters,
-                    settings=self.execution,
-                )
-            else:
-                # External operations can write into an operand. Repeated uses
-                # of one revision must share the same isolated copy.
-                operands = values
-                if not isinstance(
-                    self.operation,
-                    CallOperation | AssignmentOperation | _SourceViewOperation,
-                ):
-                    operands = {
-                        node: editable_data(values[node])
-                        for node in dict.fromkeys(node for _, node in self.inputs)
-                    }
-                result = apply_operation(
-                    self.operation,
-                    operands[primary],
-                    self.execution,
-                    inputs={slot: operands[node] for slot, node in others},
-                    extension_executor=extension_executor,
-                )
+            # External operations can write into an operand. Repeated uses
+            # of one revision must share the same isolated copy.
+            operands = values
+            if not isinstance(
+                self.operation,
+                CallOperation | AssignmentOperation | _SourceViewOperation,
+            ):
+                operands = {
+                    node: editable_data(values[node])
+                    for node in dict.fromkeys(node for _, node in self.inputs)
+                }
+            result = apply_operation(
+                self.operation,
+                operands[primary],
+                self.execution,
+                inputs={slot: operands[node] for slot, node in others},
+                routine_source=routine_source,
+            )
             if not isinstance(result, xr.DataArray):
                 raise TypeError("An operation must produce a DataArray")
         return result

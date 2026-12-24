@@ -115,6 +115,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
     from erlab._provenance._document import RecordedHistory
+    from erlab._provenance._records import RoutineSource
     from erlab._provenance._replay import ReplayGraph, ReplayStore
 else:
     # The document uses the operation classes defined here. Resolve its model
@@ -4190,10 +4191,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         self,
         parent_data: xr.DataArray,
         *,
-        extension_executor: Callable[
-            [ToolProvenanceOperation, xr.DataArray], xr.DataArray
-        ]
-        | None = None,
+        routine_source: RoutineSource | None = None,
         authorization: object | None = None,
     ) -> xr.DataArray:
         """Apply live operations with extension and stored-code authorization."""
@@ -4203,7 +4201,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             parent_data,
             self.operations,
             sort_coords=self.kind == "selection",
-            extension_executor=extension_executor,
+            routine_source=routine_source,
             authorization=authorization,
         )
 
@@ -5093,8 +5091,7 @@ def apply_live_operations(
     operations: tuple[ToolProvenanceOperation, ...],
     *,
     sort_coords: bool,
-    extension_executor: Callable[[ToolProvenanceOperation, xr.DataArray], xr.DataArray]
-    | None,
+    routine_source: RoutineSource | None,
     authorization: object | None,
     execution: ExecutionSettings | None = None,
 ) -> xr.DataArray:
@@ -5112,7 +5109,7 @@ def apply_live_operations(
                 execution,
                 parent_data=parent_data,
                 authorization=authorization,
-                extension_executor=extension_executor,
+                routine_source=routine_source,
             )
     if sort_coords:
         # Coordinate dictionary order is presentation state, not a replay step.

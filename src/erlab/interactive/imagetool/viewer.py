@@ -1607,9 +1607,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
         view: DisplayFilter,
         dims: tuple[Hashable, ...],
     ) -> xr.DataArray:
+        manager = self._manager_instance if self._in_manager else None
+        routine_source = (
+            None if manager is None else manager._extensions.execution.routine_source
+        )
         return self._normalize_filter_result_for_source_dims(
             data,
-            view.apply(data),
+            view.apply(data, routine_source=routine_source),
             dims,
         )
 
@@ -3584,8 +3588,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         )
         if not reloadable:
             raise RuntimeError("Data cannot be reloaded from provenance")
-        extension_executor = (
-            None if manager is None else manager._extensions.execution.run_operation
+        routine_source = (
+            None if manager is None else manager._extensions.execution.routine_source
         )
         extension_loader_executor = (
             None if manager is None else manager._extensions.replay_loader
@@ -3593,7 +3597,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if provenance_spec.kind == "file":
             return replay_file_provenance(
                 provenance_spec,
-                extension_executor=extension_executor,
+                routine_source=routine_source,
                 extension_loader_executor=extension_loader_executor,
                 authorize=authorize,
             )
@@ -3601,7 +3605,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             return replay_script_provenance(
                 provenance_spec,
                 {},
-                extension_executor=extension_executor,
+                routine_source=routine_source,
                 extension_loader_executor=extension_loader_executor,
                 authorize=authorize,
             )
