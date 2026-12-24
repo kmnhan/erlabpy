@@ -2065,15 +2065,9 @@ def test_manager_dntool_uses_completed_results_after_reopen(
     assert predictions == []
 
 
-def test_manager_dntool_image_menu_source_and_result(
-    qtbot, manager_context, monkeypatch, tmp_path
-):
+def test_manager_dntool_image_menu_source_and_result(qtbot, manager_context, tmp_path):
     from qtpy import QtWidgets
 
-    monkeypatch.setattr(
-        "erlab.interactive.imagetool.manager._logging.get_log_file_path",
-        lambda: tmp_path / "manager.log",
-    )
     pytest.importorskip("onnxruntime")
     from erlab._provenance._operations import DenoiseOperation
     from erlab.interactive._dntool import DenoiseTool
@@ -2201,17 +2195,11 @@ def test_manager_dntool_image_menu_source_and_result(
         xr.testing.assert_identical(restored.result, expected)
 
 
-def test_manager_dntool_image_menu_requires_energy(
-    qtbot, manager_context, monkeypatch, tmp_path
-):
+def test_manager_dntool_image_menu_requires_energy(qtbot, manager_context, monkeypatch):
     from qtpy import QtWidgets
 
     from erlab.interactive._dntool import DenoiseTool
 
-    monkeypatch.setattr(
-        "erlab.interactive.imagetool.manager._logging.get_log_file_path",
-        lambda: tmp_path / "manager.log",
-    )
     errors = []
     monkeypatch.setattr(
         QtWidgets.QMessageBox, "critical", lambda *args: errors.append(args)
@@ -2248,17 +2236,11 @@ def test_manager_dntool_image_menu_requires_energy(
 
 
 @pytest.mark.parametrize("indexed", [True, False])
-def test_manager_dntool_cropped_selection(
-    qtbot, manager_context, monkeypatch, tmp_path, indexed
-):
+def test_manager_dntool_cropped_selection(qtbot, manager_context, monkeypatch, indexed):
     from qtpy import QtCore, QtWidgets
 
     from erlab.interactive._dntool import DenoiseTool
 
-    monkeypatch.setattr(
-        "erlab.interactive.imagetool.manager._logging.get_log_file_path",
-        lambda: tmp_path / "manager.log",
-    )
     data = xr.DataArray(
         np.arange(1.0, 43.0).reshape(6, 7),
         dims=("beta", "eV"),
@@ -2302,18 +2284,13 @@ def test_manager_dntool_cropped_selection(
 
 @pytest.mark.parametrize("detached", [False, True])
 def test_manager_dntool_output_provenance_edit_and_copy(
-    qtbot, manager_context, monkeypatch, tmp_path, detached
+    qtbot, manager_context, monkeypatch, detached
 ):
     from qtpy import QtWidgets
 
     from erlab._provenance._operations import DenoiseOperation
     from erlab.interactive._dntool import DenoiseTool
     from erlab.interactive.imagetool import dialogs
-
-    monkeypatch.setattr(
-        "erlab.interactive.imagetool.manager._logging.get_log_file_path",
-        lambda: tmp_path / "manager.log",
-    )
 
     @functools.wraps(erlab.analysis.image.ml.denoise)
     def denoise(data, resize, **kwargs):
@@ -2428,17 +2405,13 @@ def test_manager_dntool_output_provenance_edit_and_copy(
 
 @pytest.mark.parametrize("succeeds", [True, False], ids=["commit", "abort"])
 def test_manager_dntool_source_refresh_is_responsive_and_atomic(
-    qtbot, manager_context, monkeypatch, tmp_path, succeeds
+    qtbot, manager_context, monkeypatch, succeeds
 ):
     from qtpy import QtCore
 
     from erlab._provenance._operations import DenoiseOperation
     from erlab.interactive._dntool import DenoiseTool
 
-    monkeypatch.setattr(
-        "erlab.interactive.imagetool.manager._logging.get_log_file_path",
-        lambda: tmp_path / "manager.log",
-    )
     data = xr.DataArray(
         np.arange(20.0).reshape(4, 5),
         dims=("beta", "eV"),
@@ -2542,15 +2515,11 @@ def test_manager_dntool_source_refresh_is_responsive_and_atomic(
 
 @pytest.mark.parametrize("completion", ["finish", "restore_state", "close"])
 def test_manager_dntool_source_refresh_uses_latest_queued_input(
-    qtbot, manager_context, monkeypatch, tmp_path, completion
+    qtbot, manager_context, monkeypatch, completion
 ):
     from erlab._provenance._operations import DenoiseOperation
     from erlab.interactive._dntool import DenoiseTool
 
-    monkeypatch.setattr(
-        "erlab.interactive.imagetool.manager._logging.get_log_file_path",
-        lambda: tmp_path / "manager.log",
-    )
     data = xr.DataArray(
         np.arange(20.0).reshape(4, 5),
         dims=("beta", "eV"),

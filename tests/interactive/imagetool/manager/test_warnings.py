@@ -36,6 +36,7 @@ def test_warning_alert(
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
+    handlers = logging.getLogger().handlers.copy()
     with manager_context() as manager:
         manager.show()
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
@@ -60,6 +61,8 @@ def test_warning_alert(
 
         qtbot.mouseClick(clear_all_button, QtCore.Qt.MouseButton.LeftButton, delay=10)
         qtbot.wait_until(lambda: len(manager._alert_dialogs) == 0)
+
+    assert logging.getLogger().handlers == handlers
 
 
 def test_warning_alert_suppressed_by_log_flag(

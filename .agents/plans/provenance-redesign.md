@@ -5018,6 +5018,13 @@ checkout, dependency installation, collection, reporting and cleanup in
 the five-minute job target. Keep the platform and binding coverage and
 verify that the groups partition the tests. Measure the new jobs on the PR.
 
+A local worker held 532 Manager log files open. Each test Manager
+added a file handler to the root logger. In a separate run, opening and
+closing 32 Managers left 32 handlers. The Manager fixture now leaves
+process logging to pytest. The same run held 14 file descriptors
+throughout and added no handlers. The warning test checks both the
+alerts and the handlers left after close.
+
 #### Publication and execution
 
 The regression tests reproduced the seven failures on `f0ade7e4f`.

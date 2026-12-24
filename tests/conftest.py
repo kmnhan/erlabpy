@@ -628,10 +628,12 @@ def manager_context() -> Callable[
         imagetool_manager_server.PORT_WATCH = 0
 
         _drain_qt_events()
-        imagetool_manager.main(execute=False)
-
         try:
             with pytest.MonkeyPatch.context() as patch:
+                # Pytest owns process logging. Application startup would add a
+                # persistent file handler for every Manager created in this worker.
+                patch.setattr(imagetool_manager, "configure_logging", lambda: None)
+                imagetool_manager.main(execute=False)
                 if use_socket:
                     patch.setattr(
                         imagetool_manager_server,
