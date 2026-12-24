@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import typing
+from concurrent.futures import CancelledError
 
 import dask
 import numpy as np
@@ -21,7 +22,7 @@ from erlab.extensions._models import (
     ExtensionImportError,
     ExtensionNotFoundError,
 )
-from erlab.extensions._subprocess import SubprocessWorker, WorkerContext, WorkerStopped
+from erlab.extensions._subprocess import SubprocessWorker, WorkerContext
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -58,47 +59,44 @@ def _run_with_context(
 
 
 class RoutineProcesses:
-    """Share one settings-isolated interpreter across active Manager sessions."""
+    """Keep two private interpreters so combined lazy results can alternate."""
+
+    _capacity = 2
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._admission = threading.Lock()
-        self._worker: SubprocessWorker | None = None
+        self._available = threading.Condition()
+        self._workers: dict[WorkerContext, SubprocessWorker] = {}
+        self._busy: set[WorkerContext] = set()
         self._owners = 0
-        self._context: WorkerContext | None = None
 
     def acquire(self) -> None:
-        with self._lock:
+        with self._available:
             self._owners += 1
 
     def release(self) -> None:
-        with self._lock:
+        with self._available:
             self._owners -= 1
-            if self._owners or self._worker is None:
+            if self._owners or not self._workers:
                 return
-        # A worker can still be publishing its last result. Release it after that
-        # job drains, without waiting for python shutdown on the GUI thread.
+        # Drain the final jobs without waiting for Python shutdown on the GUI thread.
         threading.Thread(target=self._close_unowned, daemon=True).start()
 
     def _close_unowned(self) -> None:
-        with self._admission:
-            with self._lock:
-                if self._owners:
-                    return
-            self._retire()
-
-    def _retire(self) -> None:
-        with self._lock:
-            worker, self._worker = self._worker, None
-        if worker is not None:
+        with self._available:
+            self._available.wait_for(lambda: not self._busy or self._owners)
+            if self._owners:
+                return
+            workers, self._workers = self._workers, {}
+        for worker in workers.values():
             worker.close()
 
     def _after_fork(self) -> None:
-        if self._worker is not None:
-            self._worker.disown_after_fork()
-        self._worker = None
-        self._lock = threading.Lock()
-        self._admission = threading.Lock()
+        for worker in self._workers.values():
+            worker.disown_after_fork()
+        self._available = threading.Condition()
+        self._workers.clear()
+        self._busy.clear()
+        self._owners = 0
 
     def run(
         self,
@@ -107,21 +105,30 @@ class RoutineProcesses:
         *args: typing.Any,
         cancelled: Callable[[], bool] | None = None,
     ) -> _T:
-        # Bound queued IPC payloads. The private interpreter also works in
-        # daemonic distributed workers and does not need a resource tracker.
-        with self._admission:
-            if self._context != context:
-                self._retire()
-                self._context = context
-            with self._lock:
-                if self._worker is None:
-                    self._worker = SubprocessWorker(context)
-                worker = self._worker
-            try:
-                return worker.run(function, *args, cancelled=cancelled)
-            except WorkerStopped:
-                self._retire()
-                raise
+        # Reserve a context before serializing its arguments. An in-flight call
+        # must never lose its interpreter to another context or a Manager close.
+        retired = None
+        with self._available:
+            while context in self._busy or len(self._busy) == self._capacity:
+                if cancelled is not None and cancelled():
+                    raise CancelledError
+                self._available.wait(None if cancelled is None else 0.05)
+            worker = self._workers.pop(context, None)
+            if worker is None:
+                if len(self._workers) == self._capacity:
+                    oldest = next(key for key in self._workers if key not in self._busy)
+                    retired = self._workers.pop(oldest)
+                worker = SubprocessWorker(context)
+            self._workers[context] = worker
+            self._busy.add(context)
+        try:
+            if retired is not None:
+                retired.close()
+            return worker.run(function, *args, cancelled=cancelled)
+        finally:
+            with self._available:
+                self._busy.remove(context)
+                self._available.notify_all()
 
 
 routine_processes = RoutineProcesses()

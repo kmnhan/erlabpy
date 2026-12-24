@@ -1531,7 +1531,7 @@ def read(data: xr.DataArray) -> xr.DataArray:
         results.append((result, expected))
 
     first, expected = results[0]
-    # A fresh interpreter and a nested request must both use the original helper.
+    # The cached call and a nested request must both use the original helper.
     xr.testing.assert_identical(first.compute(), expected)
     xr.testing.assert_identical(submit(first, "read"), expected)
 
@@ -1560,7 +1560,7 @@ def test_forked_process_starts_its_own_worker(recorded_worker_owner):
 
     def run_child(result_pipe):
         result_pipe.send(_routine.routine_processes.run(context, os.getpid))
-        _routine.routine_processes._retire()
+        _routine.routine_processes._close_unowned()
 
     fork = multiprocessing.get_context("fork")
     with socket.socket() as listener, ThreadPoolExecutor(1) as pool:
@@ -1765,12 +1765,82 @@ def test_recorded_options_apply_to_imported_extension_helpers(
         assert result.attrs["imported"] is keep_attrs
         assert "lab_keep_attrs" not in sys.modules
         results.append(result)
-    # Calculating the first result again starts a cold interpreter. Its deferred
-    # function references the importable helper module by name.
+    # A new interpreter must import the deferred helper with its original settings.
+    from erlab.extensions import _routine
+
+    _routine.routine_processes._close_unowned()
     for keep_attrs, result in zip((True, False), results, strict=True):
         with xr.set_options(keep_attrs=not keep_attrs):
             assert result.compute().item() == int(keep_attrs)
             assert "lab_keep_attrs" not in sys.modules
+
+
+def test_combined_deferred_routines_reuse_each_context(
+    tmp_path, monkeypatch, recorded_worker_owner
+):
+    from erlab.extensions._subprocess import SubprocessWorker
+
+    script = tmp_path / "combine.py"
+    script.write_text(
+        """import xarray as xr
+from erlab.extensions import routine
+
+def offset(block):
+    return block + int(xr.get_options()["keep_attrs"])
+
+@routine()
+def process(data: xr.DataArray) -> xr.DataArray:
+    return data.copy(data=data.data.map_blocks(offset, dtype=data.dtype))
+"""
+    )
+    starts = []
+    start = SubprocessWorker._start
+
+    def record(worker):
+        starts.append(worker)
+        start(worker)
+
+    monkeypatch.setattr(SubprocessWorker, "_start", record)
+    data = xr.DataArray(np.arange(32), dims="x")
+    for chunks in (8, 2):
+        left, right = (
+            run_routine(
+                data.chunk(x=chunks),
+                script=script,
+                routine_id="process",
+                execution_options={"keep_attrs": keep},
+            )
+            for keep in (False, True)
+        )
+        combined = (left + right).compute(scheduler="threads", num_workers=2)
+        xr.testing.assert_equal(combined, 2 * data + 1)
+        assert len(starts) == 2
+
+
+def test_interleaved_settings_evict_only_the_idle_least_recent_worker(
+    recorded_worker_owner,
+):
+    import os
+
+    import psutil
+
+    from erlab._provenance._settings import ExecutionSettings
+    from erlab.extensions._subprocess import WorkerContext
+
+    def pid(join):
+        context = WorkerContext.capture(
+            ExecutionSettings.from_options({"arithmetic_join": join})
+        )
+        return recorded_worker_owner.run(context, os.getpid)
+
+    first, second = pid("inner"), pid("outer")
+    assert first != second
+    assert pid("inner") == first
+    third = pid("exact")
+    assert not psutil.pid_exists(second)
+    assert pid("inner") == first
+    assert pid("outer") != second
+    assert not psutil.pid_exists(third)
 
 
 def test_worker_start_timeout_retires_child_and_allows_retry(tmp_path, monkeypatch):
@@ -1802,7 +1872,7 @@ def test_worker_start_timeout_retires_child_and_allows_retry(tmp_path, monkeypat
         assert not psutil.pid_exists(int(marker.read_text()))
         assert owner.run(context, os.getpid) != os.getpid()
     finally:
-        owner._retire()
+        owner._close_unowned()
 
 
 def test_recorded_worker_expires_after_the_last_request(
@@ -1931,9 +2001,10 @@ def test_packaged_daemon_runs_a_recorded_routine(recorded_echo_script, monkeypat
 
 
 def test_manager_can_acquire_worker_while_last_owner_closes(tmp_path, monkeypatch):
+    import os
     import socket
     import threading
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import CancelledError, ThreadPoolExecutor
 
     import psutil
 
@@ -1977,27 +2048,40 @@ def background(data: xr.DataArray, port: int = 0) -> xr.DataArray:
             parameters={"port": port},
         )
 
+    from erlab._provenance._settings import ExecutionSettings
+
     owner.acquire()
     try:
-        with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
+        with socket.socket() as listener, ThreadPoolExecutor(max_workers=2) as executor:
             listener.bind(("127.0.0.1", 0))
             listener.settimeout(20)
             listener.listen()
             job = executor.submit(submit, listener.getsockname()[1])
             with listener.accept()[0] as peer:
+                # A queued cancellation must not stop the running request.
+                context = _routine.WorkerContext.capture(ExecutionSettings.capture())
+                with pytest.raises(CancelledError):
+                    executor.submit(
+                        owner.run, context, os.getpid, cancelled=lambda: True
+                    ).result(timeout=5)
+                with xr.set_options(keep_attrs=not xr.get_options()["keep_attrs"]):
+                    other = executor.submit(submit).result(timeout=10)
                 owner.release()
                 owner.acquire()
                 peer.sendall(b"x")
             result = job.result(timeout=20)
         assert finished.wait(10)
         child = psutil.Process(result.attrs["pid"])
+        other_child = psutil.Process(other.attrs["pid"])
+        assert other_child.pid != child.pid
         assert submit().attrs["pid"] == child.pid
         assert result.item() == 3
     finally:
         owner.release()
     # The final release must also stop a user thread that outlives the routine.
-    child.wait(timeout=10)
-    assert not child.is_running()
+    for process in (child, other_child):
+        process.wait(timeout=10)
+        assert not process.is_running()
 
 
 def test_deferred_extension_graph_can_be_saved_and_run_without_its_script(tmp_path):
