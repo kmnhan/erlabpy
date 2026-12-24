@@ -414,14 +414,13 @@ class _ResolvedLoadFunc:
         """Return user-facing Python that reloads the same selected file data."""
         if not erlab.utils.misc._is_valid_identifier(assign):
             raise ValueError("assign must be a valid Python identifier")
-        if self.selection.kind == "parsed_index" or not self.loader_expr:
-            return None
-
         loader_expr = self.loader_expr
         imports = list(self.imports)
         if self.extension_script is not None and self.execution.options:
             loader_expr = "erlab.extensions.run_loader"
             imports = ["import erlab"]
+        if self.selection.kind == "parsed_index" or not loader_expr:
+            return None
         call_args = self._call_args(file_path, recorded=backing is not None)
         if backing is not None:
             imports.append("import erlab")
@@ -769,19 +768,24 @@ def _extension_loader_load_code(
     load_source: FileLoadSource,
     *,
     assign: str,
-    loader_expression: str,
     script_path: Path,
+    function_name: str | None,
+    module_name: str | None = None,
     backing: FileVersion | None = None,
-) -> str:
-    """Build one structured file load from an existing script binding."""
+) -> str | None:
+    """Use one loader call for the metadata view and copied workflows."""
     replay_call = typing.cast("FileReplayCall", load_source.replay_call)
+    imports = ["import pathlib"]
+    if module_name is None:
+        imports.append("from erlab.extensions import load_script")
+        module_name = f"load_script({str(script_path)!r})"
     resolved = _ResolvedLoadFunc(
         kind="extension_loader",
         target=replay_call.target,
         loader_label=load_source.loader_label,
         loader_text=load_source.loader_text,
-        loader_expr=loader_expression,
-        imports=("import pathlib",),
+        loader_expr=f"{module_name}.{function_name}" if function_name else "",
+        imports=tuple(imports),
         setup_lines=(),
         loader_name=None,
         kwargs=_deserialize_loader_kwargs(replay_call.kwargs),
@@ -792,12 +796,9 @@ def _extension_loader_load_code(
         extension_script=script_path,
         execution=replay_call.execution,
     )
-    code = resolved.load_code(
+    return resolved.load_code(
         pathlib.Path(load_source.path), assign=assign, backing=backing
     )
-    if code is None:
-        raise ValueError("extension loaders do not support parsed-index selections")
-    return code
 
 
 def _resolve_load_func(
@@ -992,33 +993,13 @@ def _load_source_details_from_provenance(
             load_code = None
         else:
             registered_path, current_script_name, descriptor = registered
-            loader_expr = (
-                f"load_script({str(registered_path)!r}).{descriptor.function_name}"
+            loader_text = f"{current_script_name}: {descriptor.name}"
+            load_code = _extension_loader_load_code(
+                load_source,
+                assign="data",
+                script_path=registered_path,
+                function_name=descriptor.function_name,
             )
-            resolved = _ResolvedLoadFunc(
-                kind="extension_loader",
-                target=replay_call.target,
-                loader_label=load_source.loader_label,
-                loader_text=f"{current_script_name}: {descriptor.name}",
-                loader_expr=loader_expr,
-                imports=(
-                    "import pathlib",
-                    "from erlab.extensions import load_script",
-                ),
-                setup_lines=(),
-                loader_name=None,
-                kwargs=_deserialize_loader_kwargs(replay_call.kwargs),
-                selection=replay_call.selection,
-                cast_float64=replay_call.cast_float64,
-                extension_source_hash=replay_call.source_hash,
-                extension_capability_id=replay_call.capability_id,
-                extension_script=registered_path,
-                execution=replay_call.execution,
-            )
-            load_code = resolved.load_code(
-                pathlib.Path(load_source.path), assign="data"
-            )
-            loader_text = resolved.loader_text
     return _LoadSourceDetails(
         path=pathlib.Path(load_source.path),
         loader_label=load_source.loader_label,

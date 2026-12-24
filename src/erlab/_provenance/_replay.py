@@ -3361,13 +3361,17 @@ def _rename_display_replay_temps(
 
 def _extension_script_references(
     graph: ReplayGraph, *, preserve_versions: bool
-) -> dict[str, tuple[pathlib.Path, str, str | None]]:
-    """Resolve each graph-owned extension call to one current local script."""
+) -> dict[str, tuple[pathlib.Path, str | None, str | None]]:
+    """Resolve script paths, direct function names and required versions.
+
+    A recorded interpreter context uses the public runner. Only direct calls
+    need a function binding and a script import in the notebook.
+    """
     from erlab._provenance._operations._extension import ExtensionRoutineOperation
     from erlab.extensions import ExtensionNotFoundError
     from erlab.extensions._api import _resolve_registered_script_capability
 
-    references: dict[str, tuple[pathlib.Path, str, str | None]] = {}
+    references: dict[str, tuple[pathlib.Path, str | None, str | None]] = {}
     for node in graph.nodes:
         capability_kind: typing.Literal["routine", "loader"]
         if _is_extension_loader_node(node):
@@ -3376,6 +3380,7 @@ def _extension_script_references(
             capability_kind = "loader"
             capability_id = replay_call.capability_id
             recorded_hash = replay_call.source_hash
+            isolated = bool(replay_call.execution.options)
         elif node.kind == "operation" and isinstance(
             node.payload.get("operation"), ExtensionRoutineOperation
         ):
@@ -3386,6 +3391,7 @@ def _extension_script_references(
             capability_kind = "routine"
             capability_id = operation.routine_id
             recorded_hash = operation.source_hash
+            isolated = operation.execution_options is not None
         else:
             continue
         try:
@@ -3398,18 +3404,14 @@ def _extension_script_references(
             raise ReplayGraphError(
                 "Extension call does not have a registered local script"
             ) from exc
-        exact_source = preserve_versions or (
-            bool(node.payload["load_source"].replay_call.execution.options)
-            if _is_extension_loader_node(node)
-            else node.payload["operation"].execution_options is not None
-        )
+        exact_source = preserve_versions or isolated
         if exact_source and recorded_hash != reference.source_hash:
             raise ReplayGraphError(
                 f"Recorded version of extension {script_name!r} is unavailable"
             )
         references[node.key] = (
             pathlib.Path(reference.registered_path).expanduser().resolve(),
-            reference.descriptor.function_name,
+            None if isolated else reference.descriptor.function_name,
             recorded_hash if exact_source else None,
         )
     return references
@@ -3607,7 +3609,9 @@ def emit_replay_code(
         "xarray",
     }
     external_load_script_name: str | None = None
-    if extension_references and "load_script" in graph.external_names:
+    if "load_script" in graph.external_names and any(
+        function is not None for _, function, _ in extension_references.values()
+    ):
         external_load_script_name = "input_data"
         suffix = 2
         while external_load_script_name in extension_binding_names:
@@ -3615,16 +3619,11 @@ def emit_replay_code(
             suffix += 1
         extension_binding_names.add(external_load_script_name)
     extension_script_bindings: dict[tuple[pathlib.Path, str | None], str] = {}
-    for node in graph.nodes:
-        reference = extension_references.get(node.key)
-        if reference is None or (
-            bool(node.payload["load_source"].replay_call.execution.options)
-            if _is_extension_loader_node(node)
-            else node.payload["operation"].execution_options is not None
+    for source_path, function_name, source_hash in extension_references.values():
+        if (
+            function_name is None
+            or (source_path, source_hash) in extension_script_bindings
         ):
-            continue
-        source_path, _function_name, source_hash = reference
-        if (source_path, source_hash) in extension_script_bindings:
             continue
         module_base = re.sub(r"\W", "_", source_path.stem)
         if not module_base.isidentifier() or keyword.iskeyword(module_base):
@@ -3694,11 +3693,6 @@ def emit_replay_code(
         for key in keys:
             remaining_uses[_emitted_node_key(graph, node_by_key, key)] -= 1
 
-    def extension_binding(node_key: str) -> tuple[str, str]:
-        source_path, function_name, source_hash = extension_references[node_key]
-        module_name = extension_script_bindings[source_path, source_hash]
-        return module_name, function_name
-
     if extension_script_bindings:
         if external_load_script_name is not None:
             extension_setup_chunks.append(
@@ -3754,18 +3748,19 @@ def emit_replay_code(
             if _is_extension_loader_node(node):
                 from erlab._provenance._files import _extension_loader_load_code
 
-                script_path, _, _ = extension_references[node.key]
-                loader_expression = "erlab.extensions.run_loader"
-                if not node.payload["load_source"].replay_call.execution.options:
-                    module_name, function_name = extension_binding(node.key)
-                    loader_expression = f"{module_name}.{function_name}"
+                script_path, function_name, source_hash = extension_references[node.key]
                 code = _extension_loader_load_code(
                     node.payload["load_source"],
                     assign=name,
                     script_path=script_path,
-                    loader_expression=loader_expression,
+                    function_name=function_name,
+                    module_name=extension_script_bindings.get(
+                        (script_path, source_hash)
+                    ),
                     backing=node.payload.get("backing"),
                 )
+                if code is None:
+                    raise ReplayGraphError("Cannot copy this file selection")
                 append_code(code, group_imports=True)
                 continue
             active_name = typing.cast("str", node.payload["active_name"])
@@ -3803,8 +3798,8 @@ def emit_replay_code(
             context_name = names[node.parents[1]]
             operation = node.payload["operation"]
             if isinstance(operation, ExtensionRoutineOperation):
-                if operation.execution_options is not None:
-                    path, _, _ = extension_references[node.key]
+                path, function_name, source_hash = extension_references[node.key]
+                if function_name is None:
                     call = operation.invocation(script=str(path))
                     consume(node.parents)
                     append_code(
@@ -3812,7 +3807,7 @@ def emit_replay_code(
                         allowed_accesses=(parent_name,),
                     )
                     continue
-                module_name, function_name = extension_binding(node.key)
+                module_name = extension_script_bindings[path, source_hash]
                 consume(node.parents)
                 append_code(
                     operation._bound_script_statement_code(

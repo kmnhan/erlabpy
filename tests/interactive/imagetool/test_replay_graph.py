@@ -4745,9 +4745,11 @@ def scale(data: xr.DataArray) -> xr.DataArray:
     xr.testing.assert_identical(namespace["result"], xr.DataArray([8.0]))
 
 
+@pytest.mark.parametrize("recorded", [False, True])
 def test_extension_code_preserves_nested_load_script_input(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    recorded: bool,
 ) -> None:
     script_path = tmp_path / "local_routine.py"
     script_path.write_text(
@@ -4764,19 +4766,27 @@ def scale(data: xr.DataArray) -> xr.DataArray:
         "_resolve_registered_script_capability",
         lambda *_args: _registered_routine(script_path),
     )
+    operation = _extension_routine_operation()
+    if recorded:
+        operation = operation.model_copy(
+            update={
+                "source_hash": _registered_routine(script_path).source_hash,
+                "execution_options": {"arithmetic_join": "inner"},
+            }
+        )
     spec = ToolProvenanceSpec(
         kind="script",
         start_label="Use caller data",
         seed_code=("def get_data():\n    return load_script\n\nresult = get_data()"),
         active_name="result",
-    ).append_replay_stage(full_data(_extension_routine_operation()))
+    ).append_replay_stage(full_data(operation))
     source = xr.DataArray([3.0])
 
     code = emit_replay_code(
         compile_replay_graph(spec, display=True),
         output_name="result",
     )
-    namespace = _exec_generated_code(code, {"load_script": source})
+    namespace = _exec_generated_code(code, {"load_script": source, "erlab": erlab})
 
     xr.testing.assert_identical(namespace["result"], source * 2.0)
 
