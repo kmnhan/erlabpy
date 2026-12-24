@@ -2142,6 +2142,57 @@ def test_cancellation_after_last_calculation_keeps_displayed_value(graph):
     assert graph.entry("A").revision_id == a0
 
 
+@pytest.mark.parametrize(
+    "command", ["submit", "captured", "replace", "refresh", "reload"]
+)
+def test_cancellation_during_review_keeps_last_publication(graph, command, monkeypatch):
+    import threading
+    from concurrent.futures import CancelledError
+    from contextlib import contextmanager
+
+    recipe = Recipe.bind(Scale(2), Follow("scan"))
+    graph.add_source("scan", xr.DataArray(3))
+    before = graph.derive("result", recipe)
+    graph.adopt_checkpoint("scan", "new", xr.DataArray(4))
+    revisions = graph.revision_ids
+    version = graph.workspace_version
+    cancel = threading.Event()
+    events = []
+
+    @contextmanager
+    def install(updates):
+        try:
+            yield Installation(
+                review=cancel.set,
+                bind=lambda: events.append("bind"),
+                after_commit=lambda: events.append("notify"),
+            )
+        except CancelledError:
+            events.append("rollback")
+            raise
+
+    if command == "submit":
+        call, args = graph.submit, ({"copy": recipe},)
+    elif command == "captured":
+        value = CapturedCalculation(Scale(2), (graph.capture("scan"),))
+        call, args = graph.publish_calculation, ("copy", value)
+    elif command == "replace":
+        call, args = graph.replace, ("result", recipe)
+    else:
+        call, args = getattr(graph, command), ("result",)
+
+    monkeypatch.setattr(graph, "_install", install)
+    with pytest.raises(CancelledError):
+        call(*args, is_cancelled=cancel.is_set)
+
+    assert events == ["rollback"]
+    assert graph.workspace_version == version
+    assert graph.revision_ids == revisions
+    assert "copy" not in graph
+    assert graph.current_revision("result") == before
+    assert graph.is_stale("result")
+
+
 def test_unrelated_publication_during_calculation_is_allowed(graph):
     class UpdateOther(Scale):
         def apply(self, data):

@@ -2622,6 +2622,7 @@ def test_refit_checks_expression_approval_before_reading_and_publishing(
 ):
     from concurrent.futures import CancelledError
 
+    from erlab._provenance._graph import Installation
     from erlab.analysis.fit import _serialization
     from erlab.interactive._code_trust import (
         issue_complete_execution_capability,
@@ -2659,15 +2660,31 @@ def test_refit_checks_expression_approval_before_reading_and_publishing(
             with pytest.raises(CancelledError):
                 graph.refresh(editor)
         assert not jobs
-        trust = trusted_location_document_trust()
-        graph.refresh(editor)
-        request, run = jobs.pop()
-        run()
-        trust = untrusted_document_trust()
-        graph.finish_worker(request)
-        assert graph.current_revision(editor) == before
-        xr.testing.assert_identical(graph.tool_report(editor), report)
-        assert graph.is_stale(editor)
+
+        def revoke():
+            nonlocal trust
+            trust = untrusted_document_trust()
+
+        for phase in ("worker", "review"):
+            trust = trusted_location_document_trust()
+            graph.refresh(editor)
+            request, run = jobs.pop()
+            run()
+            with monkeypatch.context() as patch:
+                if phase == "worker":
+                    revoke()
+                else:
+                    patch.setattr(
+                        graph,
+                        "_install",
+                        lambda updates: contextlib.nullcontext(
+                            Installation(review=revoke)
+                        ),
+                    )
+                graph.finish_worker(request)
+            assert graph.current_revision(editor) == before
+            xr.testing.assert_identical(graph.tool_report(editor), report)
+            assert graph.is_stale(editor)
 
         # The operation contains the constraint. A refit must not read the old report.
         (name,) = report.data_vars
@@ -6194,6 +6211,47 @@ def test_editor_observers_use_committed_inputs_and_permissions(
         assert reviews
         assert all(inputs == graph.tracked_inputs(uid) for inputs in reviews)
         assert approvals == [(node, True)]
+
+
+def test_cancelled_workspace_review_keeps_displayed_result(
+    manager_context, monkeypatch, qtbot
+):
+    from concurrent.futures import CancelledError
+
+    from erlab.interactive._code_trust import untrusted_document_trust
+
+    with manager_context() as manager:
+        tool, scan, uid, source = _derivative(manager)
+        graph = manager._operations.graph
+        before = graph.current_revision(uid)
+        expected = tool.result.copy(deep=True)
+        source.slicer_area.replace_source_data(2 * scan, emit_edited=True)
+        manager._workspace_state.code_trust = trust = untrusted_document_trust()
+        controller = manager._workspace_controller
+        review = controller._commit_provenance_change
+        cancelled = threading.Event()
+
+        def cancel_after_review(*args, **kwargs):
+            decision = review(*args, **kwargs)
+            cancelled.set()
+            return decision
+
+        with monkeypatch.context() as patch:
+            patch.setattr(controller, "_commit_provenance_change", cancel_after_review)
+            with (
+                qtbot.assertNotEmitted(tool.sigDataChanged),
+                pytest.raises(CancelledError),
+            ):
+                graph.refresh(uid, is_cancelled=cancelled.is_set)
+
+        assert cancelled.is_set()
+        assert graph.is_stale(uid)
+        assert graph.current_revision(uid) == before
+        assert manager._workspace_state.code_trust == trust
+        xr.testing.assert_identical(tool.result, expected)
+        graph.refresh(uid)
+        xr.testing.assert_allclose(tool.result, 2 * expected)
+        assert not graph.is_stale(uid)
 
 
 def test_workspace_approval_observes_the_committed_edit(manager_context, monkeypatch):

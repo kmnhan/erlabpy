@@ -3182,7 +3182,6 @@ class ProvenanceGraph:
             if generation != self._generation:
                 raise _SupersededEvaluation("Provenance changed during publication")
 
-        check_current()
         self._publish(
             result,
             recipes={entry_id: root},
@@ -4094,7 +4093,6 @@ class ProvenanceGraph:
                 self._check_recipes(recipes)
 
         self._check_recipes(recipes)
-        check_current()
         self._publish(
             result,
             recipes=recipes,
@@ -5295,12 +5293,6 @@ class ProvenanceGraph:
                 ):
                     action.check_current()
 
-            def validate() -> None:
-                self._approval(tuple(result.approvals))
-                result.files.verify()
-                check_current()
-
-            validate()
             if result.entries:
                 self._publish(
                     result,
@@ -5310,7 +5302,7 @@ class ProvenanceGraph:
                     and (accepted := result.entries[uid].calculation) is not None
                     and self._tool_inputs_changed(accepted.entry.tracked_inputs)
                     else set(),
-                    check_current=validate,
+                    check_current=check_current,
                     on_commit=pending.committed,
                 )
         except Exception:
@@ -5663,6 +5655,13 @@ class ProvenanceGraph:
         auto: Mapping[str, bool] | None = None,
         on_commit: Callable[[], None] | None = None,
     ) -> None:
+        def validate() -> None:
+            if result.approvals:
+                self._approval(tuple(result.approvals))
+            check_current()
+            result.files.verify()
+
+        validate()
         sources = {
             uid: self._sources(recipe, staged=result.revisions)
             for uid, recipe in recipes.items()
@@ -5710,7 +5709,7 @@ class ProvenanceGraph:
             installed = []
             if installation is not None:
                 installed.append(views.enter_context(installation))
-            check_current()
+                check_current()
             update = _Publication(self, result.revisions)
             for target, value in result.entries.items():
                 if value.calculation is not None:
@@ -5760,6 +5759,7 @@ class ProvenanceGraph:
 
             if install_peers is not None:
                 installed.append(views.enter_context(install_peers))
+                check_current()
             for view in installed:
                 for checkpoint in view.checkpoints:
                     if checkpoint.entry_id in update.entries:
@@ -5769,7 +5769,6 @@ class ProvenanceGraph:
                     self._bind_checkpoint(checkpoint, update)
             if installed:
                 source_changes.update(update.entries.keys() - result.entries.keys())
-                check_current()
             update.invalidate(source_changes)
             update.invalidate(display_changes, display_only=True)
             update.stale.update(historical)
@@ -5792,14 +5791,15 @@ class ProvenanceGraph:
                 ):
                     update.stale.add(uid)
                     update.auto.add(uid)
-            result.files.verify()
             reviews = [view.review for view in installed if view.review is not None]
             if reviews:
+                validate()
                 with update.review_history():
                     for review in reviews:
                         review()
-                # The user can leave a review dialog open while the scan changes.
-                result.files.verify()
+            # Review can revoke approval or cancel the request. Check against
+            # the original graph while all host changes are still reversible.
+            validate()
         update.commit(
             on_commit,
             *(view.bind for view in installed),

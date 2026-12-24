@@ -5747,6 +5747,36 @@ times were 0.14 to 0.18 ms at 64 KiB and 9.6 to 10.5 ms at 16 MiB.
 The previous version took 0.15 to 0.17 ms and 8.6 to 9.8 ms respectively.
 The send limit trades some throughput for bounded memory in the socket.
 
+#### Last check before publication
+
+A cancellation during the final workspace review reached the graph
+after its last check of the request. Submit, replace, a captured
+expression, Refresh and Reload all sent an update after cancellation.
+The graph checked for a changed file at this point, but a valid file
+alone does not mean the request is current.
+
+1. Cancel each command from the review callback. Check that the host
+   rolls back, the revisions and stale state stay the same and no
+   observer receives an update. Repeat with approval withdrawn.
+2. Put the final request and file checks together after review. Run
+   them while every view is still reversible. Keep file checks out of
+   individual request callbacks and avoid another scan of the workspace.
+3. Check successful publication, cancellation and failures during
+   installation in headless and managed workflows. Check the work done
+   on a branch with unrelated entries and on a display save.
+
+The graph now uses the same validation before installation and after
+the last review. Approval, request identity, cancellation and file
+versions must still match before the host releases its rollback actions.
+A failed review leaves the previous fit and its report visible. The
+Manager test also checks that the next Refresh succeeds.
+
+A separate full-suite failure came from the packaged macOS launch
+test. It left Python and Matplotlib cache paths set to a temporary
+directory. The following GoldTool tests waited for a new interpreter.
+The Windows and macOS cases now share one isolated environment.
+Both cases and five GoldTool tests pass with the original timeout.
+
 #### Cost of execution and saves
 
 Compare main at `1c6baf62e`, the PR before this work at `fa9717a4a` and
