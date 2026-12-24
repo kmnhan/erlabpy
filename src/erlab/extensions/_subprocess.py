@@ -28,6 +28,8 @@ if typing.TYPE_CHECKING:
     import io
     from collections.abc import Callable
 
+    from typing_extensions import Buffer
+
     from erlab._provenance._settings import ExecutionSettings
 
 _T = typing.TypeVar("_T")
@@ -93,6 +95,24 @@ def _authenticate(
     channel.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
+class _MessageWriter:
+    """Limit each buffered socket write without copying the whole array."""
+
+    def __init__(self, stream: typing.BinaryIO) -> None:
+        self._stream = stream
+
+    def write(self, payload: Buffer) -> int:
+        # Pickle can send a complete NumPy buffer in one call. Large writes
+        # can fail with ENOBUFS on macOS. Never resend a partial command.
+        limit = 1024 * 1024
+        if isinstance(payload, bytes) and len(payload) <= limit:
+            return self._stream.write(payload)
+        with pickle.PickleBuffer(payload).raw() as data:
+            for offset in range(0, len(data), limit):
+                self._stream.write(data[offset : offset + limit])
+            return len(data)
+
+
 class _RequestPickler(cloudpickle.CloudPickler):
     """Replace console streams held by expression evaluators with worker streams."""
 
@@ -128,7 +148,7 @@ def _request(requests: typing.BinaryIO, replies: typing.BinaryIO) -> bool:
         )
         failure.add_note(traceback.format_exc())
         message = (False, failure)
-    cloudpickle.dump(message, replies)
+    cloudpickle.dump(message, _MessageWriter(replies))
     replies.flush()
     return True
 
@@ -280,7 +300,7 @@ class SubprocessWorker:
             requests = typing.cast("typing.BinaryIO", self._requests)
             replies = typing.cast("typing.BinaryIO", self._replies)
             try:
-                _RequestPickler(requests).dump((function, args))
+                _RequestPickler(_MessageWriter(requests)).dump((function, args))
                 requests.flush()
                 if cancelled is not None:
                     # The caller owns the cancellation event. Do not serialize

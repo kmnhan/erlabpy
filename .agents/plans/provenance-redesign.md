@@ -5266,6 +5266,21 @@ probe also passed 22 observer scenarios on PyQt6. These included a request
 from the first signal, three linked windows, a rejected peer and Save
 followed by reopen. The checks apply to these commands.
 
+#### Extension results
+
+Large worker requests intermittently failed on macOS with `ENOBUFS`.
+Limit the size of a single socket write in each direction. Keep the
+pickle stream intact. Do not retry an operation after a partial transfer.
+The direct and queued paths both preserved all 33,554,432 values of a
+256 MiB array after worker eviction, Save and reopen on each Qt binding.
+
+The same probe found that a queued job still wrote a separate history
+description. Check the graph revision at first publication and after reopen.
+Capture the exact input when queuing. Use the existing graph transaction
+for a completed calculation. Recheck the input and the approved script
+after window construction and before commit. Keep the queue, including
+cancellation, and verify that publication does not run the script twice.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

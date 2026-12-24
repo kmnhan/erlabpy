@@ -1843,6 +1843,31 @@ def test_interleaved_settings_evict_only_the_idle_least_recent_worker(
     assert not psutil.pid_exists(third)
 
 
+def test_large_worker_messages_fit_in_bounded_socket_writes(
+    recorded_worker_owner, monkeypatch
+):
+    import errno
+    import socket
+
+    from erlab._provenance._settings import ExecutionSettings
+    from erlab.extensions._subprocess import WorkerContext
+
+    send = socket.socket.send
+
+    def limited(sock, buffer, *args):
+        if memoryview(buffer).nbytes > 1024 * 1024:
+            raise OSError(errno.ENOBUFS, "No buffer space available")
+        return send(sock, buffer, *args)
+
+    # Use the real request and reply streams. A failed write cannot safely
+    # restart a partially sent command.
+    monkeypatch.setattr(socket.socket, "send", limited)
+    context = WorkerContext.capture(ExecutionSettings.capture())
+    source = np.arange(512 * 1024, dtype="f8").reshape(512, -1).T
+    result = recorded_worker_owner.run(context, np.negative, source)
+    np.testing.assert_array_equal(result, -source)
+
+
 def test_cancellable_worker_with_high_socket_number(recorded_worker_owner, monkeypatch):
     import os
     import socket
