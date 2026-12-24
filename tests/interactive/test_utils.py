@@ -43,7 +43,6 @@ from erlab._provenance._operations import (
     ScriptCodeOperation,
     _ModelFitParameterSpec,
 )
-from erlab._provenance._trust import provenance_operation_code_trust_entries
 from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
@@ -6439,54 +6438,39 @@ def test_tool_window_resolves_saved_reference_errors() -> None:
         )
 
 
-def test_tool_window_saved_source_reference_authorizes_before_execution(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    data = xr.DataArray(np.arange(4.0), dims=("x",), coords={"x": np.arange(4.0)})
-    operation = _expression_fit_operation()
+def test_tool_window_saved_source_reference_authorizes_before_execution() -> None:
+    from unittest.mock import patch
+
+    from erlab.extensions import _routine
+
+    x = np.arange(4.0)
+    data = xr.DataArray(x, coords={"x": x})
     ds = xr.Dataset({_persistence_constants.SAVED_TOOL_DATA_NAME: data})
-    ds.attrs[_persistence_constants.TOOL_SOURCE_SPEC_ATTR] = json.dumps(
-        full_data(operation).model_dump(mode="json")
-    )
-    executions: list[None] = []
+    ds.attrs[_persistence_constants.TOOL_SOURCE_SPEC_ATTR] = full_data(
+        _expression_fit_operation()
+    ).model_dump_json()
 
-    def apply(
-        operation: ModelFitOperation,
-        source: xr.DataArray,
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        entries = provenance_operation_code_trust_entries(
-            operation,
-            location_prefix="runtime-operation",
-        )
-        assert execution_capability_allows(authorization, entries)
-        executions.append(None)
-        return source
-
-    monkeypatch.setattr(ModelFitOperation, "apply", apply)
-
-    with pytest.raises(ValueError, match="untrusted code"):
-        erlab.interactive.utils.ToolWindow._resolve_saved_tool_data_reference(
+    def resolve(trust):
+        return erlab.interactive.utils.ToolWindow._resolve_saved_tool_data_reference(
             "data",
             {"kind": "parent_source"},
             ds,
             source_parent_data=data,
             reference_resolver=None,
-            document_trust=untrusted_document_trust(),
+            document_trust=trust,
         )
-    assert executions == []
 
-    resolved = erlab.interactive.utils.ToolWindow._resolve_saved_tool_data_reference(
-        "data",
-        {"kind": "parent_source"},
-        ds,
-        source_parent_data=data,
-        reference_resolver=None,
-        document_trust=new_document_trust(),
-    )
-    xr.testing.assert_identical(resolved, data)
-    assert executions == [None]
+    with patch.object(_routine, "run_native", wraps=_routine.run_native) as dispatch:
+        with pytest.raises(ValueError, match="untrusted code"):
+            resolve(untrusted_document_trust())
+        dispatch.assert_not_called()
+
+        resolved = resolve(new_document_trust())
+        dispatch.assert_called_once()
+
+    # The saved model is c0 * (1 + 2 * x).
+    basis = 1 + 2 * x
+    assert resolved.item() == pytest.approx((basis @ x) / (basis @ basis))
 
 
 def test_tool_window_manifest_includes_saved_source_expressions() -> None:
@@ -6661,7 +6645,8 @@ def test_standalone_tool_adopts_released_fit_provenance(
     )
     capability = restored._issue_code_execution_capability(entries)
     xr.testing.assert_identical(spec.apply(data, authorization=capability), expected)
-    assert bool(loads) is (kind == "builtin")
+    # Even an approved built-in fit is decoded in the calculation worker.
+    assert not loads
     saved = tmp_path / "normalized-tool.h5"
     restored.to_file(saved)
     signed_copy = _PersistentTool.from_file(saved)

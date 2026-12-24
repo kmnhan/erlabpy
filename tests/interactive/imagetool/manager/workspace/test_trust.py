@@ -3396,37 +3396,35 @@ def test_workspace_code_trust_manifest_includes_model_fit_expressions() -> None:
 
 def test_manager_provenance_apply_authorizes_model_fit_expression_before_execution(
     manager_context,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    data = xr.DataArray(np.arange(4.0), dims=("x",), coords={"x": np.arange(4.0)})
-    operation = _model_fit_operation()
-    provenance = full_data(operation)
-    executions: list[None] = []
-    monkeypatch.setattr(
-        ModelFitOperation,
-        "apply",
-        lambda _operation, source: executions.append(None) or source,
-    )
+    from unittest.mock import patch
 
-    with manager_context() as manager:
+    from erlab.extensions import _routine
+
+    # The stored constraint is c1 = 2 * c0.
+    x = np.arange(4.0)
+    data = xr.DataArray(x, coords={"x": x})
+    basis = 1 + 2 * x
+    provenance = _model_fit_source_spec()
+
+    with (
+        manager_context() as manager,
+        patch.object(_routine, "run_native", wraps=_routine.run_native) as dispatch,
+    ):
         manager._workspace_state.code_trust = untrusted_document_trust()
         with pytest.raises(_TrustedProvenanceReplayCancelled):
             manager._apply_provenance(
-                provenance,
-                data,
-                reason="test provenance authorization",
+                provenance, data, reason="test provenance authorization"
             )
-        assert executions == []
+        dispatch.assert_not_called()
 
         manager._workspace_state.code_trust = new_document_trust()
         result = manager._apply_provenance(
-            provenance,
-            data,
-            reason="test provenance authorization",
+            provenance, data, reason="test provenance authorization"
         )
+        dispatch.assert_called_once()
 
-    xr.testing.assert_identical(result, data)
-    assert executions == [None]
+    assert result.item() == pytest.approx((basis @ x) / (basis @ basis))
 
 
 def test_provenance_manifest_ignores_safe_pipeline_and_review_state() -> None:

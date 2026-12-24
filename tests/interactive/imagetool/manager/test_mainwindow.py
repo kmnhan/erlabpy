@@ -12987,33 +12987,7 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
 def test_manager_graph_replace_and_refresh_arithmetic(
     manager_context, monkeypatch
 ) -> None:
-    from erlab._provenance._calls import Call, CallOperation, InputRef
-
-    # Keep the two numerical fixtures local to this test's registry.
-    monkeypatch.setattr(
-        provenance_model, "_OPERATION_TYPES", dict(provenance_model._OPERATION_TYPES)
-    )
-
-    class ScaleByTwo(CallOperation):
-        op: typing.Literal["test_manager_scale"] = "test_manager_scale"
-
-        def invocation(self):
-            return Call.function(np.multiply, args=(InputRef("data"), 2))
-
-        def derivation_label(self):
-            return "Multiply by two"
-
-    class AddArrays(CallOperation):
-        op: typing.Literal["test_manager_add"] = "test_manager_add"
-
-        def input_slots(self):
-            return ("other",)
-
-        def invocation(self):
-            return Call.function(np.add, args=(InputRef("data"), InputRef("other")))
-
-        def derivation_label(self):
-            return "Add arrays"
+    from erlab._provenance._operations import UfuncOperation
 
     def window(array):
         return itool(array, manager=False, execute=False)
@@ -13030,7 +13004,7 @@ def test_manager_graph_replace_and_refresh_arithmetic(
         ops = manager._operations
         graph = ops.graph
         result = ops.submit(
-            ScaleByTwo(),
+            UfuncOperation(name="multiply", scalar=2),
             {"data": Follow(second.uid, "displayed")},
             placement="nest",
             destination=second.uid,
@@ -13040,7 +13014,7 @@ def test_manager_graph_replace_and_refresh_arithmetic(
         c0 = graph.current_revision(result)
         xr.testing.assert_identical(graph.data(c0), values(2.0, 4.0))
         ops.submit(
-            AddArrays(),
+            UfuncOperation(name="add"),
             {
                 "data": Follow(second.uid, "displayed"),
                 "other": Follow(first.uid, "displayed"),

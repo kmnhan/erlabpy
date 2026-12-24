@@ -2378,10 +2378,18 @@ def test_update_existing_conversion_checks_the_recorded_grid(calculation, monkey
     revision = graph.current_revision(uid)
     assert graph.data(revision).kspace.analyzer_work_function == 4.1
 
-    # The actual conversion must still check available memory.
+    # A refusal from the worker must leave the previous result in place.
+    from unittest.mock import patch
+
+    from erlab.extensions import _routine
+
     tool._offset_spins["wf"].setValue(4.2)
-    monkeypatch.setattr(_kspace_memory, "system_memory_budget", lambda: low)
-    tool.show_converted()
+    refusal = _kspace_memory.KspaceConversionMemoryError(
+        dataclasses.replace(estimate, memory=low)
+    )
+    with patch.object(_routine, "run_native", side_effect=refusal) as convert:
+        tool.show_converted()
+        convert.assert_called_once()
     assert len(errors) == 1
     assert graph.is_stale(uid)
     assert graph.current_revision(uid) == revision
