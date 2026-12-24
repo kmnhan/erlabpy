@@ -595,22 +595,11 @@ class _ManagedWindowNode(QtCore.QObject):
                 manager._unregister_interaction_window(old)
         if not erlab.interactive.utils.qt_is_valid(old):
             return old
-        with contextlib.suppress(Exception):
-            old.sigInfoChanged.disconnect(self._handle_tool_info_changed)
-        with contextlib.suppress(Exception):
-            old.sigStateChanged.disconnect(self._handle_tool_state_changed)
-        old._set_managed_node(None)
-        if not old._uses_graph():
+        for signal, slot in self._tool_signals(old):
             with contextlib.suppress(Exception):
-                old.sigDataChanged.disconnect(self._handle_tool_data_changed)
-        with contextlib.suppress(Exception):
-            old.sigProvenanceChanged.disconnect(self._handle_tool_provenance_changed)
-        with contextlib.suppress(Exception):
-            old._sigInputStateChanged.disconnect(self._set_source_state)
-        with contextlib.suppress(Exception):
-            old._sigSourceRefreshAborted.disconnect(
-                self._handle_tool_source_refresh_aborted
-            )
+                signal.disconnect(slot)
+        old._set_managed_node(None)
+        old._refresh_manager_actions()
         if destroyed_callback is not None:
             with contextlib.suppress(Exception):
                 old.destroyed.disconnect(destroyed_callback)
@@ -729,42 +718,63 @@ class _ManagedWindowNode(QtCore.QObject):
         tool = typing.cast("erlab.interactive.utils.ToolWindow", value)
         self._window_kind = "tool"
         self._tool_window = tool
-        self._connect_tool_window(tool)
+        with contextlib.ExitStack() as rollback:
+            attach_trust = self._prepare_tool_window(tool, rollback)
+            self._claim_tool_window()
+            rollback.callback(tool._set_managed_node, None)
+            attach_trust()
+            tool._refresh_manager_actions()
+            rollback.pop_all()
         self._notify_info_and_type_badge_change(previous_type_badge)
 
-    def _connect_tool_window(self, tool: erlab.interactive.utils.ToolWindow) -> None:
-        # This tool can now finish deferred work at save time.
-        self.manager._workspace_state.binding_generation += 1
-        self._tool_provenance_revision_key = (tool, tool.provenance_revision)
-        self._imagetool = None
-        # Approval may restore and normalize an accepted report immediately.
-        tool._set_managed_node(self)
-        self.manager._workspace_controller._configure_tool_code_trust(
+    def _tool_signals(
+        self, tool: erlab.interactive.utils.ToolWindow
+    ) -> Iterator[tuple[QtCore.SignalInstance, Callable[..., None]]]:
+        yield tool.sigInfoChanged, self._handle_tool_info_changed
+        yield tool.sigStateChanged, self._handle_tool_state_changed
+        if not tool._uses_graph():
+            yield tool.sigDataChanged, self._handle_tool_data_changed
+        yield tool.sigProvenanceChanged, self._handle_tool_provenance_changed
+        yield tool._sigSourceRefreshAborted, self._handle_tool_source_refresh_aborted
+        yield tool._sigInputStateChanged, self._set_source_state
+
+    def _prepare_tool_window(
+        self, tool: erlab.interactive.utils.ToolWindow, rollback: contextlib.ExitStack
+    ) -> Callable[[], None]:
+        """Connect a window reversibly. Expose its owner only after acceptance."""
+        manager = self.manager
+        workspace = manager._workspace_controller
+        attach_trust = workspace._prepare_tool_code_trust(
             tool,
-            location_getter=lambda: (
-                self.manager._workspace_controller.saving._workspace_node_path_for_node(
-                    self,
-                )
+            location_getter=lambda: workspace.saving._workspace_node_path_for_node(
+                self
             ),
         )
-        self.manager._install_workspace_save_shortcut(tool)
-        self.manager._register_interaction_window(tool)
+        self._tool_provenance_revision_key = (tool, tool.provenance_revision)
+        self._imagetool = None
+        workspace._install_workspace_save_shortcut(tool, rollback=rollback)
+        rollback.callback(manager._unregister_interaction_window, tool)
+        manager._register_interaction_window(tool)
         tool.installEventFilter(self)
-        tool.sigInfoChanged.connect(self._handle_tool_info_changed)
-        tool.sigStateChanged.connect(self._handle_tool_state_changed)
-        if not tool._uses_graph():
-            tool.sigDataChanged.connect(self._handle_tool_data_changed)
-        tool.sigProvenanceChanged.connect(self._handle_tool_provenance_changed)
-        tool._sigSourceRefreshAborted.connect(self._handle_tool_source_refresh_aborted)
-        tool._sigInputStateChanged.connect(self._set_source_state)
-        self._tool_window_destroyed_callback = functools.partial(
-            self._handle_tool_window_destroyed,
-            tool,
-        )
-        tool.destroyed.connect(self._tool_window_destroyed_callback)
+        rollback.callback(tool.removeEventFilter, self)
+        for signal, slot in self._tool_signals(tool):
+            signal.connect(slot)
+            rollback.callback(signal.disconnect, slot)
+        callback = functools.partial(self._handle_tool_window_destroyed, tool)
+        self._tool_window_destroyed_callback = callback
+        tool.destroyed.connect(callback)
+        rollback.callback(tool.destroyed.disconnect, callback)
         for secondary_window, _title in tool._managed_secondary_windows():
             self._configure_tool_secondary_window(secondary_window)
         self._sync_manager_window_reference()
+
+        return attach_trust
+
+    def _claim_tool_window(self) -> None:
+        """Make graph inputs available before any observer reads the workspace."""
+        if self._tool_window is not None:
+            self.manager._workspace_state.binding_generation += 1
+            self._tool_window._set_managed_node(self)
 
     def _sync_manager_window_reference(self) -> None:
         manager = self._manager()

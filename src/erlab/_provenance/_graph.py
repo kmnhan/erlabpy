@@ -861,13 +861,13 @@ class CapturedCheckpoint:
 
 
 @dataclass(frozen=True)
-class HistoryInstallation:
-    """Host contributions to a history edit, reversible until review succeeds."""
+class Installation:
+    """One reversible installation, reviewed with the whole proposed graph."""
 
-    checkpoints: tuple[CapturedCheckpoint, ...]
-    review: Callable[[], None]
-    bind: Callable[[], None]
-    after_commit: Callable[[], None]
+    checkpoints: tuple[CapturedCheckpoint, ...] = ()
+    review: Callable[[], None] | None = None
+    bind: Callable[[], None] | None = None
+    after_commit: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -1455,7 +1455,7 @@ class ProvenanceGraph:
         release_checkpoint: Callable[[str], None] | None = None,
         install: Callable[
             [tuple[EvaluatedEntry, ...]],
-            AbstractContextManager[Callable[[], None] | None],
+            AbstractContextManager[Installation],
         ]
         | None = None,
     ) -> None:
@@ -4019,7 +4019,7 @@ class ProvenanceGraph:
         changes: Sequence[HistoryChange],
         *,
         files: FileReads | None = None,
-        install_peers: AbstractContextManager[HistoryInstallation] | None = None,
+        install_peers: AbstractContextManager[Installation] | None = None,
     ) -> None:
         """Evaluate the whole selection, then install all of its results together."""
         generation = self._write_generation()
@@ -5642,7 +5642,7 @@ class ProvenanceGraph:
         recipes: dict[str, Recipe | FileLoad | None],
         historical: set[str],
         check_current: Callable[[], None],
-        install_peers: AbstractContextManager[HistoryInstallation] | None = None,
+        install_peers: AbstractContextManager[Installation] | None = None,
         auto: Mapping[str, bool] | None = None,
         on_commit: Callable[[], None] | None = None,
     ) -> None:
@@ -5688,8 +5688,11 @@ class ProvenanceGraph:
             )
             installation = self._install(updates)
         else:
-            installation = nullcontext()
-        with installation as after_commit, ExitStack() as peers:
+            installation = None
+        with ExitStack() as views:
+            installed = []
+            if installation is not None:
+                installed.append(views.enter_context(installation))
             check_current()
             update = _Publication(self, result.revisions)
             for target, value in result.entries.items():
@@ -5738,14 +5741,16 @@ class ProvenanceGraph:
                     )
                 update.bind(entry, source_data, data, sources.get(target))
 
-            installed = None
             if install_peers is not None:
-                installed = peers.enter_context(install_peers)
-                for checkpoint in installed.checkpoints:
-                    uid = checkpoint.entry_id
-                    if uid in update.entries:
-                        raise ValueError("A history edit needs distinct entries")
+                installed.append(views.enter_context(install_peers))
+            for view in installed:
+                for checkpoint in view.checkpoints:
+                    if checkpoint.entry_id in update.entries:
+                        raise ValueError(
+                            "Each installed checkpoint needs a distinct entry"
+                        )
                     self._bind_checkpoint(checkpoint, update)
+            if installed:
                 source_changes.update(update.entries.keys() - result.entries.keys())
                 check_current()
             update.invalidate(source_changes)
@@ -5771,16 +5776,17 @@ class ProvenanceGraph:
                     update.stale.add(uid)
                     update.auto.add(uid)
             result.files.verify()
-            if installed is not None:
+            reviews = [view.review for view in installed if view.review is not None]
+            if reviews:
                 with update.review_history():
-                    installed.review()
+                    for review in reviews:
+                        review()
                 # The user can leave a review dialog open while the scan changes.
                 result.files.verify()
         update.commit(
             on_commit,
-            installed.bind if installed is not None else None,
-            after_commit,
-            installed.after_commit if installed is not None else None,
+            *(view.bind for view in installed),
+            *(view.after_commit for view in installed),
         )
 
     def _restore_edit_bindings(

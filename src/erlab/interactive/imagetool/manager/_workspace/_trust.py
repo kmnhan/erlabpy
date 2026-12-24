@@ -414,7 +414,13 @@ def current_workspace_code_trust_manifest(
         node = manager._tool_graph.nodes[uid]
         path = saving._workspace_node_path(uid)
         tool = node.tool_window
-        tool_manifest = None if tool is None else tool._current_code_trust_manifest()
+        # A proposed entry can already have graph inputs while the editor
+        # still belongs to its standalone document.
+        tool_manifest = None
+        if tool is not None:
+            tool_manifest = tool._current_code_trust_manifest(
+                inputs=graph.tracked_inputs(uid) if graph.owns_inputs(uid) else None
+            )
         attrs = node.pending_workspace_payload_attrs or {}
         if tool is None and not node.is_imagetool:
             tool_manifest = _tool_code_trust_from_attrs(

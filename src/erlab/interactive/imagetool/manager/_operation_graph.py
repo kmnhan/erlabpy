@@ -44,6 +44,7 @@ from erlab._provenance._graph import (
     BatchCalculationError,
     CapturedCheckpoint,
     CheckpointStep,
+    Installation,
     notify_after_commit,
     recorded_group,
 )
@@ -95,6 +96,7 @@ if typing.TYPE_CHECKING:
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
+    from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -1779,9 +1781,7 @@ class _ManagedOperations(QtCore.QObject):
             QtCore.QTimer.singleShot(0, functools.partial(notify_after_commit, retry))
 
     @contextmanager
-    def _install(
-        self, updates: tuple[EvaluatedEntry, ...]
-    ) -> Iterator[Callable[[], None]]:
+    def _install(self, updates: tuple[EvaluatedEntry, ...]) -> Iterator[Installation]:
         """Keep every affected view reversible until all installers succeed."""
         for update in updates:
             placement = self._placements.get(update.entry_id)
@@ -1794,25 +1794,52 @@ class _ManagedOperations(QtCore.QObject):
         previews: list[
             tuple[_ManagedWindowNode, Callable[[], Callable[[], None] | None] | None]
         ] = []
+        attachments: dict[_ManagedWindowNode, Callable[[], None]] = {}
         views: list[Callable[[], None]] = []
         added: dict[str, None] = {}
+        decision: _DocumentTrust | None = None
+
+        def reviewed(trust: _DocumentTrust) -> None:
+            nonlocal decision
+            decision = trust
 
         @self.manager._workspace_controller.defer_saves()
         def after_commit() -> None:
+            for node in attachments:
+                node._claim_tool_window()
             for script in scripts:
                 self.manager._workspace_state.extension_scripts.remember_verified_source(
                     script.record.script_name,
                     script.record.source_hash,
                     script.source_bytes,
                 )
+            for key in published:
+                self.graph.on_release(key, self.revisions.release_graph_result)
+            with (
+                self.manager._workspace_ui_refresh_context()
+                if decision is not None
+                else nullcontext()
+            ):
+                if decision is not None:
+                    workspace._set_workspace_code_trust(decision)
+                for update in updates:
+                    uid = update.entry_id
+                    if uid in added:
+                        notify_after_commit(self.manager._mark_node_added, uid)
+                    elif update.source_changed or update.calculation is not None:
+                        notify_after_commit(self.manager._mark_node_data_dirty, uid)
+                    else:
+                        notify_after_commit(self.manager._mark_node_state_dirty, uid)
             # A child QObject can signal even if its editor is blocked. Never
             # change any live controls while an update can still be rejected.
             completed: list[Callable[[], None]] = []
             for node, draw in previews:
                 tool = node.tool_window
-                if tool is not None and node.uid in added:
-                    node._connect_tool_window(tool)
-                    tool._use_graph_inputs(restored=False)
+                if tool is not None and node in attachments:
+                    # Approval can update the fit and emit child control signals.
+                    notify_after_commit(attachments[node])
+                    notify_after_commit(tool._use_graph_inputs, restored=False)
+                    notify_after_commit(tool._refresh_manager_actions)
                 if draw is not None and tool is not None:
                     with (
                         node._suspend_descendant_propagation(),
@@ -1820,16 +1847,6 @@ class _ManagedOperations(QtCore.QObject):
                         QtCore.QSignalBlocker(tool),
                     ):
                         notify_after_commit(self._draw_accepted, node, draw, completed)
-            for key in published:
-                self.graph.on_release(key, self.revisions.release_graph_result)
-            for update in updates:
-                uid = update.entry_id
-                if uid in added:
-                    notify_after_commit(self.manager._mark_node_added, uid)
-                elif update.source_changed or update.calculation is not None:
-                    notify_after_commit(self.manager._mark_node_data_dirty, uid)
-                else:
-                    notify_after_commit(self.manager._mark_node_state_dirty, uid)
             for uid in added:
                 notify_after_commit(self.manager._insert_imagetool_row, uid)
             for uid in added:
@@ -1892,8 +1909,11 @@ class _ManagedOperations(QtCore.QObject):
                         node.tool_window, update.calculation.inputs, rollback
                     )
                     added[uid] = None
-                    self.manager._register_child_node(node)
                     rollback.callback(self.manager._unregister_node_view, uid)
+                    self.manager._register_child_node(node)
+                    attachments[node] = node._prepare_tool_window(
+                        node.tool_window, rollback
+                    )
                     application = update.calculation.application
                     if application is None or application.is_source_view:
                         # The window already displays this input and its calibration.
@@ -1915,59 +1935,53 @@ class _ManagedOperations(QtCore.QObject):
                         previews.append((node, draw))
                 else:
                     added[uid] = None
-            with ExitStack() as notifications:
+            with ExitStack() as notifications, ExitStack() as review:
                 try:
-                    # Finalizing the workspace manifest can still fail. Finish it
-                    # while both the windows and graph can abandon this update.
-                    change: AbstractContextManager[None] = nullcontext()
+                    # Check the proposed graph while all the windows are reversible.
+                    check_trust = False
                     if previews or any(
                         item.revision.revision_id in self._pending_checkpoints
                         for item in updates
                     ):
-                        change = workspace.local_provenance_change()
-                        rollback.callback(
-                            workspace._set_workspace_code_trust,
-                            self.manager._workspace_state.code_trust,
+                        check_trust = review.enter_context(
+                            workspace.local_provenance_change(publish_trust=reviewed)
                         )
-                    with change:
-                        for update in updates:
-                            uid = update.entry_id
-                            placement = self._placements.get(uid)
-                            layout = placement.layout if placement else None
-                            if uid in added and update.calculation is None:
-                                rollback.callback(self._remove_uncommitted_window, uid)
-                            elif update.calculation is None:
-                                node = self.manager._node_for_target(uid)
-                                if node.is_imagetool:
-                                    if node.imagetool is None:
-                                        self.manager.get_imagetool(uid)
-                                    views.append(
-                                        blockers.enter_context(
-                                            node._stage_data_installation(
-                                                rollback,
-                                                keep_history=layout is not None,
-                                            )
+                    for update in updates:
+                        uid = update.entry_id
+                        placement = self._placements.get(uid)
+                        layout = placement.layout if placement else None
+                        if uid in added and update.calculation is None:
+                            rollback.callback(self._remove_uncommitted_window, uid)
+                        elif update.calculation is None:
+                            node = self.manager._node_for_target(uid)
+                            if node.is_imagetool:
+                                if node.imagetool is None:
+                                    self.manager.get_imagetool(uid)
+                                views.append(
+                                    blockers.enter_context(
+                                        node._stage_data_installation(
+                                            rollback,
+                                            keep_history=layout is not None,
                                         )
                                     )
-                                    if layout is not None:
-                                        # The graph has resolved all peers. Refreshing
-                                        # one window must not issue a second command.
-                                        blockers.enter_context(
-                                            node.slicer_area.link_sync_suppressed()
-                                        )
-                            with (
-                                batch_target(
-                                    placement.batch_label if placement else None
-                                ),
-                                layout if layout is not None else nullcontext(),
-                            ):
-                                self._install_row(
-                                    update,
-                                    placement,
-                                    track_revision,
-                                    revisions,
-                                    notifications,
                                 )
+                                if layout is not None:
+                                    # The graph has resolved all peers. Refreshing
+                                    # one window must not issue a second command.
+                                    blockers.enter_context(
+                                        node.slicer_area.link_sync_suppressed()
+                                    )
+                        with (
+                            batch_target(placement.batch_label if placement else None),
+                            layout if layout is not None else nullcontext(),
+                        ):
+                            self._install_row(
+                                update,
+                                placement,
+                                track_revision,
+                                revisions,
+                                notifications,
+                            )
                     for update in updates:
                         key = update.revision.revision_id
                         if (
@@ -1983,7 +1997,10 @@ class _ManagedOperations(QtCore.QObject):
                         )._sync_input_readers()
                     # Constructing a view can run Qt callbacks.
                     scripts = self._check_routines(updates)
-                    yield after_commit
+                    yield Installation(
+                        review=review.close if check_trust else None,
+                        after_commit=after_commit,
+                    )
                 except BaseException:
                     rollback.close()
                     for update in updates:

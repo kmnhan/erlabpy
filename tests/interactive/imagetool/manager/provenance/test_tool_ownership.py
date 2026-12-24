@@ -5721,7 +5721,10 @@ def test_cancel_from_fit_controls(manager_context, qtbot, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("reject", [False, True])
-def test_save_during_admission(qtbot, manager_context, monkeypatch, tmp_path, reject):
+@pytest.mark.parametrize("installed", [False, True])
+def test_save_during_admission(
+    qtbot, manager_context, monkeypatch, tmp_path, reject, installed
+):
     with manager_context() as manager:
         tool, scan = _output_tool(DerivativeTool, None, None)
         qtbot.addWidget(tool)
@@ -5732,26 +5735,24 @@ def test_save_during_admission(qtbot, manager_context, monkeypatch, tmp_path, re
         graph = manager._operations.graph
         path = tmp_path / "initial.itws"
         monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **kw: path)
-        finished, reads = [], []
+        finished, observed = [], []
         initial = (manager._node_for_target(idx).uid,)
-        original = graph.read_operand
+        owner, method = (
+            (manager._operations, "_check_routines")
+            if installed
+            else (graph, "read_operand")
+        )
+        original = getattr(owner, method)
 
-        def read(item, *args, **kwargs):
-            reads.append(
-                (
-                    item.name,
-                    graph.entry_ids,
-                    tuple(manager._node_for_target(idx)._childtool_indices),
-                )
-            )
-            if len(reads) == 1:
-                controller.save(native=False, on_finished=finished.append)
-                if reject:
-                    raise ValueError("rejected selection")
-            return original(item, *args, **kwargs)
+        def save(*args, **kwargs):
+            observed.append(graph.entry_ids)
+            controller.save(native=False, on_finished=finished.append)
+            if reject:
+                raise ValueError("rejected selection")
+            return original(*args, **kwargs)
 
         with monkeypatch.context() as scoped:
-            scoped.setattr(graph, "read_operand", read)
+            scoped.setattr(owner, method, save)
             if reject:
                 with pytest.raises(ValueError, match="rejected selection"):
                     add_source_childtool(manager, tool, idx, show=False)
@@ -5763,12 +5764,13 @@ def test_save_during_admission(qtbot, manager_context, monkeypatch, tmp_path, re
         qtbot.wait_until(lambda: bool(finished))
         _wait_for_workspace_cleanup(qtbot, controller)
         assert finished == [True]
-        assert reads == [("data", initial, ())]
+        assert observed == [initial]
         graph = _reopen(manager, path)
         children = manager._node_for_target(idx)._childtool_indices
-        if reject:
+        if reject or not installed:
             assert not children
-        elif children:
+            assert set(graph.entry_ids) <= set(initial)
+        else:
             assert tuple(children) == (uid,)
             assert graph.tool_application(uid) is not None
             xr.testing.assert_identical(_value(graph, uid), expected)
@@ -6066,9 +6068,14 @@ def test_fit_limit_does_not_hide_optimizer_failure(manager_context, qtbot, monke
         xr.testing.assert_identical(graph.tool_report(uid), report)
 
 
+@pytest.mark.parametrize("stage", ["inputs", "node", "window", "connected", "review"])
 def test_failed_editor_binding_does_not_admit_a_window(
-    manager_context, qtbot, monkeypatch
+    manager_context, qtbot, monkeypatch, stage
 ):
+    from qtpy import QtWidgets
+
+    from erlab.interactive._code_trust import untrusted_document_trust
+
     with manager_context() as manager:
         tool, scan = _output_tool(DerivativeTool, None, None)
         qtbot.addWidget(tool)
@@ -6079,43 +6086,138 @@ def test_failed_editor_binding_does_not_admit_a_window(
         graph = manager._operations.graph
         entries = graph.entry_ids
         revisions = graph.revision_ids
-        bind = tool._bind_calculation_inputs
+        if stage == "review":
+            manager._workspace_state.code_trust = untrusted_document_trust()
+        trust = manager._workspace_state.code_trust
+        owner, method = {
+            "inputs": (tool, "_bind_calculation_inputs"),
+            "node": (manager, "_register_child_node"),
+            "window": (manager, "_register_interaction_window"),
+            "connected": (manager._operations, "_check_routines"),
+            "review": (manager._workspace_controller, "_commit_provenance_change"),
+        }[stage]
+        bind = getattr(owner, method)
+        issuer = tool._code_trust_capability_issuer
+        shortcuts = tool.findChildren(QtWidgets.QShortcut)
         original = tool.tool_data
         attempts = []
 
-        def reject(inputs):
-            bind(inputs)
+        def reject(*args, **kwargs):
+            bind(*args, **kwargs)
             attempts.append(tool._calculation_node)
             if len(attempts) == 1:
-                raise ValueError("Rejected editor inputs")
+                raise ValueError("Rejected editor attachment")
 
         with monkeypatch.context() as patch:
-            patch.setattr(tool, "_bind_calculation_inputs", reject)
-            with pytest.raises(ValueError, match="Rejected editor inputs"):
+            patch.setattr(owner, method, reject)
+            with pytest.raises(ValueError, match="Rejected editor attachment"):
                 add_source_childtool(manager, tool, index, show=False)
         assert graph.entry_ids == entries
         assert graph.revision_ids == revisions
         assert not parent._childtool_indices
         assert tool._calculation_node is None
         assert attempts
-        assert all(owner is None for owner in attempts)
+        assert all(attempt is None for attempt in attempts)
+        assert tool._code_trust_capability_issuer is issuer
+        assert manager._workspace_state.code_trust == trust
+        assert tool.findChildren(QtWidgets.QShortcut) == shortcuts
         xr.testing.assert_identical(tool.tool_data, original)
-        visible = []
+        uid = add_source_childtool(manager, tool, index, show=False)
+        assert tuple(parent._childtool_indices) == (uid,)
+        xr.testing.assert_identical(_value(graph, uid), tool.result)
 
-        def observe():
-            owner = tool._calculation_node
-            visible.append(
+
+def test_editor_observers_use_committed_inputs_and_permissions(
+    manager_context, monkeypatch
+):
+    from erlab.interactive._code_trust import untrusted_document_trust
+
+    with manager_context() as manager, monkeypatch.context() as patch:
+        tool, scan = _output_tool(DerivativeTool, None, None)
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        parent = manager._node_for_target(index)
+        manager._workspace_state.code_trust = untrusted_document_trust()
+        graph = manager._operations.graph
+        input_entries = tool._input_code_trust_entries
+        reviews, actions, results, approvals = [], [], [], []
+
+        def approval_changed():
+            approvals.append(
                 (
-                    graph.current_revision(owner.uid),
-                    owner.uid in manager._workspace_state.dirty_added,
-                    tuple(parent._childtool_indices),
+                    tool._input_owner,
+                    tool._current_document_trust()
+                    == manager._workspace_state.code_trust,
                 )
             )
 
-        tool.sigDataChanged.connect(observe)
-        uid = add_source_childtool(manager, tool, index, show=False)
-        assert visible == [(graph.current_revision(uid), True, (uid,))]
-        xr.testing.assert_identical(_value(graph, uid), tool.result)
+        def review(inputs):
+            if len(graph.entry_ids) == 2:
+                reviews.append(tuple(inputs))
+            return input_entries(inputs)
+
+        def observe():
+            owner = tool._input_owner
+            return (
+                graph.current_revision(owner.uid) if owner else None,
+                tool._code_trust_capability_issuer is not None,
+                owner is not None and owner.uid in manager._workspace_state.dirty_added,
+                tuple(parent._childtool_indices),
+            )
+
+        patch.setattr(tool, "_input_code_trust_entries", review)
+        patch.setattr(tool, "_code_trust_changed", approval_changed)
+
+        def action_changed():
+            actions.append(observe())
+
+        def data_changed():
+            results.append(observe())
+
+        tool.reload_data_action.changed.connect(action_changed)
+        tool.sigDataChanged.connect(data_changed)
+        try:
+            uid = add_source_childtool(manager, tool, index, show=False)
+        finally:
+            tool.reload_data_action.changed.disconnect(action_changed)
+            tool.sigDataChanged.disconnect(data_changed)
+        expected = (graph.current_revision(uid), True, True, (uid,))
+        assert actions
+        assert all(state == expected for state in actions)
+        assert results == [expected]
+        node = manager._node_for_target(uid)
+        assert reviews
+        assert all(inputs == graph.tracked_inputs(uid) for inputs in reviews)
+        assert approvals == [(node, True)]
+
+
+def test_workspace_approval_observes_the_committed_edit(manager_context, monkeypatch):
+    from erlab.interactive._code_trust import untrusted_document_trust
+
+    with manager_context() as manager, monkeypatch.context() as patch:
+        tool, _, uid, _ = _derivative(manager)
+        graph = manager._operations.graph
+        before = graph.current_revision(uid)
+        manager._workspace_state.code_trust = untrusted_document_trust()
+        controller = manager._workspace_controller
+        review = controller._commit_provenance_change
+        reviewed, observed = [], []
+
+        def inspect(*args, **kwargs):
+            reviewed.append(graph.current_revision(uid))
+            return review(*args, **kwargs)
+
+        def approval_changed():
+            observed.append(graph.current_revision(uid))
+
+        patch.setattr(controller, "_commit_provenance_change", inspect)
+        patch.setattr(tool, "_code_trust_changed", approval_changed)
+        tool.tab_widget.setCurrentIndex(1)
+        current = graph.current_revision(uid)
+        assert current != before
+        assert reviewed == [current]
+        assert observed == [current]
 
 
 def test_accepted_filter_never_imports_plot_pixels(manager_context, tmp_path):

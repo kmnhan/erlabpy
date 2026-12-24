@@ -20,11 +20,7 @@ from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._document import detached_script_input
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import (
-    DisplayFilter,
-    HistoryInstallation,
-    notify_after_commit,
-)
+from erlab._provenance._graph import DisplayFilter, Installation, notify_after_commit
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -2326,7 +2322,7 @@ class _ProvenanceEditController:
         edits: Sequence[_ValidatedProvenanceEdit],
         approval: contextlib.ExitStack,
         publication: _ReplaySourceCapture,
-    ) -> typing.Iterator[HistoryInstallation]:
+    ) -> typing.Iterator[Installation]:
         """Keep every window reversible through workspace and extension review."""
         installed: dict[str, str] = {}
         checkpoints = []
@@ -2385,7 +2381,7 @@ class _ProvenanceEditController:
                 checkpoints.append(checkpoint)
                 bindings.append(bind)
                 installed[edit.node.uid] = edit.node.snapshot_token
-            yield HistoryInstallation(tuple(checkpoints), review, bind_peers, publish)
+            yield Installation(tuple(checkpoints), review, bind_peers, publish)
             rollback.pop_all()
 
     def _approved_recorded_revision_entries(

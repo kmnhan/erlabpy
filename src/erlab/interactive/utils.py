@@ -3522,7 +3522,7 @@ class _AcceptedCalculation:
 class _ToolInputTransaction:
     script_inputs: tuple[ScriptInput, ...]
     commit: Callable[[], None] | None = None
-    publication_context: Callable[[], contextlib.AbstractContextManager[None]] = (
+    publication_context: Callable[[], contextlib.AbstractContextManager[object]] = (
         contextlib.nullcontext
     )
     previous: _AcceptedCalculation | None = None
@@ -5366,11 +5366,14 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _set_managed_node(self, node: _ManagedWindowNode | None) -> None:
         """Use the attached workspace for all tool actions, including output edits."""
         self._node_ref = None if node is None else weakref.ref(node)
+
+    def _refresh_manager_actions(self) -> None:
+        """Expose actions after their workspace and approval policy are ready."""
         if not qt_is_valid(self):  # pragma: no cover
             # Deleted Qt wrappers are binding-dependent during manager teardown.
             return
         self._update_reload_action()
-        available = node is not None
+        available = self._managed_node is not None
         if qt_is_valid(self.reveal_in_manager_action):  # pragma: no branch
             self.reveal_in_manager_action.setVisible(available)
         if qt_is_valid(self._tool_window_menu):  # pragma: no branch
@@ -5667,7 +5670,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         refreshed_script_inputs: Sequence[ScriptInput] = (),
         *,
         on_commit: Callable[[], None] | None = None,
-        publication_context: Callable[[], contextlib.AbstractContextManager[None]] = (
+        publication_context: Callable[[], contextlib.AbstractContextManager[object]] = (
             contextlib.nullcontext
         ),
     ) -> bool:
@@ -7037,15 +7040,17 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
 
     def _current_code_trust_manifest(
-        self, *, script_inputs: Sequence[ScriptInput] | None = None
+        self, *, inputs: Sequence[ScriptInput | ToolInput] | None = None
     ) -> CodeTrustManifest | None:
-        """Return executable content for the current in-memory document."""
-        operands: Sequence[ScriptInput | ToolInput]
-        if script_inputs is None and (owner := self._input_owner) is not None:
-            operands = owner.graph.tracked_inputs(owner.uid)
-        else:
-            operands = self._script_inputs if script_inputs is None else script_inputs
-        input_entries = tuple(self._input_code_trust_entries(operands))
+        """Return executable content for the current or proposed inputs."""
+        if inputs is None:
+            owner = self._input_owner
+            inputs = (
+                self._script_inputs
+                if owner is None
+                else owner.graph.tracked_inputs(owner.uid)
+            )
+        input_entries = tuple(self._input_code_trust_entries(inputs))
         if self._CODE_TRUST_DOMAIN is None:
             if not input_entries:
                 return None
@@ -7114,7 +7119,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 if candidate == previous:
                     return
                 candidate_manifest = self._current_code_trust_manifest(
-                    script_inputs=candidate.script_inputs
+                    inputs=candidate.script_inputs
                 )
                 entries = (
                     () if candidate_manifest is None else candidate_manifest.entries
@@ -7145,7 +7150,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             yield
             return
         previous = self._current_code_trust_manifest()
-        candidate = self._current_code_trust_manifest(script_inputs=script_inputs)
+        candidate = self._current_code_trust_manifest(inputs=script_inputs)
         if candidate == previous:
             yield
             return

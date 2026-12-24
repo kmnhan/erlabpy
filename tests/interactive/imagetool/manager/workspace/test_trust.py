@@ -2825,29 +2825,20 @@ def test_workspace_trust_revocation_notifies_every_tool(
         calls.append("first")
         raise RuntimeError("failed callback")
 
-    with manager_context() as manager, monkeypatch.context() as patcher:
-        patcher.setattr(
-            manager._tool_graph,
-            "nodes",
-            {
-                "first": SimpleNamespace(
-                    uid="first",
-                    tool_window=SimpleNamespace(_code_trust_changed=failing_callback),
-                ),
-                "second": SimpleNamespace(
-                    uid="second",
-                    tool_window=SimpleNamespace(
-                        _code_trust_changed=lambda: calls.append("second")
-                    ),
-                ),
-            },
+    with manager_context() as manager:
+        scan = xr.DataArray(np.ones((3, 4)), dims=("x", "eV"))
+        index = manager.add_imagetool(ImageTool(scan, _in_manager=True), show=False)
+        first, second = _TrustProbeTool(scan), _TrustProbeTool(scan)
+        for tool in (first, second):
+            add_source_childtool(manager, tool, index, show=False)
+        monkeypatch.setattr(first, "_code_trust_changed", failing_callback)
+        monkeypatch.setattr(
+            second, "_code_trust_changed", lambda: calls.append("second")
         )
-
         manager._workspace_controller._set_workspace_code_trust(
             untrusted_document_trust()
         )
-
-    assert calls == ["first", "second"]
+        assert calls == ["first", "second"]
 
 
 def test_failed_workspace_load_restores_trust_notification(
@@ -3609,9 +3600,10 @@ def test_workspace_host_preserves_identical_saved_signature(
             qtbot.addWidget(tool)
             tool.set_document_trust(signed, notify=False)
 
-            manager._workspace_controller._configure_tool_code_trust(
+            attach = manager._workspace_controller._prepare_tool_code_trust(
                 tool, location_getter=lambda: "tools/0"
             )
+            attach()
 
             assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
     finally:

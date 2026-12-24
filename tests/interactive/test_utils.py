@@ -7716,7 +7716,8 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
                 self._tool_graph, operation_graph=lambda: self._operations.graph
             )
             self._workspace_controller = types.SimpleNamespace(
-                _configure_tool_code_trust=lambda _tool, **_kwargs: None,
+                _prepare_tool_code_trust=lambda _tool, **_kwargs: lambda: None,
+                _install_workspace_save_shortcut=lambda _tool, **_kwargs: None,
                 _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,
             )
             self._lineage_controller = types.SimpleNamespace(
@@ -8091,7 +8092,8 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
                 self._tool_graph, operation_graph=lambda: self._operations.graph
             )
             self._workspace_controller = types.SimpleNamespace(
-                _configure_tool_code_trust=lambda _tool, **_kwargs: None,
+                _prepare_tool_code_trust=lambda _tool, **_kwargs: lambda: None,
+                _install_workspace_save_shortcut=lambda _tool, **_kwargs: None,
                 _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,
             )
             self._figure_workflows = types.SimpleNamespace(

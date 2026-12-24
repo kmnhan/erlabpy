@@ -302,9 +302,12 @@ class _WorkspaceController:
 
     def _notify_code_trust_changed(self) -> None:
         for node in self._manager._tool_graph.nodes.values():
-            if node.tool_window is not None:
+            tool = node.tool_window
+            # A row can be reserved before its tool reads the workspace policy.
+            # Attaching the host delivers the first effective change.
+            if tool is not None and tool._code_trust_state_getter is not None:
                 try:
-                    node.tool_window._code_trust_changed()
+                    tool._code_trust_changed()
                 except Exception:
                     logger.exception(
                         "Could not update %s after the workspace trust changed",
@@ -551,8 +554,9 @@ class _WorkspaceController:
         | None = None,
         execution_entries: CodeTrustEntrySource = (),
         adopt_derived_entries: bool = False,
-    ) -> Iterator[None]:
-        """Publish owned provenance once, after the complete local action succeeds."""
+        publish_trust: Callable[[_DocumentTrust], None] | None = None,
+    ) -> Iterator[bool]:
+        """Yield whether this action must review the proposed graph before commit."""
         change = (
             edited_entries,
             execution_entries,
@@ -562,7 +566,7 @@ class _WorkspaceController:
         if self._local_provenance_changes is not None:
             start = len(self._local_provenance_changes)
             try:
-                yield
+                yield True
             except Exception:
                 del self._local_provenance_changes[start:]
                 raise
@@ -573,7 +577,7 @@ class _WorkspaceController:
             self._code_trust_manifest_binding_depth
             or self._manager._workspace_state.closing_document
         ):
-            yield
+            yield False
             return
         state = self._manager._workspace_state
         previous = state.code_trust
@@ -581,8 +585,10 @@ class _WorkspaceController:
             CodeTrustReason.LOCAL_LINEAGE,
             CodeTrustReason.TRUSTED_LOCATION,
         }:
-            yield
+            yield False
             return
+        if publish_trust is None:
+            publish_trust = self._set_workspace_code_trust
         previous_manifest = workspace_trust.current_workspace_code_trust_manifest(
             self._manager
         )
@@ -599,7 +605,7 @@ class _WorkspaceController:
         self._local_provenance_changes = []
         self._code_trust_manifest_binding_depth += 1
         try:
-            yield
+            yield True
             self._local_provenance_changes.append(change)
             if state.code_trust == previous:
                 authored: list[CodeTrustEntry] = []
@@ -624,14 +630,12 @@ class _WorkspaceController:
                     sources,
                     adopt_derived_entries=adopt_derived,
                 )
-                self._set_workspace_code_trust(committed)
+                publish_trust(committed)
             elif document_trust_needs_review(state.code_trust):
                 manifest = workspace_trust.current_workspace_code_trust_manifest(
                     self._manager
                 )
-                self._set_workspace_code_trust(
-                    bind_document_trust_manifest(state.code_trust, manifest)
-                )
+                publish_trust(bind_document_trust_manifest(state.code_trust, manifest))
         except Exception:
             # A failed action must not retain checkpoint copies that were never
             # published. Their immutable records can be collected when unreachable.
@@ -730,13 +734,13 @@ class _WorkspaceController:
             location_prefix=location_getter(),
         )
 
-    def _configure_tool_code_trust(
+    def _prepare_tool_code_trust(
         self,
         tool: ToolWindow,
         *,
         location_getter: Callable[[], str] | None = None,
-    ) -> None:
-        """Connect one materialized tool to the manager-owned trust decision."""
+    ) -> Callable[[], None]:
+        """Validate the incoming manifest before connecting a tool to the workspace."""
         incoming_trust = tool._document_trust
         current_trust = self._manager._workspace_state.code_trust
         if incoming_trust == current_trust:
@@ -749,21 +753,25 @@ class _WorkspaceController:
                     manifest,
                     location_prefix=location_getter(),
                 )
-        if incoming_trust is not None:
-            self._merge_workspace_code_trust(incoming_trust)
-        tool._set_code_trust_host(
-            self.issue_code_execution_capability,
-            local_edit_context=self.local_code_edit,
-            state_getter=lambda: self._manager._workspace_state.code_trust,
-            entry_locator=(
-                None
-                if location_getter is None
-                else functools.partial(
-                    self._locate_tool_code_trust_entries,
-                    location_getter=location_getter,
-                )
-            ),
-        )
+
+        def attach() -> None:
+            if incoming_trust is not None:
+                self._merge_workspace_code_trust(incoming_trust)
+            tool._set_code_trust_host(
+                self.issue_code_execution_capability,
+                local_edit_context=self.local_code_edit,
+                state_getter=lambda: self._manager._workspace_state.code_trust,
+                entry_locator=(
+                    None
+                    if location_getter is None
+                    else functools.partial(
+                        self._locate_tool_code_trust_entries,
+                        location_getter=location_getter,
+                    )
+                ),
+            )
+
+        return attach
 
     def _locate_imagetool_code_trust_entries(
         self,
@@ -2344,11 +2352,17 @@ class _WorkspaceController:
             node_uid_counter=self._manager._tool_graph.uid_counter
         )
 
-    def _install_workspace_save_shortcut(self, widget: QtWidgets.QWidget) -> None:
+    def _install_workspace_save_shortcut(
+        self, widget: QtWidgets.QWidget, *, rollback: contextlib.ExitStack | None = None
+    ) -> None:
         for shortcut in widget.findChildren(QtWidgets.QShortcut):
             if shortcut.objectName() == _WORKSPACE_SAVE_SHORTCUT_OBJECT_NAME:
                 return
         shortcut = QtWidgets.QShortcut(_shortcut_sequences.WORKSPACE_SAVE, widget)
+        if rollback is not None:
+            rollback.callback(shortcut.deleteLater)
+            rollback.callback(shortcut.setParent, None)
+            rollback.callback(shortcut.setEnabled, False)
         shortcut.setObjectName(_WORKSPACE_SAVE_SHORTCUT_OBJECT_NAME)
         shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(self._manager.save)

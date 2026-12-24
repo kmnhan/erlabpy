@@ -12,6 +12,7 @@ import xarray as xr
 
 from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Recipe
 from erlab._provenance._calculation import Calculation, CalculationResult
+from erlab._provenance._graph import Installation
 from erlab._provenance._records import ToolInput
 
 
@@ -239,7 +240,7 @@ def test_temporary_capture_lifetime_and_failed_publication():
         (update,) = updates
         assert len(update.earlier) == 1
         raise RuntimeError("installation failed")
-        yield
+        yield Installation()
 
     graph = ProvenanceGraph(install=reject)
     source = graph.add_source("scan", xr.DataArray(3))
@@ -3619,7 +3620,7 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
                 "result",
             }
             raise ValueError("failed install")
-        yield
+        yield Installation()
 
     graph = ProvenanceGraph(plan_checkpoint=plan_checkpoint, install=install)
     graph.add_source("scan", xr.DataArray(1))
@@ -6378,7 +6379,7 @@ def test_tool_result_and_changed_targets_publish_together():
 
     from contextlib import nullcontext
 
-    graph._install = lambda updates: nullcontext(observe)
+    graph._install = lambda updates: nullcontext(Installation(after_commit=observe))
     run()
     graph.finish_worker(request)
     graph._install = None
@@ -6587,7 +6588,7 @@ def test_adopting_file_view_publishes_only_the_final_value(file_graph, monkeypat
     @contextmanager
     def install(rows):
         updates.extend(rows)
-        yield
+        yield Installation()
 
     monkeypatch.setattr(graph, "_install", install)
     named = raw.rename("named")
@@ -6763,7 +6764,7 @@ def test_reload_destination_conflict_preserves_independent_publication(
         if active and when == "installing":
             assert {u.entry_id for u in updates} == {"fork"}
             graph.add_source("fork", xr.DataArray(19))
-        yield
+        yield Installation()
 
     graph = ProvenanceGraph(
         read_file=lambda source, call: xr.load_dataarray(source.path, **call.kwargs),
@@ -6942,7 +6943,7 @@ def test_failed_install_preserves_bindings_and_never_notifies():
 
     @contextmanager
     def install(updates):
-        yield
+        yield Installation()
         if reject:
             raise RuntimeError("installation failed")
 
@@ -7532,7 +7533,7 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     from contextlib import contextmanager
 
     from erlab._provenance import HistoryChange
-    from erlab._provenance._graph import CapturedCheckpoint, HistoryInstallation
+    from erlab._provenance._graph import CapturedCheckpoint
 
     stale = []
     inputs = {}
@@ -7573,9 +7574,7 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
             CapturedCheckpoint("first", "new", shared),
         )
         try:
-            yield HistoryInstallation(
-                peers, review, lambda: events.append("bind"), published
-            )
+            yield Installation(peers, review, lambda: events.append("bind"), published)
         except ValueError:
             assert "first" not in graph
             assert graph.current_revision("external") == original
@@ -7606,12 +7605,14 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     xr.testing.assert_identical(graph.data(operand), xr.DataArray(4))
 
 
-def test_history_review_rechecks_shared_files_before_commit(graph, tmp_path):
+@pytest.mark.parametrize("peer", [False, True], ids=["native", "peer"])
+def test_history_review_rechecks_shared_files_before_commit(
+    graph, tmp_path, monkeypatch, peer
+):
     from contextlib import nullcontext
 
     from erlab._provenance import HistoryChange
     from erlab._provenance._checkpoint import FileReads
-    from erlab._provenance._graph import HistoryInstallation
 
     path = tmp_path / "scan.dat"
     path.write_bytes(b"one")
@@ -7622,14 +7623,18 @@ def test_history_review_rechecks_shared_files_before_commit(graph, tmp_path):
     before = graph.workspace_version
     change = HistoryChange("native", original, "edit", Scale(4))
     published = []
-    review = HistoryInstallation(
+    review = Installation(
         (),
         lambda: path.write_bytes(b"changed"),
         lambda: published.append("bind"),
         lambda: published.append("published"),
     )
+    if not peer:
+        monkeypatch.setattr(graph, "_install", lambda updates: nullcontext(review))
     with pytest.raises(OSError, match=r"scan\.dat"):
-        graph.change_history([change], files=reads, install_peers=nullcontext(review))
+        graph.change_history(
+            [change], files=reads, install_peers=nullcontext(review) if peer else None
+        )
     assert graph.workspace_version == before
     assert graph.current_revision("native") == original
     assert not published
@@ -8277,7 +8282,7 @@ def test_nested_graph_edits_wait_for_all_observers():
                 graph.apply_tool("editor", RenameOperation(name="d"))
             seen.append((start, name()))
 
-        yield delivered
+        yield Installation(after_commit=delivered)
 
     graph = ProvenanceGraph(install=install)
     key = graph.add_source("scan", xr.DataArray([1.0]))

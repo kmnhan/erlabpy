@@ -5489,6 +5489,38 @@ compared with 0.58 ms for a direct call and 8.36 ms in a warm worker.
 The mean took 3.72 ms and clipping took 0.98 ms. Each median used
 nine calls after two warmups.
 
+#### Editor registration
+
+Check a failure after reserving the child in the Manager and a failure
+while attaching its window. An unsuccessful attachment must leave the
+editor standalone. It must have no graph entry, row, shortcut, signal
+connection or access to the workspace's approval decisions. Attach the
+same instance again and check the first notification and Save. Keep
+fallible registration work inside the reversible installation. Once
+the graph commits, a fault in a view must not skip dirty tracking or
+delivery to the other views.
+
+The first failing probes left a child ID after rollback or reported
+success without a connected window. A Reload action then exposed an
+accepted revision before its approval policy and dirty state. The first
+approval callback still read the standalone policy. Exercise those
+observers directly. Reserve cleanup before registration and share the
+signal list with teardown. After graph acceptance, set the input owner
+before checking the workspace manifest. Record dirty state for the
+whole selection before drawing. Deliver the first approval through the
+new host before exposing the controls.
+
+#### Workspace approval during publication
+
+An approval callback for a change to an existing editor still saw the
+previous graph revision. Use one installation contract for native results
+and history peers. Review the proposed entries together while the host can
+still roll back. Verify the source files again after review. Install the
+resulting approval decision and notify views only after graph acceptance.
+Test the revision visible during review and during delivery, rejection
+by a reviewer, a source changing during review and an observer failure.
+Skip review work for commands that have no reviewer.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
