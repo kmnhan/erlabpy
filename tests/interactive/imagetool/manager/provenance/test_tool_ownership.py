@@ -2420,6 +2420,9 @@ def test_custom_fit_never_changes_other_calculations(
         x = np.linspace(-1, 1, 31)
         scan = xr.DataArray(2 + x + 0.01 * x**2, coords={"x": x}, name="scan")
         tool = erlab.interactive.ftool(scan, model=lmfit.Model(line), execute=False)
+        # This model waits for a second interpreter to start and finish a call.
+        # Its explicit 10 s deadline also detects a serialized worker pool.
+        tool.timeout_spin.setValue(10)
         index = manager.add_imagetool(
             itool(scan, manager=False, execute=False), show=False
         )

@@ -2093,6 +2093,11 @@ def background(data: xr.DataArray, port: int = 0) -> xr.DataArray:
                     executor.submit(
                         owner.run, context, os.getpid, cancelled=lambda: True
                     ).result(timeout=5)
+                # The foreground command must finish before it can release
+                # the background job, even with identical recorded options.
+                foreground = executor.submit(
+                    _routine.run_stored_python, context.settings, os.getpid
+                ).result(timeout=10)
                 with xr.set_options(keep_attrs=not xr.get_options()["keep_attrs"]):
                     other = executor.submit(submit).result(timeout=10)
                 owner.release()
@@ -2103,6 +2108,7 @@ def background(data: xr.DataArray, port: int = 0) -> xr.DataArray:
         child = psutil.Process(result.attrs["pid"])
         other_child = psutil.Process(other.attrs["pid"])
         assert other_child.pid != child.pid
+        assert foreground != child.pid
         assert submit().attrs["pid"] == child.pid
         assert result.item() == 3
     finally:

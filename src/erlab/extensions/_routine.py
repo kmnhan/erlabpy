@@ -59,14 +59,14 @@ def _run_with_context(
 
 
 class RoutineProcesses:
-    """Keep two private interpreters so combined lazy results can alternate."""
+    """Reserve at most two interpreters for concurrent jobs and lazy results."""
 
     _capacity = 2
 
     def __init__(self) -> None:
         self._available = threading.Condition()
-        self._workers: dict[WorkerContext, SubprocessWorker] = {}
-        self._busy: set[WorkerContext] = set()
+        self._workers: dict[tuple[WorkerContext, int], SubprocessWorker] = {}
+        self._busy: set[tuple[WorkerContext, int]] = set()
         self._owners = 0
 
     def acquire(self) -> None:
@@ -104,30 +104,37 @@ class RoutineProcesses:
         function: Callable[..., _T],
         *args: typing.Any,
         cancelled: Callable[[], bool] | None = None,
+        independent: bool = False,
     ) -> _T:
-        # Reserve a context before serializing its arguments. An in-flight call
-        # must never lose its interpreter to another context or a Manager close.
+        # Blocks of a deferred routine share one interpreter. Independent
+        # jobs can use a second one even if their xarray settings match.
+        keys = tuple((context, n) for n in range(self._capacity if independent else 1))
         retired = None
         with self._available:
-            while context in self._busy or len(self._busy) == self._capacity:
+            while len(self._busy) == self._capacity or all(
+                k in self._busy for k in keys
+            ):
                 if cancelled is not None and cancelled():
                     raise CancelledError
                 self._available.wait(None if cancelled is None else 0.05)
-            worker = self._workers.pop(context, None)
+            # Prefer an idle interpreter with the requested options.
+            free = [k for k in keys if k not in self._busy]
+            key = next((k for k in free if k in self._workers), free[0])
+            worker = self._workers.pop(key, None)
             if worker is None:
                 if len(self._workers) == self._capacity:
-                    oldest = next(key for key in self._workers if key not in self._busy)
+                    oldest = next(k for k in self._workers if k not in self._busy)
                     retired = self._workers.pop(oldest)
                 worker = SubprocessWorker(context)
-            self._workers[context] = worker
-            self._busy.add(context)
+            self._workers[key] = worker
+            self._busy.add(key)
         try:
             if retired is not None:
                 retired.close()
             return worker.run(function, *args, cancelled=cancelled)
         finally:
             with self._available:
-                self._busy.remove(context)
+                self._busy.remove(key)
                 self._available.notify_all()
 
 
@@ -145,6 +152,7 @@ def _run_isolated(
     function: Callable[..., _T],
     *args: typing.Any,
     cancelled: Callable[[], bool] | None = None,
+    independent: bool = False,
 ) -> _T:
     # A nested call can reuse this interpreter while its imports still belong to
     # the same context. User code can change the directory or module search path.
@@ -153,7 +161,9 @@ def _run_isolated(
         and WorkerContext.capture(context.settings) == context
     ):
         return _run_with_context(context, function, *args)
-    return routine_processes.run(context, function, *args, cancelled=cancelled)
+    return routine_processes.run(
+        context, function, *args, cancelled=cancelled, independent=independent
+    )
 
 
 def _evaluate_python(function: Callable[..., _T], defer: bool, *args: typing.Any) -> _T:
@@ -196,7 +206,12 @@ def run_stored_python(
 ) -> _T:
     """Finish managed results in the worker. Standalone calls may stay lazy."""
     return _run_isolated(
-        WorkerContext.capture(settings), _evaluate_python, function, defer, *args
+        WorkerContext.capture(settings),
+        _evaluate_python,
+        function,
+        defer,
+        *args,
+        independent=not defer,
     )
 
 
@@ -217,6 +232,7 @@ def run_native(
         functools.partial(function, **kwargs),
         *args,
         cancelled=cancelled,
+        independent=True,
     )
 
 

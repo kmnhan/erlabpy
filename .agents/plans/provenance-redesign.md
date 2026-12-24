@@ -5240,7 +5240,9 @@ format. Make the following changes in place.
 3. Complete arbitrary Python work that supplies a managed result before
    accepting it. Keep the chunk layout, fail before publication and leave
    ordinary lazy array operations and public lazy calls alone. Check reads
-   after the original interpreter exits and reuse warm workers.
+   after the original interpreter exits and reuse warm workers. Let an
+   independent command use the second interpreter while a fit with the same
+   options runs. Keep deferred blocks of a public routine together.
 4. Submit the whole linked action, including Undo and Redo. Finish history
    and restore link synchronization before the next request starts.
    Preserve cursor positions, bin widths, filters and live input bindings.
