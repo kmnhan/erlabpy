@@ -1210,6 +1210,10 @@ def _select_batch_operation(
     raise AssertionError(f"{dialog_cls.__name__} was not rendered")
 
 
+def _fail_result_window(*args, **kwargs):
+    raise RuntimeError("window creation failed")
+
+
 class _BatchTransformStub:
     graph_output_name = "updated"
     operation_types = (AssignAttrsOperation,)
@@ -4295,12 +4299,8 @@ def test_batch_action_transform_error_paths(
         )
 
         with monkeypatch.context() as patch:
-            patch.setattr(erlab.interactive, "itool", lambda **kwargs: None)
-            reject(
-                _BatchTransformStub(),
-                "Could not create the transformed ImageTool",
-                "detach",
-            )
+            patch.setattr(manager._operations, "_result_window", _fail_result_window)
+            reject(_BatchTransformStub(), "window creation failed", "detach")
 
         def fail_install(*args, **kwargs):
             raise RuntimeError("replace failed")
@@ -11056,7 +11056,7 @@ def test_manager_interpolation_dialog_cancels_and_reports_creation_failure(
         assert tuple(manager._tool_graph.nodes) == original_uids
 
         failed = target_dialog()
-        monkeypatch.setattr(erlab.interactive, "itool", lambda **_kwargs: None)
+        monkeypatch.setattr(manager._operations, "_result_window", _fail_result_window)
         accept_dialog(failed.accept)
         assert failed.result() == QtWidgets.QDialog.DialogCode.Rejected
         assert tuple(manager._tool_graph.nodes) == original_uids
@@ -11639,7 +11639,7 @@ def test_manager_shift_dialog_reports_stale_and_failed_results(
             )
         )
         with monkeypatch.context() as patch:
-            patch.setattr(erlab.interactive, "itool", lambda **_kwargs: None)
+            patch.setattr(manager._operations, "_result_window", _fail_result_window)
             patch.setattr(
                 erlab.interactive.utils.MessageDialog,
                 "critical",

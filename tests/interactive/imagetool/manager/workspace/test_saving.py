@@ -651,6 +651,53 @@ def test_manager_workspace_restores_hidden_ktool_added_coordinates_and_angle_sca
         assert restored_again.data.kspace.beta_scale == pytest.approx(0.75)
 
 
+@pytest.mark.parametrize("placement", ["detach", "nest"])
+def test_save_from_first_inserted_row_reopens_all_results(
+    manager_context, qtbot, tmp_path, monkeypatch, placement
+):
+    from erlab.interactive.imagetool.manager._operation_graph import OperationTarget
+
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        path = tmp_path / "batch.itws"
+        monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **kw: path)
+        sources = [xr.DataArray(np.arange(12.0).reshape(3, 4) + i) for i in (0, 10)]
+        targets = []
+        for scan in sources:
+            index = manager.add_imagetool(
+                itool(scan, manager=False, execute=False), show=False
+            )
+            uid = manager._node_for_target(index).uid
+            targets.append(
+                OperationTarget(
+                    (ArithmeticOperation.from_scalar("*", 2),),
+                    {"data": Follow(uid)},
+                    uid if placement == "nest" else None,
+                )
+            )
+        finished = []
+        inserted = manager.tree_view.model().rowsInserted
+
+        def save_first(*args):
+            inserted.disconnect(save_first)
+            controller.save_as(native=False, on_finished=finished.append)
+
+        inserted.connect(save_first)
+        results = manager._operations.submit_many(
+            targets, placement=placement, output_name="doubled"
+        )
+        qtbot.wait_until(lambda: bool(finished))
+        assert finished == [True]
+        _wait_for_workspace_cleanup(qtbot, controller)
+        assert controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        graph = manager._operations.graph
+        for uid, scan in zip(results, sources, strict=True):
+            assert manager.get_imagetool(uid).isVisible()
+            xr.testing.assert_equal(graph.data(graph.current_revision(uid)), 2 * scan)
+
+
 def test_manager_workspace_layout_only_save_updates_root_manifest_only(
     qtbot,
     monkeypatch,

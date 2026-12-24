@@ -1870,14 +1870,13 @@ def test_manager_console_preserves_dimension_names(
         )
 
 
-def test_console_failed_open_keeps_graph_and_windows(console_source, monkeypatch):
+def test_console_failed_open_keeps_graph_and_windows(console_source):
     manager, tools, _scan = console_source
     result = tools[0] + 1
     graph = manager._operations.graph
     before = graph.entry_ids, graph.workspace_revision_ids, manager.ntools
-    monkeypatch.setattr(erlab.interactive, "itool", lambda *_args, **_kwargs: object())
-    with pytest.raises(TypeError, match="single ImageTool"):
-        tools.itool(result)
+    with pytest.raises(TypeError, match="invalid_option"):
+        tools.itool(result, invalid_option=True)
     assert (graph.entry_ids, graph.workspace_revision_ids, manager.ntools) == before
 
 
