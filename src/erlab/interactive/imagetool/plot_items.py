@@ -572,13 +572,12 @@ class ItoolPlotItem(pg.PlotItem):
             self._guideline_follow_cursor: bool = True
 
             for i, text in enumerate(["None", "C2", "C4", "C6"]):
-                qact = QtWidgets.QAction(text)
+                qact = QtWidgets.QAction(text, self._action_group)
                 qact.setObjectName(f"itoolGuideline{text}Action")
                 qact.setCheckable(True)
                 qact.toggled.connect(
                     lambda b, idx=i: self._set_guidelines(idx) if b else None
                 )
-                qact.setActionGroup(self._action_group)
                 self._guideline_actions.append(qact)
             self._guideline_actions[0].setChecked(True)
 

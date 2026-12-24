@@ -445,6 +445,8 @@ def test_removed_managed_windows_stay_rooted_until_qt_destroys_them(
                 )
             )
 
+        root.slicer_area.refresh_all()
+        image = weakref.ref(root.slicer_area.main_image.slicer_data_items[0].image)
         windows = [root, *children]
         window_refs = [weakref.ref(window) for window in windows]
         retirement_keys = [id(window) for window in windows]
@@ -471,8 +473,13 @@ def test_removed_managed_windows_stay_rooted_until_qt_destroys_them(
         dialog.setDefaultButton(QtWidgets.QMessageBox.StandardButton.Ok)
         accept_dialog(dialog.open)
 
-        qtbot.wait_until(lambda: not manager._retired_windows, timeout=5000)
-        gc.collect()
+        def retired_windows_released() -> bool:
+            if manager._retired_windows:
+                return False
+            gc.collect()
+            return image() is None
+
+        qtbot.wait_until(retired_windows_released, timeout=5000)
 
         def window_is_gone(
             window_ref: weakref.ReferenceType[QtWidgets.QWidget],

@@ -5072,6 +5072,19 @@ descriptor above 1,023. The worker now uses the platform's default
 selector. The regression test opens a socket with a high descriptor
 number and checks that the next calculation reuses the interpreter.
 
+On PySide6, the alignment actions kept closed plots and their signal
+arrays alive. I reproduced this on main, in section 67 and after the
+publication changes. Assigning an action to a group left its lifetime
+independent of the plot. The existing group now owns the actions. The
+Manager test checks that Qt releases a rendered image when it destroys
+a hidden window.
+
+Over 18 save, reopen, refresh and close cycles, the PySide6 process
+grew from 514 to 715 MiB before the fix. It grew from 506 to 516 MiB
+after the fix. Neither Qt binding held any of the four tracked arrays,
+background jobs or cached revisions after each close. Both processes
+used 37 file descriptors.
+
 #### Signed workspace saves
 
 I compared main (`1c6baf62e`), section 67 (`f0ade7e4f`) and section 68
