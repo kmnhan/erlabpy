@@ -8,7 +8,7 @@ import multiprocessing
 import os
 import pickle
 import secrets
-import select
+import selectors
 import socket
 import subprocess
 import sys
@@ -285,8 +285,10 @@ class SubprocessWorker:
                 if cancelled is not None:
                     # The caller owns the cancellation event. Do not serialize
                     # it or a callback to a running editor with the calculation.
-                    while not select.select([replies], [], [], 0.05)[0]:
-                        check_cancelled()
+                    with selectors.DefaultSelector() as ready:
+                        ready.register(replies, selectors.EVENT_READ)
+                        while not ready.select(0.05):
+                            check_cancelled()
                 ok, value = pickle.load(replies)
             except (EOFError, ConnectionError) as error:
                 self._close()

@@ -5066,6 +5066,12 @@ request with the same options, working directory and import path.
 Two contexts can stay warm. A third can evict the least recently used
 idle interpreter. An active calculation keeps its interpreter.
 
+A full PySide6 run also exposed an operating system limit in the
+cancellation check. On macOS, `select()` rejected a worker socket with a
+descriptor above 1,023. The worker now uses the platform's default
+selector. The regression test opens a socket with a high descriptor
+number and checks that the next calculation reuses the interpreter.
+
 #### Signed workspace saves
 
 I compared main (`1c6baf62e`), section 67 (`f0ade7e4f`) and section 68

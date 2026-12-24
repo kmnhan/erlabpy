@@ -1843,6 +1843,35 @@ def test_interleaved_settings_evict_only_the_idle_least_recent_worker(
     assert not psutil.pid_exists(third)
 
 
+def test_cancellable_worker_with_high_socket_number(recorded_worker_owner, monkeypatch):
+    import os
+    import socket
+
+    from erlab._provenance._settings import ExecutionSettings
+    from erlab.extensions._subprocess import WorkerContext
+
+    fcntl = pytest.importorskip("fcntl")
+    resource = pytest.importorskip("resource")
+    limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if limit != resource.RLIM_INFINITY and limit <= 1024:
+        pytest.skip("The process cannot open a descriptor above 1023")
+
+    accept = socket.socket.accept
+
+    def accept_high_socket(listener):
+        # Reproduce a busy Manager without opening a thousand files.
+        channel, address = accept(listener)
+        with channel:
+            fd = fcntl.fcntl(channel, fcntl.F_DUPFD, 1024)
+        return socket.socket(fileno=fd), address
+
+    monkeypatch.setattr(socket.socket, "accept", accept_high_socket)
+    context = WorkerContext.capture(ExecutionSettings.capture())
+    pid = recorded_worker_owner.run(context, os.getpid, cancelled=lambda: False)
+    assert pid != os.getpid()
+    assert recorded_worker_owner.run(context, os.getpid) == pid
+
+
 def test_worker_start_timeout_retires_child_and_allows_retry(tmp_path, monkeypatch):
     import os
 
