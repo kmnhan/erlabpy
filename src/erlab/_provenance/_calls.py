@@ -326,8 +326,12 @@ class Reduction:
     windows: Call
     reducer: str
 
-    def evaluate(self, inputs: Mapping[str, xr.DataArray]) -> xr.DataArray:
-        return getattr(self.windows.evaluate(inputs), self.reducer)()
+    def evaluate(
+        self, inputs: Mapping[str, xr.DataArray], *, keep_attrs: bool | None = None
+    ) -> xr.DataArray:
+        return getattr(self.windows.evaluate(inputs), self.reducer)(
+            keep_attrs=keep_attrs
+        )
 
     def expression(self, names: Mapping[str, str]) -> str:
         return f"{self.windows.expression(names)}.{self.reducer}()"

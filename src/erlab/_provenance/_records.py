@@ -332,13 +332,18 @@ def apply_operation(
     authorization: object | None = None,
 ) -> xr.DataArray:
     """Use one execution policy for an operation in a graph, editor or replay."""
-    from erlab._provenance._operations import ArithmeticOperation, UfuncOperation
+    from erlab._provenance._operations import (
+        ClipOperation,
+        CoarsenOperation,
+        ReductionOperation,
+    )
+    from erlab._provenance._operations._analysis import _ArrayOperator
 
     call, local = operation_call(operation, settings)
     if inputs:
         # Binary array operators read global options during alignment. Another
         # thread can change and restore them between the entry and exit checks.
-        if isinstance(call, ArithmeticOperation | UfuncOperation):
+        if isinstance(call, _ArrayOperator):
             return local.run_isolated(call.evaluate, {"data": data, **inputs})
         return local.run(
             call.apply_with_inputs, data, inputs, authorization=authorization
@@ -346,6 +351,36 @@ def apply_operation(
     if authorization is not None:
         trusted_apply = typing.cast("Callable[..., xr.DataArray]", call.apply)
         return local.run(trusted_apply, data, authorization=authorization)
+    if not isinstance(
+        call, _ArrayOperator | ClipOperation | CoarsenOperation | ReductionOperation
+    ):
+        return local.run(call.apply, data)
+
+    keep = local.keep_attrs
+    if isinstance(call, ClipOperation | ReductionOperation):
+        if call.keep_attrs is not None or keep is not None:
+            if call.keep_attrs is None:
+                call = call.model_copy(update={"keep_attrs": keep})
+            return local.run(call.apply, data)
+    elif isinstance(call, CoarsenOperation):
+        if keep is not None:
+            return local.run(
+                call.invocation().evaluate, {"data": data}, keep_attrs=keep
+            )
+    elif keep is True:
+        # A scalar or unary operator cannot change coordinates. Preserve the
+        # input metadata without copying or reading the signal.
+        result = local.run(call.apply, data)
+        result.attrs = data.attrs
+        for name, coord in data.coords.variables.items():
+            if coord.attrs:
+                result.coords[name].attrs = coord.attrs
+        return result
+
+    # Dropping attributes can affect coordinates, depending on the operator
+    # and xarray release. Let xarray decide when there is metadata to lose.
+    if data.attrs or any(coord.attrs for coord in data.coords.variables.values()):
+        return local.run_isolated(call.apply, data)
     return local.run(call.apply, data)
 
 

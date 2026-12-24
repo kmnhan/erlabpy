@@ -5466,6 +5466,29 @@ each operation, including any additional operands. Keep authorization
 and the schema v2 parent argument at the existing boundaries. Do not
 serialize an entire scan to handle an ordinary unary calculation.
 
+A temporary change to the attribute option can remove the units of a
+signal or a coordinate. Check the same case for a scalar operator, a
+NumPy function, clipping, averaging and coarsening. Compare the array
+with the direct call under the recorded settings. Respect an explicit
+argument to the call. Check that the source retains its units and that
+a lazy calculation does not read its inputs. Measure the cost on a
+16 MiB scan before choosing which calls require a worker.
+
+For clipping, reduction and coarsening, pass the effective option to
+xarray. For an elementwise operation that preserves attributes, keep
+the signal and coordinate attributes on the result. Let a worker
+resolve ambiguous defaults or coordinate handling when attributes
+can be dropped. Binary array operators still require isolated alignment.
+
+I compared 180 operations with direct calls, using eager and lazy
+arrays, three attribute settings and xarray 2024.10, 2025.11, 2026.7
+and 2026.12. All 4,320 results matched, including coordinate attributes.
+For 16 MiB of float64 values with a signal unit and the default settings
+in xarray 2026.7, the median time for scalar addition was 0.59 ms,
+compared with 0.58 ms for a direct call and 8.36 ms in a warm worker.
+The mean took 3.72 ms and clipping took 0.98 ms. Each median used
+nine calls after two warmups.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

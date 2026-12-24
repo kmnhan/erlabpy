@@ -816,6 +816,77 @@ def test_alignment_is_fixed_inside_a_recorded_call(graph, monkeypatch, ufunc):
         xr.testing.assert_identical(replay.compute(), expected)
 
 
+@pytest.mark.parametrize("keep", ["default", True, False])
+@pytest.mark.parametrize(
+    "method", ["__add__", "__array_ufunc__", "mean", "clip", "coarsen"]
+)
+def test_recorded_attributes_survive_a_temporary_option_change(
+    graph, monkeypatch, method, keep
+):
+    from erlab._provenance._operations import (
+        ArithmeticOperation,
+        ClipOperation,
+        CoarsenOperation,
+        ReductionOperation,
+        UfuncOperation,
+    )
+
+    operation = {
+        "__add__": ArithmeticOperation(symbol="+", scalar=1),
+        "__array_ufunc__": UfuncOperation(name="sin"),
+        "mean": ReductionOperation(method="mean", dim="x"),
+        "clip": ClipOperation(min=2),
+        "coarsen": CoarsenOperation(
+            dim={"eV": 2},
+            boundary="trim",
+            side="left",
+            coord_func="mean",
+            reducer="mean",
+        ),
+    }[method]
+    scan = xr.DataArray(
+        [[1.0, 2.0], [3.0, 4.0]],
+        dims=("x", "eV"),
+        coords={"eV": [0.0, 0.1]},
+        attrs={"units": "counts"},
+    )
+    scan["eV"].attrs["units"] = "eV"
+    source = graph.add_source("scan", scan.chunk(x=1))
+    target = xr.DataArray
+    if method == "coarsen":
+        target, method = type(scan.coarsen(eV=2)), "mean"
+    original = getattr(target, method)
+
+    def overlap(*args, **kwargs):
+        with xr.set_options(keep_attrs=keep is False):
+            return original(*args, **kwargs)
+
+    with xr.set_options(keep_attrs=keep):
+        expected = operation.apply(scan)
+        recipe = Recipe.bind(operation, Follow("scan"))
+        with monkeypatch.context() as changed:
+            changed.setattr(target, method, overlap)
+            result = graph.data(graph.derive("result", recipe))
+    assert result.chunks is not None
+    xr.testing.assert_identical(result.compute(), expected)
+    xr.testing.assert_identical(graph.data(source).compute(), scan)
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_explicit_attribute_argument_overrides_the_recorded_option(graph, keep):
+    from erlab._provenance._operations import ClipOperation, ReductionOperation
+
+    scan = xr.DataArray([1.0, 2.0], attrs={"units": "counts"})
+    graph.add_source("scan", scan)
+    with xr.set_options(keep_attrs=not keep):
+        for operation in (
+            ClipOperation(min=2, keep_attrs=keep),
+            ReductionOperation(method="mean", keep_attrs=keep),
+        ):
+            key = graph.derive(operation.op, Recipe.bind(operation, Follow("scan")))
+            xr.testing.assert_identical(graph.data(key), operation.apply(scan))
+
+
 def test_native_replay_with_other_settings_shares_lazy_input_reads(tmp_path):
     import dask.array as da
     from dask import compute, delayed

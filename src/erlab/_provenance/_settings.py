@@ -7,12 +7,16 @@ import typing
 from dataclasses import dataclass
 
 import xarray as xr
+from packaging.version import Version
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
 _P = typing.ParamSpec("_P")
 _T = typing.TypeVar("_T")
+
+# Before xarray 2025.11 the default varied by method.
+_PRESERVE_ATTRS_BY_DEFAULT = Version(xr.__version__) >= Version("2025.11")
 
 # Xarray adds options between releases. Record only options supported by the
 # installed version, and reject a replay that requires an unavailable option.
@@ -52,6 +56,14 @@ class ExecutionSettings:
 
     def as_dict(self) -> dict[str, bool | str]:
         return dict(self.options)
+
+    @property
+    def keep_attrs(self) -> bool | None:
+        """Return a common policy only if the recorded option determines it."""
+        keep = self.as_dict().get("keep_attrs")
+        if keep == "default" and _PRESERVE_ATTRS_BY_DEFAULT:
+            return True
+        return keep if isinstance(keep, bool) else None
 
     def wrap_code(self, statement: str) -> str:
         """Use the recorded settings while the notebook evaluates this step."""
