@@ -5717,6 +5717,36 @@ entries. The median Refresh time was about 0.56 ms in the local check.
 All 58 focused cases passed on both Qt bindings. The failure tests check
 the accepted values and settings again after a retry.
 
+#### Partial transfers between the graph and the worker
+
+A 256 MiB call failed on macOS after several successful writes.
+Limiting each write to 1 MiB did not prevent `ENOBUFS`. Retrying after
+a socket error also produced an invalid pickle in a repeat of this
+test. Only a successful short write tells us how many bytes to skip.
+
+1. Force a short write during a real request. Verify the exact result,
+   one execution and reuse of the same worker. Then let the socket
+   accept some data and raise an error without reporting the count.
+   Reject the partial request and start a new worker on the next call.
+2. Bound the macOS send buffer at both ends of the existing connection.
+   Let the blocking stream handle short writes. Do not retry failed
+   writes or restart a calculation.
+3. Test direct and queued calls on 256 MiB, evict the worker and verify
+   every value after Save and reopen. Measure small and large transfers
+   separately.
+
+The worker now limits the macOS send queue to 1 MiB. An injected error
+after 4,093 bytes reproduced the broken stream with retries enabled.
+The final test rejects that request and verifies a fresh connection.
+A successful short write preserves the whole result and the worker.
+
+On each Qt binding, four direct and four queued runs checked all
+33,554,432 values on reopen. Two warm round trip tests timed NumPy
+negation on contiguous arrays while other tests were running. Median
+times were 0.14 to 0.18 ms at 64 KiB and 9.6 to 10.5 ms at 16 MiB.
+The previous version took 0.15 to 0.17 ms and 8.6 to 9.8 ms respectively.
+The send limit trades some throughput for bounded memory in the socket.
+
 #### Cost of execution and saves
 
 Compare main at `1c6baf62e`, the PR before this work at `fa9717a4a` and

@@ -1843,29 +1843,73 @@ def test_interleaved_settings_evict_only_the_idle_least_recent_worker(
     assert not psutil.pid_exists(third)
 
 
-def test_large_worker_messages_fit_in_bounded_socket_writes(
-    recorded_worker_owner, monkeypatch
+@pytest.mark.parametrize("interrupted", [False, True], ids=["short-write", "error"])
+def test_worker_partial_transfer(
+    recorded_worker_owner, tmp_path, monkeypatch, interrupted
 ):
     import errno
+    import os
     import socket
 
     from erlab._provenance._settings import ExecutionSettings
     from erlab.extensions._subprocess import WorkerContext
 
+    context = WorkerContext.capture(ExecutionSettings.capture())
+    if sys.platform == "darwin":
+        # Start at the high water mark of a busy connection.
+        accept = socket.socket.accept
+
+        def large_buffer(listener):
+            channel, address = accept(listener)
+            channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+            return channel, address
+
+        monkeypatch.setattr(socket.socket, "accept", large_buffer)
+    pid = recorded_worker_owner.run(context, os.getpid)
     send = socket.socket.send
+    writes = []
 
     def limited(sock, buffer, *args):
-        if memoryview(buffer).nbytes > 1024 * 1024:
-            raise OSError(errno.ENOBUFS, "No buffer space available")
+        size = memoryview(buffer).nbytes
+        if size >= 8192:
+            writes.append(size)
+            if sys.platform == "darwin":
+                assert (
+                    sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) <= 1024 * 1024
+                )
+            if len(writes) == 1:
+                sent = send(sock, buffer[:4093], *args)
+                if interrupted:
+                    # The sender does not know how many bytes arrived.
+                    raise OSError(errno.ENOBUFS, "No buffer space available")
+                return sent
         return send(sock, buffer, *args)
 
-    # Use the real request and reply streams. A failed write cannot safely
-    # restart a partially sent command.
-    monkeypatch.setattr(socket.socket, "send", limited)
-    context = WorkerContext.capture(ExecutionSettings.capture())
+    calls = tmp_path / "calls"
+
+    def calculate(data):
+        with calls.open("a") as stream:
+            stream.write("called\n")
+        return -data
+
     source = np.arange(512 * 1024, dtype="f8").reshape(512, -1).T
-    result = recorded_worker_owner.run(context, np.negative, source)
-    np.testing.assert_array_equal(result, -source)
+    with monkeypatch.context() as patch:
+        patch.setattr(socket.socket, "send", limited)
+        if interrupted:
+            with pytest.raises(
+                OSError, check=lambda error: error.errno == errno.ENOBUFS
+            ):
+                recorded_worker_owner.run(context, calculate, source)
+            assert not calls.exists()
+            assert len(writes) == 1
+        else:
+            result = recorded_worker_owner.run(context, calculate, source)
+            np.testing.assert_array_equal(result, -source)
+            assert calls.read_text().splitlines() == ["called"]
+            assert len(writes) > 1
+    assert max(writes) <= 1024 * 1024
+    next_pid = recorded_worker_owner.run(context, os.getpid)
+    assert (next_pid != pid) is interrupted
 
 
 def test_cancellable_worker_with_high_socket_number(recorded_worker_owner, monkeypatch):

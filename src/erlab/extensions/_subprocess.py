@@ -93,6 +93,10 @@ def _authenticate(
     finally:
         timer.cancel()
     channel.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if sys.platform == "darwin":
+        # macOS can grow the send queue past the available socket buffers.
+        # Limit outstanding data at both ends, including successive writes.
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
 
 
 class _MessageWriter:
