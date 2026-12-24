@@ -916,7 +916,6 @@ def test_publication_does_not_retain_a_second_recipe(manager_context):
             thin,
             {"data": Follow(source.uid)},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="thinned",
         )
         key = operations.graph.current_revision(result)

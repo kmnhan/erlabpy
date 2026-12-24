@@ -986,7 +986,6 @@ class _ProvenanceEditController:
             bindings,
             placement="replace",
             destination=node.uid,
-            make_window=erlab.interactive.imagetool.ImageTool,
             output_name=spec.active_name or "derived",
             execution=step.execution if step.execution.options else None,
             input_names={"data": primary.name, **step.input_bindings},

@@ -6363,6 +6363,16 @@ def test_batch_rotate_failure_keeps_every_window(
 
     errors = Mock()
     changed = Mock()
+    manager.tree_view.model().rowsInserted.connect(changed)
+    manager.tree_view.model().rowsRemoved.connect(changed)
+    shown = []
+    show = erlab.interactive.imagetool.ImageTool.showEvent
+
+    def record_show(tool, event):
+        shown.append(tool)
+        show(tool, event)
+
+    monkeypatch.setattr(erlab.interactive.imagetool.ImageTool, "showEvent", record_show)
     manager._sigDataReplaced.connect(changed)
     for node in (first, last):
         node.slicer_area.sigDataEdited.connect(changed)
@@ -6380,6 +6390,7 @@ def test_batch_rotate_failure_keeps_every_window(
     if failure == "registration":
         (window,) = unregistered
         assert not window.isVisible()
+    assert not shown
     changed.assert_not_called()
     assert len(installed) == (2 if failure == "install" else 0)
     assert manager._tool_graph.nodes.keys() == original.keys()
@@ -7890,7 +7901,6 @@ def test_edit_submitted_operation_with_its_regular_dialog(
         QSelAggregationOperation(dims=("x",), func="mean"),
         {"data": Follow(source.uid, role="displayed")},
         placement="detach",
-        make_window=lambda data: itool(data, manager=False, execute=False),
         output_name="averaged",
     )
     result = manager._node_for_target(uid)
@@ -7907,7 +7917,6 @@ def test_edit_submitted_operation_with_its_regular_dialog(
         RenameOperation(name="copy"),
         {"data": Follow(result.uid, role="displayed")},
         placement="detach",
-        make_window=lambda data: itool(data, manager=False, execute=False),
         output_name="minimum",
     )
     consumer = manager._node_for_target(consumer_uid)

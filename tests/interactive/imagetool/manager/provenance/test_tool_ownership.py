@@ -1891,7 +1891,6 @@ def test_reverting_gold_shift_keeps_followers_current(calculation, tmp_path):
         {"data": Follow(corrected)},
         placement="nest",
         destination=corrected,
-        make_window=lambda data: itool(data, manager=False, execute=False),
         output_name="dependent",
     )
     manager._node_for_target(corrected)._set_source_auto_update(True)
@@ -2249,7 +2248,6 @@ def _renamed_child(manager, parent):
         {"data": Follow(parent)},
         placement="nest",
         destination=parent,
-        make_window=lambda data: itool(data, manager=False, execute=False),
         output_name="dependent",
     )
 
@@ -2467,7 +2465,6 @@ def test_custom_fit_never_changes_other_calculations(
                 {"data": Follow(inputs[0]), slot: Follow(inputs[1])},
                 placement="detach",
                 output_name="total",
-                make_window=lambda data: itool(data, manager=False, execute=False),
             )
         finally:
             (tmp_path / "release").touch()
@@ -2857,6 +2854,10 @@ def test_independent_reload_keeps_all_selected_results(
         manager.tree_view.clearSelection()
         for uid in (view, dependent) if worker_first else (dependent, view):
             select_child_tool(manager, uid)
+        insertions = []
+        manager.tree_view.model().rowsInserted.connect(
+            lambda *_: insertions.append(set(graph.entry_ids) - original.keys())
+        )
         manager.reload_selected()
         qtbot.wait_until(lambda: graph.pending_request(editor) is None)
         for uid, revision in original.items():
@@ -2866,6 +2867,8 @@ def test_independent_reload_keeps_all_selected_results(
             for uid in set(graph.entry_ids) - original.keys()
         }
         assert set(opened) == {"scan_denoised", "dependent"}
+        assert insertions == [set(opened.values())] * 2
+        assert all(manager.get_imagetool(uid).isVisible() for uid in opened.values())
         new = opened["scan_denoised"]
         assert not graph.followed_entries(new)
         manager.remove_imagetool(source)
@@ -3828,7 +3831,6 @@ def test_manual_failure_after_worker_reports_once(calculation, qtbot, monkeypatc
         {"data": Follow(first)},
         placement="nest",
         destination=first,
-        make_window=lambda data: itool(data, manager=False, execute=False),
         output_name="last",
     )
     for uid in (editor, *results, last):

@@ -535,11 +535,6 @@ class _ConcatDialog(QtWidgets.QDialog):
         manager._remove_imagetools(to_remove)
 
     def accept(self) -> None:
-        def make_window(data: xr.DataArray) -> erlab.interactive.imagetool.ImageTool:
-            return erlab.interactive.imagetool.ImageTool(
-                data, _in_manager=True, _defer_initial_update=False, auto_compute=False
-            )
-
         manager = self._manager()
         if manager is not None:  # pragma: no branch
             try:
@@ -561,7 +556,6 @@ class _ConcatDialog(QtWidgets.QDialog):
                         if replacement is None
                         else manager._node_for_target(replacement).uid
                     ),
-                    make_window=make_window,
                     output_name="derived",
                 )
             except Exception:

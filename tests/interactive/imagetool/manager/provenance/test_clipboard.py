@@ -1534,7 +1534,6 @@ def test_paste_reopened_history_into_another_manager(
             ThinOperation(mode="per_dim", factors={"z": 2}),
             {"data": Follow(source)},
             placement="detach",
-            make_window=window,
             output_name="thinned",
         )
         graph = sender._operations.graph
@@ -1543,7 +1542,6 @@ def test_paste_reopened_history_into_another_manager(
             {"data": Follow(result)},
             placement="replace",
             destination=result,
-            make_window=window,
             output_name="aggregated",
         )
         # The next Refresh will sum. History and both forms of Copy must
@@ -1582,7 +1580,6 @@ def test_paste_reopened_history_into_another_manager(
                 RenameOperation(name="target"),
                 {"data": Follow(source)},
                 placement="detach",
-                make_window=window,
                 output_name="renamed",
             )
         index = receiver._node_for_target(destination).index
@@ -1623,7 +1620,6 @@ def test_copy_reopened_selection_preserves_the_output_name(
             IselOperation(kwargs={"x": indices}),
             {"data": Follow(source)},
             placement="detach",
-            make_window=window,
             output_name="cropped",
         )
         _reopen_history(sender, result, tmp_path / "selection.itws")
@@ -1666,7 +1662,6 @@ def test_copy_reopened_coordinate_steps_without_the_final_reduction(
                 ),
             ),
             placement="detach",
-            make_window=window,
             output_name="coarsened",
         )
         node = _reopen_history(sender, result, tmp_path / "coords.itws")
@@ -1756,7 +1751,6 @@ def test_copy_reopened_transform_after_display_filter(
             ThinOperation(mode="per_dim", factors={"x": 2}),
             {"data": Follow(sender._node_for_target(index).uid)},
             placement="detach",
-            make_window=window,
             output_name="thinned",
         )
         area = sender.get_imagetool(result).slicer_area
@@ -1774,7 +1768,6 @@ def test_copy_reopened_transform_after_display_filter(
             {"data": Follow(result, role)},
             placement="replace",
             destination=result,
-            make_window=window,
             output_name="coarsened",
         )
         xr.testing.assert_identical(area.displayed_data, expected(scan))
@@ -1868,7 +1861,6 @@ def test_copy_reopened_kspace_group_without_following_thin(
             RenameOperation(name="target"),
             {"data": Follow(source)},
             placement="detach",
-            make_window=window,
             output_name="renamed",
         )
         pasted = _paste_copied_steps(
@@ -2436,7 +2428,6 @@ def test_copy_concat_of_selected_thin_inputs(manager_context):
                 ThinOperation(mode="per_dim", factors={"x": 2}),
                 {"data": Follow(manager._node_for_target(index).uid)},
                 placement="detach",
-                make_window=_history_window,
                 output_name="thinned",
             )
             uids.append(uid)
@@ -2449,7 +2440,6 @@ def test_copy_concat_of_selected_thin_inputs(manager_context):
                 "other_1": Follow(uids[0]),
             },
             placement="detach",
-            make_window=_history_window,
             output_name="derived",
         )
         select_tools(manager, [manager._node_for_target(result).index])
@@ -2496,7 +2486,6 @@ def test_copy_reopened_concat_preserves_repeated_inputs(
                 for slot, index in zip(slots, (2, 1, 0, 1), strict=True)
             },
             placement="detach",
-            make_window=_history_window,
             output_name="derived",
         )
         node = _reopen_history(manager, result, tmp_path / "concat.itws")
@@ -2574,7 +2563,6 @@ def test_copy_reopened_successive_shifts_keeps_both_corrections(
                 },
                 placement="replace",
                 destination=uid,
-                make_window=_history_window,
                 output_name="shifted",
             )
         _reopen_history(manager, uid, tmp_path / "shifts.itws")
@@ -2847,7 +2835,6 @@ def test_copied_interpolation_uses_file_backed_target_history_in_another_manager
                     "target": Follow(target.uid, "displayed"),
                 },
                 placement="detach",
-                make_window=lambda data: itool(data, manager=False, execute=False),
                 output_name="interpolated",
             )
             target = manager._node_for_target(uid)

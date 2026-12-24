@@ -57,7 +57,6 @@ if typing.TYPE_CHECKING:
     import qtawesome
     import xarray as xr
 
-    from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
 else:
     import lazy_loader as _lazy
@@ -1582,7 +1581,7 @@ class ItoolPlotItem(pg.PlotItem):
         use_parent_colormap: bool,
     ) -> None:
         area = self.slicer_area
-        options: dict[str, typing.Any] = {"execute": False}
+        options: dict[str, typing.Any] = {}
         if use_parent_colormap:
             options.update(_child_colormap_kwargs(area.colormap_properties))
             options["file_path"] = area._file_path
@@ -1591,19 +1590,6 @@ class ItoolPlotItem(pg.PlotItem):
         target = None if manager is None else manager.target_from_slicer_area(area)
         if manager is not None and target is not None:
             uid = manager._node_for_target(target).uid
-
-            def make_window(data: xr.DataArray) -> ImageTool:
-                tool = erlab.interactive.itool(
-                    data,
-                    manager=False,
-                    _in_manager=True,
-                    _defer_initial_update=False,
-                    auto_compute=False,
-                    **options,
-                )
-                if tool is None:
-                    raise RuntimeError("Could not open the selected data.")
-                return typing.cast("ImageTool", tool)
 
             # A whole image or 1D profile can have no indexers. The source view
             # still records which displayed revision the new window follows.
@@ -1615,7 +1601,7 @@ class ItoolPlotItem(pg.PlotItem):
                     then=tuple(step.operation for step in following),
                     placement="nest",
                     destination=uid,
-                    make_window=make_window,
+                    window_options=options,
                     output_name=output_name,
                 )
             except Exception as exc:
@@ -1632,7 +1618,7 @@ class ItoolPlotItem(pg.PlotItem):
                 area, "Cannot Open ImageTool", str(exc)
             )
             return
-        tool_window = erlab.interactive.itool(selected, **options)
+        tool_window = erlab.interactive.itool(selected, execute=False, **options)
         if isinstance(tool_window, erlab.interactive.imagetool.ImageTool):
             tool_window.set_provenance_spec(
                 compose_display_provenance(

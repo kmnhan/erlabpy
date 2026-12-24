@@ -1235,9 +1235,6 @@ class _BatchTransformStub:
     def preflight_data(self, data):
         pass
 
-    _make_transform_window = (
-        imagetool_dialogs.DataTransformDialog._make_transform_window
-    )
     _itool_kwargs = imagetool_dialogs.DataTransformDialog._itool_kwargs
 
 
@@ -4439,8 +4436,6 @@ def test_batch_dialog_accept_wrappers(
         qtbot.addWidget(single_dialog)
         assert single_dialog.batch_manager is None
         assert single_dialog.source_spec().kind == "public_data"
-        display = area.data
-        assert single_dialog._itool_kwargs(display)["data"] is display
 
         transform_dialog = imagetool_dialogs.RotationDialog(
             area,
@@ -12954,7 +12949,6 @@ def test_manager_graph_replace_and_refresh_arithmetic(
             {"data": Follow(second.uid, "displayed")},
             placement="nest",
             destination=second.uid,
-            make_window=window,
             output_name="twice",
         )
         b0 = graph.current_revision(second.uid)
@@ -12968,7 +12962,6 @@ def test_manager_graph_replace_and_refresh_arithmetic(
             },
             placement="replace",
             destination=second.uid,
-            make_window=window,
             output_name="total",
         )
         b1 = graph.current_revision(second.uid)
@@ -13091,7 +13084,6 @@ def test_manager_failed_graph_install_restores_prerequisites(
                     "target": Follow(grid_node.uid, "displayed"),
                 },
                 placement="detach",
-                make_window=window,
                 output_name="interpolated",
             )
 
@@ -13548,7 +13540,6 @@ def test_manager_repeated_graph_refresh_releases_superseded_payloads(
                 "target": Follow(target.uid, "displayed"),
             },
             placement="detach",
-            make_window=window,
             output_name="interpolated",
         )
         store = manager._provenance_revisions
@@ -13612,7 +13603,6 @@ def test_closed_follower_releases_inputs_as_each_window_changes(manager_context)
                 "target": Follow(target.uid, "displayed"),
             },
             placement="detach",
-            make_window=window,
             output_name="interpolated",
         )
         old_scan = ops.graph.current_revision(source.uid)

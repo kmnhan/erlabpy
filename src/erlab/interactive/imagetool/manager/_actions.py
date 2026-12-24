@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import functools
 import html
 import logging
 import pathlib
@@ -788,9 +787,9 @@ class _ActionsController:
                         spec.operations,
                         {"data": Follow(node.uid, "displayed")},
                         None if launch_mode == "detach" else node.uid,
-                        functools.partial(
-                            dialog._make_transform_window, slicer_area=area
-                        ),
+                        dialog._itool_kwargs(area)
+                        if launch_mode != "replace"
+                        else None,
                     )
                 )
                 areas.append(area)
@@ -1809,6 +1808,7 @@ class _ActionsController:
         source_snapshot_token: str | None = None,
         created_time: datetime.datetime | str | bytes | None = None,
         note: str | bytes | None = None,
+        _defer_view: bool = False,
     ) -> str:
         imported = (
             provenance_spec is None
@@ -1859,9 +1859,10 @@ class _ActionsController:
                 note=note,
             )
             self._manager._register_child_node(node)
-            self._manager.tree_view.childtool_added(node.uid, parent)
+            if _defer_view:
+                return node.uid
+            self._manager._insert_imagetool_row(node.uid)
             self._manager._mark_node_added(node.uid)
-            self._manager._update_actions()
             if show:
                 node.show()
             if activate and node.window is not None:

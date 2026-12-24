@@ -681,7 +681,6 @@ def test_reopened_filters_support_open_input_and_revert(
             {"data": Follow(first), "other_0": Follow(second)},
             placement="replace",
             destination=first,
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="combined",
         )
         assert not store.has_data(primary)
@@ -725,7 +724,6 @@ def test_reopened_filters_support_open_input_and_revert(
             {"data": Follow(first)},
             placement="replace",
             destination=first,
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="thinned",
         )
         assert not store.has_data(primary)
@@ -746,7 +744,6 @@ def test_legacy_history_keeps_filtered_input_after_graph_closes(
             QSelAggregationOperation(dims=("z",)),
             {"data": Follow(node.uid)},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="aggregated",
         )
         if not capture_before_reset:
@@ -858,7 +855,6 @@ def test_filtered_replacement_edit_and_paste_after_reopen(
             ThinOperation(mode="per_dim", factors={"z": 2}),
             {"data": Follow(source_uid, role="displayed")},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="thinned",
         )
         node = manager._node_for_target(uid)

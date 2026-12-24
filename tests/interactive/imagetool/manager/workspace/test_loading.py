@@ -5272,7 +5272,6 @@ def test_import_cannot_borrow_a_missing_checkpoint(manager_context, tmp_path):
             {"data": Follow(node.uid)},
             placement="replace",
             destination=node.uid,
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="thinned",
         )
         controller = manager._workspace_controller
@@ -5316,7 +5315,6 @@ def test_imported_replacement_history_follows_the_imported_scan(
             ThinOperation(mode="per_dim", factors={"z": 2}),
             {"data": Follow(source)},
             placement="detach",
-            make_window=window,
             output_name="thinned",
         )
         sender._operations.submit(
@@ -5324,7 +5322,6 @@ def test_imported_replacement_history_follows_the_imported_scan(
             {"data": Follow(result)},
             placement="replace",
             destination=result,
-            make_window=window,
             output_name="aggregated",
         )
         sender.get_imagetool(result).hide()
@@ -5376,7 +5373,6 @@ def exported_scan(qtbot, manager_context, tmp_path):
             ThinOperation(mode="per_dim", factors={"x": 2}),
             {"data": Follow(source, "source")},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="thinned",
         )
         sender.get_imagetool(result).hide()
@@ -5468,7 +5464,6 @@ def test_manager_continues_a_standalone_scan_after_reopen(
             TransposeOperation(dims=("y", "x")),
             {"data": Follow(manager._node_for_target(source).uid, "source")},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="transposed",
         )
         manager.remove_imagetool(source)
@@ -5571,7 +5566,6 @@ def test_hidden_result_exports_source_history_after_inputs_close(
                 operation,
                 {"data": Follow(source, "source")},
                 placement="detach",
-                make_window=window,
                 output_name=name,
             )
         result = manager.get_imagetool(source)
@@ -5660,7 +5654,6 @@ def test_transferred_transform_history_keeps_the_recorded_input(
             then=(coarsen,),
             placement="nest",
             destination=source.uid,
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="coarse_scan",
         )
         manager.get_imagetool(result).hide()

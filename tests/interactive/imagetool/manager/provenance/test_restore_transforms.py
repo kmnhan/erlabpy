@@ -1857,7 +1857,6 @@ def test_filtered_replacement_releases_only_unclaimed_display(
             {"data": Follow(node.uid, role="displayed")},
             placement="replace",
             destination=node.uid,
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="cropped",
         )
         assert graph.current_revision(node.uid) != filtered

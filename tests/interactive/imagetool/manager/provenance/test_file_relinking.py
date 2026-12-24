@@ -3525,7 +3525,6 @@ def test_manager_file_reload_restores_the_recorded_source_and_refreshes_its_view
 ):
     import numpy as np
 
-    from erlab.interactive.imagetool import itool
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
     counts = xr.DataArray(
@@ -3560,7 +3559,6 @@ def test_manager_file_reload_restores_the_recorded_source_and_refreshes_its_view
             RenameOperation(name="spectrum"),
             {"data": Follow(source.uid, "displayed")},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="renamed",
         )
         child = manager._node_for_target(output)

@@ -146,20 +146,15 @@ class OperationTarget:
     operations: Sequence[ToolProvenanceOperation]
     inputs: Mapping[str, Follow | Pin]
     destination: str | None
-    make_window: Callable[[xr.DataArray], ImageTool] | None = None
+    window_options: Mapping[str, typing.Any] | None = None
     executions: Sequence[ExecutionSettings] | None = None
     input_names: Mapping[str, str] | None = None
-
-    def create(self, update: EvaluatedEntry) -> ImageTool:
-        if self.make_window is None:
-            raise RuntimeError("A replacement needs the existing ImageTool.")
-        return self.make_window(protected_data(update.data))
 
 
 @dataclass(frozen=True)
 class _Placement:
     parent: str | None
-    make_window: Callable[[EvaluatedEntry], ImageTool] | None
+    window_options: Mapping[str, typing.Any] | None
     output_name: str | None
     batch_label: str | None = None
     input_names: Mapping[str, str] | None = None
@@ -1440,15 +1435,6 @@ class _ManagedOperations(QtCore.QObject):
         existing: str | None,
     ) -> str:
         """Follow the tool's accepted preview, including when the input is stale."""
-
-        def make_window(update: EvaluatedEntry) -> ImageTool:
-            tool = erlab.interactive.itool(
-                protected_data(update.data), manager=False, execute=False
-            )
-            if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
-                raise TypeError("Could not create the ImageTool output.")
-            return tool
-
         node = self.manager._node_for_target(parent)
         tool = node.tool_window
         if (
@@ -1478,7 +1464,7 @@ class _ManagedOperations(QtCore.QObject):
                 self._observe_source(self.manager._node_for_target(existing), rollback)
             self._placements[uid] = _Placement(
                 parent if existing is None else None,
-                make_window,
+                {} if existing is None else None,
                 tool._graph_output_name(output_id)
                 or self.output_name(parent, output_id=primary.output_id),
             )
@@ -1501,7 +1487,7 @@ class _ManagedOperations(QtCore.QObject):
         data: xr.DataArray,
         *,
         destination: str | None = None,
-        make_window: Callable[[xr.DataArray], ImageTool] | None = None,
+        window_options: Mapping[str, typing.Any] | None = None,
         output_name: str = "derived",
         input_names: Mapping[str, str] | None = None,
     ) -> None:
@@ -1519,9 +1505,7 @@ class _ManagedOperations(QtCore.QObject):
                     self._observe_source(node, rollback)
             self._placements[uid] = _Placement(
                 None,
-                (lambda update: make_window(protected_data(update.data)))
-                if make_window is not None
-                else None,
+                (window_options or {}) if destination is None else None,
                 output_name,
                 input_names=input_names,
             )
@@ -1585,7 +1569,7 @@ class _ManagedOperations(QtCore.QObject):
         then: Sequence[ToolProvenanceOperation] = (),
         placement: typing.Literal["nest", "detach", "replace"],
         destination: str | None = None,
-        make_window: Callable[[xr.DataArray], ImageTool],
+        window_options: Mapping[str, typing.Any] | None = None,
         output_name: str,
         execution: ExecutionSettings | None = None,
         input_names: Mapping[str, str] | None = None,
@@ -1597,7 +1581,7 @@ class _ManagedOperations(QtCore.QObject):
                     (operation, *then),
                     inputs,
                     destination,
-                    make_window,
+                    window_options,
                     executions=(execution,) * (1 + len(then))
                     if execution is not None
                     else None,
@@ -1690,7 +1674,7 @@ class _ManagedOperations(QtCore.QObject):
                 ).display_text
             placements[uid] = _Placement(
                 destination if placement == "nest" else None,
-                target.create,
+                None if placement == "replace" else target.window_options or {},
                 output_name,
                 label,
                 target.input_names,
@@ -1805,7 +1789,7 @@ class _ManagedOperations(QtCore.QObject):
 
         previews: list[_ManagedWindowNode] = []
         views: list[Callable[[], None]] = []
-        added: set[str] = set()
+        added: dict[str, None] = {}
 
         def after_commit() -> None:
             for key in published:
@@ -1818,6 +1802,16 @@ class _ManagedOperations(QtCore.QObject):
                     notify_after_commit(self.manager._mark_node_data_dirty, uid)
                 else:
                     notify_after_commit(self.manager._mark_node_state_dirty, uid)
+            if added:
+                # A row or show event can itself request a workspace save.
+                with workspace.defer_saves():
+                    for uid in added:
+                        notify_after_commit(self.manager._insert_imagetool_row, uid)
+                    for uid in added:
+                        # A previous observer can close another result.
+                        window = self.manager._tool_graph.nodes.get(uid)
+                        if window is not None:
+                            notify_after_commit(window.show)
             for publish in views:
                 notify_after_commit(publish)
             for node in previews:
@@ -1878,7 +1872,7 @@ class _ManagedOperations(QtCore.QObject):
                                 QtCore.QSignalBlocker(node.tool_window)
                             )
                 else:
-                    added.add(uid)
+                    added[uid] = None
             with ExitStack() as notifications:
                 try:
                     # Finalizing the workspace manifest can still fail. Finish it
@@ -1947,9 +1941,9 @@ class _ManagedOperations(QtCore.QObject):
             from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
 
             if isinstance(node, _ImageToolWrapper):
-                self.manager.remove_imagetool(node.index)
+                self.manager.remove_imagetool(node.index, update_view=False)
             else:
-                self.manager._remove_uid_target(uid)
+                self.manager._remove_uid_target(uid, update_view=False)
 
     def _install_file(
         self, node: _ManagedWindowNode, update: EvaluatedEntry, load: FileLoad
@@ -1985,9 +1979,7 @@ class _ManagedOperations(QtCore.QObject):
         uid = update.entry_id
         node = self.manager._tool_graph.nodes.get(uid)
         if update.forked_from is not None:
-            destination = _Placement(
-                None, self._reloaded_window, self.output_name(update.forked_from)
-            )
+            destination = _Placement(None, {}, self.output_name(update.forked_from))
         name = (
             destination.output_name
             if destination is not None and destination.output_name is not None
@@ -2055,20 +2047,20 @@ class _ManagedOperations(QtCore.QObject):
             elif update.revision.producer is None:
                 spec = self.revisions.copy_provenance(update.revision.revision_id)
             if node is None:
-                if destination is None or destination.make_window is None:
+                if destination is None or destination.window_options is None:
                     raise RuntimeError("The destination window is no longer available.")
-                tool = destination.make_window(update)
+                tool = self._result_window(update, destination.window_options)
                 try:
                     if destination.parent is None:
                         self.manager.add_imagetool(
-                            tool, uid=uid, activate=True, provenance_spec=spec
+                            tool, uid=uid, _defer_view=True, provenance_spec=spec
                         )
                     else:
                         self.manager.add_imagetool_child(
                             tool,
                             destination.parent,
                             uid=uid,
-                            activate=True,
+                            _defer_view=True,
                             provenance_spec=spec,
                         )
                 except Exception:
@@ -2219,18 +2211,28 @@ class _ManagedOperations(QtCore.QObject):
         return None
 
     @staticmethod
-    def _reloaded_window(update: EvaluatedEntry) -> ImageTool:
-        data = protected_data(update.data)
+    def _result_window(
+        update: EvaluatedEntry, options: Mapping[str, typing.Any]
+    ) -> ImageTool:
+        """Construct a hidden result. Only the accepted graph can show it."""
+        kwargs = {
+            "_in_manager": True,
+            "_defer_initial_update": False,
+            "auto_compute": False,
+            **options,
+        }
         load = update.revision.producer
-        if not isinstance(load, FileLoad):
-            return erlab.interactive.imagetool.ImageTool(data, auto_compute=False)
+        if isinstance(load, FileLoad):
+            kwargs.update(
+                file_path=pathlib.Path(load.source.path),
+                load_func=_file_loader(load.call),
+                _file_backing=update.revision.backing,
+            )
         tool = erlab.interactive.imagetool.ImageTool(
-            data,
-            auto_compute=False,
-            file_path=pathlib.Path(load.source.path),
-            load_func=_file_loader(load.call),
-            _file_backing=update.revision.backing,
+            protected_data(update.data), **kwargs
         )
+        if not isinstance(load, FileLoad):
+            return tool
         origin = tool.slicer_area._file_input
         if origin is not None:
             tool.slicer_area._file_input = replace(origin, call=load.call)

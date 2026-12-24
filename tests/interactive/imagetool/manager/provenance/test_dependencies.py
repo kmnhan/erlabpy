@@ -6507,7 +6507,6 @@ def test_manager_output_refresh_updates_stale_parent_source(
                 {"data": Follow(manager._node_for_target(0).uid)},
                 placement="replace",
                 destination=output_uid,
-                make_window=lambda data: itool(data, manager=False, execute=False),
                 output_name="transposed",
             )
             return "update"
@@ -8037,7 +8036,6 @@ def test_interpolation_edit_keeps_recorded_grid_snapshot_until_refresh(
             InterpolationFromInputOperation(),
             {"data": Follow(source.uid), "target": Follow(target.uid)},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="aligned",
         )
         recorded = (target.display_text, target.snapshot_token)
@@ -8809,7 +8807,6 @@ def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_deta
             {"data": Follow(child)},
             then=(IselOperation(kwargs={"y": slice(0, 2)}),),
             placement="detach",
-            make_window=window,
             output_name="cut",
         )
         graph = manager._operations.graph
@@ -9117,7 +9114,6 @@ def test_console_replacement_keeps_live_dependencies_of_its_previous_revision(
                         "target": Follow(grid.uid, "displayed"),
                     },
                     placement="detach",
-                    make_window=window,
                     output_name="interpolated",
                 )
             )
@@ -9157,7 +9153,6 @@ def test_nesting_does_not_capture_an_unrelated_parent(manager_context):
             {"data": Follow(source.uid)},
             placement="nest",
             destination=parent.uid,
-            make_window=window,
             output_name="tagged",
         )
         assert manager._child_node(result).parent_uid == parent.uid
@@ -9219,7 +9214,6 @@ def test_managed_submission_uses_shift_source_roles_and_explicit_destination(
             operands,
             placement=placement,
             destination=None if placement == "detach" else offset.uid,
-            make_window=window,
             output_name="shifted",
         )
         output = manager._node_for_target(uid)

@@ -1292,16 +1292,11 @@ class ToolsNamespace:
         if result is None:
             return None
 
-        def make_window(array: xr.DataArray) -> ImageTool:
-            tool = erlab.interactive.itool(
-                array, manager=False, execute=False, **kwargs
-            )
-            if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
-                raise TypeError("The result must open in a single ImageTool.")
-            return tool
-
+        # A single calculated array has no peer windows to link.
+        kwargs.pop("link", None)
+        kwargs.pop("link_colors", None)
         self._manager._operations.publish_calculation(
-            result._calculation, result.data, make_window=make_window
+            result._calculation, result.data, window_options=kwargs
         )
         return None
 

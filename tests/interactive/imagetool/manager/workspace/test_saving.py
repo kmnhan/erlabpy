@@ -780,7 +780,6 @@ def test_workspace_preserves_scan_values_with_netcdf_attributes(
             ThinOperation(mode="per_dim", factors={"y": 2}),
             {"data": Follow(manager._node_for_target(index).uid)},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="thinned",
         )
         workspace = manager._workspace_controller
@@ -887,7 +886,6 @@ def test_retained_display_keeps_the_calculation_without_its_source_checkpoint(
             thin,
             {"data": Follow(source.uid, "source")},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="thinned",
         )
         manager.get_imagetool(result).slicer_area._accept_display_filter(normalize)
@@ -951,7 +949,6 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
             {"data": Follow(uid)},
             placement="replace",
             destination=uid,
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="aggregated",
         )
         tool.hide()
@@ -1047,7 +1044,6 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
             {"data": Follow(source.uid, "source")},
             then=(mean,),
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="profile",
         )
         graph = manager._operations.graph
@@ -1135,7 +1131,6 @@ def test_reused_window_reads_its_recorded_history(tmp_path, manager_context) -> 
             ThinOperation(mode="per_dim", factors={"x": 2}),
             {"data": Follow(manager._node_for_target(0).uid)},
             placement="detach",
-            make_window=lambda data: itool(data, manager=False, execute=False),
             output_name="thinned",
         )
         manager.get_imagetool(result).hide()
@@ -1204,7 +1199,6 @@ def test_workspace_shared_interpolation_history_keeps_direct_revision_edges(
                         "target": Follow(uids[-1], "displayed"),
                     },
                     placement="detach",
-                    make_window=lambda data: itool(data, manager=False, execute=False),
                     output_name="interpolated",
                 )
             )
@@ -7870,7 +7864,6 @@ def _thin_in_place(manager, node):
         {"data": Follow(node.uid)},
         placement="replace",
         destination=node.uid,
-        make_window=lambda data: itool(data, manager=False, execute=False),
         output_name="thinned",
     )
     return manager._operations.graph.current_revision(node.uid)
@@ -10440,7 +10433,6 @@ def test_memory_checkpoint_replays_float32_mean_after_reopen(
                 QSelAggregationOperation(dims=("z",)),
                 {"data": Follow(source, "displayed")},
                 placement="detach",
-                make_window=lambda data: itool(data, manager=False, execute=False),
                 output_name="averaged",
             )
             expected = manager._node_for_target(uid).data_for_role("source")

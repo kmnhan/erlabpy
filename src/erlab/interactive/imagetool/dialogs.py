@@ -933,13 +933,9 @@ class DataTransformDialog(_DataManipulationDialog):
 
     def _itool_kwargs(
         self,
-        processed,
         slicer_area: ImageSlicerArea | None = None,
     ) -> dict[str, typing.Any]:
-        itool_kw: dict[str, typing.Any] = {
-            "data": processed,
-            "execute": False,
-        }
+        itool_kw: dict[str, typing.Any] = {}
 
         if slicer_area is None:
             slicer_area = self.slicer_area
@@ -986,23 +982,6 @@ class DataTransformDialog(_DataManipulationDialog):
             return self.operation_types[0].history_output_name
         return self._graph_output_name
 
-    def _make_transform_window(
-        self,
-        result: xr.DataArray,
-        *,
-        slicer_area: ImageSlicerArea | None = None,
-    ) -> erlab.interactive.imagetool.ImageTool:
-        tool = erlab.interactive.itool(
-            manager=False,
-            _in_manager=True,
-            _defer_initial_update=False,
-            auto_compute=False,
-            **self._itool_kwargs(result, slicer_area),
-        )
-        if tool is None:
-            raise RuntimeError("Could not create the transformed ImageTool.")
-        return typing.cast("erlab.interactive.imagetool.ImageTool", tool)
-
     def _submit_transform(
         self,
         manager: ImageToolManager,
@@ -1018,7 +997,9 @@ class DataTransformDialog(_DataManipulationDialog):
             then=following,
             placement=self.launch_mode,
             destination=None if self.launch_mode == "detach" else data.entry_id,
-            make_window=self._make_transform_window,
+            window_options=self._itool_kwargs()
+            if self.launch_mode != "replace"
+            else None,
             output_name=output_name,
         )
 
@@ -1123,7 +1104,7 @@ class DataTransformDialog(_DataManipulationDialog):
                 ):
                     manager._node_for_target(target).revision_id_for_role("source")
             else:
-                itool_kw = self._itool_kwargs(processed)
+                itool_kw = {"data": processed, "execute": False, **self._itool_kwargs()}
                 if self.launch_mode == "nest":
                     manager, target = self._manager_target_for_nest()
                     tool = typing.cast(

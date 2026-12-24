@@ -3138,6 +3138,7 @@ class ImageToolManager(_ImageToolManagerBase):
         source_snapshot_token: str | None = None,
         created_time: datetime.datetime | str | bytes | None = None,
         note: str | bytes | None = None,
+        _defer_view: bool = False,
     ) -> str:
         self._ensure_accepting_windows()
         return self._actions_controller.add_imagetool_child(
@@ -3157,6 +3158,7 @@ class ImageToolManager(_ImageToolManagerBase):
             source_snapshot_token=source_snapshot_token,
             created_time=created_time,
             note=note,
+            _defer_view=_defer_view,
         )
 
     def index_from_slicer_area(self, slicer_area: ImageSlicerArea) -> int | None:
@@ -3239,6 +3241,7 @@ class ImageToolManager(_ImageToolManagerBase):
         created_time: datetime.datetime | str | bytes | None = None,
         note: str | bytes | None = None,
         _on_commit: Callable[[], None] | None = None,
+        _defer_view: bool = False,
     ) -> int:
         """Add a new ImageTool window to the manager and show it.
 
@@ -3303,19 +3306,27 @@ class ImageToolManager(_ImageToolManagerBase):
             _on_commit()
         self._register_root_wrapper(wrapper)
         wrapper.update_title()
-
-        self._sigReloadLinkers.emit()
+        if _defer_view:
+            return index
 
         if activate:
             erlab.interactive.utils.activate_window(tool, show=show)
         elif show:
             tool.show()
 
-        # Add to view after initialization
-        self.tree_view.imagetool_added(index)
+        self._insert_imagetool_row(wrapper.uid)
         self._mark_node_added(wrapper.uid)
-
         return index
+
+    def _insert_imagetool_row(self, uid: str) -> None:
+        """Expose a registered root or child when the entire result is ready."""
+        node = self._tool_graph.nodes[uid]
+        if isinstance(node, _ImageToolWrapper):
+            self._sigReloadLinkers.emit()
+            self.tree_view.imagetool_added(node.index)
+        elif node.parent_uid is not None:
+            self.tree_view.childtool_added(uid, node.parent_uid)
+            self._update_actions()
 
     @QtCore.Slot()
     def garbage_collect(self) -> None:
