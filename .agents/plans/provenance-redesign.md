@@ -5908,9 +5908,11 @@ at `62fe0ed66` and 30.33 s in section 71. Closing the extension controller
 after the next call released the worker in 0.32 s and 0.31 s, respectively.
 
 Sparse Refresh visited five entries and evaluated four at both 1,000
-and 10,000 entries. Six instrumented visibility saves per workspace
-published only the display changes at 64, 384 and 1,536 inputs. They
-made no graph captures, trust scans or data reads.
+and 10,000 entries. After migration, we timed 128 visibility saves per
+workspace in two runs in opposite order. At 64, 384 and 1,536 inputs,
+the medians were 3.55, 4.07 and 3.56 ms. At `62fe0ed66` they were 3.65,
+4.10 and 4.19 ms. Six additional saves per run published only the display
+changes. They made no graph captures, trust scans or data reads.
 
 Across 594 cases, the recorded call, Refresh and copied Python each
 matched the direct calculation. The inputs included counts, signed
