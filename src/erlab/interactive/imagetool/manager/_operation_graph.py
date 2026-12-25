@@ -86,6 +86,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument, RecordedHistory
     from erlab._provenance._graph import DisplayFilter, FilterPreview, ToolRequest
@@ -160,6 +161,7 @@ class OperationTarget:
     window_options: Mapping[str, typing.Any] | None = None
     input_names: Mapping[str, str] | None = None
     layout: AbstractContextManager[None] | None = None
+    reviewed_entries: tuple[CodeTrustEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,7 @@ class _Placement:
     input_names: Mapping[str, str] | None = None
     layout: AbstractContextManager[None] | None = None
     editor: _ManagedWindowNode | None = None
+    reviewed_entries: tuple[CodeTrustEntry, ...] = ()
 
 
 @contextmanager
@@ -211,11 +214,7 @@ class _ManagedOperations(QtCore.QObject):
             schedule_update=self._schedule_update,
             schedule_tool=self._schedule_tool,
             update_failed=self._update_failed,
-            authorize=lambda entries: (
-                self.manager._workspace_controller.issue_code_execution_capability(
-                    entries, focus_on_block=True
-                )
-            ),
+            authorize=self._authorize,
             routine_source=lambda name, digest, routine_id: (
                 self.manager._extensions.execution.routine_source(
                     name, digest, routine_id
@@ -234,6 +233,28 @@ class _ManagedOperations(QtCore.QObject):
         self._pending_checkpoints: dict[
             str, Callable[[ExitStack, str, ExitStack], ToolProvenanceSpec | None]
         ] = {}
+
+    def _reviewed_entries(self) -> tuple[CodeTrustEntry, ...]:
+        return tuple(
+            entry
+            for placement in self._placements.values()
+            for entry in placement.reviewed_entries
+        )
+
+    def _authorize(self, entries: tuple[CodeTrustEntry, ...]) -> object | None:
+        if reviewed := self._reviewed_entries():
+            from erlab.interactive._code_trust import issue_local_edit_capability
+
+            # The newly reviewed fit is not part of the workspace until commit.
+            _, capability = issue_local_edit_capability(
+                self.manager._workspace_state.code_trust,
+                entries,
+                edited_entries=reviewed,
+            )
+            return capability
+        return self.manager._workspace_controller.issue_code_execution_capability(
+            entries, focus_on_block=True
+        )
 
     def _source_state_changed(self, uid: str) -> None:
         # A released workspace can still have children with a parent binding
@@ -1534,6 +1555,7 @@ class _ManagedOperations(QtCore.QObject):
         window_options: Mapping[str, typing.Any] | None = None,
         output_name: str,
         input_names: Mapping[str, str] | None = None,
+        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
     ) -> str:
         """Resolve the explicitly selected entries and publish one calculation."""
         (uid,) = self.submit_many(
@@ -1544,6 +1566,7 @@ class _ManagedOperations(QtCore.QObject):
                     destination,
                     window_options,
                     input_names=input_names,
+                    reviewed_entries=reviewed_entries,
                 )
             ],
             placement=placement,
@@ -1632,6 +1655,7 @@ class _ManagedOperations(QtCore.QObject):
                 label,
                 target.input_names,
                 target.layout,
+                reviewed_entries=target.reviewed_entries,
             )
 
         try:
@@ -1943,12 +1967,22 @@ class _ManagedOperations(QtCore.QObject):
                 try:
                     # Check the proposed graph while all the windows are reversible.
                     check_trust = False
-                    if previews or any(
-                        item.revision.revision_id in self._pending_checkpoints
-                        for item in updates
+                    edits = self._reviewed_entries()
+                    if (
+                        edits
+                        or previews
+                        or any(
+                            item.revision.revision_id in self._pending_checkpoints
+                            for item in updates
+                        )
                     ):
                         check_trust = review.enter_context(
-                            workspace.local_provenance_change(publish_trust=reviewed)
+                            workspace.local_provenance_change(
+                                edited_entries=edits,
+                                execution_entries=edits,
+                                adopt_derived_entries=bool(edits),
+                                publish_trust=reviewed,
+                            )
                         )
                     for update in updates:
                         uid = update.entry_id

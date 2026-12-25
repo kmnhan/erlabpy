@@ -1893,7 +1893,9 @@ def _review_external_code(
     return capability
 
 
-def _load_fit_file(parent: QtWidgets.QWidget, path: pathlib.Path) -> xr.Dataset | None:
+def _load_fit_file(
+    parent: QtWidgets.QWidget, path: pathlib.Path
+) -> tuple[xr.Dataset, bytes | None] | None:
     from erlab._provenance._fit_code_trust import lmfit_result_code_entry
     from erlab.analysis.fit import _serialization as fit_serialization
 
@@ -1908,7 +1910,7 @@ def _load_fit_file(parent: QtWidgets.QWidget, path: pathlib.Path) -> xr.Dataset 
         saved = xr.open_dataset(io.BytesIO(payload), engine="h5netcdf")
     with saved:
         if not any(str(name).endswith("modelfit_results") for name in saved.data_vars):
-            return saved.load()
+            return saved.load(), None
 
     entry = lmfit_result_code_entry(
         payload, feature="erlab.provenance.lmfit-result", location="fit-result"
@@ -1923,7 +1925,11 @@ def _load_fit_file(parent: QtWidgets.QWidget, path: pathlib.Path) -> xr.Dataset 
         )
         if not execution_capability_allows(capability, (entry,)):
             return None
-    return fit_serialization.deserialize_dataset(np.frombuffer(payload, dtype=np.uint8))
+    result = fit_serialization.deserialize_dataset(
+        np.frombuffer(payload, dtype=np.uint8)
+    )
+    # Serializing a Python function again can change its executable identity.
+    return result, payload if entry is not None else None
 
 
 def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None:
@@ -1945,6 +1951,14 @@ def load_fit_ui(*, parent: QtWidgets.QWidget | None = None) -> xr.Dataset | None
         file cannot be loaded.
 
     """
+    selected = _select_fit_file(parent=parent)
+    return None if selected is None else selected[0]
+
+
+def _select_fit_file(
+    *, parent: QtWidgets.QWidget | None
+) -> tuple[xr.Dataset, bytes | None] | None:
+    """Return the fit and the exact bytes approved for a custom model."""
     dialog = QtWidgets.QFileDialog(parent)
     dialog.setAcceptMode(QtWidgets.QFileDialog.AcceptMode.AcceptOpen)
     dialog.setFileMode(QtWidgets.QFileDialog.FileMode.ExistingFile)

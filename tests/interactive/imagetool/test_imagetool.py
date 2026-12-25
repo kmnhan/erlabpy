@@ -14837,14 +14837,15 @@ def test_edge_correction_uses_reviewed_custom_fit_once(qtbot, monkeypatch) -> No
     qtbot.addWidget(window)
     dialog = EdgeCorrectionDialog(window.slicer_area)
     qtbot.addWidget(dialog)
-    monkeypatch.setattr(erlab.interactive.utils, "load_fit_ui", lambda **_: fit)
+    monkeypatch.setattr(
+        erlab.interactive.utils, "_select_fit_file", lambda **_: (fit, None)
+    )
     assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
     monkeypatch.setattr(
         fit_serialization,
         "deserialize_dataset",
         lambda *_: pytest.fail("Decoded the fit twice"),
     )
-    assert dialog.graph_output_name is None
     dialog.shift_coord_check.setChecked(False)
     operation = dialog.source_transform_operation()
     assert operation.serialized_result

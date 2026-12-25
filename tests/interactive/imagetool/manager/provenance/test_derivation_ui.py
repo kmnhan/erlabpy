@@ -4400,6 +4400,15 @@ def _assert_transform_copy(manager, result, name, expected, monkeypatch):
     return namespace[name]
 
 
+def _reopen_transform(manager, uid, path):
+    controller = manager._workspace_controller
+    controller.saving._save_workspace_document(path)
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    return manager._node_for_target(uid)
+
+
 @pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
 @pytest.mark.parametrize("shift", [True, False])
 def test_edge_correction_uses_fitted_polynomial(
@@ -4426,10 +4435,14 @@ def test_edge_correction_uses_fitted_polynomial(
         qtbot.addWidget(dialog)
         with pytest.raises(RuntimeError, match="not been loaded"):
             dialog.source_transform_operation()
-        monkeypatch.setattr(erlab.interactive.utils, "load_fit_ui", lambda **_: None)
+        monkeypatch.setattr(
+            erlab.interactive.utils, "_select_fit_file", lambda **_: None
+        )
         assert dialog._validate() == QtWidgets.QDialog.DialogCode.Rejected
         monkeypatch.setattr(
-            erlab.interactive.utils, "load_fit_ui", lambda **_: gold_fit_res
+            erlab.interactive.utils,
+            "_select_fit_file",
+            lambda **_: (gold_fit_res, None),
         )
         assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
         dialog.shift_coord_check.setChecked(shift)
@@ -4467,14 +4480,8 @@ def test_edge_correction_uses_fitted_polynomial(
         manager._flush_idle_work(force=True)
         assert graph.is_stale(uid)
         _assert_transform_copy(manager, result, "corrected", expected, monkeypatch)
-        workspace = tmp_path / "edge.itws"
-        controller = manager._workspace_controller
-        controller.saving._save_workspace_document(workspace)
-        assert controller.loading._load_workspace_file(
-            workspace, replace=True, associate=True, mark_dirty=False, select=False
-        )
+        result = _reopen_transform(manager, uid, tmp_path / "edge.itws")
         graph = manager._operations.graph
-        result = manager._child_node(uid)
         assert graph.is_stale(uid)
         _assert_transform_copy(manager, result, "corrected", expected, monkeypatch)
         graph.refresh(uid)
@@ -4484,6 +4491,174 @@ def test_edge_correction_uses_fitted_polynomial(
         )
         xr.testing.assert_identical(result.slicer_area.displayed_data, refreshed)
         _assert_transform_copy(manager, result, "corrected", refreshed, monkeypatch)
+
+
+@pytest.fixture
+def custom_edge_file(tmp_path, monkeypatch):
+    import lmfit
+    import xarray_lmfit
+
+    alpha = np.linspace(-1, 1, 9)
+    positions = xr.DataArray(0.03 * alpha, coords={"alpha": alpha})
+    fit = positions.xlm.modelfit(
+        "alpha", model=lmfit.models.ExpressionModel("slope * x"), params={"slope": 0.02}
+    )
+    path = tmp_path / "edge.h5"
+    xarray_lmfit.save_fit(fit, path, engine="h5netcdf")
+    monkeypatch.setattr(QtWidgets.QFileDialog, "exec", lambda _: True)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda _: [str(path)])
+    review = Mock(return_value=True)
+    monkeypatch.setattr(erlab.interactive.utils, "confirm_code_trust", review)
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        Mock(side_effect=AssertionError("Unexpected edge correction error")),
+    )
+    scan = xr.DataArray(
+        np.arange(189.0).reshape(9, 21),
+        coords={"alpha": alpha, "eV": np.linspace(-0.1, 0.1, 21)},
+        name="scan",
+    )
+    return scan, fit, review, path.read_bytes()
+
+
+@pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
+def test_custom_edge_correction_keeps_the_recorded_input(
+    qtbot, manager_context, custom_edge_file, placement, tmp_path, monkeypatch
+):
+    from concurrent.futures import CancelledError
+
+    from erlab._provenance._trust import _opaque_fit_dataset_payload
+    from erlab.interactive._code_trust import untrusted_document_trust
+
+    scan, fit, review, reviewed = custom_edge_file
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        if placement == "nest":
+            source = _reopen_transform(manager, source.uid, tmp_path / "scan.itws")
+        manager._operations.observe(source)
+        graph = manager._operations.graph
+        original = graph.current_revision(source.uid)
+        dialog = EdgeCorrectionDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
+        dialog.shift_coord_check.setChecked(False)
+        dialog.launch_mode_combo.setCurrentIndex(
+            dialog.launch_mode_combo.findData(placement)
+        )
+        dialog.accept()
+        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        review.assert_called_once()
+        if placement == "nest":
+            result = manager._child_node(source._childtool_indices[0])
+        elif placement == "detach":
+            result = manager._node_for_target(1)
+        else:
+            result = source
+        uid = result.uid
+        assert graph.has_recipe(uid)
+        applied = graph.revision(graph.source_revision(uid)).producer
+        assert isinstance(applied.operation, CorrectWithEdgeOperation)
+        assert _opaque_fit_dataset_payload(applied.operation) == reviewed
+        assert applied.inputs == (("data", original),)
+        expected = erlab.analysis.gold.correct_with_edge(scan, fit, shift_coords=False)
+        xr.testing.assert_allclose(result.current_public_data(), expected)
+        result = _reopen_transform(manager, uid, tmp_path / "corrected.itws")
+        graph = manager._operations.graph
+        assert graph.has_recipe(uid)
+        xr.testing.assert_allclose(result.current_public_data(), expected)
+        if placement == "nest":
+            updated = (scan * 2).assign_coords(alpha=scan.alpha / 2)
+            manager._node_for_target(0).slicer_area.replace_source_data(updated)
+            manager._flush_idle_work(force=True)
+            assert graph.is_stale(uid)
+            # Approval of the original import cannot override a later decision.
+            previous = graph.current_revision(uid)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    manager._workspace_state, "code_trust", untrusted_document_trust()
+                )
+                with pytest.raises(CancelledError):
+                    graph.refresh(uid)
+            assert graph.current_revision(uid) == previous
+            xr.testing.assert_allclose(result.current_public_data(), expected)
+            graph.refresh(uid)
+            xr.testing.assert_allclose(
+                result.current_public_data(),
+                erlab.analysis.gold.correct_with_edge(updated, fit, shift_coords=False),
+            )
+
+
+@pytest.mark.parametrize("failure", ["approval", "install", "review"])
+def test_rejected_edge_correction_preserves_derived_window(
+    qtbot, manager_context, custom_edge_file, failure, tmp_path, monkeypatch
+):
+    from erlab._provenance import Follow
+    from erlab._provenance._operations import ArithmeticOperation
+
+    scan, _, review, _ = custom_edge_file
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        uid = manager._operations.submit(
+            ArithmeticOperation(symbol="+", scalar=1.0),
+            {"data": Follow(source.uid)},
+            placement="nest",
+            destination=source.uid,
+            output_name="derived",
+        )
+        child = _reopen_transform(manager, uid, tmp_path / "derived.itws")
+        trust = manager._workspace_state.code_trust
+        graph = manager._operations.graph
+        original = graph.entry(uid)
+        history = child.displayed_provenance_spec
+        dialog = EdgeCorrectionDialog(child.slicer_area)
+        qtbot.addWidget(dialog)
+        if failure == "approval":
+            review.return_value = False
+            assert dialog._validate() == QtWidgets.QDialog.DialogCode.Rejected
+        else:
+            assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
+            dialog.launch_mode_combo.setCurrentIndex(
+                dialog.launch_mode_combo.findData("replace")
+            )
+            owner, method = (
+                (child.slicer_area, "replace_source_data")
+                if failure == "install"
+                else (manager._workspace_controller, "_commit_provenance_change")
+            )
+            apply = getattr(owner, method)
+            attempts = []
+
+            def reject_once(*args, **kwargs):
+                apply(*args, **kwargs)
+                attempts.append(child.current_public_data())
+                if len(attempts) == 1:
+                    raise RuntimeError("Rejected correction")
+
+            error = Mock()
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, method, reject_once)
+                patch.setattr(erlab.interactive.utils.MessageDialog, "critical", error)
+                dialog.accept()
+            error.assert_called_once()
+            assert attempts
+            assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+        review.assert_called_once()
+        assert manager._workspace_state.code_trust == trust
+        assert graph.entry(uid) == original
+        assert child.displayed_provenance_spec == history
+        xr.testing.assert_identical(child.current_public_data(), scan + 1)
+        child = _reopen_transform(manager, uid, tmp_path / "rejected.itws")
+        graph = manager._operations.graph
+        assert graph.current_revision(uid) == original.revision_id
+        updated = scan * 2
+        manager._node_for_target(0).slicer_area.replace_source_data(updated)
+        manager._flush_idle_work(force=True)
+        assert graph.is_stale(uid)
+        graph.refresh(uid)
+        xr.testing.assert_identical(child.current_public_data(), updated + 1)
 
 
 def test_derivative_preview_uses_recorded_input(manager_context, monkeypatch, tmp_path):

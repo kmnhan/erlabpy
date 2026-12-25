@@ -451,9 +451,7 @@ class FitRowsOperation(ToolProvenanceOperation):
         from erlab._provenance._trust import provenance_operation_code_trust_entries
         from erlab.analysis.fit import _serialization as serialization
 
-        entries = provenance_operation_code_trust_entries(
-            self, location_prefix="operation"
-        )
+        entries = provenance_operation_code_trust_entries(self)
         if not execution_capability_allows(authorization, entries):
             raise PermissionError("The recorded fit requires approval")
         data = inputs["data"]

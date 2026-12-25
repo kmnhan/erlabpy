@@ -228,9 +228,7 @@ class _FitOperation(CallOperation):
         from erlab._code_trust import execution_capability_allows
         from erlab._provenance._trust import provenance_operation_code_trust_entries
 
-        entries = provenance_operation_code_trust_entries(
-            self, location_prefix="operation"
-        )
+        entries = provenance_operation_code_trust_entries(self)
         if not execution_capability_allows(authorization, entries):
             raise PermissionError(message)
 

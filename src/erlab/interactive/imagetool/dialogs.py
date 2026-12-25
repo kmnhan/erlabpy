@@ -78,7 +78,6 @@ from erlab._provenance._operations import (
     ThinOperation,
     UniformInterpolationOperation,
 )
-from erlab._provenance._trust import provenance_operation_requires_code_trust
 from erlab.interactive.imagetool import _kspace_ui
 from erlab.interactive.imagetool._dialog_widgets import (
     CoordinateEditorWidget,
@@ -121,6 +120,7 @@ __all__ = [
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, Sequence
 
+    from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._graph import DisplayFilter
     from erlab.interactive.imagetool.manager import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
@@ -770,16 +770,6 @@ class DataTransformDialog(_DataManipulationDialog):
     def source_spec(self) -> ToolProvenanceSpec:
         return self.source_spec_for_data(self.data)
 
-    def _detached_provenance_spec(
-        self,
-        parent_provenance: ToolProvenanceSpec | None,
-        source_spec: ToolProvenanceSpec,
-    ) -> ToolProvenanceSpec:
-        return self._compose_transform_provenance(
-            parent_provenance,
-            source_spec,
-        )
-
     @staticmethod
     def _compose_transform_provenance(
         base_spec: ToolProvenanceSpec | None,
@@ -800,50 +790,6 @@ class DataTransformDialog(_DataManipulationDialog):
         if composed is None:
             raise RuntimeError("Could not compose ImageTool transform provenance.")
         return composed
-
-    def _compose_replace_source_spec(
-        self,
-        existing_spec: ToolProvenanceSpec,
-    ) -> ToolProvenanceSpec:
-        return self._compose_transform_provenance(
-            existing_spec,
-            self.source_spec(),
-        )
-
-    def _rewrite_target_provenance(
-        self,
-        target: int | str,
-        fallback_spec: ToolProvenanceSpec | None,
-    ) -> bool:
-        manager, _ = self._manager_target()
-        if manager is None:
-            return False
-        node = manager._node_for_target(target)
-        source_spec = node.displayed_source_spec
-        if source_spec is not None:
-            node.set_source_binding(
-                self._compose_replace_source_spec(source_spec),
-                auto_update=node.source_auto_update,
-                state=node.source_state,
-            )
-            return True
-        displayed_provenance = node.displayed_provenance_spec
-        replay_source_data = node.resolved_replay_source_data()
-        if displayed_provenance is not None:
-            node.set_detached_provenance(
-                node.normalize_detached_transform_provenance(
-                    self._compose_replace_source_spec(displayed_provenance)
-                ),
-                replay_source_data=replay_source_data,
-            )
-            return True
-        if fallback_spec is not None:
-            node.set_detached_provenance(
-                node.normalize_detached_transform_provenance(fallback_spec),
-                replay_source_data=replay_source_data,
-            )
-            return True
-        return False
 
     def _set_current_tool_provenance(
         self,
@@ -962,25 +908,19 @@ class DataTransformDialog(_DataManipulationDialog):
             return None, None
         return manager, manager.target_from_slicer_area(self.slicer_area)
 
-    def _manager_target_for_nest(
-        self,
-    ) -> tuple[erlab.interactive.imagetool.manager.ImageToolManager, int | str]:
-        manager, target = self._manager_target()
-        if manager is None or target is None:
-            raise RuntimeError(
-                "Open Child Window is only available for manager-backed ImageTools"
-            )
-        return manager, target
-
     # A dialog that combines steps can name the whole result, e.g. Crop.
     _graph_output_name: typing.ClassVar[str | None] = None
+    _reviewed_entries: tuple[CodeTrustEntry, ...] = ()
 
     @property
-    def graph_output_name(self) -> str | None:
+    def graph_output_name(self) -> str:
         """Name the result selected for this submission."""
-        if self._graph_output_name is None and len(self.operation_types) == 1:
-            return self.operation_types[0].history_output_name
-        return self._graph_output_name
+        name = self._graph_output_name
+        if name is None and len(self.operation_types) == 1:
+            name = self.operation_types[0].history_output_name
+        if not name:
+            raise ValueError("The transform has no result name.")
+        return name
 
     def _submit_transform(
         self,
@@ -1001,6 +941,7 @@ class DataTransformDialog(_DataManipulationDialog):
             if self.launch_mode != "replace"
             else None,
             output_name=output_name,
+            reviewed_entries=self._reviewed_entries,
         )
 
     @QtCore.Slot()
@@ -1026,141 +967,18 @@ class DataTransformDialog(_DataManipulationDialog):
             input_data = self.data
             self.preflight_data(input_data)
             manager, target = self._manager_target()
-            source_spec = None
             if manager is not None and target is not None:
                 node = manager._node_for_target(target)
-                replacing = self.launch_mode == "replace"
-                output_name = self.graph_output_name
-                if output_name is not None:
-                    self._submit_transform(
-                        manager,
-                        *self.source_spec_for_data(input_data).operations,
-                        data=Follow(node.uid, "displayed"),
-                        output_name=output_name,
-                    )
-                    if replacing:
-                        self.slicer_area.sigDataEdited.emit()
-                    super().accept()
-                    return
-
-                if replacing and manager._operations.graph.has_recipe(node.uid):
-                    source_spec = self.source_spec_for_data(input_data)
-                    operations = source_spec.operations
-                    if (
-                        source_spec.kind == "public_data"
-                        and operations
-                        and all(
-                            op.live_applicable
-                            and not op.input_slots()
-                            and not provenance_operation_requires_code_trust(op)
-                            for op in operations
-                        )
-                    ):
-                        manager._operations.append_operations(
-                            node.uid, operations, input_role="displayed"
-                        )
-                        self.slicer_area.sigDataEdited.emit()
-                        super().accept()
-                        return
-
-            processed = self.process_data(input_data)
-            if self.graph_output_name is None:
-                processed = processed.rename(input_data.name)
-            if source_spec is None:
-                source_spec = self.source_spec()
-            parent_provenance = self.slicer_area.displayed_provenance_spec()
-            if manager is not None and target is not None:
-                with contextlib.suppress(Exception):
-                    parent_provenance = manager._node_for_target(
-                        target
-                    ).displayed_provenance_spec
-            nested_provenance_spec = compose_full_provenance(
-                parent_provenance,
-                source_spec,
-            )
-            detached_provenance_spec = self._detached_provenance_spec(
-                parent_provenance,
-                source_spec,
-            )
-
-            if self.launch_mode == "replace":
-                if (
-                    manager is not None
-                    and target is not None
-                    and manager._is_imagetool_target(target)
-                ):
-                    manager._node_for_target(target).revision_id_for_role("source")
-                    self._rewrite_target_provenance(
-                        target,
-                        detached_provenance_spec,
-                    )
-                else:
-                    self._set_current_tool_provenance(detached_provenance_spec)
-                self.slicer_area.replace_source_data(processed, emit_edited=True)
-                if (
-                    manager is not None
-                    and target is not None
-                    and manager._is_imagetool_target(target)
-                ):
-                    manager._node_for_target(target).revision_id_for_role("source")
+                self._submit_transform(
+                    manager,
+                    *self.source_spec_for_data(input_data).operations,
+                    data=Follow(node.uid, "displayed"),
+                    output_name=self.graph_output_name,
+                )
+                if self.launch_mode == "replace":
+                    self.slicer_area.sigDataEdited.emit()
             else:
-                itool_kw = {"data": processed, "execute": False, **self._itool_kwargs()}
-                if self.launch_mode == "nest":
-                    manager, target = self._manager_target_for_nest()
-                    tool = typing.cast(
-                        "QtWidgets.QWidget | None",
-                        erlab.interactive.itool(manager=False, **itool_kw),
-                    )
-                    if tool is not None:  # pragma: no branch
-                        typing.cast(
-                            "erlab.interactive.imagetool.ImageTool", tool
-                        ).set_provenance_spec(nested_provenance_spec)
-                        manager.add_imagetool_child(
-                            typing.cast("erlab.interactive.imagetool.ImageTool", tool),
-                            target,
-                            source_spec=source_spec,
-                        )
-                else:
-                    if manager is not None and self.slicer_area._in_manager:
-                        tool = typing.cast(
-                            "erlab.interactive.imagetool.ImageTool | None",
-                            erlab.interactive.itool(manager=False, **itool_kw),
-                        )
-                        if tool is not None:  # pragma: no branch
-                            if target is not None:
-                                detached_provenance_spec = manager._node_for_target(
-                                    target
-                                ).normalize_detached_transform_provenance(
-                                    detached_provenance_spec
-                                )
-                            tool.set_provenance_spec(detached_provenance_spec)
-                            replay_source_data = self.data
-                            if target is not None:
-                                replay_source_data = manager._node_for_target(
-                                    target
-                                ).resolved_replay_source_data()
-                            manager.add_imagetool(
-                                tool,
-                                activate=True,
-                                provenance_spec=detached_provenance_spec,
-                                replay_source_data=replay_source_data,
-                            )
-                    else:
-                        tool = typing.cast(
-                            "erlab.interactive.imagetool.ImageTool | None",
-                            erlab.interactive.itool(**itool_kw),
-                        )
-                        if tool is not None:
-                            tool.set_provenance_spec(
-                                detached_provenance_spec,
-                                _code_trust=typing.cast(
-                                    "erlab.interactive.imagetool.ImageTool",
-                                    self.slicer_area.window(),
-                                )._provenance_code_trust_for_copy(),
-                            )
-
-            del processed
-
+                self._apply_standalone(input_data)
         except Exception as exc:
             if self._handle_process_error(exc):
                 return
@@ -1173,6 +991,32 @@ class DataTransformDialog(_DataManipulationDialog):
             return
 
         super().accept()
+
+    def _apply_standalone(self, data: xr.DataArray) -> None:
+        if self.launch_mode == "nest":
+            raise RuntimeError("Open Child Window requires a managed ImageTool.")
+        processed = self.process_data(data)
+        provenance = self._compose_transform_provenance(
+            self.slicer_area.displayed_provenance_spec(), self.source_spec()
+        )
+        if self.launch_mode == "replace":
+            self.slicer_area.replace_source_data(processed, emit_edited=True)
+            self._set_current_tool_provenance(provenance)
+            return
+
+        tool = typing.cast(
+            "erlab.interactive.imagetool.ImageTool | None",
+            erlab.interactive.itool(
+                data=processed, execute=False, **self._itool_kwargs()
+            ),
+        )
+        if tool is not None:
+            tool.set_provenance_spec(
+                provenance,
+                _code_trust=typing.cast(
+                    "erlab.interactive.imagetool.ImageTool", self.slicer_area.window()
+                )._provenance_code_trust_for_copy(),
+            )
 
 
 class DataFilterDialog(_DataManipulationDialog):
@@ -5204,6 +5048,7 @@ class SymmetrizeNfoldDialog(DataTransformDialog):
 
 class EdgeCorrectionDialog(DataTransformDialog):
     title = "Edge Correction"
+    _graph_output_name = CorrectWithEdgeOperation.history_output_name
     enable_copy = False
 
     def setup_widgets(self) -> None:
@@ -5217,16 +5062,20 @@ class EdgeCorrectionDialog(DataTransformDialog):
         if getattr(self, "_edge_fit", None) is None:
             raise RuntimeError("Edge correction fit data has not been loaded.")
         if self._recorded_fit is None:
+            from erlab._provenance._trust import provenance_operation_code_trust_entries
+
             self._recorded_fit = CorrectWithEdgeOperation.from_fit(
-                self._edge_fit, shift_coords=True
+                self._edge_fit,
+                shift_coords=True,
+                reviewed_payload=self._reviewed_payload,
+            )
+            # Only the fit loaded by the file review belongs to this edit.
+            self._reviewed_entries = provenance_operation_code_trust_entries(
+                self._recorded_fit
             )
         return self._recorded_fit.model_copy(
             update={"shift_coords": self.shift_coord_check.isChecked()}
         )
-
-    @property
-    def graph_output_name(self) -> str | None:
-        return self.source_transform_operation()._recorded_output_name()
 
     def process_data(self, data: xr.DataArray) -> xr.DataArray:
         operation = self.source_transform_operation()
@@ -5244,11 +5093,10 @@ class EdgeCorrectionDialog(DataTransformDialog):
             )
             return QtWidgets.QDialog.DialogCode.Rejected
 
-        fit = erlab.interactive.utils.load_fit_ui(parent=self)
-        if fit is None:
-            # User canceled the fit dialog
+        selected = erlab.interactive.utils._select_fit_file(parent=self)
+        if selected is None:
             return QtWidgets.QDialog.DialogCode.Rejected
-        self._edge_fit = fit
+        self._edge_fit, self._reviewed_payload = selected
         self._recorded_fit = None
         return super()._validate()
 

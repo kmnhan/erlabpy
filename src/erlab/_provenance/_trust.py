@@ -36,9 +36,7 @@ def _model_fit_parameter_expressions(
     operation: typing.Any,
 ) -> tuple[tuple[str, str], ...]:
     parameters = getattr(operation, "parameters", None)
-    if getattr(operation, "op", None) != "model_fit" or not isinstance(
-        parameters, Mapping
-    ):
+    if not isinstance(parameters, Mapping):
         return ()
     return tuple(
         (name, expression)
@@ -51,11 +49,7 @@ def _model_fit_parameter_expressions(
 
 def _opaque_fit_dataset_payload(operation: typing.Any) -> bytes | None:
     edge_fit = getattr(operation, "edge_fit", None)
-    if (
-        getattr(operation, "op", None) != "correct_with_edge"
-        or not isinstance(edge_fit, Mapping)
-        or _FIT_DATASET_MARKER not in edge_fit
-    ):
+    if not isinstance(edge_fit, Mapping) or _FIT_DATASET_MARKER not in edge_fit:
         return None
     encoded = edge_fit[_FIT_DATASET_MARKER]
     if isinstance(encoded, str):
@@ -75,17 +69,30 @@ def _opaque_fit_dataset_payload(operation: typing.Any) -> bytes | None:
 def provenance_operation_code_trust_entries(
     operation: typing.Any,
     *,
-    location_prefix: str,
+    location_prefix: str = "operation",
 ):
     """Return executable lmfit content stored by one operation."""
-    if getattr(operation, "op", None) == "fit_rows":
+    op = getattr(operation, "op", None)
+    if op == "fit_rows":
         entries = []
         for row in operation.rows:
             base = f"{location_prefix}/rows/{row.index}"
             entries.extend(row.code_entries(base))
         return tuple(entries)
+    if op == "correct_with_edge":
+        payload = _opaque_fit_dataset_payload(operation)
+        if payload is None:
+            return ()
+        entry = lmfit_result_code_entry(
+            payload,
+            feature="erlab.provenance.lmfit-result",
+            location=f"{location_prefix}/edge-fit",
+        )
+        return () if entry is None else (entry,)
+    if op != "model_fit":
+        return ()
     expressions = _model_fit_parameter_expressions(operation)
-    entries = lmfit_parameter_expression_entries(
+    return lmfit_parameter_expression_entries(
         expressions,
         feature="erlab.provenance.model-fit-parameter-expression",
         location_prefix=f"{location_prefix}/parameters",
@@ -95,15 +102,6 @@ def provenance_operation_code_trust_entries(
             else None
         ),
     )
-    payload = _opaque_fit_dataset_payload(operation)
-    if payload is None:
-        return entries
-    entry = lmfit_result_code_entry(
-        payload,
-        feature="erlab.provenance.lmfit-result",
-        location=f"{location_prefix}/edge-fit",
-    )
-    return entries if entry is None else (*entries, entry)
 
 
 def selection_code_trust_entries(
@@ -121,12 +119,7 @@ def selection_code_trust_entries(
 
 def provenance_operation_requires_code_trust(operation: typing.Any) -> bool:
     """Return whether one operation can reach an lmfit code boundary."""
-    return bool(
-        provenance_operation_code_trust_entries(
-            operation,
-            location_prefix="operation",
-        )
-    )
+    return bool(provenance_operation_code_trust_entries(operation))
 
 
 def provenance_code_payload_normalizer(

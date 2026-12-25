@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import os
 import typing
@@ -1797,6 +1798,7 @@ class GoldShiftEdit:
 
 class CorrectWithEdgeOperation(_FitOperation):
     op: typing.Literal["correct_with_edge"] = "correct_with_edge"
+    history_output_name: typing.ClassVar[str] = "corrected"
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(
             target="erlab.analysis.gold.correct_with_edge",
@@ -1808,13 +1810,15 @@ class CorrectWithEdgeOperation(_FitOperation):
     edge_fit: typing.Any
     shift_coords: bool = True
 
-    def _recorded_output_name(self) -> str | None:
-        # Keep serialized fit models on the document owner's approval path.
-        return None if self.serialized_result else "corrected"
-
     @classmethod
-    def from_fit(cls, fit: xr.Dataset, *, shift_coords: bool) -> typing.Self:
-        """Record a single installed polynomial by its fitted coefficients."""
+    def from_fit(
+        cls,
+        fit: xr.Dataset,
+        *,
+        shift_coords: bool,
+        reviewed_payload: bytes | None = None,
+    ) -> typing.Self:
+        """Record polynomial coefficients or retain the reviewed custom fit."""
         if "modelfit_results" in fit and fit.modelfit_results.ndim == 0:
             from erlab.analysis.fit._serialization import _builtin_name
 
@@ -1832,6 +1836,15 @@ class CorrectWithEdgeOperation(_FitOperation):
                     for i in range(model.func.poly.degree + 1)
                 )
                 return cls(edge_fit=coefficients, shift_coords=shift_coords)
+        if reviewed_payload is not None:
+            return cls(
+                edge_fit={
+                    _FIT_DATASET_MARKER: base64.b64encode(reviewed_payload).decode(
+                        "ascii"
+                    )
+                },
+                shift_coords=shift_coords,
+            )
         return cls(edge_fit=fit, shift_coords=shift_coords)
 
     @pydantic.field_validator("edge_fit", mode="before")

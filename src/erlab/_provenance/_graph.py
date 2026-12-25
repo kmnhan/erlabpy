@@ -793,6 +793,14 @@ class _Evaluation:
     files: FileReads = field(default_factory=FileReads)
     approvals: list[CodeTrustEntry] = field(default_factory=list)
 
+    def include(self, other: _Evaluation) -> None:
+        """Publish the staged entries and recheck their approvals together."""
+        self.entries.update(other.entries)
+        self.revisions.update(other.revisions)
+        self.previous.update(other.previous)
+        self.retained_recipes.update(other.retained_recipes)
+        self.approvals.extend(other.approvals)
+
     def fork(
         self, destinations: Mapping[str, str], existing: Mapping[str, _StoredRevision]
     ) -> dict[str, Recipe | FileLoad | None]:
@@ -2254,9 +2262,7 @@ class ProvenanceGraph:
         entries = selection_code_trust_entries(
             item.selection, location_prefix="workspace/provenance"
         )
-        if approvals is not None:
-            approvals.extend(entries)
-        authorization = self._approval(entries)
+        authorization = self._approval(entries, approvals)
         selected = apply_live_operations(
             data,
             item.selection,
@@ -2686,16 +2692,28 @@ class ProvenanceGraph:
         return staged
 
     def _apply(
-        self, application: Application, values: Mapping[str, xr.DataArray]
+        self,
+        result: _Evaluation,
+        application: Application,
+        values: Mapping[str, xr.DataArray],
     ) -> xr.DataArray:
-        return application.apply(values, routine_source=self._routine_source)
+        from erlab._provenance._trust import provenance_operation_code_trust_entries
+
+        entries = provenance_operation_code_trust_entries(application.operation)
+        return application.apply(
+            values,
+            authorization=self._approval(entries, result.approvals),
+            routine_source=self._routine_source,
+        )
 
     def _apply_display_steps(
         self, steps: Sequence[_StoredRevision], data: xr.DataArray
     ) -> xr.DataArray:
         for step in steps:
             application = typing.cast("Application", step.record.producer)
-            data = self._apply(application, {application.inputs[0][1]: data})
+            data = application.apply(
+                {application.inputs[0][1]: data}, routine_source=self._routine_source
+            )
         return protected_data(data)
 
     def _prepare_filter(
@@ -3230,8 +3248,7 @@ class ProvenanceGraph:
                 if len(plans) > 1:
                     raise BatchCalculationError(uid, exc) from exc
                 raise
-            result.entries.update(evaluated.entries)
-            result.revisions.update(evaluated.revisions)
+            result.include(evaluated)
             check_current()
         self._publish(
             result,
@@ -3266,7 +3283,7 @@ class ProvenanceGraph:
                 binding,
             )
             application = typing.cast("Application", stored.record.producer)
-            data = protected_data(self._apply(application, {previous: data}))
+            data = protected_data(self._apply(result, application, {previous: data}))
             result.revisions[key] = stored
             previous = key
             binding = EarlierStep(key)
@@ -4039,10 +4056,7 @@ class ProvenanceGraph:
                 self._restore_history_display(evaluated, uid, view)
             if stale:
                 historical.add(uid)
-            result.revisions.update(evaluated.revisions)
-            result.previous.update(evaluated.previous)
-            result.entries.update(evaluated.entries)
-            result.retained_recipes.update(evaluated.retained_recipes)
+            result.include(evaluated)
             recipes[uid] = recipe
             plans.append(plan)
 
@@ -5336,7 +5350,11 @@ class ProvenanceGraph:
             raise ValueError("Each requested result needs its own destination")
         return targets
 
-    def _approval(self, entries: tuple[CodeTrustEntry, ...]) -> object | None:
+    def _approval(
+        self,
+        entries: tuple[CodeTrustEntry, ...],
+        approvals: list[CodeTrustEntry] | None = None,
+    ) -> object | None:
         if not entries:
             return None
         from erlab._code_trust import execution_capability_allows
@@ -5346,6 +5364,8 @@ class ProvenanceGraph:
         capability = self._authorize(entries)
         if not execution_capability_allows(capability, entries):
             raise CancelledError("The calculation requires approval")
+        if approvals is not None:
+            approvals.extend(entries)
         return capability
 
     def _evaluate_tool(
@@ -5419,8 +5439,7 @@ class ProvenanceGraph:
             work = replace(
                 task.calculation, operations=copy.deepcopy(task.calculation.operations)
             )
-            capability = self._approval(work.code_entries)
-            pending.result.approvals.extend(work.code_entries)
+            capability = self._approval(work.code_entries, pending.result.approvals)
             self._check_tool_target(uid, request)
             if isinstance(task.completed, CompletedCalculation):
                 task.future.set_result(task.completed.accept(work))
@@ -6216,7 +6235,7 @@ class ProvenanceGraph:
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
                 values = {node: result.values[Pin(node)][1] for _, node in step.inputs}
-                result.values[binding] = revision_id, self._apply(step, values)
+                result.values[binding] = revision_id, self._apply(result, step, values)
             else:
                 try:
                     yield from self._evaluate_step(
@@ -6361,7 +6380,7 @@ class ProvenanceGraph:
                 values = dict(
                     result.values[source] for _, source in step._captured.inputs
                 )
-                data = protected_data(self._apply(producer, values))
+                data = protected_data(self._apply(result, producer, values))
             # The accepted earlier step supersedes its old revision. A pin
             # still names an explicit checkpoint and a Follow stays live.
             rebound = tuple(
