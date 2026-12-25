@@ -40,8 +40,9 @@ until Reload has resolved every destination.
 the first observable change, independent branches, custom models, registered
 loaders and concurrent deferred work.
 [Section 71](#71-local-native-calculations) supersedes the earlier xarray
-settings policy. The graph runs native operations locally. Only code supplied
-by users needs a separate interpreter.
+settings policy. The graph runs native operations locally.
+[Section 72](#72-edge-correction-and-mixed-replay) defines how to publish
+edge corrections and which uses of approved fit objects can run locally.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -5067,9 +5068,9 @@ filtered Reloads on a small scan triggered 3, 4, 5, 6 and 7 refreshes.
 Both Qt bindings now refresh once per Reload. The regression test counts
 image reads and checks the filtered values and the dependent result.
 
-Custom fits run in a private interpreter even when the caller has the
-same xarray options. This includes preview evaluation, loading saved
-results, applying an edge correction and evaluating deferred constraints.
+Custom fit calculations run in a private interpreter even when the caller
+has the same xarray options. Section 72 clarifies how the GUI can use an
+approved model or result.
 Registered loaders retain the options from submission through history,
 Reload and Copy Full Code. A private interpreter can serve another
 request with the same options, working directory and import path.
@@ -5832,7 +5833,7 @@ user code. The Manager still owns the windows and approval decisions.
    lazily and keep cancellation and atomic publication. Resolve automatic
    chunks locally without changing process settings. Keep approval and
    process isolation for stored Python, registered routines and loaders,
-   and executable model or parameter code, including restore.
+   and user fit calculations. See section 72 for approved fit objects.
 3. **Remove native settings from the records.** Remove xarray snapshots
    from native steps, recipes, editor state, file records, workspace
    documents and generated Python. Keep explicit arguments such as the
@@ -5918,6 +5919,39 @@ Across 594 cases, the recorded call, Refresh and copied Python each
 matched the direct calculation. The inputs included counts, signed
 values and missing samples in float32 and float64, two memory layouts
 and Dask chunks. Both maximum absolute and relative errors were zero.
+
+### 72. Edge correction and mixed replay
+
+At `ba2c64460`, a failed **Replace** with a saved custom edge fit could
+leave the correction in history. After Save and reopen, Refresh could
+apply the rejected correction. In a separate case, adding a Python step
+after a reduction changed the numerical backend used during replay.
+
+1. **Start with regression tests.** Reject installation of a correction
+   on a derived window. Check its data, history and next Refresh through
+   Save and reopen. Check successful correction and rejected approval.
+   Compare a reduction between Python steps with the direct operation
+   and executed notebook code under both backend settings.
+2. **Publish through the graph.** Submit the reviewed edge operation with
+   the displayed input and chosen placement. Keep the approval specific
+   to the fit. Use the existing reversible installation for the values,
+   history and input bindings. Keep standalone ImageTool working. Code
+   export availability must have no effect on publication.
+3. **Use the caller's reduction backend.** Remove the implicit
+   `use_numbagg=False` override for Python blocks. Keep a shared script
+   namespace when later statements need earlier variables. Do not add
+   native option snapshots or start a process for a native reduction.
+4. **Verify and document the boundary.** Check both Qt bindings, replay,
+   workspace recovery, approval and cancellation. Update the contributor
+   guide and PR with the resulting behavior and checks.
+
+Approval still precedes use of stored executable content. Run stored
+Python, registered routines and loaders, and user fit calculations in
+the existing worker. The GUI can use approved lmfit objects locally for
+model loading, parameter handling, serialization, previews and plotting.
+These actions can evaluate expressions. Process isolation applies to the
+calculation and does not guarantee that every interaction with an approved
+object occurs in a separate process.
 
 ## Review priorities
 
