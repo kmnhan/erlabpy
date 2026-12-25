@@ -2279,13 +2279,18 @@ def test_manager_console_unsupported_calls_require_snapshot(console_source):
     xr.testing.assert_identical(tools[0].data, scan)
 
 
-def test_manager_console_apply_records_nested_inputs(console_source, monkeypatch):
+@pytest.mark.parametrize("options", [{}, {"join": "inner", "combine_attrs": "drop"}])
+def test_manager_console_apply_records_nested_inputs(
+    console_source, monkeypatch, options
+):
     manager, tools, scan = console_source
-    result = tools.apply(xr.concat, [tools[0], tools[0] + 1], dim="source")
-    expected = xr.concat([scan, scan + 1], dim="source")
+    result = tools.apply(xr.concat, [tools[0], tools[0] + 1], dim="source", **options)
+    expected = xr.concat([scan, scan + 1], dim="source", **options)
     xr.testing.assert_identical(result.data, expected)
     tools.itool(result, manager=True, execute=False)
-    assert isinstance(_console_application(manager, 1).operation, ConcatOperation)
+    operation = _console_application(manager, 1).operation
+    assert isinstance(operation, ConcatOperation)
+    assert operation.kwargs == {"dim": "source", **options}
     xr.testing.assert_identical(
         _replay_console_result(monkeypatch, manager, 1), expected
     )
@@ -3469,7 +3474,7 @@ def test_manager_concat_failure_preserves_sources(
         def configure(dialog: _ConcatDialog) -> None:
             dialog._dim_line.setText("scan")
             if failure != "open":
-                dialog._coords_combo.setCurrentText("different")
+                dialog._concat_options["coords"].setCurrentText("different")
             dialog._sources_combo.setCurrentIndex(
                 dialog._sources_combo.findData(_ConcatDialog._SOURCES_REMOVE)
             )

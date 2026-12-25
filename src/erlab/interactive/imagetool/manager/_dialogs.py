@@ -386,31 +386,26 @@ class _ConcatDialog(QtWidgets.QDialog):
         self._dim_line.setText("concat_dim")
         option_layout.addRow("dim", self._dim_line)
 
-        self._coords_combo = QtWidgets.QComboBox()
-        self._coords_combo.addItems(["minimal", "different", "all"])
-        self._coords_combo.setCurrentText("minimal")
-        option_layout.addRow("coords", self._coords_combo)
-
-        self._compat_combo = QtWidgets.QComboBox()
-        self._compat_combo.addItems(
-            ["identical", "equals", "broadcast_equals", "no_conflicts", "override"]
-        )
-        self._compat_combo.setCurrentText("override")
-        option_layout.addRow("compat", self._compat_combo)
-
-        self._join_combo = QtWidgets.QComboBox()
-        self._join_combo.addItems(
-            ["outer", "inner", "left", "right", "exact", "override"]
-        )
-        self._join_combo.setCurrentText("outer")
-        option_layout.addRow("join", self._join_combo)
-
-        self._combine_attrs_combo = QtWidgets.QComboBox()
-        self._combine_attrs_combo.addItems(
-            ["drop", "identical", "no_conflicts", "drop_conflicts", "override"]
-        )
-        self._combine_attrs_combo.setCurrentText("override")
-        option_layout.addRow("combine_attrs", self._combine_attrs_combo)
+        self._concat_options: dict[str, QtWidgets.QComboBox] = {}
+        for name, default, choices in (
+            ("coords", "minimal", ["minimal", "different", "all"]),
+            (
+                "compat",
+                "override",
+                ["identical", "equals", "broadcast_equals", "no_conflicts", "override"],
+            ),
+            ("join", "outer", ["outer", "inner", "left", "right", "exact", "override"]),
+            (
+                "combine_attrs",
+                "override",
+                ["drop", "identical", "no_conflicts", "drop_conflicts", "override"],
+            ),
+        ):
+            combo = QtWidgets.QComboBox()
+            combo.addItems(choices)
+            combo.setCurrentText(default)
+            option_layout.addRow(name, combo)
+            self._concat_options[name] = combo
 
         link = "https://docs.xarray.dev/en/stable/generated/xarray.concat.html"
         docs_label = QtWidgets.QLabel(
@@ -493,13 +488,11 @@ class _ConcatDialog(QtWidgets.QDialog):
         return typing.cast("int | str | None", value)
 
     def concat_kwargs(self) -> dict[str, typing.Any]:
-        return {
-            "dim": self._dim_line.text(),
-            "coords": self._coords_combo.currentText(),
-            "compat": self._compat_combo.currentText(),
-            "join": self._join_combo.currentText(),
-            "combine_attrs": self._combine_attrs_combo.currentText(),
-        }
+        kwargs = {"dim": self._dim_line.text()}
+        for name, combo in self._concat_options.items():
+            if combo.currentIndex() >= 0:
+                kwargs[name] = combo.currentText()
+        return kwargs
 
     def _remove_source_targets(
         self,

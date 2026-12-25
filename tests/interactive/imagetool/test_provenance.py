@@ -2232,10 +2232,7 @@ def test_concat_operation_round_trip_replay_and_generated_code(dim, options) -> 
     expected = xr.concat(
         [arrays["first_scan"], arrays["last_scan"], arrays["middle_scan"]],
         dim=dim,
-        coords=options.get("coords", "minimal"),
-        compat=options.get("compat", "override"),
-        join=options.get("join", "outer"),
-        combine_attrs=options.get("combine_attrs", "override"),
+        **options,
     )
     xr.testing.assert_identical(
         operation.apply_with_inputs(
@@ -2299,14 +2296,7 @@ def test_concat_operation_generated_code_preserves_input_expressions() -> None:
     namespace = _exec_generated_code(code, {"data": data, "use_scaled": True, "xr": xr})
     xr.testing.assert_identical(
         namespace["joined"],
-        xr.concat(
-            [data + 1, data * 2],
-            dim="scan",
-            coords="minimal",
-            compat="override",
-            join="outer",
-            combine_attrs="override",
-        ),
+        xr.concat([data + 1, data * 2], dim="scan"),
     )
 
 

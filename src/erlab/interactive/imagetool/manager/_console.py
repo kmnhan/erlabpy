@@ -221,11 +221,6 @@ def _concat(
         and all(isinstance(value, str) for value in arguments.values())
     ):
         _unsupported("these xr.concat arguments")
-    # xarray uses option-dependent sentinels. Store the effective strings.
-    new = xr.get_options().get("use_new_combine_kwarg_defaults", False)
-    arguments.setdefault("coords", "minimal" if new else "different")
-    arguments.setdefault("compat", "override" if new else "equals")
-    arguments.setdefault("join", "exact" if new else "outer")
     operation = ConcatOperation(input_count=len(arrays), **arguments)
     return _calculate(tools, operation, *(item._console_operand() for item in arrays))
 

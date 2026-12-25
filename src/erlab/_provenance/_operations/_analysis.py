@@ -295,16 +295,22 @@ class ConcatOperation(CallOperation):
     live_applicable: typing.ClassVar[bool] = False
     input_count: int = pydantic.Field(strict=True, ge=2)
     dim: str = pydantic.Field(strict=True, min_length=1)
-    coords: typing.Literal["minimal", "different", "all"] = "minimal"
-    compat: typing.Literal[
-        "identical", "equals", "broadcast_equals", "no_conflicts", "override"
-    ] = "override"
-    join: typing.Literal["outer", "inner", "left", "right", "exact", "override"] = (
-        "outer"
-    )
-    combine_attrs: typing.Literal[
-        "drop", "identical", "no_conflicts", "drop_conflicts", "override"
-    ] = "override"
+    coords: typing.Literal["minimal", "different", "all"] | None = None
+    compat: (
+        typing.Literal[
+            "identical", "equals", "broadcast_equals", "no_conflicts", "override"
+        ]
+        | None
+    ) = None
+    join: (
+        typing.Literal["outer", "inner", "left", "right", "exact", "override"] | None
+    ) = None
+    combine_attrs: (
+        typing.Literal[
+            "drop", "identical", "no_conflicts", "drop_conflicts", "override"
+        ]
+        | None
+    ) = None
 
     @pydantic.model_validator(mode="after")
     def _validate_concat_options(self) -> typing.Self:
@@ -314,13 +320,10 @@ class ConcatOperation(CallOperation):
 
     @property
     def kwargs(self) -> dict[str, typing.Any]:
-        return {
-            "dim": self.dim,
-            "coords": self.coords,
-            "compat": self.compat,
-            "join": self.join,
-            "combine_attrs": self.combine_attrs,
-        }
+        return self.model_dump(
+            include={"dim", "coords", "compat", "join", "combine_attrs"},
+            exclude_none=True,
+        )
 
     def input_slots(self) -> tuple[str, ...]:
         return tuple(f"other_{index}" for index in range(self.input_count - 1))

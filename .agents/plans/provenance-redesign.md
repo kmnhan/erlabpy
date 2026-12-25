@@ -5871,6 +5871,14 @@ the window recalculated it. Both now read the accepted checkpoint. An
 explicit replay uses the installed defaults. In particular, changing a
 reduction backend can change a floating-point result.
 
+The first CI run exposed two more places where the distinction matters.
+A filter that calls a registered routine must bind the routine's options
+before its first use. A local fit must release the optimizer callback
+before copying the result. Otherwise the result retains the fit thread's
+cancellation lock. Fit1D, Fit2D and ResolutionTool now use the same
+completion check. The console also leaves omitted `xr.concat` arguments
+to xarray. Editing the dimension keeps these arguments omitted.
+
 #### Paired measurements
 
 The two runs used the same Python 3.14 environment on macOS and reversed
@@ -5897,6 +5905,11 @@ Sparse Refresh visited five entries and evaluated four at both 1,000
 and 10,000 entries. Six instrumented visibility saves per workspace
 published only the display changes at 64, 384 and 1,536 inputs. They
 made no graph captures, trust scans or data reads.
+
+Across 594 cases, the recorded call, Refresh and copied Python each
+matched the direct calculation. The inputs included counts, signed
+values and missing samples in float32 and float64, two memory layouts
+and Dask chunks. Both maximum absolute and relative errors were zero.
 
 ## Review priorities
 

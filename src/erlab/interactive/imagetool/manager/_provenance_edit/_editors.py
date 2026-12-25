@@ -151,10 +151,13 @@ class _ConcatOperationEditDialog(_ConcatDialog):
         self.setObjectName("managerProvenanceConcatEditDialog")
         self.setWindowTitle("Edit Concatenate")
         self._dim_line.setText(operation.dim)
-        self._coords_combo.setCurrentText(operation.coords)
-        self._compat_combo.setCurrentText(operation.compat)
-        self._join_combo.setCurrentText(operation.join)
-        self._combine_attrs_combo.setCurrentText(operation.combine_attrs)
+        kwargs = operation.kwargs
+        for name, combo in self._concat_options.items():
+            if name in kwargs:
+                combo.setCurrentText(kwargs[name])
+            else:
+                combo.setPlaceholderText("xarray default")
+                combo.setCurrentIndex(-1)
         for widget in (
             self._result_combo,
             self._replace_target_combo,

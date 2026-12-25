@@ -1139,6 +1139,16 @@ def test_manager_provenance_native_edit_mode_uses_dialog_accept_validation(
     assert dialog.result() != int(QtWidgets.QDialog.DialogCode.Accepted)
 
 
+def test_editing_concat_preserves_omitted_arguments(qtbot):
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    operation = ConcatOperation(input_count=2, dim="scan", join="inner")
+    dialog = provenance_editors._ConcatOperationEditDialog(operation, parent)
+    qtbot.addWidget(dialog)
+    dialog._dim_line.setText("temperature")
+    assert dialog.operation().kwargs == {"dim": "temperature", "join": "inner"}
+
+
 def test_manager_concat_operation_editor_restores_and_validates_options(
     qtbot, monkeypatch
 ) -> None:
@@ -1175,12 +1185,12 @@ def test_manager_concat_operation_editor_restores_and_validates_options(
     dialog.accept()
     assert dialog.result() != int(QtWidgets.QDialog.DialogCode.Accepted)
     dialog._dim_line.setText("run")
-    dialog._coords_combo.setCurrentText("different")
-    dialog._compat_combo.setCurrentText("override")
+    dialog._concat_options["coords"].setCurrentText("different")
+    dialog._concat_options["compat"].setCurrentText("override")
     dialog.accept()
     assert dialog.result() != int(QtWidgets.QDialog.DialogCode.Accepted)
     assert len(warnings) == 2
-    dialog._coords_combo.setCurrentText("minimal")
+    dialog._concat_options["coords"].setCurrentText("minimal")
     dialog.accept()
     assert dialog.result() == int(QtWidgets.QDialog.DialogCode.Accepted)
     assert dialog.operation() == ConcatOperation(
@@ -1250,7 +1260,7 @@ def test_manager_edit_concat_preserves_bound_inputs(
         def configure(dialog: provenance_editors._ConcatOperationEditDialog) -> None:
             assert dialog.operation() == specs[0].operations[0]
             dialog._dim_line.setText("run")
-            dialog._combine_attrs_combo.setCurrentText("drop")
+            dialog._concat_options["combine_attrs"].setCurrentText("drop")
 
         edit = (
             (lambda: controller._edit_operation_row(nodes[0], rows[0]))
@@ -1446,12 +1456,16 @@ def test_manager_invalid_concat_edit_preserves_all_targets(
             with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure):
                 accept_dialog(
                     lambda: controller._edit_operation_row(nodes[0], rows[0]),
-                    pre_call=lambda dialog: dialog._join_combo.setCurrentText("exact"),
+                    pre_call=lambda dialog: dialog._concat_options[
+                        "join"
+                    ].setCurrentText("exact"),
                 )
         else:
             accept_dialog(
                 lambda: controller.edit_rows(targets),
-                pre_call=lambda dialog: dialog._join_combo.setCurrentText("exact"),
+                pre_call=lambda dialog: dialog._concat_options["join"].setCurrentText(
+                    "exact"
+                ),
             )
             assert len(failures) == 1
         for node, spec, token, value in zip(
