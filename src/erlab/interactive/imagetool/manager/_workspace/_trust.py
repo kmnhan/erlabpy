@@ -466,6 +466,30 @@ def current_workspace_code_trust_manifest(
     return inventory.manifest(entries)
 
 
+def locate_graph_code_entries(
+    entries: tuple[CodeTrustEntry, ...], manifest: Iterable[CodeTrustEntry]
+) -> tuple[CodeTrustEntry, ...]:
+    """Resolve a direct operation to all its signed owners in a paused workspace."""
+    requested = {
+        entry.execution_identity()
+        for entry in entries
+        if entry.location.startswith("operation/")
+    }
+    if not requested:
+        return entries
+    # The execution capability must cover every requested identity. When two
+    # calls contain the same code, both locations must be approved.
+    return (
+        *(entry for entry in entries if not entry.location.startswith("operation/")),
+        *(
+            entry
+            for entry in manifest
+            if entry.location.startswith("operation-graph/")
+            and entry.execution_identity() in requested
+        ),
+    )
+
+
 def owned_provenance_code_trust_entries(
     manager: ImageToolManager,
     *,
@@ -492,12 +516,25 @@ def owned_provenance_code_trust_entries(
         return max(candidates)[1] if candidates else None
 
     authored: dict[str, set[bytes]] = {}
+    reviewed: set[bytes] = set()
     for entry in edited_entries:
+        if entry.location.startswith("operation/"):
+            reviewed.add(entry.execution_identity())
+            continue
         uid = owner(entry.location, current_paths)
         if uid is not None:
             authored.setdefault(uid, set()).add(entry.execution_identity())
     approved: dict[str, set[bytes]] = {}
     for entry in (*previous_entries, *execution_entries):
+        if (
+            reviewed
+            and previous_trust.reason == CodeTrustReason.UNTRUSTED
+            and entry.location.startswith("operation-graph/")
+            and entry.document_identity()
+            not in previous_trust.local_document_identities
+        ):
+            # Reviewing a file must never approve a paused copy of the same code.
+            reviewed.discard(entry.execution_identity())
         uid = owner(entry.location, node_paths)
         if uid is None:
             continue
@@ -530,6 +567,10 @@ def owned_provenance_code_trust_entries(
     entries: list[CodeTrustEntry] = []
     for entry in manifest_entries:
         match entry.location.split("/", 3):
+            case ["operation-graph", *_]:
+                if reviewed and entry.execution_identity() in reviewed:
+                    entries.append(entry)
+                continue
             case ["revisions", revision_id, "provenance", _]:
                 if revision_id not in previous_revision_ids:
                     new_revisions.setdefault(revision_id, []).append(entry)

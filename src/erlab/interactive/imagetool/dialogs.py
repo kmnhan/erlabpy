@@ -5070,8 +5070,10 @@ class EdgeCorrectionDialog(DataTransformDialog):
                 reviewed_payload=self._reviewed_payload,
             )
             # Only the fit loaded by the file review belongs to this edit.
-            self._reviewed_entries = provenance_operation_code_trust_entries(
-                self._recorded_fit
+            self._reviewed_entries = (
+                provenance_operation_code_trust_entries(self._recorded_fit)
+                if self._reviewed_payload is not None
+                else ()
             )
         return self._recorded_fit.model_copy(
             update={"shift_coords": self.shift_coord_check.isChecked()}

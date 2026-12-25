@@ -794,7 +794,7 @@ class _Evaluation:
     approvals: list[CodeTrustEntry] = field(default_factory=list)
 
     def include(self, other: _Evaluation) -> None:
-        """Publish the staged entries and recheck their approvals together."""
+        """Collect staged changes and their approvals for one publication."""
         self.entries.update(other.entries)
         self.revisions.update(other.revisions)
         self.previous.update(other.previous)

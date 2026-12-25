@@ -4522,6 +4522,18 @@ def custom_edge_file(tmp_path, monkeypatch):
     return scan, fit, review, path.read_bytes()
 
 
+def _correct_with_reviewed_fit(qtbot, source, placement):
+    dialog = EdgeCorrectionDialog(source.slicer_area)
+    qtbot.addWidget(dialog)
+    assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
+    dialog.shift_coord_check.setChecked(False)
+    dialog.launch_mode_combo.setCurrentIndex(
+        dialog.launch_mode_combo.findData(placement)
+    )
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+
 @pytest.mark.parametrize("placement", ["nest", "detach", "replace"])
 def test_custom_edge_correction_keeps_the_recorded_input(
     qtbot, manager_context, custom_edge_file, placement, tmp_path, monkeypatch
@@ -4540,15 +4552,7 @@ def test_custom_edge_correction_keeps_the_recorded_input(
         manager._operations.observe(source)
         graph = manager._operations.graph
         original = graph.current_revision(source.uid)
-        dialog = EdgeCorrectionDialog(source.slicer_area)
-        qtbot.addWidget(dialog)
-        assert dialog._validate() == QtWidgets.QDialog.DialogCode.Accepted
-        dialog.shift_coord_check.setChecked(False)
-        dialog.launch_mode_combo.setCurrentIndex(
-            dialog.launch_mode_combo.findData(placement)
-        )
-        dialog.accept()
-        assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+        _correct_with_reviewed_fit(qtbot, source, placement)
         review.assert_called_once()
         if placement == "nest":
             result = manager._child_node(source._childtool_indices[0])
@@ -4588,6 +4592,74 @@ def test_custom_edge_correction_keeps_the_recorded_input(
                 result.current_public_data(),
                 erlab.analysis.gold.correct_with_edge(updated, fit, shift_coords=False),
             )
+
+
+def test_reviewed_edge_refresh_keeps_unrelated_script_paused(
+    qtbot, manager_context, custom_edge_file
+):
+    from erlab.interactive._code_trust import untrusted_document_trust
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan, fit, review, _ = custom_edge_file
+    program = script(
+        ScriptCodeOperation(label="Square", code="result = raw**2"),
+        start_label="Other scan",
+        active_name="result",
+        primary_input="raw",
+        script_inputs=(ScriptInput(name="raw"),),
+    )
+    with manager_context() as manager:
+        for data in (scan, scan * 3):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        _add_file_replay_tool(manager, scan**2, program)
+        workspace = manager._workspace_controller
+        external = current_workspace_code_trust_manifest(manager)
+        assert external.entries
+        workspace._set_workspace_code_trust(untrusted_document_trust(external))
+        sources = [manager._node_for_target(i) for i in range(2)]
+        for source in sources:
+            _correct_with_reviewed_fit(qtbot, source, "nest")
+        for source in sources:
+            (uid,) = source._childtool_indices
+            updated = source.current_public_data() * 2
+            source.slicer_area.replace_source_data(updated)
+            manager._flush_idle_work(force=True)
+            manager._operations.graph.refresh(uid)
+            xr.testing.assert_allclose(
+                manager._child_node(uid).current_public_data(),
+                erlab.analysis.gold.correct_with_edge(updated, fit, shift_coords=False),
+            )
+        assert review.call_count == len(sources)
+        assert workspace.issue_code_execution_capability(external.entries) is None
+
+
+def test_reviewing_edge_file_does_not_approve_a_paused_copy(
+    qtbot, manager_context, custom_edge_file
+):
+    from concurrent.futures import CancelledError
+
+    from erlab.interactive._code_trust import untrusted_document_trust
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan, _, _, _ = custom_edge_file
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        _correct_with_reviewed_fit(qtbot, source, "nest")
+        (original,) = source._childtool_indices
+        workspace = manager._workspace_controller
+        workspace._set_workspace_code_trust(
+            untrusted_document_trust(current_workspace_code_trust_manifest(manager))
+        )
+        _correct_with_reviewed_fit(qtbot, source, "nest")
+        source.slicer_area.replace_source_data(scan * 2)
+        manager._flush_idle_work(force=True)
+        with pytest.raises(CancelledError):
+            manager._operations.graph.refresh(original)
 
 
 @pytest.mark.parametrize("failure", ["approval", "install", "review"])

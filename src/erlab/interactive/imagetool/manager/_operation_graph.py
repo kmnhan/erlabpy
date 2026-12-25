@@ -242,16 +242,25 @@ class _ManagedOperations(QtCore.QObject):
         )
 
     def _authorize(self, entries: tuple[CodeTrustEntry, ...]) -> object | None:
+        trust = self.manager._workspace_state.code_trust
         if reviewed := self._reviewed_entries():
             from erlab.interactive._code_trust import issue_local_edit_capability
 
             # The newly reviewed fit is not part of the workspace until commit.
             _, capability = issue_local_edit_capability(
-                self.manager._workspace_state.code_trust,
-                entries,
-                edited_entries=reviewed,
+                trust, entries, edited_entries=reviewed
             )
             return capability
+        if (
+            not self._placements
+            and trust.local_document_identities
+            and trust.manifest is not None
+        ):
+            from erlab.interactive.imagetool.manager._workspace._trust import (
+                locate_graph_code_entries,
+            )
+
+            entries = locate_graph_code_entries(entries, trust.manifest.entries)
         return self.manager._workspace_controller.issue_code_execution_capability(
             entries, focus_on_block=True
         )
@@ -1980,7 +1989,6 @@ class _ManagedOperations(QtCore.QObject):
                             workspace.local_provenance_change(
                                 edited_entries=edits,
                                 execution_entries=edits,
-                                adopt_derived_entries=bool(edits),
                                 publish_trust=reviewed,
                             )
                         )

@@ -5959,6 +5959,12 @@ now inherits the caller's reduction backend. Both results match the
 direct operation exactly with `use_numbagg` on and off. The Dask case
 also checks the settings when deferred work runs.
 
+Across 96 scans, replay and executed notebook code matched the direct
+mean and background subtraction. The maximum absolute and relative
+errors were zero. The checks covered float32 and float64, 17, 129 and
+1,025 sweeps, both memory layouts, missing values, NumPy and Dask, and
+both backend settings.
+
 The graph checks the executable content of direct operations and keeps
 the approval until the final publication check. The Manager includes
 only the file reviewed for the current submission in the proposed edit.
@@ -5971,6 +5977,12 @@ The regression tests cover all three window placements. They reject the
 file review, fail after data installation and fail during review of the
 proposed history. Each failure preserves the original calculation through
 Save, reopen and Refresh. Withdrawing approval blocks the next Refresh.
+
+When a workspace contains paused code, the Manager checks the recorded
+locations of the fit against the workspace manifest. Two scans can use
+the same reviewed fit while an unrelated script stays paused. If an
+older copy of the same executable content is paused, Refresh requires
+workspace approval. The approval of a file cannot authorize that copy.
 
 ## Review priorities
 
