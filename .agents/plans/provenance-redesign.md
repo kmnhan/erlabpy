@@ -39,6 +39,9 @@ until Reload has resolved every destination.
 [Section 68](#68-enforced-publication-and-execution-boundaries) covers
 the first observable change, independent branches, custom models, registered
 loaders and concurrent deferred work.
+[Section 71](#71-local-native-calculations) supersedes the earlier xarray
+settings policy. The graph runs native operations locally. Only code supplied
+by users needs a separate interpreter.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -5804,6 +5807,56 @@ running, a 16 MiB mean took 6.4 to 8.6 ms, up from 3.1 to 4.7 ms.
 Area normalization took 14.5 to 17.9 ms, up from 8.0 to 9.2 ms.
 Point selection and scalar arithmetic remained local.
 
+### 71. Local native calculations
+
+Accepting **Aggregate Over Dimensions** on a 64 KiB scan took about 1.2 s
+at `62fe0ed66`. The first call started an interpreter. A pause of five
+seconds could incur the same cost again. Comparing every xarray option
+also sent work to that interpreter when an unrelated default changed.
+The same value of `keep_attrs="default"` gave different results across
+xarray releases.
+
+Keep one owner for each calculation. The graph selects the inputs, runs
+the operation and publishes the result. A local calculation can use a
+background thread. Process isolation depends on whether an action runs
+user code. The Manager still owns the windows and approval decisions.
+
+1. **Start with regression tests.** Block process dispatch and option
+   capture for native calculations. Exercise initial execution, an edit,
+   Refresh, filters, selections, tool fits, Save and reopen. Execute copied
+   Python and compare it with the public operation. Check both sides of
+   the boundary with a real user routine and an executable model.
+2. **Simplify execution.** Use the same local call for a built-in operation
+   in the graph, a tool and replay. Remove option comparisons and the list
+   of operations allowed to run locally. Preserve private operands, read
+   lazily and keep cancellation and atomic publication. Resolve automatic
+   chunks locally without changing process settings. Keep approval and
+   process isolation for stored Python, registered routines and loaders,
+   and executable model or parameter code, including restore.
+3. **Remove native settings from the records.** Remove xarray snapshots
+   from native steps, recipes, editor state, file records, workspace
+   documents and generated Python. Keep explicit arguments such as the
+   dimensions, reducer and attribute policy. Use the public operation's
+   behavior in the installed environment. Do not change global options
+   to replay a step. Concurrent external changes to those options are
+   unsupported. Keep the execution context with user code. Preserve
+   released workspace imports and omit development-only compatibility paths.
+4. **Reuse the existing worker for user code.** When a user starts working
+   with extensions, prepare the interpreter in the background with a tiny
+   built-in array. Do not run user code to warm it. Allow a longer idle
+   interval and release it when the last owner closes. Avoid startup
+   work in a session that uses only native tools.
+5. **Verify the boundary and cost.** Test both Qt bindings, headless use,
+   mixed native and scripted history, code approval, recovery, cancellation
+   and failed publication. Compare cold and repeated Mean, normalization,
+   a registered routine, sparse Refresh and display saves with the starting
+   revision. Separate window construction and optional numerical library
+   initialization from execution. Update the contributor guidance and PR.
+
+Keep the plot construction and numerical library warmup experiments
+separate. They change the lifetime of GUI objects or the startup work
+of all users and need independent evaluation.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
@@ -5913,7 +5966,7 @@ overloading to build expressions and runtime patching. A helper must remove a
 repeated decision or isolate a real difference in calling convention.
 [Repository conventions](../../AGENTS.md) · [Copied code](../generated-code.md)
 
-Capture inputs and execution settings before dispatch. Share owned read-only
+Capture inputs and explicit arguments before dispatch. Share owned read-only
 buffers. Isolate mutable operands and nested metadata once per distinct
 revision. Recheck affected inputs before publication. Preserve authorization
 for stored programs, fit expressions and extension loaders. Exporting must
