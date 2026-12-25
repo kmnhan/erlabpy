@@ -5668,13 +5668,13 @@ def test_sparse_work_only_for_changed_rows(
         tool, editor, scan, _, source = _attach_fit(manager, tmp_path)
         graph = manager._operations.graph
         rows = []
-        original = _fit.fit_curve
+        original = _fit._fit_along
 
         def count(data, *args, **kwargs):
             rows.append(int(data.y))
             return original(data, *args, **kwargs)
 
-        monkeypatch.setattr(_fit, "fit_curve", count)
+        monkeypatch.setattr(_fit, "_fit_along", count)
         _fit_row(tool, graph, editor, 0, qtbot)
         _fit_row(tool, graph, editor, 2, qtbot)
         assert rows == [1, 3]
