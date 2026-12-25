@@ -169,9 +169,8 @@ def execute_replay_graph(
             )
             if not execution_capability_allows(authorization, entries):
                 raise ReplayGraphError("Recorded Python code is not trusted")
-            # Preserve the reduction default of saved Python blocks inside the worker.
             data = run_stored_python(
-                ExecutionSettings.from_options({"use_numbagg": False}),
+                ExecutionSettings(),
                 _run_script,
                 node.payload["codes"],
                 node.payload["active_name"],

@@ -5166,32 +5166,37 @@ def test_replay_reduction_matches_the_active_backend(use_numbagg):
         assert xr.get_options()["use_numbagg"] is use_numbagg
 
 
-def test_script_disables_numbagg_in_the_worker_only() -> None:
-    data = xr.DataArray(np.arange(3.0), dims=("x",))
+@pytest.mark.parametrize("use_numbagg", [False, True])
+def test_reduction_between_python_steps_matches_copied_code(use_numbagg):
+    values = np.ones((3, 17), dtype=np.float32)
+    values[:, :2] = [1e8, -1e8]
+    scan = xr.DataArray(values, dims=("eV", "sweep"))
     spec = script(
+        QSelAggregationOperation(dims=("sweep",)),
         ScriptCodeOperation(
-            label="Record option",
-            code=(
-                "derived = data_0.copy()\n"
-                "derived.attrs['use_numbagg_during_replay'] = "
-                "xr.get_options()['use_numbagg']"
-            ),
+            label="Subtract background", code="derived = derived - background"
         ),
         start_label="Run script",
+        seed_code="background = 0.25\nderived = scan",
         active_name="derived",
-        script_inputs=(ScriptInput(name="data_0", label="Input"),),
+        script_inputs=(ScriptInput(name="scan"),),
     )
     graph = compile_replay_graph(
-        spec,
-        external_inputs={"data_0": data},
-        trusted_user_code=True,
+        spec, external_inputs={"scan": scan}, trusted_user_code=True
     )
-
-    with xr.set_options(use_numbagg=True):
-        replayed = execute_replay_graph(graph, authorize=_authorize_execution)
-        assert xr.get_options()["use_numbagg"] is True
-
-    assert replayed.attrs["use_numbagg_during_replay"] is False
+    code = emit_replay_code(
+        compile_replay_graph(spec, display=True, trusted_user_code=True),
+        output_name="corrected",
+        publish_output=True,
+    )
+    with xr.set_options(use_numbagg=use_numbagg):
+        expected = scan.qsel.mean("sweep") - 0.25
+        copied = _exec_generated_code(code, {"scan": scan})
+        xr.testing.assert_identical(copied["corrected"], expected)
+        xr.testing.assert_identical(
+            execute_replay_graph(graph, authorize=_authorize_execution), expected
+        )
+        assert xr.get_options()["use_numbagg"] is use_numbagg
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -5229,9 +5234,9 @@ derived = data_0.copy(data=data_0.data.map_blocks(calculate, dtype=int))
         assert xr.get_options()["arithmetic_join"] == "inner"
         assert xr.get_options()["use_numbagg"]
     if not fail:
-        with xr.set_options(keep_attrs=False, use_numbagg=True):
+        with xr.set_options(keep_attrs=False, use_numbagg=False):
             xr.testing.assert_identical(
-                result.compute(), (data.compute() + 1).rename("centered")
+                result.compute(), (data.compute() + 11).rename("centered")
             )
 
 
