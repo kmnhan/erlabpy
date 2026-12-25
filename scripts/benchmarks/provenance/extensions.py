@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -26,12 +27,12 @@ def average(data: xr.DataArray) -> xr.DataArray:
 """
 
 
-def _wait_for_exit(pid: int, start: float) -> float:
+def _wait_for_exit(pid: int, start: float, *, timeout: float) -> float:
     # The original implementation ran in the Manager process.
     if pid == os.getpid():
         return 0.0
     while psutil.pid_exists(pid):
-        if time.perf_counter() - start > 10:
+        if time.perf_counter() - start > timeout:
             raise TimeoutError("The routine interpreter did not exit")
         time.sleep(0.01)
     return time.perf_counter() - start
@@ -63,11 +64,21 @@ def _measure(manager, script: Path) -> dict:
         np.arange(256**2, dtype=float).reshape(256, 256), dims=("x", "y")
     )
     expected = data.mean("x")
+    if hasattr(execution, "routine_source"):
+        from erlab._provenance import Application
+
+        step = Application(operation, (("data", "scan"),))
+        replay = partial(
+            step.apply, {"scan": data}, routine_source=execution.routine_source
+        )
+    else:
+        # The main branch used the Manager to run the routine directly.
+        replay = partial(execution.run_operation, operation, data)
     times = []
     pids = set()
     for _ in range(26):
         start = time.perf_counter()
-        result = execution.run_operation(operation, data)
+        result = replay()
         end = time.perf_counter()
         times.append((end - start) * 1000)
         xr.testing.assert_equal(result, expected)
@@ -76,13 +87,13 @@ def _measure(manager, script: Path) -> dict:
     (pid,) = pids
     assert pid not in existing
     active = memory_mib({os.getpid(), pid})
-    idle_seconds = _wait_for_exit(pid, end)
+    idle_seconds = _wait_for_exit(pid, end, timeout=45)
     idle = memory_mib({os.getpid()})
-    result = execution.run_operation(operation, data)
+    result = replay()
     xr.testing.assert_equal(result, expected)
     start = time.perf_counter()
     execution.shutdown()
-    close_seconds = _wait_for_exit(result.attrs["pid"], start)
+    close_seconds = _wait_for_exit(result.attrs["pid"], start, timeout=10)
     return {
         "isolated": pid != os.getpid(),
         "validation_ms": validation_ms,

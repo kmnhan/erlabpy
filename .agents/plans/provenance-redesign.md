@@ -5896,10 +5896,16 @@ include it and any new window construction.
 
 The first registered scale routine took 771 ms from a cold start.
 Preparing the interpreter took 741–767 ms and used 147–149 MiB of private
-memory. After preparation the first 64 KiB call took 1.3 ms. The worker
-survived a six-second pause and exited after 30 seconds of inactivity.
+memory. After preparation the first 64 KiB call took 1.3 ms. The same
+worker handled the next call after a six-second pause.
 Transferring large arrays still costs time. With a warm worker, the 64 MiB
 routine took 28 ms compared with 2.6 ms in the host.
+
+The [registered routine benchmark](../../scripts/benchmarks/provenance/extensions.py)
+also checks the process lifetime after replay. On main (`1c6baf62e`) the
+routine ran in the Manager. The worker exited after 5.33 s of inactivity
+at `62fe0ed66` and 30.33 s in section 71. Closing the extension controller
+after the next call released the worker in 0.32 s and 0.31 s, respectively.
 
 Sparse Refresh visited five entries and evaluated four at both 1,000
 and 10,000 entries. Six instrumented visibility saves per workspace
@@ -5943,7 +5949,7 @@ from the history of its data.
 | Record | Responsibility |
 | --- | --- |
 | Operation | Defines a calculation with named inputs and validated parameters. |
-| Application | Records one execution, including effective settings and the exact revision in each ordered slot. Repeated inputs are valid. |
+| Application | Records the operation and the exact revision in each ordered slot. Repeated inputs are valid. |
 | Data revision | Identifies an immutable array state. Its producer or a stored array (checkpoint) can supply the value when no window displays it. Such a revision is virtual. |
 | Recipe | Defines the next evaluation. `Follow` tracks a window's source or displayed array, `Pin` fixes a revision and `EarlierStep` rebuilds an earlier producer when required. |
 | ImageTool entry | Keeps its identity across replacement. Holds source and displayed revisions, the next recipe and Auto. The Manager tree supplies parent and order. |
@@ -6097,7 +6103,7 @@ keeps that workload open. Measure new behavior by scaling and work performed.
 | Large arrays | Include chunked arrays larger than RAM. Count reads and copies at capture. Metadata reads no signal chunks. A plane or coordinate-only input reads only the chunks it needs. Measure rendering separately. |
 | Live updates | Grow both grids with filtering and Auto on and off. Report throughput, median, tail and worst cursor gaps. Coalesce superseded work and bound queued data. |
 | Persistence and release | Repeat save, reopen, refresh, cancel, failure and close in one process. Count unique buffers, reachable payloads, compacted file size, jobs and handles. Check peak and settled memory across processes. Retained resources must stabilize and release with the last owner. |
-| Registered extensions | Measure cold startup, warm reuse, active footprint and release separately. Start the worker on demand. Reuse it while settings match. Release it after five idle seconds or when its last owner closes. |
+| Registered extensions | Measure cold startup, warm reuse, active footprint and release separately. Prepare the worker when the user opens a menu with available routines. Reuse it while settings match. Release it after 30 idle seconds or when its last owner closes. |
 
 ### Measurements for the six follow-up phases
 
