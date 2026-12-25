@@ -1164,9 +1164,6 @@ class ToolProvenanceOperation(pydantic.BaseModel):
     matches, the console directs the user to work on a snapshot.
     """
 
-    # Native calls use a private interpreter by default. A structural edit
-    # can opt out if it does not read any ambient calculation options.
-    option_independent: typing.ClassVar[bool] = False
     live_applicable: typing.ClassVar[bool] = True
     batch_available: typing.ClassVar[bool] = False
     statement_mutates_input: typing.ClassVar[bool] = False
@@ -1200,11 +1197,6 @@ class ToolProvenanceOperation(pydantic.BaseModel):
     @classmethod
     def __pydantic_on_complete__(cls) -> None:
         super().__pydantic_on_complete__()
-
-        # A subclass may replace the calculation. Only a concrete class
-        # that declares its own local policy can opt out of isolation.
-        if "option_independent" not in vars(cls):
-            cls.option_independent = False
 
         if "op" not in inspect.get_annotations(cls):
             return
@@ -1332,8 +1324,7 @@ class ToolProvenanceOperation(pydantic.BaseModel):
         """Bind only the arguments requested by a schema-v2 operation.
 
         Older third-party operations can require the entire parent. Resolve
-        that signature before dispatch so a unary operation on a selection
-        never sends the rest of the scan to a worker.
+        that signature before making a private copy of the parent.
         """
         parameters = inspect.signature(self.apply).parameters
         kwargs: dict[str, typing.Any] = {}
@@ -2401,7 +2392,6 @@ _RecordedSettings = typing.Annotated[
     ExecutionSettings,
     pydantic.BeforeValidator(_parse_execution),
     pydantic.PlainSerializer(ExecutionSettings.as_dict),
-    pydantic.Field(exclude_if=lambda settings: not settings.options),
 ]
 
 
@@ -2412,7 +2402,9 @@ class FileReplayCall(pydantic.BaseModel):
     target: str
     source_hash: str | None = None
     capability_id: str | None = None
-    execution: _RecordedSettings = ExecutionSettings()
+    execution: _RecordedSettings | None = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     kwargs: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
     selection: FileDataSelection
     cast_float64: bool = False
@@ -2441,7 +2433,7 @@ class FileReplayCall(pydantic.BaseModel):
     def _validate_replay_call(self) -> typing.Self:
         if not self.target:
             raise ValueError("target must not be empty")
-        if self.execution.options and self.kind != "extension_loader":
+        if self.execution is not None and self.kind != "extension_loader":
             raise ValueError("Only a registered loader has recorded options")
         if self.kind == "extension_loader" and (
             not self.source_hash or not self.capability_id
@@ -2516,7 +2508,6 @@ class ReplayStage(pydantic.BaseModel):
 
 
 class _SourceViewOperation(ToolProvenanceOperation):
-    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
     op: typing.Literal["source_view"] = "source_view"
     source_kind: _SourceKind
@@ -2556,8 +2547,6 @@ class ReplayStep(pydantic.BaseModel):
     """One operation and its input bindings in a file or script."""
 
     operation: pydantic.SerializeAsAny[ToolProvenanceOperation]
-    # A step copied out of the graph keeps the options of that application.
-    execution: _RecordedSettings = ExecutionSettings()
     input_bindings: dict[str, str] = pydantic.Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -5095,20 +5084,16 @@ def apply_live_operations(
     sort_coords: bool,
     routine_source: RoutineSource | None,
     authorization: object | None,
-    execution: ExecutionSettings | None = None,
 ) -> xr.DataArray:
     """Evaluate live unary operations on a resolved input."""
     from erlab._provenance._records import apply_operation
 
     data = parent_data.copy(deep=False)
-    if execution is None:
-        execution = ExecutionSettings.capture()
     for step in operations:
         with operation_context(step):
             data = apply_operation(
                 step,
                 data,
-                execution,
                 parent_data=parent_data,
                 authorization=authorization,
                 routine_source=routine_source,

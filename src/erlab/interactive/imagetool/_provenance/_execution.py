@@ -95,11 +95,6 @@ def execute_replay_graph(
     if authorization is None:
         authorization = _authorize_replay_graph(graph, authorize)
     reads = files if files is not None else FileReads()
-    # Old programs did not record calculation options. Keep the reduction
-    # default used by Qt replay without installing it in the Manager.
-    replay_settings = ExecutionSettings.from_options(
-        ExecutionSettings.capture().as_dict() | {"use_numbagg": False}
-    )
     values: dict[str, xr.DataArray] = {}
     live_values: list[xr.DataArray] = []
     remaining_uses = Counter(parent for node in graph.nodes for parent in node.parents)
@@ -144,9 +139,6 @@ def execute_replay_graph(
         elif node.kind == "relay" or node.kind == "source_view":
             data = values[node.parents[0]].copy(deep=False)
         elif node.kind == "operation":
-            settings = node.payload.get("execution_settings")
-            if settings is None or not settings.options:
-                settings = replay_settings
             operation = node.payload["operation"]
             with operation_context(operation):
                 entries = provenance_replay_node_code_trust_entries(
@@ -162,7 +154,6 @@ def execute_replay_graph(
                 data = apply_operation(
                     operation,
                     values[node.parents[0]],
-                    settings,
                     inputs={slot: values[key] for slot, key in input_bindings},
                     parent_data=values[node.parents[1]]
                     if node.payload.get("legacy_parent_context", False)
@@ -178,8 +169,9 @@ def execute_replay_graph(
             )
             if not execution_capability_allows(authorization, entries):
                 raise ReplayGraphError("Recorded Python code is not trusted")
+            # Preserve the reduction default of saved Python blocks inside the worker.
             data = run_stored_python(
-                replay_settings,
+                ExecutionSettings.from_options({"use_numbagg": False}),
                 _run_script,
                 node.payload["codes"],
                 node.payload["active_name"],

@@ -33,7 +33,6 @@ if typing.TYPE_CHECKING:
 
 
 class KspaceConfigurationOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["kspace_configuration"] = "kspace_configuration"
     history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
@@ -59,7 +58,6 @@ class KspaceConfigurationOperation(CallOperation):
 
 
 class KspaceWorkFunctionOperation(MetadataSetterOperation):
-    option_independent = True
     op: typing.Literal["kspace_work_function"] = "kspace_work_function"
     history_output_name: typing.ClassVar[str] = "derived"
     work_function: float
@@ -74,7 +72,6 @@ class KspaceWorkFunctionOperation(MetadataSetterOperation):
 
 
 class KspaceInnerPotentialOperation(MetadataSetterOperation):
-    option_independent = True
     op: typing.Literal["kspace_inner_potential"] = "kspace_inner_potential"
     history_output_name: typing.ClassVar[str] = "derived"
     inner_potential: float
@@ -89,7 +86,6 @@ class KspaceInnerPotentialOperation(MetadataSetterOperation):
 
 
 class KspaceSetNormalOperation(MetadataSetterOperation):
-    option_independent = True
     op: typing.Literal["kspace_set_normal"] = "kspace_set_normal"
     history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True

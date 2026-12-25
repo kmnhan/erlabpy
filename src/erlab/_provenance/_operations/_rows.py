@@ -51,7 +51,9 @@ class FitRow(pydantic.BaseModel):
     max_nfev: int | None = pydantic.Field(default=None, gt=0)
     normalize: bool = False
     scale_covar: bool = True
-    options: dict[str, bool | str]
+    execution_options: dict[str, bool | str] | None = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Empty for explicit settings, one index for Previous, two for Extrapolate.
     seeds: tuple[int, ...] = pydantic.Field(default=(), max_length=2)
 
@@ -154,7 +156,6 @@ class FitRow(pydantic.BaseModel):
         entries = self.code_entries("operation")
         if not execution_capability_allows(authorization, entries):
             raise PermissionError("The recorded fit requires approval")
-        isolated = bool(entries)
         coord = self.fit_dim
         if isinstance(self.model, str):
             model = self._model_call().evaluate({})
@@ -179,25 +180,22 @@ class FitRow(pydantic.BaseModel):
             "scale_covar": self.scale_covar,
         }
         initial_params = self.starting_values(values)
-        execution = ExecutionSettings.from_options(self.options)
         for iteration in range(self.iterations):
             if cancelled():
                 raise CancelledError
-            run = (
-                execution.run_isolated
-                if isolated or model is None
-                else execution.run_local
-            )
-            ds = run(
-                _fit._fit_again,
-                operands["data"],
-                coord,
-                model,
-                initial_params,
-                config,
-                operands,
-                cancelled=cancelled,
-            )
+            args = (operands["data"], coord, model, initial_params, config, operands)
+            if entries:
+                from erlab.extensions._routine import run_stored_python
+
+                # Cancellation stops the process. The fit checks its timeout.
+                ds = run_stored_python(
+                    ExecutionSettings.from_options(self.execution_options or {}),
+                    _fit._fit_again,
+                    *args,
+                    cancelled=cancelled,
+                )
+            else:
+                ds = _fit._fit_again(*args, cancelled=cancelled)
             numerical = ds.modelfit_results.item()
             if not iteration:
                 # A seeded curve starts at the preceding result, while the
@@ -211,7 +209,6 @@ class FitRow(pydantic.BaseModel):
         ds.attrs.update(
             __figure_fit_captured__=1,
             __figure_fit_configuration__=json.dumps(config),
-            __figure_fit_execution__=json.dumps(self.options),
         )
         return ds, before
 
@@ -246,7 +243,10 @@ class FitRow(pydantic.BaseModel):
                 raise ValueError(
                     f"The upper bound for {name!r} must exceed its lower bound"
                 )
-        ExecutionSettings.from_options(self.options)
+        if self.execution_options is not None:
+            if not self.code_entries("operation"):
+                raise ValueError("Only fits with user code can record xarray options")
+            ExecutionSettings.from_options(self.execution_options)
         return self
 
 
@@ -354,9 +354,12 @@ class FitRowsOperation(ToolProvenanceOperation):
                 block.append(f"for _ in range({row.iterations - 1}):")
                 repeat = row.statement(fits, curve, weight, (row.index,))
                 block.append(textwrap.indent(repeat, "    "))
-            lines.append(
-                ExecutionSettings.from_options(row.options).wrap_code("\n".join(block))
-            )
+            statement = "\n".join(block)
+            if row.execution_options:
+                statement = ExecutionSettings.from_options(
+                    row.execution_options
+                ).wrap_code(statement)
+            lines.append(statement)
         if figure is not None:
             lines.append(f"{output} = {fits}[{figure}]")
         elif axis is None:
@@ -622,16 +625,12 @@ class CompletedFits:
     def operation(self) -> FitRowsOperation:
         return self._operation.model_copy(deep=True)
 
-    @property
-    def execution(self) -> ExecutionSettings:
-        return ExecutionSettings.from_options(self._operation.rows[0].options)
-
     def bind(self, work: Calculation) -> Calculation:
         """Reuse the private curves only for this exact operation and scan."""
         from erlab._provenance import _fit
         from erlab._provenance._checkpoint import same_input
 
-        if work.operations != (self._operation,) or work.execution != self.execution:
+        if work.operations != (self._operation,):
             raise ValueError("The fit settings have changed")
         results = []
         for curve, row in zip(self._curves, self._operation.rows, strict=True):
@@ -671,9 +670,7 @@ class ResolutionOperation(ToolProvenanceOperation):
             erlab.analysis.gold.quick_fit, args=(selection,), kwargs=fit.fit_arguments()
         )
         expression = call.expression({"data": input_name}, multiline=True)
-        return ExecutionSettings.from_options(fit.options).wrap_code(
-            f"{output_name} = {expression}.modelfit_best_fit"
-        )
+        return f"{output_name} = {expression}.modelfit_best_fit"
 
     def calculate(
         self, inputs: Mapping[str, xr.DataArray], cancelled: Callable[[], bool]

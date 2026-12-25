@@ -23,7 +23,6 @@ if typing.TYPE_CHECKING:
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._model import ToolProvenanceOperation
     from erlab._provenance._records import Application, RoutineSource
-    from erlab._provenance._settings import ExecutionSettings
 
 
 def edge_report(along, centers, errors) -> xr.Dataset:
@@ -69,29 +68,23 @@ class ResolutionFit(typing.NamedTuple):
     bkg_slope: bool
     max_nfev: int
     timeout: float
-    options: dict[str, bool | str]
 
     def fit_arguments(self) -> dict[str, typing.Any]:
         params = self._asdict()
-        for key in ("along", "y_range", "timeout", "options"):
+        for key in ("along", "y_range", "timeout"):
             del params[key]
         if not self.max_nfev:
             del params["max_nfev"]
         return params
 
     def run(self, data: xr.DataArray, cancelled: Callable[[], bool]) -> xr.Dataset:
-        from erlab._provenance._settings import ExecutionSettings
 
         if data.ndim != 2 or set(data.dims) != {"eV", self.along}:
             raise ValueError(f"Resolution fitting requires {self.along!r} and 'eV'")
-        settings = ExecutionSettings.from_options(self.options)
-        curve = settings.run_isolated(
-            data.sel({self.along: slice(*self.y_range)}).mean,
-            [self.along],
-            keep_attrs=True,
+        curve = data.sel({self.along: slice(*self.y_range)}).mean(
+            [self.along], keep_attrs=True
         )
-        ds = settings.run_local(
-            fit_resolution_curve,
+        ds = fit_resolution_curve(
             curve,
             self.fit_arguments(),
             start=time.perf_counter(),
@@ -133,7 +126,6 @@ class Calculation:
 
     inputs: Mapping[str, xr.DataArray]
     operations: tuple[ToolProvenanceOperation, ...]
-    execution: ExecutionSettings
     # Optional, private numerical results for the *same* revision of each input.
     # Dropping them can change latency only. They never carry a recipe.
     previous: tuple[ToolProvenanceOperation, tuple[xr.Dataset, ...]] | None = None
@@ -171,7 +163,7 @@ class Calculation:
             data = data.compute()
         for step in self.operations[:-1]:
             with operation_context(step):
-                data = apply_operation(step, data, self.execution)
+                data = apply_operation(step, data)
         return data
 
     def edited(
@@ -200,9 +192,7 @@ class Calculation:
             # All fit instructions still come from the two operations.
             report = read_report()
             if report is not None:
-                return replace(
-                    self, execution=accepted.execution, previous=(old, (report,))
-                )
+                return replace(self, previous=(old, (report,)))
         return self
 
     @cached_property
@@ -282,9 +272,7 @@ class Calculation:
         if type(operation) is RemoveMeshOperation and self.secondary_steps:
             with operation_context(operation):
                 corrected, mesh, shift, original_fft, corrected_fft, _, mask = (
-                    self.execution.run_isolated(
-                        operation.invocation(full_output=True).evaluate, self.inputs
-                    )
+                    operation.invocation(full_output=True).evaluate(self.inputs)
                 )
                 return CalculationResult(
                     corrected,
@@ -305,7 +293,7 @@ class Calculation:
             data = self.processed_input()
             with operation_context(operation):
                 return CalculationResult(
-                    apply_operation(operation, data, self.execution), processed=data
+                    apply_operation(operation, data), processed=data
                 )
         if type(operation) is GoldFitOperation:
             with operation_context(operation):
@@ -320,28 +308,13 @@ class Calculation:
                     )
                 else:
                     data = self.inputs["data"]
-                    if operation.bin_size != (1, 1):
-                        # Only binning needs xarray's numerical backend. The
-                        # host keeps the fit pool for progress and cancellation.
-                        data, temp = self.execution.run_isolated(
-                            erlab.analysis.gold._prepare_edge,
-                            data,
-                            operation.along,
-                            operation.bin_size,
-                            operation.temp,
-                            operation.use_step_edge,
-                        )
-                        operation = operation.model_copy(
-                            update={"temp": temp, "bin_size": (1, 1)}
-                        )
-                    centers, errors = self.execution.run_local(
-                        operation.fit_edge,
+                    centers, errors = operation.fit_edge(
                         data,
                         cancelled=cancelled,
                         parallel_obj=parallel_obj,
                         n_jobs=n_jobs if parallel_obj is None else None,
                     )
-                model = self.execution.run_local(operation.fit_model, centers, errors)
+                model = operation.fit_model(centers, errors)
                 return CalculationResult(
                     erlab.analysis.gold.edge_model_data(model),
                     edge_report(centers[operation.along], centers, errors),
@@ -352,7 +325,6 @@ class Calculation:
                 data = apply_operation(
                     operation,
                     self.inputs["data"],
-                    self.execution,
                     inputs={k: v for k, v in self.inputs.items() if k != "data"},
                     authorization=authorization if self.code_entries else None,
                     routine_source=routine_source,
@@ -375,7 +347,6 @@ class CompletedCalculation:
         self,
         data: xr.DataArray,
         operation: ToolProvenanceOperation,
-        execution: ExecutionSettings,
         *,
         cancelled: Callable[[], bool] = lambda: False,
         parallel_obj: typing.Any = None,
@@ -399,26 +370,18 @@ class CompletedCalculation:
             raise TypeError("Expected a standalone native calculation")
         self._operation = copy.deepcopy(operation)
         self._data = protected_data(data)
-        self._execution = execution
-        work = Calculation({"data": self._data}, (self._operation,), execution)
+        work = Calculation({"data": self._data}, (self._operation,))
         if previous is not None:
             from erlab._provenance._records import Application
 
             previous._check_input(self._data)
-            accepted = Application(
-                previous._operation, (("data", "data"),), previous._execution
-            )
+            accepted = Application(previous._operation, (("data", "data"),))
             work = work.edited(accepted, (), lambda: previous._result.report)
-            self._execution = work.execution
         self._result = work.run(cancelled, parallel_obj=parallel_obj, n_jobs=n_jobs)
 
     @property
     def operation(self) -> ToolProvenanceOperation:
         return copy.deepcopy(self._operation)
-
-    @property
-    def execution(self) -> ExecutionSettings:
-        return self._execution
 
     def _check_input(self, data: xr.DataArray) -> None:
         from erlab._provenance._checkpoint import same_input
@@ -445,7 +408,7 @@ class CompletedCalculation:
         )
 
     def accept(self, work: Calculation) -> CalculationResult:
-        if work.operations != (self._operation,) or work.execution != self._execution:
+        if work.operations != (self._operation,):
             raise ValueError("The calculation settings have changed")
         self._check_input(work.inputs["data"])
         return self.view()

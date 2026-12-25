@@ -575,7 +575,7 @@ def test_expression_model_keeps_initialized_constants_outside_the_console(qtbot)
     result.params["a"].value = 1000
     from erlab._provenance._calculation import Calculation
 
-    work = Calculation({"data": data}, (completed.operation,), completed.execution)
+    work = Calculation({"data": data}, (completed.operation,))
     _, (curve,) = completed.bind(work).previous
     replay = curve.modelfit_results.item()
     np.testing.assert_allclose(replay.eval(x=x), replay.params["a"].value * x + 4)
@@ -5377,7 +5377,6 @@ def _curve_worker(*, completion=None, weights=None):
         model_kwargs={"degree": 1},
         parameters={"c0": {"value": 1.0}, "c1": {"value": 0.0}},
         method="least_squares",
-        options=fit1d.ExecutionSettings.capture().as_dict(),
     )
     inputs = {"data": _make_1d_data()}
     if weights is not None:

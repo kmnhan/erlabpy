@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import functools
 import os
 import sys
 import threading
@@ -202,6 +201,7 @@ def run_stored_python(
     /,
     *args: typing.Any,
     defer: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> _T:
     """Finish managed results in the worker. Standalone calls may stay lazy."""
     return _run_isolated(
@@ -210,28 +210,8 @@ def run_stored_python(
         function,
         defer,
         *args,
-        independent=not defer,
-    )
-
-
-def run_native(
-    settings: ExecutionSettings,
-    function: Callable[..., _T],
-    /,
-    *args: typing.Any,
-    cancelled: Callable[[], bool] | None = None,
-    **kwargs: typing.Any,
-) -> _T:
-    """Build native arrays with the recorded options and keep their Dask keys."""
-    if cancelled is not None:
-        # A fit still checks its own timeout. Cancellation stops the process.
-        kwargs["cancelled"] = lambda: False
-    return _run_isolated(
-        WorkerContext.capture(settings),
-        functools.partial(function, **kwargs),
-        *args,
         cancelled=cancelled,
-        independent=True,
+        independent=not defer,
     )
 
 

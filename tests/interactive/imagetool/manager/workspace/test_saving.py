@@ -10532,7 +10532,8 @@ def test_memory_checkpoint_replays_float32_mean_after_reopen(
                 placement="detach",
                 output_name="averaged",
             )
-            expected = manager._node_for_target(uid).data_for_role("source")
+            saved = manager._node_for_target(uid).data_for_role("source")
+            xr.testing.assert_identical(saved, scan.qsel.mean("z"))
             path = tmp_path / "mean.itws"
             controller = manager._workspace_controller
             controller.saving._save_workspace_document(path)
@@ -10555,6 +10556,10 @@ def test_memory_checkpoint_replays_float32_mean_after_reopen(
             )
             assert restored_input.chunks is None
             assert len(reads) == 1
+            xr.testing.assert_identical(
+                manager._node_for_target(uid).data_for_role("source"), saved
+            )
+            expected = restored_input.qsel.mean("z")
             manager._set_metadata_node(manager._node_for_target(uid))
             copied = []
             monkeypatch.setattr(

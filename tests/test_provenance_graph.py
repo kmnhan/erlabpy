@@ -14,13 +14,12 @@ from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Reci
 from erlab._provenance._calculation import Calculation, CalculationResult
 from erlab._provenance._calls import Call, CallOperation
 from erlab._provenance._graph import Installation
-from erlab._provenance._operations import GoldFitOperation, SqueezeOperation
+from erlab._provenance._operations import GoldFitOperation
 from erlab._provenance._records import ToolInput
 
 
 @dataclass(frozen=True)
 class Scale:
-    option_independent = True
     factor: int
 
     def input_slots(self):
@@ -31,8 +30,6 @@ class Scale:
 
 
 class Add:
-    option_independent = True
-
     def input_slots(self):
         return ("other",)
 
@@ -43,13 +40,6 @@ class Add:
 @pytest.fixture
 def graph() -> ProvenanceGraph:
     return ProvenanceGraph()
-
-
-def _following(uid, *operations):
-    from erlab._provenance._settings import ExecutionSettings
-
-    settings = ExecutionSettings.capture()
-    return {uid: [(op, settings) for op in operations]}
 
 
 def test_publication_cannot_pair_an_expression_with_unrelated_values(graph):
@@ -135,7 +125,7 @@ def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph, monke
         refreshed = graph.refresh("result")
     assert graph.data(refreshed).item() == 12
     assert [array.item() for array in calls] == [6, 12]
-    assert calls[0].attrs == {"units": "counts"}
+    assert not calls[0].attrs
     assert not graph.is_stale("result")
 
 
@@ -640,14 +630,10 @@ def test_failed_call_cannot_change_the_input_metadata(graph, route):
         raise ValueError("Rejected selection")
 
     class Edit(CallOperation):
-        option_independent = True
-
         def invocation(self):
             return Call.function(edit, args=(InputRef("data"),))
 
     class ParentEdit(Edit):
-        option_independent = True
-
         def apply(self, data, *, parent_data):
             return edit(parent_data)
 
@@ -689,8 +675,6 @@ def test_running_a_call_cannot_consume_its_recorded_arguments(graph, route):
     from erlab._provenance._operations import IselOperation
 
     class Select(IselOperation):
-        option_independent = True
-
         def invocation(self):
             return Call.method("isel", kwargs={"x": self.kwargs.pop("x", [0])})
 
@@ -913,7 +897,7 @@ def test_registration_distinguishes_shared_and_independent_dask_inputs():
 
 
 @pytest.mark.parametrize("ufunc", [False, True])
-def test_alignment_is_fixed_inside_a_recorded_call(graph, monkeypatch, ufunc):
+def test_graph_and_tool_align_inputs_at_execution(graph, ufunc):
     from erlab._provenance._operations import ArithmeticOperation, UfuncOperation
 
     left = xr.DataArray([1, 2, 3], coords={"x": [0, 1, 2]}, name="scan")
@@ -929,21 +913,11 @@ def test_alignment_is_fixed_inside_a_recorded_call(graph, monkeypatch, ufunc):
         {},
     )
     operation = UfuncOperation(name="add") if ufunc else ArithmeticOperation(symbol="+")
-    method = "__array_ufunc__" if ufunc else "__add__"
-    original = getattr(xr.DataArray, method)
-
-    def overlap(*args, **kwargs):
-        # A competing thread can install and restore this setting entirely
-        # between the checks at entry to and exit from the calculation.
-        with xr.set_options(arithmetic_join="outer"):
-            return original(*args, **kwargs)
-
-    with xr.set_options(arithmetic_join="inner"):
+    with xr.set_options(arithmetic_join="outer"):
         recipe = Recipe.bind(operation, Follow("left"), other=Follow("right"))
-        with monkeypatch.context() as changed:
-            changed.setattr(xr.DataArray, method, overlap)
-            key = graph.derive("sum", recipe)
-            graph.apply_tool("editor", operation)
+    with xr.set_options(arithmetic_join="inner"):
+        key = graph.derive("sum", recipe)
+        graph.apply_tool("editor", operation)
         actual = graph.data(key)
         assert actual.chunks is not None
         expected = xr.DataArray([6, 8], coords={"x": [1, 2]}, name="scan")
@@ -995,9 +969,8 @@ def test_mesh_selection_matches_the_published_operation(graph):
     check({None: mesh})
 
 
-def test_multi_output_calculations_use_recorded_options(gold, monkeypatch):
+def test_multi_output_calculations_match_the_public_call(gold):
     from erlab._provenance._operations import RemoveMeshOperation
-    from erlab._provenance._settings import ExecutionSettings
 
     scan = xr.DataArray(
         np.random.default_rng(7).uniform(1.0, 20.0, (11, 11)),
@@ -1020,30 +993,16 @@ def test_multi_output_calculations_use_recorded_options(gold, monkeypatch):
         degree=2,
     )
 
-    def overlap(function):
-        def run(*args, **kwargs):
-            with xr.set_options(keep_attrs=False, arithmetic_broadcast=False):
-                return function(*args, **kwargs)
-
-        return run
-
-    with xr.set_options(keep_attrs=True, arithmetic_broadcast=True):
-        for operation, source in ((mesh, scan), (fit, gold)):
-            work = Calculation(
-                {"data": source}, (operation,), ExecutionSettings.capture()
+    for operation, source in ((mesh, scan), (fit, gold)):
+        result = Calculation({"data": source}, (operation,)).run(lambda: False)
+        xr.testing.assert_allclose(result.data, operation.apply(source))
+        if operation is mesh:
+            xr.testing.assert_identical(
+                result.secondary[0],
+                mesh.model_copy(update={"output": "mesh"}).apply(scan),
             )
-            expected = work.run(lambda: False)
-            with monkeypatch.context() as change:
-                for method in ("mean", "__mul__", "__sub__"):
-                    change.setattr(
-                        xr.DataArray, method, overlap(getattr(xr.DataArray, method))
-                    )
-                actual = work.run(lambda: False)
-            xr.testing.assert_identical(actual.data, expected.data)
-            for left, right in zip(actual.secondary, expected.secondary, strict=True):
-                xr.testing.assert_identical(left, right)
-            if expected.report is not None:
-                xr.testing.assert_identical(actual.report, expected.report)
+        else:
+            assert result.report is not None
 
 
 class MeanSpectrum(GoldFitOperation):
@@ -1066,12 +1025,6 @@ def test_tool_uses_the_recorded_call_for_a_subclass(graph):
     xr.testing.assert_identical(
         graph.revision(key).producer.apply({source: scan}), expected
     )
-
-
-class NewMean(SqueezeOperation):
-    # A subclass that adds numerical work must not inherit the parent's local policy.
-    def invocation(self):
-        return Call.method("mean", args=("x",))
 
 
 @pytest.mark.parametrize("method", ["mean", "coarsen", "qsel", "window", "normalize"])
@@ -1119,7 +1072,7 @@ def test_native_reductions_use_the_public_operation_locally(graph, monkeypatch, 
         xr.testing.assert_identical(graph.data(graph.refresh("output")), expected)
 
 
-def test_shift_grid_uses_the_recorded_mean_of_the_offsets(graph, monkeypatch):
+def test_shift_grid_matches_the_mean_of_the_offsets(graph):
     from erlab._provenance._operations import ShiftFromInputOperation
 
     # A rounding difference at half a pixel can change the integer grid offset.
@@ -1133,26 +1086,22 @@ def test_shift_grid_uses_the_recorded_mean_of_the_offsets(graph, monkeypatch):
     graph.add_source("scan", scan)
     graph.add_source("offsets", shifts)
     op = ShiftFromInputOperation(along="eV", shift_coords=True)
-    reduce = xr.Variable.reduce
-
-    def overlap(*args, **kwargs):
-        with xr.set_options(use_numbagg=True):
-            return reduce(*args, **kwargs)
-
     with xr.set_options(use_numbagg=False):
         expected = op.apply_with_inputs(scan, {"shift": shifts})
-        monkeypatch.setattr(xr.Variable, "reduce", overlap)
         recipe = Recipe.bind(op, Follow("scan"), shift=Follow("offsets"))
         key = graph.derive("aligned", recipe)
     xr.testing.assert_identical(graph.data(key), expected)
 
 
-def test_live_selection_transfers_only_the_selected_operand():
+def test_live_selection_does_not_copy_unrelated_metadata():
     import threading
 
     from erlab._provenance._model import apply_live_operations
-    from erlab._provenance._operations import QSelOperation, SelectCoordOperation
-    from erlab._provenance._settings import ExecutionSettings
+    from erlab._provenance._operations import (
+        QSelOperation,
+        ReductionOperation,
+        SelectCoordOperation,
+    )
 
     # The signal owns a resource that cannot be sent to another process.
     scan = xr.DataArray(
@@ -1160,28 +1109,24 @@ def test_live_selection_transfers_only_the_selected_operand():
         coords={"y": [1.0, 2.0], "x": [1.0, 2.0]},
         attrs={"lock": threading.Lock()},
     )
-    with xr.set_options(use_numbagg=False):
-        saved = ExecutionSettings.capture()
-    with xr.set_options(use_numbagg=True):
-        result = apply_live_operations(
-            scan,
-            (
-                QSelOperation(kwargs={"y": 1.0}),
-                SelectCoordOperation(coord_name="x"),
-                NewMean(),
-            ),
-            sort_coords=False,
-            routine_source=None,
-            authorization=None,
-            execution=saved,
-        )
+    result = apply_live_operations(
+        scan,
+        (
+            QSelOperation(kwargs={"y": 1.0}),
+            SelectCoordOperation(coord_name="x"),
+            ReductionOperation(method="mean", dim="x"),
+        ),
+        sort_coords=False,
+        routine_source=None,
+        authorization=None,
+    )
     xr.testing.assert_identical(result, scan.qsel(y=1.0).x.mean())
 
 
 @pytest.mark.parametrize(
-    "method", ["normalize", "leading_edge", "divide", "symmetrize", "scalar", "new"]
+    "method", ["normalize", "leading_edge", "divide", "symmetrize", "scalar"]
 )
-def test_native_calls_use_recorded_options_during_execution(graph, monkeypatch, method):
+def test_native_calls_match_selection_and_replay(graph, method):
     from erlab._provenance._model import apply_live_operations
     from erlab._provenance._operations import (
         ArithmeticOperation,
@@ -1197,7 +1142,6 @@ def test_native_calls_use_recorded_options_during_execution(graph, monkeypatch, 
         "divide": DivideByCoordOperation(coord_name="monitor"),
         "symmetrize": SymmetrizeOperation(dim="x", center=1.0, average=True),
         "scalar": ArithmeticOperation.from_scalar("+", np.int16(2)),
-        "new": NewMean(),
     }[method]
     scan = xr.DataArray(
         np.arange(1.0, 49.0).reshape(12, 4),
@@ -1206,17 +1150,11 @@ def test_native_calls_use_recorded_options_during_execution(graph, monkeypatch, 
     ).assign_coords(monitor=("x", np.arange(1.0, 13.0)))
     scan["y"].attrs["units"] = "degree"
     source = graph.add_source("scan", scan)
-    evaluate = CallOperation.evaluate
-
-    def overlap(*args, **kwargs):
-        # The competing options disappear again before the caller regains control.
-        with xr.set_options(keep_attrs=False, arithmetic_broadcast=False):
-            return evaluate(*args, **kwargs)
-
-    with xr.set_options(keep_attrs=True, arithmetic_broadcast=True):
+    with xr.set_options(keep_attrs=False):
+        recipe = Recipe.bind(op, Follow("scan"))
+    with xr.set_options(keep_attrs=True):
         expected = op.apply(scan)
-        monkeypatch.setattr(CallOperation, "evaluate", overlap)
-        key = graph.derive("result", Recipe.bind(op, Follow("scan")))
+        key = graph.derive("result", recipe)
         xr.testing.assert_identical(graph.data(key), expected)
         replay = graph.revision(key).producer
         xr.testing.assert_identical(replay.apply({source: scan}), expected)
@@ -1230,9 +1168,7 @@ def test_native_calls_use_recorded_options_during_execution(graph, monkeypatch, 
 @pytest.mark.parametrize(
     "method", ["__add__", "__array_ufunc__", "mean", "clip", "coarsen"]
 )
-def test_recorded_attributes_survive_a_temporary_option_change(
-    graph, monkeypatch, method, keep
-):
+def test_lazy_operations_follow_the_current_attribute_policy(graph, method, keep):
     from erlab._provenance._operations import (
         ArithmeticOperation,
         ClipOperation,
@@ -1262,28 +1198,18 @@ def test_recorded_attributes_survive_a_temporary_option_change(
     )
     scan["eV"].attrs["units"] = "eV"
     source = graph.add_source("scan", scan.chunk(x=1))
-    target = xr.DataArray
-    if method == "coarsen":
-        target, method = type(scan.coarsen(eV=2)), "mean"
-    original = getattr(target, method)
-
-    def overlap(*args, **kwargs):
-        with xr.set_options(keep_attrs=keep is False):
-            return original(*args, **kwargs)
-
+    with xr.set_options(keep_attrs=keep is False):
+        recipe = Recipe.bind(operation, Follow("scan"))
     with xr.set_options(keep_attrs=keep):
         expected = operation.apply(scan)
-        recipe = Recipe.bind(operation, Follow("scan"))
-        with monkeypatch.context() as changed:
-            changed.setattr(target, method, overlap)
-            result = graph.data(graph.derive("result", recipe))
+        result = graph.data(graph.derive("result", recipe))
     assert result.chunks is not None
     xr.testing.assert_identical(result.compute(), expected)
     xr.testing.assert_identical(graph.data(source).compute(), scan)
 
 
 @pytest.mark.parametrize("keep", [True, False])
-def test_explicit_attribute_argument_overrides_the_recorded_option(graph, keep):
+def test_explicit_attribute_argument_overrides_the_default(graph, keep):
     from erlab._provenance._operations import ClipOperation, ReductionOperation
 
     scan = xr.DataArray([1.0, 2.0], attrs={"units": "counts"})
@@ -1334,7 +1260,7 @@ def test_native_replay_with_other_settings_shares_lazy_input_reads(tmp_path):
     for actual, expected in ((first, [2.0, 3.0]), (second, [3.0, 4.0])):
         xr.testing.assert_identical(
             actual,
-            xr.DataArray(expected, dims="x", name="counts", attrs={"sample": "Au"}),
+            xr.DataArray(expected, dims="x", name="counts"),
         )
     assert log.read_text().splitlines() == ["0"]
 
@@ -1469,11 +1395,12 @@ def test_submit_keeps_selection_steps_editable_after_refresh(graph) -> None:
     graph.add_source("scan", scan)
     graph.submit(
         {"cut": Recipe.bind(IselOperation(kwargs={"x": slice(1, 3)}), Follow("scan"))},
-        then=_following(
-            "cut",
-            SelOperation(kwargs={"y": slice(3.0, 1.0)}),
-            QSelOperation(kwargs={"z": 2.0, "z_width": 2.0}),
-        ),
+        then={
+            "cut": (
+                SelOperation(kwargs={"y": slice(3.0, 1.0)}),
+                QSelOperation(kwargs={"z": 2.0, "z_width": 2.0}),
+            )
+        },
     )
     original = graph.current_revision("cut")
     graph.replace("scan", Recipe.bind(Scale(2), Follow("scan")))
@@ -1513,9 +1440,9 @@ def test_submit_captures_later_steps_before_evaluation(graph) -> None:
     graph.add_source("scan", scan)
     request = {"cut": Recipe.bind(ChangeSelection(2), Follow("scan"))}
     with pytest.raises(ValueError, match="additional inputs"):
-        graph.submit(request, then=_following("cut", Add()))
+        graph.submit(request, then={"cut": (Add(),)})
     assert graph.entry_ids == ("scan",)
-    graph.submit(request, then=_following("cut", *following))
+    graph.submit(request, then={"cut": following})
     xr.testing.assert_identical(
         graph.data(graph.current_revision("cut")), 2 * scan.isel(x=slice(0, 2))
     )
@@ -1538,11 +1465,11 @@ def test_batch_captures_each_sequence_before_the_first_calculation(graph) -> Non
         "cut": Recipe.bind(Scale(3), Follow("scan")),
     }
     with pytest.raises(ValueError, match="matching result"):
-        graph.submit(requests, then=_following("missing", selection))
+        graph.submit(requests, then={"missing": (selection,)})
     with pytest.raises(ValueError, match="additional inputs"):
-        graph.submit(requests, then=_following("cut", Add()))
+        graph.submit(requests, then={"cut": (Add(),)})
     assert graph.entry_ids == ("scan",)
-    graph.submit(requests, then=_following("cut", selection))
+    graph.submit(requests, then={"cut": (selection,)})
     xr.testing.assert_identical(graph.data(graph.current_revision("whole")), 2 * scan)
     xr.testing.assert_identical(graph.data(graph.current_revision("cut")), 3 * scan[:2])
     graph.replace("scan", Recipe.bind(Scale(5), Follow("scan")))
@@ -2222,11 +2149,14 @@ def test_reverting_a_recipe_preserves_other_reasons_to_refresh(graph):
         source_role = Recipe.bind(scale, Follow("scan", "source"))
         different_input = Recipe.bind(scale, Pin(other))
     with xr.set_options(keep_attrs=False):
-        different_execution = Recipe.bind(scale, Follow("scan"))
+        same_call = Recipe.bind(scale, Follow("scan"))
     graph.derive("cut", original)
     result = graph.derive("result", Recipe.bind(Scale(3), Follow("cut")))
 
-    for changed in (source_role, different_input, different_execution):
+    graph.set_recipe("cut", same_call)
+    assert not graph.is_stale("cut")
+    assert not graph.is_stale("result")
+    for changed in (source_role, different_input):
         graph.set_recipe("cut", changed)
         assert graph.is_stale("cut")
         assert graph.is_stale("result")
@@ -2392,7 +2322,6 @@ def test_overlapping_calculations_leave_unrelated_arithmetic_alone(monkeypatch, 
     from concurrent.futures import ThreadPoolExecutor
 
     from erlab._provenance._operations import DenoiseOperation
-    from erlab._provenance._settings import ExecutionSettings
     from erlab.analysis.image.ml import _denoise
 
     entered = [threading.Event(), threading.Event()]
@@ -2410,16 +2339,7 @@ def test_overlapping_calculations_leave_unrelated_arithmetic_alone(monkeypatch, 
     second = xr.DataArray([5, 6, 7], coords={"eV": [1, 2, 3]})
     scan = xr.DataArray(np.ones((8, 8)), dims=("eV", "alpha"))
     operation = DenoiseOperation(resize=8, tta=False)
-    jobs = []
-    for i, join in enumerate(("outer", "left")):
-        with xr.set_options(
-            arithmetic_join=join, arithmetic_broadcast=False, keep_attrs=False
-        ):
-            jobs.append(
-                Calculation(
-                    {"data": scan + i}, (operation,), ExecutionSettings.capture(), None
-                )
-            )
+    jobs = [Calculation({"data": scan + i}, (operation,)) for i in range(2)]
 
     observed = []
     with (
@@ -2428,18 +2348,18 @@ def test_overlapping_calculations_leave_unrelated_arithmetic_alone(monkeypatch, 
         ),
         ThreadPoolExecutor(2) as pool,
     ):
-        expected = ExecutionSettings.capture()
+        expected = xr.get_options()
         futures = []
         try:
             for i, job in enumerate(jobs):
                 futures.append(pool.submit(job.run, lambda: False))
                 assert entered[i].wait(10)
-                observed.append((ExecutionSettings.capture(), first + second))
+                observed.append((xr.get_options(), first + second))
             for i in order:
                 release[i].set()
                 result = futures[i].result(timeout=10)
                 np.testing.assert_array_equal(result.data, 2 * (i + 1))
-                observed.append((ExecutionSettings.capture(), first + second))
+                observed.append((xr.get_options(), first + second))
         finally:
             for gate in release:
                 gate.set()
@@ -2456,15 +2376,16 @@ def test_cancel_isolated_calculation_and_reuse_worker(tmp_path):
     from concurrent.futures import CancelledError
 
     from erlab._provenance._settings import ExecutionSettings
+    from erlab.extensions._routine import run_stored_python
 
     started = tmp_path / "fitting"
     cancel = threading.Event()
 
-    def fit(*, cancelled):
+    def fit():
         started.touch()
         # The test must finish even if the parent stops observing cancellation.
         deadline = time.monotonic() + 5
-        while not cancelled() and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
             time.sleep(0.02)
         raise AssertionError("The cancelled fit was allowed to finish")
 
@@ -2476,12 +2397,12 @@ def test_cancel_isolated_calculation_and_reuse_worker(tmp_path):
     with xr.set_options(arithmetic_join="inner", keep_attrs=False):
         saved = ExecutionSettings.from_options({"arithmetic_join": "outer"})
         with pytest.raises(CancelledError):
-            saved.run_isolated(fit, cancelled=interrupted)
+            run_stored_python(saved, fit, cancelled=interrupted)
         assert cancel.is_set()
         left = xr.DataArray([1, 2], coords={"x": [0, 1]}, attrs={"sample": "Au"})
         right = xr.DataArray([4, 5], coords={"x": [1, 2]})
         xr.testing.assert_identical(
-            saved.run_isolated(left.__add__, right),
+            run_stored_python(saved, left.__add__, right),
             xr.DataArray([np.nan, 6, np.nan], coords={"x": [0, 1, 2]}),
         )
         xr.testing.assert_identical(left + right, xr.DataArray([6], coords={"x": [1]}))
@@ -2582,23 +2503,6 @@ def test_calculation_request_owns_report_and_rejects_superseded_inputs():
 
 
 @patch.object(Calculation, "synchronous", False)
-def test_worker_cannot_change_a_requested_execution_setting():
-    from erlab._provenance._operations import RenameOperation
-
-    graph, jobs = _worker_graph()
-    key = graph.add_source("scan", xr.DataArray([1.0], name="scan"))
-    graph.register_tool(
-        "tool", (ToolInput("data", Follow("scan"), key, primary=True),), {}
-    )
-    with xr.set_options(keep_attrs=True):
-        graph.apply_tool("tool", RenameOperation(name="output"))
-    with xr.set_options(keep_attrs=False):
-        _finish_one(graph, jobs)
-        assert graph.tool_application("tool").execution.as_dict()["keep_attrs"]
-        assert not xr.get_options()["keep_attrs"]
-
-
-@patch.object(Calculation, "synchronous", False)
 def test_worker_cannot_redirect_the_accepted_input():
     from dataclasses import FrozenInstanceError
 
@@ -2647,7 +2551,7 @@ def test_tool_request_preserves_selection_kind_without_a_host(graph, kind, order
     assert tuple(selected.coords) == order
 
 
-def test_later_calculation_preserves_selection_settings(graph):
+def test_later_calculation_preserves_explicit_selection_arguments(graph):
     from erlab._provenance._operations import ReductionOperation, RenameOperation
     from erlab._provenance._recorded_code import _emit_recorded_lineage
 
@@ -2656,7 +2560,7 @@ def test_later_calculation_preserves_selection_settings(graph):
     )
     key = graph.add_source("scan", raw)
     with xr.set_options(keep_attrs=True):
-        mean = ReductionOperation(method="mean", dim="run")
+        mean = ReductionOperation(method="mean", dim="run", keep_attrs=True)
         item = ToolInput("data", Follow("scan"), key, (mean,), primary=True)
         graph.register_tool("tool", (item,), {})
         selected = raw.mean("run")
@@ -2696,7 +2600,7 @@ def test_request_does_not_expose_mutable_selection_parameters(graph):
     )
 
 
-@pytest.mark.parametrize("change", ["selection", "options", "role", "revision"])
+@pytest.mark.parametrize("change", ["selection", "role", "revision"])
 def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._operations import IselOperation, RenameOperation
@@ -2716,8 +2620,6 @@ def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
         item = item.model_copy(
             update={"selection": (IselOperation(kwargs={"x": slice(None, -1)}),)}
         )
-    elif change == "options":
-        item = item.model_copy(update={"options": {"keep_attrs": False}})
     elif change == "role":
         item = item.model_copy(update={"binding": ("follow", "scan", "source")})
     else:
@@ -3564,7 +3466,7 @@ def test_new_input_skips_history_of_stale_followers(graph, monkeypatch):
     graph.add_source("scan", xr.DataArray(1))
     graph.submit(
         {"cut": Recipe.bind(RenameOperation(name="first"), Follow("scan"))},
-        then=_following("cut", *(RenameOperation(name=f"step{i}") for i in range(32))),
+        then={"cut": (*(RenameOperation(name=f"step{i}") for i in range(32)),)},
     )
     graph.adopt_checkpoint("scan", "new", xr.DataArray(2))
     assert graph.is_stale("cut")
@@ -3876,34 +3778,6 @@ def test_undo_preserves_a_later_change_to_one_of_two_settings(graph, independent
         graph.data(graph.refresh("cut")),
         _converted(scan, _conversion(scan, independent, hv=62.0)),
     )
-
-
-def test_reverting_output_edit_preserves_pending_execution_settings(graph):
-    from erlab._provenance._operations import GoldCorrectionOperation
-    from erlab._provenance._operations._analysis import GoldShiftEdit
-
-    graph.add_source("scan", _angle_scan())
-    graph.add_source(
-        "model",
-        xr.DataArray(
-            [0.05, 0.01],
-            coords={"param": ["c0", "c1"]},
-            attrs={"gold_edge_model": "polynomial"},
-        ),
-    )
-    binding = graph.tool_output("model", "corrected")
-    with xr.set_options(keep_attrs=True):
-        initial = Recipe.bind(GoldCorrectionOperation(), binding, target=Follow("scan"))
-    graph.derive("corrected", initial)
-    with xr.set_options(keep_attrs=False):
-        pending = Recipe.bind(GoldCorrectionOperation(), binding, target=Follow("scan"))
-    graph.set_recipe("corrected", pending)
-    assert graph.is_stale("corrected")
-
-    changes = graph.update_tool_output(binding, GoldShiftEdit(False))
-    graph.revert_tool_edits(changes)
-    assert graph.entry("corrected").recipe == pending
-    assert graph.is_stale("corrected")
 
 
 def test_reverting_a_tool_edit_cancels_only_obsolete_auto_work():
@@ -4487,40 +4361,38 @@ def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, scales):
         "resolution": {"kx": 0.02, "kz": 0.02},
         "jacobian": True,
     }
-    with xr.set_options(keep_attrs=True):
-        graph.submit(
-            {
-                "map": Recipe.bind(
-                    KspaceConfigurationOperation(configuration=1), Follow("scan")
-                )
-            },
-            then=_following(
-                "map",
+    graph.submit(
+        {
+            "map": Recipe.bind(
+                KspaceConfigurationOperation(configuration=1), Follow("scan")
+            )
+        },
+        then={
+            "map": (
                 KspaceWorkFunctionOperation(work_function=4.5),
                 KspaceInnerPotentialOperation(inner_potential=10.0),
                 KspaceSetNormalOperation(**normal),
                 KspaceConvertOperation(**options),
-            ),
-        )
+            )
+        },
+    )
 
     def check_result(input_revision, angles):
-        with xr.set_options(keep_attrs=True):
-            prepared = angles.kspace.as_configuration(1)
-            prepared.kspace.analyzer_work_function = 4.5
-            prepared.kspace.inner_potential = 10.0
-            prepared.kspace.set_normal(**normal)
-            expected = prepared.kspace.convert(**options)
+        prepared = angles.kspace.as_configuration(1)
+        prepared.kspace.analyzer_work_function = 4.5
+        prepared.kspace.inner_potential = 10.0
+        prepared.kspace.set_normal(**normal)
+        expected = prepared.kspace.convert(**options)
         result = graph.current_revision("map")
         xr.testing.assert_identical(graph.data(result), expected)
         xr.testing.assert_identical(graph.data(input_revision), angles)
         namespace = {"angles": angles.copy(deep=True)}
-        with xr.set_options(keep_attrs=False):
-            code = _emit_recorded_lineage(
-                graph.recorded_lineage(result),
-                source_names={input_revision: "angles"},
-                output_name="momentum",
-            )
-            exec(code, namespace)  # noqa: S102
+        code = _emit_recorded_lineage(
+            graph.recorded_lineage(result),
+            source_names={input_revision: "angles"},
+            output_name="momentum",
+        )
+        exec(code, namespace)  # noqa: S102
         xr.testing.assert_identical(namespace["angles"], angles)
         xr.testing.assert_identical(namespace["momentum"], expected)
 
@@ -4581,11 +4453,12 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
     )
     graph.submit(
         {"cut": Recipe.bind(short[0], Follow("scan"))},
-        then=_following(
-            "cut",
-            *short[1:],
-            *((ThinOperation(mode="global", factor=2),) if after else ()),
-        ),
+        then={
+            "cut": (
+                *short[1:],
+                *((ThinOperation(mode="global", factor=2),) if after else ()),
+            )
+        },
     )
 
     def check(expected, source_id, expected_group):
@@ -4703,7 +4576,7 @@ def test_group_membership_follows_recorded_steps_on_each_branch(graph):
         source = f"{name}_scan"
         graph.add_source(source, xr.DataArray(np.arange(4) + offset, dims="x"))
         graph.submit(
-            {name: Recipe.bind(select, Follow(source))}, then=_following(name, rename)
+            {name: Recipe.bind(select, Follow(source))}, then={name: (rename,)}
         )
         last = graph.current_revision(name)
         first = graph.revision(last).producer.inputs[0][1]
@@ -4742,7 +4615,7 @@ def test_saved_group_rejects_a_cycle_before_graph_restore(graph):
     graph.add_source("scan", xr.DataArray(np.arange(4), dims="x"))
     graph.submit(
         {"result": Recipe.bind(select, Follow("scan"))},
-        then=_following("result", rename),
+        then={"result": (rename,)},
     )
     key = graph.current_revision("result")
     payload = GraphDocument.capture(graph).model_dump(mode="json")
@@ -5565,8 +5438,6 @@ def test_mutating_repeated_operand_preserves_source_and_sibling(graph, route):
         notes: list[str] = field(compare=False)
 
     class EditNotes:
-        option_independent = True
-
         def input_slots(self):
             return ("other",)
 
@@ -5895,72 +5766,68 @@ def _check_saved_operations():
     setter_result = data.copy(deep=True)
     setter_result.kspace.analyzer_work_function = 4.2
     operand = (("data", "A"),)
-    with xr.set_options(keep_attrs=True):
-        cases = [
-            (RenameOperation(name="data"), operand, {"A": data}, data.rename("data")),
+    cases = [
+        (RenameOperation(name="data"), operand, {"A": data}, data.rename("data")),
+        (
+            TransposeOperation(dims=("x", "y")),
+            operand,
+            {"A": data},
+            data.transpose("x", "y"),
+        ),
+        (
+            AffineCoordOperation(
+                coord_name="x",
+                scale=1,
+                offset=21.2,
+                offset_coord="ref",
+                offset_coord_sign=-1,
+            ),
+            operand,
+            {"A": data},
+            data,
+        ),
+        (NormalizeOperation(dims=("x",)), operand, {"A": data}, normalized),
+        (
+            KspaceWorkFunctionOperation(work_function=4.2),
+            operand,
+            {"A": data},
+            setter_result,
+        ),
+        (
+            ConcatOperation(dim="part", input_count=3),
+            (*operand, ("other_0", "B"), ("other_1", "A")),
+            {"A": data, "B": -data},
+            xr.concat([data, -data, data], dim="part"),
+        ),
+    ]
+    spectrum = xr.DataArray(
+        np.arange(1, 65, dtype=float).reshape(8, 8),
+        dims=("alpha", "eV"),
+        coords={"alpha": np.arange(8), "eV": np.arange(8)},
+    )
+    peaks = ((4, 4), (4, 6), (4, 2))
+    args = {"first_order_peaks": peaks, "order": 1, "n_pad": 0, "roi_hw": 2}
+    corrected, mesh = erlab.analysis.mesh.remove_mesh(spectrum, **args)
+    for output, expected in (("corrected", corrected), ("mesh", mesh)):
+        cases.append(
             (
-                TransposeOperation(dims=("x", "y")),
+                RemoveMeshOperation(**args, output=output),
                 operand,
-                {"A": data},
-                data.transpose("x", "y"),
-            ),
-            (
-                AffineCoordOperation(
-                    coord_name="x",
-                    scale=1,
-                    offset=21.2,
-                    offset_coord="ref",
-                    offset_coord_sign=-1,
-                ),
-                operand,
-                {"A": data},
-                data,
-            ),
-            (NormalizeOperation(dims=("x",)), operand, {"A": data}, normalized),
-            (
-                KspaceWorkFunctionOperation(work_function=4.2),
-                operand,
-                {"A": data},
-                setter_result,
-            ),
-            (
-                ConcatOperation(dim="part", input_count=3),
-                (*operand, ("other_0", "B"), ("other_1", "A")),
-                {"A": data, "B": -data},
-                xr.concat([data, -data, data], dim="part"),
-            ),
-        ]
-        spectrum = xr.DataArray(
-            np.arange(1, 65, dtype=float).reshape(8, 8),
-            dims=("alpha", "eV"),
-            coords={"alpha": np.arange(8), "eV": np.arange(8)},
+                {"A": spectrum},
+                expected,
+            )
         )
-        peaks = ((4, 4), (4, 6), (4, 2))
-        args = {"first_order_peaks": peaks, "order": 1, "n_pad": 0, "roi_hw": 2}
-        corrected, mesh = erlab.analysis.mesh.remove_mesh(spectrum, **args)
-        for output, expected in (("corrected", corrected), ("mesh", mesh)):
-            cases.append(
-                (
-                    RemoveMeshOperation(**args, output=output),
-                    operand,
-                    {"A": spectrum},
-                    expected,
-                )
-            )
-        for operation, slots, inputs, expected in cases:
-            restored = parse_tool_provenance_operation(
-                operation.model_dump(mode="json")
-            )
-            applied = Application(restored, slots)
-            names = {key: f"input_{key}" for key in inputs}
-            namespace = {names[k]: v.copy(deep=True) for k, v in inputs.items()}
-            namespace.update(xr=xr, np=np, era=erlab.analysis)
-            with xr.set_options(keep_attrs=False):
-                live = applied.apply(inputs)
-                exec(applied.code(names, output_name="result"), namespace)  # noqa: S102
-                for result in (live, namespace["result"]):
-                    assert result.dtype == expected.dtype
-                    xr.testing.assert_identical(result, expected)
+    for operation, slots, inputs, expected in cases:
+        restored = parse_tool_provenance_operation(operation.model_dump(mode="json"))
+        applied = Application(restored, slots)
+        names = {key: f"input_{key}" for key in inputs}
+        namespace = {names[k]: v.copy(deep=True) for k, v in inputs.items()}
+        namespace.update(xr=xr, np=np, era=erlab.analysis)
+        live = applied.apply(inputs)
+        exec(applied.code(names, output_name="result"), namespace)  # noqa: S102
+        for result in (live, namespace["result"]):
+            assert result.dtype == expected.dtype
+            xr.testing.assert_identical(result, expected)
     xr.testing.assert_identical(data, before)
 
 
@@ -6117,8 +5984,6 @@ def test_public_read_detaches_objects_in_deferred_results(graph, structured):
     from dask import delayed
 
     class DeferredObjects:
-        option_independent = True
-
         def input_slots(self):
             return ()
 
@@ -6499,11 +6364,9 @@ def test_worker_application_keeps_saved_options_at_dispatch():
     with xr.set_options(keep_attrs=True, arithmetic_broadcast=False):
         recipe = Recipe.bind(operation, Follow("A"))
         applied = Application(operation, (("data", "revision"),))
-    assert applied.execution == recipe._captured.execution
-    assert applied.execution.as_dict()["keep_attrs"] is False
-    assert applied.execution.as_dict()["arithmetic_broadcast"] is False
-    assert applied.operation.execution_options == applied.execution.as_dict()
-    assert applied.local_execution.options == ()
+    assert applied.operation == recipe.operation
+    assert applied.operation.execution_options["keep_attrs"] is False
+    assert applied.operation.execution_options["arithmetic_broadcast"] is False
     code = applied.code({"revision": "data"}, output_name="result")
     assert "with xr.set_options" not in code
     assert "'keep_attrs': False" in code
@@ -6695,16 +6558,15 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
         graph.submit_tool_output("result", view, original[:1])
     graph.submit_tool_output("result", view, original)
     assert not graph.is_stale("result")
-    with xr.set_options(keep_attrs=True):
-        graph.replace(
-            "result",
-            Recipe.bind(
-                ConcatOperation(dim="scan", input_count=3),
-                Follow("result"),
-                other_0=Pin(pin),
-                other_1=Follow("result"),
-            ),
-        )
+    graph.replace(
+        "result",
+        Recipe.bind(
+            ConcatOperation(dim="scan", input_count=3),
+            Follow("result"),
+            other_0=Pin(pin),
+            other_1=Follow("result"),
+        ),
+    )
     crop = IselOperation(kwargs={"kx": slice(0, 2)})
     displayed = graph.set_display_operation("result", crop)
     graph.adopt_checkpoint("reference", "replacement", raw + 10)
@@ -6731,15 +6593,13 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
     restored.update_tool_output(view, _change_conversion(original))
     assert not restored.is_stale("result")
     assert restored.is_stale("copy-result")
-    with xr.set_options(keep_attrs=False):
-        revision = restored.refresh("copy-result")
+    revision = restored.refresh("copy-result")
     converted = _converted(raw, steps)
     expected = xr.concat([converted, reference, converted], dim="scan")
     xr.testing.assert_identical(restored.data(revision), expected.isel(kx=slice(0, 2)))
     joined = restored.revision(restored.source_revision("copy-result")).producer
     assert joined.inputs[0][1] == joined.inputs[2][1]
     assert joined.inputs[1] == ("other_0", pin)
-    assert joined.execution.as_dict()["keep_attrs"] is True
     assert restored.current_revision("result") == displayed
 
 
@@ -6757,9 +6617,7 @@ def test_deleting_tool_step_does_not_transfer_ownership_to_next_step(graph, grou
         steps = stamp_operation_group(
             (*steps, RenameOperation(name="cut")), kind="selection"
         )
-    graph.submit(
-        {"cut": Recipe.bind(steps[0], view)}, then=_following("cut", *steps[1:])
-    )
+    graph.submit({"cut": Recipe.bind(steps[0], view)}, then={"cut": steps[1:]})
     key = graph.current_revision("cut")
     later = IselOperation(kwargs={"x": slice(None, 3)})
     graph.replace("cut", Recipe.bind(later, Follow("cut")))
@@ -7592,15 +7450,12 @@ def test_observer_failure_keeps_the_commit_and_auto(action, caplog):
     assert not graph.is_stale("b")
 
 
-@pytest.mark.parametrize(
-    "change", ["none", "source", "operation", "axes", "settings", "cancel"]
-)
+@pytest.mark.parametrize("change", ["none", "source", "operation", "axes", "cancel"])
 def test_only_reuse_a_filter_for_its_exact_calculation(graph, monkeypatch, change):
     import weakref
     from dataclasses import replace
 
     from erlab._provenance._graph import DisplayFilter
-    from erlab._provenance._settings import ExecutionSettings
 
     evaluated = []
     apply = Scale.apply
@@ -7626,8 +7481,6 @@ def test_only_reuse_a_filter_for_its_exact_calculation(graph, monkeypatch, chang
         view = replace(view, operation=Scale(5))
     elif change == "axes":
         view = replace(view, input_dims=raw.dims)
-    elif change == "settings":
-        view = replace(view, execution=ExecutionSettings())
     elif change == "cancel":
         ref = weakref.ref(preview)
         del preview
@@ -8065,8 +7918,6 @@ def test_edit_an_earlier_application_keeps_recorded_and_live_inputs(graph):
 def test_edit_replaced_secondary_operand_used_in_two_slots(graph):
     @dataclass(frozen=True)
     class Combine:
-        option_independent = True
-
         def input_slots(self):
             return ("first", "second")
 
@@ -8573,20 +8424,18 @@ def test_recorded_datetime_indexer(graph, reopen):
         assert result.timestamp.dtype == np.dtype("datetime64[ns]")
 
 
-def test_reorder_preserves_each_execution_and_follows_the_next_scan(graph):
+def test_reorder_preserves_each_operation_and_follows_the_next_scan(graph):
     from erlab._provenance import HistoryChange
     from erlab._provenance._operations import ArithmeticOperation
 
     scan = xr.DataArray([1.0, 4.0], dims="x")
     graph.add_source("scan", scan)
-    with xr.set_options(keep_attrs=True):
-        first = graph.derive(
-            "out", Recipe.bind(ArithmeticOperation.from_scalar("+", 1), Follow("scan"))
-        )
-    with xr.set_options(keep_attrs=False):
-        second = graph.replace(
-            "out", Recipe.bind(ArithmeticOperation.from_scalar("*", 2), Follow("out"))
-        )
+    first = graph.derive(
+        "out", Recipe.bind(ArithmeticOperation.from_scalar("+", 1), Follow("scan"))
+    )
+    second = graph.replace(
+        "out", Recipe.bind(ArithmeticOperation.from_scalar("*", 2), Follow("out"))
+    )
     change = HistoryChange("out", second, "reorder", order=(second, first))
     graph.adopt_checkpoint("scan", "next", scan + 3)
     graph.change_history((change,))
@@ -8594,8 +8443,8 @@ def test_reorder_preserves_each_execution_and_follows_the_next_scan(graph):
     xr.testing.assert_identical(graph.data(key), scan * 2 + 1)
     assert graph.is_stale("out")
     _, multiply, increment = graph.recorded_lineage(key)
-    assert multiply.producer.execution.as_dict()["keep_attrs"] is False
-    assert increment.producer.execution.as_dict()["keep_attrs"] is True
+    assert multiply.producer.operation == ArithmeticOperation.from_scalar("*", 2)
+    assert increment.producer.operation == ArithmeticOperation.from_scalar("+", 1)
     xr.testing.assert_identical(graph.data(graph.refresh("out")), (scan + 3) * 2 + 1)
     assert graph.followed_entries("out") == {"scan"}
     with pytest.raises(ValueError, match="calculation changed"):
@@ -8903,11 +8752,10 @@ def test_queued_edit_keeps_submitted_settings(graph):
     graph.register_tool(
         "tool", (ToolInput("data", Follow("scan"), key, primary=True),), {}
     )
-    with xr.set_options(keep_attrs=False), graph.deliver():
-        with xr.set_options(keep_attrs=True):
-            graph.apply_tool("tool", RenameOperation(name="derived"))
+    with graph.deliver():
+        graph.apply_tool("tool", RenameOperation(name="derived"))
         assert graph.current_revision("tool") == key
-    assert graph.tool_application("tool").execution.as_dict()["keep_attrs"] is True
+    assert graph.data(graph.current_revision("tool")).name == "derived"
 
 
 def test_auto_callback_and_direct_write_during_delivery():

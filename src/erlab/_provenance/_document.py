@@ -48,7 +48,6 @@ from erlab._provenance._records import (
     check_output_id,
     validate_tool_selection,
 )
-from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -82,7 +81,6 @@ _Bound = (
 
 class _Call(_Record):
     operation: _Operation
-    options: dict[str, bool | str]
 
 
 class _Load(_Record):
@@ -138,7 +136,6 @@ class _RecordedRevision(_Record):
         return Application(
             call.operation,
             self.operands,
-            ExecutionSettings.from_options(call.options),
             origins=tuple(InputOrigin(*origin) for origin in self.origins),
         )
 
@@ -161,10 +158,10 @@ class _Calculations:
         # A document can be edited after capture. Copy a shared setting once.
         self.memo: dict[int, typing.Any] = {}
         self.values: list[_Call | _Load] = []
-        self.indices: dict[tuple[int, ExecutionSettings | FileSource], int] = {}
+        self.indices: dict[tuple[int, FileSource | None], int] = {}
 
     def index(self, step: Application | Recipe | FileLoad) -> int:
-        key: tuple[int, ExecutionSettings | FileSource]
+        key: tuple[int, FileSource | None]
         if isinstance(step, FileLoad):
             key = (id(step._captured), step.source)
             if key not in self.indices:
@@ -177,13 +174,12 @@ class _Calculations:
                 )
         else:
             applied = step._captured if isinstance(step, Recipe) else step
-            key = (id(applied.operation), applied.execution)
+            key = (id(applied.operation), None)
             if key not in self.indices:
                 self.indices[key] = len(self.values)
                 self.values.append(
                     _Call(
                         operation=copy.deepcopy(applied.operation, self.memo),
-                        options=applied.execution.as_dict(),
                     )
                 )
         return self.indices[key]
@@ -470,15 +466,12 @@ class RecordedHistory(_Record):
         self,
         operations: tuple[ToolProvenanceOperation, ...],
         name: str,
-        *,
-        execution: ExecutionSettings | None = None,
     ) -> ToolProvenanceSpec:
         """Continue a detached result without changing its recorded inputs."""
         (key,) = self.roots
         rows = list(self.lineage(key))
-        settings = execution or ExecutionSettings.capture()
         for operation in operations:
-            applied = Application(operation, (("data", key),), settings)
+            applied = Application(operation, (("data", key),))
             key = uuid.uuid4().hex
             rows.append(DataRevision(key, applied, False))
         return RecordedHistory.capture(
@@ -564,7 +557,6 @@ class RecordedHistory(_Record):
                 ReplayStep(
                     operation=result.operation,
                     input_bindings=bindings,
-                    execution=result.local_execution,
                 ),
             ),
             script_inputs=tuple(inputs),
@@ -614,20 +606,11 @@ class _ToolOperand(_Record):
     selection: typing.Annotated[
         tuple[_Operation, ...], pydantic.AfterValidator(validate_tool_selection)
     ] = ()
-    options: dict[str, bool | str] = pydantic.Field(
-        default_factory=dict, exclude_if=lambda value: not value
-    )
     primary: bool = False
     views: tuple[tuple[_Id, str], ...] = ()
     fixed_role: ScriptInputDataRole = "displayed"
     label: str = ""
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
-
-    @property
-    def selection_settings(self) -> ExecutionSettings:
-        if bool(self.options) != bool(self.selection):
-            raise ValueError("Expected settings for each selected tool input")
-        return ExecutionSettings.from_options(self.options)
 
     @classmethod
     def capture(cls, item: ToolInput, binding: _Bound) -> typing.Self:
@@ -636,7 +619,6 @@ class _ToolOperand(_Record):
             binding=binding,
             revision_id=item.revision_id,
             selection=copy.deepcopy(item.selection),
-            options=item.selection_settings.as_dict(),
             primary=item.primary,
             views=item.views,
             fixed_role=item.fixed_role,
@@ -956,7 +938,6 @@ class GraphDocument(_Record):
                 recipe = Recipe._from_snapshot(
                     step.operation,
                     inputs,
-                    execution=ExecutionSettings.from_options(step.options),
                     origins=origins,
                 )
                 recipes.append(recipe)
@@ -980,7 +961,6 @@ class GraphDocument(_Record):
                         (slot, revision(value))
                         for slot, value in saved_revision.operands
                     ),
-                    ExecutionSettings.from_options(call.options),
                     origins=tuple(
                         InputOrigin(
                             slot, role, window(uid) if uid is not None else None
@@ -1107,7 +1087,6 @@ class GraphDocument(_Record):
                         item.fixed_role,
                         item.label,
                         item.source_kind,
-                        item.selection_settings,
                     )
                     for item in saved_entry.tracked_inputs
                 ),

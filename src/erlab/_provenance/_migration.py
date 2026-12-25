@@ -124,10 +124,7 @@ class LegacyGraph:
         for slot in step.operation.input_slots():
             operands[slot] = named[step.input_bindings[slot]]
         calculation = len(document.calculations)
-        # A legacy operation did not capture the importing process's xarray options.
-        document.calculations.append(
-            _Call(operation=step.operation, options=step.execution.as_dict())
-        )
+        document.calculations.append(_Call(operation=step.operation))
         recipe = len(document.recipes)
         document.recipes.append(
             _Recipe(

@@ -67,7 +67,6 @@ from erlab._provenance._operations import (
     ComputeOperation,
     TransposeOperation,
 )
-from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import provenance_requires_code_trust
 from erlab.extensions._api import _registered_script_capability_status
 from erlab.interactive import _shortcut_sequences
@@ -923,17 +922,19 @@ class ImageSlicerArea(QtWidgets.QWidget):
         }
         if include_filter and (view := self._recorded_filter) is not None:
             state["filter_operation"] = view.operation.model_dump(mode="json")
-            state["filter_execution"] = view.execution.as_dict()
             state["filter_input_dims"] = TransposeOperation(
                 dims=view.input_dims
             ).model_dump(mode="json")["dims"]
         return state
 
     def _set_state(
-        self, state: ImageSlicerState, *, display_filter: DisplayFilter | None = None
+        self,
+        state: ImageSlicerState,
+        *,
+        filter_checkpoint: tuple[DisplayFilter, xr.DataArray] | None = None,
     ) -> None:
         with self.history_suppressed(), self.link_sync_suppressed():
-            self._restore_state(state, display_filter=display_filter)
+            self._restore_state(state, filter_checkpoint=filter_checkpoint)
 
     @contextlib.contextmanager
     def _workspace_load_stage(self, name: str) -> Iterator[None]:
@@ -952,7 +953,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         state: ImageSlicerState,
         *,
         emit_filter_edited: bool = False,
-        display_filter: DisplayFilter | None = None,
+        filter_checkpoint: tuple[DisplayFilter, xr.DataArray] | None = None,
     ) -> None:
         previous_dims = self._rendered_data.dims
         logger.debug("Restoring state...")
@@ -1024,15 +1025,21 @@ class ImageSlicerArea(QtWidgets.QWidget):
             logger.debug("Restored file path")
 
         with self._workspace_load_stage("imagetool state restore: filter"):
-            if display_filter is not None:
-                self._apply_recorded_filter(
-                    display_filter, update=False, emit_edited=False, preview=False
+            if filter_checkpoint is not None:
+                view, data = filter_checkpoint
+                self._apply_filter_result(
+                    self._normalize_filter_result_for_dims(
+                        data, tuple(self._rendered_data.dims)
+                    ),
+                    view.apply,
+                    update=False,
+                    view=view,
+                    accept=True,
                 )
             else:
                 self._restore_filter_operation_from_state(
                     state.get("filter_operation"),
                     input_dims=state.get("filter_input_dims"),
-                    options=state.get("filter_execution"),
                     emit_edited=emit_filter_edited,
                 )
             logger.debug("Restored filter operation")
@@ -1638,8 +1645,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             if current is not None and set(current.input_dims) == set(data.dims)
             else data.dims
         )
-        if current is not None and current.operation == operation:
-            return DisplayFilter(operation, dims, current.execution)
         return DisplayFilter(operation, dims)
 
     def _filter_operation_result_for_replacement(
@@ -1667,7 +1672,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         payload: dict[str, typing.Any] | None,
         *,
         input_dims: dict[str, typing.Any] | None = None,
-        options: dict[str, bool | str] | None = None,
         emit_edited: bool = False,
     ) -> None:
         operation = self._parse_filter_operation_state(payload)
@@ -1682,9 +1686,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             else DisplayFilter(
                 operation,
                 dims or self._data.dims,
-                ExecutionSettings.capture()
-                if options is None
-                else ExecutionSettings.from_options(options),
             )
         )
         if view == self._recorded_filter and (
@@ -1989,8 +1990,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         source = entry.before_state if undo else entry.after_state
         patched = _history.patch_state(self.state, source, entry.changed_paths)
         emit_filter_edited = any(
-            bool(path)
-            and path[0] in {"filter_operation", "filter_input_dims", "filter_execution"}
+            bool(path) and path[0] in {"filter_operation", "filter_input_dims"}
             for path in entry.changed_paths
         )
         with self.history_suppressed(), self.link_sync_suppressed():
@@ -3879,7 +3879,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             return base_spec
         steps = view.steps(self._public_source_dims_for_current_layout())
         if base_spec is not None and (history := base_spec._recording):
-            return history.append(steps, "derived", execution=view.execution)
+            return history.append(steps, "derived")
         return compose_full_provenance(base_spec, full_data(*steps))
 
     def apply_func(

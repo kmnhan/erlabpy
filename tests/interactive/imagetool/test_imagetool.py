@@ -1186,7 +1186,6 @@ def test_itool_dataset_metadata_fields_roundtrip(qtbot, tmp_path: pathlib.Path) 
         "plotitem_states",
         "filter_operation",
         "filter_input_dims",
-        "filter_execution",
     }
     assert set(saved_state["color"]) == {
         "cmap",
@@ -1371,7 +1370,6 @@ def test_itool_state_schema_guard() -> None:
         "axis_inversions",
         "filter_operation",
         "filter_input_dims",
-        "filter_execution",
         "cursor_colors",
         "controls_visible",
         "file_path",

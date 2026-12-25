@@ -154,7 +154,6 @@ def test_dntool_v329_provider_defaults_to_auto(qtbot, monkeypatch, attrs):
     qtbot.waitUntil(tool.open_btn.isEnabled)
     saved = tool.to_dataset()
     status = json.loads(saved.attrs["tool_state"])
-    status.pop("execution_options")
     status["parameters"].pop("provider")
     status["applied"].pop("provider")
     saved.attrs["tool_state"] = json.dumps(status)
@@ -505,9 +504,8 @@ def test_dntool_saved_result_does_not_require_original_model(
     assert tool._initial_calculation() == ()
     with pytest.raises(ValueError, match="Denoise the data first"):
         tool.open_itool()
-    with xr.set_options(keep_attrs=False):
-        tool.denoise()
-        qtbot.waitUntil(tool.open_btn.isEnabled)
+    tool.denoise()
+    qtbot.waitUntil(tool.open_btn.isEnabled)
     expected = tool.result.copy(deep=True)
     saved_path = tmp_path / "denoised.h5"
     tool.to_file(saved_path)
@@ -529,11 +527,9 @@ def test_dntool_saved_result_does_not_require_original_model(
 
     # Edits to the controls and the model file do not change the saved output.
     restored.size_check.setChecked(True)
-    with xr.set_options(keep_attrs=True):
-        assert restored._result_settings.as_dict()["keep_attrs"] is False
-        assert restored._result_provenance() == (calls[0],)
-        xr.testing.assert_identical(restored.result, expected)
-        restored.open_itool()
+    assert restored._result_provenance() == (calls[0],)
+    xr.testing.assert_identical(restored.result, expected)
+    restored.open_itool()
     output = restored._output_imagetool_target(restored.Output.RESULT)
     qtbot.addWidget(output)
     xr.testing.assert_identical(output.slicer_area.displayed_data, expected)

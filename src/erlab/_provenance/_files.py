@@ -7,7 +7,7 @@ import pathlib
 import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 import xarray as xr
@@ -27,7 +27,6 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     file_load,
 )
-from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     import os
@@ -35,6 +34,7 @@ if typing.TYPE_CHECKING:
     from pathlib import Path
 
     from erlab._provenance._records import FileLoad
+    from erlab._provenance._settings import ExecutionSettings
 
 
 _LOAD_KWARGS_NOT_FOR_IDENTIFY = frozenset(
@@ -379,7 +379,7 @@ class _ResolvedLoadFunc:
     extension_source_hash: str | None = None
     extension_capability_id: str | None = None
     extension_script: Path | None = None
-    execution: ExecutionSettings = field(default_factory=ExecutionSettings)
+    execution: ExecutionSettings | None = None
 
     @property
     def kwargs_text(self) -> str:
@@ -416,7 +416,7 @@ class _ResolvedLoadFunc:
             raise ValueError("assign must be a valid Python identifier")
         loader_expr = self.loader_expr
         imports = list(self.imports)
-        if self.extension_script is not None and self.execution.options:
+        if self.extension_script is not None and self.execution is not None:
             loader_expr = "erlab.extensions.run_loader"
             imports = ["import erlab"]
         if self.selection.kind == "parsed_index" or not loader_expr:
@@ -498,7 +498,7 @@ class _ResolvedLoadFunc:
     def _call_args(self, file_path: Path, *, recorded: bool = False) -> list[str]:
         """Return loader call arguments, using compact scan-number syntax when safe."""
         path_expr = "path" if recorded else repr(str(file_path))
-        if self.extension_script is not None and self.execution.options:
+        if self.extension_script is not None and self.execution is not None:
             call_args = [
                 path_expr,
                 f"script={str(self.extension_script)!r}",
@@ -880,7 +880,7 @@ def _resolve_load_func(
             extension_source_hash=extension_source_hash,
             extension_capability_id=extension_capability_id,
             extension_script=None if registered is None else registered[0],
-            execution=getattr(source, "execution", None) or ExecutionSettings(),
+            execution=getattr(source, "execution", None),
         )
 
     func_instance = getattr(loader, "__self__", None)
@@ -1255,7 +1255,7 @@ def _load_file_source_object(
             source_hash=typing.cast("str", call.source_hash),
             loader_id=typing.cast("str", call.capability_id),
             parameters=_deserialize_loader_kwargs(call.kwargs),
-            execution_options=call.execution.as_dict(),
+            execution_options=call.execution.as_dict() if call.execution else None,
         )
     else:
         func = _registered_local_callable_loader(call.target)

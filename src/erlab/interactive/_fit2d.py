@@ -48,7 +48,6 @@ from erlab._provenance._operations import (
     _model_fit_parameters_code,
     _ModelFitParameterSpec,
 )
-from erlab._provenance._settings import ExecutionSettings
 from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.analysis.fit._parameter import _broadcast_uncertainty
 from erlab.interactive._fit1d import (
@@ -2070,7 +2069,7 @@ class Fit2DTool(Fit1DTool):
             and self._infer_model_choice(self._model)
             in ModelFitOperation.supported_models
             and any(
-                ds is not None and "__figure_fit_execution__" in ds.attrs
+                ds is not None and "__figure_fit_configuration__" in ds.attrs
                 for ds in self._result_ds_full[self._y_range_slice()]
             )
         )
@@ -2139,15 +2138,6 @@ class Fit2DTool(Fit1DTool):
                 ),
             )
 
-    @staticmethod
-    def _row_settings(row: xr.Dataset | None) -> ExecutionSettings | None:
-        if row is not None:
-            with contextlib.suppress(KeyError, ValueError, TypeError):
-                options = json.loads(row.attrs["__figure_fit_execution__"])
-                if isinstance(options, dict):
-                    return ExecutionSettings.from_options(options)
-        return None
-
     def _accepted_fit_operations(
         self,
         results: list[xr.Dataset | None],
@@ -2155,28 +2145,21 @@ class Fit2DTool(Fit1DTool):
         param_name: str | None = None,
         stderr: bool = False,
         for_weighted_fit: bool = False,
-    ) -> tuple[ExecutionSettings, tuple[ToolProvenanceOperation, ...]]:
+    ) -> tuple[ToolProvenanceOperation, ...]:
         """Use the submitted inputs, initial parameters and settings of all rows."""
-        snapshot = (ExecutionSettings(), ())
         if not results or results[0] is None:
-            return snapshot
+            return ()
         attrs = results[0].attrs
         config = attrs.get("__figure_fit_configuration__")
-        options = attrs.get("__figure_fit_execution__")
-        settings = self._row_settings(results[0])
-        if not config or settings is None:
-            return snapshot
+        if not config:
+            return ()
         initial = []
         for ds in results:
-            if (
-                ds is None
-                or ds.attrs.get("__figure_fit_configuration__") != config
-                or ds.attrs.get("__figure_fit_execution__") != options
-            ):
-                return snapshot
+            if ds is None or ds.attrs.get("__figure_fit_configuration__") != config:
+                return ()
             params = self._extract_fit_result(ds).init_params
             if params is None:
-                return snapshot
+                return ()
             initial.append(params)
         # Older or incomplete fit metadata cannot establish an executable recipe.
         try:
@@ -2186,7 +2169,7 @@ class Fit2DTool(Fit1DTool):
                 submitted[key] != current[key]
                 for key in ("coordinate", "weighting", "weighting_values")
             ):
-                return snapshot
+                return ()
             operation = self._parameter_model_fit_operation(
                 param_name,
                 stderr=stderr,
@@ -2196,10 +2179,10 @@ class Fit2DTool(Fit1DTool):
                 submitted=submitted,
             )
         except (KeyError, TypeError, ValueError):
-            return snapshot
+            return ()
         if operation is None:
-            return snapshot
-        return settings, self._model_fit_operations(operation)
+            return ()
+        return self._model_fit_operations(operation)
 
     def _show_dataarray_in_itool(
         self,
@@ -4159,7 +4142,7 @@ class Fit2DTool(Fit1DTool):
                 raise ValueError("The selected rows do not contain a fitted parameter")
             spec = None
             if use_graph and all(row is not None for row in results):
-                _, operations = self._accepted_fit_operations(results)
+                operations = self._accepted_fit_operations(results)
                 if operations:
                     spec = self._model_fit_provenance(operations)
 
@@ -4549,7 +4532,7 @@ class Fit2DTool(Fit1DTool):
     ) -> ToolProvenanceSpec | None:
         del data
         if self._uses_parameter_graph():
-            _, operations = self._accepted_fit_operations(
+            operations = self._accepted_fit_operations(
                 self._result_ds_full[self._y_range_slice()],
                 param_name=param_name,
                 stderr=stderr,

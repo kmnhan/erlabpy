@@ -3409,7 +3409,9 @@ def test_manager_provenance_apply_authorizes_model_fit_expression_before_executi
 
     with (
         manager_context() as manager,
-        patch.object(_routine, "run_native", wraps=_routine.run_native) as dispatch,
+        patch.object(
+            _routine, "run_stored_python", wraps=_routine.run_stored_python
+        ) as dispatch,
     ):
         manager._workspace_state.code_trust = untrusted_document_trust()
         with pytest.raises(_TrustedProvenanceReplayCancelled):

@@ -839,8 +839,7 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(
     qtbot.addWidget(win)
     assert win._initial_calculation() == ()
     win.params_edge.widgets["T (K)"].setValue(42)
-    with xr.set_options(keep_attrs=True):
-        task = win._edge_fit_task()
+    task = win._edge_fit_task()
     win._fit_task = task
     win.params_edge.widgets["T (K)"].setValue(85)
     win.params_roi.modify_roi(x0=-8.0, x1=8.0, y0=-0.2, y1=0.1)
@@ -849,12 +848,10 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(
         GoldFitOperation, "fit_edge", lambda *a, **kw: (center, xr.ones_like(center))
     )
     task.signals.sigFinished.connect(win._fit_completed)
-    with xr.set_options(keep_attrs=True):
-        task.run()
+    task.run()
     model = win._accepted_model()
     report = win._calculation_report()
     np.testing.assert_array_equal(report[win._PERSISTED_EDGE_CENTER_VAR], center)
-    assert task.settings.as_dict()["keep_attrs"] is True
     assert win._accepted_fit == task.operation
     assert "temp=42" in win.current_provenance_spec().display_code()
 
@@ -881,7 +878,6 @@ def test_goldtool_accepts_only_the_submitted_edge_settings(
     assert isinstance(restored, GoldTool)
     assert restored.params_edge.values["T (K)"] == 85
     assert restored._accepted_fit == fit
-    assert restored._fit_settings == task.settings
     xr.testing.assert_identical(restored.edge, win.edge)
 
 
@@ -1274,41 +1270,23 @@ def test_edge_fit_progress_excludes_other_jobs(gold, monkeypatch) -> None:
     assert progress[-1] == 2
 
 
-def test_edge_fit_task_rejects_changed_options(gold, monkeypatch) -> None:
-    def change_options(*, gold, **kwargs):
-        xr.set_options(keep_attrs=False)
-        center = gold.mean("eV")
+def test_edge_fit_uses_the_local_pool_after_backend_change(gold, monkeypatch) -> None:
+    pools = []
+
+    def observe(self, data, *, parallel_obj, **kwargs):
+        pools.append((os.getpid(), parallel_obj.n_jobs))
+        center = data.mean("eV")
         return center, xr.ones_like(center)
 
-    monkeypatch.setattr(erlab.analysis.gold, "edge", change_options)
-    with xr.set_options(keep_attrs=True):
-        task = _edge_fit_task(gold)
-        events = []
-        task.signals.sigFinished.connect(lambda *_: events.append("finished"))
-        task.signals.sigFailed.connect(lambda _: events.append("failed"))
-        task.run()
-    assert events == ["failed"]
-
-
-def test_edge_fit_task_keeps_cpu_count_in_private_worker(gold, monkeypatch) -> None:
-    def observe(self, data, *, n_jobs=None, **kwargs):
-        along = data[self.along]
-        return (
-            along.copy(data=np.full(along.shape, float(os.getpid()))),
-            along.copy(data=np.full(along.shape, float(n_jobs))),
-        )
-
     monkeypatch.setattr(GoldFitOperation, "fit_edge", observe)
-    with xr.set_options(keep_attrs=False):
+    with xr.set_options(use_bottleneck=False):
         task = _edge_fit_task(gold)
     results = []
     task.signals.sigFinished.connect(results.append)
-    with xr.set_options(keep_attrs=True):
+    with xr.set_options(use_bottleneck=True):
         task.run()
-    (result,) = results
-    pid, jobs, _ = result.view().auxiliary
-    assert (pid != os.getpid()).all()
-    assert (jobs == task.num_cpu).all()
+    assert len(results) == 1
+    assert pools == [(os.getpid(), task.num_cpu)]
 
 
 def test_edge_fit_task_aborted_before_run_skips_fit(gold, monkeypatch) -> None:
@@ -2127,7 +2105,6 @@ def test_restool_validate_update_inputs_transposes_and_rejects_invalid(qtbot) ->
 
 def _resolution_signature(data):
     from erlab._provenance._calculation import ResolutionFit
-    from erlab._provenance._settings import ExecutionSettings
 
     return ResolutionFit(
         along="alpha",
@@ -2143,7 +2120,6 @@ def _resolution_signature(data):
         bkg_slope=True,
         max_nfev=0,
         timeout=10.0,
-        options=ExecutionSettings.capture().as_dict(),
     )
 
 
@@ -2152,10 +2128,9 @@ def _resolution_thread(data, cls=ResolutionFitThread):
 
 
 @pytest.mark.parametrize("tool", ["gold", "resolution"])
-def test_fit_averages_use_recorded_backend(tool, monkeypatch):
+def test_fit_averages_run_locally(tool, monkeypatch):
     from erlab._provenance._calculation import Calculation
     from erlab._provenance._operations import GoldFitOperation, ResolutionOperation
-    from erlab._provenance._settings import ExecutionSettings
 
     scan = (
         generate_gold_edge(
@@ -2169,13 +2144,12 @@ def test_fit_averages_use_recorded_backend(tool, monkeypatch):
         .transpose("eV", "alpha")
     )
 
-    def overlap(function):
-        def run(*args, **kwargs):
-            with xr.set_options(use_numbagg=True, use_bottleneck=True):
-                return function(*args, **kwargs)
+    from erlab.extensions._routine import routine_processes
 
-        return run
+    def unexpected(*args, **kwargs):
+        pytest.fail("A built-in fit started a private interpreter")
 
+    monkeypatch.setattr(routine_processes, "run", unexpected)
     with xr.set_options(use_numbagg=False, use_bottleneck=False):
         if tool == "gold":
             fit = GoldFitOperation(
@@ -2189,14 +2163,10 @@ def test_fit_averages_use_recorded_backend(tool, monkeypatch):
         else:
             fit = ResolutionOperation(signature=_resolution_signature(scan))
 
-        work = Calculation({"data": scan}, (fit,), ExecutionSettings.capture())
-        expected = work.run(lambda: False, n_jobs=1)
-        for name in ("reduce", "coarsen"):
-            monkeypatch.setattr(xr.Variable, name, overlap(getattr(xr.Variable, name)))
+        work = Calculation({"data": scan}, (fit,))
+    with xr.set_options(use_numbagg=True, use_bottleneck=True):
         actual = work.run(lambda: False, n_jobs=1)
-    xr.testing.assert_identical(actual.data, expected.data)
-    if tool == "gold":
-        xr.testing.assert_identical(actual.report, expected.report)
+        xr.testing.assert_allclose(actual.data, fit.apply(scan))
 
 
 def test_restool_fit_thread_loads_result_before_emit(monkeypatch, gold) -> None:

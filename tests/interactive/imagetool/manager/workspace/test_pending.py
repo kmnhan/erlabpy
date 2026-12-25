@@ -3787,7 +3787,9 @@ def test_manager_workspace_attr_update_keeps_pending_hidden_memory_unmaterialize
 
 
 @pytest.mark.parametrize("hidden", [False, True])
-def test_saved_filter_uses_its_acceptance_settings(manager_context, tmp_path, hidden):
+def test_restoring_a_filter_reads_the_accepted_values(
+    manager_context, tmp_path, hidden
+):
     from erlab._provenance._operations import NormalizeOperation
 
     line = np.ones(17, dtype=np.float32)
@@ -3800,16 +3802,19 @@ def test_saved_filter_uses_its_acceptance_settings(manager_context, tmp_path, hi
         manager.add_imagetool(tool, show=True)
         node = manager._node_for_target(0)
         with xr.set_options(use_numbagg=True, keep_attrs=True):
-            tool.slicer_area.apply_filter_operation(
-                NormalizeOperation(dims=("y",), mode="area")
-            )
-            expected = tool.slicer_area.displayed_data
+            operation = NormalizeOperation(dims=("y",), mode="area")
+            tool.slicer_area.apply_filter_operation(operation)
+            original = tool.slicer_area.displayed_data
         with xr.set_options(use_numbagg=False, keep_attrs=False):
+            expected = operation.apply(scan)
+            xr.testing.assert_identical(tool.slicer_area.displayed_data, original)
             graph = manager._operations.graph
             shown = graph.current_revision(node.uid)
             calculation = graph.revision(shown).producer
             root = graph.source_revision(node.uid)
             xr.testing.assert_identical(calculation.apply({root: scan}), expected)
+            duplicate = manager.get_imagetool(manager.duplicate_imagetool(0))
+            xr.testing.assert_identical(duplicate.slicer_area.displayed_data, original)
             if hidden:
                 tool.hide()
             path = tmp_path / "filtered.itws"
@@ -3821,17 +3826,17 @@ def test_saved_filter_uses_its_acceptance_settings(manager_context, tmp_path, hi
             node = manager._node_for_target(0)
             assert (node.imagetool is None) is hidden
             restored = node.data_for_role("displayed")
-            xr.testing.assert_identical(restored, expected)
+            xr.testing.assert_identical(restored, original)
             assert (node.imagetool is None) is hidden
             graph = manager._operations.graph
-            xr.testing.assert_identical(graph.data(shown), expected)
+            xr.testing.assert_identical(graph.data(shown), original)
             replay = manager._provenance_edit_controller._replay_candidate_result(
                 node, "display", node.displayed_provenance_spec
             )
             xr.testing.assert_identical(replay.data, expected)
             assert (node.imagetool is None) is hidden
             area = manager.get_imagetool(0).slicer_area
-            xr.testing.assert_identical(area.displayed_data, expected)
+            xr.testing.assert_identical(area.displayed_data, original)
 
 
 @pytest.mark.parametrize(
@@ -3910,12 +3915,7 @@ def test_dask_filter_replays_after_workspace_reopen(
                 assert graph.followed_entries(uid) == {source.uid, target.uid}
                 assert result.data_for_role("source").chunks == result_layout
                 assert graph.data(graph.source_revision(uid)).chunks == result_layout
-                assert (
-                    result.slicer_area._recorded_filter.execution.as_dict()[
-                        "use_numbagg"
-                    ]
-                    is True
-                )
+                assert result.slicer_area._recorded_filter.operation == operation
         elif workflow == "duplicate":
             duplicate = manager._node_for_target(manager.duplicate_imagetool(0))
             recorded = graph.data(graph.current_revision(duplicate.uid))

@@ -5569,8 +5569,7 @@ def test_hidden_result_exports_source_history_after_inputs_close(
                 output_name=name,
             )
         result = manager.get_imagetool(source)
-        with xr.set_options(keep_attrs=True):
-            result.slicer_area.apply_filter_operation(smoothing)
+        result.slicer_area.apply_filter_operation(smoothing)
         result.hide()
         manager.remove_imagetool(0)
         manager.remove_imagetool(1)
@@ -5608,11 +5607,10 @@ def test_hidden_result_exports_source_history_after_inputs_close(
         assert item.provenance_spec is None
         assert item.revision_id is not None
         assert spec._recording.revision(item.revision_id).producer.operation == sort
-        with xr.set_options(keep_attrs=False):
-            displayed = tool.slicer_area.displayed_provenance_spec()
-            assert displayed.steps[-1].execution.as_dict()["keep_attrs"] is True
-            namespace = {"data": scan}
-            exec(displayed.display_code(), namespace)  # noqa: S102
+        displayed = tool.slicer_area.displayed_provenance_spec()
+        assert displayed.steps[-1].operation == smoothing
+        namespace = {"data": scan}
+        exec(displayed.display_code(), namespace)  # noqa: S102
         xr.testing.assert_identical(namespace[displayed.active_name], expected)
         xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
 

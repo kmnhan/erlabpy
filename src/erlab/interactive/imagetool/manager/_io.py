@@ -77,7 +77,7 @@ def _submitted_loader(
     if (
         previous is not None
         and previous.kind == "extension_loader"
-        and previous.execution.options
+        and previous.execution is not None
         and _extension_loader_identity(func)
         == (previous.target, previous.source_hash, previous.capability_id)
     ):

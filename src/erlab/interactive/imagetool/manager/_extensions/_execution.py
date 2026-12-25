@@ -6,6 +6,7 @@ import collections.abc
 import contextlib
 import dataclasses
 import logging
+import operator
 import pathlib
 import threading
 import time
@@ -134,9 +135,6 @@ class _ExtensionRoutineJob:
     snapshot: _PinnedScript
     operation: ExtensionRoutineOperation
     input_data: CapturedInput
-    settings: ExecutionSettings = dataclasses.field(
-        default_factory=ExecutionSettings.capture
-    )
 
     @property
     def script_name(self) -> str:
@@ -729,7 +727,6 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
                 result = CapturedCalculation(
                     self.job.operation,
                     (operand,),
-                    self.job.settings,
                     routine_source=lambda *_: contextlib.nullcontext(script),
                 )
                 data = result.data
@@ -895,6 +892,22 @@ class _ExtensionExecutionController(QtCore.QObject):
             capability_id,
             source_is_healthy=self._source_is_healthy,
         ).status
+
+    def prepare_routine_worker(self) -> None:
+        """Start the interpreter while the user chooses a routine."""
+
+        def prepare() -> None:
+            try:
+                # Load xarray's arithmetic path without importing any user script.
+                run_stored_python(
+                    ExecutionSettings(), operator.mul, xr.DataArray([1.0, 2.0]), 2.0
+                )
+            except Exception:
+                # Only a submitted request should report a startup error.
+                logger.debug("Could not prepare the extension worker", exc_info=True)
+
+        if self._accepting:
+            self._pool.tryStart(prepare)
 
     def ready_routines(
         self,
@@ -1298,6 +1311,7 @@ class _ExtensionExecutionController(QtCore.QObject):
                 routine_id=routine.id,
                 routine_name=routine.name,
                 parameters=dict(parameters),
+                execution_options=ExecutionSettings.capture().as_dict(),
             ),
             input_data=input_data,
         )

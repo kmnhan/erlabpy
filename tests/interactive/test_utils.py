@@ -6460,7 +6460,9 @@ def test_tool_window_saved_source_reference_authorizes_before_execution() -> Non
             document_trust=trust,
         )
 
-    with patch.object(_routine, "run_native", wraps=_routine.run_native) as dispatch:
+    with patch.object(
+        _routine, "run_stored_python", wraps=_routine.run_stored_python
+    ) as dispatch:
         with pytest.raises(ValueError, match="untrusted code"):
             resolve(untrusted_document_trust())
         dispatch.assert_not_called()

@@ -666,7 +666,6 @@ def _representative_structured_operations() -> tuple[ToolProvenanceOperation, ..
                     },
                     method="leastsq",
                     timeout=0.0,
-                    options={},
                 ),
             ),
         ),
@@ -685,7 +684,6 @@ def _representative_structured_operations() -> tuple[ToolProvenanceOperation, ..
                 bkg_slope=True,
                 max_nfev=1000,
                 timeout=0.0,
-                options={"keep_attrs": False},
             )
         ),
         ModelFitOperation(
@@ -1827,9 +1825,7 @@ def test_arithmetic_unary_expression_groups_input(symbol):
 
 
 @pytest.mark.parametrize("ufunc", [False, True])
-def test_replay_aligns_operands_with_the_recorded_options(monkeypatch, ufunc):
-    from erlab._provenance._settings import ExecutionSettings
-
+def test_replay_aligns_operands_at_execution(ufunc):
     left = xr.DataArray([1, 2], coords={"x": [0, 1]})
     right = xr.DataArray([3, 4], coords={"x": [1, 2]})
     graph = ReplayGraph()
@@ -1838,27 +1834,14 @@ def test_replay_aligns_operands_with_the_recorded_options(monkeypatch, ufunc):
     operation = (
         UfuncOperation(name="subtract") if ufunc else ArithmeticOperation(symbol="-")
     )
-    method = "__array_ufunc__" if ufunc else "__sub__"
-    original = getattr(xr.DataArray, method)
-
-    def overlap(*args, **kwargs):
-        with xr.set_options(arithmetic_join="outer"):
-            return original(*args, **kwargs)
-
+    graph.output_key = graph.add_node(
+        "difference",
+        "operation",
+        parents=(a, b),
+        payload={"operation": operation, "input_bindings": (("other", b),)},
+    )
     with xr.set_options(arithmetic_join="inner"):
-        graph.output_key = graph.add_node(
-            "difference",
-            "operation",
-            parents=(a, b),
-            payload={
-                "operation": operation,
-                "execution_settings": ExecutionSettings.capture(),
-                "input_bindings": (("other", b),),
-            },
-        )
-        with monkeypatch.context() as patch:
-            patch.setattr(xr.DataArray, method, overlap)
-            actual = execute_replay_graph(graph)
+        actual = execute_replay_graph(graph)
     xr.testing.assert_identical(actual, xr.DataArray([-1], coords={"x": [1]}))
 
 
@@ -1872,8 +1855,8 @@ def test_arithmetic_ordered_revisions_and_options(repeat):
         application = Application(
             ArithmeticOperation(symbol="-"), (("data", "signal"), ("other", other))
         )
+    with xr.set_options(keep_attrs=False, arithmetic_join="inner"):
         expected = signal - arrays[other]
-    with xr.set_options(keep_attrs=False, arithmetic_join="exact"):
         calculated = application.apply(arrays)
         code = application.code({name: name for name in arrays}, output_name="result")
         copied = _exec_generated_code(code, {"xr": xr, **arrays})
@@ -5305,7 +5288,7 @@ def test_tool_provenance_validation_helpers_and_error_branches() -> None:
 
 @pytest.mark.parametrize("sizes", ["auto", {"x": (6, 18), "y": "auto"}, {"x": "auto"}])
 @pytest.mark.parametrize("previous", [None, {"x": 7, "y": 8}])
-def test_auto_chunk_replays_saved_options_and_preserves_input_names(
+def test_auto_chunk_uses_saved_target_size_and_preserves_input_names(
     sizes, previous
 ) -> None:
     import dask
@@ -5325,12 +5308,13 @@ def test_auto_chunk_replays_saved_options_and_preserves_input_names(
     settings = {"array.chunk-size": "384 B", "array.chunk-size-tolerance": 1.0}
     with dask.config.set(settings):
         operation = ChunkOperation.capture(sizes)
-        expected = (scan + 1).chunk(sizes)
     restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
     assert restored == operation
-    assert operation.auto_options == settings
+    assert operation.chunk_size == "384 B"
 
     current = {"array.chunk-size": "128 MiB", "array.chunk-size-tolerance": 1.8}
+    with dask.config.set({**current, "array.chunk-size": "384 B"}):
+        expected = (scan + 1).chunk(sizes)
     with dask.config.set(current):
         assert scan.chunk(sizes).chunks != expected.chunks
         # A bare expression would silently use the notebook's Dask settings.
@@ -5358,7 +5342,7 @@ def test_explicit_chunks_and_compute_keep_the_lazy_input() -> None:
     scan = _base_data().rename(x="|detector|").chunk({"y": 2})
     sizes = {"|detector|": (1, 2), "z": -1}
     operation = ChunkOperation.capture(sizes)
-    assert not operation.auto_options
+    assert operation.chunk_size is None
     assert operation.invocation() == Call.method("chunk", args=(sizes,))
     chunked = operation.apply(scan)
     loaded = ComputeOperation().apply(chunked)
@@ -5375,27 +5359,14 @@ def test_explicit_chunks_and_compute_keep_the_lazy_input() -> None:
 
 
 @pytest.mark.parametrize("sizes", ["auto", {"x": 2, "y": "auto"}])
-@pytest.mark.parametrize(
-    "options",
-    [None, {}, {"array.chunk-size": "32 B"}, {"array.chunk-size-tolerance": 1.0}],
-)
-def test_auto_chunk_requires_both_saved_settings(sizes, options) -> None:
-    payload = {"op": "chunk", "chunks": sizes}
-    if options is not None:
-        payload["auto_options"] = options
-    with pytest.raises(ValueError, match="Dask settings"):
-        parse_tool_provenance_operation(payload)
+def test_auto_chunk_requires_a_target_size(sizes) -> None:
+    with pytest.raises(ValueError, match="target chunk size"):
+        parse_tool_provenance_operation({"op": "chunk", "chunks": sizes})
 
 
 def test_explicit_chunks_reject_automatic_settings() -> None:
-    with pytest.raises(ValueError, match="Dask settings"):
-        ChunkOperation(
-            chunks={"x": 2},
-            auto_options={
-                "array.chunk-size": "32 B",
-                "array.chunk-size-tolerance": 1.0,
-            },
-        )
+    with pytest.raises(ValueError, match="target chunk size"):
+        ChunkOperation(chunks={"x": 2}, chunk_size="32 B")
 
 
 def test_select_coord_operation_round_trips_and_applies() -> None:

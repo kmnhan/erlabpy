@@ -127,7 +127,8 @@ class _ExtensionInputTool(erlab.interactive.utils.ToolWindow[_ExtensionInputTool
 
 
 def _script(path: pathlib.Path, expression: str = "data * scale") -> bytes:
-    source = f"""import xarray as xr
+    source = f"""import os
+import xarray as xr
 from erlab.extensions import routine
 
 @routine(name="Scale", category="Lab")
@@ -712,6 +713,56 @@ def test_controller_filters_loader_paths_and_rejects_duplicate_filters(
             ValueError, match="Conflicting extension file dialog filter"
         ):
             controller.file_loaders()
+
+
+def test_extensions_menu_prepares_the_routine_worker(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    from erlab.extensions import _routine
+    from erlab.interactive.imagetool.manager._extensions._controller import (
+        _ExtensionController,
+    )
+
+    worker_pool = _routine.RoutineProcesses()
+    monkeypatch.setattr(_routine, "routine_processes", worker_pool)
+    monkeypatch.setattr(extension_execution, "routine_processes", worker_pool)
+    descriptor = erlab.extensions.RoutineDescriptor(
+        id="scale", name="Scale", category="Lab", summary="", function_name="scale"
+    )
+    path = tmp_path / "scale.py"
+    source = _script(path, "data.assign_attrs(pid=os.getpid())")
+    monkeypatch.setattr(
+        _ExtensionController,
+        "_enabled_routines",
+        lambda self: ((path.name, descriptor),),
+    )
+    started = []
+    start = _routine.SubprocessWorker._start
+
+    def record(worker):
+        start(worker)
+        started.append((threading.get_ident(), worker._process))
+
+    monkeypatch.setattr(_routine.SubprocessWorker, "_start", record)
+    with manager_context() as manager:
+        controller = manager._extensions
+        assert not started
+        controller.menu.aboutToShow.emit()
+        assert controller.execution._pool.waitForDone(15000)
+        ((thread, process),) = started
+        assert thread != threading.get_ident()
+        data = _routine.run_recorded_routine(
+            xr.DataArray([2.0]),
+            source=source,
+            path=path,
+            source_hash=hashlib.sha256(source).hexdigest(),
+            routine_id="scale",
+            parameters={},
+            settings=ExecutionSettings.capture(),
+        )
+        assert data.attrs["pid"] == process.pid != os.getpid()
+        assert len(started) == 1
+    qtbot.waitUntil(lambda: process.poll() is not None, timeout=10000)
 
 
 def test_controller_menu_selection_and_routine_queue_paths(

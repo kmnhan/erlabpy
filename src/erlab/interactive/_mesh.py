@@ -4,7 +4,6 @@ import contextlib
 import dataclasses
 import enum
 import importlib.resources
-import json
 import os
 import typing
 from collections.abc import Mapping
@@ -23,7 +22,6 @@ from erlab._provenance._calculation import CompletedCalculation
 from erlab._provenance._checkpoint import checkpoint_data
 from erlab._provenance._model import ToolProvenanceSpec, script
 from erlab._provenance._operations import RemoveMeshOperation, TransposeOperation
-from erlab._provenance._settings import ExecutionSettings
 
 if typing.TYPE_CHECKING:
     from erlab._provenance._calculation import CalculationResult
@@ -35,7 +33,6 @@ class _MeshResult:
     """One accepted calculation and the plots produced with it."""
 
     operation: RemoveMeshOperation
-    settings: ExecutionSettings
     corrected: xr.DataArray
     mesh: xr.DataArray
     shift: xr.DataArray | None
@@ -46,13 +43,11 @@ class _MeshResult:
     def from_calculation(
         cls,
         operation: RemoveMeshOperation,
-        settings: ExecutionSettings,
         result: "CalculationResult",
     ) -> typing.Self:
         shift, _, corrected_fft, mask = result.auxiliary
         return cls(
             operation,
-            settings,
             result.data,
             result.secondary[0],
             shift,
@@ -578,10 +573,9 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
             if (owner := self._calculation_node) is not None:
                 owner.graph.apply_tool(owner.uid, operation)
                 return
-            settings = ExecutionSettings.capture()
-            completed = CompletedCalculation(self._data, operation, settings)
+            completed = CompletedCalculation(self._data, operation)
             view = completed.view()
-            result = _MeshResult.from_calculation(operation, settings, view)
+            result = _MeshResult.from_calculation(operation, view)
             with self._standalone_calculation():
                 self._show_result(result)
                 self.main_fft_image.setImage(view.auxiliary[1])
@@ -620,7 +614,6 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
         if not self._saving_graph_inputs and (result := self._result) is not None:
             ds.attrs["mesh_operation"] = result.operation.model_dump_json()
-            ds.attrs["mesh_execution"] = json.dumps(result.settings.as_dict())
         return ds
 
     def _restore_persistence_data_items(
@@ -631,7 +624,6 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
                 raise ValueError("Duplicate mesh settings in workspace")
             self._restore_result(
                 RemoveMeshOperation.model_validate_json(ds.attrs["mesh_operation"]),
-                ExecutionSettings.from_options(json.loads(ds.attrs["mesh_execution"])),
                 data_items,
             )
 
@@ -640,18 +632,16 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
     ) -> None:
         if not isinstance(application.operation, RemoveMeshOperation):
             raise TypeError("Missing recorded mesh operation")
-        self._restore_result(application.operation, application.execution, data_items)
+        self._restore_result(application.operation, data_items)
 
     def _restore_result(
         self,
         operation: RemoveMeshOperation,
-        settings: ExecutionSettings,
         data_items: Mapping[str, xr.DataArray],
     ) -> None:
         self._completed_calculation = None
         self._result = _MeshResult(
             operation,
-            settings,
             data_items["corrected"],
             data_items["mesh"],
             data_items.get("shift"),
@@ -670,7 +660,6 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
             return ()
         if self._completed_calculation is not None:
             return self._completed_calculation
-        self._result.settings.check_current()
         return (self._result.operation,)
 
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
@@ -684,7 +673,6 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         if result is not None:
             prepared = _MeshResult.from_calculation(
                 calculation.application.operation,
-                calculation.application.execution,
                 result,
             )
 

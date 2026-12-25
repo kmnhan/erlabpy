@@ -330,7 +330,7 @@ def _fit_again(
     params: lmfit.Parameters | dict[str, typing.Any],
     config: dict[str, typing.Any],
     inputs: Mapping[str, xr.DataArray],
-    cancelled: Callable[[], bool],
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> xr.Dataset:
     if model is None:
         import lmfit

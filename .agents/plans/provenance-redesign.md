@@ -5857,6 +5857,47 @@ Keep the plot construction and numerical library warmup experiments
 separate. They change the lifetime of GUI objects or the startup work
 of all users and need independent evaluation.
 
+#### Execution and restore
+
+The first tests caught both the extra interpreter and option capture in
+native tools. Native applications now store only the operation, input
+revisions and their origins. A registered routine or loader carries its
+own execution settings. A fit row can carry them only if it runs user code.
+Auto Chunk passes the target size to Dask when it resolves each grid.
+
+An additional test exposed a difference after a change of numerical
+backend. A hidden window read the saved filter result. Opening or duplicating
+the window recalculated it. Both now read the accepted checkpoint. An
+explicit replay uses the installed defaults. In particular, changing a
+reduction backend can change a floating-point result.
+
+#### Paired measurements
+
+The two runs used the same Python 3.14 environment on macOS and reversed
+the order of the checkouts. Each operation matched the direct call. The
+first row excludes numerical library initialization. The dialog timings
+include it and any new window construction.
+
+| Action | `62fe0ed66` | Local native calculations |
+| --- | ---: | ---: |
+| First recorded mean, 64 KiB | 964–968 ms | 0.17–0.18 ms |
+| First Aggregate, new child, 64 KiB | 1078–1086 ms | 229–240 ms |
+| First Aggregate, replace, 64 KiB | 1006–1152 ms | 155–265 ms |
+| Repeated mean, 16 MiB | 10.1–10.2 ms | 3.1–3.4 ms |
+| Repeated area normalization, 16 MiB | 18.5 ms | 7.8–8.2 ms |
+
+The first registered scale routine took 771 ms from a cold start.
+Preparing the interpreter took 741–767 ms and used 147–149 MiB of private
+memory. After preparation the first 64 KiB call took 1.3 ms. The worker
+survived a six-second pause and exited after 30 seconds of inactivity.
+Transferring large arrays still costs time. With a warm worker, the 64 MiB
+routine took 28 ms compared with 2.6 ms in the host.
+
+Sparse Refresh visited five entries and evaluated four at both 1,000
+and 10,000 entries. Six instrumented visibility saves per workspace
+published only the display changes at 64, 384 and 1,536 inputs. They
+made no graph captures, trust scans or data reads.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

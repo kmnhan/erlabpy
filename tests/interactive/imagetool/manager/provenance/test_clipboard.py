@@ -2241,7 +2241,7 @@ def _history_window(data):
     return itool(data, manager=False, execute=False)
 
 
-def test_selected_addition_uses_recorded_alignment(manager_context, monkeypatch):
+def test_selected_addition_uses_current_alignment(manager_context, monkeypatch):
     left = xr.DataArray(
         np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
     )
@@ -2252,8 +2252,9 @@ def test_selected_addition_uses_recorded_alignment(manager_context, monkeypatch)
         tools = ToolsNamespace(manager)
         with xr.set_options(arithmetic_join="outer"):
             tools.itool(tools[0] + tools[1], manager=True, execute=False)
-            expected = left + right
+            xr.testing.assert_identical(tools[2].data, left + right)
         with xr.set_options(arithmetic_join="inner"):
+            expected = left + right
             tools.itool(tools[0] + 100, manager=True, execute=False)
             select_tools(manager, [2])
             manager._update_info()
@@ -2286,9 +2287,7 @@ def test_selected_addition_uses_recorded_alignment(manager_context, monkeypatch)
 
 
 @pytest.mark.parametrize("destination", ["calculated", "raw", "script", "child"])
-def test_paste_preserves_each_applications_options(
-    manager_context, monkeypatch, destination
-):
+def test_paste_preserves_both_operations(manager_context, monkeypatch, destination):
     scan = _provenance_paste_test_data("scan").assign_coords(z=np.arange(5.0))
     with manager_context() as manager:
         monkeypatch.setattr(
@@ -2298,10 +2297,8 @@ def test_paste_preserves_each_applications_options(
         )
         manager.add_imagetool(_history_window(scan), show=False)
         tools = ToolsNamespace(manager)
-        with xr.set_options(keep_attrs=False):
-            result = tools[0].thin(z=2)
-        with xr.set_options(keep_attrs=True):
-            tools.itool(result.qsel.mean("x"), manager=True, execute=False)
+        result = tools[0].thin(z=2)
+        tools.itool(result.qsel.mean("x"), manager=True, execute=False)
         select_tools(manager, [1])
         manager._update_info()
         rows = _application_rows(manager)
@@ -2340,17 +2337,13 @@ def test_paste_preserves_each_applications_options(
         node = manager._node_for_target(target)
         graph = manager._operations.graph
         manager.tree_view.clearSelection()
-        with xr.set_options(keep_attrs="default"):
-            pasted = _paste_copied_steps(manager, target, payload)
-            if destination == "script":
-                steps = node.provenance_spec.steps[-2:]
-            else:
-                lineage = graph.recorded_lineage(graph.refresh(node.uid))
-                steps = [row.producer for row in lineage[-2:]]
-        assert [step.execution.as_dict()["keep_attrs"] for step in steps] == [
-            False,
-            True,
-        ]
+        pasted = _paste_copied_steps(manager, target, payload)
+        if destination == "script":
+            steps = node.provenance_spec.steps[-2:]
+        else:
+            lineage = graph.recorded_lineage(graph.refresh(node.uid))
+            steps = [row.producer for row in lineage[-2:]]
+        assert [step.operation.op for step in steps] == ["thin", "qsel_aggregate"]
         xr.testing.assert_identical(pasted, (scan + 1).thin(z=2).qsel.mean("x"))
 
 

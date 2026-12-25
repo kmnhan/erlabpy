@@ -250,7 +250,9 @@ class _ExtensionController(QtCore.QObject):
             typing.cast("str", replay_call.capability_id),
         )
         return self.execution.run_loader(
-            call.for_submission(replay_call.execution),
+            call.for_submission(replay_call.execution)
+            if replay_call.execution is not None
+            else call,
             pathlib.Path(load_source.path),
             _deserialize_loader_kwargs(replay_call.kwargs),
         )
@@ -373,6 +375,8 @@ class _ExtensionController(QtCore.QObject):
         run_action.triggered.connect(self.select_routine)
         retained.append(run_action)
         routines = self._enabled_routines()
+        if update_actions and routines:
+            self.execution.prepare_routine_worker()
         favorite_keys = set(self.catalog.model.routine_favorites)
         if routines or not compact:
             menu.addSeparator()

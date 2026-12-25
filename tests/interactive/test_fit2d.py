@@ -5690,9 +5690,7 @@ def test_refit_after_update_records_replacement_for_curves_and_parameters(
         )
 
 
-def test_fit2d_sequence_keeps_the_options_submitted_for_the_first_row(
-    qtbot, monkeypatch
-):
+def test_fit2d_sequence_is_independent_of_backend_changes(qtbot, monkeypatch):
     scan = _make_2d_data()
     model = erlab.analysis.fit.models.PolynomialModel(degree=1)
     tool = erlab.interactive.ftool(scan, model=model, execute=False)
@@ -5712,7 +5710,12 @@ def test_fit2d_sequence_keeps_the_options_submitted_for_the_first_row(
         assert xr.get_options()["keep_attrs"]
     assert not errors
     operation = tool._completed_fits().operation
-    assert all(row.options["keep_attrs"] is False for row in operation.rows)
+    assert all("execution_options" not in row.model_dump() for row in operation.rows)
+    row = operation.rows[0]
+    with pytest.raises(ValueError, match="user code"):
+        type(row).model_validate(
+            {**row.model_dump(), "execution_options": {"keep_attrs": False}}
+        )
     # With x symmetric around zero the intercept is the mean of each row.
     intercepts = erlab.analysis.fit.select_parameter(operation.apply(scan), "c0")
     np.testing.assert_allclose(intercepts, scan.mean("x"), rtol=1e-6)
@@ -5726,12 +5729,11 @@ def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None
     tool.y_min_spin.setValue(1)
     tool.nfev_spin.setValue(8)
     tool.normalize_check.setChecked(True)
-    with xr.set_options(keep_attrs=False):
-        for index in (1, 2):
-            tool._set_current_index(index)
-            tool._params["c0"].set(value=2.0 + index * 1e-8)
-            assert tool._run_fit()
-            qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    for index in (1, 2):
+        tool._set_current_index(index)
+        tool._params["c0"].set(value=2.0 + index * 1e-8)
+        assert tool._run_fit()
+        qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
     tool.normalize_check.setChecked(False)
     tool.nfev_spin.setValue(100)
     tool._params["c0"].set(value=8.0)
@@ -5742,7 +5744,6 @@ def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None
         2.00000002,
     ]
     for row in operation.rows:
-        assert row.options["keep_attrs"] is False
         assert row.normalize
         assert row.max_nfev == 8
     table = operation.apply(data).isel(y=tool._y_range_slice())

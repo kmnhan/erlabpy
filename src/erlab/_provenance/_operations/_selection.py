@@ -234,7 +234,6 @@ def _item_key(key) -> bool:
 class SetItemOperation(AssignmentOperation):
     """Assign a literal value or the array from another recorded calculation."""
 
-    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
 
     op: typing.Literal["set_item"] = "set_item"
@@ -385,7 +384,6 @@ class SortCoordOrderOperation(ToolProvenanceOperation):
     the schema-v2 provenance migration.
     """
 
-    option_independent = True
     op: typing.Literal["sort_coord_order"] = "sort_coord_order"
     coord_order: NullableProvenanceHashableTuple = None
 
@@ -429,7 +427,6 @@ class SortCoordOrderOperation(ToolProvenanceOperation):
 
 
 class SortByOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["sortby"] = "sortby"
     history_output_name: typing.ClassVar[str] = "sorted_data"
     batch_available: typing.ClassVar[bool] = True
@@ -522,7 +519,6 @@ class SelectCoordOperation(CallOperation):
 
 
 class ComputeOperation(ArrayMethodOperation):
-    option_independent = True
     op: typing.Literal["compute"] = "compute"
     history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "compute"
@@ -537,7 +533,6 @@ class ComputeOperation(ArrayMethodOperation):
 class Float64Operation(ArrayMethodOperation):
     """Convert a calculated result to the numeric type used by ImageTool."""
 
-    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
     op: typing.Literal["float64"] = "float64"
     method: typing.ClassVar[str] = "astype"
@@ -549,49 +544,20 @@ class Float64Operation(ArrayMethodOperation):
         return "Convert to float64 for display"
 
 
-def _resolve_chunk_shapes(layouts, limit, *, tolerance=None):
-    """Resolve block sizes for each variable without transferring array values."""
-    import dask
-    from dask.array.core import normalize_chunks
-
-    # Only rechunking uses the tolerance. It has no per-call argument in
-    # Dask, so that case always runs in a private interpreter.
-    with (
-        contextlib.nullcontext()
-        if tolerance is None
-        else dask.config.set({"array.chunk-size-tolerance": tolerance})
-    ):
-        return tuple(
-            normalize_chunks(
-                chunks, shape=shape, limit=limit, dtype=dtype, previous_chunks=previous
-            )
-            for chunks, shape, dtype, previous in layouts
-        )
-
-
 class ChunkOperation(CallOperation):
     op: typing.Literal["chunk"] = "chunk"
     history_output_name: typing.ClassVar[str] = "derived"
     chunks: typing.Literal["auto"] | ProvenanceMapping
-    auto_options: dict[str, str | float] = pydantic.Field(default_factory=dict)
+    chunk_size: str | int | None = None
 
     @staticmethod
-    def _option_names(
-        chunks: typing.Literal["auto"] | ProvenanceMapping,
-    ) -> tuple[str, ...]:
-        if chunks == "auto" or "auto" in chunks.values():
-            return ("array.chunk-size", "array.chunk-size-tolerance")
-        return ()
+    def _automatic(chunks: typing.Literal["auto"] | ProvenanceMapping) -> bool:
+        return chunks == "auto" or "auto" in chunks.values()
 
     @pydantic.model_validator(mode="after")
     def _validate_options(self) -> typing.Self:
-        names = self._option_names(self.chunks)
-        if self.auto_options.keys() != set(names):
-            if names:
-                raise ValueError(
-                    f"Auto Chunk requires the Dask settings {', '.join(names)}"
-                )
-            raise ValueError("Explicit chunks do not use automatic Dask settings")
+        if self._automatic(self.chunks) != (self.chunk_size is not None):
+            raise ValueError("Only automatic chunks require a target chunk size")
         return self
 
     @classmethod
@@ -602,23 +568,19 @@ class ChunkOperation(CallOperation):
 
     @classmethod
     def capture(cls, chunks: typing.Literal["auto"] | ProvenanceMapping) -> typing.Self:
-        names = cls._option_names(chunks)
-        if not names:
+        if not cls._automatic(chunks):
             return cls(chunks=chunks)
         import dask
 
-        return cls(
-            chunks=chunks,
-            auto_options={name: dask.config.get(name) for name in names},
-        )
+        return cls(chunks=chunks, chunk_size=dask.config.get("array.chunk-size"))
 
     def invocation(self) -> Call:
         return Call.method("chunk", args=(self.chunks,))
 
     def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:
-        if not self.auto_options:
+        if self.chunk_size is None:
             return super().evaluate(operands)
-        from erlab._provenance._settings import ExecutionSettings
+        from dask.array.core import normalize_chunks
 
         data = operands["data"]
         requested = (
@@ -634,29 +596,26 @@ class ChunkOperation(CallOperation):
             for name, var in data.coords.variables.items()
             if var.ndim and name not in data.xindexes
         }
-        layouts = []
-        for var in (data.variable, *coords.values()):
+
+        def grid(var):
             chunks = tuple(
                 requested.get(dim, var.chunksizes.get(dim, size))
                 for dim, size in var.sizes.items()
             )
-            layouts.append((chunks, var.shape, var.dtype, var.chunks))
-        limit = self.auto_options["array.chunk-size"]
-        if any(previous for _, _, _, previous in layouts):
-            grids = ExecutionSettings().run_isolated(
-                _resolve_chunk_shapes,
-                layouts,
-                limit,
-                tolerance=self.auto_options["array.chunk-size-tolerance"],
+            return normalize_chunks(
+                chunks,
+                shape=var.shape,
+                limit=self.chunk_size,
+                dtype=var.dtype,
+                previous_chunks=var.chunks,
             )
-        else:
-            grids = _resolve_chunk_shapes(layouts, limit)
-        result = data.chunk(dict(zip(data.dims, grids[0], strict=True)))
-        updates = {
-            name: var.chunk(dict(zip(var.dims, grid, strict=True)))
-            for (name, var), grid in zip(coords.items(), grids[1:], strict=True)
-            if result.coords[name].chunks != grid
-        }
+
+        result = data.chunk(dict(zip(data.dims, grid(data.variable), strict=True)))
+        updates = {}
+        for name, var in coords.items():
+            chunks = grid(var)
+            if result.coords[name].chunks != chunks:
+                updates[name] = var.chunk(dict(zip(var.dims, chunks, strict=True)))
         return result.assign_coords(updates) if updates else result
 
     def derivation_label(self) -> str:
@@ -665,7 +624,7 @@ class ChunkOperation(CallOperation):
     def expression_code(
         self, input_name: str, *, source_name: str | None = None
     ) -> str:
-        if self.auto_options:
+        if self.chunk_size is not None:
             raise NotImplementedError
         return super().expression_code(input_name, source_name=source_name)
 
@@ -686,13 +645,12 @@ class ChunkOperation(CallOperation):
         expression = super().expression_code(input_name, source_name=source_name)
         return (
             f"{imported}\n"
-            f"with {alias}.config.set({self.auto_options!r}):\n"
+            f"with {alias}.config.set({{'array.chunk-size': {self.chunk_size!r}}}):\n"
             f"    {output_name} = {expression}"
         )
 
 
 class TransposeOperation(ArrayMethodOperation):
-    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "transpose"
 
@@ -731,7 +689,6 @@ class TransposeOperation(ArrayMethodOperation):
 
 
 class SqueezeOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["squeeze"] = "squeeze"
     history_output_name: typing.ClassVar[str] = "squeezed"
     batch_available: typing.ClassVar[bool] = True
@@ -788,7 +745,6 @@ class SqueezeOperation(CallOperation):
 
 
 class RenameOperation(ArrayMethodOperation):
-    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "rename"
 

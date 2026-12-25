@@ -181,7 +181,6 @@ def _input_origins(
 
 @dataclass(frozen=True)
 class _RecipeData:
-    execution: ExecutionSettings
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, Binding], ...]
     origins: tuple[InputOrigin, ...]
@@ -196,13 +195,11 @@ class Recipe:
         operation: ToolProvenanceOperation,
         inputs: tuple[tuple[str, Binding], ...],
         *,
-        execution: ExecutionSettings | None = None,
         origins: tuple[InputOrigin, ...] = (),
     ) -> None:
         self._set_snapshot(
             copy.deepcopy(operation),
             copy.deepcopy(inputs),
-            execution or ExecutionSettings.capture(),
             origins,
         )
 
@@ -210,20 +207,17 @@ class Recipe:
         self,
         operation: ToolProvenanceOperation,
         inputs: tuple[tuple[str, Binding], ...],
-        execution: ExecutionSettings,
         origins: tuple[InputOrigin, ...],
     ) -> None:
-        from erlab._provenance._operations import ExtensionRoutineOperation
-
         _check_slots(operation, tuple(slot for slot, _ in inputs))
-        if type(operation) is ExtensionRoutineOperation:
-            execution = operation.effective_settings(execution)
         object.__setattr__(
             self,
             "_settings",
             _Settings(
                 _RecipeData(
-                    execution, operation, inputs, _input_origins(inputs, origins)
+                    recorded_operation(operation),
+                    inputs,
+                    _input_origins(inputs, origins),
                 )
             ),
         )
@@ -234,12 +228,11 @@ class Recipe:
         operation: ToolProvenanceOperation,
         inputs: tuple[tuple[str, Binding], ...],
         *,
-        execution: ExecutionSettings,
         origins: tuple[InputOrigin, ...] = (),
     ) -> Recipe:
         """Bind an operation and operands already owned by the graph."""
         result = cls.__new__(cls)
-        result._set_snapshot(operation, inputs, execution, origins)
+        result._set_snapshot(operation, inputs, origins)
         return result
 
     @property
@@ -273,7 +266,6 @@ class Recipe:
         return self._from_snapshot(
             self._captured.operation,
             inputs,
-            execution=self._captured.execution,
             origins=_fixed_origins(self._captured.origins),
         )
 
@@ -282,8 +274,6 @@ class Recipe:
         cls,
         operation: ToolProvenanceOperation,
         data: Binding,
-        *,
-        execution: ExecutionSettings | None = None,
         **inputs: Binding,
     ) -> Recipe:
         slots = operation.input_slots()
@@ -292,50 +282,18 @@ class Recipe:
         return cls(
             operation,
             (("data", data), *((slot, inputs[slot]) for slot in slots)),
-            execution=execution,
         )
 
 
-def recorded_operation(
-    operation: ToolProvenanceOperation, settings: ExecutionSettings
-) -> tuple[ToolProvenanceOperation, ExecutionSettings]:
-    """Resolve worker defaults once, including calls inside a tool selection."""
+def recorded_operation(operation: ToolProvenanceOperation) -> ToolProvenanceOperation:
+    """Bind the execution context only for user code."""
     from erlab._provenance._operations import ExtensionRoutineOperation
 
     if type(operation) is ExtensionRoutineOperation:
-        settings = operation.effective_settings(settings)
-        options = settings.as_dict()
+        options = operation.effective_settings(ExecutionSettings.capture()).as_dict()
         if operation.execution_options != options:
-            operation = operation.model_copy(update={"execution_options": options})
-    return operation, settings
-
-
-def _direct_operation(operation: ToolProvenanceOperation) -> bool:
-    """Identify concrete calls that can read the input directly without options."""
-    from erlab._provenance._operations import (
-        ChunkOperation,
-        DenoiseOperation,
-        ExtensionRoutineOperation,
-        IselOperation,
-        QSelOperation,
-        SelectCoordOperation,
-        SelOperation,
-    )
-
-    # A registered routine installs its own settings in its interpreter.
-    # A point selection must not copy unrelated metadata from the whole
-    # scan. A nonzero qsel width also averages points in each interval.
-    return type(operation) in (
-        ChunkOperation,
-        DenoiseOperation,
-        ExtensionRoutineOperation,
-        IselOperation,
-        SelOperation,
-        SelectCoordOperation,
-    ) or (
-        type(operation) is QSelOperation
-        and not any(str(key).endswith("_width") for key in operation.kwargs)
-    )
+            return operation.model_copy(update={"execution_options": options})
+    return operation
 
 
 def _local_operands(
@@ -346,6 +304,21 @@ def _local_operands(
     """Give a local call private metadata and one view per distinct operand."""
     from erlab._provenance._calls import AssignmentOperation, CallOperation
     from erlab._provenance._model import _SourceViewOperation
+    from erlab._provenance._operations import (
+        IselOperation,
+        QSelOperation,
+        SelectCoordOperation,
+        SelOperation,
+    )
+
+    # A selection can discard noncopyable metadata on the full scan.
+    if type(operation) in (
+        IselOperation,
+        QSelOperation,
+        SelectCoordOperation,
+        SelOperation,
+    ):
+        return data, inputs
 
     # External operations can write into an operand. Read-only calls
     # can share numeric buffers with the graph.
@@ -369,25 +342,16 @@ def _local_operands(
 def apply_operation(
     operation: ToolProvenanceOperation,
     data: xr.DataArray,
-    settings: ExecutionSettings,
     *,
     inputs: Mapping[str, xr.DataArray] | None = None,
     authorization: object | None = None,
     parent_data: xr.DataArray | None = None,
     routine_source: RoutineSource | None = None,
 ) -> xr.DataArray:
-    """Use one execution policy for an operation in a graph, editor or replay."""
-    from erlab._provenance._operations import (
-        ArithmeticOperation,
-        ClipOperation,
-        ExtensionRoutineOperation,
-        NormalizeOperation,
-        UfuncOperation,
-    )
+    """Run the operation on private operands. User routines own their interpreter."""
+    from erlab._provenance._operations import ExtensionRoutineOperation
 
-    call, settings = recorded_operation(
-        operation, settings if settings.options else ExecutionSettings.capture()
-    )
+    call = copy.deepcopy(operation)
     if type(call) is ExtensionRoutineOperation and routine_source is not None:
         from erlab.extensions._routine import run_recorded_routine
 
@@ -404,61 +368,21 @@ def apply_operation(
                 source_hash=call.source_hash,
                 routine_id=call.routine_id,
                 parameters=call.parameters,
-                settings=settings,
+                settings=call.effective_settings(ExecutionSettings.capture()),
             )
         raise RuntimeError("The routine source suppressed an execution error")
 
-    if _direct_operation(call):
-        return call.apply(data)
-
-    # Another thread can change and restore the options between checks.
-    # Keep only operations that bind their settings explicitly in this process.
-    if type(call).option_independent:
-        # Frozen operations can contain mutable indexers and options.
-        # A worker already receives its own copy through serialization.
-        call = copy.deepcopy(call)
-        data, inputs = _local_operands(call, data, inputs)
-        run = settings.run_local
-    else:
-        run = settings.run_isolated
+    data, inputs = _local_operands(call, data, inputs)
     if inputs:
-        return run(call.apply_with_inputs, data, inputs, authorization=authorization)
-
-    keep = settings.keep_attrs
-    if type(call) is ClipOperation:
-        if call.keep_attrs is not None or keep is not None:
-            if call.keep_attrs is None:
-                call = call.model_copy(update={"keep_attrs": keep})
-            return settings.run_local(call.apply, data)
-    elif (type(call) is NormalizeOperation and call.mode in {"min", "minmax"}) or (
-        (type(call) is ArithmeticOperation or type(call) is UfuncOperation)
-        and call.scalar_dtype is None
-    ):
-        # Python scalars and unary operators preserve the grid. NumPy scalars
-        # are array operands and can depend on arithmetic_broadcast.
-        if keep is True:
-            result = settings.run_local(call.apply, data)
-            result.attrs = data.attrs
-            for name, coord in data.coords.variables.items():
-                if coord.attrs:
-                    result.coords[name].attrs = coord.attrs
-            return result
-    else:
-        if parent_data is not None:
-            apply = call._schema_v2_call(
-                parent_data=parent_data, authorization=authorization
-            )
-            return run(apply, data)
-        if authorization is not None:
-            trusted_apply = typing.cast("Callable[..., xr.DataArray]", call.apply)
-            return run(trusted_apply, data, authorization=authorization)
-        return run(call.apply, data)
-
-    # Dropping attributes can affect coordinates, depending on the operator
-    # and xarray release. Let xarray decide when there is metadata to lose.
-    if data.attrs or any(coord.attrs for coord in data.coords.variables.values()):
-        return settings.run_isolated(call.apply, data)
-    return settings.run_local(call.apply, data)
+        return call.apply_with_inputs(data, inputs, authorization=authorization)
+    if parent_data is not None:
+        return call._schema_v2_call(
+            parent_data=parent_data, authorization=authorization
+        )(data)
+    if authorization is not None:
+        trusted_apply = typing.cast("Callable[..., xr.DataArray]", call.apply)
+        return trusted_apply(data, authorization=authorization)
+    return call.apply(data)
 
 
 @dataclass(frozen=True)
@@ -467,13 +391,10 @@ class Application:
 
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, str], ...]
-    execution: ExecutionSettings = field(default_factory=ExecutionSettings.capture)
     origins: tuple[InputOrigin, ...] = ()
 
     def __post_init__(self) -> None:
-        operation, execution = recorded_operation(self.operation, self.execution)
-        object.__setattr__(self, "operation", operation)
-        object.__setattr__(self, "execution", execution)
+        object.__setattr__(self, "operation", recorded_operation(self.operation))
         _check_slots(self.operation, tuple(slot for slot, _ in self.inputs))
         for _, node in self.inputs:
             check_id(node)
@@ -509,15 +430,7 @@ class Application:
         return Recipe._from_snapshot(
             self.operation,
             tuple((name, Pin(key)) for name, key in self.inputs),
-            execution=self.execution,
             origins=_fixed_origins(self.origins),
-        )
-
-    @property
-    def local_execution(self) -> ExecutionSettings:
-        """Settings for the call itself. Worker calls carry their own options."""
-        return (
-            ExecutionSettings() if _direct_operation(self.operation) else self.execution
         )
 
     def apply(
@@ -533,7 +446,6 @@ class Application:
             result = apply_operation(
                 self.operation,
                 values[primary],
-                self.execution,
                 inputs={slot: values[node] for slot, node in others},
                 routine_source=routine_source,
             )
@@ -544,13 +456,12 @@ class Application:
     def code(self, names: Mapping[str, str], *, output_name: str) -> str:
         """Emit the applied step using names for its exact input revisions."""
         (_, primary), *others = self.inputs
-        statement = self.operation.replay_code(
+        return self.operation.replay_code(
             names[primary],
             output_name=output_name,
             bound_inputs={slot: names[node] for slot, node in others},
             reserved_names=(*names.values(), output_name),
         )
-        return self.local_execution.wrap_code(statement)
 
 
 @dataclass(frozen=True)
@@ -633,7 +544,6 @@ class ToolInput:
     fixed_role: ScriptInputDataRole = "displayed"
     label: str = ""
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
-    selection_settings: ExecutionSettings = field(default_factory=ExecutionSettings)
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -648,17 +558,8 @@ class ToolInput:
             raise ValueError("Unknown tool input role")
         validate_tool_selection(self.selection)
         if self.selection:
-            if not self.selection_settings.options:
-                object.__setattr__(
-                    self, "selection_settings", ExecutionSettings.capture()
-                )
             object.__setattr__(
-                self,
-                "selection",
-                tuple(
-                    recorded_operation(step, self.selection_settings)[0]
-                    for step in self.selection
-                ),
+                self, "selection", tuple(map(recorded_operation, self.selection))
             )
         for view, slot in self.views:
             check_output_id(view)

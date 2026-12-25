@@ -63,7 +63,6 @@ from erlab._provenance._operations import (
     TransposeOperation,
 )
 from erlab._provenance._records import Binding, PendingRecipe, ToolInput
-from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import provenance_operation_requires_code_trust
 from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabel,
@@ -159,7 +158,6 @@ class OperationTarget:
     inputs: Mapping[str, Follow | Pin]
     destination: str | None
     window_options: Mapping[str, typing.Any] | None = None
-    executions: Sequence[ExecutionSettings] | None = None
     input_names: Mapping[str, str] | None = None
     layout: AbstractContextManager[None] | None = None
 
@@ -1215,6 +1213,21 @@ class _ManagedOperations(QtCore.QObject):
             key = previous
         return key
 
+    def filter_checkpoint(
+        self, uid: str, document: GraphDocument | None = None
+    ) -> tuple[DisplayFilter, xr.DataArray] | None:
+        """Open or duplicate the accepted display without running the filter again."""
+        if document is not None:
+            # Visible windows can open before their graph has been installed.
+            view = document.display_filter(uid)
+            if view is None:
+                return None
+            return view, self.revisions._captured_data(document.entries[uid].displayed)
+        view = self.graph.display_filter(uid)
+        if view is None:
+            return None
+        return view, self.graph.checkpoint_snapshot(self.graph.current_revision(uid))
+
     def preview_filter(
         self, node: _ManagedWindowNode, view: DisplayFilter
     ) -> FilterPreview | None:
@@ -1475,7 +1488,6 @@ class _ManagedOperations(QtCore.QObject):
         *,
         input_role: ScriptInputDataRole,
         output_name: str | None = None,
-        executions: tuple[ExecutionSettings, ...] | None = None,
     ) -> None:
         """Apply a pasted workflow or change layout under the accepted filter."""
         if not operations:
@@ -1486,7 +1498,6 @@ class _ManagedOperations(QtCore.QObject):
                     operations,
                     {"data": Follow(uid, input_role)},
                     uid,
-                    executions=executions,
                 )
             ],
             placement="replace",
@@ -1522,7 +1533,6 @@ class _ManagedOperations(QtCore.QObject):
         destination: str | None = None,
         window_options: Mapping[str, typing.Any] | None = None,
         output_name: str,
-        execution: ExecutionSettings | None = None,
         input_names: Mapping[str, str] | None = None,
     ) -> str:
         """Resolve the explicitly selected entries and publish one calculation."""
@@ -1533,9 +1543,6 @@ class _ManagedOperations(QtCore.QObject):
                     inputs,
                     destination,
                     window_options,
-                    executions=(execution,) * (1 + len(then))
-                    if execution is not None
-                    else None,
                     input_names=input_names,
                 )
             ],
@@ -1606,13 +1613,8 @@ class _ManagedOperations(QtCore.QObject):
             )
             if uid in recipes:
                 raise ValueError("Select each replacement window only once.")
-            executions = target.executions
-            if executions is None:
-                executions = (ExecutionSettings.capture(),) * len(target.operations)
-            (operation, execution), *steps = zip(
-                target.operations, executions, strict=True
-            )
-            recipes[uid] = Recipe.bind(operation, execution=execution, **target.inputs)
+            operation, *steps = target.operations
+            recipes[uid] = Recipe.bind(operation, **target.inputs)
             if steps:
                 following[uid] = steps
             label = None

@@ -33,7 +33,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._settings import ExecutionSettings
 
 _T = typing.TypeVar("_T")
-_IDLE_SECONDS = 5.0
+_IDLE_SECONDS = 30.0
 _STARTUP_SECONDS = 90.0
 _WORKER_ARG = "--erlab-extension-worker"
 _AUTH_ENV = "ERLAB_EXTENSION_WORKER_AUTH"

@@ -494,9 +494,7 @@ _IMAGETOOL_UPDATE_ATTRS = (
 )
 
 
-_FILTER_FIELDS = frozenset(
-    {"filter_operation", "filter_input_dims", "filter_execution"}
-)
+_FILTER_FIELDS = frozenset({"filter_operation", "filter_input_dims"})
 
 
 def _workspace_node_manifest_attrs(

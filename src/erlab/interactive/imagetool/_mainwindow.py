@@ -90,7 +90,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
         *,
         _saved_window_state: object = None,
         _legacy_window_rect: object = None,
-        _display_filter: DisplayFilter | None = None,
+        _filter_checkpoint: tuple[DisplayFilter, xr.DataArray] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(parent=parent)
@@ -138,7 +138,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
 
         try:
             if state is not None:
-                self.slicer_area._set_state(state, display_filter=_display_filter)
+                self.slicer_area._set_state(state, filter_checkpoint=_filter_checkpoint)
             if transpose:
                 self.slicer_area.transpose_main_image()
         finally:

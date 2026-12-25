@@ -969,7 +969,6 @@ class _FitJob:
 
     revision: int
     target_index: int | None
-    execution: ExecutionSettings
     fit_range: tuple[float, float] | None = None
     figure_metadata: xr.Dataset | None = None
     standalone_inputs: tuple[ScriptInput, ...] | None = None
@@ -3703,7 +3702,13 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     def _evaluate_model(self, function: Callable[..., typing.Any], *args, **kwargs):
         if self._fit_code_entries:
-            return ExecutionSettings.capture().run_isolated(function, *args, **kwargs)
+            from erlab.extensions._routine import run_stored_python
+
+            return run_stored_python(
+                ExecutionSettings.capture(),
+                functools.partial(function, **kwargs),
+                *args,
+            )
         return function(*args, **kwargs)
 
     def _guess_params(self) -> None:
@@ -4556,11 +4561,15 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     @staticmethod
     def _read_fit_blob(blob, *, isolated):
+        from erlab.extensions._routine import run_stored_python
+
         # lmfit evaluates the model again while decoding a saved result.
         return _load_lmfit_for_ftool_restore(
             lambda: (
-                ExecutionSettings.capture().run_isolated(
-                    fit_serialization.deserialize_dataset, blob
+                run_stored_python(
+                    ExecutionSettings.capture(),
+                    fit_serialization.deserialize_dataset,
+                    blob,
                 )
                 if isolated
                 else fit_serialization.deserialize_dataset(blob)
@@ -4637,7 +4646,6 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         return _FitJob(
             self._fit_config_revision,
             None,
-            execution=ExecutionSettings.capture(),
             standalone_inputs=self.active_script_inputs,
         )
 
@@ -4699,7 +4707,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         try:
             job = self._fit_multi_job or self._fit_job()
             figure_metadata = xr.Dataset()
-            self._capture_figure_fit_metadata(figure_metadata, execution=job.execution)
+            self._capture_figure_fit_metadata(figure_metadata)
             job = dataclasses.replace(job, figure_metadata=figure_metadata)
             scale_covar = self._fit_scale_covar
             if scale_covar is None:
@@ -4708,7 +4716,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             inputs = self._calculation_inputs()
             index = job.target_index or 0
             row = self._fit_row(index, params, (), 1).model_copy(
-                update={"scale_covar": scale_covar, "options": job.execution.as_dict()}
+                update={"scale_covar": scale_covar}
             )
             axis = next(
                 (dim for dim in inputs["data"].dims if dim != self._coord_name), None
@@ -4866,7 +4874,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                 maximum=param.max if np.isfinite(param.max) else None,
                 vary=param.vary,
             )
-        return FitRow(
+        row = FitRow(
             fit_dim=self._coord_name,
             model=model,
             model_kwargs=kwargs or {},
@@ -4880,8 +4888,12 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             seeds=seeds,
             domain=self._fit_domain(),
             timeout=self.timeout_spin.value(),
-            options=ExecutionSettings.capture().as_dict(),
         )
+        if row.code_entries("operation"):
+            row = row.model_copy(
+                update={"execution_options": ExecutionSettings.capture().as_dict()}
+            )
+        return row
 
     def _submit_fit(self, count):
         if (owner := self._input_owner) is None:
@@ -5334,16 +5346,11 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             primary_input=self.primary_input,
         )
 
-    def _capture_figure_fit_metadata(
-        self, result_ds: xr.Dataset, *, execution: ExecutionSettings | None = None
-    ) -> None:
+    def _capture_figure_fit_metadata(self, result_ds: xr.Dataset) -> None:
         """Keep the submitted options with the fit sent to a figure."""
         if result_ds.attrs.get("__figure_fit_captured__"):
             return
         result_ds.attrs["__figure_fit_captured__"] = 1
-        result_ds.attrs["__figure_fit_execution__"] = json.dumps(
-            (execution or ExecutionSettings.capture()).as_dict()
-        )
         result_ds.attrs["__figure_fit_configuration__"] = (
             self._figure_fit_configuration()
         )

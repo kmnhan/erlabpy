@@ -122,8 +122,7 @@ def test_standalone_mesh_attaches_both_results_without_repeating_the_fft(
         )
         tool = MeshTool(meshy_data)
         _set_mesh_peaks(tool)
-        with xr.set_options(keep_attrs=True):
-            tool.update()
+        tool.update()
         corrected = tool._corrected.copy(deep=True)
         mesh = tool._mesh.copy(deep=True)
         tool.feather_spin.setValue(0.0)
@@ -136,7 +135,6 @@ def test_standalone_mesh_attaches_both_results_without_repeating_the_fft(
 
         uid = add_source_childtool(manager, tool, source, show=False)
         graph = manager._operations.graph
-        assert graph.tool_application(uid).execution.as_dict()["keep_attrs"] is True
         xr.testing.assert_identical(graph.data(graph.current_revision(uid)), corrected)
         outputs = dict(graph.entry(uid).outputs)
         xr.testing.assert_identical(graph.data(outputs[tool.Output.MESH]), mesh)
@@ -365,8 +363,7 @@ def test_meshtool_keeps_accepted_pair_after_edits_and_reopen(
     assert not win.itool_mesh_btn.isEnabled()
     _set_mesh_peaks(win)
     win.undo_edge_correction_check.setChecked(undo_edge_correction)
-    with xr.set_options(keep_attrs=True):
-        win.update()
+    win.update()
     corrected, mesh = win._corrected, win._mesh
     assert corrected is not None
     assert mesh is not None
@@ -416,7 +413,6 @@ def test_meshtool_keeps_accepted_pair_after_edits_and_reopen(
             xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
 
     inputs = {"era": erlab.analysis, "scan": meshy_data}
-    assert accepted.settings.as_dict()["keep_attrs"] is True
     for output_id, name, data, expected in (
         (MeshTool.Output.CORRECTED, "corrected", accepted.corrected, corrected),
         (MeshTool.Output.MESH, "mesh", accepted.mesh, mesh),

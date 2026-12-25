@@ -4505,8 +4505,7 @@ def test_derivative_preview_uses_recorded_input(manager_context, monkeypatch, tm
         (editor_id,) = parent._childtool_indices
         editor = manager.get_childtool(editor_id)
         assert isinstance(editor, DerivativeTool)
-        with xr.set_options(keep_attrs=False):
-            editor.tab_widget.setCurrentIndex(4)
+        editor.tab_widget.setCurrentIndex(4)
         expected = editor.result.T.copy(deep=True)
         # Changing the parent before the first output must not rebind the preview.
         parent.slicer_area.replace_source_data(scan * 2)
@@ -4517,20 +4516,15 @@ def test_derivative_preview_uses_recorded_input(manager_context, monkeypatch, tm
             "output_imagetool_provenance",
             lambda *_: pytest.fail("Used the legacy output description"),
         )
-        with xr.set_options(keep_attrs=True):
-            editor.open_itool()
-            (uid,) = manager._child_node(editor_id)._childtool_indices
-            output = manager._child_node(uid)
-            graph = manager._operations.graph
-            assert graph.is_stale(uid)
-            xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
-            _assert_transform_copy(manager, output, "result", expected, monkeypatch)
-        with xr.set_options(keep_attrs=True):
-            graph.refresh(uid)
+        editor.open_itool()
+        (uid,) = manager._child_node(editor_id)._childtool_indices
+        output = manager._child_node(uid)
+        graph = manager._operations.graph
+        assert graph.is_stale(uid)
+        xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
+        _assert_transform_copy(manager, output, "result", expected, monkeypatch)
+        graph.refresh(uid)
         preview = graph.current_revision(editor_id)
-        assert (
-            graph.revision(preview).producer.execution.as_dict()["keep_attrs"] is False
-        )
         assert manager._provenance_revisions.get(preview).provenance_spec is None
         assert output.source_state == "fresh"
         expected = editor.result.T.copy(deep=True)
@@ -4590,11 +4584,10 @@ def test_derivative_editor_refresh_uses_recorded_calculation(
                 )
             qtbot.waitUntil(lambda: graph.current_revision(editor_id) != previous)
         refreshed = graph.revision(graph.current_revision(editor_id)).producer
-        assert refreshed.execution == accepted.execution
         assert refreshed.operation == accepted.operation
         assert refreshed.inputs != accepted.inputs
         assert editor.source_state == "fresh"
-        with xr.set_options(**accepted.execution.as_dict()):
+        with xr.set_options(keep_attrs=True):
             expected = accepted.operation.apply(expected)
         xr.testing.assert_identical(editor.result, expected)
 
@@ -4628,18 +4621,15 @@ def test_derivative_editor_reload_from_recorded_file(manager_context, tmp_path):
             editor, 0, input_nodes=None, show=False
         )
         manager._operations.attach_tool(manager._child_node(uid))
-        with xr.set_options(keep_attrs=False):
-            editor.tab_widget.setCurrentIndex(4)
+        editor.tab_widget.setCurrentIndex(4)
         graph = manager._operations.graph
         accepted = graph.revision(graph.current_revision(uid)).producer
         (scan * 2).to_netcdf(path, engine="h5netcdf")
         graph.set_checkpoint_stale(uid, stale=True)
         graph.refresh(uid)
         xr.testing.assert_identical(editor.data, scan)
-        with xr.set_options(keep_attrs=True):
-            assert manager._child_node(uid).reload_source_data()
+        assert manager._child_node(uid).reload_source_data()
         refreshed = graph.revision(graph.current_revision(uid)).producer
-        assert refreshed.execution == accepted.execution
         assert refreshed.inputs != accepted.inputs
         xr.testing.assert_identical(editor.data, scan * 2)
         workspace = tmp_path / "reloaded.itws"
@@ -6826,7 +6816,7 @@ def test_copy_full_code_rechecks_file_after_checkpoint_prompt(
 @pytest.mark.parametrize(
     "workflow", ["interpolate", "reopen_inputs", "duplicate", "promote"]
 )
-def test_workspace_replays_recorded_settings_and_file_versions(
+def test_workspace_replays_recorded_operations_and_file_versions(
     qtbot, manager_context, monkeypatch, tmp_path, workflow
 ):
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
@@ -6905,7 +6895,7 @@ def test_workspace_replays_recorded_settings_and_file_versions(
             lambda *_: pytest.fail("Both inputs have verified file origins"),
         )
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", clipboard)
-        with xr.set_options(keep_attrs=False):
+        with xr.set_options(keep_attrs=True):
             manager._metadata_copy_full_action.trigger()
             clipboard.assert_called_once()
             (code,) = clipboard.call_args.args
@@ -6932,9 +6922,10 @@ def test_workspace_replays_recorded_settings_and_file_versions(
         (recovered,) = clipboard.call_args.args
         assert str(tmp_path / "scan.h5") not in recovered
         xr.testing.assert_identical(inputs["original"], scan)
-        xr.testing.assert_identical(
-            _exec_generated_code(recovered, inputs)["interpolated"], expected
-        )
+        with xr.set_options(keep_attrs=True):
+            xr.testing.assert_identical(
+                _exec_generated_code(recovered, inputs)["interpolated"], expected
+            )
         xr.testing.assert_identical(result.data_for_role("source"), expected)
 
 

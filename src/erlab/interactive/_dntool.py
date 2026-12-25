@@ -16,7 +16,6 @@ import erlab
 from erlab._provenance._calculation import CompletedCalculation
 from erlab._provenance._checkpoint import checkpoint_data
 from erlab._provenance._operations import DenoiseOperation, TransposeOperation
-from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive import _persistence_constants
 
 if typing.TYPE_CHECKING:
@@ -81,7 +80,6 @@ class _DenoiseTask(QtCore.QRunnable):
         self.data = data
         self.operation = operation
         self.inputs = tool.active_script_inputs
-        self.settings = ExecutionSettings.capture()
         self.update_input = update_input
         self.restore_history = restore_history
         self.signals = _DenoiseSignals()
@@ -91,7 +89,7 @@ class _DenoiseTask(QtCore.QRunnable):
         result = None
         error: Exception | None = None
         try:
-            result = CompletedCalculation(self.data, self.operation, self.settings)
+            result = CompletedCalculation(self.data, self.operation)
         except Exception as exc:
             error = exc
         self.signals.finished.emit(self, result, error)
@@ -170,7 +168,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         data_name: str = "data"
         parameters: _Parameters = pydantic.Field(default_factory=_Parameters)
         applied: _Parameters | None = None
-        execution_options: dict[str, bool | str] = pydantic.Field(default_factory=dict)
 
     def __init__(self, data: xr.DataArray, *, data_name: str | None = None) -> None:
         super().__init__()
@@ -180,7 +177,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         self._data = checkpoint_data(self._validate_data(data))
         self._result: xr.DataArray | None = None
         self._applied: _Parameters | None = None
-        self._result_settings = ExecutionSettings()
         self._model_path: str | None = None
         self._busy = False
         self._failed = False
@@ -449,7 +445,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             data_name=self.data_name,
             parameters=self.parameters,
             applied=None if self._applied is None else self._applied.model_copy(),
-            execution_options=self._result_settings.as_dict(),
         )
 
     @tool_status.setter
@@ -473,7 +468,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             def clear() -> None:
                 self._restore_controls(target)
                 self._applied = None
-                self._result_settings = ExecutionSettings()
                 self._clear_result()
 
             self._dispatch_editor_change(lambda: self._clear_calculation(clear))
@@ -482,9 +476,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         if self._restoring_from_dataset:
             # Restore the saved result or recompute it if the array is missing.
             self._applied = status.applied
-            self._result_settings = ExecutionSettings.from_options(
-                status.execution_options
-            )
             self._clear_result()
         elif reuse_result:
             self._update_status()
@@ -550,10 +541,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
 
     def _recompute_applied(self) -> None:
         if self._applied is not None:
-            self._result_settings = ExecutionSettings.capture()
-            completed = CompletedCalculation(
-                self._data, self._operation(self._applied), self._result_settings
-            )
+            completed = CompletedCalculation(self._data, self._operation(self._applied))
             self._show_result(completed.view().data)
             self._completed_calculation = completed
 
@@ -647,7 +635,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
                 self._applied = _Parameters.model_validate(
                     result.operation.model_dump()
                 )
-                self._result_settings = result.execution
                 self._show_result(result.view().data)
                 self._completed_calculation = result
         except Exception as exc:
@@ -700,10 +687,7 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
             return ()
         return self._completed_calculation or ImportedResult(self._result)
 
-    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = (
-        "applied",
-        "execution_options",
-    )
+    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ("applied",)
 
     def _restore_graph_calculation(
         self, application: Application, data_items: Mapping[str, xr.DataArray]
@@ -711,7 +695,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
         if not isinstance(application.operation, DenoiseOperation):
             raise TypeError("Missing recorded denoising operation")
         self._applied = _Parameters.model_validate(application.operation.model_dump())
-        self._result_settings = application.execution
 
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
 
@@ -791,7 +774,6 @@ class DenoiseTool(erlab.interactive.utils.ToolWindow):
                 self._set_input_data(scan)
             if calculation.application is None:
                 self._applied = None
-                self._result_settings = ExecutionSettings()
             else:
                 self._restore_graph_calculation(calculation.application, {})
             if calculation.result is None:

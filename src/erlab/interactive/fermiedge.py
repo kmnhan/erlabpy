@@ -37,7 +37,6 @@ from erlab._provenance._operations import (
     ResolutionOperation,
 )
 from erlab._provenance._operations._analysis import GoldShiftEdit
-from erlab._provenance._settings import ExecutionSettings
 from erlab.interactive._options.runtime import initialize_plot_defaults
 
 if typing.TYPE_CHECKING:
@@ -104,7 +103,6 @@ class EdgeFitTask(QtCore.QRunnable):
         self.source = data
         self.data = data.copy()
         self.inputs = inputs
-        self.settings = ExecutionSettings.capture()
         self.operation = operation
         self.num_cpu = num_cpu
         self.parallel_obj: joblib.Parallel | None = None
@@ -162,16 +160,10 @@ class EdgeFitTask(QtCore.QRunnable):
         if self._aborted.is_set():
             return
         try:
-            if self.settings.matches_current():
-                pool = self._local_pool()
-            else:
-                # The private interpreter creates its own pool, without Qt.
-                self.signals.sigIterated.emit(0)
-                pool = None
+            pool = self._local_pool()
             result = CompletedCalculation(
                 self.data,
                 self.operation,
-                self.settings,
                 cancelled=self._aborted.is_set,
                 parallel_obj=pool,
                 n_jobs=self.num_cpu,
@@ -295,7 +287,6 @@ class _GoldToolState(erlab.interactive.utils._OutputEditState):
     refit_on_source_update: bool = False
     fit_snapshot: _GoldFitSnapshot | None = None
     fit_operation: GoldFitOperation | None = None
-    fit_options: dict[str, bool | str] = pydantic.Field(default_factory=dict)
 
     @pydantic.field_validator("schema_version", mode="before")
     @classmethod
@@ -677,7 +668,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         # Initialize fit result
         self._result: scipy.interpolate.BSpline | xr.Dataset | None = None
         self._accepted_fit: GoldFitOperation | None = None
-        self._fit_settings = ExecutionSettings()
         self._model_data: xr.DataArray | None = None
         self._last_shift_coords: bool | None = None
         self._pending_persisted_fit_snapshot: _GoldFitSnapshot | None = None
@@ -736,7 +726,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             refit_on_source_update=self._can_recalculate(),
             fit_snapshot=self._fit_snapshot(),
             fit_operation=self._accepted_fit,
-            fit_options=self._fit_settings.as_dict(),
         )
 
     @tool_status.setter
@@ -744,7 +733,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         if self._input_owner is not None and (
             status.fit_operation != self._accepted_fit
             or status.fit_snapshot != self._fit_snapshot()
-            or status.fit_options != self._fit_settings.as_dict()
         ):
             raise RuntimeError("Cannot replace a managed fit through window settings")
         self._apply_status(status)
@@ -784,7 +772,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._sync_spline_lambda_enabled()
 
         self._accepted_fit = status.fit_operation
-        self._fit_settings = ExecutionSettings.from_options(status.fit_options)
         if same_fit:
             self._draw_fit(refit=False, publish=False)
         elif status.fit_snapshot is not None:
@@ -798,9 +785,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             # replace the accepted one. Submit only the operation.
             if state.fit_operation != self._accepted_fit:
                 if state.fit_operation is None:
-                    cleared = state.model_copy(
-                        update={"fit_snapshot": None, "fit_options": {}}, deep=True
-                    )
+                    cleared = state.model_copy(update={"fit_snapshot": None}, deep=True)
 
                     def clear() -> None:
                         self._apply_status(cleared)
@@ -818,7 +803,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
                     update={
                         "fit_operation": self._accepted_fit,
                         "fit_snapshot": self._fit_snapshot(),
-                        "fit_options": self._fit_settings.as_dict(),
                     }
                 )
             )
@@ -971,7 +955,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         self._completed_calculation = None
         self._result = self._model_data = None
         self._accepted_fit = None
-        self._fit_settings = ExecutionSettings()
         self._last_shift_coords = None
         self.progress.reset()
         self.params_poly.setDisabled(True)
@@ -1078,7 +1061,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = (
         "fit_operation",
         "fit_snapshot",
-        "fit_options",
         "refit_on_source_update",
     )
 
@@ -1088,7 +1070,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         if not isinstance(application.operation, GoldFitOperation):
             raise TypeError("Missing recorded gold fit")
         self._accepted_fit = application.operation
-        self._fit_settings = application.execution
 
     @staticmethod
     def _tool_state_json(status: pydantic.BaseModel, exclude: set[str]) -> str:
@@ -1492,7 +1473,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             result = completed.view()
             center, stderr, model = result.auxiliary
             self._accepted_fit = typing.cast("GoldFitOperation", completed.operation)
-            self._fit_settings = completed.execution
             self._completed_calculation = completed
             self._install_edge_fit(center, stderr, model=result.data, fit_result=model)
         except Exception:
@@ -1510,7 +1490,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
         # Supplied centers need not come from fitting this reference scan.
         self._completed_calculation = None
         self._accepted_fit = None
-        self._fit_settings = ExecutionSettings.capture()
         self._install_edge_fit(edge_center, edge_stderr)
 
     def _install_edge_fit(
@@ -1689,8 +1668,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _fit_polynomial(
         self, degree: int, method: str, scale_covar: bool
     ) -> xr.Dataset:
-        return self._fit_settings.run_local(
-            erlab.analysis.gold.poly_from_edge,
+        return erlab.analysis.gold.poly_from_edge(
             center=self._edge_center,
             weights=1 / self._edge_stderr,
             degree=degree,
@@ -1702,9 +1680,7 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
     def _fit_model(
         self, operation: GoldFitOperation
     ) -> "scipy.interpolate.BSpline | xr.Dataset":
-        return self._fit_settings.run_local(
-            operation.fit_model, self._edge_center, self._edge_stderr
-        )
+        return operation.fit_model(self._edge_center, self._edge_stderr)
 
     def _model_controls_changed(self, changes: Mapping[str, typing.Any]) -> None:
         if changes.keys() <= {"Corrected", "Residuals", "Shift coords"}:
@@ -1739,7 +1715,6 @@ class GoldTool(erlab.interactive.utils.AnalysisWindow):
             completed = CompletedCalculation(
                 self._data,
                 operation,
-                self._fit_settings,
                 previous=self._completed_calculation,
             )
             view = completed.view()
@@ -2121,7 +2096,6 @@ class ResolutionFitThread(QtCore.QThread):
             result = CompletedCalculation(
                 self._data,
                 ResolutionOperation(signature=self._signature),
-                ExecutionSettings.from_options(self._signature.options),
                 cancelled=self._cancelled,
             )
         except CancelledError:
@@ -2740,7 +2714,6 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
             **self.fit_params,
             max_nfev=self.nfev_spin.value(),
             timeout=self.timeout_spin.value(),
-            options=ExecutionSettings.capture().as_dict(),
         )
 
     def _invalidate_displayed_fit_if_stale(self) -> tuple[typing.Any, ...]:

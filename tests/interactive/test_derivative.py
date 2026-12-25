@@ -383,7 +383,7 @@ def test_dtool_nan_input_records_fill_operation(qtbot, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(("keep_attrs", "name"), [(True, "data"), (False, "xr")])
-def test_dtool_minimum_gradient_keeps_preview_options(qtbot, keep_attrs, name):
+def test_dtool_minimum_gradient_matches_the_public_call(qtbot, keep_attrs, name):
     data = xr.DataArray(
         np.arange(35.0).reshape(5, 7) ** 2,
         dims=("x", "y"),
@@ -397,11 +397,11 @@ def test_dtool_minimum_gradient_keeps_preview_options(qtbot, keep_attrs, name):
         win.tab_widget.setCurrentIndex(4)
         expected = erlab.analysis.image.minimum_gradient(data)
     with xr.set_options(keep_attrs=not keep_attrs):
-        assert win._result_settings.as_dict()["keep_attrs"] is keep_attrs
         xr.testing.assert_identical(win.result, expected)
         code = win.copy_code()
-        namespace = _exec_generated_code(code, {name: data})
-        assert code.count("import xarray as xr") == 1
+        namespace = _exec_generated_code(code, {name: data, "era": erlab.analysis})
+        assert "set_options" not in code
+        expected = erlab.analysis.image.minimum_gradient(data)
         xr.testing.assert_identical(namespace["result"], expected)
         restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
         qtbot.addWidget(restored)

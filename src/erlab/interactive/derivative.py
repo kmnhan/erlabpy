@@ -13,7 +13,7 @@
         :class: only-dark
 """
 
-from erlab._provenance._model import ToolProvenanceOperation, ToolProvenanceSpec
+from erlab._provenance._model import ToolProvenanceOperation
 from erlab._provenance._operations import (
     BoxcarFilterOperation,
     FillNaOperation,
@@ -23,7 +23,6 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
 )
 from erlab._provenance._records import apply_operation
-from erlab._provenance._settings import ExecutionSettings
 
 __all__ = ["dtool"]
 
@@ -45,7 +44,6 @@ from erlab._provenance._checkpoint import checkpoint_data, protected_data
 if typing.TYPE_CHECKING:
     import varname
 
-    from erlab._provenance._records import Application
 else:
     import lazy_loader as _lazy
 
@@ -58,7 +56,6 @@ class _DerivativePreview:
     has_nan: bool
     processed: xr.DataArray
     result: xr.DataArray
-    settings: ExecutionSettings
     operations: tuple[ToolProvenanceOperation, ...]
 
 
@@ -96,7 +93,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
     class StateModel(pydantic.BaseModel):
         data_name: str
         data_has_nan: bool = False
-        execution_options: dict[str, bool | str] = pydantic.Field(default_factory=dict)
         interp: bool
         nx_value: int
         ny_value: int
@@ -164,7 +160,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         return self.StateModel(
             data_name=self.data_name,
             data_has_nan=self.data_has_nan,
-            execution_options=self._result_settings.as_dict(),
             interp=self.interp_group.isChecked(),
             nx_value=self.nx_spin.value(),
             ny_value=self.ny_spin.value(),
@@ -184,10 +179,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
 
         self.data_name: str = status.data_name
         self.data_has_nan = status.data_has_nan
-        if status.execution_options:
-            self._result_settings = ExecutionSettings.from_options(
-                status.execution_options
-            )
         self.interp_group.setChecked(status.interp)
         self.nx_spin.setValue(status.nx_value)
         self.ny_spin.setValue(status.ny_value)
@@ -258,7 +249,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             )
         self._result: xr.DataArray = self._data
         self._processed_data: xr.DataArray = self._data
-        self._result_settings = ExecutionSettings.capture()
         self._result_operations: tuple[ToolProvenanceOperation, ...] = ()
 
         self.xdim: Hashable = self._data.dims[1]
@@ -504,14 +494,13 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
                 from erlab._provenance._calculation import Calculation
 
                 steps = graph.tool_steps(owner.uid)
-                work = Calculation({"data": self._data}, steps, application.execution)
+                work = Calculation({"data": self._data}, steps)
                 self._show_preview(
                     _DerivativePreview(
                         self._data,
                         isinstance(steps[0], FillNaOperation),
                         work.processed_input(),
                         graph.data(graph.current_revision(owner.uid)),
-                        application.execution,
                         steps,
                     ),
                     preprocess=True,
@@ -519,13 +508,11 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             else:
                 owner.graph.apply_tool(owner.uid, *self._initial_calculation())
             return
-        settings = self._result_settings if restoring else None
         with self._coalesce_provenance_changes(), self._standalone_calculation():
             preview = self._calculate_preview(
                 self._data,
                 self.data_has_nan,
                 preprocess=self._preprocess_changed,
-                settings=settings,
             )
             self._show_preview(preview, preprocess=self._preprocess_changed)
 
@@ -535,18 +522,15 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
         has_nan: bool | None = None,
         *,
         preprocess: bool = True,
-        settings: ExecutionSettings | None = None,
     ) -> _DerivativePreview:
         if has_nan is None:
             has_nan = bool(data.isnull().any())
         derivative = self._derivative_operation()
-        if settings is None:
-            settings = ExecutionSettings.capture()
         if preprocess:
             operations = self._preprocess_operations(data, has_nan)
             processed = data
             for operation in operations:
-                processed = apply_operation(operation, processed, settings)
+                processed = apply_operation(operation, processed)
         else:
             operations = self._result_operations[:-1]
             processed = self._processed_data
@@ -554,14 +538,12 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             data,
             has_nan,
             processed,
-            apply_operation(derivative, processed, settings),
-            settings,
+            apply_operation(derivative, processed),
             (*operations, derivative),
         )
 
     def _show_preview(self, preview: _DerivativePreview, *, preprocess: bool) -> None:
         first_preview = not self._result_operations
-        self._result_settings = preview.settings
         self._result_operations = preview.operations
         if preprocess:
             self._data = preview.data
@@ -608,7 +590,6 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             isinstance(calculation.steps[0], FillNaOperation),
             result.processed,
             result.data,
-            calculation.application.execution,
             calculation.steps,
         )
 
@@ -694,45 +675,11 @@ class DerivativeTool(erlab.interactive.utils.ToolWindow):
             self._derivative_operation(),
         )
 
-    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ("execution_options",)
-
-    def _restore_graph_calculation(
-        self, application: "Application", data_items: "Mapping[str, xr.DataArray]"
-    ) -> None:
-        self._result_settings = application.execution
-
     _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
 
     def _graph_output_step(self, output_id: str) -> ToolProvenanceOperation:
         self._image_output_definition(output_id)
         return self._OUTPUT_TRANSPOSE
-
-    def _copy_provenance_code(self, spec: ToolProvenanceSpec | None) -> str:
-        from erlab._provenance._replay import ReplayGraphError, emit_replay_code
-
-        # Minimum Gradient uses xarray arithmetic. Keep its attribute policy
-        # local to that step, including when the input is a recorded selection.
-        if (
-            spec is None
-            or not isinstance(step := spec.operations[-1], ImageDerivativeOperation)
-            or step.method != "minimum_gradient"
-        ):
-            return super()._copy_provenance_code(spec)
-        compiled = spec._generated_replay_graph(input_store=self._replay_store)
-        if compiled is None:
-            return ""
-        graph, output_name = compiled
-        output = next(node for node in graph.nodes if node.key == graph.output_key)
-        output.payload["execution_settings"] = ExecutionSettings.from_options(
-            {"keep_attrs": self._result_settings.as_dict()["keep_attrs"]}
-        )
-        try:
-            code = emit_replay_code(
-                graph, output_name=output_name, include_framework_imports=True
-            )
-        except ReplayGraphError:
-            return ""
-        return erlab.interactive.utils.copy_to_clipboard(code)
 
     def _output_provenance(
         self,

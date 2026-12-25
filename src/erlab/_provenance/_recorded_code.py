@@ -144,7 +144,6 @@ def _add_application(
         parents=(primary, primary, *(source for _, source in others)),
         payload={
             "operation": producer.operation,
-            "execution_settings": producer.local_execution,
             "input_bindings": tuple(others),
         },
     )

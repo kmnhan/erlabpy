@@ -69,11 +69,16 @@ pieces of information that can differ after a source window changes.
 
 | Action | Input |
 | --- | --- |
-| {guilabel}`Copy Full Code` | The `Application` records the input revisions and xarray options used to produce the displayed result. |
+| {guilabel}`Copy Full Code` | The `Application` records the input revisions and operation arguments used to produce the displayed result. |
 | {guilabel}`Refresh` | Each input binding in the `Recipe` follows a window or selects a fixed revision. |
 
 The graph retains the arrays needed for recovery. The dialog does not
 need a separate history script or a saved copy of each input.
+
+Built-in operations run in the current process. Refresh and copied Python
+use the current xarray defaults. If the operation requires a specific
+behavior, pass it explicitly, for example `keep_attrs=True` for a reduction.
+Run user code through the existing approval and worker interfaces.
 
 When a Python step consumes a graph result, put the accepted revision ID
 in its `ScriptInput`. If the step selects part of the input, keep the raw

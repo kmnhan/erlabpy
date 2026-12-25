@@ -112,7 +112,6 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
-    from erlab._provenance._settings import ExecutionSettings
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive.imagetool.manager._extensions._execution import (
         _ReplaySourceCapture,
@@ -983,7 +982,6 @@ class _ProvenanceEditController:
             placement="replace",
             destination=node.uid,
             output_name=spec.active_name or "derived",
-            execution=step.execution if step.execution.options else None,
             input_names={"data": primary.name, **step.input_bindings},
         )
         return True
@@ -1044,9 +1042,6 @@ class _ProvenanceEditController:
         self._paste_structured_steps(
             node,
             operations,
-            executions=tuple(step.execution for step in replay_steps)
-            if any(step.execution.options for step in replay_steps)
-            else None,
             output_name=spec.active_name if live_steps is not None else None,
         )
 
@@ -1065,7 +1060,6 @@ class _ProvenanceEditController:
         operations: tuple[ToolProvenanceOperation, ...],
         *,
         output_name: str | None = None,
-        executions: tuple[ExecutionSettings, ...] | None = None,
     ) -> None:
         if self._can_paste_native(node) and all(
             not isinstance(operation, ExtensionRoutineOperation)
@@ -1077,7 +1071,6 @@ class _ProvenanceEditController:
                 operations,
                 input_role="displayed",
                 output_name=output_name,
-                executions=executions,
             )
             return
         if node.parent_uid is not None and node.displayed_source_spec is not None:
@@ -1093,26 +1086,9 @@ class _ProvenanceEditController:
             )
             return
 
-        local = (
-            full_data(*operations)
-            if executions is None
-            else script(
-                start_label="Start from current ImageTool data",
-                active_name=output_name or "derived",
-                root_input=self._manager._lineage_controller._script_input_for_node(
-                    node,
-                    name="data",
-                    detached_input_uid=node.uid,
-                ),
-                steps=tuple(
-                    ReplayStep(operation=op, execution=settings)
-                    for op, settings in zip(operations, executions, strict=True)
-                ),
-            )
-        )
         self._paste_detached_steps(
             node,
-            local,
+            full_data(*operations),
             where="validating the pasted provenance steps",
         )
 

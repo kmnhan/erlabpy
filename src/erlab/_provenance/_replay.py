@@ -940,7 +940,6 @@ def _compile_replay_steps(
                     "context": context_key,
                     "legacy_parent_context": step.legacy_context is not None,
                     "operation": operation.model_dump(mode="json"),
-                    "options": step.execution.as_dict(),
                     "parent": current_key,
                 },
             ),
@@ -948,7 +947,6 @@ def _compile_replay_steps(
             parents=(current_key, context_key),
             payload={
                 "operation": operation,
-                "execution_settings": step.execution,
                 "legacy_parent_context": step.legacy_context is not None,
             },
         )
@@ -1711,7 +1709,6 @@ def _compile_spec(
             if pending_codes and (
                 index > last_script
                 or preferred_name is not None
-                or step.execution.options
                 or getattr(operation, "op", None) == "extension_routine"
             ):
                 flush_script()
@@ -1768,7 +1765,6 @@ def _compile_spec(
                         "context": context_key,
                         "legacy_parent_context": step.legacy_context is not None,
                         "operation": operation.model_dump(mode="json"),
-                        "options": step.execution.as_dict(),
                         "parent": current_key,
                     },
                 ),
@@ -1777,7 +1773,6 @@ def _compile_spec(
                 payload={
                     "input_bindings": bound_input_keys,
                     "operation": operation,
-                    "execution_settings": step.execution,
                     "legacy_parent_context": step.legacy_context is not None,
                 },
             )
@@ -3380,7 +3375,7 @@ def _extension_script_references(
             capability_kind = "loader"
             capability_id = replay_call.capability_id
             recorded_hash = replay_call.source_hash
-            isolated = bool(replay_call.execution.options)
+            isolated = replay_call.execution is not None
         elif node.kind == "operation" and isinstance(
             node.payload.get("operation"), ExtensionRoutineOperation
         ):
@@ -3836,17 +3831,9 @@ def emit_replay_code(
                         | set(names.values())
                     ),
                 )
-                settings = node.payload.get("execution_settings")
-                if settings is not None:
-                    # Keep generated imports visible to the import grouper when
-                    # the calculation runs inside its own xarray options block.
-                    if statement.startswith("import "):
-                        leading, statement = _leading_top_level_imports(statement)
-                        for _, import_statement in leading:
-                            append_code(import_statement, group_imports=True)
-                    statement = settings.wrap_code(statement)
                 append_code(
                     statement,
+                    group_imports=True,
                     allowed_accesses=(
                         parent_name,
                         context_name,

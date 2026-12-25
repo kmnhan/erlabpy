@@ -1356,8 +1356,10 @@ class _WorkspaceLoader:
 
         with _workspace_load_stage(profiler, "imagetool widget restore"):
             if self._incoming_graph is not None and saved_uid is not None:
-                tool_kwargs["_display_filter"] = self._incoming_graph.display_filter(
-                    saved_uid
+                tool_kwargs["_filter_checkpoint"] = (
+                    self._manager._operations.filter_checkpoint(
+                        saved_uid, self._incoming_graph
+                    )
                 )
             tool = ImageTool.from_dataset(ds, **tool_kwargs)
 
@@ -3103,7 +3105,7 @@ class _WorkspaceLoader:
                 slicer_area.set_data(data, auto_compute=False)
                 slicer_area._set_state(
                     state,
-                    display_filter=self._manager._operations.graph.display_filter(
+                    filter_checkpoint=self._manager._operations.filter_checkpoint(
                         node.uid
                     ),
                 )

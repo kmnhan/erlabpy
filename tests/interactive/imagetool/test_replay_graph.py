@@ -5145,7 +5145,8 @@ def test_replay_graph_structured_script_inputs_keep_execution_copy_boundary(
     assert not np.shares_memory(replayed.data, data.data)
 
 
-def test_replay_unrecorded_reduction_keeps_the_qt_default():
+@pytest.mark.parametrize("use_numbagg", [False, True])
+def test_replay_reduction_matches_the_active_backend(use_numbagg):
     from erlab._provenance._operations import ReductionOperation
 
     # These float32 values distinguish the reduction orders on supported builds.
@@ -5160,14 +5161,12 @@ def test_replay_unrecorded_reduction_keeps_the_qt_default():
         script_inputs=(ScriptInput(name="scan"),),
     )
     graph = compile_replay_graph(spec, external_inputs={"scan": scan})
-    with xr.set_options(use_numbagg=False):
-        expected = scan.mean("x")
-    with xr.set_options(use_numbagg=True):
-        xr.testing.assert_identical(execute_replay_graph(graph), expected)
-        assert xr.get_options()["use_numbagg"]
+    with xr.set_options(use_numbagg=use_numbagg):
+        xr.testing.assert_identical(execute_replay_graph(graph), scan.mean("x"))
+        assert xr.get_options()["use_numbagg"] is use_numbagg
 
 
-def test_replay_graph_disables_numbagg_only_during_execution() -> None:
+def test_script_disables_numbagg_in_the_worker_only() -> None:
     data = xr.DataArray(np.arange(3.0), dims=("x",))
     spec = script(
         ScriptCodeOperation(

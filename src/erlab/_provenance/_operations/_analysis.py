@@ -290,7 +290,6 @@ class UfuncOperation(_ArrayOperator):
 class ConcatOperation(CallOperation):
     """Concatenate the current array and ordered, separately bound input arrays."""
 
-    option_independent = True
     op: typing.Literal["concat"] = "concat"
     history_output_name: typing.ClassVar[str] = "derived"
     live_applicable: typing.ClassVar[bool] = False
@@ -413,7 +412,6 @@ class DenoiseOperation(CallOperation):
 
 
 class RotateOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["rotate"] = "rotate"
     history_output_name: typing.ClassVar[str] = "rotated"
     batch_available: typing.ClassVar[bool] = True
@@ -552,7 +550,6 @@ class _BaseShiftOperation(CallOperation):
 class ShiftOperation(_BaseShiftOperation):
     """Shift data by one recorded scalar value along one dimension."""
 
-    option_independent = True
     history_output_name: typing.ClassVar[str] = "shifted"
 
     op: typing.Literal["shift"] = "shift"
@@ -648,7 +645,6 @@ class QSelAggregationOperation(CallOperation):
 
 
 class InterpolationOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["interpolate"] = "interpolate"
     history_output_name: typing.ClassVar[str] = "interpolated"
     batch_available: typing.ClassVar[bool] = True
@@ -774,7 +770,6 @@ class InterpolationOperation(CallOperation):
 
 
 class InterpolationFromInputOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["interpolate_from_input"] = "interpolate_from_input"
     history_output_name: typing.ClassVar[str] = "interpolated"
     live_applicable: typing.ClassVar[bool] = False
@@ -820,7 +815,6 @@ class InterpolationFromInputOperation(CallOperation):
 class UniformInterpolationOperation(CallOperation):
     """Interpolate dimensions over their current coordinate bounds."""
 
-    option_independent = True
     history_output_name: typing.ClassVar[str] = "interpolated"
 
     op: typing.Literal["uniform_interpolation"] = "uniform_interpolation"
@@ -924,7 +918,6 @@ class DivideByCoordOperation(CallOperation):
 
 
 class GaussianFilterOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["gaussian_filter"] = "gaussian_filter"
     history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
@@ -958,7 +951,6 @@ class GaussianFilterOperation(CallOperation):
 class BoxcarFilterOperation(CallOperation):
     """Apply a coordinate-preserving boxcar filter along selected dimensions."""
 
-    option_independent = True
     op: typing.Literal["boxcar_filter"] = "boxcar_filter"
     history_output_name: typing.ClassVar[str] = "derived"
     batch_available: typing.ClassVar[bool] = True
@@ -1001,7 +993,6 @@ class BoxcarFilterOperation(CallOperation):
 class FillNaOperation(ArrayMethodOperation):
     """Replace missing values with a scalar through the public xarray API."""
 
-    option_independent = True
     history_output_name: typing.ClassVar[str] = "derived"
 
     op: typing.Literal["fillna"] = "fillna"
@@ -1034,7 +1025,6 @@ _IMAGE_DERIVATIVE_KWARGS: dict[str, frozenset[str]] = {
 class ImageDerivativeOperation(CallOperation):
     """Apply one of the public image-derivative functions."""
 
-    option_independent = True
     history_output_name: typing.ClassVar[str] = "result"
 
     op: typing.Literal["image_derivative"] = "image_derivative"
@@ -1454,7 +1444,6 @@ class ReductionOperation(CallOperation):
 
 
 class ThinOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["thin"] = "thin"
     history_output_name: typing.ClassVar[str] = "thinned"
     batch_available: typing.ClassVar[bool] = True
@@ -1555,7 +1544,6 @@ class SymmetrizeOperation(CallOperation):
 
 
 class SymmetrizeNfoldOperation(CallOperation):
-    option_independent = True
     op: typing.Literal["symmetrize_nfold"] = "symmetrize_nfold"
     history_output_name: typing.ClassVar[str] = "symmetrized"
     batch_available: typing.ClassVar[bool] = True

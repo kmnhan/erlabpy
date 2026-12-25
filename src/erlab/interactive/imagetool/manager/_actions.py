@@ -28,7 +28,6 @@ from erlab._provenance._model import (
     compose_full_provenance,
     full_data,
 )
-from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
 from erlab.interactive.imagetool import _kspace_ui
@@ -784,7 +783,6 @@ class _ActionsController:
         error_text = "Batch filter failed before changing data."
         target: int | str | None = None
         try:
-            execution = ExecutionSettings.capture()
             plan = {}
             for target in targets:
                 self._manager.get_imagetool(target)
@@ -792,9 +790,7 @@ class _ActionsController:
                 view = (
                     None
                     if operation is None
-                    else DisplayFilter(
-                        operation, node.slicer_area._data.dims, execution
-                    )
+                    else DisplayFilter(operation, node.slicer_area._data.dims)
                 )
                 plan[node.uid] = view
             error_text = "An error occurred while applying batch filter."
@@ -897,7 +893,9 @@ class _ActionsController:
                 provenance_spec = node.persistence_provenance_spec
                 duplicated_window = self._manager.get_imagetool(target).duplicate(
                     _in_manager=True,
-                    _display_filter=graph.display_filter(node.uid),
+                    _filter_checkpoint=self._manager._operations.filter_checkpoint(
+                        node.uid
+                    ),
                     auto_compute=node.uid not in graph,
                 )
                 if isinstance(node, _ImageToolWrapper):

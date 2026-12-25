@@ -1018,14 +1018,11 @@ def test_fitted_range_history(calculation, auto, qtbot, monkeypatch, tmp_path):
             )
 
     qtbot.wait_until(lambda: not tool._history_write_pending)
-    execution = graph.tool_application(editor).execution
     fitted = graph.current_revision(editor)
     # The view range must not submit another fit or change the fitted table.
-    with xr.set_options(keep_attrs=execution.as_dict()["keep_attrs"] is not True):
-        tool.y_min_spin.setValue(1)
+    tool.y_min_spin.setValue(1)
     assert graph.pending_request(editor) is None
     assert graph.current_revision(editor) == fitted
-    assert graph.tool_application(editor).execution == execution
     check(slice(1, None))
     tool.undo()
     assert tool.y_min_spin.value() == 0
@@ -1551,7 +1548,7 @@ def test_restore_selection_without_script_inputs(
         attrs={"units": "counts"},
     )
     path = tmp_path / "selected.itws"
-    spec = selection(ReductionOperation(method="mean", dim="alpha"))
+    spec = selection(ReductionOperation(method="mean", dim="alpha", keep_attrs=True))
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         with xr.set_options(keep_attrs=True):
@@ -1748,7 +1745,7 @@ def test_only_graph_restores_accepted_settings(calculation, tmp_path, visible):
     restored._flush_restore_work()
     graph = manager._operations.graph
     assert graph.tool_steps(editor) == steps
-    assert graph.tool_application(editor).execution == accepted.execution
+    assert graph.tool_application(editor).operation == accepted.operation
     xr.testing.assert_identical(restored._recorded_preview_data(), previous)
     if isinstance(restored, DenoiseTool):
         assert restored.angle_spin.value() == 12
@@ -2382,16 +2379,16 @@ def test_update_existing_conversion_checks_the_recorded_grid(calculation, monkey
     revision = graph.current_revision(uid)
     assert graph.data(revision).kspace.analyzer_work_function == 4.1
 
-    # A refusal from the worker must leave the previous result in place.
+    # A refused conversion must leave the previous result in place.
     from unittest.mock import patch
-
-    from erlab.extensions import _routine
 
     tool._offset_spins["wf"].setValue(4.2)
     refusal = _kspace_memory.KspaceConversionMemoryError(
         dataclasses.replace(estimate, memory=low)
     )
-    with patch.object(_routine, "run_native", side_effect=refusal) as convert:
+    with patch.object(
+        _kspace_memory, "validate_kspace_conversion_memory", side_effect=refusal
+    ) as convert:
         tool.show_converted()
         convert.assert_called_once()
     assert len(errors) == 1
@@ -3938,7 +3935,7 @@ def _pause_fit(monkeypatch, after):
 
 @pytest.mark.parametrize(
     "finish",
-    ["complete", "cancel", "failure", "superseded", "report_error", "settings"],
+    ["complete", "cancel", "failure", "superseded", "report_error"],
 )
 @pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 def test_save_during_sequence_uses_one_completed_fit(
@@ -4000,12 +3997,7 @@ def test_save_during_sequence_uses_one_completed_fit(
                     patch.setattr(_fit, "fit_curve", fail)
                 elif finish == "report_error":
                     patch.setattr(_serialization, "serialize_dataset", fail)
-                options = (
-                    {"keep_attrs": xr.get_options()["keep_attrs"] is not True}
-                    if finish == "settings"
-                    else {}
-                )
-                with xr.set_options(**options):
+                with xr.set_options(use_bottleneck=False):
                     resume()
                     qtbot.wait_until(
                         lambda: graph.pending_request(editor) is None, timeout=15000
@@ -4014,7 +4006,7 @@ def test_save_during_sequence_uses_one_completed_fit(
                         lambda: manager._operations._pool.activeThreadCount() == 0,
                         timeout=15000,
                     )
-        assert bool(errors) == (finish in {"failure", "report_error", "settings"})
+        assert bool(errors) == (finish in {"failure", "report_error"})
         assert finished == (
             [graph.current_revision(editor)] if finish == "complete" else []
         )
@@ -4925,13 +4917,10 @@ def test_only_the_requested_worker_can_replace_the_edge_fit(calculation, qtbot):
     xr.testing.assert_identical(tool.edge_center, centers)
     xr.testing.assert_identical(tool.edge_stderr, errors)
     assert graph.current_revision(editor) == accepted
-    # Only the model changes. The fitted centers retain their original settings.
-    execution = graph.tool_application(editor).execution
-    with xr.set_options(keep_attrs=execution.as_dict()["keep_attrs"] is not True):
-        tool.params_poly.widgets["Degree"].setValue(3)
+    # Only the edge model changes.
+    tool.params_poly.widgets["Degree"].setValue(3)
     qtbot.wait_until(lambda: graph.pending_request(editor) is None, timeout=15000)
     assert graph.current_revision(editor) != accepted
-    assert graph.tool_application(editor).execution == execution
 
 
 @pytest.mark.parametrize(
@@ -6006,16 +5995,13 @@ def test_model_edit_uses_accepted_edge(
 
         monkeypatch.setattr(GoldFitOperation, "fit_edge", counted)
         tool.params_roi.modify_roi(x0=-10, x1=10, y0=-0.15, y1=0.18)
-        with xr.set_options(
-            keep_attrs=old.execution.as_dict()["keep_attrs"] is not True
-        ):
+        with xr.set_options(use_bottleneck=False):
             tool.params_poly.widgets["Degree"].setValue(3)
         qtbot.wait_until(lambda: graph.pending_request(uid) is None, timeout=15000)
         assert not calls
         assert graph.tool_application(uid).operation == old.operation.model_copy(
             update={"degree": 3}
         )
-        assert graph.tool_application(uid).execution == old.execution
         assert tool.result.sizes["param"] == 4
         xr.testing.assert_identical(report, graph.tool_report(uid))
 

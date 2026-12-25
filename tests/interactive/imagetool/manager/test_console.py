@@ -1338,6 +1338,7 @@ def test_standalone_console_preserves_alignment(manager_context, qtbot, monkeypa
         with xr.set_options(arithmetic_join="inner"):
             tools.itool(result, manager=True, execute=False)
             xr.testing.assert_identical(tools[2].data, expected)
+            expected = left + right
             xr.testing.assert_identical(
                 _replay_console_result(monkeypatch, manager, 2), expected
             )
@@ -2196,6 +2197,7 @@ def test_manager_console_binary_ufunc_preserves_order_and_attrs(
     xr.testing.assert_identical(result.data, expected)
     with xr.set_options(keep_attrs=False):
         tools.itool(result, manager=True, execute=False)
+        expected = np.subtract(np.float32(10), np.subtract(right, left))
         xr.testing.assert_identical(
             _replay_console_result(monkeypatch, manager, 2), expected
         )
