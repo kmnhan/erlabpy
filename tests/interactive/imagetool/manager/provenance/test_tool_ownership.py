@@ -303,6 +303,19 @@ def test_failed_workspace_replacement_retains_calculation(
     assert not script_requests
 
 
+@pytest.fixture
+def native_only(monkeypatch):
+    from erlab._provenance._settings import ExecutionSettings
+    from erlab.extensions._routine import routine_processes
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A built-in tool requested an interpreter or its settings")
+
+    monkeypatch.setattr(ExecutionSettings, "capture", unexpected)
+    monkeypatch.setattr(routine_processes, "run", unexpected)
+
+
+@pytest.mark.usefixtures("native_only")
 @pytest.mark.parametrize("promote", [False, True])
 @pytest.mark.parametrize("auto", [False, True])
 def test_recorded_output_owns_calculation(

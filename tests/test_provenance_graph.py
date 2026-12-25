@@ -885,7 +885,7 @@ def _check_graph_workflows(tmp_path):
     test_refresh_waits_for_one_fit_and_resumes_only_requested_views()
     test_mixed_history_is_reviewed_and_published_by_the_graph()
     test_coordinate_selection_and_fit_storage_without_a_window()
-    test_recorded_code_preserves_each_steps_settings()
+    test_native_records_and_code_keep_only_operation_arguments(ProvenanceGraph())
     _check_saved_operations()
     _check_tool_operations()
     _check_saved_file_call(tmp_path)
@@ -1075,7 +1075,7 @@ class NewMean(SqueezeOperation):
 
 
 @pytest.mark.parametrize("method", ["mean", "coarsen", "qsel", "window", "normalize"])
-def test_recorded_reductions_keep_the_numerical_backend(graph, monkeypatch, method):
+def test_native_reductions_use_the_public_operation_locally(graph, monkeypatch, method):
     from erlab._provenance._operations import (
         CoarsenOperation,
         NormalizeOperation,
@@ -1083,6 +1083,7 @@ def test_recorded_reductions_keep_the_numerical_backend(graph, monkeypatch, meth
         QSelOperation,
         ReductionOperation,
     )
+    from erlab.extensions._routine import routine_processes
 
     # Backends can add floating-point values in a different order.
     values = np.ones((4, 65), dtype=np.float32)
@@ -1102,20 +1103,20 @@ def test_recorded_reductions_keep_the_numerical_backend(graph, monkeypatch, meth
         "normalize": NormalizeOperation(dims=("eV",), mode="area"),
     }[method]
 
-    def overlap(function):
-        def run(*args, **kwargs):
-            with xr.set_options(use_numbagg=True, use_bottleneck=True):
-                return function(*args, **kwargs)
+    def unexpected_worker(*args, **kwargs):
+        pytest.fail("A native reduction started an interpreter")
 
-        return run
-
-    graph.add_source("scan", scan)
-    with xr.set_options(keep_attrs=True, use_numbagg=False, use_bottleneck=False):
-        expected = operation.apply(scan)
-        for name in ("reduce", "coarsen"):
-            monkeypatch.setattr(xr.Variable, name, overlap(getattr(xr.Variable, name)))
+    monkeypatch.setattr(routine_processes, "run", unexpected_worker)
+    original = graph.add_source("scan", scan)
+    with xr.set_options(use_numbagg=False, use_bottleneck=False):
         key = graph.derive("output", Recipe.bind(operation, Follow("scan")))
-    xr.testing.assert_identical(graph.data(key), expected)
+        xr.testing.assert_identical(graph.data(key), operation.apply(scan))
+    with xr.set_options(use_bottleneck=True):
+        expected = operation.apply(scan)
+        xr.testing.assert_identical(
+            graph.revision(key).producer.apply({original: scan}), expected
+        )
+        xr.testing.assert_identical(graph.data(graph.refresh("output")), expected)
 
 
 def test_shift_grid_uses_the_recorded_mean_of_the_offsets(graph, monkeypatch):
@@ -6336,73 +6337,81 @@ def test_composing_histories_rejects_different_calculations_with_the_same_id(
         history.bind_inputs(incoming)
 
 
-def test_recorded_code_preserves_each_steps_settings():
-    from erlab._provenance._operations import NormalizeOperation
+def test_native_records_and_code_keep_only_operation_arguments(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import NormalizeOperation, ReductionOperation
     from erlab._provenance._recorded_code import _emit_recorded_lineage
 
-    graph = ProvenanceGraph()
-    source = xr.DataArray([1.0, 3.0], dims="x", attrs={"unit": "count"})
-    original = graph.add_source("A", source)
+    scan = xr.DataArray(
+        [[1.0, 3.0], [2.0, 4.0]], dims=("x", "y"), attrs={"unit": "count"}
+    )
+    source = graph.add_source("scan", scan)
     with xr.set_options(keep_attrs=True):
-        normalized = graph.derive(
-            "B", Recipe.bind(NormalizeOperation(dims=("x",)), Follow("A"))
+        key = graph.derive(
+            "result", Recipe.bind(NormalizeOperation(dims=("x",)), Follow("scan"))
         )
     with xr.set_options(keep_attrs=False):
-        code = _emit_recorded_lineage(
-            graph.recorded_lineage(normalized),
-            output_name="result",
-            source_names={original: "input_data"},
-        )
-        scope = {"input_data": source.copy(deep=True)}
-        exec(code, scope)  # noqa: S102
-        expected = source.copy(data=[0.5, 1.5])
-        xr.testing.assert_identical(scope["result"], expected)
-        xr.testing.assert_identical(graph.data(normalized), expected)
-        edited = graph.edit_application(
-            "B", normalized, NormalizeOperation(dims=("x",))
-        )
+        operation = ReductionOperation(method="mean", dim="x", keep_attrs=True)
+        edited = graph.edit_application("result", key, operation)
+        expected = scan.mean("x", keep_attrs=True)
         xr.testing.assert_identical(graph.data(edited), expected)
-        refreshed = graph.refresh("B")
+        refreshed = graph.refresh("result")
         xr.testing.assert_identical(graph.data(refreshed), expected)
+        code = _emit_recorded_lineage(
+            graph.recorded_lineage(refreshed),
+            output_name="result",
+            source_names={source: "input_data"},
+        )
+        assert "set_options" not in code
+        scope = {"input_data": scan}
+        exec(code, scope)  # noqa: S102
+        xr.testing.assert_identical(scope["result"], expected)
+        records = GraphDocument.capture(graph).model_dump()["calculations"]
+        assert records
+        assert all(set(record) == {"operation"} for record in records)
 
-        # A later recipe uses the new settings. The edited history still uses
-        # the settings that produced the selected result, even after Refresh.
-        operation = NormalizeOperation(dims=("x",), mode="min")
-        graph.set_recipe("B", Recipe.bind(operation, Follow("A")))
-        edited = graph.edit_application("B", refreshed, operation)
-        with graph.retain(edited):
-            assert graph.is_stale("B")
-            expected = source.copy(data=[0.0, 2.0])
-            xr.testing.assert_identical(graph.data(edited), expected)
-            current = graph.data(graph.refresh("B"))
-            assert not current.attrs
-            assert graph.is_virtual(edited)
-            xr.testing.assert_identical(graph.data(edited), expected)
-            code = _emit_recorded_lineage(
-                graph.recorded_lineage(edited),
-                output_name="result",
-                source_names={original: "input_data"},
-            )
-            exec(code, scope)  # noqa: S102
-            xr.testing.assert_identical(scope["result"], expected)
-        assert xr.get_options()["keep_attrs"] is False
+
+def test_native_filters_and_rechunking_need_no_execution_context(graph, monkeypatch):
+    from erlab._provenance._operations import ChunkOperation, NormalizeOperation
+    from erlab._provenance._settings import ExecutionSettings
+    from erlab.extensions._routine import routine_processes
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A native calculation requested an interpreter or its settings")
+
+    monkeypatch.setattr(ExecutionSettings, "capture", unexpected)
+    monkeypatch.setattr(routine_processes, "run", unexpected)
+    data = xr.DataArray(np.arange(1.0, 17.0), dims="x").chunk({"x": 4})
+    graph.add_source("scan", data)
+    key = graph.derive(
+        "chunked", Recipe.bind(ChunkOperation.capture("auto"), Follow("scan"))
+    )
+    graph.set_display_operation("chunked", NormalizeOperation(dims=("x",)))
+    assert graph.data(key).chunks == data.chunk("auto").chunks
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("chunked")), data / data.mean()
+    )
 
 
 def test_graph_runs_only_the_recorded_routine_source(tmp_path):
     import contextlib
     import hashlib
+    import os
 
     from erlab._provenance._operations import ExtensionRoutineOperation
     from erlab.extensions import ExtensionImportError
 
     script = tmp_path / "scale.py"
-    payload = b"""import xarray as xr
+    payload = f"""import os
+import xarray as xr
 from erlab.extensions import routine
 
 @routine()
 def scale(data: xr.DataArray, factor: float) -> xr.DataArray:
+    if os.getpid() == {os.getpid()}:
+        raise RuntimeError("Ran user code in the host")
     return data * factor
-"""
+""".encode()
     digest = hashlib.sha256(payload).hexdigest()
     operation = ExtensionRoutineOperation(
         script_name=script.name,
