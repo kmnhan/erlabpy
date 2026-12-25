@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import time
 import typing
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
@@ -37,21 +36,6 @@ def edge_report(along, centers, errors) -> xr.Dataset:
     )
 
 
-def fit_resolution_curve(
-    curve: xr.DataArray,
-    params: Mapping[str, typing.Any],
-    *,
-    start: float,
-    timeout: float,
-    cancelled: Callable[[], bool],
-) -> xr.Dataset:
-    """Fit the averaged EDC and materialize the result on the worker."""
-    from erlab._provenance._fit import fit_callback
-
-    with fit_callback(start, timeout, cancelled) as stop:
-        return erlab.analysis.gold.quick_fit(curve, **params, iter_cb=stop).load()
-
-
 class ResolutionFit(typing.NamedTuple):
     """Arguments of the accepted average and energy resolution fit."""
 
@@ -78,18 +62,19 @@ class ResolutionFit(typing.NamedTuple):
         return params
 
     def run(self, data: xr.DataArray, cancelled: Callable[[], bool]) -> xr.Dataset:
+        from erlab._provenance._fit import fit_curve
 
         if data.ndim != 2 or set(data.dims) != {"eV", self.along}:
             raise ValueError(f"Resolution fitting requires {self.along!r} and 'eV'")
         curve = data.sel({self.along: slice(*self.y_range)}).mean(
             [self.along], keep_attrs=True
         )
-        ds = fit_resolution_curve(
+        ds = fit_curve(
+            erlab.analysis.gold.quick_fit,
             curve,
-            self.fit_arguments(),
-            start=time.perf_counter(),
             timeout=self.timeout,
             cancelled=cancelled,
+            **self.fit_arguments(),
         )
         if not ds.modelfit_results.item().success:
             raise ValueError("The energy resolution fit did not converge")

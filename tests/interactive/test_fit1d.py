@@ -5416,6 +5416,7 @@ def test_fit_worker_finishes_loading_before_completion(monkeypatch) -> None:
     assert worker._outcome.kind == "success"
     assert loaded == [_make_1d_data().size]
     assert worker._outcome.result.modelfit_best_fit.chunks is None
+    assert worker._outcome.result.modelfit_results.item().iter_cb is None
 
 
 def test_fit_worker_rejects_payload_release_while_alive(monkeypatch) -> None:

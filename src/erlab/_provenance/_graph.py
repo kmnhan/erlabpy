@@ -157,6 +157,7 @@ class DisplayFilter:
                 "Operations that can execute stored Python cannot be used as "
                 "display filters"
             )
+        object.__setattr__(self, "operation", recorded_operation(self.operation))
 
     def apply(
         self, data: xr.DataArray, *, routine_source: RoutineSource | None = None

@@ -2190,9 +2190,10 @@ def test_restool_fit_thread_loads_result_before_emit(monkeypatch, gold) -> None:
     thread.run()
     assert not errors
     (calculation,) = completed
-    curve = calculation.view().data
-    assert loaded == [curve.size]
-    assert curve.chunks is None
+    result = calculation.view()
+    assert loaded == [result.data.size]
+    assert result.data.chunks is None
+    assert result.fit.modelfit_results.item().iter_cb is None
 
 
 def test_restool_fit_thread_runtimeerror_interruption_treated_as_cancelled(

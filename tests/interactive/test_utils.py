@@ -6647,8 +6647,8 @@ def test_standalone_tool_adopts_released_fit_provenance(
     )
     capability = restored._issue_code_execution_capability(entries)
     xr.testing.assert_identical(spec.apply(data, authorization=capability), expected)
-    # Even an approved built-in fit is decoded in the calculation worker.
-    assert not loads
+    # Only data-only models can be decoded in the host.
+    assert bool(loads) is (kind == "builtin")
     saved = tmp_path / "normalized-tool.h5"
     restored.to_file(saved)
     signed_copy = _PersistentTool.from_file(saved)

@@ -3087,6 +3087,7 @@ def test_fit2d_save_full_preserves_direct_weight_dimensions(
         win.nfev_spin.setValue(0)
         win._run_fit_2d("up")
         qtbot.waitUntil(lambda: not win._fit_2d_sequence_active(), timeout=10000)
+        assert not errors
 
     saved_fits: list[xr.Dataset] = []
 
