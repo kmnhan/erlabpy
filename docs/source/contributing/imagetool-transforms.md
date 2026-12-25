@@ -72,13 +72,19 @@ pieces of information that can differ after a source window changes.
 | {guilabel}`Copy Full Code` | The `Application` records the input revisions and operation arguments used to produce the displayed result. |
 | {guilabel}`Refresh` | Each input binding in the `Recipe` follows a window or selects a fixed revision. |
 
-The graph retains the arrays needed for recovery. The dialog does not
-need a separate history script or a saved copy of each input.
+The graph retains the arrays needed for recovery. Submit the operation
+even if it cannot generate Python. For example, an edge correction with
+a saved custom model can still refresh on a new angle grid.
 
-Built-in operations run in the current process. Refresh and copied Python
-use the current xarray defaults. If the operation requires a specific
-behavior, pass it explicitly, for example `keep_attrs=True` for a reduction.
-Run user code through the existing approval and worker interfaces.
+Built-in operations run in the current process. Refresh, replay and
+copied Python use the active xarray settings. If a reduction must preserve
+attributes, for example, pass `keep_attrs=True` explicitly.
+
+Obtain approval before loading a custom model or evaluating a user
+expression. Run stored Python and calculations with user code in the
+existing worker. The GUI can load and serialize approved lmfit objects,
+edit parameters, and draw previews and plots. These actions can evaluate
+expressions in the GUI process.
 
 When a Python step consumes a graph result, put the accepted revision ID
 in its `ScriptInput`. If the step selects part of the input, keep the raw

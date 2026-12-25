@@ -408,7 +408,7 @@ from the Manager action that selects inputs and publishes the result.
 | MeshTool | One call returns the corrected scan and the two-dimensional mesh. | The two windows follow different results of the same run. Each keeps its own Refresh and Auto settings. |
 | KspaceTool | The editor and Convert to kspace use the same calibration and conversion steps. | The output follows the full input. Refresh applies any changes to the calibration or conversion grid. |
 | GoldTool | A polynomial or spline describes the fitted edge. Evaluation and correction use the same numerical model. | The correction can follow a separate sample or keep its fixed revision. Changing that sample leaves the fit current. |
-| Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | Submits polynomial coefficients and plain datasets to the graph. A serialized model retains the document approval path. |
+| Correct With Edge | `era.gold.correct_with_edge` evaluates the recorded edge on the input angle grid. | The graph publishes coefficients, plain datasets and approved fit results through the same path. Serialized models cannot supply copied Python. |
 | Console calculations | Operators, NumPy functions and supported xarray and ERLab calls use shared operations. | Each read captures a displayed revision. A result can use two revisions of the same window. |
 | Console publication | A window can receive an existing result, a recorded item assignment or an independent array. | A calculation opens or replaces a window without running again. A plain array starts a checkpoint. |
 | Older workspaces | Recover a calculation only from saved operations and identifiable inputs. | Save the recovered graph with the workspace. Keep explicit live inputs separate from the revisions used to produce the displayed data. |
@@ -5952,6 +5952,25 @@ model loading, parameter handling, serialization, previews and plotting.
 These actions can evaluate expressions. Process isolation applies to the
 calculation and does not guarantee that every interaction with an approved
 object occurs in a separate process.
+
+**Implementation and checks.** Replaying a float32 mean between Python
+steps gave 0.514706 while the copied Python gave 0.632353. The worker
+now inherits the caller's reduction backend. Both results match the
+direct operation exactly with `use_numbagg` on and off. The Dask case
+also checks the settings when deferred work runs.
+
+The graph checks the executable content of direct operations and keeps
+the approval until the final publication check. The Manager includes
+only the file reviewed for the current submission in the proposed edit.
+Serializing a loaded Python function again can change its code identity.
+The recorded correction keeps the approved bytes. A check with a custom
+function saved in another process preserved the reviewed identity and
+matched the directly corrected scan.
+
+The regression tests cover all three window placements. They reject the
+file review, fail after data installation and fail during review of the
+proposed history. Each failure preserves the original calculation through
+Save, reopen and Refresh. Withdrawing approval blocks the next Refresh.
 
 ## Review priorities
 
