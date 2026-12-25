@@ -1487,9 +1487,9 @@ def test_treeview(qtbot, accept_dialog, test_data) -> None:
 
     qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
-    test_data.qshow(manager=manager.manager_index)
-    test_data.qshow(manager=manager.manager_index)
-    qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+    for _ in range(2):
+        manager.add_imagetool(itool(test_data, manager=False, execute=False))
+    assert manager.ntools == 2
 
     manager.raise_()
     manager.activateWindow()
@@ -1499,7 +1499,7 @@ def test_treeview(qtbot, accept_dialog, test_data) -> None:
     first_row_rect = manager.tree_view.visualRect(model.index(0, 0))
 
     # Click on first row
-    qtbot.mousePress(
+    qtbot.mouseClick(
         manager.tree_view.viewport(),
         QtCore.Qt.MouseButton.LeftButton,
         pos=first_row_rect.center(),
