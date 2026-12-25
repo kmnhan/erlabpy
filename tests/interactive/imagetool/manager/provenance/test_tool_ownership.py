@@ -2549,23 +2549,22 @@ def test_custom_fit_never_changes_other_calculations(
     manager_context, qtbot, tmp_path, reopened
 ):
     import os
+    from unittest.mock import patch
 
     import lmfit
 
     from erlab._provenance._operations import ArithmeticOperation
+    from erlab.extensions._routine import routine_processes
+    from tests.interactive.imagetool.manager.provenance._headless import blocking_line
 
     directory = str(tmp_path)
     manager_pid = os.getpid()
-
-    from tests.interactive.imagetool.manager.provenance._headless import blocking_line
-
     line = blocking_line(directory, manager_pid)
     with manager_context() as manager, xr.set_options(arithmetic_join="inner"):
         x = np.linspace(-1, 1, 31)
         scan = xr.DataArray(2 + x + 0.01 * x**2, coords={"x": x}, name="scan")
         tool = erlab.interactive.ftool(scan, model=lmfit.Model(line), execute=False)
-        # This model waits for a second interpreter to start and finish a call.
-        # Its explicit 10 s deadline also detects a serialized worker pool.
+        # The model holds a different alignment policy while the Manager adds arrays.
         tool.timeout_spin.setValue(10)
         index = manager.add_imagetool(
             itool(scan, manager=False, execute=False), show=False
@@ -2607,12 +2606,16 @@ def test_custom_fit_never_changes_other_calculations(
             else:
                 assert tool._run_fit()
             qtbot.wait_until((tmp_path / "started").exists, timeout=15000)
-            result = manager._operations.submit(
-                op,
-                {"data": Follow(inputs[0]), slot: Follow(inputs[1])},
-                placement="detach",
-                output_name="total",
-            )
+            with patch.object(
+                routine_processes, "run", wraps=routine_processes.run
+            ) as run:
+                result = manager._operations.submit(
+                    op,
+                    {"data": Follow(inputs[0]), slot: Follow(inputs[1])},
+                    placement="detach",
+                    output_name="total",
+                )
+                run.assert_not_called()
         finally:
             (tmp_path / "release").touch()
         qtbot.wait_until(lambda: graph.pending_request(editor) is None, timeout=15000)
