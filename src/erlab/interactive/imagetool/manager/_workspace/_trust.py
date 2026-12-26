@@ -21,8 +21,8 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     parse_tool_provenance_spec,
 )
-from erlab._provenance._records import code_location
 from erlab._provenance._trust import (
+    code_location,
     provenance_code_trust_entries,
     provenance_operation_code_trust_entries,
 )

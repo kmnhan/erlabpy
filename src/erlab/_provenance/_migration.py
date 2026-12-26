@@ -24,7 +24,7 @@ from erlab._provenance._model import (
     parse_tool_provenance_spec,
     script,
 )
-from erlab._provenance._records import code_owner_id
+from erlab._provenance._trust import code_owner_id
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping

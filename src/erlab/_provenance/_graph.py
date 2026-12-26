@@ -60,10 +60,13 @@ from erlab._provenance._records import (
     apply_operation,
     check_id,
     check_output_id,
-    code_location,
     recorded_operation,
 )
 from erlab._provenance._settings import ExecutionSettings
+from erlab._provenance._trust import (
+    calculation_code_trust_entries,
+    selection_code_trust_entries,
+)
 
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
@@ -2356,8 +2359,6 @@ class ProvenanceGraph:
         data = protected_data(raw)
         if not item.selection and item.source_kind != "selection":
             return data
-        from erlab._provenance._trust import selection_code_trust_entries
-
         authorization = self._approval(selection_code_trust_entries(item), approvals)
         selected = apply_live_operations(
             data,
@@ -2809,15 +2810,8 @@ class ProvenanceGraph:
         application: Application,
         values: Mapping[str, xr.DataArray],
     ) -> xr.DataArray:
-        from erlab._provenance._trust import provenance_operation_code_trust_entries
-
-        entries = (
-            ()
-            if application.code_owner is None
-            else provenance_operation_code_trust_entries(
-                application.operation,
-                location_prefix=code_location(application.code_owner),
-            )
+        entries = calculation_code_trust_entries(
+            application.operation, application.code_owner
         )
         return application.apply(
             values,

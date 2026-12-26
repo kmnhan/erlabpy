@@ -5,14 +5,13 @@ from __future__ import annotations
 import copy
 import keyword
 import typing
-import uuid
 from dataclasses import dataclass, field
 
 import xarray as xr
 
 from erlab._provenance._checkpoint import editable_data, readonly_data
 from erlab._provenance._settings import ExecutionSettings
-from erlab._provenance._trust import can_store_fit_code
+from erlab._provenance._trust import can_store_fit_code, code_location, code_owner_id
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -193,19 +192,6 @@ class _RecipeData:
         return Application(
             self.operation, inputs, self.origins, code_owner=self.code_owner
         )
-
-
-def code_owner_id(
-    operation: ToolProvenanceOperation, owner: str | None = None
-) -> str | None:
-    """Allocate an owner only for calculations that can contain executable fits."""
-    if can_store_fit_code(operation):
-        return owner or uuid.uuid4().hex
-    return None
-
-
-def code_location(owner: str) -> str:
-    return f"operation-graph/calculations/{owner}"
 
 
 @dataclass(frozen=True, init=False)

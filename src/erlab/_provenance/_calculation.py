@@ -13,6 +13,7 @@ import xarray as xr
 
 import erlab
 from erlab._code_trust import execution_capability_allows
+from erlab._provenance._trust import calculation_code_trust_entries, code_owner_id
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -117,8 +118,6 @@ class Calculation:
     code_owner: str | None = None
 
     def __post_init__(self) -> None:
-        from erlab._provenance._records import code_owner_id
-
         if not self.operations:
             raise ValueError("This run has no native operation")
         object.__setattr__(
@@ -229,14 +228,7 @@ class Calculation:
 
     @cached_property
     def code_entries(self) -> tuple[CodeTrustEntry, ...]:
-        from erlab._provenance._records import code_location
-        from erlab._provenance._trust import provenance_operation_code_trust_entries
-
-        if self.code_owner is None:
-            return ()
-        return provenance_operation_code_trust_entries(
-            self.operations[-1], location_prefix=code_location(self.code_owner)
-        )
+        return calculation_code_trust_entries(self.operations[-1], self.code_owner)
 
     def run(
         self,

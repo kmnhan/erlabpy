@@ -10,6 +10,7 @@ import functools
 import itertools
 import json
 import typing
+import uuid
 from collections.abc import Mapping
 
 from erlab._code_trust import create_entry, execution_capability_allows
@@ -114,6 +115,19 @@ def can_store_fit_code(operation: ToolProvenanceOperation) -> bool:
     return getattr(operation, "op", None) in _FIT_INSPECTORS
 
 
+def code_owner_id(
+    operation: ToolProvenanceOperation, owner: str | None = None
+) -> str | None:
+    """Allocate an owner only for calculations that can contain executable fits."""
+    if can_store_fit_code(operation):
+        return owner or uuid.uuid4().hex
+    return None
+
+
+def code_location(owner: str) -> str:
+    return f"operation-graph/calculations/{owner}"
+
+
 def provenance_operation_code_trust_entries(
     operation: typing.Any,
     *,
@@ -124,17 +138,23 @@ def provenance_operation_code_trust_entries(
     return () if inspect is None else inspect(operation, location_prefix)
 
 
+def calculation_code_trust_entries(
+    operation: ToolProvenanceOperation, owner: str | None
+):
+    """Inspect the calculation under its saved owner in every execution path."""
+    if owner is None:
+        return ()
+    return provenance_operation_code_trust_entries(
+        operation, location_prefix=code_location(owner)
+    )
+
+
 def selection_code_trust_entries(item: ToolInput | _ToolOperand):
     """Use the same calculation owners before and after a tool has a result."""
-    from erlab._provenance._records import code_location
-
     return tuple(
         entry
         for step, owner in zip(item.selection, item.code_owners, strict=True)
-        if owner is not None
-        for entry in provenance_operation_code_trust_entries(
-            step, location_prefix=code_location(owner)
-        )
+        for entry in calculation_code_trust_entries(step, owner)
     )
 
 
