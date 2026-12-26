@@ -4705,13 +4705,15 @@ def test_reviewed_edge_refresh_keeps_unrelated_script_paused(
 
 @pytest.mark.parametrize("save_first", [False, True], ids=["unsaved", "signed"])
 def test_import_keeps_reviewed_edge_and_pauses_incoming_script(
-    qtbot, manager_context, custom_edge_file, tmp_path, save_first
+    qtbot,
+    manager_context,
+    custom_edge_file,
+    unsigned_console_workspace,
+    tmp_path,
+    save_first,
 ):
     from erlab.interactive.imagetool.manager._workspace._trust import (
         current_workspace_code_trust_manifest,
-    )
-    from tests.interactive.imagetool.manager.workspace._support import (
-        _released_workspace,
     )
 
     scan, fit, review, _ = custom_edge_file
@@ -4726,7 +4728,7 @@ def test_import_keeps_reviewed_edge_and_pauses_incoming_script(
 
         workspace = manager._workspace_controller
         assert workspace.loading._load_workspace_file(
-            _released_workspace(tmp_path, "v3.30.1-console"),
+            unsigned_console_workspace,
             replace=False,
             associate=False,
             mark_dirty=True,

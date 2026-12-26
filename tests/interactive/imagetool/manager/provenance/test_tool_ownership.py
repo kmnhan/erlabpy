@@ -6163,22 +6163,19 @@ def test_editor_observers_use_committed_inputs_and_permissions(
         parent = manager._node_for_target(index)
         manager._workspace_state.code_trust = untrusted_document_trust()
         graph = manager._operations.graph
-        input_entries = tool._input_code_trust_entries
-        reviews, actions, results, approvals = [], [], [], []
+        actions, results, approvals = [], [], []
 
         def approval_changed():
             approvals.append(
                 (
                     tool._input_owner,
+                    tuple(
+                        (item.node_uid, item.revision_id) for item in tool.script_inputs
+                    ),
                     tool._current_document_trust()
                     == manager._workspace_state.code_trust,
                 )
             )
-
-        def review(inputs):
-            if len(graph.entry_ids) == 2:
-                reviews.append(tuple(inputs))
-            return input_entries(inputs)
 
         def observe():
             owner = tool._input_owner
@@ -6189,7 +6186,6 @@ def test_editor_observers_use_committed_inputs_and_permissions(
                 tuple(parent._childtool_indices),
             )
 
-        patch.setattr(tool, "_input_code_trust_entries", review)
         patch.setattr(tool, "_code_trust_changed", approval_changed)
 
         def action_changed():
@@ -6210,9 +6206,8 @@ def test_editor_observers_use_committed_inputs_and_permissions(
         assert all(state == expected for state in actions)
         assert results == [expected]
         node = manager._node_for_target(uid)
-        assert reviews
-        assert all(inputs == graph.tracked_inputs(uid) for inputs in reviews)
-        assert approvals == [(node, True)]
+        expected_inputs = ((parent.uid, graph.current_revision(parent.uid)),)
+        assert approvals == [(node, expected_inputs, True)]
 
 
 def test_cancelled_workspace_review_keeps_displayed_result(

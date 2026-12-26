@@ -331,7 +331,7 @@ def test_paused_tool_cannot_run_its_selection_during_attachment(
 
 
 def test_attaching_a_local_selection_keeps_imported_code_paused(
-    manager_context, tmp_path, fitted_tool_input
+    manager_context, unsigned_console_workspace, fitted_tool_input
 ):
     from erlab.interactive._dntool import DenoiseTool
 
@@ -340,7 +340,7 @@ def test_attaching_a_local_selection_keeps_imported_code_paused(
         manager.add_imagetool(ImageTool(scan, _in_manager=True), show=False)
         controller = manager._workspace_controller
         assert controller.loading._load_workspace_file(
-            _released_workspace(tmp_path, "v3.30.1-console"),
+            unsigned_console_workspace,
             replace=False,
             associate=False,
             mark_dirty=True,
@@ -359,7 +359,7 @@ def test_attaching_a_local_selection_keeps_imported_code_paused(
 
 @pytest.mark.parametrize("computed", [False, True], ids=["denoise", "derivative"])
 def test_native_tool_selection_keeps_one_approval_when_hidden(
-    manager_context, tmp_path, fitted_tool_input, computed
+    manager_context, tmp_path, unsigned_console_workspace, fitted_tool_input, computed
 ):
     from concurrent.futures import CancelledError
 
@@ -390,7 +390,7 @@ def test_native_tool_selection_keeps_one_approval_when_hidden(
         assert current_workspace_code_trust_manifest(manager) == before
 
         assert controller.loading._load_workspace_file(
-            _released_workspace(tmp_path, "v3.30.1-console"),
+            unsigned_console_workspace,
             replace=False,
             associate=False,
             mark_dirty=True,
