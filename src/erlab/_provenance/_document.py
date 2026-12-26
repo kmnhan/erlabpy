@@ -1016,11 +1016,21 @@ class GraphDocument(_Record):
                 parents.update(graph._recipe_revisions(stored_recipe))
             dependencies[key] = parents
         owners = dict(readers or {})
+        programs = {}
         if graph._checkpoint_inputs is not None:
             for key, record in records.items():
                 if record.record.producer is None:
                     operands = graph._checkpoint_inputs(key)
-                    record.links = operands.bindings(records)
+                    # A detached program can read the result of another one.
+                    # Resolve both in dependency order, regardless of save order.
+                    if operands.links:
+                        programs[key] = operands
+                        dependencies[key].update(
+                            source.revision_id
+                            for _, source, _ in operands.links
+                            if isinstance(source, EarlierStep)
+                            and source.revision_id in records
+                        )
                     inputs = operands.revisions
                     if record.record.checkpointed:
                         owners[record] = inputs
@@ -1032,6 +1042,8 @@ class GraphDocument(_Record):
                             raise ValueError("Missing recorded script input")
         for key in TopologicalSorter(dependencies).static_order():
             records[key].parents = tuple(records[p] for p in dependencies[key])
+            if key in programs:
+                records[key].links = programs[key].bindings(records)
         staged._revisions.update(records)
 
         for owner, inputs in owners.items():

@@ -8619,13 +8619,18 @@ def test_replaced_script_keeps_nested_inputs_and_approval(
         manager._operations.graph.reload(uid)
 
 
-def test_replaced_script_reloads_a_closed_file_independently(
-    manager_context, qtbot, tmp_path, monkeypatch
+@pytest.mark.parametrize("replace", [False, True], ids=["script", "replaced"])
+def test_script_reloads_a_closed_file_independently(
+    manager_context, qtbot, tmp_path, monkeypatch, replace
 ):
+    def result(data):
+        return data * 2 + 1 if replace else data * 2
+
     path = tmp_path / "scan.h5"
     with manager_context() as manager:
         tools, scan, changed, reads = _open_mixed_sum(manager, qtbot, monkeypatch, path)
-        tools[1].replace(tools[1] + 1)
+        if replace:
+            tools[1].replace(tools[1] + 1)
         uid = manager._node_for_target(1).uid
         manager.remove_imagetool(0)
         manager._flush_idle_work(force=True)
@@ -8638,55 +8643,67 @@ def test_replaced_script_reloads_a_closed_file_independently(
         assert manager._operations.update(uid, reload=True)
         assert reads == [str(path)]
         assert not graph.followed_entries(uid)
-        xr.testing.assert_identical(tools[1].data, changed * 2 + 1)
+        xr.testing.assert_identical(tools[1].data, result(changed))
         xr.testing.assert_identical(tools[2].data, scan * 3)
 
         _reopen_history(manager, 1, tmp_path / "closed.itws")
         graph = manager._operations.graph
         updated = changed * 5
         updated.to_netcdf(path, engine="h5netcdf")
-        xr.testing.assert_identical(graph.data(graph.refresh(uid)), changed * 2 + 1)
-        xr.testing.assert_identical(graph.data(graph.reload(uid)), updated * 2 + 1)
+        xr.testing.assert_identical(graph.data(graph.refresh(uid)), result(changed))
+        xr.testing.assert_identical(graph.data(graph.reload(uid)), result(updated))
         xr.testing.assert_identical(tools[2].data, scan * 3)
 
 
 @pytest.mark.parametrize(
-    ("index", "replace"),
-    [(1, False), (1, True), (2, False)],
-    ids=["script", "replaced", "shared-file"],
+    ("index", "replace", "factor"),
+    [(1, False, 2), (1, True, 2), (2, False, 3), (4, False, 8), (3, True, 4)],
+    ids=["script", "replaced", "shared-file", "chain", "replaced-chain"],
 )
 def test_reload_in_new_window_retains_the_script_and_its_own_file(
-    manager_context, qtbot, tmp_path, monkeypatch, index, replace
+    manager_context, qtbot, tmp_path, monkeypatch, index, replace, factor
 ):
     def result(data):
-        if index == 2:
-            return data * 3
-        return data * 2 + 1 if replace else data * 2
+        return data * factor + 1 if replace else data * factor
 
     path = tmp_path / "scan.h5"
     with manager_context() as manager:
         tools, scan, changed, reads = _open_mixed_sum(manager, qtbot, monkeypatch, path)
+        # The final script can be several steps beyond the last open graph input.
+        parent = 1
+        for _ in range(3, index + 1):
+            parent = show_legacy_script_result(
+                manager,
+                tools[parent].data * 2,
+                (parent,),
+                operation_label="Double again",
+                operation_code=f"derived = data_{parent} * 2",
+            )
         if replace:
-            tools[1].replace(tools[1] + 1)
-        source = manager._node_for_target(index)
+            tools[index].replace(tools[index] + 1)
         monkeypatch.setattr(
             manager._lineage_controller,
             "_prompt_incompatible_reload_commit",
             lambda _: "new",
         )
-        assert manager._operations.update(source.uid, reload=True)
+        fork = manager.ntools
+        manager.tree_view.clearSelection()
+        select_tools(manager, [index])
+        manager.reload_selected()
+        assert manager.ntools == fork + 1
         assert reads == [str(path)]
-        uid = manager._node_for_target(3).uid
+        uid = manager._node_for_target(fork).uid
         expected = result(changed)
-        xr.testing.assert_identical(tools[3].data, expected)
+        xr.testing.assert_identical(tools[fork].data, expected)
         assert not manager._operations.graph.followed_entries(uid)
-        _reopen_history(manager, 3, tmp_path / "fork.itws")
+        _reopen_history(manager, fork, tmp_path / "fork.itws")
 
         updated = changed * 5
         updated.to_netcdf(path, engine="h5netcdf")
         graph = manager._operations.graph
         xr.testing.assert_identical(graph.data(graph.refresh(uid)), expected)
-        xr.testing.assert_identical(graph.data(graph.reload(uid)), result(updated))
+        manager.reload_selected()
+        xr.testing.assert_identical(tools[fork].data, result(updated))
         xr.testing.assert_identical(tools[0].data, scan)
         xr.testing.assert_identical(tools[2].data, scan * 3)
         assert not graph.followed_entries(uid)

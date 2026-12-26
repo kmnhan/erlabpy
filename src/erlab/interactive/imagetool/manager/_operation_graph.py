@@ -898,7 +898,7 @@ class _ManagedOperations(QtCore.QObject):
             )
 
     def _window_checkpoint_inputs(
-        self, node: _ManagedWindowNode, *, reload: bool
+        self, node: _ManagedWindowNode, bindings: tuple[Binding, ...], *, reload: bool
     ) -> tuple[Binding, ...] | None:
         """Find the inputs of a window that has no native calculation."""
         from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
@@ -911,15 +911,6 @@ class _ManagedOperations(QtCore.QObject):
         if spec is None:
             return None
         if spec.kind == "script" and spec.replay_inputs:
-            bindings = tuple(
-                dict.fromkeys(
-                    source
-                    for source in self.graph.checkpoint_bindings(node.uid)
-                    if not isinstance(source, Follow)
-                    or self.graph.has_source(source.entry_id)
-                    or source.entry_id in self.manager._tool_graph.nodes
-                )
-            )
             if (
                 isinstance(node, _ImageToolWrapper)
                 and node.watched
@@ -932,21 +923,20 @@ class _ManagedOperations(QtCore.QObject):
         return () if reload and spec.file_load_source is not None else None
 
     def _plan_checkpoint(
-        self, target: str | CheckpointProgram, reload: bool, resources: ExitStack | None
+        self, program: CheckpointProgram, reload: bool, resources: ExitStack | None
     ) -> CheckpointStep | None:
         """Include legacy ImageTool calculations in the requesting graph update."""
-        if isinstance(target, CheckpointProgram):
+        bindings = tuple(selected for _, selected in program.inputs)
+        if program.entry_id is None:
             node = None
-            source = target
-            bindings = tuple(selected for _, selected in target.inputs)
         else:
-            node = self.manager._tool_graph.nodes.get(target)
+            node = self.manager._tool_graph.nodes.get(program.entry_id)
             if node is None:
                 raise ValueError("An input window closed. Try the update again.")
-            source = node
-            bindings = self._window_checkpoint_inputs(node, reload=reload)
-            if bindings is None:
+            selected = self._window_checkpoint_inputs(node, bindings, reload=reload)
+            if selected is None:
                 return None
+            bindings = selected
             parent, revision = node.parent_uid, node.provenance_revision
 
         # Older workspaces can name an input that no graph result has used yet.
@@ -993,7 +983,7 @@ class _ManagedOperations(QtCore.QObject):
             try:
                 with execution.capture_replay_sources() as capture:
                     result = lineage._evaluate_checkpoint(
-                        source, inputs, files, authorize
+                        node, program, inputs, files, authorize
                     )
                 validate_sources = capture.require_current_for_publication
             except _TrustedProvenanceReplayCancelled as exc:

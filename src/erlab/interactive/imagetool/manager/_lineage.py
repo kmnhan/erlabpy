@@ -18,7 +18,6 @@ import erlab.interactive._figurecomposer._source_storage as figure_source_storag
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import EarlierStep, Follow
 from erlab._provenance._checkpoint import FileReads, editable_data
-from erlab._provenance._graph import CheckpointProgram
 from erlab._provenance._model import (
     ScriptInput,
     ScriptInputDataRole,
@@ -72,6 +71,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance._document import GraphDocument
+    from erlab._provenance._graph import CheckpointProgram
     from erlab._provenance._records import Binding
     from erlab.interactive.imagetool._provenance._execution import ExecutionAuthorizer
     from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
@@ -1730,7 +1730,7 @@ class _LineageController:
         )
 
     def _script_uses_graph(self, node: _ManagedWindowNode) -> bool:
-        """Check whether a script reads a graph result or supplies one."""
+        """Stage scripts that use or supply a graph result."""
         graph = self._manager._operations.graph
         uid = node.uid
         if not node.is_imagetool or node.has_source_binding:
@@ -1740,10 +1740,7 @@ class _LineageController:
             spec is not None
             and spec.kind == "script"
             and bool(spec.replay_inputs)
-            and (
-                uid in graph
-                or any(graph.has_recipe(key) for key in graph.live_sources(uid))
-            )
+            and any(key in graph for key in graph.source_chain((uid,)))
         )
 
     def _stageable_selection(self, uid: str, roots: Collection[str]) -> bool:
@@ -1849,13 +1846,14 @@ class _LineageController:
 
     def _evaluate_checkpoint(
         self,
-        node: _ManagedWindowNode | CheckpointProgram,
+        node: _ManagedWindowNode | None,
+        program: CheckpointProgram,
         inputs: Mapping[Binding, tuple[str, xr.DataArray]],
         files: FileReads,
         authorize: ExecutionAuthorizer,
     ) -> _ProvenanceReplayResult:
         """Replay an older ImageTool against the graph's proposed input revisions."""
-        if not isinstance(node, CheckpointProgram) and node.has_source_binding:
+        if node is not None and node.has_source_binding:
             parent = self._manager._parent_node(node)
             _, raw = inputs[Follow(parent.uid)]
             data = parent._finalize_script_input_data(editable_data(raw))
@@ -1880,19 +1878,17 @@ class _LineageController:
             # Compose the history only once the parent has its new revision.
             return _ProvenanceReplayResult(resolved, source)
 
-        if isinstance(node, CheckpointProgram):
-            record = self._manager._provenance_revisions.get(node.revision_id)
+        if node is None:
+            record = self._manager._provenance_revisions.get(program.revision_id)
             if record is None:
                 raise ValueError("The recorded calculation is no longer available.")
             uid = record.source_owner_uid
             spec = record.provenance_spec
-            program_id = node.producer_id
-            bindings = node.inputs
+            program_id = program.producer_id
         else:
             uid = node.uid
             spec = node.provenance_spec
             program_id = None
-            bindings = ()
         if spec is None:
             raise ValueError("The recorded calculation is no longer available.")
         if spec.kind == "file":
@@ -1911,14 +1907,14 @@ class _LineageController:
             program_id=program_id,
             files=files,
             authorize=authorize,
-            staged_resolver=self._checkpoint_resolver(uid, inputs, bindings),
+            staged_resolver=self._checkpoint_resolver(uid, inputs, program.inputs),
         )
 
     def _checkpoint_resolver(
         self,
         target_uid: str | None,
         inputs: Mapping[Binding, tuple[str, xr.DataArray]],
-        bindings: tuple[tuple[Binding, Binding], ...] = (),
+        bindings: tuple[tuple[Binding, Binding], ...],
     ) -> LiveInputResolver:
         # Nested programs can reuse the same local input name.
         planned = dict(bindings)

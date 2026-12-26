@@ -234,7 +234,7 @@ class CheckpointInputs(typing.NamedTuple):
             if isinstance(source, Follow)
             or (
                 source.revision_id in revisions
-                and revisions[source.revision_id].recipe is not None
+                and revisions[source.revision_id].replayable
             )
         )
 
@@ -242,6 +242,7 @@ class CheckpointInputs(typing.NamedTuple):
 class CheckpointProgram(typing.NamedTuple):
     """The recorded script and the exact inputs chosen by the graph."""
 
+    entry_id: str | None
     revision_id: str
     producer_id: str
     inputs: tuple[tuple[Binding, Binding], ...]
@@ -270,9 +271,13 @@ class _StoredRevision:
     # They remain available when Replace removes the program's window.
     links: CheckpointLinks = ()
 
+    @property
+    def replayable(self) -> bool:
+        return self.recipe is not None or bool(self.links)
+
     def recorded_input(self) -> Pin | EarlierStep:
         """Keep a recorded calculation replayable when it loses its window."""
-        if self.recipe is not None or self.links:
+        if self.replayable:
             return EarlierStep(self.record.revision_id)
         return Pin(self.record.revision_id)
 
@@ -1117,8 +1122,7 @@ class _EntryResult:
                 copy.deepcopy(revisions[key].recipe),
             )
             for key in order.static_order()
-            if key != source_id
-            and (revisions[key].recipe is not None or revisions[key].links)
+            if key != source_id and revisions[key].replayable
         )
         return EvaluatedEntry(
             entry_id,
@@ -1530,7 +1534,7 @@ class ProvenanceGraph:
         authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None] | None = None,
         routine_source: RoutineSource | None = None,
         plan_checkpoint: Callable[
-            [str | CheckpointProgram, bool, ExitStack | None], CheckpointStep | None
+            [CheckpointProgram, bool, ExitStack | None], CheckpointStep | None
         ]
         | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
@@ -4959,10 +4963,9 @@ class ProvenanceGraph:
             stored = self._revisions[binding.revision_id]
         if binding.pending is not None:
             return binding.pending.recipe
-        recipe = stored.recipe
-        if recipe is None and not stored.links:
+        if not stored.replayable:
             raise ValueError("A source revision has no earlier producing step")
-        return recipe
+        return stored.recipe
 
     def _earlier_input_changed(
         self, recipe: Recipe | FileLoad, staged: Mapping[str, _StoredRevision]
@@ -5151,16 +5154,18 @@ class ProvenanceGraph:
             ):
                 raise ValueError("Refresh bindings would create a cycle")
             return
-        if entry_id not in self._entries:
-            return
+        if entry_id in self._entries and entry_id in self.source_chain(sources):
+            raise ValueError("Refresh bindings would create a cycle")
+
+    def source_chain(self, sources: Iterable[str]) -> Iterator[str]:
+        """Visit the given entries and their transitive live inputs once."""
         pending = list(sources)
         seen: set[str] = set()
         while pending:
             source = pending.pop()
-            if source == entry_id:
-                raise ValueError("Refresh bindings would create a cycle")
             if source not in seen:
                 seen.add(source)
+                yield source
                 pending.extend(self._live_sources(source))
 
     def _trim_closed_outputs(self, source: str) -> None:
@@ -6015,6 +6020,34 @@ class ProvenanceGraph:
             closed[key] = EarlierStep(key, PendingRecipe(recorded))
         return closed[self._bound_revision(binding)]
 
+    def _checkpoint_step(
+        self,
+        binding: Follow | EarlierStep,
+        mode: _Mode,
+        resources: ExitStack | None,
+        closed: dict[str, Binding],
+    ) -> CheckpointStep | None:
+        """Resolve a script's inputs the same way before and after Replace."""
+        if self._plan_checkpoint is None:
+            return None
+        if isinstance(binding, Follow):
+            uid: str | None = binding.entry_id
+            key = self.source_revision(binding.entry_id)
+        else:
+            uid, key = None, binding.revision_id
+        stored = self._revisions[key]
+        reload = mode == "reload"
+        program = CheckpointProgram(
+            uid,
+            key,
+            stored.producer_id,
+            tuple(
+                (source, self._reload_binding(source, closed) if reload else source)
+                for _, source, _ in stored.links
+            ),
+        )
+        return self._plan_checkpoint(program, reload, resources)
+
     def _plan_input(
         self,
         binding: Binding,
@@ -6049,24 +6082,9 @@ class ProvenanceGraph:
                 earlier = self._earlier_recipe(binding)
                 if earlier is not None:
                     return earlier
-                if self._plan_checkpoint is not None:
-                    stored = self._revisions[binding.revision_id]
-                    program = CheckpointProgram(
-                        binding.revision_id,
-                        stored.producer_id,
-                        tuple(
-                            (
-                                source,
-                                self._reload_binding(source, closed)
-                                if mode == "reload"
-                                else source,
-                            )
-                            for _, source, _ in stored.links
-                        ),
-                    )
-                    step = self._plan_checkpoint(program, mode == "reload", resources)
-                    if step is not None:
-                        return step
+                step = self._checkpoint_step(binding, mode, resources, closed)
+                if step is not None:
+                    return step
                 raise ValueError("The recorded calculation is no longer available.")
             return Pin(binding.revision_id)
 
@@ -6197,10 +6215,8 @@ class ProvenanceGraph:
                             owner,
                         )
                     else:
-                        checkpoints[uid] = (
-                            self._plan_checkpoint(uid, mode == "reload", resources)
-                            if self._plan_checkpoint is not None
-                            else None
+                        checkpoints[uid] = self._checkpoint_step(
+                            binding, mode, resources, closed
                         )
                 checkpoint = checkpoints[uid]
                 if checkpoint is not None:
@@ -6468,14 +6484,7 @@ class ProvenanceGraph:
         if previous.links:
             result.previous[key] = previous.record.revision_id
             links = []
-            sources = (
-                step.inputs
-                if isinstance(binding, EarlierStep)
-                else (source for _, source, _ in previous.links)
-            )
-            for (name, _, _), source in zip(previous.links, sources, strict=True):
-                if source not in inputs:
-                    continue
+            for (name, _, _), source in zip(previous.links, step.inputs, strict=True):
                 used, value = inputs[source]
                 if isinstance(source, EarlierStep):
                     # The program now owns the newly loaded file branch.

@@ -3889,8 +3889,8 @@ def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles():
 
     reads = []
 
-    def plan_checkpoint(uid, reload, stack):
-        assert uid == "window"
+    def plan_checkpoint(program, reload, stack):
+        assert program.entry_id == "window"
         assert not reload
 
         def evaluate(revision_id, inputs, files, authorize):
@@ -3954,8 +3954,8 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
     released = []
     fail = None
 
-    def plan_checkpoint(uid, reload, stack):
-        assert uid == "legacy"
+    def plan_checkpoint(program, reload, stack):
+        assert program.entry_id == "legacy"
         assert not reload
 
         def evaluate(revision_id, inputs, files, authorize):
@@ -8244,8 +8244,8 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
     }
     staged = []
 
-    def plan_checkpoint(uid, reload, stack):
-        assert uid == "legacy"
+    def plan_checkpoint(program, reload, stack):
+        assert program.entry_id == "legacy"
         assert reload
 
         def evaluate(revision_id, inputs, files, authorize):
