@@ -8880,6 +8880,64 @@ def test_reload_after_replace_uses_one_scan_through_closed_program(
         )
 
 
+@pytest.mark.parametrize("recorded", [False, True], ids=["native", "recorded"])
+def test_reload_after_closing_a_reloaded_calculation(
+    manager_context, qtbot, tmp_path, monkeypatch, recorded
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        parent = show_legacy_script_result(
+            manager,
+            scan * 2 + 2,
+            (1,),
+            operation_label="Offset",
+            operation_code="derived = data_1 + 2",
+        )
+        manager.remove_imagetool(0)
+        manager.remove_imagetool(1)
+        manager._flush_idle_work(force=True)
+        changed = scan + 10
+        changed.to_netcdf(path, engine="h5netcdf")
+        manager.get_imagetool(parent).slicer_area.reload()
+        xr.testing.assert_identical(tools[parent].data, changed * 2 + 2)
+
+        # The program now reads the earlier double directly. Closing it
+        # requires a new execution of that step on the next file version.
+        if recorded:
+            index = show_legacy_script_result(
+                manager,
+                changed * 2 + 5,
+                (parent,),
+                operation_label="Add",
+                operation_code="derived = data_2 + 3",
+            )
+        else:
+            tools.itool(tools[parent] + 3, manager=True, execute=False)
+            index = 3
+        manager.remove_imagetool(parent)
+        manager._flush_idle_work(force=True)
+        for delta in (20, 30):
+            if delta == 30:
+                _reopen_history(manager, index, tmp_path / "closed.itws")
+            updated = scan + delta
+            updated.to_netcdf(path, engine="h5netcdf")
+            monkeypatch.setattr(
+                manager._operations, "_update_failed", lambda exc: pytest.fail(str(exc))
+            )
+            assert manager._lineage_controller._reload_target(index)
+            xr.testing.assert_identical(tools[index].data, updated * 2 + 5)
+        node = manager._node_for_target(index)
+        replay = _replay_node_history(node, {})
+        xr.testing.assert_identical(
+            replay[manager._operations.output_name(node.uid)], tools[index].data
+        )
+
+
 def test_closed_script_with_a_fixed_operand_keeps_its_result(
     manager_context, qtbot, tmp_path
 ):

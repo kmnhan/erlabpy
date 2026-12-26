@@ -1898,15 +1898,16 @@ class _LineageController:
         store = self._manager._provenance_revisions
 
         def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
-            source: Binding | None = None
+            binding: Binding | None = None
             if item.follow_source:
                 if item.node_uid is not None:
-                    source = Follow(item.node_uid, item.data_role)
+                    live = Follow(item.node_uid, item.data_role)
+                    binding = planned.get(live, live)
                 elif item.producer_revision_id is not None:
-                    recorded = EarlierStep(item.producer_revision_id)
-                    if recorded in inputs:
-                        source = recorded
-            if source is None:
+                    # A closed step can have a new recipe for this Reload.
+                    # Only the selected binding names its evaluated result.
+                    binding = planned.get(EarlierStep(item.producer_revision_id))
+            if binding is None:
                 # Refresh can reuse a saved scan, but must still run a nested
                 # calculation with live inputs from this update.
                 producer = (
@@ -1928,7 +1929,6 @@ class _LineageController:
                         "Use Reload Data to read the file."
                     )
                 return resolved
-            binding = planned.get(source, source)
             uid = binding.entry_id if isinstance(binding, Follow) else None
             owner = self._manager._tool_graph.nodes.get(uid or "")
             if binding not in inputs:

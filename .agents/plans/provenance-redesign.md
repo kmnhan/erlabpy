@@ -6244,6 +6244,13 @@ an inline file input, a file referenced by revision, a nested script
 and a pinned input. A failed deferred read or a rejected editor
 attachment leaves the previous result and bindings intact.
 
+I also reloaded a program that used a native calculation and then
+closed the program. A subsequent Reload of its output used to resolve
+the old file version even though the graph had already read the new
+scan. The program now uses the result selected by the graph. In 12
+checks with native and recorded outputs, each Reload read the scan
+once. Copy Full Code produced the same array before and after reopen.
+
 At `f6b9aad5c` the first use of a signed script notified other tools
 of an approval change even if the command later failed. Tests reject
 the first use and retry it. They also close a calculation's last
