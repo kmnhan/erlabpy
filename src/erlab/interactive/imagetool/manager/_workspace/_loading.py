@@ -2174,11 +2174,17 @@ class _WorkspaceLoader:
             if document is None
             else document.revisions.keys()
         )
-        collisions = incoming & operations.graph.revision_ids
+        # An imported graph owns its calculations. Historical checkpoints
+        # outside the graph can still share the original recorded arrays.
+        copies = (
+            incoming
+            if document is not None and not replace
+            else incoming & operations.graph.revision_ids
+        )
         uid_map, revision_map = lineage._rebase_loaded_workspace_dependency_refs(
             targets,
             replace=replace,
-            fork_revisions=operations.revisions.fork_sources(collisions)
+            fork_revisions=operations.revisions.fork_sources(copies)
             | self._incoming_histories,
             document=document,
         )
@@ -2192,7 +2198,7 @@ class _WorkspaceLoader:
                 operations.attach_tool(node)
             return
         # Some virtual graph revisions have no legacy metadata to rebase.
-        ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in collisions}
+        ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in copies}
         ids.update(revision_map)
         if manifest is None:
             raise ValueError("Missing workspace manifest")
@@ -2203,6 +2209,7 @@ class _WorkspaceLoader:
             nodes,
             uid_map,
             ids,
+            independent=not replace,
             reports=self._incoming_reports,
             checkpoint_ids=(
                 row["revision_id"]

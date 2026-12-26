@@ -344,6 +344,7 @@ class _ManagedOperations(QtCore.QObject):
         revision_ids: Mapping[str, str],
         *,
         checkpoint_ids: Iterable[str],
+        independent: bool = False,
         reports: Mapping[str, xr.Dataset | Callable[[], xr.Dataset]] | None = None,
     ) -> None:
         open_entries = {old: node.uid for old, node in nodes.items()}
@@ -354,6 +355,7 @@ class _ManagedOperations(QtCore.QObject):
             open_entries=open_entries,
             entry_ids=entry_ids,
             revision_ids=revision_ids,
+            independent=independent,
             checkpoint_ids=frozenset(
                 revision_ids.get(key, key) for key in checkpoint_ids
             ),

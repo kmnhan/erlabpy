@@ -81,7 +81,7 @@ def _thin_console_result(qtbot, manager, tools, action):
 @pytest.mark.parametrize("origin", ["v3.30.1", "native"])
 @pytest.mark.parametrize("action", ["dialog", "batch", "console", "paste"])
 def test_replace_console_result_keeps_live_input(
-    qtbot, manager_context, tmp_path, origin, action
+    qtbot, manager_context, tmp_path, monkeypatch, origin, action
 ):
     from erlab.interactive._code_trust import approve_document_trust
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
@@ -89,12 +89,12 @@ def test_replace_console_result_keeps_live_input(
         current_workspace_code_trust_manifest,
     )
 
-    path = tmp_path / "replaced.itws"
     with manager_context() as manager:
         workspace = manager._workspace_controller
         tools = ToolsNamespace(manager)
         if origin == "v3.30.1":
-            _open(manager, _released_workspace(tmp_path, "v3.30.1-console"))
+            path = _released_workspace(tmp_path, "v3.30.1-console")
+            _open(manager, path)
             workspace._set_workspace_code_trust(
                 approve_document_trust(
                     manager._workspace_state.code_trust,
@@ -102,6 +102,10 @@ def test_replace_console_result_keeps_live_input(
                 )
             )
         else:
+            path = tmp_path / "replaced.itws"
+            monkeypatch.setattr(
+                workspace, "_workspace_save_dialog", lambda **_: str(path)
+            )
             data = xr.DataArray(
                 np.arange(189.0).reshape(9, 21),
                 coords={
@@ -124,7 +128,7 @@ def test_replace_console_result_keeps_live_input(
         reviewed = current_workspace_code_trust_manifest(manager)
         for reopen, scale in ((False, 3), (True, 5)):
             if reopen:
-                workspace.saving._save_workspace_document(path)
+                assert _request_workspace_save_and_wait(qtbot, manager, native=False)
                 _open(manager, path)
             source = manager._node_for_target(0)
             result = manager._node_for_target(uid)

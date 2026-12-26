@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import typing
 import uuid
+from collections import defaultdict
 from dataclasses import replace
 from graphlib import TopologicalSorter
 
@@ -868,6 +869,7 @@ class GraphDocument(_Record):
         revision_ids: Mapping[str, str],
         checkpoint_ids: frozenset[str],
         checkpoint: Callable[[str], xr.DataArray],
+        independent: bool = False,
         reports: Mapping[str, xr.Dataset | Callable[[], xr.Dataset]] | None = None,
         readers: Mapping[object, Iterable[str]] | None = None,
     ) -> None:
@@ -886,6 +888,15 @@ class GraphDocument(_Record):
         def revision(key: str) -> str:
             return revision_ids.get(key, key)
 
+        # A producer can outlive its first revision. Import must separate its
+        # approval from the open document even when no revision IDs collide.
+        new_owners: dict[str, str] = defaultdict(lambda: uuid.uuid4().hex)
+
+        def owner_id(key: str) -> str:
+            if not independent or key in revision_ids:
+                return revision(key)
+            return new_owners[key]
+
         memo: dict[int, typing.Any] = {}
         calculations: list[FileLoad | _Call] = []
         for saved in self.calculations:
@@ -895,7 +906,12 @@ class GraphDocument(_Record):
                 staged._files[source.path] = source
                 calculations.append(FileLoad(source, saved.call))
             else:
-                calculations.append(copy.deepcopy(saved, memo))
+                copied = copy.deepcopy(saved, memo)
+                if independent and saved.code_owner is not None:
+                    copied = copied.model_copy(
+                        update={"code_owner": owner_id(saved.code_owner)}
+                    )
+                calculations.append(copied)
         recipes: list[Recipe | FileLoad] = []
 
         def window(uid: str) -> str:
@@ -989,7 +1005,7 @@ class GraphDocument(_Record):
                 )
             records[key] = _StoredRevision(
                 DataRevision(key, producer, checkpointed, backing),
-                revision(saved_revision.producer_id),
+                owner_id(saved_revision.producer_id),
                 stored_recipe,
                 _CheckpointReader(key, checkpoint) if checkpointed else None,
                 (),

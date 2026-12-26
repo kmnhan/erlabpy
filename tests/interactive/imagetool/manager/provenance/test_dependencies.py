@@ -8333,7 +8333,7 @@ def test_graph_update_through_a_legacy_script(
 
 
 def test_replaced_script_auto_refresh_cannot_authorize_a_paused_copy(
-    manager_context, qtbot
+    manager_context, qtbot, tmp_path
 ):
     from concurrent.futures import CancelledError
 
@@ -8366,6 +8366,23 @@ def test_replaced_script_auto_refresh_cannot_authorize_a_paused_copy(
         with pytest.raises(CancelledError):
             graph.refresh(paused.uid)
         xr.testing.assert_identical(paused.current_public_data(), scan * 2 + 1)
+
+        # After Refresh, the program owner can outlive its first revision.
+        # An imported copy must get its own owner even in that case.
+        graph.set_auto(reviewed.uid, enabled=False)
+        workspace = manager._workspace_controller
+        path = tmp_path / "copies.itws"
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        tools[3].replace(scan * 5)
+        manager._flush_idle_work(force=True)
+        for index in (4, 5):
+            with pytest.raises(CancelledError):
+                graph.refresh(manager._node_for_target(index).uid)
+        graph.refresh(reviewed.uid)
+        xr.testing.assert_identical(reviewed.current_public_data(), expected)
 
 
 def _mixed_update_state(manager, nodes):

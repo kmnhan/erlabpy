@@ -4704,7 +4704,7 @@ def test_reviewed_edge_refresh_keeps_unrelated_script_paused(
 
 
 def test_reviewing_edge_file_does_not_approve_a_paused_copy(
-    qtbot, manager_context, custom_edge_file
+    qtbot, manager_context, custom_edge_file, tmp_path
 ):
     from concurrent.futures import CancelledError
 
@@ -4713,7 +4713,7 @@ def test_reviewing_edge_file_does_not_approve_a_paused_copy(
         current_workspace_code_trust_manifest,
     )
 
-    scan, fit, _, _ = custom_edge_file
+    scan, fit, review, _ = custom_edge_file
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         source = manager._node_for_target(0)
@@ -4742,6 +4742,32 @@ def test_reviewing_edge_file_does_not_approve_a_paused_copy(
             manager._child_node(reviewed).current_public_data(),
             erlab.analysis.gold.correct_with_edge(scan * 2, fit, shift_coords=True),
         )
+
+        # Importing the unsigned document gives the copy a new owner. A local
+        # review still belongs only to the original calculation in this session.
+        path = tmp_path / "mixed.itws"
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        imported = manager._node_for_target(1)
+        assert len(imported._childtool_indices) == 2
+        imported.slicer_area.replace_source_data(scan * 3)
+        manager._flush_idle_work(force=True)
+        for uid in imported._childtool_indices:
+            with pytest.raises(CancelledError):
+                graph.refresh(uid)
+        graph.refresh(reviewed)
+        assert review.call_count == 2
+
+    # The first import into an empty Manager has no conflicting windows.
+    # Importing the same file again must still give each copy independent IDs.
+    with manager_context() as manager:
+        for _ in range(2):
+            assert manager._workspace_controller.loading._load_workspace_file(
+                path, replace=False, associate=False, mark_dirty=True, select=False
+            )
+        assert len(current_workspace_code_trust_manifest(manager).entries) == 4
 
 
 @pytest.mark.parametrize("failure", ["approval", "install", "review"])
