@@ -43,6 +43,7 @@ from erlab._provenance._files import (
 from erlab._provenance._graph import (
     BatchCalculationError,
     CapturedCheckpoint,
+    CheckpointInputs,
     CheckpointProgram,
     CheckpointStep,
     Installation,
@@ -55,6 +56,7 @@ from erlab._provenance._model import (
     FileReplayCall,
     failure_message,
     operation_context,
+    script_input_dependency_refs,
 )
 from erlab._provenance._operations import (
     ChunkOperation,
@@ -214,7 +216,7 @@ class _ManagedOperations(QtCore.QObject):
             read_file=_read_file,
             install=self._install,
             release_checkpoint=self.revisions.release_checkpoint,
-            checkpoint_inputs=self.revisions.checkpoint_inputs,
+            checkpoint_inputs=self._checkpoint_inputs,
             schedule_update=self._schedule_update,
             schedule_tool=self._schedule_tool,
             update_failed=self._update_failed,
@@ -256,6 +258,15 @@ class _ManagedOperations(QtCore.QObject):
                     raise CancelledError("The tool requires approval")
             reviewed.extend(placement.reviewed_entries)
         return tuple(reviewed)
+
+    def _checkpoint_inputs(self, key: str) -> CheckpointInputs:
+        """Keep the parent binding of a released output with an export script."""
+        inputs = self.revisions.checkpoint_inputs(key)
+        if inputs.links and (uid := self.revisions.owner(key)) is not None:
+            node = self.manager._tool_graph.nodes.get(uid)
+            if node is not None and node.is_imagetool and node.has_source_binding:
+                return CheckpointInputs(inputs.revisions)
+        return inputs
 
     def _authorize(self, entries: tuple[CodeTrustEntry, ...]) -> object | None:
         return self.manager._workspace_controller.issue_code_execution_capability(
@@ -831,6 +842,19 @@ class _ManagedOperations(QtCore.QObject):
 
         return checkpoint, functools.partial(self._bind_observed, node)
 
+    def observe_inputs(
+        self, spec: ToolProvenanceSpec | None, rollback: ExitStack
+    ) -> None:
+        """Bind the live sources of a recorded calculation before installing it."""
+        if spec is None or not spec.replay_inputs:
+            return
+        refs = script_input_dependency_refs(
+            spec, input_provenance_resolver=self.revisions.input_producer
+        )
+        for key in self.graph.unbound_inputs(ref.node_uid for ref in refs):
+            if (parent := self.manager._tool_graph.nodes.get(key)) is not None:
+                self._observe_source(parent, rollback)
+
     def observe(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
     ) -> None:
@@ -858,14 +882,18 @@ class _ManagedOperations(QtCore.QObject):
                 display=display,
             )
         elif not self._adopt_recording(node, (source_key, source_data), display):
-            self.graph.adopt_checkpoint(
-                uid,
-                source_key,
-                source_data,
-                file_load=self._legacy_file_load(node),
-                display=display,
-            )
-            self.sync_checkpoint_state(node)
+            with ExitStack() as rollback:
+                if node.is_imagetool and not node.has_source_binding:
+                    self.observe_inputs(node.persistence_provenance_spec, rollback)
+                self.graph.adopt_checkpoint(
+                    uid,
+                    source_key,
+                    source_data,
+                    file_load=self._legacy_file_load(node),
+                    display=display,
+                )
+                self.sync_checkpoint_state(node)
+                rollback.pop_all()
         self._bind_observed(node)
 
     def sync_checkpoint_state(self, node: _ManagedWindowNode) -> None:
@@ -1059,19 +1087,6 @@ class _ManagedOperations(QtCore.QObject):
             return result.data
 
         return CheckpointStep(bindings, evaluate, check_current)
-
-    def _observe_previous_inputs(self, uid: str, rollback: ExitStack) -> None:
-        for source in self.graph.checkpoint_bindings(uid):
-            if isinstance(source, Follow) and not self.graph.has_source(
-                source.entry_id
-            ):
-                node = self.manager._tool_graph.nodes.get(source.entry_id)
-                if node is None:
-                    raise ValueError(
-                        "Replace would disconnect a missing source. "
-                        "Open the result in a new window."
-                    )
-                self._observe_source(node, rollback)
 
     def _fork_script(
         self,
@@ -1549,8 +1564,6 @@ class _ManagedOperations(QtCore.QObject):
                 node = self.manager._tool_graph.nodes.get(source)
                 if node is not None and source not in self.graph:
                     self._observe_source(node, rollback)
-            if destination is not None and destination in calculation.entry_ids:
-                self._observe_previous_inputs(destination, rollback)
             self._placements[uid] = _Placement(
                 None,
                 (window_options or {}) if destination is None else None,
@@ -1737,9 +1750,6 @@ class _ManagedOperations(QtCore.QObject):
                     self._observe_source(
                         self.manager._node_for_target(source), rollback
                     )
-                if placement == "replace":
-                    for uid in recipes.keys() - selections.keys():
-                        self._observe_previous_inputs(uid, rollback)
                 for uid, (parent, selected) in selections.items():
                     recipes[uid] = selected_inputs.enter_context(
                         self.graph.bind_selection(uid, recipes[uid], parent, selected)
@@ -2366,7 +2376,9 @@ class _ManagedOperations(QtCore.QObject):
             elif isinstance(binding, Pin):
                 label = f"Fixed revision {binding.revision_id[:8]}"
             elif binding.entry_id not in graph:
-                label = f"Closed window · saved {typing.cast('str', revision)[:8]}"
+                label = "Closed window"
+                if revision is not None:
+                    label += f" · saved {revision[:8]}"
                 if graph.can_reload_closed(binding):
                     label += " · Reload reads from disk"
             else:
@@ -2415,11 +2427,7 @@ class _ManagedOperations(QtCore.QObject):
             has_file = True
             if not pathlib.Path(path).is_file():
                 return f"Restore the missing file {path!r}, then reload."
-        if (
-            not has_file
-            and self.graph.owns_inputs(uid)
-            and not self.graph.has_recipe(uid)
-        ):
+        if not has_file and self.graph.tracked_inputs(uid):
             return "This tool has no reloadable source. Reopen the source data."
         return None
 

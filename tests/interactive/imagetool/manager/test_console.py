@@ -1012,6 +1012,24 @@ def test_console_snapshot_starts_new_history_on_replace(
         )
 
 
+def test_independent_replacement_discards_stale_inputs(manager_context) -> None:
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = manager_console.ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        graph = manager._operations.graph
+        tools[0].replace(scan + 10)
+        assert graph.is_stale(tools[1].uid)
+
+        tools[1].replace(scan + 1)
+        assert not graph.followed_entries(tools[1].uid)
+        assert not graph.is_stale(tools[1].uid)
+        tools.itool(tools[1] + 2, manager=True, execute=False)
+        assert not graph.is_stale(tools[2].uid)
+        xr.testing.assert_identical(tools[2].data, scan + 3)
+
+
 def test_console_replace_records_new_input_before_refresh(
     manager_context, monkeypatch, tmp_path
 ) -> None:

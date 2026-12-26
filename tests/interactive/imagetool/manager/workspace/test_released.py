@@ -793,6 +793,7 @@ def test_first_refresh_binds_a_released_output(
             area = manager.get_imagetool(output).slicer_area
             area.apply_filter_operation(display, emit_edited=True)
             expected = display.apply(expected)
+        assert graph.live_sources(output) == (editor,)
         parent._set_source_auto_update(auto)
         view._set_source_auto_update(auto)
         assert parent.tool_window is None

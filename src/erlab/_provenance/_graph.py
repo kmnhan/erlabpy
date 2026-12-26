@@ -1338,6 +1338,8 @@ class _Publication:
             )
         self.entries[key] = entry
         self.roots[key] = roots
+        if entry.recipe is None and not entry.tracked_inputs and source.stored.links:
+            sources = self.graph._program_sources(source.stored)
         if sources is not None:
             self.index_sources(key, old, sources)
 
@@ -1416,6 +1418,10 @@ class _Publication:
                 if entry.tool_invalidation or graph._tool_inputs_changed(
                     entry.tracked_inputs
                 ):
+                    continue
+            elif entry.recipe is None:
+                stored = graph._revisions[entry.source_revision_id]
+                if not stored.links or graph._program_inputs_changed(stored):
                     continue
             elif not isinstance(entry.recipe, Recipe) or graph._needs_refresh(
                 entry, entry.recipe, graph._sources(entry.recipe)
@@ -1719,11 +1725,6 @@ class ProvenanceGraph:
     def source_revision(self, entry_id: str) -> str:
         return self._entries[entry_id].source_revision_id
 
-    def checkpoint_bindings(self, entry_id: str) -> Iterator[Binding]:
-        """Yield the inputs of a recorded program, including independent file loads."""
-        for _, source, _ in self._revisions[self.source_revision(entry_id)].links or ():
-            yield source
-
     def producer_id(self, revision_id: str) -> str:
         return self._revisions[revision_id].producer_id
 
@@ -1751,7 +1752,9 @@ class ProvenanceGraph:
         """Check for graph bindings, including results without an executable recipe."""
         entry = self._entries.get(entry_id)
         return entry is not None and (
-            entry.recipe is not None or bool(entry.tracked_inputs)
+            entry.recipe is not None
+            or bool(entry.tracked_inputs)
+            or bool(self._revisions[entry.source_revision_id].links)
         )
 
     def primary_input_name(self, uid: str) -> str | None:
@@ -1936,6 +1939,16 @@ class ProvenanceGraph:
                 if isinstance(binding, EarlierStep)
                 else self._bound_revision(binding),
             )
+        if entry.recipe is None and not entry.tracked_inputs:
+            for slot, binding, used in (
+                self._revisions[entry.source_revision_id].links or ()
+            ):
+                if isinstance(binding, Follow):
+                    if binding.entry_id in self._stale:
+                        used = None
+                    elif self.has_source(binding.entry_id):
+                        used = self._bound_revision(binding)
+                yield slot, binding, used
         for slot, binding in self._bindings(entry.recipe, expand=expand):
             if isinstance(binding, EarlierStep):
                 yield slot, copy.deepcopy(binding), None
@@ -2714,7 +2727,7 @@ class ProvenanceGraph:
             update.revisions.setdefault(item.record.revision_id, item)
         update.bind(entry, owned, values, sources)
         update.fresh.add(entry_id)
-        if stale:
+        if stale or (stored.links and self._program_inputs_changed(stored)):
             update.stale.add(entry_id)
             if auto:
                 update.auto.add(entry_id)
@@ -2759,11 +2772,8 @@ class ProvenanceGraph:
         source = self._previous_step(entry.source_revision_id, entry.recipe)
         if entry.recipe is None and self._checkpoint_sources is not None:
             required = set(self._checkpoint_sources(entry.entry_id))
-            if required.difference(
-                source.entry_id
-                for source in self.checkpoint_bindings(entry.entry_id)
-                if isinstance(source, Follow)
-            ):
+            followed = self.followed_entries(entry.entry_id)
+            if required - followed or not all(map(self.has_source, followed)):
                 raise ValueError(
                     "Replace would disconnect this source. "
                     "Open the result in a new window."
@@ -4676,19 +4686,35 @@ class ProvenanceGraph:
         elif entry_id in self._stale:
             update.notify.append(entry_id)
 
+    def _source_dependencies(
+        self, targets: Collection[str], *, missing_only: bool = False
+    ) -> dict[str, tuple[str, ...]]:
+        sources: dict[str, tuple[str, ...]] = {}
+        pending = list(targets)
+        while pending:
+            uid = pending.pop()
+            if uid not in sources:
+                parents = self.live_sources(uid)
+                if missing_only:
+                    parents = tuple(key for key in parents if not self.has_source(key))
+                sources[uid] = parents
+                pending.extend(sources[uid])
+        return sources
+
+    def unbound_inputs(self, inputs: Iterable[str]) -> Iterator[str]:
+        """Admit missing inputs before their first reader, in dependency order."""
+        pending = [uid for uid in inputs if not self.has_source(uid)]
+        if pending:
+            sources = self._source_dependencies(pending, missing_only=True)
+            yield from TopologicalSorter(sources).static_order()
+
     def plan_reloads(
         self, targets: Collection[str], *, scripts: Collection[str] = ()
     ) -> tuple[_ReloadGroup, ...]:
         """Order selected sources before results and group shared calculations."""
         selected = set(targets)
         native = {uid for uid in targets if self.owns_inputs(uid) or uid in scripts}
-        sources: dict[str, tuple[str, ...]] = {}
-        pending = list(targets)
-        while pending:
-            uid = pending.pop()
-            if uid not in sources:
-                sources[uid] = self.live_sources(uid)
-                pending.extend(sources[uid])
+        sources = self._source_dependencies(targets)
 
         # Collapse unselected paths to their nearest selected prerequisites.
         # Many views can share a long path. Visit that path once.
@@ -4862,7 +4888,17 @@ class ProvenanceGraph:
     def _entry_sources(self, entry: ImageToolEntry) -> dict[str, set[str]]:
         if entry.tracked_inputs:
             return self._tool_sources(entry.tracked_inputs)
+        if entry.recipe is None:
+            return self._program_sources(self._revisions[entry.source_revision_id])
         return self._sources(entry.recipe)
+
+    @staticmethod
+    def _program_sources(stored: _StoredRevision) -> dict[str, set[str]]:
+        sources: dict[str, set[str]] = {}
+        for _, source, _ in stored.links or ():
+            if isinstance(source, Follow):
+                sources.setdefault(source.entry_id, set()).add(source.selector)
+        return sources
 
     def _tool_sources(self, inputs: tuple[ToolInput, ...]) -> dict[str, set[str]]:
         sources: dict[str, set[str]] = {}
@@ -4930,6 +4966,18 @@ class ProvenanceGraph:
         if superseded and uid in self._stale:
             self._queue_auto((uid,))
 
+    def _program_inputs_changed(self, stored: _StoredRevision) -> bool:
+        return any(
+            source.entry_id in self._stale
+            or (
+                used is not None
+                and self.has_source(source.entry_id)
+                and self._bound_revision(source) != used
+            )
+            for _, source, used in stored.links or ()
+            if isinstance(source, Follow)
+        )
+
     def _tool_inputs_changed(self, inputs: tuple[ToolInput, ...]) -> bool:
         return any(
             source.entry_id in self._stale
@@ -4996,10 +5044,7 @@ class ProvenanceGraph:
             visited.add((binding, node))
             stored = staged.get(node) or self._revisions[node]
             recipe = stored.recipe
-            if any(
-                isinstance(source, Follow) and self._bound_revision(source) != used
-                for _, source, used in stored.links or ()
-            ):
+            if stored.links and self._program_inputs_changed(stored):
                 return True
             if binding.pending is not None:
                 # Replacing an entry with its descendant can change only the
@@ -5136,6 +5181,8 @@ class ProvenanceGraph:
                     if isinstance(binding, Pin):
                         return ()
             return self._sources(entry.recipe)
+        if entry is not None and self._revisions[entry.source_revision_id].links:
+            return self._entry_sources(entry)
         return (
             ()
             if self._checkpoint_sources is None

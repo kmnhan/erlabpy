@@ -330,6 +330,7 @@ def test_duplicated_subtree_history_keeps_duplicated_source(
         editor.revert_row(row)
         xr.testing.assert_identical(target.current_source_data(), data + 1)
         assert target.provenance_spec.replay_inputs[0].node_uid == duplicate.uid
+        assert manager.dependency_status_for_uid(target.uid) == "changed"
         promoted_index = manager.promote_child_imagetool(target.uid)
         target = manager._node_for_target(promoted_index)
         manager.tree_view.clearSelection()
@@ -8289,6 +8290,52 @@ def _double_first_scan(manager, scan):
         operation_label="Double",
         operation_code="derived = data_0 * 2",
     )
+
+
+@pytest.mark.parametrize("replace", [True, False], ids=["replace", "new"])
+def test_refresh_through_recorded_windows(manager_context, tmp_path, replace):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4), coords={"x": np.arange(3), "y": np.arange(4)}
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        for index in range(4):
+            show_legacy_script_result(
+                manager,
+                tools[index].data * 2,
+                (index,),
+                operation_label="Double",
+                operation_code=f"derived = data_{index} * 2",
+            )
+        if replace:
+            tools[4].replace(tools[4] + 1)
+            last = 4
+        else:
+            tools.itool(tools[4] + 1, manager=True, execute=False)
+            last = 5
+
+        for reopen, scale in ((False, 3), (True, 5)):
+            if reopen:
+                _reopen_history(manager, last, tmp_path / "chain.itws")
+            graph = manager._operations.graph
+            uid = manager._node_for_target(last).uid
+            intermediate = manager._node_for_target(2).uid
+            assert graph.followed_entries(intermediate) == {
+                manager._node_for_target(1).uid
+            }
+            assert manager.dependency_input_summary_for_uid(intermediate)
+            assert not graph.is_stale(uid)
+            tools[0].replace(scan * scale)
+            assert graph.is_stale(uid)
+            assert graph.auto_blockers(uid) == {manager._node_for_target(last - 1).uid}
+            assert manager._operations.update(uid)
+            for index in range(1, last):
+                xr.testing.assert_identical(tools[index].data, scan * scale * 2**index)
+            xr.testing.assert_identical(tools[last].data, scan * scale * 16 + 1)
+            assert not graph.is_stale(uid)
 
 
 @pytest.mark.parametrize("command", ["refresh", "reload"])

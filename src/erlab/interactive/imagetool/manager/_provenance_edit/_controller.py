@@ -2288,12 +2288,16 @@ class _ProvenanceEditController:
         with (
             self._manager._workspace_controller.defer_saves(),
             self._manager._workspace_ui_refresh_context(),
+            contextlib.ExitStack() as observations,
         ):
+            for edit in edits:
+                self._manager._operations.observe_inputs(edit.spec, observations)
             self._manager._operations.graph.change_history(
                 changes,
                 files=files,
                 install_peers=self._install_history_peers(edits, approval, publication),
             )
+            observations.pop_all()
             publication.publish()
 
     @contextlib.contextmanager
