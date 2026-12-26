@@ -1702,7 +1702,7 @@ class _ActionsController:
             raise ValueError("Child ToolWindows must define script inputs")
         parent_node = self._manager._node_for_target(parent)
         node_uid = self._manager._next_node_uid(uid)
-        with contextlib.ExitStack() as rollback:
+        with self._manager._operations.prepare_inputs() as rollback:
             # Reject a conflicting selection before installing shortcuts or
             # giving the editor access to the workspace's approval decisions.
             operands = None

@@ -3051,6 +3051,19 @@ class ProvenanceGraph:
         self._closed.clear()
         self._entry_roots.clear()
 
+    def release_unused_array(self, entry_id: str) -> bool:
+        """Stop observing a plain array when it loses its last reader."""
+        entry = self._entries.get(entry_id)
+        if entry is None or self.has_followers(entry_id) or entry.recipe is not None:
+            return False
+        displayed = self._revisions[entry.revision_id]
+        # An open calculation still owns its result, even when its program
+        # has no named inputs or has no native operation.
+        if displayed.record.producer is not None or displayed.links is not None:
+            return False
+        self.remove_entry(entry_id)
+        return True
+
     def remove_entry(self, entry_id: str) -> None:
         """Close a window and keep its last revisions for live input bindings."""
         self._write_generation()

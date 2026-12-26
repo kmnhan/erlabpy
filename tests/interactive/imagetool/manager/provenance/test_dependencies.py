@@ -8451,6 +8451,35 @@ def test_graph_update_through_a_legacy_script(
         xr.testing.assert_equal(output.slicer_area.displayed_data, (data + 20) * 2 + 4)
 
 
+@pytest.mark.parametrize("approved_first", [True, False])
+def test_first_refresh_cannot_share_approval_between_identical_scripts(
+    manager_context, approved_first
+):
+    from erlab.interactive._code_trust import untrusted_document_trust
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        paused = _double_first_scan(manager, scan)
+        manager._workspace_controller._set_workspace_code_trust(
+            untrusted_document_trust(current_workspace_code_trust_manifest(manager))
+        )
+        approved = _double_first_scan(manager, scan)
+        tools = ToolsNamespace(manager)
+        order = (approved, paused) if approved_first else (paused, approved)
+        for scale in (3, 5):
+            tools[0].replace(scan * scale)
+            for index in order:
+                uid = manager._node_for_target(index).uid
+                assert manager._operations.update(uid) == (index == approved)
+            xr.testing.assert_identical(tools[approved].data, scan * scale * 2)
+            xr.testing.assert_identical(tools[paused].data, scan * 2)
+
+
 def test_replaced_script_auto_refresh_cannot_authorize_a_paused_copy(
     manager_context, qtbot, tmp_path
 ):

@@ -6093,14 +6093,144 @@ def test_fit_limit_does_not_hide_optimizer_failure(manager_context, qtbot, monke
         xr.testing.assert_identical(graph.tool_report(uid), report)
 
 
+def _signed_script_input(manager, scan, path):
+    from erlab._code_trust import CodeTrustReason
+    from tests.interactive.imagetool.manager.helpers import legacy_script_provenance
+
+    source = manager.add_imagetool(
+        itool(scan + 1, manager=False, execute=False), show=False
+    )
+    index = manager.add_imagetool(
+        itool(scan, manager=False, execute=False),
+        show=False,
+        provenance_spec=legacy_script_provenance(
+            manager,
+            (source,),
+            operation_label="Subtract",
+            operation_code="derived = data_0 - 1",
+        ),
+    )
+    manager._workspace_controller.saving._save_workspace_document(path)
+    _reopen(manager, path)
+    assert manager._workspace_state.code_trust.reason == CodeTrustReason.SIGNATURE
+    return index
+
+
+@pytest.mark.parametrize("action", ["close", "reject"])
+def test_program_keeps_its_revision_when_an_output_closes_or_fails(
+    manager_context, monkeypatch, tmp_path, action
+):
+    from erlab._provenance._operations import ThinOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    with manager_context() as manager:
+        scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+        index = _signed_script_input(manager, scan, tmp_path / "program.itws")
+        node = manager._node_for_target(index)
+        uid = node.uid
+        operations = manager._operations
+        tools = ToolsNamespace(manager)
+        tools[0].replace(scan + 10)
+        assert operations.update(uid)
+        original = current_workspace_code_trust_manifest(manager)
+        key = operations.graph.current_revision(uid)
+        if action == "close":
+            tools.itool(tools[index] + 1, manager=True, execute=False)
+            manager.remove_imagetool(index + 1)
+        else:
+            with _reject_installation(operations.graph, monkeypatch):
+                operations.append_operations(
+                    uid,
+                    (ThinOperation(mode="global", factor=2),),
+                    input_role="displayed",
+                )
+        assert key in manager._provenance_revisions.revision_ids
+        assert operations.graph.current_revision(uid) == key
+        assert current_workspace_code_trust_manifest(manager) == original
+        tools[0].replace(scan + 20)
+        assert operations.update(uid)
+        xr.testing.assert_identical(node.current_public_data(), scan + 19)
+
+
+@pytest.mark.parametrize("action", ["replace", "filter", "refresh"])
+def test_first_use_of_signed_input_waits_for_publication(
+    manager_context, monkeypatch, tmp_path, action
+):
+    from erlab._provenance._operations import ThinOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    with manager_context() as manager:
+        scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+        index = _signed_script_input(manager, scan, tmp_path / "program.itws")
+        window = manager.get_imagetool(index)
+        uid = manager._node_for_target(index).uid
+        operations = manager._operations
+        if action == "refresh":
+            ToolsNamespace(manager)[0].replace(scan + 10)
+        manager._flush_idle_work(force=True)
+        trust = manager._workspace_state.code_trust
+        workspace = manager._workspace_controller
+        published = []
+        failures = []
+
+        def apply():
+            if action == "filter":
+                window.slicer_area.apply_filter_operation(
+                    BoxcarFilterOperation(size={"x": 3})
+                )
+            elif action == "refresh":
+                return operations.update(uid)
+            else:
+                operations.append_operations(
+                    uid,
+                    (ThinOperation(mode="global", factor=2),),
+                    input_role="displayed",
+                )
+            return True
+
+        def reject(*args, **kwargs):
+            raise ValueError("Rejected first calculation")
+
+        def record_publication():
+            graph = operations.graph
+            published.append(graph.current_revision(uid) if uid in graph else None)
+
+        monkeypatch.setattr(workspace, "_notify_code_trust_changed", record_publication)
+        with monkeypatch.context() as patch:
+            if action == "filter":
+                patch.setattr(window.slicer_area, "_stage_display_filter", reject)
+            else:
+                patch.setattr(operations, "_check_routines", reject)
+            if action == "refresh":
+                patch.setattr(operations, "_update_failed", failures.append)
+                assert not apply()
+                assert len(failures) == 1
+                assert isinstance(failures[0], ValueError)
+            else:
+                with pytest.raises(ValueError, match="Rejected first calculation"):
+                    apply()
+        assert uid not in operations.graph
+        assert not published
+        assert manager._workspace_state.code_trust == trust
+        assert apply()
+        assert published == [operations.graph.current_revision(uid)]
+        manifest = current_workspace_code_trust_manifest(manager)
+        assert len(manifest.entries) == 1
+        assert workspace.issue_code_execution_capability(manifest.entries) is not None
+
+
 @pytest.mark.parametrize("follow", [True, False], ids=["live", "fixed"])
 @pytest.mark.parametrize("stage", ["inputs", "node", "window", "connected", "review"])
 def test_failed_editor_binding_does_not_admit_a_window(
-    manager_context, qtbot, monkeypatch, stage, follow
+    manager_context, qtbot, monkeypatch, tmp_path, stage, follow
 ):
     from qtpy import QtWidgets
-
-    from erlab.interactive._code_trust import untrusted_document_trust
 
     with manager_context() as manager:
         tool, scan = _output_tool(DerivativeTool, None, None)
@@ -6109,17 +6239,14 @@ def test_failed_editor_binding_does_not_admit_a_window(
             (ScriptInput(name="data", data_role="displayed", follow_source=follow),),
             primary_input="data",
         )
-        index = manager.add_imagetool(
-            itool(scan, manager=False, execute=False), show=False
-        )
-        parent = manager._node_for_target(index)
+        index = _signed_script_input(manager, scan, tmp_path / "input.itws")
         graph = manager._operations.graph
+        workspace = manager._workspace_controller
+        parent = manager._node_for_target(index)
         entries = graph.entry_ids
         revisions = graph.revision_ids
         checkpoints = manager._provenance_revisions.revision_ids
         bindings = parent.snapshot_revision_bindings()
-        if stage == "review":
-            manager._workspace_state.code_trust = untrusted_document_trust()
         trust = manager._workspace_state.code_trust
         owner, method = {
             "inputs": (tool, "_bind_calculation_inputs"),
@@ -6140,8 +6267,14 @@ def test_failed_editor_binding_does_not_admit_a_window(
             if len(attempts) == 1:
                 raise ValueError("Rejected editor attachment")
 
+        notifications = []
         with monkeypatch.context() as patch:
             patch.setattr(owner, method, reject)
+            patch.setattr(
+                workspace,
+                "_notify_code_trust_changed",
+                lambda: notifications.append(manager._workspace_state.code_trust),
+            )
             # A log or error dialog can keep the traceback alive after rollback.
             with pytest.raises(ValueError, match="Rejected editor attachment") as error:
                 manager.add_childtool(tool, script_inputs={"data": index}, show=False)
@@ -6155,6 +6288,7 @@ def test_failed_editor_binding_does_not_admit_a_window(
         assert attempts
         assert all(attempt is None for attempt in attempts)
         assert tool._code_trust_capability_issuer is issuer
+        assert not notifications
         assert manager._workspace_state.code_trust == trust
         assert tool.findChildren(QtWidgets.QShortcut) == shortcuts
         xr.testing.assert_identical(tool.tool_data, original)

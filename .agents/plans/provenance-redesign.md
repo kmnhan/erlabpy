@@ -6219,6 +6219,13 @@ Reindex only changes the row. For released workspaces, Open verifies
 the saved locations before assigning approval to the loaded windows.
 Partial approval still lasts only for the session.
 
+A recorded program can enter the graph when the user first creates
+an editor, applies a filter, replaces the data or requests Refresh.
+During that command, replay checks the program at its original window.
+The Manager publishes the new approval only when the graph accepts
+the result. The graph can release a plain array after its last reader
+closes. An open calculation keeps its own revision and its inputs.
+
 #### Regression checks
 
 The first nine cases failed at `7bc295abc`. In a v3.30.1 console
@@ -6235,6 +6242,14 @@ in the reload plan and the output of Copy Full Code. They also cover
 an inline file input, a file referenced by revision, a nested script
 and a pinned input. A failed deferred read or a rejected editor
 attachment leaves the previous result and bindings intact.
+
+At `f6b9aad5c` the first use of a signed script notified other tools
+of an approval change even if the command later failed. Tests reject
+the first use and retry it. They also close a calculation's last
+output and reject a later replacement. Both actions used to remove
+the open calculation's revision. The checks now verify its next
+Refresh and the code inventory. With two identical scripts, only
+the approved script runs, in either order.
 
 I also repeated Reload ten times for each of six combinations of
 Replace and window closure, reopening twice in each case. Each run kept
