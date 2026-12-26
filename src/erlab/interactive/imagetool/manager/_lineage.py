@@ -1957,7 +1957,11 @@ class _LineageController:
             owner = self._manager._tool_graph.nodes.get(uid or "")
             if binding not in inputs:
                 if owner is None:
-                    return None
+                    return self._resolve_live_script_input_for_reload(
+                        item,
+                        target_node_uid=target_uid,
+                        prefer_recorded_revision=not program.reload,
+                    )
                 raise ValueError("A named input changed. Try the update again.")
             key, values = inputs[binding]
             # A followed window can close after its last change. The graph

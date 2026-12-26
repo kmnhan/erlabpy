@@ -983,7 +983,11 @@ class _ManagedOperations(QtCore.QObject):
     ) -> CheckpointStep | None:
         """Include legacy ImageTool calculations in the requesting graph update."""
         bindings: tuple[tuple[str | None, Binding], ...] = tuple(
-            (name, selected) for name, _, selected in program.inputs
+            (name, selected)
+            for name, _, selected in program.inputs
+            if not isinstance(selected, Follow)
+            or self.graph.has_source(selected.entry_id)
+            or selected.entry_id in self.manager._tool_graph.nodes
         )
         if program.entry_id is None:
             node = None
@@ -2401,6 +2405,17 @@ class _ManagedOperations(QtCore.QObject):
     def reload_paths(self, uid: str) -> Iterator[str]:
         """Find files that Reload reads, including through older named inputs."""
         graph = self.graph
+
+        def skip_recorded(item: ScriptInput) -> bool:
+            # A fixed input keeps its saved value. A live one uses the graph.
+            return not item.follow_source or (
+                item.node_uid is not None
+                and (
+                    graph.has_source(item.node_uid)
+                    or item.node_uid in self.manager._tool_graph.nodes
+                )
+            )
+
         pending = [uid]
         visited = set()
         while pending:
@@ -2408,16 +2423,27 @@ class _ManagedOperations(QtCore.QObject):
             if target in visited:
                 continue
             visited.add(target)
-            if not graph.owns_inputs(target):
+            if not graph.has_recipe(target):
                 node = self.manager._tool_graph.nodes.get(target)
-                spec = None if node is None else node.provenance_spec
-                if spec is not None and spec.file_load_source is not None:
-                    yield spec.file_load_source.path
+                if (
+                    node is not None
+                    and node.is_imagetool
+                    and not node.has_source_binding
+                ):
+                    yield from self.revisions.file_paths(
+                        node.persistence_provenance_spec, skip_producer=skip_recorded
+                    )
+            if not graph.owns_inputs(target):
                 pending.extend(graph.live_sources(target))
                 continue
             plan = graph.plan_update(target, command="reload")
             for load in plan.file_loads:
                 yield load.source.path
+            for earlier in plan.earlier_steps:
+                if not graph.has_producer(earlier.revision_id):
+                    yield from self.revisions.file_paths(
+                        earlier.revision_id, skip_producer=skip_recorded
+                    )
             pending.extend(key for key in plan.entries if not graph.has_recipe(key))
             pending.extend(key for key, _ in plan.current_inputs)
 

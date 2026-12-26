@@ -868,12 +868,18 @@ class _ProvenanceRevisionStore:
         source: str | ToolProvenanceSpec | Iterable[ScriptInput] | None,
         *,
         primary_only: bool = False,
+        skip_producer: Callable[[ScriptInput], bool] | None = None,
     ) -> Iterator[str]:
-        for step in self.history(source, primary_only=primary_only):
+        for _, step in self.walk_history(
+            source, primary_only=primary_only, skip_producer=skip_producer
+        ):
             if isinstance(step, FileLoad):
                 yield step.source.path
-            elif isinstance(step, FileLoadSource):
-                yield step.path
+            elif (
+                isinstance(step, ToolProvenanceSpec)
+                and step.file_load_source is not None
+            ):
+                yield step.file_load_source.path
 
     def set_input_labels(self, key: str, labels: _InputLabels, *, owner: str) -> None:
         """Name the external operands of a calculation imported from a release."""

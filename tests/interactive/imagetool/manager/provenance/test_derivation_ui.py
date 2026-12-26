@@ -2163,6 +2163,15 @@ def test_history_actions_use_captured_inputs_after_source_changes(
         assert node.provenance_spec.replay_inputs[0].revision_id == binding.revision_id
         if source_change == "close":
             assert manager._lineage_controller._node_reload_unavailable_reason(node)
+            (data + 50).to_netcdf(source_file, engine="h5netcdf")
+            assert (
+                manager._lineage_controller._node_reload_unavailable_reason(node)
+                is None
+            )
+            manager._operations.graph.reload(node.uid)
+            xr.testing.assert_identical(
+                node.current_source_data(), (data + 50).assign_attrs(expected.attrs)
+            )
 
 
 def test_history_replay_plan_resolves_nested_captured_inputs(
