@@ -6077,11 +6077,19 @@ Ruff, mypy, the partition check and
 #### Display saves and Refresh
 
 I compared `e2632b8a3` with `40fc5e361` on macOS and Python 3.14.
-I changed the visibility of one ImageTool and timed the Save request
-through completion. The builds alternated in blocks of four saves.
-I reversed the order in the second run. The table gives the median
-and 95th percentile in milliseconds. The first four cases used
-64 ImageTools in synthetic workspaces saved by `main` (`1c6baf62e`).
+The first four cases used 64 ImageTools saved by `main` (`1c6baf62e`).
+Each window showed the mean of 1, 6 or 24 separate 2 × 3 arrays. Each
+array had its own recorded file input. This kept the window count and
+displayed shape constant as the files grew from 1.01 to 3.25 and
+10.99 MB. The editor case used 16 DerivativeTool windows and 16
+DenoiseTool windows with a fit expression in each input selection.
+
+I toggled the first ImageTool, processed Qt events and waited for the
+Manager to mark the workspace as modified. I timed the call to
+`save(native=True)` through its completion callback. I measured the
+first save separately and excluded two warmup saves. The builds
+alternated in blocks of four saves. I reversed the order in the second
+run. The table gives the median and 95th percentile in milliseconds.
 
 | Workspace | Saves per build | Before | Section 73 |
 | --- | ---: | ---: | ---: |
@@ -6108,7 +6116,9 @@ the metadata changes reproduced both original manifests. All 17 code
 entries stayed paused. The timings exclude this conversion. Neither
 build reads this development layout directly.
 
-Sparse Refresh visited five inputs and ran four calculations. With 1,000
+The [Refresh benchmark](../../scripts/benchmarks/provenance/graph.py)
+changes one source shared by two branches and updates their combined
+result. It visited five inputs and ran four calculations. With 1,000
 entries the median went from 0.505 to 0.513 ms. With 10,000 entries it
 was 0.506 ms on both builds. Each value is the median of six runs.
 
@@ -6119,10 +6129,12 @@ inputs. Import now checks the recorded revision IDs before it rewrites a
 calculation. With 1,536 inputs this reduced the calls to
 `parse_tool_provenance_spec` from 42,181 to 30,013.
 
-I replaced one result in each signed workspace and saved the file.
-I then opened or imported it into an empty Manager. I reversed both
-the order of the workspace sizes and the launch order of the two
-processes. The table gives the median of 16 runs per case, in seconds.
+I ran `tools[0].replace(tools[0].thin(y=2))` in each signed workspace
+and saved the file. I then opened or imported it into an empty Manager.
+I stopped the timer after processing pending work and Qt events.
+I reversed both the order of the workspace sizes and the launch order of
+the two processes. The table gives the median of 16 runs per case, in
+seconds.
 
 | Inputs | Open before | Open after | Import before | Import after |
 | ---: | ---: | ---: | ---: | ---: |
