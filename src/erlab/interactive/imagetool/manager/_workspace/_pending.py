@@ -1163,9 +1163,7 @@ class _PendingWorkspacePayloads:
             with self._controller._workspace_load_context():
                 entry_locator = functools.partial(
                     self._controller._locate_tool_code_trust_entries,
-                    location_getter=lambda: (
-                        self._controller.saving._workspace_node_path_for_node(node)
-                    ),
+                    uid=node.uid,
                 )
                 graph = self._manager._operations.graph
                 routine_source = self._manager._extensions.execution.routine_source

@@ -6149,6 +6149,48 @@ of 16 pairs with garbage collection times recorded, the medians were
 0.815 s before and 0.803 s after. The extra work occurs on Import.
 A visibility save does not reassign owners.
 
+### 74. Restoring calculations and approving their code
+
+At `7bc295abc`, Replace preserves a recorded calculation while its windows
+remain open. Closing the inputs, deleting the last operation or reverting to
+the calculation can still change its next inputs. Restoring the calculation
+can also lose approval. Reindex can give that approval to an imported copy.
+
+Keep the two guarantees in section 73 through the entire calculation history.
+An earlier step retains its applied values, its next bindings and its code
+owner. The graph decides when to use each input. The Manager supplies stored
+values, runs approved Python and presents the result.
+
+1. **Reproduce the failures first.** Use the released console workspace
+   with dialog, batch, paste and console Replace. Change the scan, Delete
+   or Revert, save, reopen and refresh twice. Check the intermediate
+   history, approval and values. Reload a sum of a scan and a calculation
+   of that same scan after closing both inputs. Move an unreviewed copy
+   into a reviewed row and Reindex. Count inventory scans during a data
+   update in a signed workspace.
+2. **Use the recorded calculation.** Resolve closed file branches through
+   the graph, including named Python inputs. Retain explicit pins and
+   independent checkpoints. Restore a recorded calculation through the
+   same graph decision for Delete and Revert. Derive staleness from the
+   applied and current inputs. Remove decisions based on the display of
+   history. Keep failed and cancelled updates reversible.
+3. **Keep approval with the code owner.** Use stable identities for
+   review, execution, import and persistence. Reordering windows cannot
+   transfer a grant. Showing or retaining a recorded program cannot add
+   a second approval requirement. Check changed code, independent imports,
+   partial approval and withdrawal.
+4. **Limit work on data changes.** Update only the affected inputs and
+   results when executable content and ownership stay unchanged. Keep
+   the section 60 display save path. Check source replacement, watched
+   updates and Manager Refresh separately with 64, 384 and 1,536 unrelated
+   inputs. Compare with this section's starting commit and main.
+5. **Try to break the result before handoff.** Test mixed native and
+   recorded branches, opposite close orders, repeated updates, duplicates,
+   hidden windows, failed publication and Save and reopen. Check actual
+   execution as well as the inventory. Run the affected suites under
+   both Qt bindings. Review the diff against the guarantees, record the
+   evidence and report any remaining limits.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

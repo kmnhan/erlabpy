@@ -33,6 +33,11 @@ from erlab.interactive._code_trust import (
     issue_complete_execution_capability,
     relocate_manifest_entries,
 )
+from erlab.interactive._code_trust._api import _document_trust
+from erlab.interactive._code_trust._application import (
+    load_document_trust,
+    load_imported_document_trust,
+)
 from erlab.interactive._code_trust._payloads import store_code_payload_entries
 from erlab.interactive._saved_tools import resolve_saved_tool_class
 
@@ -40,7 +45,7 @@ if typing.TYPE_CHECKING:
     import os
     from collections.abc import Callable, Iterable, Iterator
 
-    from erlab._code_trust import CodeTrustEntry
+    from erlab._code_trust import CodeTrustEntry, CodeTrustManifest
     from erlab._provenance._model import ScriptInput
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -169,6 +174,7 @@ class _CodeInventory:
     def __init__(self, previous: ProvenanceInspections | None = None) -> None:
         self._previous = previous
         self._current: ProvenanceInspections = {}
+        self.programs: list[tuple[str, _Program | ToolProvenanceOperation]] = []
 
     def _remember(
         self, location: str, inspection: _InspectedProgram
@@ -231,6 +237,8 @@ def _node_code_trust_entries(
     attrs: Mapping[str, typing.Any],
     tool_manifest,
     *,
+    document: GraphDocument | None,
+    uid: str | None,
     provenance_specs=(),
     source_specs=(),
     saved_provenance_attrs=_PROVENANCE_ATTRS,
@@ -245,12 +253,18 @@ def _node_code_trust_entries(
         for attr in saved_provenance_attrs
         if isinstance(value := attrs.get(attr), str)
     )
+    specs = [*provenance_specs, *map(_decoded_json_mapping, saved_programs)]
+    if document is not None and uid is not None and uid in document.entries:
+        revision = document.revisions[document.entries[uid].source]
+        if revision.calculation is None:
+            # A program can be both displayed and retained by a subsequent step.
+            # Inspect both representations under the same owner.
+            inventory.programs.extend(
+                (_revision_location(revision.producer_id), spec) for spec in specs
+            )
+            specs = []
     located_specs = [
-        *((f"{path}/provenance", spec) for spec in provenance_specs),
-        *(
-            (f"{path}/provenance", _decoded_json_mapping(value))
-            for value in saved_programs
-        ),
+        *((f"{path}/provenance", spec) for spec in specs),
         *source_specs,
     ]
     located_specs.extend(
@@ -272,8 +286,31 @@ def _node_code_trust_entries(
     return entries
 
 
+def node_location(uid: str) -> str:
+    return f"nodes/{uid}"
+
+
 def _revision_location(revision_id: str) -> str:
     return f"revisions/{revision_id}/provenance"
+
+
+def displayed_program(manager: ImageToolManager, uid: str) -> str | None:
+    """Get the owner of a recorded program while its result is displayed."""
+    graph = manager._operations.graph
+    if uid in graph:
+        source = graph.source_revision(uid)
+        if not graph.has_producer(source):
+            return graph.producer_id(source)
+    return None
+
+
+def provenance_location(manager: ImageToolManager, uid: str) -> str:
+    program = displayed_program(manager, uid)
+    return (
+        _revision_location(program)
+        if program is not None
+        else f"{node_location(uid)}/provenance"
+    )
 
 
 def locate_replay_code_entries(
@@ -328,7 +365,8 @@ def _history_code_trust_entries(
 ) -> Iterator[CodeTrustEntry]:
     """Keep the same signed owners and order on save, review and reopen."""
     owned: list[tuple[str, _Program | ToolProvenanceOperation]] = [
-        (code_location(owner), operation) for owner, operation in calculations
+        *inventory.programs,
+        *((code_location(owner), operation) for owner, operation in calculations),
     ]
     for revision_id, spec in revisions:
         if spec is None:
@@ -385,9 +423,11 @@ def workspace_code_trust_manifest(
         )
         entries += _node_code_trust_entries(
             inventory,
-            path,
+            node_location(uid) if uid is not None else path,
             attrs,
             tool_manifest,
+            document=document,
+            uid=uid,
             saved_provenance_attrs=(
                 _PROVENANCE_ATTRS
                 if is_imagetool
@@ -405,6 +445,46 @@ def workspace_code_trust_manifest(
     return inventory.manifest(entries)
 
 
+def load_workspace_code_trust(
+    workspace: Mapping[str, typing.Any],
+    selected: CodeTrustManifest,
+    complete: CodeTrustManifest | None,
+) -> _DocumentTrust:
+    """Verify the saved addresses before using stable window IDs in memory."""
+    if int(workspace.get("schema_version", 1)) >= 8:
+        return (
+            load_document_trust(selected)
+            if complete is None
+            else load_imported_document_trust(complete, selected)
+        )
+
+    # The released format signed storage paths. Substitute only the prefix
+    # of each window in that file. Keep entry order, context and code intact.
+    paths = {
+        node["uid"]: node["path"]
+        for node in workspace_format._iter_workspace_manifest_node_entries(workspace)
+        if "uid" in node and "path" in node
+    }
+
+    def saved(manifest: CodeTrustManifest) -> CodeTrustManifest:
+        entries = []
+        for entry in manifest.entries:
+            match entry.location.split("/", 2):
+                case ["nodes", uid, suffix] if uid in paths:
+                    entry = dataclasses.replace(
+                        entry, location=f"{paths[uid]}/{suffix}"
+                    )
+            entries.append(entry)
+        return dataclasses.replace(manifest, entries=tuple(entries))
+
+    trust = (
+        load_document_trust(saved(selected))
+        if complete is None
+        else load_imported_document_trust(saved(complete), saved(selected))
+    )
+    return _document_trust(trust.reason, selected)
+
+
 def current_workspace_code_trust_manifest(
     manager: ImageToolManager,
 ):
@@ -413,9 +493,10 @@ def current_workspace_code_trust_manifest(
     entries = []
     saving = manager._workspace_controller.saving
     graph = manager._operations.graph
+    document = GraphDocument.capture(graph)
     for uid in saving._workspace_node_uids():
         node = manager._tool_graph.nodes[uid]
-        path = saving._workspace_node_path(uid)
+        path = node_location(uid)
         tool = node.tool_window
         # A proposed entry can already have graph inputs while the editor
         # still belongs to its standalone document.
@@ -441,6 +522,8 @@ def current_workspace_code_trust_manifest(
             path,
             attrs,
             tool_manifest,
+            document=document,
+            uid=uid,
             provenance_specs=(
                 (node.persistence_provenance_spec,) if node.is_imagetool else ()
             ),
@@ -456,7 +539,6 @@ def current_workspace_code_trust_manifest(
                 else ()
             ),
         )
-    document = GraphDocument.capture(graph)
     # A closed script can still feed a graph result without a displayed description.
     records = workspace_revisions.workspace_records(manager, document.revisions)
     entries.extend(
@@ -477,7 +559,7 @@ def owned_provenance_code_trust_entries(
     manager: ImageToolManager,
     *,
     previous_revision_ids: frozenset[str],
-    node_paths: Mapping[str, str],
+    previous_programs: Mapping[str, str],
     previous_entries: Iterable[CodeTrustEntry],
     execution_entries: Iterable[CodeTrustEntry],
     edited_entries: Iterable[CodeTrustEntry],
@@ -485,35 +567,21 @@ def owned_provenance_code_trust_entries(
     manifest_entries: Iterable[CodeTrustEntry],
     source_owners: Mapping[str, Iterable[str]],
 ) -> tuple[CodeTrustEntry, ...]:
-    current_paths = {
-        uid: manager._workspace_controller.saving._workspace_node_path(uid)
-        for uid in manager._tool_graph.nodes
-    }
-
-    def owner(location: str, paths: Mapping[str, str]) -> str | None:
-        candidates = [
-            (len(path), uid)
-            for uid, path in paths.items()
-            if location.startswith(f"{path}/")
-        ]
-        return max(candidates)[1] if candidates else None
-
     authored: dict[str, set[bytes]] = {}
     for entry in edited_entries:
-        uid = owner(entry.location, current_paths)
-        if uid is not None:
-            authored.setdefault(uid, set()).add(entry.execution_identity())
+        match entry.location.split("/", 2):
+            case ["nodes", uid, _]:
+                authored.setdefault(uid, set()).add(entry.execution_identity())
     approved: dict[str, set[bytes]] = {}
     approved_programs: dict[str, set[bytes]] = {}
     for entry in (*previous_entries, *execution_entries):
         match entry.location.split("/", 3):
             case ["revisions", program_id, "provenance", _]:
                 owners, key = approved_programs, program_id
-            case _:
-                uid = owner(entry.location, node_paths)
-                if uid is None:
-                    continue
+            case ["nodes", uid, *_]:
                 owners, key = approved, uid
+            case _:
+                continue
         if (
             previous_trust.reason == CodeTrustReason.SIGNATURE
             and entry.document_identity() not in previous_trust.document_identities
@@ -534,6 +602,10 @@ def owned_provenance_code_trust_entries(
             if current not in seen:
                 seen.add(current)
                 identities.update(approved.get(current, ()))
+                # Carry the visible calculation's unchanged steps into a new
+                # revision. An older program in the same window has no such grant.
+                if (program := previous_programs.get(current)) is not None:
+                    identities.update(approved_programs.get(program, ()))
                 pending.extend(source_owners.get(current, ()))
         return identities
 
@@ -553,9 +625,9 @@ def owned_provenance_code_trust_entries(
                 elif program_id not in previous_revision_ids:
                     new_revisions.setdefault(program_id, []).append(entry)
                 continue
-        uid = owner(entry.location, current_paths)
-        if uid is not None and entry.execution_identity() in allowed_identities(uid):
-            entries.append(entry)
+            case ["nodes", uid, *_]:
+                if entry.execution_identity() in allowed_identities(uid):
+                    entries.append(entry)
     for revision_id, revision_entries in new_revisions.items():
         record = manager._provenance_revisions.get(revision_id)
         if (

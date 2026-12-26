@@ -542,7 +542,8 @@ def _add_script_windows(manager, monkeypatch, path):
         manager._workspace_controller, "_workspace_save_dialog", lambda **_: str(path)
     )
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
-    for i in (1, 2):
+    # Two standalone windows can change order independently of the graph program.
+    for i in (1, 2, 3):
         manager.add_imagetool(
             ImageTool(data + i, _in_manager=True),
             provenance_spec=_script_source(f"derived = data + {i}"),
@@ -577,7 +578,8 @@ def test_display_save_does_not_grant_approval(
         first = manager._node_for_target(0)
         if partial:
             entries = provenance_code_trust_entries(
-                first.provenance_spec, location_prefix="0/provenance"
+                first.provenance_spec,
+                location_prefix=workspace_trust.provenance_location(manager, first.uid),
             )
             with controller.local_code_edit(entries, edited_entries=entries):
                 pass
@@ -624,9 +626,9 @@ def test_display_save_checks_actual_code_owners(
             assert controller.save(on_finished=results.append)
             assert controller._background_save_worker is not None
         if change == "order":
-            manager._tool_graph.move_root_rows([(1, 0)])
+            manager._tool_graph.move_root_rows([(2, 1)])
         else:
-            target = manager._node_for_target(2)
+            target = manager._node_for_target(3)
             manager._operations.graph.set_recipe(
                 target.uid, Recipe.bind(_model_fit_operation(), Follow(first.uid))
             )
@@ -806,7 +808,7 @@ def test_workspace_review_follows_saved_node_order(tmp_path, manager_context):
             )
         manager._tool_graph.move_root_rows([(1, 0)])
         live = current_workspace_code_trust_manifest(manager)
-        assert live.entries[0].location.startswith("1/provenance/")
+        assert live.entries[0].code == "derived = data + 2"
         manager._workspace_controller.saving._save_workspace_document(path)
         assert workspace_code_trust_manifest(_current_workspace_manifest(path)) == live
 
@@ -864,6 +866,159 @@ def test_mixed_workspace_approval_follows_saved_script_locations(
             live.entries
         )
         assert (capability is not None) is script_first
+
+
+@pytest.mark.parametrize("selected_paths", [None, {"1"}])
+def test_released_signature_follows_the_saved_window(
+    manager_context, unsigned_console_workspace, selected_paths
+):
+    path = unsigned_console_workspace
+    manifest = _current_workspace_manifest(path)
+    with manager_context() as manager:
+        assert _load_workspace(manager, path)
+        node = manager._node_for_target(1)
+        # Released versions signed the row number, even for an embedded script.
+        old = create_manifest(
+            workspace_trust.WORKSPACE_CODE_TRUST_DOMAIN,
+            workspace_trust.WORKSPACE_CODE_TRUST_POLICY_VERSION,
+            provenance_code_trust_entries(
+                node.provenance_spec, location_prefix="1/provenance"
+            ),
+        )
+        assert save_document_trust(new_document_trust(), old)[1]
+        trust = _loaded_workspace_trust(
+            manager, path, manifest, selected_paths=selected_paths
+        )
+        assert _trust_uses_saved_signature(trust)
+        assert trust.manifest == current_workspace_code_trust_manifest(manager)
+        assert trust.manifest.entries[0].location.startswith(f"nodes/{node.uid}/")
+        changed = next(entry for entry in manifest["nodes"] if entry["uid"] == node.uid)
+        changed["payload_attrs"] = workspace_format._workspace_manifest_attrs(
+            {"itool_provenance_spec": _script_source().model_dump_json()}
+        )
+        assert not document_trust_is_trusted(
+            _loaded_workspace_trust(
+                manager, path, manifest, selected_paths=selected_paths
+            )
+        )
+
+
+def test_reindex_does_not_grant_approval_to_an_imported_copy(
+    manager_context, unsigned_console_workspace, tmp_path, monkeypatch
+):
+    from qtpy import QtCore
+
+    from erlab.interactive.imagetool.manager._workspace import _controller
+
+    combined = tmp_path / "combined.itws"
+    with manager_context() as manager:
+        controller = manager._workspace_controller
+        assert _load_workspace(manager, unsigned_console_workspace)
+        monkeypatch.setattr(
+            _controller, "confirm_code_trust", lambda *args, **kwargs: True
+        )
+        controller.review_and_approve_workspace_code_trust()
+        monkeypatch.setattr(
+            _controller, "confirm_code_trust", lambda *args, **kwargs: False
+        )
+        assert _load_workspace(manager, unsigned_console_workspace, replace=False)
+        original = manager._node_for_target(1)
+        imported = manager._node_for_target(3)
+
+        def approved():
+            entries = current_workspace_code_trust_manifest(manager).entries
+            assert len(entries) == 2
+            return [
+                e
+                for e in entries
+                if controller.issue_code_execution_capability((e,)) is not None
+            ]
+
+        (reviewed,) = approved()
+        model = manager.tree_view.model()
+        assert model.dropMimeData(
+            model.mimeData([model.index(3, 0)]),
+            QtCore.Qt.DropAction.MoveAction,
+            1,
+            0,
+            QtCore.QModelIndex(),
+        )
+        manager.reindex_action.trigger()
+        assert (original.index, imported.index) == (2, 1)
+        assert approved() == [reviewed]
+        for index, result, allowed in ((0, original, True), (3, imported, False)):
+            source = manager.get_imagetool(index).slicer_area
+            changed = source.displayed_data * 3
+            source.replace_source_data(changed)
+            manager._flush_idle_work(force=True)
+            assert (
+                manager._lineage_controller._refresh_source_chain_to_uid(result.uid)
+                == allowed
+            )
+            if allowed:
+                xr.testing.assert_identical(result.current_public_data(), changed * 2)
+        controller.saving._save_workspace_document(combined)
+        assert _load_workspace(manager, combined)
+        assert not approved()
+
+
+@pytest.mark.parametrize("watched", [False, True])
+def test_data_updates_skip_unrelated_workspace_code(
+    manager_context, tmp_path, monkeypatch, watched
+):
+    from erlab.interactive.derivative import DerivativeTool
+
+    path = tmp_path / "signed.itws"
+    scan = xr.DataArray(
+        np.arange(24.0).reshape(4, 6) ** 2,
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(ImageTool(scan, _in_manager=True), show=False)
+        tool = DerivativeTool(scan)
+        tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        manager.add_imagetool(
+            ImageTool(scan + 1, _in_manager=True),
+            provenance_spec=_script_source(),
+            replay_source_data=scan,
+            show=False,
+        )
+        manager._workspace_controller.saving._save_workspace_document(path)
+        assert _load_workspace(manager, path)
+        manager.get_childtool(uid)
+        area = manager.get_imagetool(0).slicer_area
+        if watched:
+            manager._node_for_target(0).set_watched_binding("scan", "watch:scan")
+        manager._flush_idle_work(force=True)
+        trust = manager._workspace_state.code_trust
+        assert _trust_uses_saved_signature(trust)
+        before = current_workspace_code_trust_manifest(manager)
+        scans = []
+
+        def inspect(document):
+            scans.append(True)
+            return current_workspace_code_trust_manifest(document)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                workspace_trust, "current_workspace_code_trust_manifest", inspect
+            )
+            for factor in (2, 3):
+                changed = scan * factor
+                if watched:
+                    manager._data_watched_update("scan", "watch:scan", changed)
+                else:
+                    area.replace_source_data(changed)
+                manager._flush_idle_work(force=True)
+                assert manager._operations.update(uid)
+                xr.testing.assert_identical(
+                    manager.get_childtool(uid).tool_data, changed
+                )
+        assert not scans
+        assert manager._workspace_state.code_trust == trust
+        assert current_workspace_code_trust_manifest(manager) == before
 
 
 def test_replay_review_follows_a_closed_script_through_native_steps(manager_context):
@@ -3487,7 +3642,9 @@ def test_current_workspace_manifest_includes_distinct_pending_itool_provenance(
 
         current = current_workspace_code_trust_manifest(manager)
 
-    loaded = workspace_code_trust_manifest(_workspace_manifest_from_attrs(attrs))
+    manifest = _workspace_manifest_from_attrs(attrs)
+    manifest["nodes"][0]["uid"] = node.uid
+    loaded = workspace_code_trust_manifest(manifest)
     assert current.entries == loaded.entries
     assert [entry.code for entry in current.entries] == ["derived = data + 1"]
 
@@ -3697,7 +3854,7 @@ def test_workspace_host_preserves_identical_saved_signature(
     manifest = create_manifest(
         workspace_trust.WORKSPACE_CODE_TRUST_DOMAIN,
         workspace_trust.WORKSPACE_CODE_TRUST_POLICY_VERSION,
-        (create_entry("test.code", "tools/0/code", "run_code()"),),
+        (create_entry("test.code", "nodes/n0/code", "run_code()"),),
     )
     reset_saved_code_trust(domain=workspace_trust.WORKSPACE_CODE_TRUST_DOMAIN)
     try:
@@ -3713,7 +3870,7 @@ def test_workspace_host_preserves_identical_saved_signature(
             tool.set_document_trust(signed, notify=False)
 
             attach = manager._workspace_controller._prepare_tool_code_trust(
-                tool, location_getter=lambda: "tools/0"
+                tool, uid="n0"
             )
             attach()
 
@@ -4280,7 +4437,8 @@ def test_owned_capture_keeps_partial_approval_at_its_source(
         )
         approved = manager._node_for_target(0)
         entries = provenance_code_trust_entries(
-            approved.provenance_spec, location_prefix="0/provenance"
+            approved.provenance_spec,
+            location_prefix=f"nodes/{approved.uid}/provenance",
         )
         with controller.local_code_edit(entries, edited_entries=entries):
             pass

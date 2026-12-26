@@ -152,6 +152,74 @@ def test_replace_console_result_keeps_live_input(
             assert current_workspace_code_trust_manifest(manager) == reviewed
 
 
+@pytest.mark.parametrize(
+    ("action", "restore"),
+    [
+        ("dialog", "delete"),
+        ("batch", "revert"),
+        ("paste", "delete"),
+        ("console", "revert"),
+    ],
+)
+def test_restore_console_calculation_keeps_inputs_and_approval(
+    qtbot, manager_context, unsigned_console_workspace, monkeypatch, action, restore
+):
+    from erlab._code_trust import CodeTrustReason
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace import _controller
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    path = unsigned_console_workspace
+    with manager_context() as manager:
+        _open(manager, path)
+        monkeypatch.setattr(
+            _controller, "confirm_code_trust", lambda *args, **kwargs: True
+        )
+        manager._workspace_controller.review_and_approve_workspace_code_trust()
+        tools = ToolsNamespace(manager)
+        scan = tools[0].data
+        _thin_console_result(qtbot, manager, tools, action)
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        _open(manager, path)
+        reviewed = current_workspace_code_trust_manifest(manager)
+        assert len(reviewed.entries) == 1
+        source = manager._node_for_target(0)
+        source.slicer_area.replace_source_data(scan * 3)
+        manager._flush_idle_work(force=True)
+        result = manager._node_for_target(1)
+        manager._set_metadata_node(result)
+        editor = manager._provenance_edit_controller
+        program, thin = result.derivation_display_rows[-2:]
+        if restore == "delete":
+            assert editor.can_delete_row(thin)[0]
+            editor.delete_row(thin)
+        else:
+            monkeypatch.setattr(editor, "_confirm_revert", lambda: True)
+            assert editor.can_revert_row(program)[0]
+            editor.revert_row(program)
+        manager._flush_idle_work(force=True)
+        uid = result.uid
+        xr.testing.assert_identical(result.current_public_data(), scan * 2)
+        assert manager._operations.graph.followed_entries(uid) == {source.uid}
+        assert manager.dependency_status_for_uid(uid) == "changed"
+        assert current_workspace_code_trust_manifest(manager) == reviewed
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        graph = _open(manager, path)
+        assert manager._workspace_state.code_trust.reason == CodeTrustReason.SIGNATURE
+        for scale in (3, 5):
+            if scale == 5:
+                manager.get_imagetool(0).slicer_area.replace_source_data(scan * scale)
+                manager._flush_idle_work(force=True)
+            assert graph.followed_entries(uid) == {source.uid}
+            assert manager.dependency_status_for_uid(uid) == "changed"
+            assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+            xr.testing.assert_identical(tools[1].data, scan * scale * 2)
+            assert manager.dependency_status_for_uid(uid) == "current"
+            assert current_workspace_code_trust_manifest(manager) == reviewed
+
+
 @pytest.mark.parametrize("hidden", [False, True])
 def test_upgrade_released_filter_once(manager_context, tmp_path, hidden):
     path = tmp_path / "filtered.itws"

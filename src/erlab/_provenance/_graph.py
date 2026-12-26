@@ -3538,9 +3538,11 @@ class ProvenanceGraph:
             if key in steps:
                 yield steps[key]
 
-    def _primary_file_history(self, entry_id: str) -> _RetainedCalculation | None:
-        """Find the file load on this entry's owned primary history chain."""
-        entry = self._entries[entry_id]
+    def primary_history_input(self, entry_id: str) -> _RetainedCalculation | None:
+        """Find the recorded program or file that starts this entry's own steps."""
+        entry = self._entries.get(entry_id)
+        if entry is None:
+            return None
         revision_id = entry.source_revision_id
         recipe = entry.recipe
         while isinstance(recipe, Recipe):
@@ -3552,8 +3554,10 @@ class ProvenanceGraph:
                 return None
             revision_id = applied.inputs[0][1]
             recipe = self._earlier_recipe(primary)
-        if isinstance(recipe, FileLoad) and isinstance(
-            self._revisions[revision_id].record.producer, FileLoad
+        stored = self._revisions[revision_id]
+        if stored.links is not None or (
+            isinstance(recipe, FileLoad)
+            and isinstance(stored.record.producer, FileLoad)
         ):
             return _RetainedCalculation(revision_id, recipe)
         return None
@@ -3872,9 +3876,9 @@ class ProvenanceGraph:
         if change.action in {"reorder", "amend"}:
             return self._unary_edits(change)
         if change.action == "revert":
-            file = self._primary_file_history(change.entry_id)
-            if file is not None and file.revision_id == change.revision_id:
-                return file
+            start = self.primary_history_input(change.entry_id)
+            if start is not None and start.revision_id == change.revision_id:
+                return start
         edits: dict[EarlierStep, _EditedCalculation] = {}
         removed: dict[EarlierStep, tuple[_OwnedApplication, Binding]] = {}
         source = EarlierStep(self.source_revision(change.entry_id))
@@ -4087,11 +4091,10 @@ class ProvenanceGraph:
         result.entries[uid] = _EntryResult(raw, raw)
         result.retained_recipes[uid] = target.recipe
         producer = stored.record.producer
-        stale = (
-            isinstance(target.recipe, Recipe)
-            and isinstance(producer, Application)
-            and self._pending_application_changed(target.recipe, producer)
-        )
+        if isinstance(target.recipe, Recipe) and isinstance(producer, Application):
+            stale = self._pending_application_changed(target.recipe, producer)
+        else:
+            stale = self._program_inputs_changed(stored)
         return plan, result, stale
 
     def _restore_history_display(
@@ -5945,15 +5948,23 @@ class ProvenanceGraph:
                 uid for uid in historical if not update.entries[uid].preview_unavailable
             )
             for uid, recipe in recipes.items():
-                if recipe is not None and (
-                    any(
-                        parent in recipes
-                        or parent in update.stale
-                        or (parent in self._stale and parent not in update.fresh)
-                        for parent in sources[uid]
+                entry = update.entries[uid]
+                parents = (
+                    sources[uid]
+                    if recipe is not None
+                    else self._program_sources(
+                        result.revisions[entry.source_revision_id]
                     )
-                    or self._earlier_input_changed(
-                        update.entries[uid].recipe or recipe, result.revisions
+                )
+                if any(
+                    parent in recipes
+                    or parent in update.stale
+                    or (parent in self._stale and parent not in update.fresh)
+                    for parent in parents
+                ) or (
+                    recipe is not None
+                    and self._earlier_input_changed(
+                        entry.recipe or recipe, result.revisions
                     )
                 ):
                     update.stale.add(uid)
@@ -6016,34 +6027,44 @@ class ProvenanceGraph:
 
     def _closed_file_branch(
         self, binding: Follow, known: Collection[str] = ()
-    ) -> dict[str, Application | FileLoad] | None:
+    ) -> dict[str, tuple[str, ...]] | None:
         """Find the recorded steps of a branch that leads only to closed files."""
         if binding.entry_id not in self._closed:
             return None
-        branch: dict[str, Application | FileLoad] = {}
+        branch: dict[str, tuple[str, ...]] = {}
         pending = [self._bound_revision(binding)]
         while pending:
             key = pending.pop()
             if key in branch or key in known:
                 continue
-            stored = self._revisions[key]
+            stored = self._revisions.get(key)
+            if stored is None:
+                return None
             producer = stored.record.producer
             if isinstance(producer, FileLoad):
-                branch[key] = producer
+                branch[key] = ()
                 continue
             recipe = stored.recipe
-            if not isinstance(producer, Application) or not isinstance(recipe, Recipe):
+            if isinstance(producer, Application) and isinstance(recipe, Recipe):
+                bindings = tuple(source for _, source in recipe._captured.inputs)
+                parents = tuple(node for _, node in producer.inputs)
+            elif stored.links:
+                bindings = tuple(source for _, source, _ in stored.links)
+                parents = tuple(node for _, _, node in stored.links if node is not None)
+                if len(parents) != len(bindings):
+                    return None
+            else:
                 return None
             if any(
                 isinstance(source, Pin)
                 or (isinstance(source, Follow) and source.entry_id in self._entries)
-                for _, source in recipe._captured.inputs
+                for source in bindings
             ):
                 return None
             # Closing the last follower can release the window IDs of its inputs.
-            # The recorded application still owns the exact steps that it used.
-            branch[key] = producer
-            pending.extend(node for _, node in producer.inputs)
+            # Both kinds of calculation retain the revisions they actually used.
+            branch[key] = parents
+            pending.extend(parents)
         return branch
 
     def can_reload_closed(self, binding: Follow) -> bool:
@@ -6059,16 +6080,13 @@ class ProvenanceGraph:
 
         # A duplicate can own the same revision and still follow a changed
         # input. Keep the closed calculation separate from that live recipe.
-        order = TopologicalSorter[str]()
-        for key, producer in branch.items():
-            if isinstance(producer, FileLoad):
-                closed[key] = self._previous_step(key, producer)
-            else:
-                order.add(key, *(node for _, node in producer.inputs))
-        for key in order.static_order():
+        for key in TopologicalSorter(branch).static_order():
             if key in closed:
                 continue
-            applied = typing.cast("Application", branch[key])
+            applied = self._revisions[key].record.producer
+            if not isinstance(applied, Application):
+                closed[key] = EarlierStep(key)
+                continue
             inputs = tuple((slot, closed[node]) for slot, node in applied.inputs)
             recorded = Recipe._from_snapshot(
                 applied.operation,
@@ -6096,18 +6114,22 @@ class ProvenanceGraph:
             uid, key = None, binding.revision_id
         stored = self._revisions[key]
         reload = mode == "reload"
+
+        def select(source: Binding, used: str | None) -> Binding:
+            if not reload:
+                return source
+            if uid is None and key in closed and used is not None:
+                return closed[used]
+            return self._reload_binding(source, closed)
+
         program = CheckpointProgram(
             uid,
             key,
             stored.producer_id,
             reload,
             tuple(
-                (
-                    name,
-                    source,
-                    self._reload_binding(source, closed) if reload else source,
-                )
-                for name, source, _ in stored.links or ()
+                (name, source, select(source, used))
+                for name, source, used in stored.links or ()
             ),
         )
         return self._plan_checkpoint(program, resources)
@@ -6551,7 +6573,15 @@ class ProvenanceGraph:
         )
         if previous.links is not None:
             result.previous[key] = previous.record.revision_id
-            links = []
+            # A released script can use a recorded fallback for an absent
+            # window. The fallback supplies a value, not a new binding.
+            links = [
+                link
+                for link in previous.links
+                if isinstance(binding, Follow)
+                and isinstance(link[1], Follow)
+                and not self.has_source(link[1].entry_id)
+            ]
             for name, source in step.inputs:
                 if name is None:
                     continue

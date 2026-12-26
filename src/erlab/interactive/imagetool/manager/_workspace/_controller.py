@@ -53,11 +53,7 @@ from erlab.interactive._code_trust import (
     trusted_location_document_trust,
     untrusted_document_trust,
 )
-from erlab.interactive._code_trust._application import (
-    load_document_trust,
-    load_imported_document_trust,
-    save_document_trust,
-)
+from erlab.interactive._code_trust._application import save_document_trust
 from erlab.interactive._code_trust._ui import confirm_code_trust
 from erlab.interactive.imagetool.manager import _desktop
 from erlab.interactive.imagetool.manager._revisions import (
@@ -199,16 +195,16 @@ class _WorkspaceController:
                 exc_info=True,
             )
             return untrusted_document_trust()
-        if selected_paths is None:
-            return load_document_trust(imported_manifest)
-        try:
-            code_manifest = workspace_trust.workspace_code_trust_manifest(
-                manifest, inspections=self._provenance_inspections
-            )
-        except (TypeError, ValueError):
+        complete = None
+        if selected_paths is not None:
             # An unavailable unselected tool must not prevent a safe selected import.
-            return load_document_trust(imported_manifest)
-        return load_imported_document_trust(code_manifest, imported_manifest)
+            with contextlib.suppress(TypeError, ValueError):
+                complete = workspace_trust.workspace_code_trust_manifest(
+                    manifest, inspections=self._provenance_inspections
+                )
+        return workspace_trust.load_workspace_code_trust(
+            manifest, imported_manifest, complete
+        )
 
     def _legacy_workspace_code_trust(
         self, path: str | os.PathLike[str]
@@ -487,7 +483,7 @@ class _WorkspaceController:
         # These locations identify a specific calculation. A signature on
         # another fit must not authorize an edit, even with identical code.
         if trust.reason == CodeTrustReason.SIGNATURE and any(
-            entry.location.startswith(("operation-graph/", "revisions/"))
+            entry.location.startswith(("operation-graph/", "revisions/", "nodes/"))
             and entry.document_identity() not in trust.document_identities
             and entry not in reviewed_entries
             for entry in resolved_entries
@@ -612,9 +608,11 @@ class _WorkspaceController:
             self._manager
         )
         previous_revision_ids = self._manager._provenance_revisions.revision_ids
-        node_paths = {
-            uid: self.saving._workspace_node_path(uid)
-            for uid in self._manager._tool_graph.nodes
+        previous_programs = {
+            uid: program
+            for uid in self._manager._operations.graph.entry_ids
+            if (program := workspace_trust.displayed_program(self._manager, uid))
+            is not None
         }
         revision_caches = {
             uid: node.snapshot_revision_bindings()
@@ -643,7 +641,7 @@ class _WorkspaceController:
                     previous,
                     previous_manifest,
                     previous_revision_ids,
-                    node_paths,
+                    previous_programs,
                     authored,
                     executed,
                     sources,
@@ -673,7 +671,7 @@ class _WorkspaceController:
         previous: _DocumentTrust,
         previous_manifest: CodeTrustManifest,
         previous_revision_ids: frozenset[str],
-        node_paths: Mapping[str, str],
+        previous_programs: Mapping[str, str],
         edited_entries: Collection[CodeTrustEntry],
         execution_entries: Iterable[CodeTrustEntry],
         source_owners: Mapping[str, Iterable[str]],
@@ -693,7 +691,7 @@ class _WorkspaceController:
         owned_entries = workspace_trust.owned_provenance_code_trust_entries(
             self._manager,
             previous_revision_ids=previous_revision_ids,
-            node_paths=node_paths,
+            previous_programs=previous_programs,
             previous_entries=previous_manifest.entries,
             execution_entries=execution_entries,
             edited_entries=edited_entries,
@@ -745,19 +743,19 @@ class _WorkspaceController:
 
     @staticmethod
     def _locate_tool_code_trust_entries(
-        entries: Iterable[CodeTrustEntry], *, location_getter: Callable[[], str]
+        entries: Iterable[CodeTrustEntry], *, uid: str
     ) -> tuple[CodeTrustEntry, ...]:
         """Map feature-relative tool entries to exact workspace locations."""
         return relocate_manifest_entries(
             create_manifest("erlab.workspace-tool-location", 1, entries),
-            location_prefix=location_getter(),
+            location_prefix=workspace_trust.node_location(uid),
         )
 
     def _prepare_tool_code_trust(
         self,
         tool: ToolWindow,
         *,
-        location_getter: Callable[[], str] | None = None,
+        uid: str,
     ) -> Callable[[], None]:
         """Validate the incoming manifest before connecting a tool to the workspace."""
         incoming_trust = tool._document_trust
@@ -765,14 +763,13 @@ class _WorkspaceController:
         if incoming_trust == current_trust:
             merged = None
         else:
-            if location_getter is not None:
-                manifest = tool._current_code_trust_manifest()
-                if manifest is not None:
-                    incoming_trust = relocate_document_trust(
-                        incoming_trust,
-                        manifest,
-                        location_prefix=location_getter(),
-                    )
+            manifest = tool._current_code_trust_manifest()
+            if manifest is not None:
+                incoming_trust = relocate_document_trust(
+                    incoming_trust,
+                    manifest,
+                    location_prefix=workspace_trust.node_location(uid),
+                )
             merged = self._imported_code_trust(incoming_trust)
 
         def attach() -> None:
@@ -788,13 +785,8 @@ class _WorkspaceController:
                 self.issue_code_execution_capability,
                 local_edit_context=self.local_code_edit,
                 state_getter=lambda: self._manager._workspace_state.code_trust,
-                entry_locator=(
-                    None
-                    if location_getter is None
-                    else functools.partial(
-                        self._locate_tool_code_trust_entries,
-                        location_getter=location_getter,
-                    )
+                entry_locator=functools.partial(
+                    self._locate_tool_code_trust_entries, uid=uid
                 ),
             )
 
@@ -808,9 +800,7 @@ class _WorkspaceController:
     ) -> tuple[CodeTrustEntry, ...]:
         """Map runtime provenance entries to one ImageTool document location."""
         node = node_getter()
-        location_prefix = (
-            f"{self.saving._workspace_node_path_for_node(node)}/provenance"
-        )
+        location_prefix = workspace_trust.provenance_location(self._manager, node.uid)
         spec = node.passive_displayed_provenance_spec
         if spec is not None:
             return workspace_trust.locate_replay_code_entries(
@@ -921,9 +911,7 @@ class _WorkspaceController:
                 if entries:
                     entries = self._locate_tool_code_trust_entries(
                         entries,
-                        location_getter=lambda: (
-                            self.saving._workspace_node_path_for_node(owner_node)
-                        ),
+                        uid=owner_node.uid,
                     )
                     authorization = self.issue_code_execution_capability(entries)
                     if authorization is None:
@@ -1766,10 +1754,7 @@ class _WorkspaceController:
                             document_trust=self._manager._workspace_state.code_trust,
                             entry_locator=functools.partial(
                                 self._locate_tool_code_trust_entries,
-                                location_getter=functools.partial(
-                                    self.saving._workspace_node_path_for_node,
-                                    node,
-                                ),
+                                uid=node.uid,
                             ),
                             variable_names=rebind_names,
                         )

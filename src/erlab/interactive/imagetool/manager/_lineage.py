@@ -1210,6 +1210,7 @@ class _LineageController:
                     from erlab.interactive.imagetool.manager._workspace._trust import (
                         _revision_location,
                         locate_replay_code_entries,
+                        provenance_location,
                     )
 
                     if program_id is not None:
@@ -1220,10 +1221,7 @@ class _LineageController:
                         )
                         if node is None:
                             raise _TrustedProvenanceReplayCancelled
-                        saving = self._manager._workspace_controller.saving
-                        location = (
-                            f"{saving._workspace_node_path_for_node(node)}/provenance"
-                        )
+                        location = provenance_location(self._manager, node.uid)
 
                     located_entries = locate_replay_code_entries(
                         self._manager._provenance_revisions,
@@ -1729,18 +1727,11 @@ class _LineageController:
         )
 
     def _script_uses_graph(self, node: _ManagedWindowNode) -> bool:
-        """Stage scripts that use or supply a graph result."""
-        graph = self._manager._operations.graph
-        uid = node.uid
+        """Stage named inputs together, including the first update of a saved script."""
         if not node.is_imagetool or node.has_source_binding:
             return False
         spec = node.provenance_spec
-        return (
-            spec is not None
-            and spec.kind == "script"
-            and bool(spec.replay_inputs)
-            and any(key in graph for key in graph.source_chain((uid,)))
-        )
+        return spec is not None and spec.kind == "script" and bool(spec.replay_inputs)
 
     def _stageable_selection(self, uid: str, roots: Collection[str]) -> bool:
         """Keep a selected chain of older slices in the source transaction."""
@@ -1863,9 +1854,11 @@ class _LineageController:
                 raise ValueError(
                     "Update this tool output before refreshing its dependents."
                 )
-            path = self._manager._workspace_controller.saving._workspace_node_path(
-                node.uid
+            from erlab.interactive.imagetool.manager._workspace._trust import (
+                node_location,
             )
+
+            path = node_location(node.uid)
             entries = provenance_code_trust_entries(
                 source, location_prefix=f"{path}/source/provenance"
             )
@@ -1883,11 +1876,9 @@ class _LineageController:
                 raise ValueError("The recorded calculation is no longer available.")
             uid = record.source_owner_uid
             spec = record.provenance_spec
-            program_id = program.producer_id
         else:
             uid = node.uid
             spec = node.provenance_spec
-            program_id = None
         if spec is None:
             raise ValueError("The recorded calculation is no longer available.")
         if spec.kind == "file":
@@ -1903,7 +1894,7 @@ class _LineageController:
         return self._rebuild_script_provenance(
             spec,
             target_node_uid=uid,
-            program_id=program_id,
+            program_id=program.producer_id,
             files=files,
             authorize=authorize,
             staged_resolver=self._checkpoint_resolver(uid, inputs, program),
@@ -2243,6 +2234,10 @@ class _LineageController:
             self._propagate_source_state_from_uid(uid, "stale")
             return
         parent = self._manager._node_for_target(uid)
+        if parent.is_imagetool and uid in updated_uids:
+            # A published script can unblock a manual update queued before
+            # the graph first observed the window.
+            self._resume_pending_source_refreshes(uid)
         for child_uid in list(parent._childtool_indices):
             if child_uid in updated_uids:
                 continue
@@ -2506,9 +2501,12 @@ class _LineageController:
             or node.source_state != "fresh"
             or self.dependency_status_for_uid(node.uid) == "changed"
         ):
-            return self._manager._operations.update(
+            updated = self._manager._operations.update(
                 node.uid, reload=reload_files, reloaded_uids=reloaded_uids
             )
+            if updated and reloaded_uids is not None:
+                reloaded_uids.add(node.uid)
+            return updated
         reloaded_uids = set() if reloaded_uids is None else reloaded_uids
         plan = self._input_resolution_plan(
             spec.replay_inputs,

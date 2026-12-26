@@ -100,7 +100,6 @@ from tests.interactive.imagetool.manager.helpers import (
     wait_for_idle_work,
 )
 from tests.interactive.imagetool.manager.provenance._common import (
-    _authorize_execution,
     _legacy_two_input_spec,
     _manager_replay_file_spec,
     _reopen_history,
@@ -3180,16 +3179,15 @@ def test_manager_reload_ignores_unreachable_unsafe_live_input_fallback(
             provenance_spec=derived_spec,
         )
         authorized_code: list[str] = []
+        controller = manager._workspace_controller
+        issue = controller.issue_code_execution_capability
 
-        def authorize(entries: tuple[typing.Any, ...], **_kwargs: typing.Any):
+        def authorize(entries, **kwargs):
+            entries = tuple(entries() if callable(entries) else entries)
             authorized_code.extend(entry.code for entry in entries)
-            return _authorize_execution(entries)
+            return issue(entries, **kwargs)
 
-        monkeypatch.setattr(
-            manager._lineage_controller,
-            "_authorize_provenance_execution",
-            authorize,
-        )
+        monkeypatch.setattr(controller, "issue_code_execution_capability", authorize)
 
         derived_node = manager._node_for_target(2)
         assert manager._lineage_controller._node_can_reload_script_inputs(derived_node)
@@ -8652,6 +8650,46 @@ def _open_mixed_sum(manager, qtbot, monkeypatch, path):
 
     monkeypatch.setattr(graph, "_read_file", read)
     return tools, scan, changed, reads
+
+
+@pytest.mark.parametrize("recorded_sum", [False, True], ids=["native", "recorded"])
+def test_reload_after_replace_uses_one_scan_through_closed_program(
+    manager_context, qtbot, tmp_path, monkeypatch, recorded_sum
+):
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        tools, scan, _, reads = _open_mixed_sum(manager, qtbot, monkeypatch, path)
+        if recorded_sum:
+            manager.remove_imagetool(2)
+            index = show_legacy_script_result(
+                manager,
+                scan * 3,
+                (1, 0),
+                operation_label="Sum",
+                operation_code="derived = data_1 + data_0",
+            )
+        else:
+            index = 2
+        tools[index].replace(tools[index] + 1)
+        for parent in (1, 0) if recorded_sum else (0, 1):
+            manager.remove_imagetool(parent)
+        manager._flush_idle_work(force=True)
+        changed = scan + 10
+        changed.to_netcdf(path, engine="h5netcdf")
+        manager.tree_view.clearSelection()
+        select_tools(manager, [index])
+        manager.reload_selected()
+        xr.testing.assert_identical(tools[index].data, changed * 3 + 1)
+        assert reads == [str(path)]
+        node = _reopen_history(manager, index, tmp_path / "closed.itws")
+        graph = manager._operations.graph
+        updated = scan + 20
+        updated.to_netcdf(path, engine="h5netcdf")
+        xr.testing.assert_identical(
+            graph.data(graph.refresh(node.uid)), changed * 3 + 1
+        )
+        manager.reload_selected()
+        xr.testing.assert_identical(tools[index].data, updated * 3 + 1)
 
 
 @pytest.mark.parametrize("inline", [True, False], ids=["inline", "by-revision"])

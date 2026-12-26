@@ -1475,17 +1475,9 @@ class _WorkspaceLoader:
             return target
 
         uid = self._manager._next_node_uid(saved_uid)
-        if parent_target is None:
-            location_prefix = f"figures/{uid}"
-        else:
-            parent_node = self._manager._node_for_target(parent_target)
-            location_prefix = (
-                f"{self._controller.saving._workspace_node_path_for_node(parent_node)}"
-                f"/childtools/{uid}"
-            )
         entry_locator = functools.partial(
             self._controller._locate_tool_code_trust_entries,
-            location_getter=lambda: location_prefix,
+            uid=uid,
         )
 
         reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] = {}

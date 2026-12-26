@@ -746,9 +746,7 @@ class _ManagedWindowNode(QtCore.QObject):
         workspace = manager._workspace_controller
         attach_trust = workspace._prepare_tool_code_trust(
             tool,
-            location_getter=lambda: workspace.saving._workspace_node_path_for_node(
-                self
-            ),
+            uid=self.uid,
         )
         self._tool_provenance_revision_key = (tool, tool.provenance_revision)
         self._imagetool = None
@@ -2351,13 +2349,19 @@ class _ManagedWindowNode(QtCore.QObject):
             if source is not None and source[0] == token:
                 self._revision_ids_by_role[data_role] = source
                 return source[1]
-        with self.manager._workspace_controller.local_provenance_change():
-            base_spec = self.provenance_spec
-            watched_source = (
-                isinstance(self, _ImageToolWrapper)
-                and self.watched
-                and self._provenance_spec is None
-            )
+        base_spec = self.provenance_spec
+        watched_source = (
+            isinstance(self, _ImageToolWrapper)
+            and self.watched
+            and self._provenance_spec is None
+        )
+        # Capturing an array or the Manager's watched variable does not
+        # introduce executable content. A graph display owns its filter.
+        with (
+            contextlib.nullcontext()
+            if (base_spec is None or watched_source) and (view is None or graph_owned)
+            else self.manager._workspace_controller.local_provenance_change()
+        ):
             # A selected child already has an explicit parent. Resolving
             # that parent again here would create an unrelated raw checkpoint.
             if (
@@ -2686,8 +2690,12 @@ class _ManagedWindowNode(QtCore.QObject):
         advance_snapshot: bool = True,
         replay_source_data: xr.DataArray | None = None,
     ) -> None:
-        with self.manager._workspace_controller.local_provenance_change():
-            previous = self._provenance_spec
+        previous = self._provenance_spec
+        with (
+            contextlib.nullcontext()
+            if previous is None and provenance_spec is None
+            else self.manager._workspace_controller.local_provenance_change()
+        ):
             self._provenance_spec = self._normalize_provenance(
                 parse_tool_provenance_spec(provenance_spec), replay_source_data
             )

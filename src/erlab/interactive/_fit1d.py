@@ -231,9 +231,7 @@ class _ImportFitSetupDialog(QtWidgets.QDialog):
         controller = manager._workspace_controller
         entries = controller._locate_tool_code_trust_entries(
             setup.code_entries(),
-            location_getter=lambda: controller.saving._workspace_node_path_for_node(
-                node
-            ),
+            uid=node.uid,
         )
         return controller.issue_code_execution_capability(entries) is not None
 

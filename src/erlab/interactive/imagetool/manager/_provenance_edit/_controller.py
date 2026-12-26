@@ -1430,6 +1430,20 @@ class _ProvenanceEditController:
             return False, "No editor is available for this complete operation group."
         return True, ""
 
+    def _graph_revert_id(
+        self,
+        node: _ImageToolWrapper | _ManagedWindowNode,
+        row: _ProvenanceDisplayRow,
+    ) -> str | None:
+        """Route an earlier program through the same history change as Delete."""
+        if row.application_id is not None:
+            return row.application_id
+        if row.revision_id is not None and row.on_primary_chain:
+            start = self._manager._operations.graph.primary_history_input(node.uid)
+            if start is not None and start.revision_id == row.revision_id:
+                return start.revision_id
+        return None
+
     def can_revert_row(
         self,
         row: _ProvenanceDisplayRow | None,
@@ -1450,16 +1464,16 @@ class _ProvenanceEditController:
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         if not row.on_primary_chain:
             return False, "Open or edit this input to change its history."
-        if row.application_id is not None:
+        if (revision := self._graph_revert_id(node, row)) is not None:
             # Checking a graph action must not bind its inputs to a legacy owner.
             graph = self._manager._operations.graph
-            if row.application_id in (
+            if revision in (
                 graph.current_revision(node.uid),
                 graph.display_filter_revision(node.uid),
             ):
                 return False, "Already at this provenance step."
-            group = graph.operation_group(node.uid, row.application_id)
-            if group and group[-1] != row.application_id:
+            group = graph.operation_group(node.uid, revision)
+            if group and group[-1] != revision:
                 return (
                     False,
                     "Revert is available from the final row in this operation group.",
@@ -1761,10 +1775,10 @@ class _ProvenanceEditController:
             self._metadata_node(),
         )
         row = typing.cast("_ProvenanceDisplayRow", row)
-        if row.application_id is not None:
+        if (revision := self._graph_revert_id(node, row)) is not None:
             try:
                 self._manager._operations.graph.change_history(
-                    (HistoryChange(node.uid, row.application_id, "revert"),)
+                    (HistoryChange(node.uid, revision, "revert"),)
                 )
             except Exception as exc:
                 self._show_failed("Could Not Revert Provenance Step", exc)
@@ -2148,7 +2162,11 @@ class _ProvenanceEditController:
             native_changes = []
             legacy = []
             for session in sessions:
-                revision = session.row.application_id
+                revision = (
+                    self._graph_revert_id(session.node, session.row)
+                    if action == "revert"
+                    else session.row.application_id
+                )
                 if revision is None:
                     legacy.append(session)
                 elif action == "edit":
@@ -2379,9 +2397,10 @@ class _ProvenanceEditController:
                 continue
             previous = self._manager._workspace_state.code_trust
             approved = set()
+            owner = self._manager._provenance_revisions.program_owner(bound.revision_id)
             for entry in provenance_code_trust_entries(
                 bound.revision.provenance_spec,
-                location_prefix=f"revisions/{bound.revision_id}/provenance",
+                location_prefix=f"revisions/{owner}/provenance",
             ):
                 _trust, capability = issue_complete_execution_capability(
                     previous, (entry,)
@@ -4131,15 +4150,18 @@ class _ProvenanceEditController:
         resolve_inputs: bool = False,
         prefer_recorded_revisions: bool = False,
     ) -> tuple[typing.Any, ...]:
-        node_path = (
-            self._manager._workspace_controller.saving._workspace_node_path_for_node(
-                node
-            )
+        from erlab.interactive.imagetool.manager._workspace._trust import (
+            node_location,
+            provenance_location,
         )
-        segment = "source/provenance" if scope == "source" else "provenance"
+
         return provenance_code_trust_entries(
             spec,
-            location_prefix=f"{node_path}/{segment}",
+            location_prefix=(
+                f"{node_location(node.uid)}/source/provenance"
+                if scope == "source"
+                else provenance_location(self._manager, node.uid)
+            ),
             live_input_resolver=(
                 self._manager._lineage_controller._live_input_resolver(
                     target_node_uid=node.uid,

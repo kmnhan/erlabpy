@@ -1915,6 +1915,7 @@ class _ManagedOperations(QtCore.QObject):
         attachments: dict[_ManagedWindowNode, Callable[[], None]] = {}
         views: list[Callable[[], None]] = []
         added: dict[str, None] = {}
+        review_editor = False
         decision: _DocumentTrust | None = None
 
         def reviewed(trust: _DocumentTrust) -> None:
@@ -2045,6 +2046,23 @@ class _ManagedOperations(QtCore.QObject):
                         ):
                             raise ValueError("The calculation is no longer available")
                         tool = node.tool_window
+                        # A data update of an existing code-free editor cannot
+                        # introduce a new owner. Selections also belong to the graph.
+                        calculation = update.calculation
+                        review_editor |= (
+                            placement is not None
+                            or tool is None
+                            or tool._CODE_TRUST_DOMAIN is not None
+                            or not calculation.inputs_changed
+                            or (
+                                calculation.application is not None
+                                and calculation.application.code_owner is not None
+                            )
+                            or any(
+                                any(item.code_owners)
+                                for item in calculation.entry.tracked_inputs
+                            )
+                        )
                         draw = (
                             None
                             if tool is None
@@ -2058,7 +2076,12 @@ class _ManagedOperations(QtCore.QObject):
                     # Check the proposed graph while all the windows are reversible.
                     check_trust = False
                     edits = self._reviewed_entries()
-                    if edits or previews or self._pending_checkpoints:
+                    if (
+                        edits
+                        or attachments
+                        or review_editor
+                        or self._pending_checkpoints
+                    ):
                         check_trust = review.enter_context(
                             workspace.local_provenance_change(
                                 edited_entries=edits,
