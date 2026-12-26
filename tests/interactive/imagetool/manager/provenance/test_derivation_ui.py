@@ -4703,6 +4703,52 @@ def test_reviewed_edge_refresh_keeps_unrelated_script_paused(
         assert workspace.issue_code_execution_capability(external.entries) is None
 
 
+@pytest.mark.parametrize("save_first", [False, True], ids=["unsaved", "signed"])
+def test_import_keeps_reviewed_edge_and_pauses_incoming_script(
+    qtbot, manager_context, custom_edge_file, tmp_path, save_first
+):
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _released_workspace,
+    )
+
+    scan, fit, review, _ = custom_edge_file
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        _correct_with_reviewed_fit(qtbot, source, "nest")
+        (uid,) = source._childtool_indices
+        if save_first:
+            _reopen_transform(manager, uid, tmp_path / "local.itws")
+            source = manager._node_for_target(0)
+
+        workspace = manager._workspace_controller
+        assert workspace.loading._load_workspace_file(
+            _released_workspace(tmp_path, "v3.30.1-console"),
+            replace=False,
+            associate=False,
+            mark_dirty=True,
+            select=False,
+        )
+        scripts = tuple(
+            entry
+            for entry in current_workspace_code_trust_manifest(manager).entries
+            if entry.feature == "erlab.provenance.script-code"
+        )
+        assert scripts
+        assert workspace.issue_code_execution_capability(scripts) is None
+        source.slicer_area.replace_source_data(scan * 2)
+        manager._flush_idle_work(force=True)
+        manager._operations.graph.refresh(uid)
+        xr.testing.assert_allclose(
+            manager._child_node(uid).current_public_data(),
+            erlab.analysis.gold.correct_with_edge(scan * 2, fit, shift_coords=False),
+        )
+        review.assert_called_once()
+
+
 def test_reviewing_edge_file_does_not_approve_a_paused_copy(
     qtbot, manager_context, custom_edge_file, tmp_path
 ):

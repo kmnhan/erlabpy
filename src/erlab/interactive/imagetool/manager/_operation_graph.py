@@ -1980,12 +1980,12 @@ class _ManagedOperations(QtCore.QObject):
                     self._bind_new_inputs(
                         node.tool_window, update.calculation.inputs, rollback
                     )
-                    added[uid] = None
-                    rollback.callback(self.manager._unregister_node_view, uid)
-                    self.manager._register_child_node(node)
                     attachments[node] = node._prepare_tool_window(
                         node.tool_window, rollback
                     )
+                    added[uid] = None
+                    rollback.callback(self.manager._unregister_node_view, uid)
+                    self.manager._register_child_node(node)
                     application = update.calculation.application
                     if application is None or application.is_source_view:
                         # The window already displays this input and its calibration.

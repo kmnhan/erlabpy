@@ -4941,8 +4941,11 @@ def test_workspace_host_merges_added_tool_trust(qtbot, manager_context) -> None:
         assert current_workspace_code_trust_manifest(manager).has_executable_code
 
 
-def test_local_figure_added_to_mixed_workspace_keeps_exact_local_ownership(
-    qtbot, manager_context
+@pytest.mark.parametrize(
+    "local_first", [False, True], ids=["external-first", "local-first"]
+)
+def test_local_figure_keeps_exact_local_ownership(
+    qtbot, manager_context, local_first
 ) -> None:
     data = xr.DataArray(np.arange(3.0), dims="x", name="data")
     recipe = FigureRecipeState(
@@ -4961,8 +4964,8 @@ def test_local_figure_added_to_mixed_workspace_keeps_exact_local_ownership(
     )
 
     with manager_context() as manager:
-        manager.add_figuretool(external, show=False)
-        manager.add_figuretool(local, show=False)
+        for tool in (local, external) if local_first else (external, local):
+            manager.add_figuretool(tool, show=False)
 
         assert not document_trust_is_trusted(manager._workspace_state.code_trust)
         assert manager.code_trust_banner.isVisible()
@@ -5093,6 +5096,8 @@ def test_workspace_host_imports_standalone_executable_provenance_as_external(
         assert restored.provenance_spec == provenance
         assert manager._node_for_target(target).displayed_provenance_spec == provenance
         manifest = current_workspace_code_trust_manifest(manager)
+        workspace = manager._workspace_controller
+        assert workspace.issue_code_execution_capability(manifest.entries) is None
     assert [entry.feature for entry in manifest.entries] == [
         "erlab.provenance.script-code"
     ]

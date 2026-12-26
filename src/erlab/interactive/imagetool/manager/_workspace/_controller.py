@@ -235,7 +235,9 @@ class _WorkspaceController:
             # Imported node paths can be rebased after this merge. Do not let a
             # signed pre-rebase location authorize an equal existing location.
             incoming = untrusted_document_trust(incoming.manifest)
-        self._merge_workspace_code_trust(incoming, replace=replace)
+        self._set_workspace_code_trust(
+            incoming if replace else self._imported_code_trust(incoming)
+        )
         self._code_trust_manifest_binding_depth += 1
         try:
             loaded = load()
@@ -274,31 +276,34 @@ class _WorkspaceController:
         self._refresh_code_trust_ui()
         self._notify_code_trust_changed()
 
-    def _merge_workspace_code_trust(
-        self, incoming: _DocumentTrust, *, replace: bool = False
-    ) -> None:
-        self._set_workspace_code_trust(
-            merge_document_trust(
-                self._manager._workspace_state.code_trust,
-                incoming,
-                replace=replace,
+    def _imported_code_trust(self, incoming: _DocumentTrust) -> _DocumentTrust:
+        """Preserve the current owners before importing code that needs review."""
+        current = self._manager._workspace_state.code_trust
+        if document_trust_needs_review(incoming) and current.reason in {
+            CodeTrustReason.LOCAL_LINEAGE,
+            CodeTrustReason.TRUSTED_LOCATION,
+        }:
+            # Local edits do not maintain an inventory. Capture it once, before
+            # any incoming code can appear in the workspace as a local edit.
+            current = bind_document_trust_manifest(
+                current,
+                workspace_trust.current_workspace_code_trust_manifest(self._manager),
             )
-        )
+        return merge_document_trust(current, incoming, replace=False)
 
     def adopt_external_code(self, entries: CodeTrustEntrySource) -> None:
         """Merge executable content imported from outside the manager document."""
         resolved_entries = tuple(entries() if callable(entries) else entries)
         if not resolved_entries:
             return
-        self._merge_workspace_code_trust(
-            external_document_trust(
-                create_manifest(
-                    workspace_trust.WORKSPACE_CODE_TRUST_DOMAIN,
-                    workspace_trust.WORKSPACE_CODE_TRUST_POLICY_VERSION,
-                    resolved_entries,
-                )
+        incoming = external_document_trust(
+            create_manifest(
+                workspace_trust.WORKSPACE_CODE_TRUST_DOMAIN,
+                workspace_trust.WORKSPACE_CODE_TRUST_POLICY_VERSION,
+                resolved_entries,
             )
         )
+        self._set_workspace_code_trust(self._imported_code_trust(incoming))
 
     def _notify_code_trust_changed(self) -> None:
         for node in self._manager._tool_graph.nodes.values():
@@ -758,19 +763,27 @@ class _WorkspaceController:
         incoming_trust = tool._document_trust
         current_trust = self._manager._workspace_state.code_trust
         if incoming_trust == current_trust:
-            incoming_trust = None
-        elif location_getter is not None:
-            manifest = tool._current_code_trust_manifest()
-            if manifest is not None:
-                incoming_trust = relocate_document_trust(
-                    incoming_trust,
-                    manifest,
-                    location_prefix=location_getter(),
-                )
+            merged = None
+        else:
+            if location_getter is not None:
+                manifest = tool._current_code_trust_manifest()
+                if manifest is not None:
+                    incoming_trust = relocate_document_trust(
+                        incoming_trust,
+                        manifest,
+                        location_prefix=location_getter(),
+                    )
+            merged = self._imported_code_trust(incoming_trust)
 
         def attach() -> None:
-            if incoming_trust is not None:
-                self._merge_workspace_code_trust(incoming_trust)
+            if merged is not None:
+                # Publication can revoke approval after this tool was prepared.
+                latest = self._manager._workspace_state.code_trust
+                self._set_workspace_code_trust(
+                    merged
+                    if latest is current_trust
+                    else merge_document_trust(latest, incoming_trust, replace=False)
+                )
             tool._set_code_trust_host(
                 self.issue_code_execution_capability,
                 local_edit_context=self.local_code_edit,
