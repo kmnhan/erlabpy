@@ -54,6 +54,7 @@ from erlab._provenance._model import (
     FileReplayCall,
     failure_message,
     operation_context,
+    script_input_dependency_refs,
 )
 from erlab._provenance._operations import (
     ChunkOperation,
@@ -211,6 +212,7 @@ class _ManagedOperations(QtCore.QObject):
             install=self._install,
             release_checkpoint=self.revisions.release_checkpoint,
             checkpoint_inputs=self.revisions.checkpoint_inputs,
+            checkpoint_links=self._checkpoint_links,
             schedule_update=self._schedule_update,
             schedule_tool=self._schedule_tool,
             update_failed=self._update_failed,
@@ -251,16 +253,6 @@ class _ManagedOperations(QtCore.QObject):
                 trust, entries, edited_entries=reviewed
             )
             return capability
-        if (
-            not self._placements
-            and trust.local_document_identities
-            and trust.manifest is not None
-        ):
-            from erlab.interactive.imagetool.manager._workspace._trust import (
-                locate_graph_code_entries,
-            )
-
-            entries = locate_graph_code_entries(entries, trust.manifest.entries)
         return self.manager._workspace_controller.issue_code_execution_capability(
             entries, focus_on_block=True
         )
@@ -912,25 +904,54 @@ class _ManagedOperations(QtCore.QObject):
                 failure_message(exc),
             )
 
+    def _checkpoint_links(self, key: str):
+        record = self.revisions.get(key)
+        if record is None or record.provenance_spec is None:
+            return ()
+        return tuple(
+            (ref.name, Follow(ref.node_uid, ref.data_role), ref.revision_id)
+            for ref in script_input_dependency_refs(
+                record.provenance_spec,
+                input_provenance_resolver=self.revisions.input_producer,
+            )
+        )
+
     def _plan_checkpoint(
-        self, uid: str, reload: bool, resources: ExitStack | None
+        self, target: str | EarlierStep, reload: bool, resources: ExitStack | None
     ) -> CheckpointStep | None:
         """Include legacy ImageTool calculations in the requesting graph update."""
-        node = self.manager._tool_graph.nodes.get(uid)
-        if node is None:
-            raise ValueError("An input window closed. Try the update again.")
         from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
 
-        if not node.is_imagetool or node.output_id is not None:
-            return None
-        spec = node.provenance_spec
-        if node.has_source_binding:
+        if isinstance(target, EarlierStep):
+            key = target.revision_id
+            program = self.revisions.get(key)
+            if program is None or program.provenance_spec is None:
+                raise ValueError("The recorded calculation is no longer available.")
+            uid = program.source_owner_uid
+            spec = program.provenance_spec
+            node = None
+        else:
+            uid = target
+            node = self.manager._tool_graph.nodes.get(uid)
+            if node is None:
+                raise ValueError("An input window closed. Try the update again.")
+            if not node.is_imagetool or node.output_id is not None:
+                return None
+            spec = node.provenance_spec
+        if isinstance(target, EarlierStep):
+            bindings = tuple(
+                dict.fromkeys(
+                    source
+                    for _, source, _ in self.graph.checkpoint_links(target.revision_id)
+                )
+            )
+        elif node is not None and node.has_source_binding:
             bindings = (Follow(self.manager._parent_node(node).uid),)
         elif spec is not None and spec.kind == "script" and spec.replay_inputs:
             bindings = tuple(
                 dict.fromkeys(
                     Follow(ref.node_uid, ref.data_role)
-                    for ref in self.manager._dependency_tracker.refs_for_uid(uid)
+                    for ref in self.manager._dependency_tracker.refs_for_uid(target)
                     if ref.node_uid in self.manager._tool_graph.nodes
                 )
             )
@@ -949,7 +970,7 @@ class _ManagedOperations(QtCore.QObject):
 
         # Older workspaces can name an input that no graph result has used yet.
         for binding in bindings:
-            if binding.entry_id not in self.graph:
+            if not self.graph.has_source(binding.entry_id):
                 if resources is None:
                     # Leave this boundary visible to the file preflight.
                     return None
@@ -957,12 +978,13 @@ class _ManagedOperations(QtCore.QObject):
                     self.manager._node_for_target(binding.entry_id), resources
                 )
 
-        parent, revision = node.parent_uid, node.provenance_revision
+        if node is not None:
+            parent, revision = node.parent_uid, node.provenance_revision
         validate_sources: Callable[[], None] | None = None
 
         def check_current() -> None:
-            if (
-                self.manager._tool_graph.nodes.get(uid) is not node
+            if node is not None and (
+                self.manager._tool_graph.nodes.get(node.uid) is not node
                 or node.parent_uid != parent
                 or node.provenance_revision != revision
             ):
@@ -985,7 +1007,18 @@ class _ManagedOperations(QtCore.QObject):
             execution = self.manager._extensions.execution
             try:
                 with execution.capture_replay_sources() as capture:
-                    result = lineage._evaluate_checkpoint(node, inputs, files)
+                    if node is not None:
+                        result = lineage._evaluate_checkpoint(node, inputs, files)
+                    elif isinstance(target, EarlierStep) and spec is not None:
+                        result = lineage._rebuild_script_provenance(
+                            spec,
+                            target_node_uid=uid,
+                            program_id=self.graph.producer_id(target.revision_id),
+                            staged_resolver=lineage._checkpoint_resolver(uid, inputs),
+                            files=files,
+                        )
+                    else:
+                        raise ValueError("Missing recorded calculation")
                 validate_sources = capture.require_current_for_publication
             except _TrustedProvenanceReplayCancelled as exc:
                 raise CancelledError(
@@ -1002,7 +1035,19 @@ class _ManagedOperations(QtCore.QObject):
                 publication.enter_context(
                     execution.capture_replay_sources(capture)
                 ).publish()
-                if owner != uid:
+                if isinstance(target, EarlierStep):
+                    recorded = lineage._checkpoint_provenance(
+                        None, result.provenance_spec
+                    )
+                    self.revisions.add(
+                        spec=recorded,
+                        revision_id=key,
+                        source_owner_uid=owner,
+                        graph_owned=True,
+                    )
+                    self.revisions.attach_checkpoint(key, protected_data(result.data))
+                    return recorded
+                if node is not None and owner != uid:
                     # An independently opened script must not follow the old
                     # windows or assume that their pending revisions were installed.
                     return self._fork_script(
@@ -1015,6 +1060,21 @@ class _ManagedOperations(QtCore.QObject):
             return result.data
 
         return CheckpointStep(bindings, evaluate, check_current)
+
+    def _observe_previous_inputs(self, uid: str, rollback: ExitStack) -> None:
+        if self.graph.has_recipe(uid):
+            return
+        for _, source, _ in self.graph.checkpoint_links(
+            self.graph.source_revision(uid)
+        ):
+            if not self.graph.has_source(source.entry_id):
+                node = self.manager._tool_graph.nodes.get(source.entry_id)
+                if node is None:
+                    raise ValueError(
+                        "Replace would disconnect a missing source. "
+                        "Open the result in a new window."
+                    )
+                self._observe_source(node, rollback)
 
     def _fork_script(
         self,
@@ -1494,6 +1554,8 @@ class _ManagedOperations(QtCore.QObject):
                 node = self.manager._tool_graph.nodes.get(source)
                 if node is not None and source not in self.graph:
                     self._observe_source(node, rollback)
+            if destination is not None and destination in calculation.entry_ids:
+                self._observe_previous_inputs(destination, rollback)
             self._placements[uid] = _Placement(
                 None,
                 (window_options or {}) if destination is None else None,
@@ -1664,7 +1726,14 @@ class _ManagedOperations(QtCore.QObject):
                 label,
                 target.input_names,
                 target.layout,
-                reviewed_entries=target.reviewed_entries,
+                reviewed_entries=tuple(
+                    replace(
+                        entry,
+                        location=recipes[uid].code_location
+                        + entry.location.removeprefix("operation"),
+                    )
+                    for entry in target.reviewed_entries
+                ),
             )
 
         try:
@@ -1673,6 +1742,9 @@ class _ManagedOperations(QtCore.QObject):
                     self._observe_source(
                         self.manager._node_for_target(source), rollback
                     )
+                if placement == "replace":
+                    for uid in recipes.keys() - selections.keys():
+                        self._observe_previous_inputs(uid, rollback)
                 for uid, (parent, selected) in selections.items():
                     recipes[uid] = selected_inputs.enter_context(
                         self.graph.bind_selection(uid, recipes[uid], parent, selected)
@@ -1977,14 +2049,7 @@ class _ManagedOperations(QtCore.QObject):
                     # Check the proposed graph while all the windows are reversible.
                     check_trust = False
                     edits = self._reviewed_entries()
-                    if (
-                        edits
-                        or previews
-                        or any(
-                            item.revision.revision_id in self._pending_checkpoints
-                            for item in updates
-                        )
-                    ):
+                    if edits or previews or self._pending_checkpoints:
                         check_trust = review.enter_context(
                             workspace.local_provenance_change(
                                 edited_entries=edits,
@@ -2150,6 +2215,10 @@ class _ManagedOperations(QtCore.QObject):
                 update,
             )
             track_revision(key)
+            checkpoint = self._pending_checkpoints.get(key)
+            if checkpoint is not None:
+                checkpoint(rollback, uid, publication)
+                continue
             self.revisions.add(
                 revision_id=key,
                 output_alias=alias,

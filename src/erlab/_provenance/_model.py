@@ -372,6 +372,7 @@ class ScriptInputDependencyRef:
     node_uid: str
     node_snapshot_token: str | None = None
     data_role: ScriptInputDataRole = "displayed"
+    revision_id: str | None = None
 
 
 class OperationGroupMarker(pydantic.BaseModel):
@@ -4545,6 +4546,7 @@ def script_inputs_dependency_refs(
                     node_uid=script_input.node_uid,
                     node_snapshot_token=script_input.node_snapshot_token,
                     data_role=script_input.data_role,
+                    revision_id=script_input.revision_id,
                 )
             )
             continue

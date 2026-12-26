@@ -21,10 +21,10 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     parse_tool_provenance_spec,
 )
+from erlab._provenance._records import code_location
 from erlab._provenance._trust import (
     provenance_code_trust_entries,
     provenance_operation_code_trust_entries,
-    provenance_operation_requires_code_trust,
 )
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
@@ -291,29 +291,27 @@ def locate_replay_code_entries(
     if not requested:
         return ()
     programs: dict[str, ToolProvenanceSpec] = {}
-    calculations: set[str] = set()
+    calculations = []
     for revision, step in store.walk_history(spec, skip_producer=skip_producer):
         if revision is None:
             continue
         if isinstance(step, ToolProvenanceSpec):
-            programs[revision] = step
-        elif isinstance(step, Application) and provenance_operation_requires_code_trust(
-            step.operation
-        ):
-            calculations.add(revision)
+            graph = store.graph
+            owner = (
+                graph.producer_id(revision)
+                if graph is not None and graph.has_revision(revision)
+                else revision
+            )
+            programs[owner] = step
+        elif isinstance(step, Application) and step.code_owner is not None:
+            calculations.append((step.code_owner, step.operation))
 
-    # Use the same indices as the signed workspace. A pending recipe or
-    # another calculation can contain exactly the same expression.
-    graph = store.graph
-    document = (
-        GraphDocument.capture(graph) if graph is not None and calculations else None
-    )
     return tuple(
         entry
         for entry in (
             *provenance_code_trust_entries(spec, location_prefix=location_prefix),
             *_history_code_trust_entries(
-                _CodeInventory(), programs.items(), document, recorded=calculations
+                _CodeInventory(), programs.items(), calculations
             ),
         )
         if entry.execution_identity() in requested
@@ -335,17 +333,24 @@ def _saved_revision_specs(
 def _history_code_trust_entries(
     inventory: _CodeInventory,
     revisions: Iterable[tuple[str, _Program]],
-    document: GraphDocument | None,
-    *,
-    recorded: set[str] | None = None,
+    calculations: Iterable[tuple[str, ToolProvenanceOperation]],
+    document: GraphDocument | None = None,
 ) -> Iterator[CodeTrustEntry]:
     """Keep the same signed owners and order on save, review and reopen."""
+    programs = []
     for revision_id, spec in revisions:
-        if spec is not None:
+        if spec is None:
+            continue
+        if document is not None and revision_id in document.revisions:
+            programs.append((document.revisions[revision_id].producer_id, spec))
+        else:
             yield from inventory.inspect(spec, _revision_location(revision_id))
-    if document is not None:
-        for location, operation in document.operations(recorded=recorded):
-            yield from inventory.inspect(operation, f"operation-graph/{location}")
+    for owner, program in sorted(programs, key=lambda item: item[0]):
+        yield from inventory.inspect(program, _revision_location(owner))
+    # Calculation indices follow the storage order, which can change on Refresh.
+    # Keep the order of expressions within each call.
+    for owner, operation in sorted(calculations, key=lambda item: item[0]):
+        yield from inventory.inspect(operation, code_location(owner))
 
 
 def workspace_code_trust_manifest(
@@ -396,7 +401,10 @@ def workspace_code_trust_manifest(
         )
     entries.extend(
         _history_code_trust_entries(
-            inventory, _saved_revision_specs(workspace_manifest), document
+            inventory,
+            _saved_revision_specs(workspace_manifest),
+            () if document is None else document.code_operations(),
+            document,
         )
     )
     return inventory.manifest(entries)
@@ -460,34 +468,11 @@ def current_workspace_code_trust_manifest(
         _history_code_trust_entries(
             inventory,
             ((record.revision_id, record.provenance_spec) for record in records),
+            document.code_operations(),
             document,
         )
     )
     return inventory.manifest(entries)
-
-
-def locate_graph_code_entries(
-    entries: tuple[CodeTrustEntry, ...], manifest: Iterable[CodeTrustEntry]
-) -> tuple[CodeTrustEntry, ...]:
-    """Resolve a direct operation to all its signed owners in a paused workspace."""
-    requested = {
-        entry.execution_identity()
-        for entry in entries
-        if entry.location.startswith("operation/")
-    }
-    if not requested:
-        return entries
-    # The execution capability must cover every requested identity. When two
-    # calls contain the same code, both locations must be approved.
-    return (
-        *(entry for entry in entries if not entry.location.startswith("operation/")),
-        *(
-            entry
-            for entry in manifest
-            if entry.location.startswith("operation-graph/")
-            and entry.execution_identity() in requested
-        ),
-    )
 
 
 def owned_provenance_code_trust_entries(
@@ -516,25 +501,12 @@ def owned_provenance_code_trust_entries(
         return max(candidates)[1] if candidates else None
 
     authored: dict[str, set[bytes]] = {}
-    reviewed: set[bytes] = set()
     for entry in edited_entries:
-        if entry.location.startswith("operation/"):
-            reviewed.add(entry.execution_identity())
-            continue
         uid = owner(entry.location, current_paths)
         if uid is not None:
             authored.setdefault(uid, set()).add(entry.execution_identity())
     approved: dict[str, set[bytes]] = {}
     for entry in (*previous_entries, *execution_entries):
-        if (
-            reviewed
-            and previous_trust.reason == CodeTrustReason.UNTRUSTED
-            and entry.location.startswith("operation-graph/")
-            and entry.document_identity()
-            not in previous_trust.local_document_identities
-        ):
-            # Reviewing a file must never approve a paused copy of the same code.
-            reviewed.discard(entry.execution_identity())
         uid = owner(entry.location, node_paths)
         if uid is None:
             continue
@@ -568,8 +540,6 @@ def owned_provenance_code_trust_entries(
     for entry in manifest_entries:
         match entry.location.split("/", 3):
             case ["operation-graph", *_]:
-                if reviewed and entry.execution_identity() in reviewed:
-                    entries.append(entry)
                 continue
             case ["revisions", revision_id, "provenance", _]:
                 if revision_id not in previous_revision_ids:

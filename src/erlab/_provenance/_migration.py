@@ -24,6 +24,7 @@ from erlab._provenance._model import (
     parse_tool_provenance_spec,
     script,
 )
+from erlab._provenance._records import code_owner_id
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
@@ -124,7 +125,9 @@ class LegacyGraph:
         for slot in step.operation.input_slots():
             operands[slot] = named[step.input_bindings[slot]]
         calculation = len(document.calculations)
-        document.calculations.append(_Call(operation=step.operation))
+        document.calculations.append(
+            _Call(operation=step.operation, code_owner=code_owner_id(step.operation))
+        )
         recipe = len(document.recipes)
         document.recipes.append(
             _Recipe(

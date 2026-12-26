@@ -114,6 +114,7 @@ class Calculation:
     # Optional, private numerical results for the *same* revision of each input.
     # Dropping them can change latency only. They never carry a recipe.
     previous: tuple[ToolProvenanceOperation, tuple[xr.Dataset, ...]] | None = None
+    code_owner: str | None = None
 
     def __post_init__(self) -> None:
         if not self.operations:
@@ -223,8 +224,16 @@ class Calculation:
 
     @cached_property
     def code_entries(self) -> tuple[CodeTrustEntry, ...]:
-        from erlab._provenance._trust import selection_code_trust_entries
+        from erlab._provenance._records import code_location
+        from erlab._provenance._trust import (
+            provenance_operation_code_trust_entries,
+            selection_code_trust_entries,
+        )
 
+        if self.code_owner is not None:
+            return provenance_operation_code_trust_entries(
+                self.operations[-1], location_prefix=code_location(self.code_owner)
+            )
         return selection_code_trust_entries(
             self.operations, location_prefix="workspace/provenance"
         )

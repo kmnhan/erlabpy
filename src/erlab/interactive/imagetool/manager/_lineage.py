@@ -1187,6 +1187,7 @@ class _LineageController:
         spec: ToolProvenanceSpec,
         *,
         target_node_uid: str | None = None,
+        program_id: str | None = None,
         authorization: object | None = None,
         prefer_recorded_revisions: bool = False,
         files: FileReads | None = None,
@@ -1200,21 +1201,30 @@ class _LineageController:
         def authorize(entries):
             if authorization is None:
                 located_entries = entries
-                if target_node_uid is not None:
-                    node = self._manager._tool_graph.nodes.get(target_node_uid)
-                    if node is None:
-                        raise _TrustedProvenanceReplayCancelled
-                    saving = self._manager._workspace_controller.saving
-                    path = saving._workspace_node_path_for_node(node)
+                if target_node_uid is not None or program_id is not None:
                     from erlab.interactive.imagetool.manager._workspace._trust import (
+                        _revision_location,
                         locate_replay_code_entries,
                     )
+
+                    if program_id is not None:
+                        location = _revision_location(program_id)
+                    else:
+                        node = self._manager._tool_graph.nodes.get(
+                            target_node_uid or ""
+                        )
+                        if node is None:
+                            raise _TrustedProvenanceReplayCancelled
+                        saving = self._manager._workspace_controller.saving
+                        location = (
+                            f"{saving._workspace_node_path_for_node(node)}/provenance"
+                        )
 
                     located_entries = locate_replay_code_entries(
                         self._manager._provenance_revisions,
                         spec,
                         entries,
-                        location_prefix=f"{path}/provenance",
+                        location_prefix=location,
                         skip_producer=lambda item: resolve_live(item) is not None,
                     )
                 capability = self._authorize_provenance_execution(
@@ -1873,12 +1883,12 @@ class _LineageController:
             spec,
             target_node_uid=node.uid,
             files=files,
-            staged_resolver=self._checkpoint_resolver(node, inputs),
+            staged_resolver=self._checkpoint_resolver(node.uid, inputs),
         )
 
     def _checkpoint_resolver(
         self,
-        node: _ManagedWindowNode,
+        target_uid: str | None,
         inputs: Mapping[Follow, tuple[str, xr.DataArray]],
     ) -> LiveInputResolver:
         def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
@@ -1889,7 +1899,7 @@ class _LineageController:
                 or uid not in self._manager._tool_graph.nodes
             ):
                 return self._resolve_live_script_input_for_reload(
-                    item, target_node_uid=node.uid
+                    item, target_node_uid=target_uid
                 )
             binding = Follow(uid, item.data_role)
             if binding not in inputs:
@@ -1916,10 +1926,10 @@ class _LineageController:
         return typing.cast("LiveInputResolver", _memoized_live_input_resolver(resolve))
 
     def _checkpoint_provenance(
-        self, node: _ManagedWindowNode, spec: ToolProvenanceSpec
+        self, node: _ManagedWindowNode | None, spec: ToolProvenanceSpec
     ) -> ToolProvenanceSpec | None:
         """Bind the description to the inputs installed in this command."""
-        if node.has_source_binding:
+        if node is not None and node.has_source_binding:
             parent = self._manager._parent_node(node)
             data = parent.current_source_data()
             if node.source_binding is not None:

@@ -1052,7 +1052,11 @@ class _ProvenanceEditController:
         if node.parent_uid is not None:
             return self._manager._operations.parent_selection(node) is not None
         spec = node.passive_displayed_provenance_spec
-        return spec is None or (spec.kind == "full_data" and not spec.operations)
+        return (
+            spec is None
+            or (spec.kind == "full_data" and not spec.operations)
+            or (spec.kind == "script" and bool(spec.replay_inputs))
+        )
 
     def _paste_structured_steps(
         self,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import keyword
 import typing
+import uuid
 from dataclasses import dataclass, field
 
 import xarray as xr
@@ -184,6 +185,32 @@ class _RecipeData:
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, Binding], ...]
     origins: tuple[InputOrigin, ...]
+    code_owner: str | None = field(compare=False)
+
+    def application(self, inputs: tuple[tuple[str, str], ...]) -> Application:
+        """Keep the same operation and owner when the input revisions change."""
+        return Application(
+            self.operation, inputs, self.origins, code_owner=self.code_owner
+        )
+
+
+def can_store_fit_code(operation: ToolProvenanceOperation) -> bool:
+    return getattr(operation, "op", None) in {
+        "fit_rows",
+        "model_fit",
+        "correct_with_edge",
+    }
+
+
+def code_owner_id(operation: ToolProvenanceOperation) -> str | None:
+    """Allocate an owner only for calculations that can contain executable fits."""
+    if can_store_fit_code(operation):
+        return uuid.uuid4().hex
+    return None
+
+
+def code_location(owner: str) -> str:
+    return f"operation-graph/calculations/{owner}"
 
 
 @dataclass(frozen=True, init=False)
@@ -208,6 +235,7 @@ class Recipe:
         operation: ToolProvenanceOperation,
         inputs: tuple[tuple[str, Binding], ...],
         origins: tuple[InputOrigin, ...],
+        code_owner: str | None = None,
     ) -> None:
         _check_slots(operation, tuple(slot for slot, _ in inputs))
         object.__setattr__(
@@ -218,6 +246,7 @@ class Recipe:
                     recorded_operation(operation),
                     inputs,
                     _input_origins(inputs, origins),
+                    code_owner or code_owner_id(operation),
                 )
             ),
         )
@@ -229,15 +258,23 @@ class Recipe:
         inputs: tuple[tuple[str, Binding], ...],
         *,
         origins: tuple[InputOrigin, ...] = (),
+        code_owner: str | None = None,
     ) -> Recipe:
         """Bind an operation and operands already owned by the graph."""
         result = cls.__new__(cls)
-        result._set_snapshot(operation, inputs, origins)
+        result._set_snapshot(operation, inputs, origins, code_owner)
         return result
 
     @property
     def _captured(self) -> _RecipeData:
         return self._settings.value
+
+    @property
+    def code_location(self) -> str:
+        owner = self._captured.code_owner
+        if owner is None:
+            raise ValueError("This operation has no executable code owner")
+        return code_location(owner)
 
     @property
     def operation(self) -> ToolProvenanceOperation:
@@ -267,6 +304,7 @@ class Recipe:
             self._captured.operation,
             inputs,
             origins=_fixed_origins(self._captured.origins),
+            code_owner=self._captured.code_owner,
         )
 
     @classmethod
@@ -392,9 +430,12 @@ class Application:
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, str], ...]
     origins: tuple[InputOrigin, ...] = ()
+    code_owner: str | None = field(default=None, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "operation", recorded_operation(self.operation))
+        if self.code_owner is None:
+            object.__setattr__(self, "code_owner", code_owner_id(self.operation))
         _check_slots(self.operation, tuple(slot for slot, _ in self.inputs))
         for _, node in self.inputs:
             check_id(node)
@@ -431,6 +472,7 @@ class Application:
             self.operation,
             tuple((name, Pin(key)) for name, key in self.inputs),
             origins=_fixed_origins(self.origins),
+            code_owner=self.code_owner,
         )
 
     def apply(

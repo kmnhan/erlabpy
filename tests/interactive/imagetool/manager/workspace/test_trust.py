@@ -844,7 +844,8 @@ def test_replay_review_uses_the_recorded_fit_only():
         store, spec, runtime, location_prefix="target/provenance"
     )
     document = GraphDocument.capture(graph)
-    calculation = document.revisions["first-fit"].calculation
+    calculation = graph.revision("first-fit").producer.code_owner
+    assert calculation != graph.revision("other-fit").producer.code_owner
     (owner,) = [e for e in located if e.location.startswith("operation-graph/")]
     assert owner.location.startswith(f"operation-graph/calculations/{calculation}/")
     assert (

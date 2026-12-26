@@ -2338,11 +2338,8 @@ def test_paste_preserves_both_operations(manager_context, monkeypatch, destinati
         graph = manager._operations.graph
         manager.tree_view.clearSelection()
         pasted = _paste_copied_steps(manager, target, payload)
-        if destination == "script":
-            steps = node.provenance_spec.steps[-2:]
-        else:
-            lineage = graph.recorded_lineage(graph.refresh(node.uid))
-            steps = [row.producer for row in lineage[-2:]]
+        lineage = graph.recorded_lineage(graph.refresh(node.uid))
+        steps = [row.producer for row in lineage[-2:]]
         assert [step.operation.op for step in steps] == ["thin", "qsel_aggregate"]
         xr.testing.assert_identical(pasted, (scan + 1).thin(z=2).qsel.mean("x"))
 

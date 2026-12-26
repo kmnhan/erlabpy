@@ -44,6 +44,7 @@ from erlab._provenance._records import (
     Pin,
     Recipe,
     ToolInput,
+    can_store_fit_code,
     check_id,
     check_output_id,
     validate_tool_selection,
@@ -81,6 +82,15 @@ _Bound = (
 
 class _Call(_Record):
     operation: _Operation
+    code_owner: _Id | None = pydantic.Field(
+        default=None, exclude_if=lambda owner: owner is None
+    )
+
+    @pydantic.model_validator(mode="after")
+    def _check_owner(self) -> typing.Self:
+        if can_store_fit_code(self.operation) != (self.code_owner is not None):
+            raise ValueError("Invalid calculation code owner")
+        return self
 
 
 class _Load(_Record):
@@ -137,6 +147,7 @@ class _RecordedRevision(_Record):
             call.operation,
             self.operands,
             origins=tuple(InputOrigin(*origin) for origin in self.origins),
+            code_owner=call.code_owner,
         )
 
 
@@ -158,10 +169,10 @@ class _Calculations:
         # A document can be edited after capture. Copy a shared setting once.
         self.memo: dict[int, typing.Any] = {}
         self.values: list[_Call | _Load] = []
-        self.indices: dict[tuple[int, FileSource | None], int] = {}
+        self.indices: dict[tuple[int, FileSource | str | None], int] = {}
 
     def index(self, step: Application | Recipe | FileLoad) -> int:
-        key: tuple[int, FileSource | None]
+        key: tuple[int, FileSource | str | None]
         if isinstance(step, FileLoad):
             key = (id(step._captured), step.source)
             if key not in self.indices:
@@ -174,12 +185,13 @@ class _Calculations:
                 )
         else:
             applied = step._captured if isinstance(step, Recipe) else step
-            key = (id(applied.operation), None)
+            key = (id(applied.operation), applied.code_owner)
             if key not in self.indices:
                 self.indices[key] = len(self.values)
                 self.values.append(
                     _Call(
                         operation=copy.deepcopy(applied.operation, self.memo),
+                        code_owner=applied.code_owner,
                     )
                 )
         return self.indices[key]
@@ -710,24 +722,11 @@ class GraphDocument(_Record):
             if isinstance(calculation, _Load):
                 yield calculation.call
 
-    def operations(
-        self, *, recorded: set[str] | None = None
-    ) -> Iterator[tuple[str, ToolProvenanceOperation]]:
-        """Visit all operations, or just those applied to the recorded results."""
-        selected = (
-            None
-            if recorded is None
-            else {
-                self.revisions[key].calculation
-                for key in recorded
-                if key in self.revisions
-            }
-        )
-        for index, calculation in enumerate(self.calculations):
-            if isinstance(calculation, _Call) and (
-                selected is None or index in selected
-            ):
-                yield f"calculations/{index}", calculation.operation
+    def code_operations(self) -> Iterator[tuple[str, ToolProvenanceOperation]]:
+        """Inventory recorded and pending fits independently of the table order."""
+        for call in self.calculations:
+            if isinstance(call, _Call) and call.code_owner is not None:
+                yield call.code_owner, call.operation
 
     def filtered_checkpoint_id(self, uid: str) -> str | None:
         """Locate the displayed values that differ from the saved window source."""
@@ -939,6 +938,7 @@ class GraphDocument(_Record):
                     step.operation,
                     inputs,
                     origins=origins,
+                    code_owner=step.code_owner,
                 )
                 recipes.append(recipe)
 
@@ -961,6 +961,7 @@ class GraphDocument(_Record):
                         (slot, revision(value))
                         for slot, value in saved_revision.operands
                     ),
+                    code_owner=call.code_owner,
                     origins=tuple(
                         InputOrigin(
                             slot, role, window(uid) if uid is not None else None
@@ -1002,6 +1003,8 @@ class GraphDocument(_Record):
         if graph._checkpoint_inputs is not None:
             for key, record in records.items():
                 if record.record.producer is None:
+                    if graph._checkpoint_links is not None:
+                        record.links = graph._checkpoint_links(key)
                     inputs = graph._checkpoint_inputs(key)
                     if record.record.checkpointed:
                         owners[record] = inputs

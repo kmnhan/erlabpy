@@ -116,8 +116,9 @@ def test_replace_console_result_keeps_live_input(
                 xr.testing.assert_identical(tools[2].data, (scan + 1).thin(eV=2))
 
         expected = (scan * 2).thin(eV=2)
-        for scale in (3, 5):
-            if scale == 5:
+        reviewed = current_workspace_code_trust_manifest(manager)
+        for reopen, scale in ((False, 3), (True, 5)):
+            if reopen:
                 workspace.saving._save_workspace_document(path)
                 _open(manager, path)
             source = manager._node_for_target(0)
@@ -125,15 +126,21 @@ def test_replace_console_result_keeps_live_input(
             xr.testing.assert_identical(result.current_public_data(), expected)
             source.slicer_area.replace_source_data(scan * scale)
             manager._flush_idle_work(force=True)
+            assert manager.dependency_status_for_uid(uid) == "changed"
             assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
             expected = (scan * scale * 2).thin(eV=2)
             xr.testing.assert_identical(result.current_public_data(), expected)
+            assert manager.dependency_status_for_uid(uid) == "current"
             graph = manager._operations.graph
             assert graph.followed_entries(uid) == {source.uid}
-            assert isinstance(
-                graph.revision(graph.source_revision(uid)).producer.operation,
-                ThinOperation,
-            )
+            step = graph.revision(graph.source_revision(uid)).producer
+            assert isinstance(step.operation, ThinOperation)
+            if origin == "v3.30.1":
+                (previous,) = dict(step.inputs).values()
+                program = manager._provenance_revisions.get(previous).provenance_spec
+                (operand,) = program.replay_inputs
+                assert operand.revision_id == graph.current_revision(source.uid)
+            assert current_workspace_code_trust_manifest(manager) == reviewed
 
 
 @pytest.mark.parametrize("hidden", [False, True])
