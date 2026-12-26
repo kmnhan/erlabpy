@@ -43,6 +43,8 @@ loaders and concurrent deferred work.
 settings policy. The graph runs native operations locally.
 [Section 72](#72-edge-correction-and-mixed-replay) defines how to publish
 edge corrections and which uses of approved fit objects can run locally.
+[Section 73](#73-inputs-and-approval-across-workflows) keeps the inputs
+of a replaced calculation and the approval of unchanged code.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -5983,6 +5985,45 @@ locations of the fit against the workspace manifest. Two scans can use
 the same reviewed fit while an unrelated script stays paused. If an
 older copy of the same executable content is paused, Refresh requires
 workspace approval. The approval of a file cannot authorize that copy.
+
+### 73. Inputs and approval across workflows
+
+At `e2632b8a3`, replacing a result created in the v3.30.1 console can
+silently disconnect the result from its source. Refresh then succeeds
+with the old values. In a separate case, a change in the order of saved
+calculations can revoke approval of an unchanged edge fit.
+
+Enforce two rules in the graph and the workspace code inventory.
+
+- **Replace preserves the previous calculation.** Keep its exact applied
+  inputs for history and its declared live or fixed inputs for Refresh.
+  An independent array stays fixed. The absence of a native recipe alone
+  cannot make a calculation independent. If the graph cannot retain the
+  declared inputs, reject the change before publication.
+- **Approval follows the owner and the executable content.** Refresh,
+  unrelated edits, Save and reopen must preserve approval of unchanged
+  code. A different owner or different code must have its own approval.
+  A reviewed file cannot authorize a paused copy in another calculation.
+
+1. **Write failing tests first.** Start with a workspace saved by the
+   released Manager. Exercise Replace from a dialog, the console, batch
+   actions and pasted steps. Change the source, refresh, save, reopen
+   and repeat. Compare the values, history and links with the native
+   workflow. Force a change of calculation order for an approved fit.
+   Cover a signed document and a document with unrelated paused code.
+2. **Keep one rule for previous inputs.** Use the recorded calculation
+   and bindings when the graph composes or edits a recipe. Use the
+   existing approved Python replay path for stored Python. Leave graph
+   decisions out of the Manager and keep staged results reversible.
+3. **Use stable owners.** Use the same owner for execution, approval and
+   persistence. Remove searches for a matching fit by value or position.
+   Check changed code, identical independent copies, rejected changes and
+   withdrawal of approval. Preserve the section 72 isolation policy.
+4. **Verify the workflows and cost.** Run the affected graph, Manager,
+   trust, workspace and recovery tests under both Qt bindings. Compare
+   sparse Refresh and visibility saves with `e2632b8a3` through 1,536
+   inputs. Keep graph capture, code scans and array reads out of display
+   saves. Record the evidence and any limits here and in the PR.
 
 ## Review priorities
 
