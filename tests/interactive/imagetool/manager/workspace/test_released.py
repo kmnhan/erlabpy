@@ -43,6 +43,99 @@ def _reject_read(*args, **kwargs):
     pytest.fail("Reading a checkpoint during workspace recovery")
 
 
+@pytest.mark.parametrize("origin", ["v3.30.1", "native"])
+@pytest.mark.parametrize("action", ["dialog", "batch", "console", "paste"])
+def test_replace_console_result_keeps_live_input(
+    qtbot, manager_context, tmp_path, origin, action
+):
+    from erlab._provenance._model import script
+    from erlab._provenance._operations import ThinOperation
+    from erlab.interactive._code_trust import approve_document_trust
+    from erlab.interactive.imagetool.dialogs import ThinDialog
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    path = tmp_path / "replaced.itws"
+    with manager_context() as manager:
+        workspace = manager._workspace_controller
+        tools = ToolsNamespace(manager)
+        if origin == "v3.30.1":
+            _open(manager, _released_workspace(tmp_path, "v3.30.1-console"))
+            workspace._set_workspace_code_trust(
+                approve_document_trust(
+                    manager._workspace_state.code_trust,
+                    current_workspace_code_trust_manifest(manager),
+                )
+            )
+        else:
+            data = xr.DataArray(
+                np.arange(189.0).reshape(9, 21),
+                coords={
+                    "alpha": np.linspace(-1, 1, 9),
+                    "eV": np.linspace(-0.1, 0.1, 21),
+                },
+                name="scan",
+            )
+            manager.add_imagetool(
+                erlab.interactive.itool(data, manager=False, execute=False)
+            )
+            tools.itool(tools[0] * 2, manager=True, execute=False)
+        scan = tools[0].data
+        result = manager._node_for_target(1)
+        uid = result.uid
+        xr.testing.assert_identical(result.current_public_data(), scan * 2)
+        if action == "console":
+            tools[1].replace(tools[1].thin(eV=2))
+        elif action == "paste":
+            manager._provenance_edit_controller._paste_steps_into_node(
+                result,
+                script(
+                    ThinOperation(mode="per_dim", factors={"eV": 2}), start_label="Scan"
+                ),
+            )
+        else:
+            batch = action == "batch"
+            if batch:
+                manager.add_imagetool(
+                    erlab.interactive.itool(scan + 1, manager=False, execute=False)
+                )
+                select_tools(manager, [1, 2])
+            dialog = ThinDialog(
+                result.slicer_area, batch_manager=manager if batch else None
+            )
+            qtbot.addWidget(dialog)
+            dialog.dim_checks["eV"].setChecked(True)
+            dialog.launch_mode_combo.setCurrentIndex(
+                dialog.launch_mode_combo.findData("replace")
+            )
+            dialog.accept()
+            assert dialog.result() == dialog.DialogCode.Accepted
+            if batch:
+                xr.testing.assert_identical(tools[2].data, (scan + 1).thin(eV=2))
+
+        expected = (scan * 2).thin(eV=2)
+        for scale in (3, 5):
+            if scale == 5:
+                workspace.saving._save_workspace_document(path)
+                _open(manager, path)
+            source = manager._node_for_target(0)
+            result = manager._node_for_target(uid)
+            xr.testing.assert_identical(result.current_public_data(), expected)
+            source.slicer_area.replace_source_data(scan * scale)
+            manager._flush_idle_work(force=True)
+            assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+            expected = (scan * scale * 2).thin(eV=2)
+            xr.testing.assert_identical(result.current_public_data(), expected)
+            graph = manager._operations.graph
+            assert graph.followed_entries(uid) == {source.uid}
+            assert isinstance(
+                graph.revision(graph.source_revision(uid)).producer.operation,
+                ThinOperation,
+            )
+
+
 @pytest.mark.parametrize("hidden", [False, True])
 def test_upgrade_released_filter_once(manager_context, tmp_path, hidden):
     path = tmp_path / "filtered.itws"

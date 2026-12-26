@@ -4594,10 +4594,71 @@ def test_custom_edge_correction_keeps_the_recorded_input(
             )
 
 
+@pytest.fixture
+def reverse_revision_order(monkeypatch):
+    """Move new calculations ahead of earlier ones in the saved table."""
+    import itertools
+    import uuid
+
+    from erlab._provenance import _graph
+
+    ids = itertools.count(1_000)
+    monkeypatch.setattr(
+        _graph, "uuid", types.SimpleNamespace(uuid4=lambda: uuid.UUID(int=next(ids)))
+    )
+
+    def reverse():
+        nonlocal ids
+        ids = itertools.count(999, -1)
+
+    return reverse
+
+
+def test_signed_fit_survives_reordered_calculations(
+    qtbot, manager_context, custom_edge_file, tmp_path, reverse_revision_order
+):
+    from erlab._code_trust import CodeTrustReason
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan, fit, review, _ = custom_edge_file
+    path = tmp_path / "signed.itws"
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False))
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0].thin(alpha=2), manager=True, execute=False)
+        result = manager._node_for_target(1)
+        _correct_with_reviewed_fit(qtbot, result, "replace")
+        uid = result.uid
+        _reopen_transform(manager, uid, path)
+        assert manager._workspace_state.code_trust.reason == CodeTrustReason.SIGNATURE
+        signed = current_workspace_code_trust_manifest(manager)
+        assert len(signed.entries) == 1
+        reverse_revision_order()
+        for scale in (2, 3):
+            updated = scan * scale
+            manager._node_for_target(0).slicer_area.replace_source_data(updated)
+            manager._flush_idle_work(force=True)
+            manager._operations.graph.refresh(uid)
+            expected = erlab.analysis.gold.correct_with_edge(
+                updated.thin(alpha=2), fit, shift_coords=False
+            )
+            result = _reopen_transform(manager, uid, path)
+            xr.testing.assert_allclose(result.current_public_data(), expected)
+            assert current_workspace_code_trust_manifest(manager) == signed
+            assert (
+                manager._workspace_state.code_trust.reason == CodeTrustReason.SIGNATURE
+            )
+        review.assert_called_once()
+
+
 def test_reviewed_edge_refresh_keeps_unrelated_script_paused(
-    qtbot, manager_context, custom_edge_file
+    qtbot, manager_context, custom_edge_file, reverse_revision_order
 ):
     from erlab.interactive._code_trust import untrusted_document_trust
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
     from erlab.interactive.imagetool.manager._workspace._trust import (
         current_workspace_code_trust_manifest,
     )
@@ -4621,6 +4682,9 @@ def test_reviewed_edge_refresh_keeps_unrelated_script_paused(
         sources = [manager._node_for_target(i) for i in range(2)]
         for source in sources:
             _correct_with_reviewed_fit(qtbot, source, "nest")
+        reverse_revision_order()
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + 1, manager=True, execute=False)
         for source in sources:
             (uid,) = source._childtool_indices
             updated = source.current_public_data() * 2
@@ -4645,7 +4709,7 @@ def test_reviewing_edge_file_does_not_approve_a_paused_copy(
         current_workspace_code_trust_manifest,
     )
 
-    scan, _, _, _ = custom_edge_file
+    scan, fit, _, _ = custom_edge_file
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         source = manager._node_for_target(0)
@@ -4656,10 +4720,16 @@ def test_reviewing_edge_file_does_not_approve_a_paused_copy(
             untrusted_document_trust(current_workspace_code_trust_manifest(manager))
         )
         _correct_with_reviewed_fit(qtbot, source, "nest")
+        reviewed = source._childtool_indices[-1]
         source.slicer_area.replace_source_data(scan * 2)
         manager._flush_idle_work(force=True)
         with pytest.raises(CancelledError):
             manager._operations.graph.refresh(original)
+        manager._operations.graph.refresh(reviewed)
+        xr.testing.assert_allclose(
+            manager._child_node(reviewed).current_public_data(),
+            erlab.analysis.gold.correct_with_edge(scan * 2, fit, shift_coords=False),
+        )
 
 
 @pytest.mark.parametrize("failure", ["approval", "install", "review"])

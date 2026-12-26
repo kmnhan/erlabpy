@@ -28,6 +28,10 @@ unless specified below. Hide the windows before saving, except for MeshTool.
 
 ## [v3.30.1](https://github.com/kmnhan/erlabpy/tree/dde71605a2ceea84b85d63781606a5f5dbc5c23f) (schema 7)
 
+- **console**. Open `np.arange(189.).reshape(9, 21)` with
+  `alpha = np.linspace(-1, 1, 9)` and `eV = np.linspace(-0.1, 0.1, 21)`.
+  Run `tools.itool(tools[0] * 2, manager=True, execute=False)` in the
+  Manager console and save both windows.
 - **denoise**. Run DenoiseTool on `np.arange(30.).reshape(5, 6) ** 2`
   named `spectrum` on `(beta, eV)`. Use the bundled CPU model with one
   thread, resize to 8 energy and 10 angle points, and turn off test time
