@@ -8762,6 +8762,10 @@ def test_reload_after_replace_uses_one_scan_through_closed_program(
         else:
             index = 2
         tools[index].replace(tools[index] + 1)
+        graph = manager._operations.graph
+        doubled = graph.producer_id(
+            graph.source_revision(manager._node_for_target(1).uid)
+        )
         for parent in (1, 0) if recorded_sum else (0, 1):
             manager.remove_imagetool(parent)
         manager._flush_idle_work(force=True)
@@ -8772,7 +8776,20 @@ def test_reload_after_replace_uses_one_scan_through_closed_program(
         manager.reload_selected()
         xr.testing.assert_identical(tools[index].data, changed * 3 + 1)
         assert reads == [str(path)]
+
+        def reload_owners():
+            graph = manager._operations.graph
+            plan = graph.plan_update(
+                manager._node_for_target(index).uid, command="reload"
+            )
+            return {graph.producer_id(step.revision_id) for step in plan.earlier_steps}
+
+        # Reopen must keep the separate double and sum calculations. Inlining
+        # the double would hide its graph owner even when the values match.
+        owners = reload_owners()
+        assert doubled in owners
         node = _reopen_history(manager, index, tmp_path / "closed.itws")
+        assert reload_owners() == owners
         graph = manager._operations.graph
         updated = scan + 20
         updated.to_netcdf(path, engine="h5netcdf")
@@ -8781,6 +8798,7 @@ def test_reload_after_replace_uses_one_scan_through_closed_program(
         )
         manager.reload_selected()
         xr.testing.assert_identical(tools[index].data, updated * 3 + 1)
+        assert reload_owners() == owners
         # Both calculations start at the same recorded file. Copy Full Code
         # must reconstruct the sum without asking for an intermediate array.
         replay = _replay_node_history(node, {})
@@ -8826,9 +8844,9 @@ def test_closed_script_with_a_fixed_operand_keeps_its_result(
             xr.testing.assert_identical(tools[2].data, scan * 2 + changed)
 
 
-@pytest.mark.parametrize("inline", [True, False], ids=["inline", "by-revision"])
+@pytest.mark.parametrize("source", ["inline", "by-revision", "graph"])
 def test_replaced_script_keeps_nested_inputs_and_approval(
-    manager_context, qtbot, monkeypatch, tmp_path, inline
+    manager_context, qtbot, monkeypatch, tmp_path, source
 ):
     from erlab.interactive.imagetool.manager._workspace._trust import (
         current_workspace_code_trust_manifest,
@@ -8848,12 +8866,20 @@ def test_replaced_script_keeps_nested_inputs_and_approval(
             operation_code="derived = data_0 + 1",
             input_names=("data_0",),
         )
-        if inline:
-            operand = ScriptInput(
-                name="offset", provenance_spec=offset.model_dump(mode="json")
-            )
+        if source == "inline":
+            operand = ScriptInput(name="offset", provenance_spec=offset)
         else:
-            key = manager._provenance_revisions.add(scan + 41, offset)
+            if source == "graph":
+                index = manager.add_imagetool(
+                    itool(scan + 41, manager=False, execute=False),
+                    show=False,
+                    provenance_spec=offset,
+                )
+                window = manager._node_for_target(index)
+                manager._operations.observe(window)
+                key = manager._operations.graph.source_revision(window.uid)
+            else:
+                key = manager._provenance_revisions.add(scan + 41, offset)
             operand = ScriptInput(name="offset", revision_id=key)
         spec = script(
             ScriptCodeOperation(
@@ -8892,14 +8918,84 @@ def test_replaced_script_keeps_nested_inputs_and_approval(
         graph = manager._operations.graph
         approved = current_workspace_code_trust_manifest(manager)
         tools[reference].replace(scan + 50)
+        assert manager._node_for_target(reference).uid in graph.followed_entries(uid)
+        assert graph.is_stale(uid)
         graph.refresh(uid)
         xr.testing.assert_identical(
             tools[result].data, changed - (scan + 51).mean() + 1
         )
         assert current_workspace_code_trust_manifest(manager) == approved
-        _reopen_history(manager, result, tmp_path / "refreshed.itws")
+        node = _reopen_history(manager, result, tmp_path / "refreshed.itws")
         assert current_workspace_code_trust_manifest(manager) == approved
-        manager._operations.graph.reload(uid)
+        graph = manager._operations.graph
+        graph.reload(uid)
+
+        # Revert must restore the applied offset and still follow the reference.
+        tools[reference].replace(scan + 60)
+        editor = manager._provenance_edit_controller
+        manager._set_metadata_node(node)
+        monkeypatch.setattr(editor, "_confirm_revert", lambda: True)
+        editor.revert_row(node.derivation_display_rows[-2])
+        xr.testing.assert_identical(tools[result].data, changed - (scan + 51).mean())
+        assert graph.is_stale(uid)
+        graph.refresh(uid)
+        xr.testing.assert_identical(tools[result].data, changed - (scan + 61).mean())
+        assert not graph.is_stale(uid)
+        assert current_workspace_code_trust_manifest(manager) == approved
+
+
+@pytest.mark.parametrize("source", ["inline", "by-revision", "pinned"])
+def test_reload_a_closed_script_with_a_nested_file_input(
+    manager_context, tmp_path, source
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        store = manager._provenance_revisions
+        raw = ScriptInput(
+            name="data",
+            revision_id=store.add(scan, _manager_replay_file_spec(path)),
+            follow_source=source != "pinned",
+        )
+        doubled = script(
+            ScriptCodeOperation(label="Double", code="derived = data * 2"),
+            start_label="Scan",
+            active_name="derived",
+            primary_input="data",
+            script_inputs=(raw,),
+        )
+        operand = (
+            ScriptInput(name="data", provenance_spec=doubled)
+            if source == "inline"
+            else ScriptInput(name="data", revision_id=store.add(scan * 2, doubled))
+        )
+        offset = script(
+            ScriptCodeOperation(label="Add offset", code="derived = data + 3"),
+            start_label="Double",
+            active_name="derived",
+            primary_input="data",
+            script_inputs=(operand,),
+        )
+        manager.add_imagetool(
+            itool(scan * 2 + 3, manager=False, execute=False),
+            show=False,
+            provenance_spec=offset,
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + 1, manager=True, execute=False)
+        manager.remove_imagetool(0)
+        manager._flush_idle_work(force=True)
+        for delta in (10, 20):
+            if delta == 20:
+                _reopen_history(manager, 1, tmp_path / "nested.itws")
+            updated = scan + delta
+            updated.to_netcdf(path, engine="h5netcdf")
+            manager.get_imagetool(1).slicer_area.reload()
+            expected = scan if source == "pinned" else updated
+            xr.testing.assert_identical(tools[1].data, expected * 2 + 4)
 
 
 @pytest.mark.parametrize("source", ["inline", "by-revision", "seed", "file"])

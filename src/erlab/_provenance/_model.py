@@ -4521,6 +4521,47 @@ def iter_operation_refs(
         )
 
 
+def iter_script_input_sources(
+    script_inputs: Sequence[ScriptInput],
+    *,
+    resolved_input: Callable[[ScriptInput], bool] | None = None,
+    input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+    | None = None,
+) -> Iterator[ScriptInput]:
+    """Follow nested scripts to their live, fixed or external operands.
+
+    A script that opens its own file needs no external operand.
+    """
+    visited: set[str] = set()
+    pending = list(reversed(script_inputs))
+    while pending:
+        item = pending.pop()
+        if not item.follow_source:
+            yield item
+            continue
+        if resolved_input is not None and resolved_input(item):
+            continue
+        if item.node_uid:
+            yield item
+            continue
+        revision = item.producer_revision_id
+        if revision is not None and revision in visited:
+            continue
+        producer = (
+            item.parsed_provenance_spec()
+            if input_provenance_resolver is None
+            else input_provenance_resolver(item)
+        )
+        if producer is None or producer._recording is not None:
+            yield item
+        elif producer.replay_inputs:
+            if revision is not None:
+                visited.add(revision)
+            pending.extend(reversed(producer.replay_inputs))
+        elif producer.file_load_source is None:
+            yield item
+
+
 def script_inputs_dependency_refs(
     script_inputs: Sequence[ScriptInput],
     *,
@@ -4529,40 +4570,22 @@ def script_inputs_dependency_refs(
     | None = None,
 ) -> tuple[ScriptInputDependencyRef, ...]:
     """Return the live dependencies selected by named input resolution."""
-    refs: list[ScriptInputDependencyRef] = []
-    visited: set[str] = set()
-    pending = list(reversed(script_inputs))
-    while pending:
-        script_input = pending.pop()
-        if not script_input.follow_source or (
-            resolved_input is not None and resolved_input(script_input)
-        ):
-            continue
-        if script_input.node_uid:
-            refs.append(
-                ScriptInputDependencyRef(
-                    name=script_input.name,
-                    label=script_input.label,
-                    node_uid=script_input.node_uid,
-                    node_snapshot_token=script_input.node_snapshot_token,
-                    data_role=script_input.data_role,
-                    revision_id=script_input.revision_id,
-                )
-            )
-            continue
-        revision = script_input.producer_revision_id
-        if revision is not None:
-            if revision in visited:
-                continue
-            visited.add(revision)
-        producer = (
-            script_input.parsed_provenance_spec()
-            if input_provenance_resolver is None
-            else input_provenance_resolver(script_input)
+    return tuple(
+        ScriptInputDependencyRef(
+            name=item.name,
+            label=item.label,
+            node_uid=item.node_uid,
+            node_snapshot_token=item.node_snapshot_token,
+            data_role=item.data_role,
+            revision_id=item.revision_id,
         )
-        if producer is not None and producer._recording is None:
-            pending.extend(reversed(producer.replay_inputs))
-    return tuple(refs)
+        for item in iter_script_input_sources(
+            script_inputs,
+            resolved_input=resolved_input,
+            input_provenance_resolver=input_provenance_resolver,
+        )
+        if item.follow_source and item.node_uid
+    )
 
 
 def script_input_dependency_refs(

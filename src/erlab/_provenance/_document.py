@@ -1060,7 +1060,7 @@ class GraphDocument(_Record):
         if graph._checkpoint_inputs is not None:
             for key, record in records.items():
                 if record.record.producer is None:
-                    operands = graph._checkpoint_inputs(key)
+                    operands = graph._checkpoint_inputs(key, records.keys())
                     # A detached program can read the result of another one.
                     # Resolve both in dependency order, regardless of save order.
                     if operands.links is not None:

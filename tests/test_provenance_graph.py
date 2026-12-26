@@ -197,7 +197,7 @@ def test_only_latest_of_two_delayed_reads_follows_on_refresh(graph):
 def test_replace_rejects_unrecorded_live_inputs(partial):
     from erlab._provenance._graph import CheckpointInputs
 
-    def inputs(key):
+    def inputs(key, _graph_revisions):
         if key == "previous" and partial:
             return CheckpointInputs((scan,), (("data", Follow("scan"), scan),))
         return CheckpointInputs()
@@ -7995,7 +7995,9 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     inputs = {}
     graph = ProvenanceGraph(
         source_state_changed=stale.append,
-        checkpoint_inputs=lambda key: CheckpointInputs(inputs.get(key, ())),
+        checkpoint_inputs=lambda key, _graph_revisions: CheckpointInputs(
+            inputs.get(key, ())
+        ),
     )
     graph.add_source("source", xr.DataArray(2))
     operand = graph.add_source("reference", xr.DataArray(4))

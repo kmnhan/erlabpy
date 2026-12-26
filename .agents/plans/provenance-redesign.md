@@ -6191,6 +6191,95 @@ values, runs approved Python and presents the result.
    both Qt bindings. Review the diff against the guarantees, record the
    evidence and report any remaining limits.
 
+#### History and approval
+
+Delete and Revert now use the previous calculation in the graph.
+Its applied inputs determine the restored values and whether they
+are stale. Its live bindings select the next inputs. Two operands
+can use the same array and only one can follow changes to that array.
+
+ImageTool and the Manager use the same graph update for Reload Data.
+Dependency tracking and Reload follow the inputs of nested scripts
+until they reach a window, a fixed input or an existing graph step.
+During Open the graph supplies the IDs of the steps it is about to
+restore. The reader keeps each of those calculations separate. The
+graph follows their inputs when a scan changes, including through a
+mixture of native calculations and saved scripts.
+
+If a window closed before the first update, the graph can still read
+its input links without loading its array. Reload rebuilds a closed
+calculation when all its inputs lead to closed files. A live window,
+a pin or an independent array keeps that closed calculation fixed.
+Copy Full Code uses the recorded inputs, including the original scan
+when a closed calculation still depends on it.
+
+The displayed and retained copies of a program share its graph owner.
+Approval for a tool or a program outside the graph uses its window ID.
+Reindex only changes the row. For released workspaces, Open verifies
+the saved locations before assigning approval to the loaded windows.
+Partial approval still lasts only for the session.
+
+#### Regression checks
+
+The first nine cases failed at `7bc295abc`. In a v3.30.1 console
+workspace all four Replace commands now preserve the live input through
+both Delete and Revert. After a threefold change to the scan, Refresh
+gives a maximum of 1,128. After Save and reopen, a fivefold change
+gives 1,880. An unreviewed copy stays paused after Reindex.
+
+A second check added the scan to twice that scan from another window.
+After both inputs closed, Reload read the file once and gave a maximum
+of 63. Closing only the intermediate window gave 43 because its saved
+maximum was 22. The checks compare the arrays, the calculation owners
+in the reload plan and the output of Copy Full Code. They also cover
+an inline file input, a file referenced by revision, a nested script
+and a pinned input. A failed deferred read or a rejected editor
+attachment leaves the previous result and bindings intact.
+
+I also repeated Reload ten times for each of six combinations of
+Replace and window closure, reopening twice in each case. Each run kept
+the same number of revisions and checkpoints (three to five) and two
+code entries. The arrays matched after all 60 updates.
+
+#### Cost of a data change
+
+On macOS with Python 3.14 and PyQt6, I saved and reopened signed
+workspaces with a 4 × 6 scan and a DerivativeTool. Another 64 hidden
+windows each took the mean of 1, 6 or 24 independent 2 × 3 arrays with
+file inputs. The workspace sizes were 0.93, 3.16 and 11.22 MB on main
+and 0.74, 2.32 and 8.05 MB on the PR. These small arrays isolate the
+cost of unrelated inputs.
+
+Each cell gives the median in milliseconds on main (`1c6baf62e`),
+before this section (`7bc295abc`) and after the data update changes
+(`ad0b7005d`), in that order.
+
+| Unrelated inputs | Replace source data | Watched variable | DerivativeTool Refresh | Visibility save |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 2.13 / 10.92 / 1.38 | 210.62 / 20.74 / 2.68 | 219.34 / 13.05 / 2.76 | 278.36 / 3.16 / 3.22 |
+| 384 | 2.09 / 24.98 / 1.40 | 869.96 / 48.40 / 2.70 | 861.99 / 26.72 / 2.65 | 1059.42 / 3.24 / 3.20 |
+| 1,536 | 2.19 / 77.90 / 1.44 | 3181.58 / 150.01 / 3.10 | 3127.75 / 80.18 / 2.75 | 4113.78 / 3.18 / 3.16 |
+
+I measured ten updates after one warmup. Source replacement and the
+watched update include pending Manager work. I timed manual Refresh
+separately, with automatic updates off. The displayed arrays matched
+the new data. Before the change, source replacement and Refresh each
+inspected all code twice. A watched update did so four times. These
+updates now require no workspace code scan. Changes to executable
+content or its owner still require review.
+
+For visibility saves, I showed or hid one window, processed Qt events
+and timed the native save through its completion callback. After four
+warmups I measured 20 saves on main and 160 per PR build, reversing
+the build order for the second run. Neither PR build captured the graph
+or inspected the code. At 1,536 inputs the 95th percentile went from
+3.68 to 3.58 ms.
+
+The [graph benchmark](../../scripts/benchmarks/provenance/graph.py)
+visited five inputs and ran four calculations for both 1,000 and
+10,000 entries. Across four runs per build the median Refresh time
+went from 0.505 to 0.512 ms and from 0.495 to 0.495 ms, respectively.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

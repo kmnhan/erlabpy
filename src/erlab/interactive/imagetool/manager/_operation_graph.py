@@ -264,9 +264,11 @@ class _ManagedOperations(QtCore.QObject):
             reviewed.extend(placement.reviewed_entries)
         return tuple(reviewed)
 
-    def _checkpoint_inputs(self, key: str) -> CheckpointInputs:
+    def _checkpoint_inputs(
+        self, key: str, graph_revisions: Collection[str]
+    ) -> CheckpointInputs:
         """Keep the parent binding of a released output with an export script."""
-        inputs = self.revisions.checkpoint_inputs(key)
+        inputs = self.revisions.checkpoint_inputs(key, graph_revisions)
         if inputs.links and (uid := self.revisions.owner(key)) is not None:
             node = self.manager._tool_graph.nodes.get(uid)
             if node is not None and node.is_imagetool and node.has_source_binding:

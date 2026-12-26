@@ -31,10 +31,9 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
     _normalize_legacy_script_input,
-    has_file_load_source,
+    iter_script_input_sources,
     operation_group_range,
     parse_tool_provenance_spec,
-    script_input_dependency_refs,
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
@@ -436,7 +435,9 @@ class _ProvenanceRevisionStore:
             self._data[key] = self._data[revision_id]
         return key
 
-    def checkpoint_inputs(self, key: str) -> CheckpointInputs:
+    def checkpoint_inputs(
+        self, key: str, graph_revisions: Collection[str]
+    ) -> CheckpointInputs:
         """Retain the recorded operands and the checkpoint needed for Revert."""
         record = self._records.get(key)
         if record is None:
@@ -450,26 +451,30 @@ class _ProvenanceRevisionStore:
         spec = record.provenance_spec
         if spec is None or (not spec.replay_inputs and spec.file_load_source is None):
             return CheckpointInputs(inputs)
-        links: list[tuple[str, Follow | EarlierStep, str | None]] = [
-            (ref.name, Follow(ref.node_uid, ref.data_role), ref.revision_id)
-            for ref in script_input_dependency_refs(
-                spec, input_provenance_resolver=self.input_producer
-            )
-        ]
+
+        def producer(item: ScriptInput) -> ToolProvenanceSpec | None:
+            # On reopen the graph is still staged. Its calculations remain
+            # separate steps even when the store also has their scripts.
+            if item.producer_revision_id in graph_revisions:
+                return None
+            return self.input_producer(item)
+
         # A pin and a live operand can name the same revision. The set
         # of retained arrays cannot distinguish these two slots.
+        links: list[tuple[str, Follow | EarlierStep, str | None]] = []
         fixed = False
-        for item in spec.replay_inputs:
+        for item in iter_script_input_sources(
+            spec.replay_inputs, input_provenance_resolver=producer
+        ):
             if not item.follow_source:
                 fixed = True
-            elif item.node_uid is None:
-                # A script can read its own file, inline or by revision.
-                if has_file_load_source(self.input_producer(item)):
-                    continue
-                if (parent := item.producer_revision_id) is not None:
-                    links.append((item.name, EarlierStep(parent), parent))
-                else:
-                    fixed = True
+            elif item.node_uid:
+                source = Follow(item.node_uid, item.data_role)
+                links.append((item.name, source, item.revision_id))
+            elif (parent := item.producer_revision_id) is not None:
+                links.append((item.name, EarlierStep(parent), parent))
+            else:
+                fixed = True
         return CheckpointInputs(
             inputs,
             tuple(links),
