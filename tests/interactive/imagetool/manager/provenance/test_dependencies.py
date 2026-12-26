@@ -8617,9 +8617,7 @@ def test_reload_rejects_mixed_versions_of_one_dataset(
         xr.testing.assert_equal(total.current_source_data(), updated.a + updated.b)
 
 
-def _open_mixed_sum(manager, qtbot, monkeypatch, path):
-    from erlab.interactive.imagetool.manager._console import ToolsNamespace
-
+def _open_scan(manager, qtbot, path):
     scan = xr.DataArray(
         np.arange(12.0).reshape(3, 4),
         dims=("x", "y"),
@@ -8632,6 +8630,13 @@ def _open_mixed_sum(manager, qtbot, monkeypatch, path):
     )
     with qtbot.waitSignal(handler.sigFinished):
         handler.start()
+    return scan
+
+
+def _open_mixed_sum(manager, qtbot, monkeypatch, path):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = _open_scan(manager, qtbot, path)
     script_index = _double_first_scan(manager, scan)
     tools = ToolsNamespace(manager)
     tools.itool(tools[script_index] + tools[0], manager=True, execute=False)
@@ -8690,6 +8695,43 @@ def test_reload_after_replace_uses_one_scan_through_closed_program(
         )
         manager.reload_selected()
         xr.testing.assert_identical(tools[index].data, updated * 3 + 1)
+
+
+def test_closed_script_with_a_fixed_operand_keeps_its_result(
+    manager_context, qtbot, tmp_path
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from tests.interactive.imagetool.manager.helpers import legacy_script_inputs
+
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        scan = _open_scan(manager, qtbot, path)
+        # Both slots used the same revision. Only one follows future scans.
+        live, fixed = legacy_script_inputs(manager, (0, 0), input_names=("a", "b"))
+        spec = script(
+            ScriptCodeOperation(label="Sum", code="derived = a + b"),
+            start_label="Sum",
+            active_name="derived",
+            script_inputs=(live, fixed.model_copy(update={"follow_source": False})),
+        )
+        manager.add_imagetool(
+            itool(scan * 2, manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        tools.itool(tools[1] + tools[0], manager=True, execute=False)
+        manager.remove_imagetool(0)
+        manager.remove_imagetool(1)
+        manager._flush_idle_work(force=True)
+        for delta in (10, 20):
+            if delta == 20:
+                _reopen_history(manager, 2, tmp_path / "fixed.itws")
+            changed = scan + delta
+            changed.to_netcdf(path, engine="h5netcdf")
+            graph = manager._operations.graph
+            graph.reload(manager._node_for_target(2).uid)
+            xr.testing.assert_identical(tools[2].data, scan * 2 + changed)
 
 
 @pytest.mark.parametrize("inline", [True, False], ids=["inline", "by-revision"])

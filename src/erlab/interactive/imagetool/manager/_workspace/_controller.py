@@ -183,11 +183,13 @@ class _WorkspaceController:
     ) -> _DocumentTrust:
         if workspace_trust.workspace_path_is_trusted(path):
             return trusted_location_document_trust()
+        loaded_locations: dict[str, str] = {}
         try:
             imported_manifest = workspace_trust.workspace_code_trust_manifest(
                 manifest,
                 selected_paths=selected_paths,
                 inspections=self._provenance_inspections,
+                loaded_locations=loaded_locations,
             )
         except (TypeError, ValueError):
             logger.warning(
@@ -203,7 +205,7 @@ class _WorkspaceController:
                     manifest, inspections=self._provenance_inspections
                 )
         return workspace_trust.load_workspace_code_trust(
-            manifest, imported_manifest, complete
+            imported_manifest, complete, loaded_locations
         )
 
     def _legacy_workspace_code_trust(

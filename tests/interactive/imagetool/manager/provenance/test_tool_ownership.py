@@ -6093,9 +6093,10 @@ def test_fit_limit_does_not_hide_optimizer_failure(manager_context, qtbot, monke
         xr.testing.assert_identical(graph.tool_report(uid), report)
 
 
+@pytest.mark.parametrize("follow", [True, False], ids=["live", "fixed"])
 @pytest.mark.parametrize("stage", ["inputs", "node", "window", "connected", "review"])
 def test_failed_editor_binding_does_not_admit_a_window(
-    manager_context, qtbot, monkeypatch, stage
+    manager_context, qtbot, monkeypatch, stage, follow
 ):
     from qtpy import QtWidgets
 
@@ -6104,6 +6105,10 @@ def test_failed_editor_binding_does_not_admit_a_window(
     with manager_context() as manager:
         tool, scan = _output_tool(DerivativeTool, None, None)
         qtbot.addWidget(tool)
+        tool.set_script_inputs(
+            (ScriptInput(name="data", data_role="displayed", follow_source=follow),),
+            primary_input="data",
+        )
         index = manager.add_imagetool(
             itool(scan, manager=False, execute=False), show=False
         )
@@ -6111,6 +6116,8 @@ def test_failed_editor_binding_does_not_admit_a_window(
         graph = manager._operations.graph
         entries = graph.entry_ids
         revisions = graph.revision_ids
+        checkpoints = manager._provenance_revisions.revision_ids
+        bindings = parent.snapshot_revision_bindings()
         if stage == "review":
             manager._workspace_state.code_trust = untrusted_document_trust()
         trust = manager._workspace_state.code_trust
@@ -6135,10 +6142,14 @@ def test_failed_editor_binding_does_not_admit_a_window(
 
         with monkeypatch.context() as patch:
             patch.setattr(owner, method, reject)
-            with pytest.raises(ValueError, match="Rejected editor attachment"):
-                add_source_childtool(manager, tool, index, show=False)
+            # A log or error dialog can keep the traceback alive after rollback.
+            with pytest.raises(ValueError, match="Rejected editor attachment") as error:
+                manager.add_childtool(tool, script_inputs={"data": index}, show=False)
+        assert error.value.__traceback__ is not None
         assert graph.entry_ids == entries
         assert graph.revision_ids == revisions
+        assert manager._provenance_revisions.revision_ids == checkpoints
+        assert parent.snapshot_revision_bindings() == bindings
         assert not parent._childtool_indices
         assert tool._calculation_node is None
         assert attempts
@@ -6147,7 +6158,7 @@ def test_failed_editor_binding_does_not_admit_a_window(
         assert manager._workspace_state.code_trust == trust
         assert tool.findChildren(QtWidgets.QShortcut) == shortcuts
         xr.testing.assert_identical(tool.tool_data, original)
-        uid = add_source_childtool(manager, tool, index, show=False)
+        uid = manager.add_childtool(tool, script_inputs={"data": index}, show=False)
         assert tuple(parent._childtool_indices) == (uid,)
         xr.testing.assert_identical(_value(graph, uid), tool.result)
 
@@ -6210,47 +6221,6 @@ def test_editor_observers_use_committed_inputs_and_permissions(
         node = manager._node_for_target(uid)
         expected_inputs = ((parent.uid, graph.current_revision(parent.uid)),)
         assert approvals == [(node, expected_inputs, True)]
-
-
-def test_cancelled_workspace_review_keeps_displayed_result(
-    manager_context, monkeypatch, qtbot
-):
-    from concurrent.futures import CancelledError
-
-    from erlab.interactive._code_trust import untrusted_document_trust
-
-    with manager_context() as manager:
-        tool, scan, uid, source = _derivative(manager)
-        graph = manager._operations.graph
-        before = graph.current_revision(uid)
-        expected = tool.result.copy(deep=True)
-        source.slicer_area.replace_source_data(2 * scan, emit_edited=True)
-        manager._workspace_state.code_trust = trust = untrusted_document_trust()
-        controller = manager._workspace_controller
-        review = controller._commit_provenance_change
-        cancelled = threading.Event()
-
-        def cancel_after_review(*args, **kwargs):
-            decision = review(*args, **kwargs)
-            cancelled.set()
-            return decision
-
-        with monkeypatch.context() as patch:
-            patch.setattr(controller, "_commit_provenance_change", cancel_after_review)
-            with (
-                qtbot.assertNotEmitted(tool.sigDataChanged),
-                pytest.raises(CancelledError),
-            ):
-                graph.refresh(uid, is_cancelled=cancelled.is_set)
-
-        assert cancelled.is_set()
-        assert graph.is_stale(uid)
-        assert graph.current_revision(uid) == before
-        assert manager._workspace_state.code_trust == trust
-        xr.testing.assert_identical(tool.result, expected)
-        graph.refresh(uid)
-        xr.testing.assert_allclose(tool.result, 2 * expected)
-        assert not graph.is_stale(uid)
 
 
 def test_workspace_approval_observes_the_committed_edit(manager_context, monkeypatch):

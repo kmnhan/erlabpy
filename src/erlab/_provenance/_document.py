@@ -1064,7 +1064,7 @@ class GraphDocument(_Record):
         for key in TopologicalSorter(dependencies).static_order():
             records[key].parents = tuple(records[p] for p in dependencies[key])
             if key in programs:
-                records[key].links = programs[key].bindings(records)
+                programs[key].bind(records[key], records)
         staged._revisions.update(records)
 
         for owner, inputs in owners.items():

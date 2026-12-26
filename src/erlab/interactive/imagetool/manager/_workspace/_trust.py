@@ -393,10 +393,12 @@ def workspace_code_trust_manifest(
     *,
     selected_paths: set[str] | None = None,
     inspections: ProvenanceInspections | None = None,
+    loaded_locations: dict[str, str] | None = None,
 ):
     """Build the signed executable manifest from workspace metadata only."""
     inventory = _CodeInventory(inspections)
     entries = []
+    released = int(workspace_manifest.get("schema_version", 1)) < 8
     document = workspace_format._workspace_operation_graph(workspace_manifest)
     for node_entry in workspace_format._iter_workspace_manifest_node_entries(
         workspace_manifest
@@ -421,9 +423,12 @@ def workspace_code_trust_manifest(
         tool_manifest = _tool_code_trust_from_attrs(
             attrs, graph_inputs=entry is not None and bool(entry.tracked_inputs)
         )
-        entries += _node_code_trust_entries(
+        # Released workspaces signed the saved path. Verify that exact
+        # manifest before binding its entries to the loaded windows.
+        stable = node_location(uid) if uid is not None else path
+        window_entries = _node_code_trust_entries(
             inventory,
-            node_location(uid) if uid is not None else path,
+            path if released else stable,
             attrs,
             tool_manifest,
             document=document,
@@ -434,6 +439,10 @@ def workspace_code_trust_manifest(
                 else (_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,)
             ),
         )
+        entries.extend(window_entries)
+        if released and loaded_locations is not None and stable != path:
+            for code in window_entries:
+                loaded_locations[code.location] = stable + code.location[len(path) :]
     entries.extend(
         _history_code_trust_entries(
             inventory,
@@ -446,43 +455,25 @@ def workspace_code_trust_manifest(
 
 
 def load_workspace_code_trust(
-    workspace: Mapping[str, typing.Any],
     selected: CodeTrustManifest,
     complete: CodeTrustManifest | None,
+    loaded_locations: Mapping[str, str],
 ) -> _DocumentTrust:
     """Verify the saved addresses before using stable window IDs in memory."""
-    if int(workspace.get("schema_version", 1)) >= 8:
-        return (
-            load_document_trust(selected)
-            if complete is None
-            else load_imported_document_trust(complete, selected)
-        )
-
-    # The released format signed storage paths. Substitute only the prefix
-    # of each window in that file. Keep entry order, context and code intact.
-    paths = {
-        node["uid"]: node["path"]
-        for node in workspace_format._iter_workspace_manifest_node_entries(workspace)
-        if "uid" in node and "path" in node
-    }
-
-    def saved(manifest: CodeTrustManifest) -> CodeTrustManifest:
-        entries = []
-        for entry in manifest.entries:
-            match entry.location.split("/", 2):
-                case ["nodes", uid, suffix] if uid in paths:
-                    entry = dataclasses.replace(
-                        entry, location=f"{paths[uid]}/{suffix}"
-                    )
-            entries.append(entry)
-        return dataclasses.replace(manifest, entries=tuple(entries))
-
     trust = (
-        load_document_trust(saved(selected))
+        load_document_trust(selected)
         if complete is None
-        else load_imported_document_trust(saved(complete), saved(selected))
+        else load_imported_document_trust(complete, selected)
     )
-    return _document_trust(trust.reason, selected)
+    if not loaded_locations:
+        return trust
+    entries = tuple(
+        dataclasses.replace(entry, location=loaded_locations[entry.location])
+        if entry.location in loaded_locations
+        else entry
+        for entry in selected.entries
+    )
+    return _document_trust(trust.reason, dataclasses.replace(selected, entries=entries))
 
 
 def current_workspace_code_trust_manifest(

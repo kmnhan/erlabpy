@@ -275,9 +275,7 @@ class _ProvenanceEditController:
                         "resolved_revision_id": None,
                         "source_spec": None,
                         "fallback_role": "raw",
-                        "provenance_spec": None
-                        if spec is None
-                        else spec.model_dump(mode="json"),
+                        "provenance_spec": None,
                     }
                 ),
             )
@@ -373,15 +371,15 @@ class _ProvenanceEditController:
                 "source_spec": None,
                 "resolved_revision_id": None,
                 "fallback_role": "raw",
-                "provenance_spec": None if raw is None else raw.model_dump(mode="json"),
+                "provenance_spec": None,
             }
         )
         for end in range(1, len(source.operations) + 1):
             relative = source.model_copy(
                 update={"source_operations": source.operations[:end]}
             )
-            # Restore the saved input, then apply only the relative selection.
-            # Keep its raw fallback and the owner's source-following policy.
+            # The referenced checkpoint owns its program. Only the relative
+            # selection belongs to this window.
             restored = script(
                 start_label=candidate.start_label or "Restore saved input",
                 active_name=candidate.active_name or "derived",

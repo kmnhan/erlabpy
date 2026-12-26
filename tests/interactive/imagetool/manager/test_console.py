@@ -4357,7 +4357,10 @@ def test_manager_reload_script_inputs_rebuilds_live_nested_input(
         nested_wrapper = manager._tool_graph.root_wrappers[2]
         assert rebuilt_input.node_uid == nested_wrapper.uid
         assert rebuilt_input.node_snapshot_token == nested_wrapper.snapshot_token
-        nested_spec = rebuilt_input.parsed_provenance_spec()
+        assert rebuilt_input.revision_id == manager._operations.graph.current_revision(
+            nested_wrapper.uid
+        )
+        nested_spec = manager._provenance_revisions.input_producer(rebuilt_input)
         assert nested_spec is not None
         assert [source.node_uid for source in nested_spec.script_inputs] == [
             manager._tool_graph.root_wrappers[0].uid,

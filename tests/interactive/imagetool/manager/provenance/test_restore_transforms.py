@@ -835,9 +835,15 @@ def test_selected_input_revert_preserves_exact_raw_revision_code_approval(
         )
         controller.revert_row(row)
         xr.testing.assert_identical(node.slicer_area._data, expected)
+        raw_input = node.provenance_spec.root_input
+        assert raw_input is not None
+        assert raw_input.producer_revision_id == captured.revision_id
         stored_entries = provenance_code_trust_entries(
-            node.provenance_spec, location_prefix="runtime"
+            node.provenance_spec,
+            location_prefix="runtime",
+            input_store=manager._provenance_revisions,
         )
+        assert stored_entries
         assert (
             node.slicer_area._stored_code_authorizer(stored_entries) is not None
         ) is approved
@@ -1103,9 +1109,11 @@ def test_exact_selected_checkpoint_revert_keeps_pin_without_replaying_fit(
                 )
             )
             assert not controller._can_revert_row(node, current_row)[0]
+            assert node.provenance_spec.root_input.producer_revision_id == checkpoint
             entries = provenance_code_trust_entries(
-                node.provenance_spec, location_prefix="runtime"
+                node.provenance_spec, location_prefix="runtime", input_store=store
             )
+            assert entries
             assert (
                 node.slicer_area._stored_code_authorizer(entries) is not None
             ) is approved
@@ -1143,9 +1151,11 @@ def test_exact_selected_checkpoint_revert_keeps_pin_without_replaying_fit(
             assert saved_input.revision_id == checkpoint
             assert saved_input.source_spec is None
             store.bind(node.current_revision_id, node.provenance_spec)
+            assert node.provenance_spec.root_input.producer_revision_id == checkpoint
             entries = provenance_code_trust_entries(
-                node.provenance_spec, location_prefix="runtime"
+                node.provenance_spec, location_prefix="runtime", input_store=store
             )
+            assert entries
             assert (
                 node.slicer_area._stored_code_authorizer(entries) is not None
             ) is approved

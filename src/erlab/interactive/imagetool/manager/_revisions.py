@@ -465,6 +465,13 @@ class _ProvenanceRevisionStore:
                 and item.follow_source
                 and (key := item.producer_revision_id) is not None
             ),
+            # A pin and a live operand can name the same revision. The set
+            # of retained arrays cannot distinguish these two slots.
+            has_unbound_inputs=any(
+                not item.follow_source
+                or (item.node_uid is None and item.producer_revision_id is None)
+                for item in spec.replay_inputs
+            ),
         )
 
     def retain_inputs(self, owner: object, roots: Collection[str]) -> None:

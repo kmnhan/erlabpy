@@ -4,6 +4,7 @@ import importlib.metadata
 import io
 import json
 import sys
+import threading
 import typing
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -300,6 +301,55 @@ def fitted_tool_input():
     selected = spec.apply(scan, authorization=capability)
     item = ScriptInput(name="data", source_spec=spec.model_dump(mode="json"))
     return scan, selected, item, entries[0]
+
+
+def test_cancelled_workspace_review_keeps_displayed_result(
+    manager_context, fitted_tool_input, tmp_path, monkeypatch, qtbot
+):
+    from concurrent.futures import CancelledError
+
+    from erlab.interactive.derivative import DerivativeTool
+
+    with manager_context() as manager:
+        scan, selected, item, _ = fitted_tool_input
+        manager.add_imagetool(ImageTool(scan, _in_manager=True), show=False)
+        tool = DerivativeTool(selected)
+        tool.set_script_inputs((item,), primary_input="data")
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        manager._node_for_target(uid)._set_source_auto_update(False)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(tmp_path / "fit.itws")
+        trust = manager._workspace_state.code_trust
+        assert _trust_uses_saved_signature(trust)
+        source = manager._node_for_target(0)
+        graph = manager._operations.graph
+        before = graph.current_revision(uid)
+        expected = tool.result.copy(deep=True)
+        source.slicer_area.replace_source_data(2 * scan, emit_edited=True)
+        review = controller._commit_provenance_change
+        cancelled = threading.Event()
+
+        def cancel_after_review(*args, **kwargs):
+            decision = review(*args, **kwargs)
+            cancelled.set()
+            return decision
+
+        with monkeypatch.context() as patch:
+            patch.setattr(controller, "_commit_provenance_change", cancel_after_review)
+            with (
+                qtbot.assertNotEmitted(tool.sigDataChanged),
+                pytest.raises(CancelledError),
+            ):
+                graph.refresh(uid, is_cancelled=cancelled.is_set)
+
+        assert cancelled.is_set()
+        assert graph.is_stale(uid)
+        assert graph.current_revision(uid) == before
+        assert manager._workspace_state.code_trust == trust
+        xr.testing.assert_identical(tool.result, expected)
+        graph.refresh(uid)
+        xr.testing.assert_allclose(tool.tool_data, 2 * selected)
+        assert not graph.is_stale(uid)
 
 
 def test_paused_tool_cannot_run_its_selection_during_attachment(

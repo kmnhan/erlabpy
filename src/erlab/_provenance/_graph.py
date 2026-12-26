@@ -230,14 +230,15 @@ class CheckpointInputs(typing.NamedTuple):
     revisions: Collection[str] = ()
     # None is an array. A program can read its own files with no graph bindings.
     links: CheckpointLinks | None = None
+    has_unbound_inputs: bool = False
 
-    def bindings(
-        self, revisions: Mapping[str, _StoredRevision]
-    ) -> CheckpointLinks | None:
-        """Keep anonymous producers only when the graph can replay them."""
+    def bind(
+        self, stored: _StoredRevision, revisions: Mapping[str, _StoredRevision]
+    ) -> None:
+        """Keep track of operands outside the graph when admitting a program."""
         if self.links is None:
-            return None
-        return tuple(
+            return
+        stored.links = tuple(
             (name, source, key)
             for name, source, key in self.links
             if isinstance(source, Follow)
@@ -245,6 +246,9 @@ class CheckpointInputs(typing.NamedTuple):
                 source.revision_id in revisions
                 and revisions[source.revision_id].replayable
             )
+        )
+        stored.has_unbound_inputs = self.has_unbound_inputs or len(stored.links) != len(
+            self.links
         )
 
 
@@ -280,6 +284,7 @@ class _StoredRevision:
     # The stored program supplies these names and applied revisions on admission.
     # They remain available when Replace removes the program's window.
     links: CheckpointLinks | None = None
+    has_unbound_inputs: bool = False
 
     @property
     def replayable(self) -> bool:
@@ -888,6 +893,7 @@ class _Evaluation:
                         if isinstance(source, Follow):
                             self.values[Pin(used)] = self.values[source]
                         links.append((name, owned, used))
+                stored.has_unbound_inputs |= len(links) != len(stored.links)
                 stored.links = tuple(links)
             producer = stored.record.producer
             if not isinstance(producer, Application):
@@ -1283,7 +1289,7 @@ class _Publication:
                 stored.links is None
                 and stored.record.revision_id not in self.graph._revisions
             ):
-                stored.links = operands.bindings(self.graph._revisions)
+                operands.bind(stored, self.graph._revisions)
             if inputs := self.graph._reader_inputs(operands.revisions, self):
                 self.readers[stored] = inputs
 
@@ -2116,17 +2122,23 @@ class ProvenanceGraph:
         file_load: FileLoad | None = None,
         backing: FileVersion | None = None,
         display: ToolProvenanceOperation | DisplayFilter | None = None,
+        rollback: ExitStack | None = None,
     ) -> None:
         """Bind an already protected checkpoint from the host revision store."""
         self._write_generation()
         self._bind_checkpoint(
             CapturedCheckpoint(
                 entry_id, revision_id, owned, file_load, display, backing
-            )
+            ),
+            rollback=rollback,
         )
 
     def _bind_checkpoint(
-        self, checkpoint: CapturedCheckpoint, publication: _Publication | None = None
+        self,
+        checkpoint: CapturedCheckpoint,
+        publication: _Publication | None = None,
+        *,
+        rollback: ExitStack | None = None,
     ) -> None:
         entry_id, revision_id = checkpoint.entry_id, checkpoint.revision_id
         owned, display = checkpoint.data, checkpoint.display
@@ -2156,6 +2168,7 @@ class ProvenanceGraph:
             owned,
             display=display,
             publication=publication,
+            rollback=rollback,
         )
 
     def adopt_recorded(
@@ -2166,6 +2179,7 @@ class ProvenanceGraph:
         *,
         revision_ids: Mapping[str, str],
         display: ToolProvenanceOperation | DisplayFilter | None = None,
+        rollback: ExitStack | None = None,
     ) -> None:
         """Import detached history without connecting to any live window.
 
@@ -2228,6 +2242,7 @@ class ProvenanceGraph:
             display=display,
             ancestors=tuple(staged.values()),
             sources=sources,
+            rollback=rollback,
         )
 
     def _record_unary(
@@ -2632,6 +2647,7 @@ class ProvenanceGraph:
         file_dims: tuple[Hashable, ...],
         source: tuple[str, xr.DataArray],
         display: ToolProvenanceOperation | DisplayFilter | None,
+        rollback: ExitStack | None = None,
     ) -> None:
         """Record the reversible changes between a file and its current view."""
         from erlab._provenance._operations import RenameOperation, TransposeOperation
@@ -2646,7 +2662,12 @@ class ProvenanceGraph:
             steps.append(TransposeOperation(dims=source_data.dims))
         if not steps:
             self.adopt_checkpoint(
-                entry_id, *source, file_load=file_load, backing=backing, display=display
+                entry_id,
+                *source,
+                file_load=file_load,
+                backing=backing,
+                display=display,
+                rollback=rollback,
             )
             return
         self._write_generation()
@@ -2683,6 +2704,7 @@ class ProvenanceGraph:
             display=display,
             ancestors=staged,
             sources=sources,
+            rollback=rollback,
         )
 
     def _publish_adopted(
@@ -2697,6 +2719,7 @@ class ProvenanceGraph:
         sources: dict[str, set[str]] | None = None,
         stale: bool = False,
         publication: _Publication | None = None,
+        rollback: ExitStack | None = None,
     ) -> None:
         source_id = stored.record.revision_id
         # A batch can restore the same saved input in several windows. Their
@@ -2733,6 +2756,15 @@ class ProvenanceGraph:
                 update.auto.add(entry_id)
         if publication is None:
             update.invalidate((entry_id,))
+            if rollback is not None:
+                # A retained traceback can hold the proposed readers alive.
+                # Remove only IDs first exposed by this observation.
+                for key in update.revisions:
+                    if key not in self._revisions:
+                        rollback.callback(self._revisions.pop, key, None)
+                for key in update.visible:
+                    if key not in self._displayed:
+                        rollback.callback(self._displayed.pop, key, None)
             update.commit()
 
     def _register_visible(self, key: str, visible: _VisibleRevision) -> None:
@@ -6048,7 +6080,7 @@ class ProvenanceGraph:
             if isinstance(producer, Application) and isinstance(recipe, Recipe):
                 bindings = tuple(source for _, source in recipe._captured.inputs)
                 parents = tuple(node for _, node in producer.inputs)
-            elif stored.links:
+            elif stored.links and not stored.has_unbound_inputs:
                 bindings = tuple(source for _, source, _ in stored.links)
                 parents = tuple(node for _, _, node in stored.links if node is not None)
                 if len(parents) != len(bindings):
@@ -6572,6 +6604,7 @@ class ProvenanceGraph:
             DataRevision(key, None, True), previous.producer_id, None, data, ()
         )
         if previous.links is not None:
+            stored.has_unbound_inputs = previous.has_unbound_inputs
             result.previous[key] = previous.record.revision_id
             # A released script can use a recorded fallback for an absent
             # window. The fallback supplies a value, not a new binding.

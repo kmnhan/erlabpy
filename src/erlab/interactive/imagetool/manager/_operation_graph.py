@@ -634,12 +634,16 @@ class _ManagedOperations(QtCore.QObject):
             source: Binding
             if input_nodes is not None and item is not None:
                 parent = input_nodes[name]
-                key = parent.revision_id_for_role(item.data_role)
-                if item.follow_source and parent.uid not in self.graph:
+                if parent.uid not in self.graph:
                     self._observe_source(parent, rollback)
+                key = (
+                    self.graph.source_revision(parent.uid)
+                    if item.data_role == "source"
+                    else self.graph.current_revision(parent.uid)
+                )
                 source = (
                     Follow(parent.uid, item.data_role)
-                    if item.follow_source and self.graph.has_source(parent.uid)
+                    if item.follow_source
                     else Pin(key)
                 )
                 label = self.manager._lineage_controller._input_label_for_node(parent)
@@ -725,6 +729,7 @@ class _ManagedOperations(QtCore.QObject):
         node: _ManagedWindowNode,
         source: tuple[str, xr.DataArray],
         display: ToolProvenanceOperation | DisplayFilter | None,
+        observation: ExitStack | None,
     ) -> bool:
         tool = node.imagetool
         if tool is None or node.source_spec is not None:
@@ -771,9 +776,17 @@ class _ManagedOperations(QtCore.QObject):
                 )
                 rollback.callback(self.revisions.discard_unpublished, keys[old])
             self.graph.adopt_recorded(
-                node.uid, source[1], lineage, revision_ids=keys, display=display
+                node.uid,
+                source[1],
+                lineage,
+                revision_ids=keys,
+                display=display,
+                rollback=observation,
             )
-            rollback.pop_all()
+            if observation is None:
+                rollback.pop_all()
+            else:
+                observation.enter_context(rollback.pop_all())
         for old, labels in history.input_names.items():
             if labels and old in keys:
                 key = keys[old]
@@ -809,7 +822,9 @@ class _ManagedOperations(QtCore.QObject):
         )
         return source, self.revisions._captured_data(source), view
 
-    def _bind_observed(self, node: _ManagedWindowNode) -> None:
+    def _bind_observed(
+        self, node: _ManagedWindowNode, rollback: ExitStack | None = None
+    ) -> None:
         uid = node.uid
         source = self.graph.source_revision(uid)
         if node.imagetool is not None:
@@ -818,6 +833,8 @@ class _ManagedOperations(QtCore.QObject):
         key = self.graph.current_revision(uid)
         if key != source:
             values = self.graph.checkpoint_snapshot(key)
+            if rollback is not None and key not in self.revisions:
+                rollback.callback(self.revisions.discard_unpublished, key)
             self.revisions.adopt_result(key, values, None, uid)
             self._retain_host_revision(key, uid)
             node.bind_displayed_revision(key)
@@ -856,7 +873,11 @@ class _ManagedOperations(QtCore.QObject):
                 self._observe_source(parent, rollback)
 
     def observe(
-        self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
+        self,
+        node: _ManagedWindowNode,
+        *,
+        displayed_data: xr.DataArray | None = None,
+        observation: ExitStack | None = None,
     ) -> None:
         """Bind a legacy displayed value once to its captured revision."""
         uid = node.uid
@@ -865,7 +886,9 @@ class _ManagedOperations(QtCore.QObject):
         if (tool := node.tool_window) is not None and tool._uses_graph():
             # Only attachment and accepted runs can supply an editor revision.
             return
-        source_key, source_data, display = self._checkpoint_values(node, displayed_data)
+        source_key, source_data, display = self._checkpoint_values(
+            node, displayed_data, observation
+        )
         area = node.slicer_area if node.imagetool is not None else None
         if (
             area is not None
@@ -880,8 +903,11 @@ class _ManagedOperations(QtCore.QObject):
                 file_dims=origin.dims,
                 source=(source_key, source_data),
                 display=display,
+                rollback=observation,
             )
-        elif not self._adopt_recording(node, (source_key, source_data), display):
+        elif not self._adopt_recording(
+            node, (source_key, source_data), display, observation
+        ):
             with ExitStack() as rollback:
                 if node.is_imagetool and not node.has_source_binding:
                     self.observe_inputs(node.persistence_provenance_spec, rollback)
@@ -891,10 +917,14 @@ class _ManagedOperations(QtCore.QObject):
                     source_data,
                     file_load=self._legacy_file_load(node),
                     display=display,
+                    rollback=observation,
                 )
                 self.sync_checkpoint_state(node)
-                rollback.pop_all()
-        self._bind_observed(node)
+                if observation is None:
+                    rollback.pop_all()
+                else:
+                    observation.enter_context(rollback.pop_all())
+        self._bind_observed(node, observation)
 
     def sync_checkpoint_state(self, node: _ManagedWindowNode) -> None:
         """Block a graph update until an older named input is current."""
@@ -1249,19 +1279,21 @@ class _ManagedOperations(QtCore.QObject):
         )
 
     def _observe_source(self, node: _ManagedWindowNode, rollback: ExitStack) -> None:
-        if node.uid not in self.graph:
-            token = node.snapshot_token
-            previous = node.snapshot_revision_bindings()
+        if node.uid in self.graph:
+            self.observe(node)
+            return
+        token = node.snapshot_token
+        previous = node.snapshot_revision_bindings()
+        observation = ExitStack()
 
-            def restore() -> None:
-                if node.snapshot_token == token and not self.graph.has_followers(
-                    node.uid
-                ):
-                    node.restore_revision_bindings(previous)
-                    self.removed(node.uid)
+        def restore() -> None:
+            if node.snapshot_token == token and not self.graph.has_followers(node.uid):
+                node.restore_revision_bindings(previous)
+                self.removed(node.uid)
+                observation.close()
 
-            rollback.callback(restore)
-        self.observe(node)
+        rollback.callback(restore)
+        self.observe(node, observation=observation)
 
     def _uses_legacy_refresh(self, node: _ManagedWindowNode) -> bool:
         if self.graph.has_recipe(node.uid):
