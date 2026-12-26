@@ -13,13 +13,21 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.manager._registry as manager_registry
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
-from erlab.interactive._fit1d import Fit1DTool
+from erlab._provenance._model import (
+    ScriptInput,
+    ScriptInputDataRole,
+    ToolProvenanceSpec,
+    script,
+)
+from erlab._provenance._operations import ScriptCodeOperation
+from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._fit2d import Fit2DTool
-from erlab.interactive.imagetool._provenance._model import ScriptInput
+from erlab.interactive.imagetool._mainwindow import ImageTool
+from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 
 if typing.TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from erlab.interactive.fermiedge import GoldTool
     from erlab.interactive.imagetool.manager import ImageToolManager
@@ -34,6 +42,10 @@ logger = logging.getLogger(__name__)
 CONSOLE_HELPER_OFFSET = 2.5
 
 
+def wait_for_idle_work(qtbot, manager: ImageToolManager) -> None:
+    qtbot.wait_until(lambda: not manager._interaction_gate._pending_work, timeout=5000)
+
+
 def activate_widget_shortcut(widget: QtWidgets.QWidget, sequence: str) -> None:
     for shortcut in widget.findChildren(QtWidgets.QShortcut):
         if shortcut.parent() is not widget:
@@ -45,6 +57,18 @@ def activate_widget_shortcut(widget: QtWidgets.QWidget, sequence: str) -> None:
             shortcut.activated.emit()
             return
     raise AssertionError(f"{sequence!r} shortcut is not registered on {widget!r}")
+
+
+def open_netcdf_scans(
+    qtbot, manager: ImageToolManager, paths: list[pathlib.Path]
+) -> None:
+    """Load scans through the Manager so the graph can verify each file version."""
+    reader = _MultiFileHandler(
+        manager, paths, xr.load_dataarray, {"engine": "h5netcdf"}
+    )
+    with qtbot.wait_signal(reader.sigFinished, timeout=10000):
+        reader.start()
+    assert reader.loaded == paths
 
 
 def adopt_workspace_path(manager: ImageToolManager, path: str | pathlib.Path) -> None:
@@ -69,6 +93,97 @@ def console_helper_dependency(value):
 
 def console_helper(value):
     return console_helper_dependency(value)
+
+
+def legacy_script_inputs(
+    manager: ImageToolManager,
+    input_targets: Sequence[int | str],
+    *,
+    detached_input_uid: str | None = None,
+    data_role: ScriptInputDataRole = "displayed",
+    input_names: Sequence[str] | None = None,
+) -> tuple[ScriptInput, ...]:
+    """Capture the named operands of an older Manager script."""
+    names = (None,) * len(input_targets) if input_names is None else input_names
+    return tuple(
+        manager._lineage_controller._script_input_for_node(
+            manager._node_for_target(target),
+            name=name,
+            detached_input_uid=detached_input_uid,
+            data_role=data_role,
+        )
+        for target, name in zip(input_targets, names, strict=True)
+    )
+
+
+def legacy_script_provenance(
+    manager: ImageToolManager,
+    input_targets: Sequence[int | str],
+    *,
+    operation_label: str,
+    operation_code: str,
+    active_name: str = "derived",
+    detached_input_uid: str | None = None,
+    data_role: ScriptInputDataRole = "displayed",
+    input_names: Sequence[str] | None = None,
+) -> ToolProvenanceSpec:
+    """Build a script saved before the Manager recorded native graph operations."""
+    return script(
+        ScriptCodeOperation(label=operation_label, code=operation_code),
+        active_name=active_name,
+        start_label="Run ImageTool manager action",
+        script_inputs=legacy_script_inputs(
+            manager,
+            input_targets,
+            detached_input_uid=detached_input_uid,
+            data_role=data_role,
+            input_names=input_names,
+        ),
+    )
+
+
+def show_legacy_script_result(
+    manager: ImageToolManager,
+    data: xr.DataArray,
+    input_targets: Sequence[int | str],
+    *,
+    operation_label: str,
+    operation_code: str,
+    data_role: ScriptInputDataRole = "displayed",
+    detached_input_uid: str | None = None,
+) -> int:
+    """Open a legacy result with its script and source ownership recorded together."""
+    tool = erlab.interactive.itool(data, manager=False, execute=False)
+    assert isinstance(tool, ImageTool)
+    controller = manager._workspace_controller
+    source_uids = tuple(
+        manager._node_for_target(target).uid for target in input_targets
+    )
+    with controller.local_provenance_change(
+        edited_entries=lambda: controller._locate_imagetool_code_trust_entries(
+            provenance_code_trust_entries(
+                tool.provenance_spec,
+                location_prefix="runtime",
+                include_inputs=False,
+            ),
+            node_getter=lambda: manager._node_for_target(created),
+        ),
+        source_owners=lambda: {manager._node_for_target(created).uid: source_uids},
+    ):
+        created = manager.add_imagetool(
+            tool,
+            show=True,
+            activate=True,
+            provenance_spec=legacy_script_provenance(
+                manager,
+                input_targets,
+                operation_label=operation_label,
+                operation_code=operation_code,
+                data_role=data_role,
+                detached_input_uid=detached_input_uid,
+            ),
+        )
+    return created
 
 
 def select_tools(
@@ -213,9 +328,7 @@ def click_child_status_badge(
     )
 
 
-def configure_goldtool_child(
-    tool: GoldTool, *, fitted: bool = False, spline: bool = False
-) -> None:
+def configure_goldtool_child(tool: GoldTool, qtbot, *, spline: bool = False) -> None:
     with (
         QtCore.QSignalBlocker(tool.params_edge),
         QtCore.QSignalBlocker(tool.params_poly),
@@ -264,10 +377,14 @@ def configure_goldtool_child(
     tool._toggle_step_edge()
     tool._sync_spline_lambda_enabled()
 
-    if fitted:
-        edge_center = tool.data.mean("eV")
-        edge_stderr = xr.ones_like(edge_center)
-        tool.post_fit(edge_center, edge_stderr)
+    def fit_centers(gold, **kwargs):
+        center = gold.mean("eV")
+        return center, xr.ones_like(center)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(erlab.analysis.gold, "edge", fit_centers)
+        tool.perform_edge_fit()
+        qtbot.wait_until(lambda: tool.result is not None)
 
 
 class _UnserializableChildState(pydantic.BaseModel):
@@ -320,14 +437,7 @@ class _UnserializableChildTool(
 def make_fit2d_child(
     manager: ImageToolManager, parent: int | str, exp_decay_model
 ) -> tuple[str, Fit2DTool]:
-    t = np.linspace(0.0, 4.0, 25)
-    y = np.arange(3)
-    data = xr.DataArray(
-        np.stack([((1.0 + 0.5 * idx) * np.exp(-t / 2.0)) for idx in y], axis=0),
-        dims=("y", "t"),
-        coords={"y": y, "t": t},
-        name="decay2d",
-    )
+    data = manager._node_for_target(parent).current_public_data()
     params = exp_decay_model.make_params(n0=1.0, tau=1.0)
     tool = erlab.interactive.ftool(
         data, model=exp_decay_model, params=params, execute=False
@@ -345,42 +455,28 @@ def make_fit2d_child(
     return child_uid, tool
 
 
-def make_fit1d_child(
-    manager: ImageToolManager, parent: int | str, exp_decay_model
-) -> tuple[str, Fit1DTool]:
-    t = np.linspace(0.0, 4.0, 25)
-    data = xr.DataArray(
-        3.0 * np.exp(-t / 2.0),
-        dims=("t",),
-        coords={"t": t},
-        name="decay",
-    )
-    params = exp_decay_model.make_params(n0=2.0, tau=1.0)
-    tool = erlab.interactive.ftool(
-        data, model=exp_decay_model, params=params, execute=False
-    )
-    assert isinstance(tool, Fit1DTool)
-    tool.set_script_inputs(
-        (ScriptInput(name="data", data_role="displayed"),),
-        primary_input="data",
-    )
-    child_uid = manager.add_childtool(
-        tool,
-        script_inputs={"data": parent},
-        show=False,
-    )
-    return child_uid, tool
-
-
 def manager_preview_pixmap(manager: ImageToolManager) -> QtGui.QPixmap:
     return manager.preview_widget._pixmapitem.pixmap()
 
 
+def metadata_items(
+    tree: QtWidgets.QTreeWidget, *, expand: bool = True
+) -> list[QtWidgets.QTreeWidgetItem]:
+    """Read history in tree order, opening lazy branches through Qt."""
+    iterator = QtWidgets.QTreeWidgetItemIterator(tree)
+    items = []
+    while (item := iterator.value()) is not None:
+        items.append(item)
+        if expand and item.childIndicatorPolicy() == (
+            QtWidgets.QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator
+        ):
+            item.setExpanded(True)
+        iterator += 1
+    return items
+
+
 def metadata_derivation_texts(manager: ImageToolManager) -> list[str]:
-    return [
-        manager.metadata_derivation_list.conceptual_item(row).text(0)
-        for row in range(manager.metadata_derivation_list.conceptual_count())
-    ]
+    return [item.text(0) for item in metadata_items(manager.metadata_derivation_list)]
 
 
 def metadata_detail_map(manager: ImageToolManager) -> dict[str, str]:
@@ -403,12 +499,8 @@ def metadata_detail_labels(manager: ImageToolManager) -> list[str]:
 def select_metadata_rows(
     manager: ImageToolManager, rows: list[int], clear: bool = True
 ) -> None:
-    items = [
-        item
-        for row in rows
-        if (item := manager.metadata_derivation_list.conceptual_item(row)) is not None
-    ]
-    select_metadata_items(manager, items, clear=clear)
+    items = metadata_items(manager.metadata_derivation_list)
+    select_metadata_items(manager, [items[row] for row in rows], clear=clear)
 
 
 def select_metadata_items(
@@ -576,15 +668,10 @@ def copy_full_code_for_uid(
     manager._update_info(uid=uid)
     menu = manager._build_metadata_derivation_menu()
     assert menu is not None
-    node = manager._node_for_target(uid)
-    assert node.derivation_code, (
-        manager._details_panel._unavailable_replay_code_traceback(node)
-        or manager._details_panel._unavailable_replay_code_details(node)
-    )
     trigger_menu_action(menu, manager._metadata_copy_full_action)
     assert not unexpected_prompts, (
         "Copy Full Code unexpectedly requested a source variable for "
         f"node {unexpected_prompts[0]!r}"
     )
-    assert copied
+    assert copied, f"Copy Full Code did not produce code for {uid!r}"
     return copied[-1]

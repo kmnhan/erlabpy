@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 from scripts._ci_test_groups import (
     check_coverage_partition,
+    coverage_matrix,
     get_group_targets,
     iter_known_groups,
 )
@@ -18,6 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Verify that the coverage groups cover every test file exactly once.",
     )
+    parser.add_argument("--coverage-matrix", action="store_true")
     return parser
 
 
@@ -31,6 +34,10 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(errors), file=sys.stderr)
             return 1
         print("Coverage groups cover every test file exactly once.")
+        return 0
+
+    if args.coverage_matrix:
+        print(json.dumps(coverage_matrix()))
         return 0
 
     if args.group is None:

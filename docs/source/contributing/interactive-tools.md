@@ -112,7 +112,7 @@ undoable user action. Do not call it from the
 {attr}`tool_status <erlab.interactive.utils.ToolWindow.tool_status>` setter. The setter
 can update dependent displays, but it must not record a user action.
 
-Reset history after the initial widget state is complete. The saved state model must
+Call `_reset_history_stack()` after the initial widget state is complete. The saved state model must
 contain enough information for its setter to reproduce the visible tool state.
 
 Add a public launcher beside the class:
@@ -131,13 +131,13 @@ def scaletool(data: xr.DataArray, *, execute: bool | None = None) -> ScaleTool:
 For example:
 
 ```python
-import erlab
 from erlab.io.exampledata import generate_data_angles
 
-data = generate_data_angles().qsel(beta=0.0)
+data = generate_data_angles(shape=(101, 3, 101)).qsel(beta=0.0)
 window = scaletool(data)
 ```
 
+(interactive-tool-state-notifications)=
 ## State notifications
 
 Use the narrowest notification that describes the change.
@@ -147,16 +147,20 @@ Use the narrowest notification that describes the change.
 | An undoable control changes | Call {meth}`_write_state() <erlab.interactive.utils.ToolWindow._write_state>`. |
 | A saved setting changes without an undo step | Emit {attr}`sigStateChanged <erlab.interactive.utils.ToolWindow.sigStateChanged>`. |
 | Only {attr}`preview_imageitem <erlab.interactive.utils.ToolWindow.preview_imageitem>` or {attr}`info_text <erlab.interactive.utils.ToolWindow.info_text>` changes | Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>`. |
-| Displayed data or a Manager-visible output changes | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
+| A callback tool accepts new data | Call {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`. |
+| Run a managed calculation or clear its result | Use `graph.apply_tool()`. See {ref}`interactive-tool-accepted-results`. |
+| A setting changes one output of an existing calculation | Call `_notify_output_settings_changed(output_id, edit)` when the control changes. |
 
 {meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
 updates Manager information and output data. During a source refresh, the base class
-delays the data-change signal until the complete input update succeeds.
+publishes the result only after the complete input update succeeds.
+When restoring a saved calculation, redraw its results without reporting a new run.
 
 ## Input updates
 
 Implement input updates only when an existing window must follow data from ImageTool.
-The framework passes one complete mapping of declared input names.
+The framework passes one complete mapping of declared input names. For a tool
+that supplies results through callbacks, override `update_inputs()` as shown below.
 
 ```python
 from collections.abc import Mapping
@@ -171,38 +175,51 @@ def validate_update_inputs(
 
 
 def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
-    status = self.tool_status
     self._data = inputs["data"]
-    with self._history_suppressed():
-        self.tool_status = status
+    self._refresh()
     self._reset_history_stack()
     return True
 ```
 
-The update must modify the existing window. Do not replace it with a new window.
-Return the same input names from `validate_update_inputs()`. The framework rejects
-missing or additional names. Return `False` from `update_inputs()` if the input was not
-applied.
+For a tool that declares a `result_key` or implements `_prepare_graph_view()`,
+implement `_update_inputs()` for standalone use. Leave `update_inputs()` to
+`ToolWindow`. When the tool joins the Manager, use `_bind_calculation_inputs()`
+to replace the caller's arrays with the supplied arrays. Include additional
+inputs such as fit weights in `_calculation_inputs()`. Finish or cancel any
+standalone run before calling `manager.add_childtool()`.
+
+For a displayed input, apply the declared selection to
+`window.slicer_area.displayed_data` when constructing the tool. ImageTool can
+convert integer data to floating point or load a small Dask array into
+memory. The Manager checks that the values, name, coordinates, data types
+and chunk sizes match the selected input.
+
+Update the existing window. Return the same input names from
+`validate_update_inputs()`. Return `False` if the update did not finish.
 
 For a tool with background work, override
 {meth}`_cancel_background_work()
 <erlab.interactive.utils.ToolWindow._cancel_background_work>` so an update cannot
 replace data while an old worker still uses it.
 
-If an update finishes asynchronously, use this sequence:
+If a callback tool updates its inputs asynchronously, keep the previous
+result available for Save until the update succeeds.
 
 1. Call {meth}`_defer_source_refresh()
    <erlab.interactive.utils.ToolWindow._defer_source_refresh>` before
-   `update_inputs()` returns `False`.
-2. Apply the result only if it still belongs to the current request.
-3. Call {meth}`finalize_source_refresh()
-   <erlab.interactive.utils.ToolWindow.finalize_source_refresh>` after publication.
-4. Call {meth}`abort_source_refresh()
-   <erlab.interactive.utils.ToolWindow.abort_source_refresh>` if the work stops before
-   publication.
+   returning `False` from `update_inputs()`.
+2. Call {meth}`finalize_source_refresh()
+   <erlab.interactive.utils.ToolWindow.finalize_source_refresh>` on success or
+   {meth}`abort_source_refresh() <erlab.interactive.utils.ToolWindow.abort_source_refresh>`
+   on failure or cancellation.
 
-See {class}`GoldTool <erlab.interactive.fermiedge.GoldTool>` for an asynchronous
-implementation.
+Refresh, Auto and Reload can run a recorded calculation with the editor
+closed. Put the numerical work in the operation or in
+`erlab._provenance._calculation`. In `_prepare_graph_view(calculation)`,
+prepare the display data and return a function that updates the widgets.
+The Manager calls this function after the graph accepts all the results.
+Use `calculation.inputs_changed` to distinguish a new scan from a new
+result for the same scan.
 
 ## Persistence
 
@@ -216,7 +233,8 @@ Use extra persistence hooks only when the default data and state are insufficien
 
 | Requirement | Hooks |
 | --- | --- |
-| Additional {class}`~xarray.DataArray` inputs or results | {meth}`_persistence_data_items() <erlab.interactive.utils.ToolWindow._persistence_data_items>` and {meth}`_restore_persistence_data_items() <erlab.interactive.utils.ToolWindow._restore_persistence_data_items>` |
+| Additional {class}`~xarray.DataArray` inputs or plot data | {meth}`_persistence_data_items() <erlab.interactive.utils.ToolWindow._persistence_data_items>` and {meth}`_restore_persistence_data_items() <erlab.interactive.utils.ToolWindow._restore_persistence_data_items>` |
+| Accepted arrays that open in ImageTool | Declare a `result_key` for each {ref}`accepted result <interactive-tool-accepted-results>`. Read the arrays in `_restore_persistence_data_items()`. |
 | Other save-only values | {meth}`_append_persistence_payload() <erlab.interactive.utils.ToolWindow._append_persistence_payload>` and {meth}`_restore_persistence_payload() <erlab.interactive.utils.ToolWindow._restore_persistence_payload>` |
 | Optional expensive restore work | {meth}`_run_or_defer_restore_work() <erlab.interactive.utils.ToolWindow._run_or_defer_restore_work>` |
 
@@ -244,9 +262,7 @@ These properties are optional:
   summary for the Details view.
 
 Emit {attr}`sigInfoChanged <erlab.interactive.utils.ToolWindow.sigInfoChanged>` when
-either value changes. Use
-{meth}`_notify_data_changed() <erlab.interactive.utils.ToolWindow._notify_data_changed>`
-instead when output data also changes.
+either value changes. For data changes, see {ref}`interactive-tool-state-notifications`.
 
 ## Figure Composer sources
 
@@ -262,91 +278,63 @@ requires.
 
 ## Generated code
 
-Set {attr}`COPY_PROVENANCE <erlab.interactive.utils.ToolWindow.COPY_PROVENANCE>` when
-the tool has a user-facing **Copy Code** action. Prefer one expression and assignment
-for one analysis operation. Add these members to the tool class:
+Connect the tool's {guilabel}`Copy Code` action to
+{meth}`copy_code() <erlab.interactive.utils.ToolWindow.copy_code>` and set
+{attr}`COPY_PROVENANCE <erlab.interactive.utils.ToolWindow.COPY_PROVENANCE>`.
+For a built-in calculation, return the native operation or sequence of
+operations from `operations_method`. The same operations can produce Python
+and describe how to update the result.
+
+For example, {class}`MeshTool <erlab.interactive._mesh.MeshTool>` uses the
+following declaration for the corrected data.
 
 ```python
-import typing
-
-
-class ScaleTool(erlab.interactive.utils.ToolWindow):
-    # Keep the required members from the minimal implementation.
-    COPY_PROVENANCE: typing.ClassVar = (
-        erlab.interactive.utils.ToolScriptProvenanceDefinition(
-            start_label="Start from the current scaletool input",
-            label="Scale the data",
-            expression_method="_scale_expression",
-            assign="scaled",
-        )
-    )
-
-    def _scale_expression(
-        self,
-        *,
-        primary_input: str | None = None,
-        data: xr.DataArray | None = None,
-    ) -> str:
-        del data
-        source = primary_input or "data"
-        return f"{source} * {self.scale_spin.value()!r}"
+COPY_PROVENANCE = erlab.interactive.utils.ToolScriptProvenanceDefinition(
+    start_label="Start from current meshtool input data",
+    operations_method="_corrected_provenance",
+    active_name="corrected",
+    seed_code_method="_provenance_seed_code",
+)
 ```
 
-Connect the visible button to
-{meth}`copy_code() <erlab.interactive.utils.ToolWindow.copy_code>`. The declaration
-defines the code. It does not create a button.
+`_corrected_provenance()` returns the `RemoveMeshOperation` for the
+corrected data. `_provenance_seed_code()` supplies the initial assignment
+for the copied code. Both methods accept `primary_input` and `data` as
+keyword arguments.
 
-Generated code is user-facing Python. Use public APIs and meaningful variable names.
-Test the code by executing it and comparing the result. Do not test only the string
-format.
-
-Use `operations_method` only when one expression cannot represent the action. See
-{class}`DerivativeTool <erlab.interactive.derivative.DerivativeTool>` for this case.
+For an action that supplies a Python expression directly, use
+`expression_method` with `label` and `assign`. Keep generated code readable
+and use public APIs. See {doc}`imagetool-transforms` for the operation
+interface.
 
 ## ImageTool outputs
 
-Declare an output when an ImageTool opened by the tool must remain attached to it in
-the Manager and refresh with it. Add these members to the tool class:
+Declare `IMAGE_TOOL_OUTPUTS` for results that users can open and refresh
+in the Manager. Give each output a stable, tool-qualified ID. Workspaces
+store these IDs. This entry from MeshTool reuses the calculation declared
+for {guilabel}`Copy Code`.
 
 ```python
-import enum
-import typing
-
-
-class ScaleTool(erlab.interactive.utils.ToolWindow):
-    # Keep the required members and _scale_expression() from the earlier examples.
-    class Output(enum.StrEnum):
-        SCALED = "scaletool.scaled"
-
-    IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
-        Output.SCALED: erlab.interactive.utils.ToolImageOutputDefinition(
-            data_method="_scaled_data",
-            provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                start_label="Start from the current scaletool input",
-                label="Scale the data",
-                expression_method="_scale_expression",
-                assign="scaled",
-            ),
-        )
-    }
-
-    def _scaled_data(self) -> xr.DataArray:
-        return self.tool_data * self.scale_spin.value()
-
-    def open_scaled_data(self) -> None:
-        self._launch_output_imagetool(
-            self._scaled_data(),
-            output_id=self.Output.SCALED,
-        )
+IMAGE_TOOL_OUTPUTS = {
+    "meshtool.corrected_output": erlab.interactive.utils.ToolImageOutputDefinition(
+        data_method="_corrected_output",
+        provenance=COPY_PROVENANCE,
+        result_key="corrected",
+    ),
+}
 ```
 
-Use a stable, tool-qualified output ID. Workspace files store this value. The output
-data and its provenance must describe the same calculation.
-
-Declaring an output does not create an action. Connect a button or menu action to the
-method that calls
+Connect a button or menu action to a method that calls
 {meth}`_launch_output_imagetool()
-<erlab.interactive.utils.ToolWindow._launch_output_imagetool>`.
+<erlab.interactive.utils.ToolWindow._launch_output_imagetool>` with
+`output_id=` set to the declared ID. MeshTool defines its IDs in a
+`StrEnum`. The Manager opens the recorded result. A standalone tool
+calls the declared data method.
+
+An extension that supplies only a data callback can still call
+`_launch_output_imagetool(data, output_id=...)`. Refresh calls its
+data method again. Once a tool supplies a native calculation, open
+the output by ID alone.
 
 For an independent ImageTool window, use
 {meth}`_launch_detached_output_imagetool()
@@ -356,8 +344,96 @@ needs generated code, pass the result of
 <erlab.interactive.utils.ToolWindow.detached_output_imagetool_provenance>` explicitly.
 The launch helper does not call the provenance hook.
 
-See {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` for several declared
-outputs.
+### Calculation ownership
+
+The graph keeps the result of the last accepted run and the recipe for
+the next refresh. In the Manager's {guilabel}`Provenance` tab, a user can
+edit one output independently of the others. Each output must remain usable
+when its editor is closed.
+
+| Action | Effect on the calculation |
+| --- | --- |
+| Open, hide, show or redraw a window | None |
+| Restore controls or change the preview | None |
+| Inspect recorded steps, copy code or save a workspace | None |
+| Create an output | Record the operations and bind the inputs once. |
+| Edit a calculation setting | Change only that setting in each linked output's pending recipe. |
+| Accept a result | Record the arrays, inputs and settings of that run. Keep independent edits to the outputs. |
+| Refresh or Auto | Evaluate the pending recipe in the graph. |
+| Edit a recorded step | Change the selected calculation through the graph. |
+| Undo or Redo | Restore the settings that changed in each affected output. Keep independent edits. |
+
+Send edits immediately. You can delay drawing the preview and running
+Auto. For a background job, capture its inputs and settings when it
+starts. Discard its result if the job or its input revisions have changed.
+
+(interactive-tool-accepted-results)=
+
+### Saving an accepted calculation
+
+If the output is an array from the last successful run, give it a stable
+`result_key` in `ToolImageOutputDefinition`. Its data method must return the
+accepted array or `None` before the first run. Opening or saving the result
+must not start a calculation. Call `_launch_output_imagetool(output_id=...)`
+without a data argument.
+
+MeshTool saves the corrected scan under `result_key="corrected"`. For the
+mesh from the same run, it sets `result_key="mesh"` and `additional_result=True`.
+The graph records both arrays from one call to the mesh removal operation.
+
+When the user starts a calculation, submit the operation with the current
+settings. For example, {class}`DenoiseTool <erlab.interactive._dntool.DenoiseTool>`
+uses the following pattern.
+
+```python
+if (owner := self._calculation_node) is not None:
+    owner.graph.apply_tool(owner.uid, self._operation(params, data))
+    return
+```
+
+The graph supplies the accepted inputs, runs the calculation and discards
+superseded results. Call `owner.graph.apply_tool(owner.uid)` without an
+operation to clear a result. For a standalone run, keep the completed
+calculation for `_initial_calculation()` if the tool can later join the
+Manager.
+
+If an external program supplies the arrays, declare a `result_key` for
+each one and call `_import_results()` with all the named arrays together.
+The Manager saves these results as checkpoints.
+
+Workspaces store accepted results in the graph. Standalone files embed
+the arrays. Both paths supply the same keys to `_restore_persistence_data_items()`.
+Reserve `_persistence_data_items()` for inputs and editor data such as the
+mask. Reusing a result key there causes an error.
+
+### Opening a view of a result
+
+When several outputs select part of one array, leave `result_key` unset
+on the views. Submit the calculation once and define how each view
+selects its data.
+
+{class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` keeps one table of
+fit parameters with the fit report. Its `_graph_output_step()` selects a
+parameter or its standard error without repeating the fit.
+
+A view needs an explicit operation even if the tool also declares stored
+arrays. For several steps, return the initial operations from
+`_graph_output_operations()`. For an editable
+output, declare the allowed edit in `tool_edit_type()` on the last native
+operation. The graph rejects other edits. The edit's `apply()` method
+receives the current operation or group for each linked output. Its
+`history(before, after)` method yields the setting key, the edit that
+restores the old value and the edit that applies the new value. Derive the
+tool's state model from `_OutputEditState` so Undo can restore each output's
+previous value.
+
+For example, `GoldShiftEdit` applies {guilabel}`Shift coords` to the
+corrected spectrum. The fitted edge stays the same.
+
+For a calculation performed only when the output opens, see
+{class}`KspaceTool <erlab.interactive.kspace.KspaceTool>`. It binds the
+original angle scan in `_initial_calculation()` and returns the conversion steps from
+`_graph_output_operations()`.
 
 ## Public integration
 
@@ -395,6 +471,10 @@ def test_scale_tool_roundtrip(qtbot):
     tool = ScaleTool(data)
     qtbot.addWidget(tool)
     tool.scale_spin.setValue(2.5)
+    tool.undo()
+    assert tool.tool_status.scale == 1.0
+    tool.redo()
+    assert tool.tool_status.scale == 2.5
 
     restored = erlab.interactive.utils.ToolWindow.from_dataset(tool.to_dataset())
     qtbot.addWidget(restored)
@@ -412,7 +492,8 @@ Add only the tests that match the features that the tool implements:
 | Background work | Cover cancellation, stale results, failure, and close behavior. Test both Qt bindings for lifetime-sensitive code. |
 | Extra persisted values | Round-trip each persistence hook. |
 | Generated code | Execute the code in an explicit namespace and compare the result with the tool output. |
-| Declared ImageTool outputs | Cover opening, refreshing, persistence, and matching generated code. |
+| Graph calculations | Run Refresh in `test_tool_ownership.py` with Qt imports blocked. Check the result and report against an independent calculation. |
+| Declared ImageTool outputs | Check each output and its copied code after closing the editor. |
 | Dialogs | Cover accepted and cancelled paths. |
 
 If you add a top-level test module, update `scripts/_ci_test_groups.py`. See
@@ -425,6 +506,7 @@ Use current tools as implementation references:
 | Requirement | Example |
 | --- | --- |
 | Synchronous calculations and source updates | {class}`DerivativeTool <erlab.interactive.derivative.DerivativeTool>` |
+| Multiple arrays from one calculation | {class}`MeshTool <erlab.interactive._mesh.MeshTool>` |
 | Coordinate conversion and a declared ImageTool output | {class}`KspaceTool <erlab.interactive.kspace.KspaceTool>` |
 | Asynchronous work and source refresh | {class}`GoldTool <erlab.interactive.fermiedge.GoldTool>` |
 | Multiple inputs and several declared outputs | {class}`Fit2DTool <erlab.interactive._fit2d.Fit2DTool>` |

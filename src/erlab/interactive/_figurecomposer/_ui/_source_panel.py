@@ -39,7 +39,6 @@ class FigureSourceRow(typing.NamedTuple):
     """Immutable presentation state for one source-list row."""
 
     name: str
-    display: str
     tooltip: str
     data: xr.DataArray | None
     missing: bool
@@ -734,7 +733,7 @@ class FigureSourcePanel(QtWidgets.QWidget):
     def _add_row(self, row: FigureSourceRow) -> None:
         item = QtWidgets.QTreeWidgetItem(
             [
-                row.display,
+                row.name,
                 row.payload_label,
                 "Data unavailable" if row.data is None and row.missing else "",
             ]

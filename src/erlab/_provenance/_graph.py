@@ -1,0 +1,6781 @@
+"""Recorded data dependencies and live input bindings for ImageTool."""
+
+from __future__ import annotations
+
+import copy
+import functools
+import itertools
+import logging
+import os
+import pathlib
+import struct
+import tempfile
+import threading
+import typing
+import uuid
+import weakref
+from collections.abc import Callable, Mapping
+from concurrent.futures import CancelledError, Future
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
+from graphlib import CycleError, TopologicalSorter
+
+import numpy as np
+import pydantic
+import xarray as xr
+
+from erlab._provenance._calculation import (
+    Calculation,
+    CalculationResult,
+    CompletedCalculation,
+)
+from erlab._provenance._checkpoint import (
+    FileReads,
+    FileVersion,
+    _copy_checkpoint_metadata,
+    checkpoint_data,
+    editable_data,
+    has_deferred_variables,
+    protected_data,
+    readonly_data,
+    same_input,
+)
+from erlab._provenance._model import failure_message, operation_context
+from erlab._provenance._records import (
+    Application,
+    Binding,
+    DataRevision,
+    EarlierStep,
+    FileLoad,
+    FileSource,
+    Follow,
+    HistoryStep,
+    ImageToolEntry,
+    InputOrigin,
+    PendingRecipe,
+    Pin,
+    Recipe,
+    ToolInput,
+    _fixed_origins,
+    apply_operation,
+    check_id,
+    check_output_id,
+    recorded_operation,
+)
+from erlab._provenance._settings import ExecutionSettings
+from erlab._provenance._trust import (
+    calculation_code_trust_entries,
+    selection_code_trust_entries,
+)
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
+
+    from erlab._code_trust import CodeTrustEntry
+    from erlab._provenance._document import _ToolOperand
+    from erlab._provenance._model import (
+        FileReplayCall,
+        ScriptInputDataRole,
+        ToolOutputEdit,
+        ToolProvenanceOperation,
+    )
+    from erlab._provenance._operations._rows import CompletedFits
+    from erlab._provenance._records import RoutineSource
+
+
+@dataclass(frozen=True, slots=True)
+class ToolRequest:
+    """The selected input revisions of one run, independent of the editor."""
+
+    entry_id: str
+    _inputs: tuple[ToolInput, ...]
+
+    @property
+    def inputs(self) -> tuple[ToolInput, ...]:
+        # Frozen selection operations can contain dictionaries and arrays.
+        return copy.deepcopy(self._inputs)
+
+
+@dataclass(frozen=True, slots=True)
+class _Work:
+    """A pause in evaluation, independent of whether an editor is open."""
+
+    request: ToolRequest
+    calculation: Calculation | None
+    completed: CompletedCalculation | CompletedFits | None = None
+    future: Future[CalculationResult] = field(default_factory=Future)
+
+
+@dataclass(slots=True)
+class _ToolRun:
+    request: ToolRequest
+    pending: _PreparedUpdate
+    future: Future[CalculationResult] | None = None
+    cancel: threading.Event = field(default_factory=threading.Event)
+    finished: Callable[[], None] | None = None
+
+
+def tool_operands(
+    inputs: Sequence[ToolInput], slots: Sequence[str]
+) -> dict[str, ToolInput]:
+    """Use the declared primary scan and additional operands in declaration order."""
+    primary = [item for item in inputs if item.primary]
+    rest = [item for item in inputs if not item.primary and not item.target]
+    if len(primary) != 1 or len(rest) != len(slots):
+        raise ValueError("The requested operands do not match the calculation")
+    return dict(zip(("data", *slots), (*primary, *rest), strict=True))
+
+
+def _tool_operations(
+    operations: tuple[ToolProvenanceOperation, ...],
+) -> tuple[ToolProvenanceOperation, ...]:
+    if len(operations) == 1 and operations[0].group is None:
+        return operations
+    if not is_unary_group(operations):
+        raise ValueError("An output needs one operation or a complete group")
+    return operations
+
+
+@dataclass(frozen=True)
+class ToolOutputChange:
+    """The effective fields changed in a single view. No arrays or recipes."""
+
+    entry_id: str
+    binding: Follow
+    setting: Hashable
+    before: ToolOutputEdit
+    after: ToolOutputEdit
+
+
+@dataclass(frozen=True)
+class DisplayFilter:
+    """The filter and its input dimension order."""
+
+    operation: ToolProvenanceOperation
+    input_dims: tuple[Hashable, ...]
+
+    def __post_init__(self) -> None:
+        from erlab._provenance._trust import provenance_operation_requires_code_trust
+
+        if provenance_operation_requires_code_trust(self.operation):
+            raise TypeError(
+                "Operations that can execute stored Python cannot be used as "
+                "display filters"
+            )
+        object.__setattr__(self, "operation", recorded_operation(self.operation))
+
+    def apply(
+        self, data: xr.DataArray, *, routine_source: RoutineSource | None = None
+    ) -> xr.DataArray:
+        if data.dims != self.input_dims:
+            data = data.transpose(*self.input_dims)
+        with operation_context(self.operation):
+            return apply_operation(self.operation, data, routine_source=routine_source)
+
+    def steps(self, dims: tuple[Hashable, ...]) -> tuple[ToolProvenanceOperation, ...]:
+        if dims == self.input_dims:
+            return (self.operation,)
+        from erlab._provenance._operations import TransposeOperation
+
+        return (
+            TransposeOperation(dims=self.input_dims),
+            self.operation,
+            TransposeOperation(dims=dims),
+        )
+
+    @classmethod
+    def from_steps(
+        cls,
+        layout: tuple[Hashable, ...] | typing.Literal["transposed"],
+        steps: tuple[Application, ...],
+    ) -> DisplayFilter:
+        """Use the accepted operation and input layout."""
+        if layout == "transposed":
+            from erlab._provenance._operations import TransposeOperation
+
+            setup, applied, restore = steps
+            if (
+                not isinstance(setup.operation, TransposeOperation)
+                or not isinstance(restore.operation, TransposeOperation)
+                or setup.operation.dims is None
+                or restore.operation.dims is None
+                or set(setup.operation.dims) != set(restore.operation.dims)
+            ):
+                raise ValueError("Invalid display filter axis order")
+            dims = setup.operation.dims
+        else:
+            (applied,) = steps
+            dims = layout
+        return cls(applied.operation, dims)
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class _CheckpointReader:
+    """A stored array keeps its lookup key even when its calculation is copied."""
+
+    key: str
+    read: Callable[[str], xr.DataArray]
+
+    def __call__(self) -> xr.DataArray:
+        return self.read(self.key)
+
+
+_Payload: typing.TypeAlias = xr.DataArray | Callable[[], xr.DataArray]
+CheckpointLinks: typing.TypeAlias = tuple[tuple[str, Binding, str | None], ...]
+
+
+class CheckpointInputs(typing.NamedTuple):
+    """Recorded values to retain and the named inputs to follow on Refresh."""
+
+    revisions: Collection[str] = ()
+    # None is an array. A program can read its own files with no graph bindings.
+    links: CheckpointLinks | None = None
+    has_unbound_inputs: bool = False
+
+    def bind(
+        self, stored: _StoredRevision, revisions: Mapping[str, _StoredRevision]
+    ) -> None:
+        """Keep track of operands outside the graph when admitting a program."""
+        if self.links is None:
+            return
+        stored.links = tuple(
+            (name, source, key)
+            for name, source, key in self.links
+            if isinstance(source, Follow)
+            or (
+                source.revision_id in revisions
+                and revisions[source.revision_id].replayable
+            )
+        )
+        stored.has_unbound_inputs = self.has_unbound_inputs or len(stored.links) != len(
+            self.links
+        )
+
+
+class CheckpointProgram(typing.NamedTuple):
+    """The recorded script and the exact inputs chosen by the graph."""
+
+    entry_id: str | None
+    revision_id: str
+    producer_id: str
+    reload: bool
+    inputs: tuple[tuple[str, Binding, Binding], ...]
+
+
+@dataclass(eq=False, slots=True, weakref_slot=True)
+class _StoredRevision:
+    """A record staged in dependency order and sealed at publication."""
+
+    record: DataRevision
+    # Re-evaluations of one producing step keep its original identity.
+    producer_id: str
+    recipe: Recipe | FileLoad | None
+    checkpoint: _Payload | None
+    # Keep exact inputs and earlier steps for as long as this revision is reachable.
+    parents: tuple[_StoredRevision, ...]
+    # The first transpose already records the input order of a three-step view.
+    display_layout: tuple[Hashable, ...] | typing.Literal["transposed"] | None = None
+
+    # Reports contain numeric arrays or the opaque bytes of a saved fit.
+    # They are never deserialized by the graph.
+    report: xr.Dataset | Callable[[], xr.Dataset] | None = None
+
+    parts: tuple[xr.Dataset, ...] = ()
+    # The stored program supplies these names and applied revisions on admission.
+    # They remain available when Replace removes the program's window.
+    links: CheckpointLinks | None = None
+    has_unbound_inputs: bool = False
+
+    @property
+    def replayable(self) -> bool:
+        return self.recipe is not None or self.links is not None
+
+    def recorded_input(self) -> Pin | EarlierStep:
+        """Keep a recorded calculation replayable when it loses its window."""
+        if self.replayable:
+            return EarlierStep(self.record.revision_id)
+        return Pin(self.record.revision_id)
+
+    def display_applications(self) -> tuple[Application, ...]:
+        if self.display_layout is None:
+            return ()
+        current = self
+
+        def application(key: str) -> Application | None:
+            nonlocal current
+            if key != current.record.revision_id:
+                parent = next(
+                    (p for p in current.parents if p.record.revision_id == key), None
+                )
+                if parent is None:
+                    return None
+                current = parent
+            step = current.record.producer
+            return step if isinstance(step, Application) else None
+
+        return recorded_display(
+            self.record.revision_id, self.display_layout, application
+        )
+
+    @property
+    def display_filter(self) -> DisplayFilter | None:
+        if self.display_layout is None:
+            return None
+        return DisplayFilter.from_steps(
+            self.display_layout, self.display_applications()
+        )
+
+
+@dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class FilterPreview:
+    """A private filter result kept alive only while its preview is shown."""
+
+    _source: _StoredRevision
+    _view: DisplayFilter
+    _data: xr.DataArray = field(repr=False)
+
+    @property
+    def data(self) -> xr.DataArray:
+        return protected_data(self._data)
+
+
+@typing.final
+@dataclass(frozen=True, eq=False, slots=True)
+class CapturedInput:
+    """Keep the exact revision read by a calculation, even after its window closes."""
+
+    entry_id: str
+    role: ScriptInputDataRole
+    _visible: _VisibleRevision = field(repr=False)
+    _generation: int = field(repr=False)
+    presentation: tuple[str, str] | None = None
+
+    @property
+    def revision_id(self) -> str:
+        return self._visible.stored.record.revision_id
+
+    @property
+    def data(self) -> xr.DataArray:
+        return protected_data(self._visible.data)
+
+    def current(self, graph: ProvenanceGraph) -> bool:
+        return (
+            self.entry_id in graph
+            and graph._bound_revision(Follow(self.entry_id, self.role))
+            == self.revision_id
+            and graph._revisions.get(self.revision_id) is self._visible.stored
+        )
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class _ExpressionStep:
+    """A step keeps the operand history without retaining intermediate results."""
+
+    operation: ToolProvenanceOperation
+    inputs: tuple[CapturedInput | _ExpressionStep, ...]
+
+    def _walk(self) -> Iterator[CapturedInput | _ExpressionStep]:
+        """Visit each step and read once, including shared subexpressions."""
+        pending: list[CapturedInput | _ExpressionStep] = [self]
+        seen: set[CapturedInput | _ExpressionStep] = set()
+        while pending:
+            item = pending.pop()
+            if item not in seen:
+                seen.add(item)
+                yield item
+                if isinstance(item, _ExpressionStep):
+                    pending.extend(item.inputs)
+
+    @property
+    def entry_ids(self) -> frozenset[str]:
+        """Return the source entries a host may need to observe before publication."""
+        return frozenset(
+            item.entry_id for item in self._walk() if isinstance(item, CapturedInput)
+        )
+
+
+def _conversion_group(
+    operation: ToolProvenanceOperation,
+    source: CapturedInput | _ExpressionStep,
+) -> _ExpressionStep:
+    """Group a complete conversion without modifying a shared intermediate."""
+    from erlab._provenance import _kspace_conversion
+
+    previous = []
+    while isinstance(source, _ExpressionStep) and len(source.inputs) == 1:
+        if not _kspace_conversion._is_kspace_conversion_operation(source.operation):
+            break
+        previous.append(source)
+        source = source.inputs[0]
+    operations = _kspace_conversion.stamp_kspace_conversion_groups(
+        [*(step.operation for step in reversed(previous)), operation]
+    )
+    for stamped in operations[:-1]:
+        source = _ExpressionStep(stamped, (source,))
+    return _ExpressionStep(operations[-1], (source,))
+
+
+@typing.final
+@dataclass(frozen=True, eq=False, slots=True, init=False, weakref_slot=True)
+class CapturedCalculation:
+    """An expression and the value computed from its exact input revisions."""
+
+    _step: _ExpressionStep
+    _data: xr.DataArray = field(repr=False)
+
+    def __init__(
+        self,
+        operation: ToolProvenanceOperation,
+        inputs: tuple[CapturedInput | CapturedCalculation, ...],
+        *,
+        routine_source: RoutineSource | None = None,
+    ) -> None:
+        from erlab._provenance._operations import KspaceConvertOperation
+
+        slots = ("data", *operation.input_slots())
+        if len(inputs) != len(slots):
+            raise ValueError("Expected one operand per operation input")
+
+        # Match replay: repeated reads of one revision or intermediate
+        # expression refer to a single operand, even in different slots.
+        names: dict[_StoredRevision | _ExpressionStep, str] = {}
+        history: list[CapturedInput | _ExpressionStep] = []
+        values = {}
+        bindings = []
+        origin: _StoredRevision | _ExpressionStep
+        for slot, item in zip(slots, inputs, strict=True):
+            if type(item) is CapturedInput:
+                origin = item._visible.stored
+                history.append(item)
+            elif type(item) is CapturedCalculation:
+                origin = item._step
+                history.append(item._step)
+            else:
+                raise TypeError("Expected a captured input or calculation")
+            name = names.setdefault(origin, slot)
+            if name == slot:
+                values[slot] = item.data
+            bindings.append((slot, name))
+        call = Application(
+            copy.deepcopy(operation),
+            tuple(bindings),
+        )
+        if isinstance(operation, KspaceConvertOperation):
+            (source,) = history
+            step = _conversion_group(call.operation, source)
+        else:
+            step = _ExpressionStep(call.operation, tuple(history))
+        result = call.apply(values, routine_source=routine_source)
+        object.__setattr__(self, "_step", step)
+        object.__setattr__(self, "_data", protected_data(result))
+
+    @property
+    def operation(self) -> ToolProvenanceOperation:
+        return copy.deepcopy(self._step.operation)
+
+    @property
+    def data(self) -> xr.DataArray:
+        return protected_data(self._data)
+
+    @property
+    def entry_ids(self) -> frozenset[str]:
+        return self._step.entry_ids
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class _VisibleRevision:
+    """Keep the recorded revision and its current array together while on screen."""
+
+    stored: _StoredRevision
+    payload: _Payload
+
+    @property
+    def data(self) -> xr.DataArray:
+        if callable(self.payload):
+            return self.payload()
+        return self.payload
+
+
+_Mode: typing.TypeAlias = typing.Literal["displayed", "reapply", "refresh", "reload"]
+_ReloadDestination: typing.TypeAlias = Callable[
+    [Mapping[str, xr.DataArray], tuple[str, ...]],
+    typing.Literal["replace"] | Mapping[str, str] | None,
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _Update:
+    """Keep the requested selection and destination policy across worker pauses."""
+
+    entry_id: str
+    mode: typing.Literal["refresh", "reload"]
+    is_cancelled: Callable[[], bool] | None = None
+    choose_destination: _ReloadDestination | None = None
+    reloaded_uids: set[str] = field(default_factory=set)
+    additional: tuple[str, ...] = ()
+    also_open: tuple[str, ...] = ()
+    automatic: bool = False
+    submitted: _ToolStep | None = None
+
+
+@dataclass(slots=True)
+class _PreparedUpdate:
+    """One command owns all staged values and resources until the final commit."""
+
+    command: _Update
+    plan: _Plan
+    result: _Evaluation
+    steps: Iterator[_Work]
+    resources: ExitStack
+    waiting: dict[str, _Update] = field(default_factory=dict)
+    reviewed: frozenset[str] | None = None
+
+    def committed(self) -> None:
+        """Finish the whole command before notifying any of its views."""
+        self.command.reloaded_uids.update(self.result.entries)
+        self.resources.close()
+
+    def current(self, graph: ProvenanceGraph) -> bool:
+        cancelled = self.command.is_cancelled
+        return (cancelled is None or not cancelled()) and graph._plan_current(self.plan)
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluatedCalculation:
+    """The accepted arrays to install in an existing editor at commit."""
+
+    inputs: Mapping[str, xr.DataArray]
+    entry: ImageToolEntry
+    application: Application | None
+    result: CalculationResult | None
+    inputs_changed: bool
+    steps: tuple[ToolProvenanceOperation, ...] = ()
+
+    @property
+    def report(self) -> xr.Dataset | None:
+        return None if self.result is None else self.result.report
+
+
+@dataclass(frozen=True)
+class CheckpointStep:
+    """Evaluate a host-owned input against the pending revisions of this command.
+
+    The host can prepare metadata for the supplied revision ID. Only the
+    graph installer may change a window or publish that metadata.
+    """
+
+    # A linked slice uses its parent directly, without a script variable.
+    inputs: tuple[tuple[str | None, Binding], ...]
+    evaluate: Callable[
+        [
+            str,
+            Mapping[Binding, tuple[str, xr.DataArray]],
+            FileReads,
+            Callable[[tuple[CodeTrustEntry, ...]], object | None],
+        ],
+        xr.DataArray,
+    ]
+    check_current: Callable[[], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ImportedResult:
+    """External values without executable provenance."""
+
+    data: xr.DataArray
+    report: xr.Dataset | None = None
+    outputs: Mapping[str, xr.DataArray] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _ToolStep:
+    """Replay a recorded preview in this plan or wait for a worker result."""
+
+    inputs: tuple[Binding, ...]
+    entry: ImageToolEntry
+    # Refresh uses the accepted application. An empty edit clears its preview.
+    operations: tuple[ToolProvenanceOperation, ...] | None = None
+    imported: ImportedResult | None = None
+    completed: CompletedCalculation | CompletedFits | None = None
+    recalculate: bool | None = None
+
+    @classmethod
+    def edit(
+        cls,
+        entry: ImageToolEntry,
+        steps: tuple[ToolProvenanceOperation, ...],
+        imported: ImportedResult | None = None,
+    ) -> _ToolStep:
+        items = entry.tracked_inputs
+        if not items:
+            raise ValueError("Submit a calculation with bound inputs")
+        if imported is not None and steps:
+            raise ValueError("Cannot attribute an imported array to a calculation")
+        return cls(
+            tuple(Pin(item.revision_id) for item in items if not item.target),
+            entry,
+            tuple(map(recorded_operation, copy.deepcopy(steps))),
+            imported,
+        )
+
+
+_Action: typing.TypeAlias = (
+    Application
+    | Recipe
+    | FileLoad
+    | CheckpointStep
+    | _ToolStep
+    | Binding
+    | tuple[str, _Payload]
+)
+
+
+def _step_inputs(step: _Action) -> tuple[Binding, ...]:
+    if isinstance(step, Binding):
+        return (step,)
+    if isinstance(step, _ToolStep):
+        return step.inputs
+    if isinstance(step, CheckpointStep):
+        return tuple(source for _, source in step.inputs)
+    if isinstance(step, Recipe):
+        return tuple(source for _, source in step._captured.inputs)
+    if isinstance(step, Application):
+        return tuple(Pin(node) for _, node in step.inputs)
+    return ()
+
+
+_NO_TOOL_RESULT = "The tool has no result. Run the calculation in the tool first"
+
+
+class _SupersededEvaluation(RuntimeError):
+    """An observed entry changed before the result could be published."""
+
+
+class BatchCalculationError(RuntimeError):
+    """Identify the result that failed before a batch could be published."""
+
+    def __init__(self, entry_id: str, error: Exception) -> None:
+        self.entry_id = entry_id
+        super().__init__(failure_message(error))
+
+
+def _setting_key(value: typing.Any) -> Hashable:
+    """Compare declared settings without computing arrays or invoking user equality."""
+    cls = type(value)
+    if cls in (str, bytes, int, bool, type(None), ExecutionSettings):
+        return cls, value
+    if cls is float:
+        return cls, struct.pack("!d", value)
+    if cls in (list, tuple):
+        return cls, tuple(_setting_key(item) for item in value)
+    if cls is dict:
+        return cls, tuple((_setting_key(k), _setting_key(v)) for k, v in value.items())
+    if cls is slice:
+        return cls, _setting_key((value.start, value.stop, value.step))
+    if isinstance(value, pydantic.BaseModel) and not (
+        value.model_extra or value.__pydantic_private__
+    ):
+        return cls, tuple(
+            _setting_key(getattr(value, name)) for name in type(value).model_fields
+        )
+    # Opaque parameters require the very same snapshot to establish equivalence.
+    return cls, id(value)
+
+
+def _share_producer(
+    bindings: list[Follow | EarlierStep],
+    actions: dict[Binding, _Action],
+    dependencies: dict[Binding, tuple[Binding, ...]],
+) -> None:
+    """Make equivalent requests for one producer depend on a single calculation."""
+    if len(bindings) < 2:
+        return
+    # Copies of an unedited recipe retain the captured settings and bindings.
+    snapshots: dict[tuple[int, FileSource | None], list[Follow | EarlierStep]] = {}
+    for binding in bindings:
+        step = typing.cast("Recipe | FileLoad", actions[binding])
+        source = step.source if isinstance(step, FileLoad) else None
+        snapshots.setdefault((id(step._captured), source), []).append(binding)
+
+    versions: dict[Hashable, Follow | EarlierStep] = {}
+    for group in snapshots.values():
+        representative = group[0]
+        if len(snapshots) > 1:
+            # Compare settings once per distinct snapshot of this producer.
+            step = typing.cast("Recipe | FileLoad", actions[representative])
+            key: Hashable
+            if isinstance(step, FileLoad):
+                key = (step.source, _setting_key(step._captured))
+            else:
+                key = (
+                    step._captured.inputs,
+                    step._captured.origins,
+                    _setting_key(step._captured.operation),
+                )
+            representative = versions.setdefault(key, representative)
+        for binding in group:
+            if representative != binding:
+                actions[binding] = representative
+                dependencies[binding] = (representative,)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReloadGroup:
+    """Selected targets that can share one file read and publication."""
+
+    entries: tuple[str, ...]
+    prerequisites: frozenset[str]
+    also_open: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class UpdatePlan:
+    """Planned reads and calculations, and followers affected by their publication."""
+
+    entries: tuple[str, ...]
+    earlier_steps: tuple[EarlierStep, ...]
+    file_loads: tuple[FileLoad, ...]
+    current_inputs: tuple[tuple[str, str], ...]
+    pinned_inputs: tuple[str, ...]
+    affected_followers: frozenset[str]
+    blocked: tuple[str, ...] = ()
+
+
+class MissingFileSource(FileNotFoundError):
+    def __init__(
+        self,
+        source: FileSource,
+        displayed: ImageToolEntry | None,
+        cause: FileNotFoundError,
+    ) -> None:
+        self.source = source
+        self.displayed_revision_id = displayed.revision_id if displayed else None
+        message = f"Could not read file source {source.path!r}: {cause}"
+        if displayed is not None:
+            message += (
+                f". The displayed revision {displayed.revision_id!r} of "
+                f"{displayed.entry_id!r} and its source checkpoints remain available."
+            )
+        super().__init__(message)
+
+
+@dataclass
+class _Plan:
+    root: Binding
+    mode: _Mode
+    steps: tuple[tuple[Binding, _Action], ...]
+    sources: dict[str, _StoredRevision]
+    observed: dict[str, tuple[ImageToolEntry | None, bool]]
+    producer_ids: dict[Binding, str]
+    display_sources: dict[str, EarlierStep]
+    recorded_files: dict[Binding, FileVersion]
+    blocked: tuple[str, ...]
+
+    def stale_checkpoints(self) -> tuple[str, ...]:
+        return tuple(
+            uid
+            for uid, (entry, stale) in self.observed.items()
+            if stale and entry is not None and entry.recipe is None
+        )
+
+    def all_wait_for_workers(self, selected: tuple[str, ...]) -> bool:
+        """Decide from the dependencies, independent of the first worker to start."""
+        waiting: set[Binding] = set()
+        for key, step in self.steps:
+            if (
+                isinstance(step, _ToolStep)
+                or (
+                    isinstance(step, Recipe)
+                    and Calculation.needs_worker(step._captured.operation)
+                )
+                or not waiting.isdisjoint(_step_inputs(step))
+            ):
+                waiting.add(key)
+        return all(Follow(uid) in waiting for uid in selected)
+
+    def describe(self, graph: ProvenanceGraph) -> UpdatePlan:
+        entries: dict[str, None] = {}
+        earlier = []
+        files = []
+        current = []
+        pins: dict[str, None] = {}
+        stale_checkpoints = set(self.stale_checkpoints())
+        for binding, step in self.steps:
+            if isinstance(binding, Pin):
+                # Reconstructing a pin only uses recorded data.
+                continue
+            if isinstance(
+                step,
+                Recipe | FileLoad | CheckpointStep | _ToolStep | Follow | EarlierStep,
+            ):
+                if isinstance(binding, Follow):
+                    if binding.role == "source" or binding.view_id is not None:
+                        continue  # The display request publishes all views.
+                    entries[binding.entry_id] = None
+                else:
+                    earlier.append(copy.deepcopy(binding))
+                if isinstance(step, FileLoad):
+                    files.append(copy.deepcopy(step))
+                elif isinstance(step, Recipe):
+                    for _, source in step._captured.inputs:
+                        if isinstance(source, Pin):
+                            pins[source.revision_id] = None
+            elif isinstance(binding, Follow) and isinstance(step, Pin):
+                if binding.entry_id in stale_checkpoints:
+                    entries[binding.entry_id] = None
+                else:
+                    current.append((binding.entry_id, step.revision_id))
+            elif isinstance(binding, EarlierStep) and isinstance(step, Pin):
+                pins[step.revision_id] = None
+        return UpdatePlan(
+            entries=tuple(entries),
+            blocked=self.blocked,
+            earlier_steps=tuple(earlier),
+            file_loads=tuple(files),
+            current_inputs=tuple(current),
+            pinned_inputs=tuple(pins),
+            affected_followers=frozenset(graph._descendants(entries)).difference(
+                entries
+            ),
+        )
+
+
+def _check_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
+    if is_cancelled is not None and is_cancelled():
+        raise CancelledError("Provenance evaluation was cancelled")
+
+
+@dataclass
+class _Evaluation:
+    """Values shared within one request. Nothing is published during evaluation."""
+
+    values: dict[Binding, tuple[str, xr.DataArray]] = field(default_factory=dict)
+    sources: Mapping[str, _StoredRevision] = field(default_factory=dict)
+    revisions: dict[str, _StoredRevision] = field(default_factory=dict)
+    # Keep the correspondence only until the host installs the updated history.
+    previous: dict[str, str] = field(default_factory=dict)
+    entries: dict[str, _EntryResult] = field(default_factory=dict)
+    retained_recipes: dict[str, Recipe | FileLoad | None] = field(default_factory=dict)
+    files: FileReads = field(default_factory=FileReads)
+    approvals: list[CodeTrustEntry] = field(default_factory=list)
+
+    def include(self, other: _Evaluation) -> None:
+        """Collect staged changes and their approvals for one publication."""
+        self.entries.update(other.entries)
+        self.revisions.update(other.revisions)
+        self.previous.update(other.previous)
+        self.retained_recipes.update(other.retained_recipes)
+        self.approvals.extend(other.approvals)
+
+    def fork(
+        self, destinations: Mapping[str, str], existing: Mapping[str, _StoredRevision]
+    ) -> dict[str, Recipe | FileLoad | None]:
+        """Retain shared prerequisites within the independently opened results."""
+        self.entries = {
+            new: replace(self.entries[old], forked_from=old)
+            for old, new in destinations.items()
+        }
+        for key, stored in self.revisions.items():
+            if key in existing:
+                # An editor without a preview can still hold its previous input.
+                continue
+            # Give native calculations independent evaluations. Stored scripts
+            # already run per branch and retain their reviewed code owner.
+            if stored.links is None:
+                stored.producer_id = stored.record.revision_id
+            if stored.links:
+                links = []
+                for name, source, used in stored.links:
+                    if used is None or used not in self.revisions:
+                        continue
+                    owned = self.revisions[used].recorded_input()
+                    if isinstance(owned, EarlierStep):
+                        if isinstance(source, Follow):
+                            self.values[Pin(used)] = self.values[source]
+                        links.append((name, owned, used))
+                stored.has_unbound_inputs |= len(links) != len(stored.links)
+                stored.links = tuple(links)
+            producer = stored.record.producer
+            if not isinstance(producer, Application):
+                continue
+            # A worker is bound to an editor only on the original branch. The
+            # independent branch repeats its recorded call, including selections.
+            recipe = stored.recipe or producer.pinned_recipe()
+            if not isinstance(recipe, Recipe):
+                raise TypeError("A calculation needs an operation recipe")
+            inputs = []
+            for (slot, binding), (_, used) in zip(
+                recipe._captured.inputs, producer.inputs, strict=True
+            ):
+                # Inputs created by this evaluation belong to the new branch.
+                # Pre-existing pins and unrelated live inputs keep their meaning.
+                if used in self.revisions and used not in existing:
+                    binding = self.revisions[used].recorded_input()
+                inputs.append((slot, binding))
+            stored.recipe = recipe._with_inputs(tuple(inputs))
+            stored.record = replace(
+                stored.record,
+                producer=replace(producer, origins=stored.recipe._captured.origins),
+            )
+        return {
+            uid: self.revisions[output.source[0]].recipe
+            for uid, output in self.entries.items()
+        }
+
+
+@dataclass(frozen=True)
+class _OwnedApplication:
+    key: EarlierStep
+    applied: Application
+    future: Recipe
+    earlier: dict[str, EarlierStep]
+    pending_group_input: Binding | None
+
+
+@dataclass(frozen=True)
+class _EditedCalculation:
+    """Replay recorded inputs now and keep the live bindings for the next Refresh."""
+
+    recorded: Recipe | FileLoad
+    next: Recipe | FileLoad
+    original_id: str | None = None
+
+
+@dataclass(frozen=True)
+class _RetainedCalculation:
+    """Restoring history can reveal an existing input without recalculating it."""
+
+    revision_id: str
+    recipe: Recipe | FileLoad | None
+
+
+@dataclass(frozen=True)
+class CapturedCheckpoint:
+    """A protected source and the settings for its optional display filter."""
+
+    entry_id: str
+    revision_id: str
+    data: xr.DataArray
+    file_load: FileLoad | None = None
+    display: ToolProvenanceOperation | DisplayFilter | None = None
+    backing: FileVersion | None = None
+
+
+@dataclass(frozen=True)
+class Installation:
+    """One reversible installation, reviewed with the whole proposed graph."""
+
+    checkpoints: tuple[CapturedCheckpoint, ...] = ()
+    review: Callable[[], None] | None = None
+    bind: Callable[[], None] | None = None
+    after_commit: Callable[[], None] | None = None
+
+
+@dataclass(frozen=True)
+class HistoryChange:
+    """An edit to one window, including a batch of assignments to unary steps."""
+
+    entry_id: str
+    revision_id: str
+    action: typing.Literal["edit", "delete", "revert", "reorder", "amend"]
+    operation: ToolProvenanceOperation | None = None
+    changed_inputs: dict[str, Follow] = field(default_factory=dict)
+    file_load: FileLoad | None = None
+    group_operations: tuple[ToolProvenanceOperation, ...] = ()
+    order: tuple[str, ...] = ()
+    replacements: dict[str, ToolProvenanceOperation | None] = field(
+        default_factory=dict
+    )
+    append: tuple[ToolProvenanceOperation, ...] = ()
+
+
+def is_unary_group(
+    operations: Sequence[ToolProvenanceOperation], *, kind: str | None = None
+) -> bool:
+    """Check that the complete edit group is one chain of unary operations."""
+    from erlab._provenance._model import operation_group_range
+
+    if any(not op.live_applicable or op.input_slots() for op in operations):
+        return False
+    return operation_group_range(operations, 0, kind=kind) == (0, len(operations))
+
+
+_Member = typing.TypeVar("_Member")
+
+
+def _group_members(
+    last: _Member,
+    operation: Callable[[_Member], ToolProvenanceOperation],
+    previous: Callable[[_Member], _Member | None],
+) -> tuple[_Member, ...]:
+    """Resolve one complete group along its recorded data edges, in execution order.
+
+    Copies can share marker IDs. Follow the actual branch, keeping each member's
+    own pending bindings when planning an edit.
+    """
+    marker = operation(last).group
+    if marker is None or marker.index != marker.size - 1:
+        return ()
+    members = [last]
+    while len(members) < marker.size:
+        parent = previous(members[-1])
+        if parent is None:
+            return ()
+        members.append(parent)
+    members.reverse()
+    if not is_unary_group(tuple(map(operation, members))):
+        return ()
+    return tuple(members)
+
+
+def recorded_display(
+    key: str,
+    layout: tuple[Hashable, ...] | typing.Literal["transposed"],
+    lookup: Callable[[str], Application | None],
+) -> tuple[Application, ...]:
+    """Follow the recorded operands, including any changes of axis order."""
+    steps = []
+    for _ in range(3 if layout == "transposed" else 1):
+        applied = lookup(key)
+        if applied is None or len(applied.inputs) != 1:
+            raise ValueError("Invalid display filter calculation")
+        steps.append(applied)
+        key = applied.inputs[0][1]
+    return tuple(reversed(steps))
+
+
+def recorded_group(
+    result: Application,
+    lookup: Callable[[str], DataRevision | None],
+) -> tuple[Application, ...]:
+    """Read an accepted group along its actual primary operands."""
+
+    def previous(member: Application) -> Application | None:
+        # A step that read a different window starts a separate calculation,
+        # even if both windows used the same group markers.
+        if member.origin("data").entry_id is not None:
+            return None
+        parent = lookup(member.inputs[0][1])
+        if parent is None or not isinstance(parent.producer, Application):
+            return None
+        return parent.producer
+
+    return _group_members(result, lambda member: member.operation, previous)
+
+
+@dataclass(frozen=True)
+class EvaluatedDisplay:
+    """An accepted filter evaluated on the pending source revision."""
+
+    revision: DataRevision
+    data: xr.DataArray
+    filter: DisplayFilter
+
+
+# Console reads can precede publication. Return the captured window label
+# and snapshot token for each (revision ID, slot) only during installation.
+_CapturedLabels: typing.TypeAlias = Mapping[tuple[str, str], tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class EvaluatedEntry:
+    """One pending display update, available to the host before graph publication."""
+
+    entry_id: str
+    revision: DataRevision
+    recipe: Recipe | FileLoad | None
+    data: xr.DataArray
+    display: EvaluatedDisplay | None = None
+    earlier: tuple[tuple[DataRevision, Recipe | FileLoad | None], ...] = ()
+    source_changed: bool = True
+    previous: Mapping[str, str] = field(default_factory=dict)
+    captured: _CapturedLabels = field(default_factory=dict)
+    calculation: EvaluatedCalculation | None = None
+    forked_from: str | None = None
+
+
+@dataclass(frozen=True)
+class _EntryResult:
+    """Both roles in one pending entry update. They coincide without a filter."""
+
+    source: tuple[str, xr.DataArray]
+    displayed: tuple[str, xr.DataArray]
+    captured: _CapturedLabels = field(default_factory=dict)
+    calculation: EvaluatedCalculation | None = None
+    forked_from: str | None = None
+
+    def for_host(
+        self,
+        entry_id: str,
+        revisions: dict[str, _StoredRevision],
+        published: set[str],
+        *,
+        source_changed: bool,
+        previous: Mapping[str, str],
+    ) -> EvaluatedEntry:
+        source_id, source_data = self.source
+        shown_id, shown_data = self.displayed
+        source = revisions[source_id]
+        # Present virtual steps in dependency order. Each recorded calculation
+        # is projected once, including when several windows share its result.
+        order: TopologicalSorter[str] = TopologicalSorter()
+        pending = [source]
+        seen = {source_id}
+        while pending:
+            stored = pending.pop()
+            producer = stored.record.producer
+            if isinstance(producer, Application):
+                parents = (key for _, key in producer.inputs)
+            elif stored.links is not None:
+                parents = (key for _, _, key in stored.links if key is not None)
+            else:
+                continue
+            inputs = [
+                key for key in parents if key in revisions and key not in published
+            ]
+            order.add(stored.record.revision_id, *inputs)
+            pending.extend(revisions[key] for key in inputs if key not in seen)
+            seen.update(inputs)
+        published.update(seen)
+        earlier = tuple(
+            (
+                copy.deepcopy(revisions[key].record),
+                copy.deepcopy(revisions[key].recipe),
+            )
+            for key in order.static_order()
+            if key != source_id and revisions[key].replayable
+        )
+        return EvaluatedEntry(
+            entry_id,
+            copy.deepcopy(source.record),
+            copy.deepcopy(source.recipe),
+            protected_data(source_data),
+            None
+            if shown_id == source_id
+            else EvaluatedDisplay(
+                copy.deepcopy(revisions[shown_id].record),
+                protected_data(shown_data),
+                copy.deepcopy(
+                    typing.cast("DisplayFilter", revisions[shown_id].display_filter)
+                ),
+            ),
+            earlier,
+            source_changed=source_changed,
+            previous={key: previous[key] for key in seen if key in previous},
+            captured=self.captured,
+            calculation=(
+                None
+                if self.calculation is None
+                else replace(
+                    self.calculation, entry=copy.deepcopy(self.calculation.entry)
+                )
+            ),
+            forked_from=self.forked_from,
+        )
+
+
+def recorded_ancestry(
+    roots: Iterable[str],
+    read: Callable[[str], DataRevision],
+    *,
+    primary_only: bool = False,
+    checkpoint_inputs: Callable[[str], Iterable[str]] | None = None,
+) -> tuple[DataRevision, ...]:
+    """Follow each accepted edge once, irrespective of the next update."""
+    order: TopologicalSorter[str] = TopologicalSorter()
+    pending = list(reversed(tuple(roots)))
+    records: dict[str, DataRevision] = {}
+    while pending:
+        key = pending.pop()
+        if key in records:
+            continue
+        records[key] = record = read(key)
+        producer = record.producer
+        parents: tuple[str, ...] = ()
+        if isinstance(producer, Application):
+            parents = tuple(source for _, source in producer.inputs)
+            if primary_only:
+                parents = parents[:1]
+        elif producer is None and checkpoint_inputs is not None:
+            parents = tuple(checkpoint_inputs(key))
+        order.add(key, *parents)
+        pending.extend(reversed(parents))
+    return tuple(records[key] for key in order.static_order())
+
+
+def notify_after_commit(
+    callback: Callable[..., object], /, *args: typing.Any, **kwargs: typing.Any
+) -> None:
+    """Report observer failures without rejecting an accepted result."""
+    try:
+        callback(*args, **kwargs)
+    except Exception:
+        logging.getLogger(__name__).exception("Could not notify a provenance observer")
+
+
+class _BatchFilterResult:
+    """Keep a lazy result or spill an eager result until all scans are ready."""
+
+    def __init__(self, result: xr.DataArray, path: pathlib.Path) -> None:
+        self._data: xr.DataArray | None = None
+        self._path: pathlib.Path | None = None
+        if result.chunks is not None:
+            self._data = result
+            return
+
+        self._path = path
+        np.save(path, result.data, allow_pickle=False)
+        self._dims = result.dims
+        self._coords = {name: coord.variable for name, coord in result.coords.items()}
+        self._name = result.name
+        self._attrs = result.attrs
+        self._encoding = result.encoding.copy()
+
+    def load(self) -> xr.DataArray:
+        if self._data is not None:
+            return self._data
+        if self._path is None:
+            raise RuntimeError("Missing the staged filter")
+        result = xr.DataArray(
+            np.load(self._path, allow_pickle=False),
+            dims=self._dims,
+            coords=self._coords,
+            name=self._name,
+            attrs=self._attrs,
+        )
+        result.encoding = self._encoding
+        return protected_data(result)
+
+
+class _Publication:
+    """Prepare only the entries, edges and stale transitions touched by an update."""
+
+    def __init__(
+        self,
+        graph: ProvenanceGraph,
+        revisions: dict[str, _StoredRevision] | None = None,
+    ) -> None:
+        self.graph = graph
+        self.revisions = {} if revisions is None else revisions
+        self.entries: dict[str, ImageToolEntry] = {}
+        self.roots: dict[str, tuple[_VisibleRevision | _StoredRevision, ...]] = {}
+        self.visible: dict[str, _VisibleRevision] = {}
+        self.readers: dict[_StoredRevision, dict[str, _VisibleRevision]] = {}
+        self.edges: dict[str, dict[str, set[str] | None]] = {}
+        self.fresh: set[str] = set()
+        self.stale: set[str] = set()
+        self.recheck: set[str] = set()
+        self.notify: list[str] = []
+        self.auto: set[str] = set()
+
+    def _stored(self, key: str) -> _StoredRevision:
+        return self.revisions.get(key) or self.graph._revisions[key]
+
+    def _visible(self, key: str, payload: _Payload) -> _VisibleRevision:
+        visible = self.visible.get(key) or self.graph._displayed.get(key)
+        if visible is None:
+            visible = self.visible[key] = _VisibleRevision(self._stored(key), payload)
+        return visible
+
+    def retain_checkpoint(self, stored: _StoredRevision) -> None:
+        """Keep a script's inputs even when the script no longer has a window."""
+        if (
+            self.graph._checkpoint_inputs is not None
+            and stored.record.producer is None
+            and stored not in self.graph._readers
+        ):
+            operands = self.graph._checkpoint_inputs(stored.record.revision_id)
+            if (
+                stored.links is None
+                and stored.record.revision_id not in self.graph._revisions
+            ):
+                operands.bind(stored, self.graph._revisions)
+            if inputs := self.graph._reader_inputs(operands.revisions, self):
+                self.readers[stored] = inputs
+
+    def bind(
+        self,
+        entry: ImageToolEntry,
+        source_data: _Payload,
+        displayed_data: _Payload,
+        sources: dict[str, set[str]] | None = None,
+    ) -> None:
+        key = entry.entry_id
+        old = self.graph._entries.get(key)
+        if old is not None and bool(old.tracked_inputs) != bool(entry.tracked_inputs):
+            raise ValueError(
+                "A window and a tool calculation cannot replace each other"
+            )
+        if entry.tracked_inputs:
+            if (
+                entry.recipe is not None
+                or entry.source_revision_id != entry.revision_id
+            ):
+                raise ValueError(
+                    "A tool calculation cannot have a window recipe or display filter"
+                )
+            if (
+                (entry.report_variables or entry.outputs)
+                and not self._stored(entry.revision_id).record.checkpointed
+                and not entry.preview_unavailable
+            ):
+                raise ValueError("A tool calculation must retain its complete result")
+        elif entry.report_variables or entry.tool_invalidation or not entry.recalculate:
+            raise ValueError("Missing tool inputs for a calculation")
+        source = self._visible(entry.source_revision_id, source_data)
+        self.retain_checkpoint(source.stored)
+        displayed = self._visible(entry.revision_id, displayed_data)
+        roots: tuple[_VisibleRevision | _StoredRevision, ...] = (source, displayed)
+        if entry.recipe is not None and entry.recipe is not source.stored.recipe:
+            # Pending edits can refer to inputs outside the displayed history.
+            roots += tuple(
+                self._stored(k) for k in self.graph._recipe_revisions(entry.recipe)
+            )
+        if entry.outputs:
+            roots += tuple(self._stored(k) for _, k in entry.outputs)
+        if entry.tracked_inputs:
+            # Keep the accepted operands, even if the source was a virtual
+            # calculation that is subsequently closed or replaced.
+            roots += tuple(
+                self.visible.get(item.revision_id)
+                or self.graph._displayed.get(item.revision_id)
+                or self._stored(item.revision_id)
+                for item in entry.tracked_inputs
+            )
+        self.entries[key] = entry
+        self.roots[key] = roots
+        if entry.recipe is None and not entry.tracked_inputs and source.stored.links:
+            sources = self.graph._program_sources(source.stored)
+        if sources is not None:
+            self.index_sources(key, old, sources)
+
+    @staticmethod
+    def include_targets(
+        entry: ImageToolEntry | None, sources: dict[str, set[str]]
+    ) -> None:
+        # A followed correction target keeps its closed window alive. Only a
+        # view that actually uses it subscribes to changes in a data role.
+        if entry is not None:
+            for item in entry.tracked_inputs:
+                if item.target and isinstance(item.source, Follow):
+                    sources.setdefault(item.source.entry_id, set())
+
+    def index_sources(
+        self, uid: str, old: ImageToolEntry | None, sources: dict[str, set[str]]
+    ) -> None:
+        previous = {} if old is None else self.graph._entry_sources(old)
+        self.include_targets(old, previous)
+        self.include_targets(self.entries.get(uid), sources)
+        for source in previous.keys() | sources.keys():
+            if previous.get(source) != sources.get(source):
+                self.edges.setdefault(source, {})[uid] = sources.get(source)
+
+    def invalidate(
+        self,
+        changed: Collection[str],
+        *,
+        display_only: bool = False,
+    ) -> None:
+        """Walk current followers. Every changed binding has a staged result."""
+        pending = [(uid, display_only) for uid in changed]
+        while pending:
+            source, display = pending.pop()
+            # Only a previously recorded revision can match an operand of a
+            # stale follower. Do not walk its recipe on every new acquisition.
+            entry = self.entries.get(source)
+            reverted = (
+                entry is not None
+                and not entry.preview_unavailable
+                and (
+                    entry.revision_id in self.graph._revisions
+                    or (
+                        not display
+                        and entry.source_revision_id in self.graph._revisions
+                    )
+                    or any(key in self.graph._revisions for _, key in entry.outputs)
+                )
+            )
+            for uid, roles in self.graph._followers.get(source, {}).items():
+                if (
+                    not roles
+                    or uid in self.fresh
+                    or (display and "displayed" not in roles)
+                ):
+                    continue
+                if self.graph._entries[uid].auto:
+                    self.auto.add(uid)
+                if uid in self.graph._stale:
+                    if reverted:
+                        self.recheck.add(uid)
+                elif uid not in self.stale:
+                    self.stale.add(uid)
+                    self.notify.append(uid)
+                    pending.append((uid, False))
+
+    def _reconcile(self) -> None:
+        """Recheck the affected branch after an input reverts."""
+        graph = self.graph
+        while self.recheck:
+            uid = self.recheck.pop()
+            if uid not in graph._stale:
+                continue
+            entry = graph._entries[uid]
+            if entry.tracked_inputs:
+                if entry.tool_invalidation or graph._tool_inputs_changed(
+                    entry.tracked_inputs
+                ):
+                    continue
+            elif entry.recipe is None:
+                stored = graph._revisions[entry.source_revision_id]
+                if not stored.links or graph._program_inputs_changed(stored):
+                    continue
+            elif not isinstance(entry.recipe, Recipe) or graph._needs_refresh(
+                entry, entry.recipe, graph._sources(entry.recipe)
+            ):
+                self.auto.add(uid)
+                continue
+            graph._stale.remove(uid)
+            self.fresh.add(uid)
+            self.notify.append(uid)
+            # A join is reconsidered when its last blocked input becomes current.
+            self.recheck.update(graph.followers(uid))
+
+    @contextmanager
+    def review_history(self) -> Iterator[None]:
+        """Let the workspace inspect the proposed history before accepting it.
+
+        A window may supply its first checkpoint here. Keep existing roots
+        alive without publishing display payloads, followers or notifications.
+        """
+        graph = self.graph
+        previous = {uid: graph._entries[uid] for uid in self.entries if uid in graph}
+        roots = {uid: graph._entry_roots[uid] for uid in previous}
+        added = [key for key in self.revisions if key not in graph._revisions]
+        graph._reviewing_history = True
+        try:
+            graph._revisions.update(self.revisions)
+            graph._entries.update(self.entries)
+            graph._entry_roots.update(self.roots)
+            for owner, inputs in self.readers.items():
+                graph._readers[owner] = inputs
+            yield
+        finally:
+            for owner in self.readers:
+                graph._readers.pop(owner, None)
+            for uid in self.entries.keys() - previous.keys():
+                del graph._entries[uid]
+                del graph._entry_roots[uid]
+            graph._entries.update(previous)
+            graph._entry_roots.update(roots)
+            for key in added:
+                graph._revisions.pop(key, None)
+            graph._reviewing_history = False
+
+    def commit(self, *observers: Callable[[], None] | None) -> None:
+        """Publish prepared references before running any host callbacks."""
+        graph = self.graph
+        # New source revisions already visited their followers in invalidate().
+        # A reverted recipe or checkpoint can become current without new data.
+        for uid in self.fresh:
+            if uid in graph._stale and uid not in self.stale:
+                current = graph._entries[uid]
+                if (
+                    self.entries.get(uid, current).source_revision_id
+                    == current.source_revision_id
+                ):
+                    self.recheck.update(graph.followers(uid))
+        graph._revisions.update(self.revisions)
+        for key, visible in self.visible.items():
+            graph._register_visible(key, visible)
+        for owner, inputs in self.readers.items():
+            graph._set_reader_inputs(owner, inputs)
+        graph._entries.update(self.entries)
+        graph._entry_roots.update(self.roots)
+        for source, changes in self.edges.items():
+            followers = graph._followers.setdefault(source, {})
+            for uid, roles in changes.items():
+                if roles is None:
+                    followers.pop(uid, None)
+                else:
+                    followers[uid] = roles
+            # Trim a closed source only after all its new followers are known.
+            if not followers:
+                del graph._followers[source]
+                graph._closed.pop(source, None)
+            elif source in graph._closed:
+                graph._trim_closed_outputs(source)
+        graph._stale.difference_update(self.fresh)
+        graph._stale.update(self.stale)
+        self._reconcile()
+        for uid in self.fresh:
+            graph._auto_pending.pop(uid, None)
+            graph._auto_errors.pop(uid, None)
+        graph._generation += 1
+
+        with graph.deliver():
+            for callback in observers:
+                if callback is not None:
+                    notify_after_commit(callback)
+            if graph._source_state_changed is not None:
+                for uid in self.notify:
+                    if uid in graph._entries:
+                        notify_after_commit(graph._source_state_changed, uid)
+        if self.auto:
+            graph._queue_auto(self.auto)
+
+
+class ProvenanceGraph:
+    """A single-owner, synchronous graph with stable ImageTool entries.
+
+    Recorded edges always refer to existing nodes. Publishing a fresh revision can
+    thus only extend the recorded DAG. The separate index of entry followers tracks
+    which results can become stale when an entry moves. Entries, recipes, evaluation
+    requests and explicit history retention keep their revisions reachable. Other
+    revisions and their payloads can be released.
+
+    For a live input owned by the host, ``checkpoint_sources`` exposes its
+    upstream entries. ``plan_checkpoint`` supplies a calculation when a
+    checkpoint is stale or Reload needs to revisit its source. Its resources
+    live through publication and are released on every exit. A preview
+    passes no resource stack and must not acquire an input or run code.
+
+    A host can supply ``schedule_update`` to run callbacks on the next event loop
+    turn. This coalesces Auto updates and lets editors finish releasing their
+    workers before the next command starts. See ``auto_error`` for Auto failures.
+    """
+
+    def __init__(
+        self,
+        *,
+        read_file: Callable[
+            [FileSource, FileReplayCall],
+            xr.DataArray | tuple[xr.DataArray, FileVersion],
+        ]
+        | None = None,
+        schedule_update: Callable[[Callable[[], None]], None] | None = None,
+        schedule_tool: Callable[
+            [ToolRequest, Callable[[], None]], Callable[[], None] | None
+        ]
+        | None = None,
+        update_failed: Callable[[Exception], None] | None = None,
+        authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None] | None = None,
+        routine_source: RoutineSource | None = None,
+        plan_checkpoint: Callable[
+            [CheckpointProgram, ExitStack | None], CheckpointStep | None
+        ]
+        | None = None,
+        checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
+        checkpoint_inputs: Callable[[str], CheckpointInputs] | None = None,
+        source_state_changed: Callable[[str], None] | None = None,
+        release_checkpoint: Callable[[str], None] | None = None,
+        install: Callable[
+            [tuple[EvaluatedEntry, ...]],
+            AbstractContextManager[Installation],
+        ]
+        | None = None,
+    ) -> None:
+        self._read_file = read_file
+        self._install = install
+        self._owner = threading.get_ident()
+        self._files: weakref.WeakValueDictionary[str, FileSource] = (
+            weakref.WeakValueDictionary()
+        )
+        self._entries: dict[str, ImageToolEntry] = {}
+        self._closed: dict[str, dict[str, _StoredRevision]] = {}
+        self._revisions: weakref.WeakValueDictionary[str, _StoredRevision] = (
+            weakref.WeakValueDictionary()
+        )
+        self._entry_roots: dict[
+            str, tuple[_VisibleRevision | _StoredRevision, ...]
+        ] = {}
+        self._displayed: weakref.WeakValueDictionary[str, _VisibleRevision] = (
+            weakref.WeakValueDictionary()
+        )
+        self._filter_previews: weakref.WeakValueDictionary[str, FilterPreview] = (
+            weakref.WeakValueDictionary()
+        )
+        # An owner can be a host window or a checkpoint used by another
+        # calculation. Neither should stay alive just because it read a value.
+        self._readers: weakref.WeakKeyDictionary[
+            object, dict[str, _VisibleRevision]
+        ] = weakref.WeakKeyDictionary()
+        self._reader_version = 0
+        self._followers: dict[str, dict[str, set[str]]] = {}
+        self._stale: set[str] = set()
+        self._generation = 0
+        self._requests: list[Callable[[], object]] | None = None
+        self._delivering = False
+        self._reviewing_history = False
+        self._schedule_tool = schedule_tool
+        self._update_failed = update_failed
+        self._authorize = authorize
+        self._routine_source = routine_source
+        self._running: dict[str, _ToolRun] = {}
+        self._plan_checkpoint = plan_checkpoint
+        self._checkpoint_sources = checkpoint_sources
+        self._checkpoint_inputs = checkpoint_inputs
+        self._source_state_changed = source_state_changed
+        self._release_checkpoint = release_checkpoint
+        self._schedule_update = schedule_update
+        self._auto_pending: dict[str, None] = {}
+        self._auto_scheduled = False
+        self._posting_auto = False
+        self._auto_errors: dict[str, str] = {}
+
+    @property
+    def workspace_version(self) -> tuple[int, int, int]:
+        """Identify saved calculations and the readers that need their values."""
+        # Replacing a reader's inputs does not supersede a running calculation.
+        # Weak owner release changes the count without calling retain_inputs.
+        return self._generation, self._reader_version, len(self._readers)
+
+    @property
+    def entry_ids(self) -> tuple[str, ...]:
+        return tuple(self._entries)
+
+    @property
+    def revision_ids(self) -> frozenset[str]:
+        return frozenset(self._revisions)
+
+    @property
+    def workspace_revision_ids(self) -> frozenset[str]:
+        """Exclude revisions held only by temporary calculations or readers."""
+        pending = [
+            root.stored if isinstance(root, _VisibleRevision) else root
+            for roots in self._entry_roots.values()
+            for root in roots
+        ]
+        for inputs in self._readers.values():
+            pending.extend(reader.stored for reader in inputs.values())
+        for roles in self._closed.values():
+            pending.extend(roles.values())
+        reachable: set[str] = set()
+        while pending:
+            stored = pending.pop()
+            key = stored.record.revision_id
+            if key not in reachable:
+                reachable.add(key)
+                pending.extend(stored.parents)
+        return frozenset(reachable)
+
+    @property
+    def checkpoint_ids(self) -> frozenset[str]:
+        """Return payloads the workspace must store for sources and open windows."""
+        return self.checkpoint_ids_for(self.workspace_revision_ids)
+
+    def checkpoint_ids_for(self, revisions: Iterable[str]) -> frozenset[str]:
+        """Select the physical checkpoints from an already captured revision set."""
+        required = {key for inputs in self._readers.values() for key in inputs}
+        for entry in self._entries.values():
+            required.update((entry.source_revision_id, entry.revision_id))
+            required.update(item.revision_id for item in entry.tracked_inputs)
+        return frozenset(
+            key
+            for key in revisions
+            if key in required or self._revisions[key].record.checkpointed
+        )
+
+    def _reader_inputs(
+        self, keys: Iterable[str], publication: _Publication | None = None
+    ) -> dict[str, _VisibleRevision]:
+        hold = self._hold_visible if publication is None else publication._visible
+        pending = {}
+        for key in keys:
+            if publication is not None and key in publication.visible:
+                pending[key] = publication.visible[key]
+                continue
+            if key not in self._revisions or key in pending:
+                continue
+            payload = self._checkpoint_payload(key)
+            if payload is None:
+                payload = protected_data(self.data(key))
+            pending[key] = hold(key, payload)
+        return pending
+
+    def retain_inputs(self, owner: object, keys: Iterable[str]) -> None:
+        """Replace one reader's operands only after acquiring all the new values."""
+        self._set_reader_inputs(owner, self._reader_inputs(keys))
+
+    def _set_reader_inputs(
+        self, owner: object, pending: dict[str, _VisibleRevision]
+    ) -> None:
+        if self._readers.get(owner, {}).keys() != pending.keys():
+            self._reader_version += 1
+        if pending:
+            self._readers[owner] = pending
+        else:
+            self._readers.pop(owner, None)
+
+    def restore_inputs_on_failure(self, owner: object) -> Callable[[], None]:
+        """Keep a pending installation's exact inputs available for rollback."""
+        previous = self._readers.get(owner, {})
+
+        def restore() -> None:
+            self._set_reader_inputs(owner, previous)
+
+        return restore
+
+    def __contains__(self, entry_id: str) -> bool:
+        return entry_id in self._entries
+
+    def has_source(self, entry_id: str) -> bool:
+        """Include closed windows whose last inputs the graph still holds."""
+        return entry_id in self._entries or entry_id in self._closed
+
+    def has_revision(self, revision_id: str) -> bool:
+        return revision_id in self._revisions
+
+    def current_revision(self, entry_id: str) -> str:
+        return self._entries[entry_id].revision_id
+
+    def source_revision(self, entry_id: str) -> str:
+        return self._entries[entry_id].source_revision_id
+
+    def producer_id(self, revision_id: str) -> str:
+        return self._revisions[revision_id].producer_id
+
+    def capture(
+        self,
+        entry_id: str,
+        role: ScriptInputDataRole = "displayed",
+        *,
+        presentation: tuple[str, str] | None = None,
+    ) -> CapturedInput:
+        """Capture a live operand without copying its array or retaining the host."""
+        if entry_id not in self._entries:
+            raise KeyError(entry_id)
+        key = self._bound_revision(Follow(entry_id, role))
+        visible = self._displayed[key]
+        # A queued call must not dereference a workspace reader on a worker.
+        if callable(visible.payload):
+            visible = _VisibleRevision(visible.stored, visible.data)
+        return CapturedInput(entry_id, role, visible, self._generation, presentation)
+
+    def followed_entries(self, entry_id: str) -> set[str]:
+        return set(self._entry_sources(self._entries[entry_id]))
+
+    def owns_inputs(self, entry_id: str) -> bool:
+        """Check for graph bindings, including results without an executable recipe."""
+        entry = self._entries.get(entry_id)
+        return entry is not None and (
+            entry.recipe is not None
+            or bool(entry.tracked_inputs)
+            or bool(self._revisions[entry.source_revision_id].links)
+        )
+
+    def primary_input_name(self, uid: str) -> str | None:
+        """Read the primary name without copying the operand selections."""
+        return next(
+            (item.name for item in self._entries[uid].tracked_inputs if item.primary),
+            None,
+        )
+
+    def tracked_inputs(
+        self, uid: str, *, resolve_targets: bool = False
+    ) -> tuple[ToolInput, ...]:
+        """Read accepted inputs, optionally resolving live targets for a snapshot."""
+        entry = self._entries.get(uid)
+        if entry is None:
+            return ()
+        inputs = entry.tracked_inputs
+        if resolve_targets:
+            inputs = tuple(
+                self._resolved_target(item) if item.target else item for item in inputs
+            )
+        return copy.deepcopy(inputs)
+
+    def has_followers(self, entry_id: str) -> bool:
+        return any(self._followers.get(entry_id, {}).values())
+
+    def has_recipe(self, entry_id: str) -> bool:
+        entry = self._entries.get(entry_id)
+        return entry is not None and entry.recipe is not None
+
+    def has_recorded_derivation(self, entry_id: str) -> bool:
+        """Check whether the displayed revision has a recorded producer."""
+        entry = self._entries.get(entry_id)
+        return (
+            entry is not None
+            and not entry.preview_unavailable
+            and self._revisions[entry.revision_id].record.producer is not None
+        )
+
+    def entry(self, entry_id: str) -> ImageToolEntry:
+        # A frozen typed operation can still contain mutable parameter values.
+        return copy.deepcopy(self._entries[entry_id])
+
+    def revision(self, revision_id: str) -> DataRevision:
+        return copy.deepcopy(self._revisions[revision_id].record)
+
+    def _history_record(self, revision_id: str) -> DataRevision | None:
+        stored = self._revisions.get(revision_id)
+        return None if stored is None else stored.record
+
+    def has_producer(self, revision_id: str) -> bool:
+        record = self._history_record(revision_id)
+        return record is not None and record.producer is not None
+
+    def recorded_load(self, revision_id: str) -> FileLoad | None:
+        record = self._history_record(revision_id)
+        if record is not None and isinstance(record.producer, FileLoad):
+            return copy.deepcopy(record.producer)
+        return None
+
+    def has_display_filter(self, revision_id: str) -> bool:
+        """Check the recorded display, even after a later step consumes it."""
+        stored = self._revisions.get(revision_id)
+        return stored is not None and stored.display_layout is not None
+
+    def _history_applications(self, revision_id: str) -> tuple[Application, ...]:
+        """Share sealed calls with the revision store, including intermediate steps."""
+        record = self._history_record(revision_id)
+        if record is None:
+            return ()
+        producer = record.producer
+        if not isinstance(producer, Application):
+            return ()
+        stored = self._revisions[revision_id]
+        if stored.display_layout is not None:
+            return stored.display_applications()
+        marker = producer.operation.group
+        if marker is None or marker.index != marker.size - 1:
+            return (producer,)
+        return recorded_group(producer, self._history_record)
+
+    def _history_block(
+        self, revision_id: str
+    ) -> tuple[tuple[Application, ...], str] | None:
+        steps = self._history_applications(revision_id)
+        if not steps:
+            return None
+        name = self._revisions[revision_id].record.history_output_name
+        return None if name is None else (steps, name)
+
+    def history_block(
+        self, revision_id: str
+    ) -> tuple[tuple[Application, ...], str] | None:
+        """Read one transform, complete group or accepted display calculation."""
+        return copy.deepcopy(self._history_block(revision_id))
+
+    def history_output_name(self, revision_id: str) -> str | None:
+        """Check for recorded history without copying operations or reading arrays."""
+        block = self._history_block(revision_id)
+        return block[1] if block is not None else None
+
+    def history_inputs(self, revision_id: str) -> tuple[tuple[InputOrigin, str], ...]:
+        """Read immutable input identities without copying the operations."""
+        block = self._history_block(revision_id)
+        return () if block is None else tuple(block[0][0].recorded_inputs())
+
+    def source_view_input(self, revision_id: str) -> str | None:
+        """Find the accepted array used unchanged by a direct result window."""
+        stored = self._revisions.get(revision_id)
+        if stored is None:
+            return None
+        producer = stored.record.producer
+        if not isinstance(producer, Application) or not producer.is_source_view:
+            return None
+        return producer.inputs[0][1]
+
+    def on_release(self, revision_id: str, release: Callable[[str], None]) -> None:
+        """Release an exported projection when the last graph owner goes away."""
+        finalizer = weakref.finalize(self._revisions[revision_id], release, revision_id)
+        finalizer.atexit = False
+
+    @contextmanager
+    def retain(self, revision_id: str, *, checkpoint: bool = False) -> Iterator[None]:
+        """Keep a selected revision and its inputs available across entry updates."""
+        saved = (
+            self._displayed.get(revision_id) if checkpoint else None
+        ) or self._revisions[revision_id]
+        try:
+            yield
+        finally:
+            del saved
+
+    def is_virtual(self, revision_id: str) -> bool:
+        if revision_id not in self._revisions:
+            raise KeyError(revision_id)
+        return revision_id not in self._displayed
+
+    def is_stale(self, entry_id: str) -> bool:
+        if entry_id not in self._entries:
+            raise KeyError(entry_id)
+        return entry_id in self._stale
+
+    def _bound_revision(self, binding: Follow | Pin) -> str:
+        """Resolve the selected role, including its last revision in a closed entry."""
+        if isinstance(binding, Pin):
+            return binding.revision_id
+        if (entry := self._entries.get(binding.entry_id)) is not None:
+            if binding.output_id is not None:
+                return dict(entry.outputs)[binding.output_id]
+            return (
+                entry.source_revision_id
+                if binding.role == "source"
+                else entry.revision_id
+            )
+        return self._closed[binding.entry_id][binding.selector].record.revision_id
+
+    def followers(self, entry_id: str) -> tuple[str, ...]:
+        """Return direct dependents, including those that use an earlier step."""
+        return tuple(
+            uid for uid, roles in self._followers.get(entry_id, {}).items() if roles
+        )
+
+    def input_bindings(
+        self, entry_id: str, *, expand: bool = True
+    ) -> Iterator[tuple[str, Binding | FileSource, str | None]]:
+        """Visit the ordered slots of the next update without reading any arrays.
+
+        An earlier step has to run again. A stale window also has no next
+        revision yet. Expand each shared step once, keeping repeated slots.
+        """
+        entry = self._entries[entry_id]
+        for item in entry.tracked_inputs:
+            if item.target:
+                continue
+            binding = item.source
+            yield (
+                item.name,
+                binding,
+                None
+                if isinstance(binding, Follow) and binding.entry_id in self._stale
+                else binding.revision_id
+                if isinstance(binding, EarlierStep)
+                else self._bound_revision(binding),
+            )
+        if entry.recipe is None and not entry.tracked_inputs:
+            for slot, binding, used in (
+                self._revisions[entry.source_revision_id].links or ()
+            ):
+                if isinstance(binding, Follow):
+                    if binding.entry_id in self._stale:
+                        used = None
+                    elif self.has_source(binding.entry_id):
+                        used = self._bound_revision(binding)
+                yield slot, binding, used
+        for slot, binding in self._bindings(entry.recipe, expand=expand):
+            if isinstance(binding, EarlierStep):
+                yield slot, copy.deepcopy(binding), None
+            elif isinstance(binding, FileSource) or (
+                isinstance(binding, Follow) and binding.entry_id in self._stale
+            ):
+                yield slot, binding, None
+            else:
+                yield slot, binding, self._bound_revision(binding)
+
+    def _bindings(
+        self,
+        recipe: Recipe | FileLoad | None,
+        *,
+        expand: bool = True,
+        staged: Mapping[str, _StoredRevision] | None = None,
+    ) -> Iterator[tuple[str, Binding | FileSource]]:
+        """Walk captured bindings once without copying or resolving any inputs."""
+        if recipe is None:
+            return
+        pending = [recipe]
+        seen: set[EarlierStep] = set()
+        while pending:
+            step = pending.pop()
+            if isinstance(step, FileLoad):
+                yield "file", step.source
+                continue
+            earlier = []
+            for slot, binding in step._captured.inputs:
+                yield slot, binding
+                if expand and isinstance(binding, EarlierStep) and binding not in seen:
+                    seen.add(binding)
+                    parent = self._earlier_recipe(binding, staged=staged)
+                    if parent is None:
+                        stored = (
+                            None if staged is None else staged.get(binding.revision_id)
+                        )
+                        stored = stored or self._revisions[binding.revision_id]
+                        for name, source, _ in stored.links or ():
+                            yield name, source
+                    else:
+                        earlier.append(parent)
+            pending.extend(reversed(earlier))
+
+    def next_inputs(
+        self, entry_id: str
+    ) -> tuple[tuple[str, str | Follow | EarlierStep], ...]:
+        """Return node IDs, or bindings whose next revision has yet to be produced."""
+        inputs: list[tuple[str, str | Follow | EarlierStep]] = []
+        for slot, binding, revision in self.input_bindings(entry_id, expand=False):
+            if isinstance(binding, FileSource):
+                inputs.append((slot, binding.source_id))
+            elif isinstance(binding, Pin):
+                inputs.append((slot, binding.revision_id))
+            else:
+                inputs.append((slot, revision or binding))
+        return tuple(inputs)
+
+    def can_resolve(self, revision_id: str) -> bool:
+        """Check whether a recorded input has values or a replay plan."""
+        if revision_id not in self._revisions:
+            return False
+        if self._checkpoint_payload(revision_id) is not None:
+            return True
+        try:
+            self._plan(Pin(revision_id))
+        except ValueError:
+            # Standalone histories can refer to external notebook inputs.
+            return False
+        return True
+
+    def data(self, revision_id: str) -> xr.DataArray:
+        """Read a revision, replaying virtual steps from their recorded inputs."""
+        root = Pin(revision_id)
+        result = self._evaluate(self._plan(root))
+        return editable_data(result.values[root][1])
+
+    def _checkpoint_payload(self, revision_id: str) -> _Payload | None:
+        visible = self._displayed.get(revision_id)
+        return (
+            visible.payload
+            if visible is not None
+            else self._revisions[revision_id].checkpoint
+        )
+
+    def has_independent_checkpoint(self, revision_id: str) -> bool:
+        """Check whether a notebook can still read the input after a file change."""
+        payload = self._checkpoint_payload(revision_id)
+        # A restored reader opens the immutable workspace object. A live
+        # deferred array can still depend on the scan, even via a coordinate.
+        return callable(payload) or (
+            payload is not None and not has_deferred_variables(payload)
+        )
+
+    def shares_checkpoint(self, revision_id: str, data: xr.DataArray) -> bool:
+        """Verify the variables of a renamed view without evaluating either array."""
+        payload = self._checkpoint_payload(revision_id)
+        return isinstance(payload, xr.DataArray) and same_input(
+            payload, data.rename(payload.name), read=False
+        )
+
+    def checkpoint_snapshot(self, revision_id: str) -> xr.DataArray:
+        """Share immutable buffers with the writer without replaying virtual steps."""
+        payload = self._checkpoint_payload(revision_id)
+        if payload is None:
+            raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
+        return _copy_checkpoint_metadata(payload() if callable(payload) else payload)
+
+    def recorded_lineage(self, revision_id: str) -> tuple[DataRevision, ...]:
+        """Return each recorded ancestor once, before the revision that used it."""
+        return self.recorded_revisions((revision_id,))
+
+    def recorded_revisions(
+        self, roots: Iterable[str], *, primary_only: bool = False
+    ) -> tuple[DataRevision, ...]:
+        """Read accepted operands only. Future bindings do not belong to the export."""
+        return copy.deepcopy(
+            recorded_ancestry(
+                roots,
+                lambda key: self._revisions[key].record,
+                primary_only=primary_only,
+            )
+        )
+
+    def _check_new_entry(self, entry_id: str) -> None:
+        check_id(entry_id)
+        if self.has_source(entry_id):
+            raise ValueError(f"ImageTool entry {entry_id!r} already exists")
+
+    def add_source(
+        self,
+        entry_id: str,
+        data: xr.DataArray,
+        *,
+        backing: FileVersion | None = None,
+        auto: bool = False,
+    ) -> str:
+        self._check_new_entry(entry_id)
+        generation = self._write_generation()
+        owned = checkpoint_data(data, backing=backing)
+        if self._generation != generation:
+            self._check_new_entry(entry_id)
+        revision_id = uuid.uuid4().hex
+        stored = _StoredRevision(
+            DataRevision(revision_id, None, True, backing), revision_id, None, owned, ()
+        )
+        update = _Publication(self, {revision_id: stored})
+        entry = ImageToolEntry(
+            entry_id,
+            revision_id,
+            None,
+            auto,
+            revision_id,
+        )
+        update.bind(entry, owned, owned)
+        update.commit()
+        return revision_id
+
+    def adopt_checkpoint(
+        self,
+        entry_id: str,
+        revision_id: str,
+        owned: xr.DataArray,
+        *,
+        file_load: FileLoad | None = None,
+        backing: FileVersion | None = None,
+        display: ToolProvenanceOperation | DisplayFilter | None = None,
+        rollback: ExitStack | None = None,
+    ) -> None:
+        """Bind an already protected checkpoint from the host revision store."""
+        self._write_generation()
+        self._bind_checkpoint(
+            CapturedCheckpoint(
+                entry_id, revision_id, owned, file_load, display, backing
+            ),
+            rollback=rollback,
+        )
+
+    def _bind_checkpoint(
+        self,
+        checkpoint: CapturedCheckpoint,
+        publication: _Publication | None = None,
+        *,
+        rollback: ExitStack | None = None,
+    ) -> None:
+        entry_id, revision_id = checkpoint.entry_id, checkpoint.revision_id
+        owned, display = checkpoint.data, checkpoint.display
+        check_id(entry_id)
+        check_id(revision_id)
+        if not isinstance(owned, xr.DataArray):
+            raise TypeError("A checkpoint must be a DataArray")
+        current = self._entries.get(entry_id)
+        if (
+            current is not None
+            and current.source_revision_id == revision_id
+            and display is None
+            and current.revision_id == revision_id
+        ):
+            return
+        self._publish_adopted(
+            entry_id,
+            _StoredRevision(
+                DataRevision(
+                    revision_id, checkpoint.file_load, True, checkpoint.backing
+                ),
+                revision_id,
+                checkpoint.file_load,
+                owned,
+                (),
+            ),
+            owned,
+            display=display,
+            publication=publication,
+            rollback=rollback,
+        )
+
+    def adopt_recorded(
+        self,
+        entry_id: str,
+        data: xr.DataArray,
+        lineage: tuple[DataRevision, ...],
+        *,
+        revision_ids: Mapping[str, str],
+        display: ToolProvenanceOperation | DisplayFilter | None = None,
+        rollback: ExitStack | None = None,
+    ) -> None:
+        """Import detached history without connecting to any live window.
+
+        Only the final result has an array. An earlier calculation can run
+        again if every input leads to an identified file.
+        """
+        self._write_generation()
+        check_id(entry_id)
+        root = lineage[-1].revision_id
+        staged: dict[str, _StoredRevision] = {}
+        for row in lineage:
+            final = row.revision_id == root
+            current = revision_ids[row.revision_id]
+            check_id(current)
+            producer = row.producer
+            recipe: Recipe | FileLoad | None = None
+            parents: tuple[_StoredRevision, ...] = ()
+            if isinstance(producer, Application):
+                inputs = tuple(
+                    (slot, revision_ids[parent]) for slot, parent in producer.inputs
+                )
+                parents = tuple(staged[parent] for _, parent in inputs)
+                producer = Application(
+                    copy.deepcopy(producer.operation),
+                    inputs,
+                    origins=_fixed_origins(producer.origins),
+                )
+                if all(parent.recipe is not None for parent in parents):
+                    recipe = Recipe._from_snapshot(
+                        producer.operation,
+                        tuple((slot, EarlierStep(parent)) for slot, parent in inputs),
+                        origins=producer.origins,
+                        code_owner=producer.code_owner,
+                    )
+            elif isinstance(producer, FileLoad):
+                producer = FileLoad(
+                    self.file_source(producer.source.path), producer.call
+                )
+                if row.backing is not None:
+                    recipe = producer
+            elif not final and self._checkpoint_inputs is not None:
+                # A saved script can refer to earlier steps without any of
+                # their arrays. Retain those records without evaluating them.
+                parents = tuple(
+                    staged[p] for p in self._checkpoint_inputs(current).revisions
+                )
+            staged[current] = _StoredRevision(
+                DataRevision(current, producer, final, row.backing),
+                current,
+                recipe,
+                data if final else None,
+                parents,
+            )
+        stored = staged[revision_ids[root]]
+        sources = self._sources(stored.recipe, staged=staged)
+        self._publish_adopted(
+            entry_id,
+            stored,
+            data,
+            display=display,
+            ancestors=tuple(staged.values()),
+            sources=sources,
+            rollback=rollback,
+        )
+
+    def _record_unary(
+        self,
+        parent: _StoredRevision,
+        revision_id: str,
+        operation: ToolProvenanceOperation,
+        binding: Binding,
+        *,
+        data_role: ScriptInputDataRole = "displayed",
+        code_owner: str | None = None,
+    ) -> _StoredRevision:
+        check_id(revision_id)
+        recipe = Recipe._from_snapshot(
+            copy.deepcopy(operation),
+            (("data", copy.deepcopy(binding)),),
+            code_owner=code_owner,
+            origins=(InputOrigin("data", data_role),)
+            if data_role != "displayed"
+            else (),
+        )
+        application = recipe._captured.application(
+            (("data", parent.record.revision_id),)
+        )
+        # Future inputs of an edited earlier step can differ from every recorded
+        # operand. A later edit can consume this revision after its entry moves.
+        parents: tuple[_StoredRevision, ...] = (parent,)
+        if isinstance(binding, EarlierStep) and binding.pending is not None:
+            parents = (
+                parent,
+                *(
+                    self._revisions[key]
+                    for key in self._recipe_revisions(binding.pending.recipe)
+                ),
+            )
+        return _StoredRevision(
+            DataRevision(revision_id, application, False),
+            revision_id,
+            recipe,
+            None,
+            parents,
+        )
+
+    def _stage_raw_input(
+        self,
+        source_id: str,
+        data: xr.DataArray | None,
+        staged: dict[str, _StoredRevision],
+    ) -> _StoredRevision:
+        check_id(source_id)
+        stored = self._revisions.get(source_id) or staged.get(source_id)
+        if stored is None:
+            if data is None:
+                raise ValueError("The recorded tool input is missing")
+            stored = _StoredRevision(
+                DataRevision(source_id, None, True),
+                source_id,
+                None,
+                protected_data(data),
+                (),
+            )
+            staged[source_id] = stored
+        return stored
+
+    def _stage_tool_input(
+        self,
+        item: ToolInput,
+        staged: dict[str, _StoredRevision],
+        setup: tuple[ToolProvenanceOperation, ...],
+    ) -> _StoredRevision:
+        source_id = item.revision_id
+        stored = self._stage_raw_input(source_id, None, staged)
+        binding: Binding = item.source if item.target else Pin(source_id)
+        selection = zip(item.selection, item.code_owners, strict=True)
+        for step, owner in itertools.chain(selection, ((op, None) for op in setup)):
+            target = uuid.uuid4().hex
+            stored = self._record_unary(
+                stored,
+                target,
+                step,
+                binding,
+                code_owner=owner,
+                data_role=item.role
+                if not isinstance(binding, EarlierStep)
+                else "displayed",
+            )
+            staged[target] = stored
+            binding = EarlierStep(target)
+        return stored
+
+    def _stage_tool_inputs(
+        self,
+        slots: Sequence[str],
+        inputs: Mapping[str, ToolInput],
+        staged: dict[str, _StoredRevision],
+        setup: tuple[ToolProvenanceOperation, ...] = (),
+    ) -> tuple[tuple[_StoredRevision, ...], tuple[InputOrigin, ...]]:
+        """Use the operation's slot order and record each role at its first use."""
+        if inputs.keys() != set(slots):
+            raise ValueError("Tool inputs must match the operation slots")
+        parents = []
+        origins = []
+        for slot in slots:
+            item = inputs[slot]
+            steps = setup if slot == "data" else ()
+            parents.append(self._stage_tool_input(item, staged, steps))
+            if not item.selection and not steps and item.role == "source":
+                origins.append(InputOrigin(slot, item.role))
+        return tuple(parents), tuple(origins)
+
+    def _stage_preview_application(
+        self,
+        inputs: Mapping[str, ToolInput],
+        operations: tuple[ToolProvenanceOperation, ...],
+        staged: dict[str, _StoredRevision],
+        code_owner: str | None,
+    ) -> tuple[Application, tuple[_StoredRevision, ...]]:
+        """Record each selection once, then share its revision across the run."""
+        slots = ("data", *operations[-1].input_slots())
+        parents, origins = self._stage_tool_inputs(
+            slots, inputs, staged, operations[:-1]
+        )
+        application = Application(
+            operations[-1].model_copy(deep=True),
+            tuple(
+                (name, parent.record.revision_id)
+                for name, parent in zip(slots, parents, strict=True)
+            ),
+            origins=origins,
+            code_owner=code_owner,
+        )
+        return application, parents
+
+    def read_operand(
+        self,
+        item: ToolInput | _ToolOperand,
+        raw: xr.DataArray | None = None,
+        *,
+        approvals: list[CodeTrustEntry] | None = None,
+    ) -> xr.DataArray:
+        """Apply the same native selection on admission, restore and refresh."""
+        from erlab._provenance._model import apply_live_operations
+
+        if raw is None:
+            root = Pin(item.revision_id)
+            raw = self._evaluate(self._plan(root)).values[root][1]
+        data = protected_data(raw)
+        if not item.selection and item.source_kind != "selection":
+            return data
+        authorization = self._approval(selection_code_trust_entries(item), approvals)
+        selected = apply_live_operations(
+            data,
+            item.selection,
+            sort_coords=item.source_kind in (None, "selection"),
+            authorization=authorization,
+            routine_source=self._routine_source,
+        )
+        return protected_data(selected)
+
+    @staticmethod
+    def _resolved_operand(item: ToolInput, binding: Binding, key: str) -> ToolInput:
+        # A reloaded closed source becomes a file step owned by this branch.
+        if isinstance(binding, EarlierStep) and binding.revision_id != key:
+            return replace(
+                item, source=EarlierStep(key), revision_id=key, fixed_role=item.role
+            )
+        return replace(item, revision_id=key)
+
+    def _tool_setup(
+        self, application: Application, inputs: Sequence[ToolInput]
+    ) -> tuple[dict[str, ToolInput], tuple[ToolProvenanceOperation, ...]]:
+        """Bind the recorded slots and check the steps after the primary selection."""
+        operands = tool_operands(inputs, application.operation.input_slots())
+        setup: tuple[ToolProvenanceOperation, ...] = ()
+        for slot, key in application.inputs:
+            item = operands[slot]
+            role = application.origin(slot).role
+            steps = []
+            while key != item.revision_id:
+                previous = self._revisions[key].record.producer
+                if not isinstance(previous, Application) or len(previous.inputs) != 1:
+                    raise ValueError("The recorded tool input is unavailable")
+                steps.append(previous)
+                role = previous.data_role
+                key = previous.inputs[0][1]
+            if item.role != role:
+                raise ValueError("The tool input changed roles")
+            steps.reverse()
+            count = len(item.selection)
+            if len(steps) < count or any(
+                step.code_owner != owner
+                or _setting_key(step.operation) != _setting_key(operation)
+                for step, operation, owner in zip(
+                    steps[:count], item.selection, item.code_owners, strict=True
+                )
+            ):
+                raise ValueError(
+                    "The selected input does not match the recorded tool input"
+                )
+            if slot == "data":
+                setup = tuple(step.operation for step in steps[count:])
+            elif len(steps) != count:
+                raise ValueError("Unexpected preprocessing of an additional tool input")
+        return operands, setup
+
+    def _check_tool_target(self, entry_id: str, request: ToolRequest) -> None:
+        if request.entry_id != entry_id or not self.request_current(request):
+            raise _SupersededEvaluation("The inputs changed during the calculation")
+
+    def _stage_tool_result(
+        self,
+        staged: dict[str, _StoredRevision],
+        request: ToolRequest,
+        work: Calculation,
+        result: CalculationResult,
+    ) -> tuple[ImageToolEntry, xr.DataArray]:
+        """Stage the numerical outputs under the original submitted operations."""
+        entry_id, tracked_inputs = request.entry_id, request.inputs
+        entry = self._entries.get(entry_id) or self._empty_tool_entry(
+            entry_id, tracked_inputs
+        )
+        key, data, report = uuid.uuid4().hex, result.data, result.report
+        if report is not None and not report.data_vars:
+            raise ValueError("Expected a nonempty calculation report")
+        variables = () if report is None else tuple(map(str, report.data_vars))
+        if self._running[entry_id].pending.command.submitted is None and set(
+            variables
+        ) != set(entry.report_variables):
+            raise ValueError(
+                "Refreshed report variables differ from the accepted calculation"
+            )
+        applied, parents = self._stage_preview_application(
+            tool_operands(tracked_inputs, work.operations[-1].input_slots()),
+            work.operations,
+            staged,
+            work.code_owner,
+        )
+        retain = (
+            result.processed is None or report is not None or bool(result.secondary)
+        )
+        if applied.is_source_view and any(
+            item.primary and item.revision_id == parents[0].record.revision_id
+            for item in tracked_inputs
+        ):
+            # An identity view has no independent result. Use the graph's
+            # operand, including its file guard and calculation chunks.
+            parent = parents[0]
+            raw = parent.checkpoint
+            if raw is None:
+                raw = self._checkpoint_payload(parent.record.revision_id)
+            if raw is None:
+                raise ValueError("Missing source view input")
+            data = protected_data(raw() if callable(raw) else raw)
+        else:
+            # A worker may reuse its buffers as soon as this call returns.
+            data = checkpoint_data(data)
+        staged[key] = _StoredRevision(
+            DataRevision(key, applied, retain),
+            key,
+            None,
+            data if retain else None,
+            parents,
+            report=None if report is None else self._capture_report(report),
+            parts=result.parts,
+        )
+        additional = []
+        for (name, step), array in zip(
+            work.secondary_steps, result.secondary, strict=True
+        ):
+            check_output_id(name)
+            output_key = uuid.uuid4().hex
+            staged[output_key] = _StoredRevision(
+                DataRevision(output_key, replace(applied, operation=step), True),
+                output_key,
+                None,
+                checkpoint_data(array),
+                parents,
+            )
+            additional.append((name, output_key))
+        accepted = ImageToolEntry(
+            entry_id,
+            key,
+            None,
+            entry.auto,
+            key,
+            outputs=tuple(additional),
+            tracked_inputs=tracked_inputs,
+            report_variables=variables,
+            recalculate=entry.recalculate,
+        )
+        return accepted, data
+
+    def _bind_tool(
+        self, update: _Publication, entry: ImageToolEntry, data: _Payload
+    ) -> None:
+        sources = self._tool_sources(entry.tracked_inputs)
+        self._check_cycle(entry.entry_id, sources)
+        update.bind(entry, data, data, sources)
+
+    def _bind_tool_views(self, update: _Publication, entry_id: str) -> None:
+        """Bind current followers at publication. Other workers may have paused."""
+        entry = update.entries[entry_id]
+        tracked_inputs = entry.tracked_inputs
+        applied = update._stored(entry.revision_id).record.producer
+        # Independent targets already have their own Follow or Pin.
+        bindings = {
+            Follow(entry_id, view_id=view)
+            for item in tracked_inputs
+            if item.primary
+            for view, _ in item.views
+        }
+        if bindings:
+            pinned: dict[Follow, Recipe] = {}
+
+            def bind_targets(
+                binding: Follow, steps: tuple[Recipe, ...]
+            ) -> tuple[tuple[ToolProvenanceOperation, ...], Recipe]:
+                operations = tuple(item._captured.operation for item in steps)
+                if binding not in pinned:
+                    pinned[binding] = self._tool_recipe(
+                        binding, operations, tracked_inputs, applied, update.revisions
+                    )
+                return operations, pinned[binding]
+
+            for uid in self.followers(entry_id):
+                self._stage_tool_output(update, uid, bindings, bind_targets)
+
+    def register_tool(
+        self,
+        entry_id: str,
+        tracked_inputs: tuple[ToolInput, ...],
+        captured_inputs: Mapping[str, xr.DataArray],
+        *steps: ToolProvenanceOperation,
+        source: ImportedResult | CompletedCalculation | CompletedFits | None = None,
+        recalculate: bool = True,
+        auto: bool = False,
+    ) -> None:
+        """Admit an editor with either a raw array or instructions."""
+        self._write_generation()
+        self._check_new_entry(entry_id)
+        if steps and Calculation.needs_worker(steps[-1]):
+            raise ValueError("Attach the tool before starting a background calculation")
+        registration = _Publication(self)
+        for key, raw in captured_inputs.items():
+            self._stage_raw_input(key, raw, registration.revisions)
+        entry = replace(
+            self._empty_tool_entry(entry_id, copy.deepcopy(tracked_inputs)),
+            recalculate=recalculate,
+            auto=auto,
+        )
+        registration.entries[entry_id] = entry
+        if source is None or isinstance(source, ImportedResult):
+            edit = _ToolStep.edit(entry, steps, source)
+        else:
+            from erlab._provenance._operations._rows import CompletedFits
+
+            if type(source) not in (CompletedCalculation, CompletedFits):
+                raise TypeError("Expected a completed native calculation")
+            if steps:
+                raise ValueError("A completed calculation already has an operation")
+            edit = _ToolStep.edit(entry, (source.operation,))
+            edit = replace(edit, completed=source)
+        self._run(
+            _Update(entry_id, "refresh", submitted=edit),
+            registration=registration,
+        )
+
+    def _empty_tool_entry(
+        self, entry_id: str, tracked_inputs: tuple[ToolInput, ...]
+    ) -> ImageToolEntry:
+        current = self._entries.get(entry_id)
+        if current is not None and self.has_followers(entry_id):
+            # Existing views retain their last accepted result until the next run.
+            return replace(
+                current,
+                preview_unavailable=True,
+                report_variables=(),
+                tracked_inputs=tracked_inputs,
+                tool_invalidation=None,
+            )
+        raw = next((item.revision_id for item in tracked_inputs if item.primary), None)
+        if raw is None:
+            raise ValueError("Expected one primary tool input")
+        return ImageToolEntry(
+            entry_id,
+            raw,
+            None,
+            current is not None and current.auto,
+            raw,
+            recalculate=current is None or current.recalculate,
+            preview_unavailable=True,
+            tracked_inputs=tracked_inputs,
+        )
+
+    def adopt_file_view(
+        self,
+        entry_id: str,
+        file_load: FileLoad,
+        backing: FileVersion,
+        *,
+        file_name: Hashable | None,
+        file_dims: tuple[Hashable, ...],
+        source: tuple[str, xr.DataArray],
+        display: ToolProvenanceOperation | DisplayFilter | None,
+        rollback: ExitStack | None = None,
+    ) -> None:
+        """Record the reversible changes between a file and its current view."""
+        from erlab._provenance._operations import RenameOperation, TransposeOperation
+
+        source_key, source_data = source
+        steps: list[ToolProvenanceOperation] = []
+        if source_data.name != file_name:
+            steps.append(
+                RenameOperation(name=typing.cast("str | None", source_data.name))
+            )
+        if source_data.dims != file_dims:
+            steps.append(TransposeOperation(dims=source_data.dims))
+        if not steps:
+            self.adopt_checkpoint(
+                entry_id,
+                *source,
+                file_load=file_load,
+                backing=backing,
+                display=display,
+                rollback=rollback,
+            )
+            return
+        self._write_generation()
+        check_id(entry_id)
+        check_id(source_key)
+        # If the source has already been captured, its record is authoritative.
+        # Otherwise stage the whole chain before exposing any of its revision IDs.
+        staged: list[_StoredRevision] = []
+        stored = self._revisions.get(source_key)
+        if stored is None:
+            sources = self._sources(file_load)
+            raw_key = uuid.uuid4().hex
+            raw = source_data.rename(file_name).transpose(*file_dims)
+            owned = checkpoint_data(raw, backing=backing)
+            stored = _StoredRevision(
+                DataRevision(raw_key, file_load, True, backing),
+                raw_key,
+                file_load,
+                owned,
+                (),
+            )
+            for index, operation in enumerate(steps):
+                staged.append(stored)
+                key = source_key if index + 1 == len(steps) else uuid.uuid4().hex
+                stored = self._record_unary(
+                    stored, key, operation, EarlierStep(stored.record.revision_id)
+                )
+        else:
+            sources = self._sources(stored.recipe)
+        self._publish_adopted(
+            entry_id,
+            stored,
+            source_data,
+            display=display,
+            ancestors=staged,
+            sources=sources,
+            rollback=rollback,
+        )
+
+    def _publish_adopted(
+        self,
+        entry_id: str,
+        stored: _StoredRevision,
+        owned: xr.DataArray,
+        *,
+        display: ToolProvenanceOperation | DisplayFilter | None = None,
+        auto: bool = False,
+        ancestors: Sequence[_StoredRevision] = (),
+        sources: dict[str, set[str]] | None = None,
+        stale: bool = False,
+        publication: _Publication | None = None,
+        rollback: ExitStack | None = None,
+    ) -> None:
+        source_id = stored.record.revision_id
+        # A batch can restore the same saved input in several windows. Their
+        # roots and the weak revision index must refer to the same record.
+        update = publication or _Publication(self)
+        stored = update.revisions.get(source_id) or self._revisions.get(
+            source_id, stored
+        )
+        shown, values = stored, owned
+        if display is not None:
+            staged = self._record_display(
+                stored,
+                Pin(source_id) if stored.recipe is None else EarlierStep(source_id),
+                uuid.uuid4().hex,
+                display,
+                owned.dims,
+            )
+            values = self._apply_display_steps(staged, owned)
+            ancestors = (*ancestors, *staged[:-1])
+            shown = staged[-1]
+        revision_id = shown.record.revision_id
+        if entry_id not in self._entries:
+            self._check_new_entry(entry_id)
+        if sources is None:
+            sources = self._sources(stored.recipe)
+        entry = ImageToolEntry(entry_id, revision_id, stored.recipe, auto, source_id)
+        for item in (*ancestors, stored, shown):
+            update.revisions.setdefault(item.record.revision_id, item)
+        update.bind(entry, owned, values, sources)
+        update.fresh.add(entry_id)
+        if stale or (stored.links and self._program_inputs_changed(stored)):
+            update.stale.add(entry_id)
+            if auto:
+                update.auto.add(entry_id)
+        if publication is None:
+            update.invalidate((entry_id,))
+            if rollback is not None:
+                # A retained traceback can hold the proposed readers alive.
+                # Remove only IDs first exposed by this observation.
+                for key in update.revisions:
+                    if key not in self._revisions:
+                        rollback.callback(self._revisions.pop, key, None)
+                for key in update.visible:
+                    if key not in self._displayed:
+                        rollback.callback(self._displayed.pop, key, None)
+            update.commit()
+
+    def _register_visible(self, key: str, visible: _VisibleRevision) -> None:
+        self._displayed[key] = visible
+        if self._release_checkpoint is None or visible.stored.record.checkpointed:
+            return
+        # A copy can still read the original checkpoint after the source
+        # closes. Release the array with its last reader.
+        owner: _VisibleRevision | _CheckpointReader = visible
+        if isinstance(visible.payload, _CheckpointReader):
+            if visible.payload.key != key:
+                return
+            owner = visible.payload
+        weakref.finalize(owner, self._release_checkpoint, key).atexit = False
+
+    def _hold_visible(self, key: str, data: _Payload) -> _VisibleRevision:
+        visible = self._displayed.get(key)
+        if visible is None:
+            visible = _VisibleRevision(self._revisions[key], data)
+            self._register_visible(key, visible)
+        return visible
+
+    def _previous_step(
+        self, revision_id: str, recipe: Recipe | FileLoad | None
+    ) -> Pin | EarlierStep:
+        stored = self._revisions[revision_id]
+        if recipe is stored.recipe:
+            return stored.recorded_input()
+        if recipe is None:
+            return Pin(revision_id)
+        return EarlierStep(revision_id, PendingRecipe(recipe))
+
+    def _previous_input(
+        self, entry: ImageToolEntry, role: ScriptInputDataRole
+    ) -> Pin | EarlierStep:
+        """Bind a past value while preserving what its next refresh will use."""
+        source = self._previous_step(entry.source_revision_id, entry.recipe)
+        if entry.recipe is None and self._checkpoint_sources is not None:
+            required = set(self._checkpoint_sources(entry.entry_id))
+            followed = self.followed_entries(entry.entry_id)
+            if required - followed or not all(map(self.has_source, followed)):
+                raise ValueError(
+                    "Replace would disconnect this source. "
+                    "Open the result in a new window."
+                )
+        if role == "displayed":
+            for key, view in self._display_steps(entry):
+                inputs = (("data", source),)
+                if view._captured.inputs != inputs:
+                    view = view._with_inputs(inputs)
+                source = self._previous_step(key, view)
+        return source
+
+    def _display_steps(self, entry: ImageToolEntry) -> list[tuple[str, Recipe]]:
+        steps: list[tuple[str, Recipe]] = []
+        key = entry.revision_id
+        while key != entry.source_revision_id:
+            stored = self._revisions[key]
+            steps.append((key, typing.cast("Recipe", stored.recipe)))
+            key = typing.cast("Application", stored.record.producer).inputs[0][1]
+        steps.reverse()
+        return steps
+
+    def _record_display(
+        self,
+        base: _StoredRevision,
+        binding: Pin | EarlierStep,
+        key: str,
+        operation: ToolProvenanceOperation | DisplayFilter,
+        dims: tuple[Hashable, ...],
+    ) -> list[_StoredRevision]:
+        view = (
+            operation
+            if isinstance(operation, DisplayFilter)
+            else DisplayFilter(operation, dims)
+        )
+        steps = view.steps(dims)
+        staged: list[_StoredRevision] = []
+        for i, step in enumerate(steps):
+            target = key if i == len(steps) - 1 else uuid.uuid4().hex
+            base = self._record_unary(base, target, step, binding)
+            staged.append(base)
+            binding = EarlierStep(target)
+        staged[-1].display_layout = view.input_dims if len(steps) == 1 else "transposed"
+        return staged
+
+    def _apply(
+        self,
+        result: _Evaluation,
+        application: Application,
+        values: Mapping[str, xr.DataArray],
+    ) -> xr.DataArray:
+        entries = calculation_code_trust_entries(
+            application.operation, application.code_owner
+        )
+        return application.apply(
+            values,
+            authorization=self._approval(entries, result.approvals),
+            routine_source=self._routine_source,
+        )
+
+    def _apply_display_steps(
+        self, steps: Sequence[_StoredRevision], data: xr.DataArray
+    ) -> xr.DataArray:
+        for step in steps:
+            application = typing.cast("Application", step.record.producer)
+            data = application.apply(
+                {application.inputs[0][1]: data}, routine_source=self._routine_source
+            )
+        return protected_data(data)
+
+    def _prepare_filter(
+        self, entry: ImageToolEntry, operation: ToolProvenanceOperation | DisplayFilter
+    ) -> tuple[list[_StoredRevision], xr.DataArray]:
+        base_id = entry.source_revision_id
+        raw = self._displayed[base_id].data
+        steps = self._record_display(
+            self._revisions[base_id],
+            self._previous_step(base_id, entry.recipe),
+            uuid.uuid4().hex,
+            operation,
+            raw.dims,
+        )
+        return steps, raw
+
+    def preview_filter(self, entry_id: str, view: DisplayFilter) -> FilterPreview:
+        """Calculate a preview without publishing it or invalidating readers."""
+        entry = self._entries[entry_id]
+        steps, raw = self._prepare_filter(entry, view)
+        result = FilterPreview(
+            self._revisions[entry.source_revision_id],
+            copy.deepcopy(view),
+            self._apply_display_steps(steps, raw),
+        )
+        self._filter_previews[entry_id] = result
+        return result
+
+    def _calculate_filter(
+        self, entry: ImageToolEntry, steps: list[_StoredRevision], raw: xr.DataArray
+    ) -> xr.DataArray:
+        preview = self._filter_previews.pop(entry.entry_id, None)
+        if (
+            preview is not None
+            and preview._source is self._revisions[entry.source_revision_id]
+            and preview._view == steps[-1].display_filter
+        ):
+            return preview._data
+        return self._apply_display_steps(steps, raw)
+
+    def set_display_operation(
+        self, entry_id: str, operation: ToolProvenanceOperation | DisplayFilter | None
+    ) -> str:
+        """Publish a filter or restore the source."""
+        return self.set_display_operations({entry_id: operation})[entry_id]
+
+    def set_display_operations(
+        self,
+        changes: Mapping[str, ToolProvenanceOperation | DisplayFilter | None],
+        *,
+        stage: Callable[[str, str, xr.DataArray | None], None] | None = None,
+    ) -> dict[str, str]:
+        """Run each accepted filter once from its graph source."""
+        generation = self._write_generation()
+        entries = {uid: self._entries[uid] for uid in changes}
+        keys: dict[str, str] = {}
+        revisions: dict[str, _StoredRevision] = {}
+        pending: dict[str, tuple[list[_StoredRevision], xr.DataArray]] = {}
+        updates: dict[str, tuple[xr.DataArray, xr.DataArray]] = {}
+        for uid, operation in changes.items():
+            entry = entries[uid]
+            base_id = entry.source_revision_id
+            if operation is None:
+                keys[uid] = base_id
+                if entry.revision_id != base_id:
+                    raw = self._displayed[base_id].data
+                    updates[uid] = (raw, raw)
+                continue
+            staged, raw = self._prepare_filter(entry, operation)
+            key = staged[-1].record.revision_id
+            for step in staged:
+                target = step.record.revision_id
+                if target in self._revisions or target in revisions:
+                    raise ValueError("An accepted filter needs its own revision ID")
+                revisions[target] = step
+            keys[uid] = key
+            pending[uid] = (staged, raw)
+
+        if not pending and not updates:
+            return keys
+
+        # Large selections keep one eager working array until every scan
+        # succeeds. A lazy filter only needs its task graph.
+        spill = stage is not None and len(pending) > 1
+        with (
+            tempfile.TemporaryDirectory(prefix="erlab-filter-")
+            if spill
+            else nullcontext()
+        ) as directory:
+            batch = {}
+            try:
+                for index, (uid, (steps, raw)) in enumerate(pending.items()):
+                    if directory is None:
+                        updates[uid] = (
+                            raw,
+                            self._calculate_filter(entries[uid], steps, raw),
+                        )
+                    else:
+                        batch[uid] = _BatchFilterResult(
+                            self._calculate_filter(entries[uid], steps, raw),
+                            pathlib.Path(directory) / f"{index}.npy",
+                        )
+                for uid, item in batch.items():
+                    updates[uid] = (pending[uid][1], item.load())
+                if stage is not None:
+                    for uid, (_, displayed) in updates.items():
+                        stage(
+                            uid,
+                            keys[uid],
+                            protected_data(displayed) if uid in pending else None,
+                        )
+            except Exception as exc:
+                if len(entries) > 1:
+                    raise BatchCalculationError(uid, exc) from exc
+                raise
+        if self._generation != generation and (
+            any(self._entries.get(uid) is not entry for uid, entry in entries.items())
+            or not revisions.keys().isdisjoint(self._revisions)
+        ):
+            raise _SupersededEvaluation("The filter source changed during evaluation")
+        update = _Publication(self, revisions)
+        for uid, (raw, displayed) in updates.items():
+            update.bind(replace(entries[uid], revision_id=keys[uid]), raw, displayed)
+        # A selected child still uses the old display of its selected parent.
+        update.invalidate(updates, display_only=True)
+        update.commit()
+        return keys
+
+    def clear_entries(self) -> None:
+        """Release a document without updating followers that are also closing."""
+        self._write_generation()
+        self._generation += 1
+        self._auto_pending.clear()
+        for uid in tuple(self._running):
+            self._drop_job(uid)
+        self._auto_errors.clear()
+        self._stale.clear()
+        self._followers.clear()
+        self._entries.clear()
+        self._closed.clear()
+        self._entry_roots.clear()
+
+    def remove_entry(self, entry_id: str) -> None:
+        """Close a window and keep its last revisions for live input bindings."""
+        self._write_generation()
+        entry = self._entries[entry_id]
+        update = _Publication(self)
+        update.index_sources(entry_id, entry, {})
+        followers = self._followers.get(entry_id, {})
+        if entry_id in self._stale:
+            update.recheck.update(self.followers(entry_id))
+        if followers:
+            self._closed[entry_id] = {
+                "source": self._revisions[entry.source_revision_id],
+                "displayed": self._revisions[entry.revision_id],
+                **{name: self._revisions[key] for name, key in entry.outputs},
+            }
+            if entry.outputs:
+                self._trim_closed_outputs(entry_id)
+        self._drop_job(entry_id)
+        for key, run in tuple(self._running.items()):
+            if entry_id in run.pending.plan.observed:
+                self._drop_job(key)
+            else:
+                run.pending.waiting.pop(entry_id, None)
+        del self._entries[entry_id], self._entry_roots[entry_id]
+        self._stale.discard(entry_id)
+        self._auto_pending.pop(entry_id, None)
+        self._auto_errors.pop(entry_id, None)
+        update.commit()
+
+    def file_source(self, path: str) -> FileSource:
+        self._write_generation()
+        if not path:
+            raise ValueError("A file source needs a path")
+        source = self._files.get(path)
+        if source is None:
+            source = FileSource(uuid.uuid4().hex, path)
+            self._files[path] = source
+        return source
+
+    def derive(
+        self,
+        entry_id: str,
+        recipe: Recipe | FileLoad,
+        *,
+        auto: bool = False,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> str:
+        self.submit(
+            {entry_id: recipe},
+            auto={entry_id: auto},
+            is_cancelled=is_cancelled,
+        )
+        return self.current_revision(entry_id)
+
+    def replace(
+        self,
+        entry_id: str,
+        recipe: Recipe | FileLoad,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> str:
+        self.submit(
+            {entry_id: recipe}, replace_existing=True, is_cancelled=is_cancelled
+        )
+        return self.current_revision(entry_id)
+
+    @contextmanager
+    def bind_selection(
+        self,
+        entry_id: str,
+        recipe: Recipe,
+        parent_id: str,
+        selection: Sequence[ToolProvenanceOperation],
+    ) -> Iterator[Recipe]:
+        """Use a known parent selection and the child's accepted view as earlier steps.
+
+        Hold the existing values until submission. A successful result keeps
+        the records. A failed calculation leaves both windows unchanged.
+        """
+        self._write_generation()
+        entry = self._entries[entry_id]
+        held: list[_VisibleRevision] = []
+        parent = Follow(parent_id)
+        base = self._revisions[self._bound_revision(parent)]
+        binding: Binding = parent
+
+        def stage(step: ToolProvenanceOperation) -> None:
+            nonlocal base, binding
+            key = uuid.uuid4().hex
+            base = self._record_unary(base, key, step, binding)
+            self._revisions[key] = base
+            binding = EarlierStep(key)
+
+        for operation in selection:
+            stage(operation)
+        source = binding
+        for _, view in self._display_steps(entry):
+            stage(view._captured.operation)
+        if binding is not source:
+            base.display_layout = self._revisions[entry.revision_id].display_layout
+
+        def hold(selected: Binding, key: str) -> None:
+            if isinstance(selected, EarlierStep):
+                # Retain the visible checkpoint for the lifetime of this step.
+                visible = self._displayed[key]
+                held.append(
+                    self._hold_visible(selected.revision_id, lambda: visible.data)
+                )
+
+        hold(source, entry.source_revision_id)
+        if binding is not source:
+            hold(binding, entry.revision_id)
+
+        def selected(operand: Binding) -> Binding:
+            if isinstance(operand, Follow) and operand.entry_id == entry_id:
+                return source if operand.role == "source" else binding
+            return operand
+
+        yield recipe._with_inputs(
+            tuple((slot, selected(value)) for slot, value in recipe._captured.inputs)
+        )
+
+    def _replacement_recipe(
+        self, entry_id: str, recipe: Recipe | FileLoad
+    ) -> Recipe | FileLoad:
+        current = self._entries[entry_id]
+        if not isinstance(recipe, Recipe):
+            return recipe
+        # Capture each use of the target before replacing it. Other windows
+        # stay live even when they are also targets of this command.
+        previous: dict[Binding, Binding] = {
+            binding: (
+                Pin(self._bound_revision(binding))
+                if binding.output_id is not None
+                else self._previous_input(current, binding.role)
+            )
+            for binding in dict.fromkeys(b for _, b in recipe._captured.inputs)
+            if isinstance(binding, Follow) and binding.entry_id == entry_id
+        }
+        return recipe._with_inputs(
+            tuple(
+                (slot, previous.get(binding, binding))
+                for slot, binding in recipe._captured.inputs
+            )
+        )
+
+    def _replacement_bindings(
+        self, entry_id: str, sources: Iterable[Follow]
+    ) -> dict[Binding, Binding]:
+        """Own just the paths from a captured descendant back to the target.
+
+        For example, if B follows A, assigning B to A must replay B on the
+        previous A. Other operands of both steps can still follow live windows.
+        """
+        descendants = self._descendants([entry_id])
+        order: TopologicalSorter[Binding] = TopologicalSorter()
+        pending: list[Binding] = list(sources)
+        seen: set[Binding] = set()
+        owned: dict[Binding, Binding] = {}
+        while pending:
+            binding = pending.pop()
+            if binding in seen:
+                continue
+            seen.add(binding)
+            if isinstance(binding, Follow):
+                if binding.entry_id != entry_id and binding.entry_id not in descendants:
+                    continue
+                prior = (
+                    self._previous_input(self._entries[binding.entry_id], binding.role)
+                    if binding.output_id is None
+                    else Pin(self._bound_revision(binding))
+                )
+                owned[binding] = prior
+                if binding.entry_id != entry_id and isinstance(prior, EarlierStep):
+                    order.add(binding, prior)
+                    pending.append(prior)
+            elif isinstance(binding, EarlierStep):
+                recipe = self._earlier_recipe(binding)
+                if isinstance(recipe, Recipe):
+                    inputs = [item for _, item in recipe._captured.inputs]
+                    order.add(binding, *inputs)
+                    pending.extend(inputs)
+
+        for step in order.static_order():
+            if isinstance(step, Follow) and step in owned:
+                owned[step] = owned.get(owned[step], owned[step])
+            elif isinstance(step, EarlierStep):
+                recipe = self._earlier_recipe(step)
+                if isinstance(recipe, Recipe):
+                    rebound = tuple(
+                        (slot, owned.get(item, item))
+                        for slot, item in recipe._captured.inputs
+                    )
+                    if rebound != recipe._captured.inputs:
+                        owned[step] = self._previous_step(
+                            step.revision_id, recipe._with_inputs(rebound)
+                        )
+        return owned
+
+    def _calculation_inputs(
+        self,
+        entry_id: str,
+        calculation: _ExpressionStep,
+    ) -> tuple[
+        tuple[_ExpressionStep, ...],
+        dict[CapturedInput | _ExpressionStep, tuple[str, Binding]],
+        bool,
+    ]:
+        """Resolve all reads together so distinct revisions stay distinct on refresh."""
+        order: TopologicalSorter[_ExpressionStep] = TopologicalSorter()
+        reads: dict[Follow, list[CapturedInput]] = {}
+        for item in calculation._walk():
+            if isinstance(item, _ExpressionStep):
+                order.add(
+                    item,
+                    *(
+                        operand
+                        for operand in item.inputs
+                        if isinstance(operand, _ExpressionStep)
+                    ),
+                )
+            else:
+                if self._revisions.get(item.revision_id) is not item._visible.stored:
+                    raise ValueError("The calculation belongs to another graph")
+                source = Follow(item.entry_id, item.role)
+                reads.setdefault(source, []).append(item)
+
+        owned = self._replacement_bindings(entry_id, reads) if entry_id in self else {}
+        historical = False
+        resolved: dict[CapturedInput | _ExpressionStep, tuple[str, Binding]] = {}
+        for source, operands in reads.items():
+            current = self._bound_revision(source) if source.entry_id in self else None
+            # If the window has moved on, only the last read can keep following
+            # it. Otherwise a comparison of two versions would collapse on refresh.
+            followed = current
+            if not any(item.revision_id == current for item in operands):
+                followed = max(operands, key=lambda read: read._generation).revision_id
+            for operand in operands:
+                key = operand.revision_id
+                binding: Binding = Pin(key)
+                if source in owned and key == current:
+                    binding = owned[source]
+                elif current is not None and source not in owned and key == followed:
+                    binding = source
+                    historical |= key != current
+                resolved[operand] = key, binding
+        return tuple(order.static_order()), resolved, historical
+
+    def publish_calculation(
+        self,
+        entry_id: str,
+        calculation: CapturedCalculation,
+        *,
+        replace_existing: bool = False,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> str:
+        """Publish an evaluated expression without executing any of its steps again."""
+        generation = self._write_generation()
+        _check_cancelled(is_cancelled)
+        if replace_existing:
+            if entry_id not in self._entries:
+                raise KeyError(entry_id)
+        else:
+            self._check_new_entry(entry_id)
+        if type(calculation) is not CapturedCalculation:
+            raise TypeError("Expected an evaluated calculation")
+
+        steps, resolved, historical = self._calculation_inputs(
+            entry_id, calculation._step
+        )
+        result = _Evaluation(sources=self._revisions)
+        captured = {}
+        for step in steps:
+            slots = ("data", *step.operation.input_slots())
+            operands = tuple(resolved[item] for item in step.inputs)
+            used = tuple(
+                (slot, key) for slot, (key, _) in zip(slots, operands, strict=True)
+            )
+            bindings = tuple(
+                (slot, binding)
+                for slot, (_, binding) in zip(slots, operands, strict=True)
+            )
+            recipe = Recipe._from_snapshot(
+                step.operation,
+                bindings,
+                origins=tuple(
+                    InputOrigin(slot, "source")
+                    for slot, item in zip(slots, step.inputs, strict=True)
+                    if isinstance(item, CapturedInput) and item.role == "source"
+                ),
+            )
+            producer = recipe._captured.application(used)
+            key = self._stage_revision(result, recipe, producer)
+            for slot, item in zip(slots, step.inputs, strict=True):
+                if isinstance(item, CapturedInput) and item.presentation is not None:
+                    captured[key, slot] = item.presentation
+            resolved[step] = key, EarlierStep(key)
+
+        revision_id, _ = resolved[calculation._step]
+        root = result.revisions[revision_id].recipe
+        self._check_recipe(entry_id, root, staged=result.revisions)
+        raw = revision_id, calculation.data
+        result.entries[entry_id] = _EntryResult(raw, raw, captured)
+
+        def check_current() -> None:
+            _check_cancelled(is_cancelled)
+            if generation != self._generation:
+                raise _SupersededEvaluation("Provenance changed during publication")
+
+        self._publish(
+            result,
+            recipes={entry_id: root},
+            historical={entry_id} if historical else set(),
+            check_current=check_current,
+        )
+        return revision_id
+
+    def submit(
+        self,
+        requests: Mapping[str, Recipe | FileLoad],
+        *,
+        then: Mapping[str, Sequence[ToolProvenanceOperation]] | None = None,
+        replace_existing: bool = False,
+        preserve_display: bool = False,
+        auto: Mapping[str, bool] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        """Bind all inputs and publish the final result of each sequence together."""
+        generation = self._write_generation()
+        # The later steps introduce no new inputs. Capture them before the
+        # first calculation, even if a callback changes the caller's settings.
+        following = {
+            uid: tuple(map(recorded_operation, steps))
+            for uid, steps in copy.deepcopy(dict(then or {})).items()
+        }
+        if not following.keys() <= requests.keys():
+            raise ValueError("Later steps require a matching result.")
+        if any(op.input_slots() for steps in following.values() for op in steps):
+            raise ValueError("Only the first step can bind additional inputs.")
+        if preserve_display and not replace_existing:
+            raise ValueError("Only an existing window has a display to preserve.")
+        recipes: dict[str, Recipe | FileLoad | None] = {}
+        for uid, request in requests.items():
+            if not isinstance(request, Recipe | FileLoad):
+                raise TypeError("Expected an operation recipe or a file load")
+            recipe = copy.deepcopy(request)
+            if replace_existing:
+                recipe = self._replacement_recipe(uid, recipe)
+            else:
+                self._check_new_entry(uid)
+            recipes[uid] = recipe
+        self._check_recipes(recipes)
+        plans = {
+            uid: self._plan(Follow(uid), recipe=recipe)
+            for uid, recipe in recipes.items()
+        }
+
+        def check_current() -> None:
+            _check_cancelled(is_cancelled)
+            if self._generation != generation:
+                for uid, plan in plans.items():
+                    self._check_current(plan)
+                    if not replace_existing:
+                        self._check_new_entry(uid)
+                self._check_recipes(recipes)
+
+        result = _Evaluation()
+        for uid, plan in plans.items():
+            try:
+                evaluated = self._evaluate(
+                    plan, is_cancelled=is_cancelled, files=result.files
+                )
+                if steps := following.get(uid):
+                    self._apply_unary_steps(
+                        evaluated, uid, steps, is_cancelled=is_cancelled
+                    )
+                if preserve_display:
+                    shown = self.current_revision(uid)
+                    self._restore_history_display(
+                        evaluated, uid, self._revisions[shown].display_filter
+                    )
+            except (CancelledError, _SupersededEvaluation):
+                raise
+            except Exception as exc:
+                check_current()
+                if len(plans) > 1:
+                    raise BatchCalculationError(uid, exc) from exc
+                raise
+            result.include(evaluated)
+            check_current()
+        self._publish(
+            result,
+            recipes=recipes,
+            historical=set(),
+            check_current=check_current,
+            auto=auto,
+        )
+
+    def _apply_unary_steps(
+        self,
+        result: _Evaluation,
+        entry_id: str,
+        steps: Sequence[ToolProvenanceOperation],
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        """Keep intermediate revisions in history and publish only the last step."""
+        previous, data = result.entries[entry_id].source
+        binding = (
+            self._previous_step(previous, result.retained_recipes.pop(entry_id))
+            if entry_id in result.retained_recipes
+            else EarlierStep(previous)
+        )
+        for operation in steps:
+            _check_cancelled(is_cancelled)
+            key = uuid.uuid4().hex
+            stored = self._record_unary(
+                result.revisions[previous],
+                key,
+                operation,
+                binding,
+            )
+            application = typing.cast("Application", stored.record.producer)
+            data = protected_data(self._apply(result, application, {previous: data}))
+            result.revisions[key] = stored
+            previous = key
+            binding = EarlierStep(key)
+        raw = previous, data
+        result.entries[entry_id] = _EntryResult(raw, raw)
+
+    def display_filter_revision(self, entry_id: str) -> str | None:
+        """Find the editable operation between any changes of axis order."""
+        steps = self._display_steps(self._entries[entry_id])
+        return steps[len(steps) // 2][0] if steps else None
+
+    def display_filter_for_edit(
+        self, entry_id: str, revision_id: str
+    ) -> DisplayFilter | None:
+        """Only the current display uses the live viewer for preview and undo."""
+        if revision_id != self.display_filter_revision(entry_id):
+            return None
+        return self.display_filter(entry_id)
+
+    def filtered_checkpoint_id(self, entry_id: str) -> str | None:
+        """Find the separate checkpoint for the current filtered display."""
+        entry = self._entries.get(entry_id)
+        if entry is None or entry.revision_id == entry.source_revision_id:
+            return None
+        return entry.revision_id
+
+    def display_filter(self, entry_id: str) -> DisplayFilter | None:
+        key = self.filtered_checkpoint_id(entry_id)
+        return (
+            None if key is None else copy.deepcopy(self._revisions[key].display_filter)
+        )
+
+    @staticmethod
+    def _pending_group_input(applied: Application, future: Recipe) -> Binding | None:
+        """Find the external input when a tool has staged a different group."""
+        marker = getattr(applied.operation, "group", None)
+        if marker is None or marker.index != marker.size - 1:
+            return None
+        replacement = future._captured.operation.group
+        if (
+            replacement is None
+            or replacement.kind != marker.kind
+            or replacement == marker
+        ):
+            return None
+
+        def previous(recipe: Recipe) -> Recipe | None:
+            source = recipe._captured.inputs[0][1]
+            if not isinstance(source, EarlierStep) or source.pending is None:
+                return None
+            parent = source.pending.recipe
+            return parent if isinstance(parent, Recipe) else None
+
+        pending = _group_members(
+            future, lambda step: step._captured.operation, previous
+        )
+        if not pending:
+            return None
+        source = pending[0]._captured.inputs[0][1]
+        return source if isinstance(source, (Follow, Pin)) else None
+
+    def _editable_steps(self, entry_id: str) -> Iterator[_OwnedApplication]:
+        """Walk this entry's recorded applications in dependency order."""
+        entry = self._entries[entry_id]
+        root = EarlierStep(entry.source_revision_id)
+        pending = [(root, entry.recipe)]
+        steps: dict[EarlierStep, _OwnedApplication] = {}
+        order: TopologicalSorter[EarlierStep] = TopologicalSorter()
+        snapshots: dict[tuple[str, int], EarlierStep] = {}
+        while pending:
+            key, future = pending.pop()
+            if key in steps or not isinstance(future, Recipe):
+                continue
+            stored = self._revisions[key.revision_id]
+            applied = stored.record.producer
+            if not isinstance(applied, Application):
+                continue
+            # Pending tool steps have no results yet and may differ in number.
+            # Walk the recorded group and keep its next input on the final row.
+            staged = None
+            walk = future
+            if isinstance(stored.recipe, Recipe) and future is not stored.recipe:
+                staged = self._pending_group_input(applied, future)
+                if staged is not None:
+                    walk = stored.recipe
+            used = dict(applied.inputs)
+            earlier = {}
+            for slot, binding in walk._captured.inputs:
+                if slot not in used:
+                    continue
+                if isinstance(binding, Follow):
+                    # An edit belongs to this window and starts with the exact
+                    # operands accepted by the editor, even if it has moved on.
+                    preview = self.source_view_input(key.revision_id)
+                    if preview is not None:
+                        source = self._revisions[preview]
+                        producer = source.record.producer
+                        if (
+                            not source.record.checkpointed
+                            or source.recipe is not None
+                            or not isinstance(producer, Application)
+                        ):
+                            continue
+                        child = EarlierStep(preview)
+                        earlier[slot] = child
+                        pending.append((child, producer.pinned_recipe()))
+                    continue
+                if not isinstance(binding, EarlierStep):
+                    continue
+                parent = self._earlier_recipe(binding)
+                if parent is None:
+                    # A stored program is one indivisible input to a native edit.
+                    continue
+                revision = used[slot]
+                child = EarlierStep(revision)
+                if parent is not self._revisions[revision].recipe:
+                    # The same recorded operand can have two pending sets of
+                    # inputs. Only share this edit when the snapshots agree.
+                    child = snapshots.setdefault(
+                        (revision, id(parent._captured)),
+                        EarlierStep(revision, PendingRecipe(parent)),
+                    )
+                earlier[slot] = child
+                pending.append((child, parent))
+            steps[key] = _OwnedApplication(key, applied, future, earlier, staged)
+            order.add(key, *earlier.values())
+        for key in order.static_order():
+            if key in steps:
+                yield steps[key]
+
+    def primary_history_input(self, entry_id: str) -> _RetainedCalculation | None:
+        """Find the recorded program or file that starts this entry's own steps."""
+        entry = self._entries.get(entry_id)
+        if entry is None:
+            return None
+        revision_id = entry.source_revision_id
+        recipe = entry.recipe
+        while isinstance(recipe, Recipe):
+            primary = recipe._captured.inputs[0][1]
+            applied = self._revisions[revision_id].record.producer
+            if not isinstance(primary, EarlierStep) or not isinstance(
+                applied, Application
+            ):
+                return None
+            revision_id = applied.inputs[0][1]
+            recipe = self._earlier_recipe(primary)
+        stored = self._revisions[revision_id]
+        if stored.links is not None or (
+            isinstance(recipe, FileLoad)
+            and isinstance(stored.record.producer, FileLoad)
+        ):
+            return _RetainedCalculation(revision_id, recipe)
+        return None
+
+    def _owned_file_load_ids(
+        self, entry_id: str, steps: Iterable[_OwnedApplication]
+    ) -> tuple[str, ...]:
+        ids = dict.fromkeys([self.source_revision(entry_id)])
+        for step in steps:
+            ids.update(dict.fromkeys(key.revision_id for key in step.earlier.values()))
+        return tuple(
+            key
+            for key in ids
+            if isinstance(self._revisions[key].record.producer, FileLoad)
+        )
+
+    def owned_file_loads(self, entry_id: str) -> tuple[DataRevision, ...]:
+        """Return the recorded file loads owned by an entry across all its inputs."""
+        if entry_id not in self._entries:
+            return ()
+        return tuple(
+            self.revision(key)
+            for key in self._owned_file_load_ids(
+                entry_id, self._editable_steps(entry_id)
+            )
+        )
+
+    def editable_history(self, entry_id: str) -> dict[str, HistoryStep]:
+        """Locate the recorded calculations behind this entry's history rows."""
+        steps = tuple(self._editable_steps(entry_id))
+        history: dict[str, HistoryStep] = {
+            step.key.revision_id: "operation" for step in steps
+        }
+        for key in self._owned_file_load_ids(entry_id, steps):
+            history[key] = "file"
+        filter_revision = self.display_filter_revision(entry_id)
+        for revision, _ in self._display_steps(self._entries[entry_id]):
+            history[revision] = (
+                "operation" if revision == filter_revision else "internal"
+            )
+        return history
+
+    def _operation_groups(
+        self, revision_id: str, steps: Iterable[_OwnedApplication]
+    ) -> Iterator[tuple[_OwnedApplication, ...]]:
+        stored = self._revisions.get(revision_id)
+        if stored is None or not isinstance(stored.record.producer, Application):
+            return
+        marker = getattr(stored.record.producer.operation, "group", None)
+        if marker is None:
+            return
+        owned: dict[EarlierStep, _OwnedApplication] = {}
+
+        def previous(item: _OwnedApplication) -> _OwnedApplication | None:
+            parent = item.earlier.get("data")
+            return owned.get(parent) if parent is not None else None
+
+        for step in steps:
+            owned[step.key] = step
+            end = getattr(step.applied.operation, "group", None)
+            if end is None or end.id != marker.id or end.size != marker.size:
+                continue
+            chain = _group_members(step, lambda item: item.applied.operation, previous)
+            if chain and chain[marker.index].key.revision_id == revision_id:
+                yield chain
+
+    def operation_group(self, entry_id: str, revision_id: str) -> tuple[str, ...]:
+        """Find all recorded revision IDs of a complete edit group, in order."""
+        groups = self._operation_groups(revision_id, self._editable_steps(entry_id))
+        return tuple(step.key.revision_id for step in next(groups, ()))
+
+    def editable_applications(
+        self, entry_id: str, revision_id: str
+    ) -> tuple[Application, ...]:
+        """Read the whole calculation selected by any of its editable members."""
+        producer = self._revisions[revision_id].record.producer
+        if not isinstance(producer, Application):
+            raise TypeError("Expected a recorded application.")
+        if producer.operation.group is None:
+            return (copy.deepcopy(producer),)
+        groups = self._operation_groups(revision_id, self._editable_steps(entry_id))
+        group = next(groups, ())
+        if not group:
+            raise ValueError("The operation group changed. Reopen the editor.")
+        return copy.deepcopy(tuple(step.applied for step in group))
+
+    def operation_change(
+        self,
+        entry_id: str,
+        revision_id: str,
+        replacements: Sequence[ToolProvenanceOperation],
+    ) -> HistoryChange | None:
+        """Target the recorded calculation even if the new group changes size."""
+        # A refresh can replace the selected revision while the dialog is open.
+        # Keep its original edit type. change_history checks current ownership.
+        stored = self._revisions.get(revision_id)
+        if stored is None or not isinstance(stored.record.producer, Application):
+            raise ValueError("The displayed revision changed. Reopen the editor.")
+        if stored.record.producer.operation.group is not None:
+            return HistoryChange(
+                entry_id, revision_id, "edit", group_operations=tuple(replacements)
+            )
+        if len(replacements) == 1:
+            return HistoryChange(entry_id, revision_id, "edit", replacements[0])
+        return None
+
+    @staticmethod
+    def _group_edits(
+        group: tuple[_OwnedApplication, ...],
+        replacements: tuple[ToolProvenanceOperation, ...],
+        future: Binding,
+    ) -> dict[EarlierStep, _EditedCalculation]:
+        first, last = group[0], group[-1]
+        marker = first.applied.operation.group
+        if marker is None or not is_unary_group(replacements, kind=marker.kind):
+            raise ValueError(
+                "Replace the complete operation group with one of the same kind."
+            )
+        # The edited setup can have a different length. Give each intermediate
+        # a distinct planning key until evaluation supplies its new revision ID.
+        edits = {}
+        used: Binding = Pin(first.applied.inputs[0][1])
+        for index, replacement in enumerate(replacements):
+            operation = copy.deepcopy(replacement)
+            recorded = Recipe._from_snapshot(
+                operation,
+                (("data", used),),
+                origins=first.applied.origins if index == 0 else (),
+            )
+            pending = Recipe._from_snapshot(
+                operation,
+                (("data", future),),
+                origins=first.future._captured.origins if index == 0 else (),
+                code_owner=recorded._captured.code_owner,
+            )
+            key = (
+                last.key
+                if index == len(replacements) - 1
+                else EarlierStep(last.key.revision_id, PendingRecipe(pending))
+            )
+            edits[key] = _EditedCalculation(recorded, pending)
+            used = future = key
+        return edits
+
+    def edit_application(
+        self,
+        entry_id: str,
+        revision_id: str,
+        operation: ToolProvenanceOperation,
+        *,
+        changed_inputs: dict[str, Follow] | None = None,
+    ) -> str:
+        """Edit a recorded application in this entry and replay its later steps."""
+        self.change_history(
+            (
+                HistoryChange(
+                    entry_id, revision_id, "edit", operation, changed_inputs or {}
+                ),
+            )
+        )
+        return self.current_revision(entry_id)
+
+    def file_load_change(
+        self, entry_id: str, revision_id: str, path: str, call: FileReplayCall
+    ) -> HistoryChange | None:
+        """Prepare an edit to the file load owned by this result."""
+        if revision_id not in self._owned_file_load_ids(
+            entry_id, self._editable_steps(entry_id)
+        ):
+            raise ValueError("The recorded file load changed. Reopen the editor.")
+        recorded = self._revisions[revision_id].record.producer
+        if not isinstance(recorded, FileLoad):
+            raise TypeError("The recorded step is not a file load.")
+        if not path:
+            raise ValueError("A file source needs a path")
+        path = os.path.abspath(path)
+        same_path = path == os.path.abspath(recorded.source.path)
+        if same_path and _setting_key(call) == _setting_key(recorded._captured):
+            return None
+        source = recorded.source if same_path else self.file_source(path)
+        return HistoryChange(
+            entry_id, revision_id, "edit", file_load=FileLoad(source, call)
+        )
+
+    def _filter_layouts(
+        self, revision_id: str, steps: Sequence[_OwnedApplication]
+    ) -> Iterator[tuple[_OwnedApplication, ...]]:
+        """Include both layout steps when removing or retaining an earlier filter."""
+        for last in steps:
+            middle = last.earlier.get("data")
+            if middle is None or middle.revision_id != revision_id:
+                continue
+            stored = self._revisions[last.key.revision_id]
+            if stored.display_layout != "transposed":
+                continue
+            owned = {step.key: step for step in steps}
+            filtered = owned[middle]
+            yield owned[filtered.earlier["data"]], filtered, last
+
+    def reorderable_steps(self, entry_id: str) -> tuple[str, ...]:
+        """Return the window's unary steps, stopping at a separate input or edit."""
+        entry = self._entries[entry_id]
+        key = entry.source_revision_id
+        recipe = entry.recipe
+        steps = []
+        while isinstance(recipe, Recipe):
+            stored = self._revisions[key]
+            applied = stored.record.producer
+            if (
+                recipe is not stored.recipe
+                or not isinstance(applied, Application)
+                or len(applied.inputs) != 1
+                or applied.is_source_view
+                # A consumed filter is a unary step. Axis changes around
+                # a filter must stay together.
+                or stored.display_layout == "transposed"
+            ):
+                break
+            steps.append(key)
+            source = recipe._captured.inputs[0][1]
+            if not isinstance(source, EarlierStep) or source.pending is not None:
+                break
+            key = source.revision_id
+            recipe = self._revisions[key].recipe
+        return tuple(reversed(steps))
+
+    def _unary_edits(
+        self, change: HistoryChange
+    ) -> dict[EarlierStep, _EditedCalculation] | _RetainedCalculation:
+        """Rebuild from the first edit and retain the original input bindings."""
+        entry = self._entries[change.entry_id]
+        if change.revision_id != entry.source_revision_id:
+            raise ValueError("The calculation changed. Reopen the editor.")
+        if change.action == "amend" and not change.replacements:
+            return _RetainedCalculation(entry.source_revision_id, entry.recipe)
+        steps = self.reorderable_steps(change.entry_id)
+        if change.action == "reorder":
+            if (
+                not steps
+                or len(steps) != len(change.order)
+                or set(steps) != set(change.order)
+            ):
+                raise ValueError("The calculation changed. Reopen the reorder dialog.")
+            order = change.order
+            positions = steps
+        else:
+            if not change.replacements.keys() <= set(steps):
+                raise ValueError("The calculation changed. Reopen the editor.")
+            start = next(i for i, key in enumerate(steps) if key in change.replacements)
+            steps = steps[start:]
+            order = tuple(
+                key
+                for key in steps
+                if key not in change.replacements
+                or change.replacements[key] is not None
+            )
+            # The graph binds the last surviving operation to the window.
+            positions = (*order[:-1], change.revision_id)
+
+        # The first position keeps both the recorded input and the live
+        # binding.
+        first = self._revisions[steps[0]]
+        original = typing.cast("Application", first.record.producer)
+        following = typing.cast("Recipe", first.recipe)._captured
+        used: Binding = Pin(original.inputs[0][1])
+        future = following.inputs[0][1]
+        if not order:
+            return _RetainedCalculation(
+                original.inputs[0][1],
+                self._earlier_recipe(future)
+                if isinstance(future, EarlierStep)
+                else None,
+            )
+        if order[0] != steps[0] and isinstance(future, Follow):
+            # A different first step must not inherit the editor's settings.
+            future = replace(future, view_id=None)
+        edits: dict[EarlierStep, _EditedCalculation] = {}
+        for position, key in zip(positions, order, strict=True):
+            applied = typing.cast("Application", self._revisions[key].record.producer)
+            operation = applied.operation
+            if key in change.replacements:
+                replacement = change.replacements[key]
+                if (
+                    replacement is None
+                    or replacement.input_slots()
+                    or not replacement.live_applicable
+                ):
+                    raise ValueError(
+                        "An amended calculation requires a unary operation."
+                    )
+                operation = replacement.model_copy(deep=True)
+            target = EarlierStep(position)
+            recorded = Recipe._from_snapshot(
+                operation,
+                (("data", used),),
+                origins=original.origins if not edits else (),
+                code_owner=applied.code_owner,
+            )
+            edits[target] = _EditedCalculation(
+                recorded,
+                Recipe._from_snapshot(
+                    operation,
+                    (("data", future),),
+                    origins=following.origins if not edits else (),
+                    code_owner=recorded._captured.code_owner,
+                ),
+                original_id=key,
+            )
+            used = future = target
+        return edits
+
+    def _history_edits(
+        self, change: HistoryChange
+    ) -> dict[EarlierStep, _EditedCalculation] | _RetainedCalculation:
+        """Map each affected application to its recorded and future inputs."""
+        if change.action in {"reorder", "amend"}:
+            return self._unary_edits(change)
+        if change.action == "revert":
+            start = self.primary_history_input(change.entry_id)
+            if start is not None and start.revision_id == change.revision_id:
+                return start
+        edits: dict[EarlierStep, _EditedCalculation] = {}
+        removed: dict[EarlierStep, tuple[_OwnedApplication, Binding]] = {}
+        source = EarlierStep(self.source_revision(change.entry_id))
+        edited_file = None
+        if change.file_load is not None:
+            record = self._revisions.get(change.revision_id)
+            if (
+                change.action != "edit"
+                or record is None
+                or not isinstance(record.record.producer, FileLoad)
+            ):
+                raise ValueError("The recorded file load changed. Reopen the editor.")
+            edited_file = _EditedCalculation(change.file_load, change.file_load)
+            if source.revision_id == change.revision_id:
+                return {source: edited_file}
+        steps = tuple(self._editable_steps(change.entry_id))
+        groups = {
+            group[-1].key: group
+            for group in self._operation_groups(change.revision_id, steps)
+        }
+        if change.action != "edit":
+            for layout in self._filter_layouts(change.revision_id, steps):
+                last = layout[-1]
+                if change.action == "revert":
+                    return _RetainedCalculation(last.key.revision_id, last.future)
+                groups[last.key] = layout
+        if change.group_operations and (not groups or change.action != "edit"):
+            raise ValueError("The operation group changed. Reopen the editor.")
+        if change.action == "revert" and any(
+            key.revision_id != change.revision_id for key in groups
+        ):
+            raise ValueError("Revert is available only on the final row of the group.")
+        for step in steps:
+            if edited_file is not None:
+                for key in step.earlier.values():
+                    if key.revision_id == change.revision_id:
+                        edits.setdefault(key, edited_file)
+            future, applied = step.future, step.applied
+            used = dict(applied.inputs)
+            previous = dict(future._captured.inputs)
+            if groups and change.action != "revert":
+                if group := groups.get(step.key):
+                    next_input = (
+                        step.pending_group_input
+                        or group[0].future._captured.inputs[0][1]
+                    )
+                    if change.action == "delete":
+                        removed[step.key] = group[0], next_input
+                    else:
+                        edits.update(
+                            self._group_edits(
+                                group, change.group_operations, next_input
+                            )
+                        )
+                    continue
+            elif step.key.revision_id == change.revision_id:
+                if not groups and getattr(applied.operation, "group", None) is not None:
+                    raise ValueError("The operation group changed. Reopen the editor.")
+                if change.action == "delete":
+                    removed[step.key] = step, previous["data"]
+                    continue
+                if change.action == "revert":
+                    # Keep the selected operation and discard its successors.
+                    return _RetainedCalculation(step.key.revision_id, future)
+                operation = change.operation
+                if operation is None:
+                    raise ValueError("Editing a history step requires an operation")
+                changed = change.changed_inputs
+                slots = ("data", *operation.input_slots())
+                recorded = Recipe._from_snapshot(
+                    copy.deepcopy(operation),
+                    tuple(
+                        (slot, changed[slot] if slot in changed else Pin(used[slot]))
+                        for slot in slots
+                    ),
+                    origins=applied.origins,
+                    code_owner=applied.code_owner
+                    if type(operation) is type(applied.operation)
+                    else None,
+                )
+                pending = Recipe._from_snapshot(
+                    recorded._captured.operation,
+                    tuple(
+                        (slot, changed[slot] if slot in changed else previous[slot])
+                        for slot in slots
+                    ),
+                    origins=future._captured.origins,
+                    code_owner=recorded._captured.code_owner,
+                )
+                edits[step.key] = _EditedCalculation(recorded, pending)
+                continue
+
+            # Recalculate every slot that consumed the selected earlier step.
+            # Other slots retain the exact operands used by this application.
+            affected = {
+                slot: key
+                for slot, key in step.earlier.items()
+                if key in edits or key in removed
+            }
+            if affected:
+                if (
+                    applied.is_source_view
+                    and isinstance(previous["data"], Follow)
+                    and affected["data"] in edits
+                ):
+                    # The edited calculation replaces the live view. Keep
+                    # other outputs attached to the accepted preview.
+                    edits[step.key] = edits.pop(affected["data"])
+                    continue
+                recorded_inputs: dict[str, Binding] = {
+                    slot: Pin(key) for slot, key in applied.inputs
+                }
+                origins = {item.slot: item for item in applied.origins}
+                next_inputs = dict(future._captured.inputs)
+                next_origins = {item.slot: item for item in future._captured.origins}
+                for slot, key in affected.items():
+                    if key in removed:
+                        # Bypass the removed step. Its primary input can now
+                        # supply a named argument, with a different view on Refresh.
+                        skipped, binding = removed[key]
+                        # The data edge survives deletion. The setting belonged
+                        # to the removed operation, not its successor.
+                        next_inputs[slot] = (
+                            replace(binding, view_id=None)
+                            if isinstance(binding, Follow)
+                            else binding
+                        )
+                        recorded_inputs[slot] = Pin(skipped.applied.inputs[0][1])
+                        origins[slot] = replace(
+                            skipped.applied.origin("data"), slot=slot
+                        )
+                        next_origins[slot] = InputOrigin(slot, skipped.future.data_role)
+                    else:
+                        recorded_inputs[slot] = key
+                        next_inputs[slot] = EarlierStep(
+                            key.revision_id, PendingRecipe(edits[key].next)
+                        )
+                recorded = Recipe._from_snapshot(
+                    applied.operation,
+                    tuple(recorded_inputs.items()),
+                    origins=tuple(origins.values()),
+                    code_owner=applied.code_owner,
+                )
+                pending = Recipe._from_snapshot(
+                    future._captured.operation,
+                    tuple(next_inputs.items()),
+                    origins=tuple(next_origins.values()),
+                    code_owner=future._captured.code_owner,
+                )
+                edits[step.key] = _EditedCalculation(recorded, pending)
+        if source in removed:
+            # Deleting the last step restores the preceding calculation.
+            skipped, binding = removed[source]
+            return _RetainedCalculation(
+                skipped.applied.inputs[0][1],
+                self._earlier_recipe(binding)
+                if isinstance(binding, EarlierStep)
+                else None,
+            )
+        if source not in edits:
+            if source.revision_id == change.revision_id:
+                raise TypeError("The entry has no editable operation.")
+            raise ValueError("The displayed revision changed. Reopen the editor.")
+        return edits
+
+    def _pending_application_changed(
+        self, recipe: Recipe, applied: Application
+    ) -> bool:
+        future = recipe._captured
+        if _setting_key(future.operation) != _setting_key(
+            applied.operation
+        ) or _fixed_origins(future.origins) != _fixed_origins(applied.origins):
+            return True
+        return applied.inputs != tuple(
+            (
+                slot,
+                binding.revision_id
+                if isinstance(binding, EarlierStep)
+                else self._bound_revision(binding),
+            )
+            for slot, binding in future.inputs
+        )
+
+    def _needs_refresh(
+        self, entry: ImageToolEntry, recipe: Recipe, sources: Iterable[str]
+    ) -> bool:
+        """Compare the next calculation with the one that produced the source."""
+        applied = self._revisions[entry.source_revision_id].record.producer
+        return (
+            not isinstance(applied, Application)
+            or any(
+                uid in self._stale
+                or (uid in self._entries and self._entries[uid].preview_unavailable)
+                for uid in sources
+            )
+            or self._pending_application_changed(recipe, applied)
+            or self._earlier_input_changed(recipe, {})
+        )
+
+    def _retain_history(
+        self, uid: str, target: _RetainedCalculation
+    ) -> tuple[_Plan, _Evaluation, bool]:
+        """Restore the exact selected revision and its pending input bindings."""
+        stored = self._revisions[target.revision_id]
+        plan = self._plan(Pin(target.revision_id))
+        plan.observed[uid] = self._entries[uid], self.is_stale(uid)
+        result = self._evaluate(plan)
+        raw = result.values[plan.root]
+        result.revisions[raw[0]] = stored
+        result.entries[uid] = _EntryResult(raw, raw)
+        result.retained_recipes[uid] = target.recipe
+        producer = stored.record.producer
+        if isinstance(target.recipe, Recipe) and isinstance(producer, Application):
+            stale = self._pending_application_changed(target.recipe, producer)
+        else:
+            stale = self._program_inputs_changed(stored)
+        return plan, result, stale
+
+    def _restore_history_display(
+        self, result: _Evaluation, uid: str, view: DisplayFilter | None
+    ) -> None:
+        """Apply the accepted filter in the dimension order it originally used."""
+        if view is None:
+            return
+        raw = result.entries[uid].source
+        stored = result.revisions[raw[0]]
+        binding = (
+            self._previous_step(raw[0], result.retained_recipes[uid])
+            if uid in result.retained_recipes
+            else EarlierStep(raw[0])
+        )
+        stages = self._record_display(
+            stored, binding, uuid.uuid4().hex, view, raw[1].dims
+        )
+        shown = stages[-1].record.revision_id, self._apply_display_steps(stages, raw[1])
+        result.revisions.update((stage.record.revision_id, stage) for stage in stages)
+        result.entries[uid] = _EntryResult(raw, shown)
+
+    def _check_recipes(self, recipes: Mapping[str, Recipe | FileLoad | None]) -> None:
+        """Validate dependencies after the whole selection changes."""
+        if len(recipes) == 1:
+            uid, recipe = next(iter(recipes.items()))
+            if recipe is not None:
+                self._check_recipe(uid, recipe)
+            return
+        self._check_cycles(
+            {uid: self._sources(recipe) for uid, recipe in recipes.items()}
+        )
+
+    def _check_cycles(self, sources: Mapping[str, dict[str, set[str]]]) -> None:
+        order: TopologicalSorter[str] = TopologicalSorter(sources)
+        pending = [parent for parents in sources.values() for parent in parents]
+        visited = set(sources)
+        while pending:
+            uid = pending.pop()
+            if uid not in visited:
+                visited.add(uid)
+                parents = self._live_sources(uid)
+                order.add(uid, *parents)
+                pending.extend(parents)
+        try:
+            order.prepare()
+        except CycleError as exc:
+            raise ValueError("Refresh bindings would create a cycle") from exc
+
+    def change_history(
+        self,
+        changes: Sequence[HistoryChange],
+        *,
+        files: FileReads | None = None,
+        install_peers: AbstractContextManager[Installation] | None = None,
+    ) -> None:
+        """Evaluate the whole selection, then install all of its results together."""
+        generation = self._write_generation()
+        result = _Evaluation(files=files if files is not None else FileReads())
+        plans = []
+        recipes: dict[str, Recipe | FileLoad | None] = {}
+        historical = set()
+        for change in changes:
+            uid = change.entry_id
+            if uid in recipes:
+                raise ValueError("Select one history step per ImageTool.")
+            entry = self._entries[uid]
+            view = self._revisions[entry.revision_id].display_filter
+            if change.revision_id == self.display_filter_revision(uid):
+                if change.action == "revert":
+                    raise ValueError("Already at this provenance step.")
+                edits = _RetainedCalculation(entry.source_revision_id, entry.recipe)
+                if change.action == "delete":
+                    view = None
+                elif view is not None and change.operation is not None:
+                    view = replace(view, operation=change.operation)
+                else:
+                    raise ValueError("Editing a display filter requires an operation")
+            else:
+                edits = self._history_edits(change)
+            source = EarlierStep(entry.source_revision_id)
+            if isinstance(edits, _RetainedCalculation):
+                plan, evaluated, stale = self._retain_history(uid, edits)
+                recipe = edits.recipe
+                if edits.revision_id == entry.source_revision_id:
+                    stale |= self.is_stale(uid)
+            else:
+                recipe = edits[source].next
+                plan = self._plan(
+                    Follow(uid), recipe=edits[source].recorded, edits=edits
+                )
+                evaluated = self._evaluate(plan, files=result.files)
+                stale = self._restore_edit_bindings(uid, evaluated, edits)
+            if change.append:
+                self._apply_unary_steps(
+                    evaluated,
+                    uid,
+                    change.append,
+                )
+            if change.action != "revert":
+                self._restore_history_display(evaluated, uid, view)
+            if stale:
+                historical.add(uid)
+            result.include(evaluated)
+            recipes[uid] = recipe
+            plans.append(plan)
+
+        def check_current() -> None:
+            if self._generation != generation:
+                for plan in plans:
+                    self._check_current(plan)
+                self._check_recipes(recipes)
+
+        self._check_recipes(recipes)
+        self._publish(
+            result,
+            recipes=recipes,
+            historical=historical,
+            check_current=check_current,
+            install_peers=install_peers,
+        )
+
+    def source_state(
+        self, entry_id: str
+    ) -> typing.Literal["fresh", "stale", "unavailable"]:
+        """Read the state of a calculation without opening its editor."""
+        if (
+            entry_id in self._auto_errors
+            or self._entries[entry_id].tool_invalidation == "unavailable"
+        ):
+            return "unavailable"
+        return "stale" if entry_id in self._stale else "fresh"
+
+    def auto_enabled(self, entry_id: str) -> bool:
+        return self._entries[entry_id].auto
+
+    def set_checkpoint_stale(
+        self, entry_id: str, *, stale: bool, unavailable: bool = False
+    ) -> None:
+        """Record a host invalidation independently of a change to a live input."""
+        self._write_generation()
+        entry = self._entries.get(entry_id)
+        if entry is None or entry.recipe is not None:
+            return
+        if entry.tracked_inputs:
+            # Only accepting the next run clears the tool's own invalidation.
+            reason: typing.Literal["stale", "unavailable"] = (
+                "unavailable" if unavailable else "stale"
+            )
+            if not stale or entry.tool_invalidation == reason:
+                return
+        elif stale == (entry_id in self._stale):
+            return
+        update = _Publication(self)
+        if stale:
+            if entry.tracked_inputs:
+                update.entries[entry_id] = replace(entry, tool_invalidation=reason)
+            if entry_id not in self._stale:
+                update.stale.add(entry_id)
+                update.invalidate((entry_id,))
+        else:
+            update.fresh.add(entry_id)
+        update.commit()
+
+    def recalculate_on_update(self, entry_id: str) -> bool:
+        return self._entries[entry_id].recalculate
+
+    def set_recalculate(self, entry_id: str, *, enabled: bool) -> None:
+        """Choose whether an input update can supply a new result."""
+        self._write_generation()
+        entry = self._entries[entry_id]
+        if not entry.tracked_inputs:
+            raise ValueError("Only a tool can require an explicit run")
+        if entry.recalculate != enabled:
+            self._entries[entry_id] = replace(entry, recalculate=enabled)
+            self._generation += 1
+
+    def set_auto(self, entry_id: str, *, enabled: bool) -> None:
+        self._write_generation()
+        entry = self._entries[entry_id]
+        if entry.auto != enabled:
+            self._entries[entry_id] = replace(entry, auto=enabled)
+            self._generation += 1
+        self._auto_errors.pop(entry_id, None)
+        if enabled and entry_id in self._stale:
+            self._queue_auto([entry_id])
+        else:
+            self._auto_pending.pop(entry_id, None)
+
+    def primary_tool_input(self, entry_id: str) -> Follow | None:
+        """Return the output that starts this entry's primary sequence."""
+        entry = self._entries.get(entry_id)
+        recipe = entry.recipe if entry is not None else None
+        while isinstance(recipe, Recipe):
+            source = recipe._captured.inputs[0][1]
+            if isinstance(source, Follow) and source.tool_output_id is not None:
+                return source
+            if not isinstance(source, EarlierStep):
+                break
+            recipe = self._earlier_recipe(source)
+        return None
+
+    @staticmethod
+    def _capture_report(report: xr.Dataset) -> xr.Dataset:
+        return xr.Dataset(
+            {key: protected_data(value) for key, value in report.data_vars.items()}
+        )
+
+    def rebind_tool_report(
+        self, uid: str, source: xr.Dataset | Callable[[], xr.Dataset]
+    ) -> None:
+        """Move a deferred report with its workspace payload or cache its arrays."""
+        entry = self._entries.get(uid)
+        if entry is None or not entry.report_variables:
+            return
+        stored = self._revisions[entry.revision_id]
+        if callable(stored.report):
+            stored.report = (
+                source
+                if callable(source)
+                else self._capture_report(source[list(entry.report_variables)])
+            )
+
+    def reencode_tool_report(
+        self, uid: str, variable: str, previous: bytes, encoded: xr.DataArray
+    ) -> None:
+        """Keep an approved change of encoding on the same accepted fit."""
+        report = self.tool_report(uid)
+        if report is None or variable not in report:
+            raise ValueError("No matching report for the restored fit")
+        old = report[variable]
+        if old.values.tobytes() != previous or old.dims != encoded.dims:
+            raise ValueError("The report changed while restoring the fit")
+        updated = report.drop_vars(variable)
+        updated[variable] = protected_data(encoded)
+        self._revisions[self._entries[uid].revision_id].report = updated
+
+    def tool_application(self, uid: str) -> Application | None:
+        """Read the accepted operation when opening a deferred editor."""
+        entry = self._entries.get(uid)
+        if entry is None or not entry.tracked_inputs or entry.preview_unavailable:
+            return None
+        producer = self.revision(entry.revision_id).producer
+        return producer if isinstance(producer, Application) else None
+
+    def tool_steps(self, uid: str) -> tuple[ToolProvenanceOperation, ...]:
+        """Read the accepted steps after the editor's input selection."""
+        application = self.tool_application(uid)
+        if application is None:
+            return ()
+        _, steps = self._tool_setup(application, self._entries[uid].tracked_inputs)
+        return copy.deepcopy((*steps, application.operation))
+
+    def tool_report(self, uid: str) -> xr.Dataset | None:
+        """Read the accepted report without consulting the editor or executing code."""
+        entry = self._entries.get(uid)
+        if entry is None or not entry.report_variables:
+            return None
+        stored = self._revisions[entry.revision_id]
+        report = stored.report
+        if callable(report):
+            report = self._capture_report(report())
+            stored.report = report
+        if report is None or set(report.data_vars) != set(entry.report_variables):
+            raise ValueError("The accepted calculation is missing its fit report")
+        return self._capture_report(report)
+
+    def tool_result_revisions(self, editor_id: str) -> dict[str | None, str]:
+        """Return accepted arrays by output ID. None denotes the primary result."""
+        entry = self._entries.get(editor_id)
+        if entry is None or entry.preview_unavailable:
+            return {}
+        return {None: entry.revision_id, **dict(entry.outputs)}
+
+    def tool_output(self, editor_id: str, output_id: str) -> Follow:
+        """Bind a view of the primary result or a separately retained array."""
+        if output_id in dict(self._entries[editor_id].outputs):
+            return Follow(editor_id, output_id=output_id)
+        return Follow(editor_id, view_id=output_id)
+
+    def tool_inputs(self, entry_id: str) -> tuple[Follow, ...]:
+        """Find the tool results used by this recipe, including earlier steps."""
+        return tuple(
+            dict.fromkeys(
+                binding
+                for _, binding in self._bindings(self._entries[entry_id].recipe)
+                if isinstance(binding, Follow) and binding.tool_output_id is not None
+            )
+        )
+
+    def tool_views(self, editor_id: str) -> tuple[str, ...]:
+        """Return each requested view once, even for copied windows."""
+        return tuple(
+            dict.fromkeys(
+                binding.view_id
+                for uid in self.followers(editor_id)
+                for binding in self.tool_inputs(uid)
+                if binding.entry_id == editor_id and binding.view_id is not None
+            )
+        )
+
+    def _tool_steps(self, recipe: Recipe) -> tuple[Recipe, ...]:
+        """Resolve the edited operation or group, without consuming later steps."""
+        if getattr(recipe._captured.operation, "group", None) is None:
+            return (recipe,)
+
+        def previous(step: Recipe) -> Recipe | None:
+            source = step._captured.inputs[0][1]
+            if not isinstance(source, EarlierStep):
+                return None
+            parent = self._earlier_recipe(source)
+            return parent if isinstance(parent, Recipe) else None
+
+        return _group_members(recipe, lambda step: step._captured.operation, previous)
+
+    def _tool_recipe(
+        self,
+        binding: Follow,
+        operations: tuple[ToolProvenanceOperation, ...],
+        operands: tuple[ToolInput, ...],
+        producer: Application | FileLoad | None,
+        staged: dict[str, _StoredRevision],
+    ) -> Recipe:
+        """Bind additional view slots only from the calculation's declaration."""
+        targets = {}
+        for item in operands:
+            for view, slot in item.views:
+                if view != binding.view_id:
+                    continue
+                if item.primary and isinstance(producer, Application):
+                    # Share the exact selection already used for the reference.
+                    key = producer.inputs[0][1]
+                    targets[slot] = ToolInput(
+                        item.name, Pin(key), key, fixed_role=producer.data_role
+                    )
+                elif item.target:
+                    targets[slot] = self._resolved_target(item)
+                else:
+                    targets[slot] = item
+        operation = _tool_operations(operations)[0]
+        slots = operation.input_slots()
+        values, origins = self._stage_tool_inputs(slots, targets, staged)
+        inputs: list[tuple[str, Binding]] = [("data", binding)]
+        for slot, operand in zip(slots, values, strict=True):
+            target = targets[slot]
+            key = operand.record.revision_id
+            if not target.target or not isinstance(target.source, Follow):
+                inputs.append((slot, Pin(key)))
+            elif target.selection:
+                inputs.append((slot, EarlierStep(key)))
+            else:
+                inputs.append((slot, target.source))
+        return Recipe(operation, tuple(inputs), origins=origins)
+
+    def submit_tool_output(
+        self,
+        entry_id: str,
+        binding: Follow,
+        operations: tuple[ToolProvenanceOperation, ...],
+        *,
+        replace_existing: bool = False,
+        auto: bool = False,
+    ) -> None:
+        """Bind the accepted result and any fixed operands in one publication."""
+        self._write_generation()
+        if self.owns_inputs(entry_id):
+            raise ValueError("A tool cannot replace an existing calculation")
+        key = self.current_revision(binding.entry_id)
+        staged: dict[str, _StoredRevision] = {}
+        recipe = self._tool_recipe(
+            binding,
+            operations,
+            self._entries[binding.entry_id].tracked_inputs,
+            self._revisions[key].record.producer,
+            staged,
+        )
+        # Keep new pins alive until the publication takes ownership.
+        self._revisions.update(staged)
+        self.submit(
+            {entry_id: recipe},
+            then={entry_id: operations[1:]},
+            replace_existing=replace_existing,
+            preserve_display=replace_existing,
+            auto={entry_id: auto},
+        )
+
+    def update_tool_output(
+        self,
+        binding: Follow | str,
+        edit: ToolOutputEdit,
+        *,
+        remember: Callable[[tuple[ToolOutputChange, ...]], None] | None = None,
+    ) -> tuple[ToolOutputChange, ...]:
+        """Apply an explicit edit to each linked view's own pending calculation."""
+        if isinstance(binding, Follow) and binding.view_id is None:
+            raise ValueError("An editable tool output needs a view binding")
+
+        changes = []
+
+        def apply_edit(
+            link: Follow, steps: tuple[Recipe, ...]
+        ) -> tuple[tuple[ToolProvenanceOperation, ...], Recipe]:
+            # The recorded operation decides which settings a tool can change.
+            if type(edit) is not steps[-1]._captured.operation.tool_edit_type():
+                raise TypeError("Unsupported edit for the recorded operation")
+            before = tuple(item.operation for item in steps)
+            after = _tool_operations(edit.apply(before))
+            changes.extend(
+                ToolOutputChange(uid, link, setting, old, new)
+                for setting, old, new in edit.history(before, after)
+            )
+            return after, steps[0]
+
+        generation = self._write_generation()
+        update = _Publication(self)
+        owner = binding if isinstance(binding, str) else binding.entry_id
+        for uid in self.followers(owner):
+            self._stage_tool_output(
+                update,
+                uid,
+                binding if isinstance(binding, str) else (binding,),
+                apply_edit,
+            )
+        if self._generation != generation:
+            raise _SupersededEvaluation("The calculation changed during the edit")
+        effective = tuple(
+            change for change in changes if change.entry_id in update.entries
+        )
+        if effective:
+            update.commit(None if remember is None else lambda: remember(effective))
+        return effective
+
+    def revert_tool_edits(
+        self, changes: Sequence[ToolOutputChange]
+    ) -> tuple[ToolOutputChange, ...]:
+        """Undo one action and return only the changes that Redo can reverse."""
+        from erlab._provenance._model import strip_operation_groups
+
+        generation = self._write_generation()
+        applied: list[ToolOutputChange] = []
+        pending: dict[str, dict[Follow, list[ToolOutputChange]]] = {}
+        for item in reversed(changes):
+            if item.entry_id in self._entries:
+                pending.setdefault(item.entry_id, {}).setdefault(
+                    item.binding, []
+                ).append(item)
+
+        def restore(
+            link: Follow, steps: tuple[Recipe, ...]
+        ) -> tuple[tuple[ToolProvenanceOperation, ...], Recipe]:
+            operations = tuple(item.operation for item in steps)
+            superseded = set()
+            for change in edits[link]:
+                if (
+                    change.setting in superseded
+                    or type(change.after) is not operations[-1].tool_edit_type()
+                ):
+                    continue
+                # A later edit can match an intermediate value of a spin box.
+                # Skip the entire earlier sequence for that setting.
+                if _setting_key(
+                    strip_operation_groups(change.after.apply(operations))
+                ) != _setting_key(strip_operation_groups(operations)):
+                    superseded.add(change.setting)
+                    continue
+                operations = _tool_operations(change.before.apply(operations))
+                applied.append(
+                    replace(change, before=change.after, after=change.before)
+                )
+            return operations, steps[0]
+
+        update = _Publication(self)
+        for uid, edits in pending.items():
+            self._stage_tool_output(update, uid, edits, restore)
+        if self._generation != generation:
+            raise _SupersededEvaluation("The calculation changed during the edit")
+        if update.entries:
+            update.commit()
+        return tuple(item for item in applied if item.entry_id in update.entries)
+
+    def _stage_tool_output(
+        self,
+        update: _Publication,
+        entry_id: str,
+        bindings: Collection[Follow] | str,
+        change: Callable[
+            [Follow, tuple[Recipe, ...]],
+            tuple[tuple[ToolProvenanceOperation, ...], Recipe],
+        ],
+    ) -> None:
+        from erlab._provenance._model import strip_operation_groups
+
+        def matches(
+            steps: tuple[Recipe, ...], first: Recipe, requested: Hashable
+        ) -> bool:
+            # New group IDs do not change the calculation.
+            return (
+                bool(steps)
+                and steps[0]._captured.inputs == first._captured.inputs
+                and steps[0]._captured.origins == first._captured.origins
+                and _setting_key(
+                    strip_operation_groups(
+                        tuple(step._captured.operation for step in steps)
+                    )
+                )
+                == requested
+            )
+
+        changed: dict[EarlierStep, Recipe] = {}
+        for step in self._editable_steps(entry_id):
+            future = step.future
+            steps = self._tool_steps(future)
+            binding = steps[0]._captured.inputs[0][1] if steps else None
+            if isinstance(binding, Follow) and (
+                binding.entry_id == bindings and binding.view_id is not None
+                if isinstance(bindings, str)
+                else binding in bindings
+            ):
+                operations, source = change(binding, steps)
+                requested = _setting_key(strip_operation_groups(operations))
+                if matches(steps, source, requested):
+                    continue
+                stored = self._revisions[step.key.revision_id].recipe
+                if isinstance(stored, Recipe) and matches(
+                    self._tool_steps(stored), source, requested
+                ):
+                    changed[step.key] = stored
+                    continue
+                first, *rest = operations
+                pending = Recipe(
+                    first,
+                    source._captured.inputs,
+                    origins=source._captured.origins,
+                )
+                for operation in rest:
+                    pending = Recipe.bind(
+                        operation,
+                        data=EarlierStep(step.key.revision_id, PendingRecipe(pending)),
+                    )
+                changed[step.key] = pending
+            elif any(parent in changed for parent in step.earlier.values()):
+                updated = dict(future._captured.inputs)
+                for slot, parent in step.earlier.items():
+                    if parent in changed:
+                        updated[slot] = self._previous_step(
+                            parent.revision_id, changed[parent]
+                        )
+                changed[step.key] = future._with_inputs(tuple(updated.items()))
+
+        entry = self._entries[entry_id]
+        recipe = changed.get(EarlierStep(entry.source_revision_id))
+        if recipe is None:
+            return
+        self._stage_recipe(update, entry_id, recipe)
+
+    def set_recipe(self, entry_id: str, recipe: Recipe | FileLoad) -> None:
+        """Change the next calculation without changing the displayed revision."""
+        self._write_generation()
+        update = _Publication(self)
+        self._stage_recipe(update, entry_id, recipe)
+        update.commit()
+
+    def _stage_recipe(
+        self,
+        update: _Publication,
+        entry_id: str,
+        recipe: Recipe | FileLoad,
+    ) -> None:
+        current = self._entries[entry_id]
+        recipe = copy.deepcopy(recipe)
+        sources = self._check_recipe(entry_id, recipe, staged=update.revisions)
+        # Files require a new read. An input being published in this same
+        # transaction has not reached the live bindings yet.
+        stale = (
+            isinstance(recipe, FileLoad)
+            or not sources.keys().isdisjoint(update.entries)
+            or self._needs_refresh(current, recipe, sources)
+        )
+        update.bind(
+            replace(current, recipe=recipe),
+            self._displayed[current.source_revision_id].payload,
+            self._displayed[current.revision_id].payload,
+            sources,
+        )
+        update.fresh.add(entry_id)
+        if stale:
+            update.stale.add(entry_id)
+            update.auto.add(entry_id)
+            if entry_id not in self._stale:
+                update.notify.append(entry_id)
+            update.invalidate((entry_id,))
+        elif entry_id in self._stale:
+            update.notify.append(entry_id)
+
+    def _source_dependencies(
+        self, targets: Collection[str], *, missing_only: bool = False
+    ) -> dict[str, tuple[str, ...]]:
+        sources: dict[str, tuple[str, ...]] = {}
+        pending = list(targets)
+        while pending:
+            uid = pending.pop()
+            if uid not in sources:
+                parents = self.live_sources(uid)
+                if missing_only:
+                    parents = tuple(key for key in parents if not self.has_source(key))
+                sources[uid] = parents
+                pending.extend(sources[uid])
+        return sources
+
+    def unbound_inputs(self, inputs: Iterable[str]) -> Iterator[str]:
+        """Admit missing inputs before their first reader, in dependency order."""
+        pending = [uid for uid in inputs if not self.has_source(uid)]
+        if pending:
+            sources = self._source_dependencies(pending, missing_only=True)
+            yield from TopologicalSorter(sources).static_order()
+
+    def plan_reloads(
+        self, targets: Collection[str], *, scripts: Collection[str] = ()
+    ) -> tuple[_ReloadGroup, ...]:
+        """Order selected sources before results and group shared calculations."""
+        selected = set(targets)
+        native = {uid for uid in targets if self.owns_inputs(uid) or uid in scripts}
+        sources = self._source_dependencies(targets)
+
+        # Collapse unselected paths to their nearest selected prerequisites.
+        # Many views can share a long path. Visit that path once.
+        inputs: dict[str, set[str]] = {}
+        shared = set(native)
+        for uid in TopologicalSorter(sources).static_order():
+            if uid in self or (
+                uid not in selected and not shared.isdisjoint(sources[uid])
+            ):
+                shared.add(uid)
+            inputs[uid] = set()
+            for key in sources[uid]:
+                if key in selected:
+                    inputs[uid].add(key)
+                else:
+                    inputs[uid].update(inputs[key])
+
+        # Preserve the order of independent selections. A host callback that
+        # consumes a graph result must finish before the next graph command.
+        sorter = TopologicalSorter[str](dict.fromkeys(targets, ()))
+        for uid in targets:
+            sorter.add(uid, *inputs[uid])
+        order = tuple(sorter.static_order())
+        stage: dict[str, int] = {}
+        readers: dict[tuple[int, str], str] = {}
+        links: dict[str, set[str]] = {uid: set() for uid in order}
+        for uid in order:
+            stage[uid] = max(
+                (
+                    stage[key] + (key in native and uid not in native)
+                    for key in inputs[uid]
+                ),
+                default=0,
+            )
+            if uid not in native:
+                continue
+            pending = [uid]
+            while pending:
+                key = pending.pop()
+                if key not in shared:
+                    continue
+                at = stage[uid], key
+                if at in readers:
+                    owner = readers[at]
+                    if owner != uid:
+                        links[uid].add(owner)
+                        links[owner].add(uid)
+                    continue
+                readers[at] = uid
+                if key == uid or key not in selected:
+                    pending.extend(sources[key])
+
+        groups: dict[str, list[str]] = {}
+        roots: dict[str, str] = {}
+        for uid in sorted(order, key=lambda key: (stage[key], key in native)):
+            if uid not in roots:
+                pending = [uid]
+                while pending:
+                    member = pending.pop()
+                    if member not in roots:
+                        roots[member] = uid
+                        pending.extend(links[member])
+            groups.setdefault(roots[uid], []).append(uid)
+
+        return tuple(
+            _ReloadGroup(
+                tuple(group),
+                frozenset(
+                    key for uid in group for key in inputs[uid] if roots[key] != root
+                ),
+                tuple(uid for uid in group[1:] if not inputs[uid]),
+            )
+            for root, group in groups.items()
+        )
+
+    def plan_update(
+        self, entry_id: str, *, command: typing.Literal["refresh", "reload"]
+    ) -> UpdatePlan:
+        """Preview the same request that Refresh or Reload would execute."""
+        if command not in {"refresh", "reload"}:
+            raise ValueError("Expected refresh or reload")
+        entry = self._entries[entry_id]
+        return self._plan(Follow(entry_id), recipe=entry.recipe, mode=command).describe(
+            self
+        )
+
+    def reapply(self, entry_id: str) -> str:
+        """Run this entry's steps on the currently accepted inputs.
+
+        Opening an existing result in an editor must keep later steps without
+        asking a stale source to recalculate. The source can still need Refresh.
+        """
+        self._write_generation()
+        entry = self._entries[entry_id]
+        if not isinstance(entry.recipe, Recipe):
+            raise TypeError("A result needs a calculation to reapply")
+        if entry_id not in self._stale:
+            return entry.revision_id
+        plan = self._plan(Follow(entry_id), recipe=entry.recipe, mode="reapply")
+        self._publish(
+            self._evaluate(plan),
+            recipes={entry_id: entry.recipe},
+            historical=set(),
+            check_current=lambda: self._check_current(plan),
+        )
+        return self.current_revision(entry_id)
+
+    def refresh(
+        self, entry_id: str, *, is_cancelled: Callable[[], bool] | None = None
+    ) -> str | None:
+        """Update stale prerequisites. Return None while a worker is running."""
+        return self._run(_Update(entry_id, "refresh", is_cancelled))
+
+    def reload(
+        self,
+        entry_id: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        choose_destination: _ReloadDestination | None = None,
+        reloaded_uids: set[str] | None = None,
+        additional: Sequence[str] = (),
+        also_open: Sequence[str] | None = None,
+    ) -> str | None:
+        """Reload the selection and publish all results together.
+
+        The host reviews changed views and supplies one destination for each
+        independent result, "replace" for all updates or None to cancel.
+        Before a worker runs, it can instead keep just the new scan.
+        """
+        return self._run(
+            _Update(
+                entry_id,
+                "reload",
+                is_cancelled,
+                choose_destination,
+                set() if reloaded_uids is None else reloaded_uids,
+                tuple(additional),
+                tuple(additional if also_open is None else also_open),
+            )
+        )
+
+    def _sources(
+        self,
+        recipe: Recipe | FileLoad | None,
+        *,
+        staged: Mapping[str, _StoredRevision] | None = None,
+    ) -> dict[str, set[str]]:
+        """Find entries followed directly or through an earlier producing step."""
+        sources: dict[str, set[str]] = {}
+        for _, binding in self._bindings(recipe, staged=staged):
+            if isinstance(binding, FileSource):
+                if self._files.get(binding.path) != binding:
+                    raise ValueError("Unknown file source")
+            elif isinstance(binding, Follow):
+                if (
+                    binding.entry_id not in self._entries
+                    and binding.entry_id not in self._closed
+                ):
+                    raise KeyError(binding.entry_id)
+                if binding.output_id is not None or binding.entry_id in self._closed:
+                    self._bound_revision(binding)
+                sources.setdefault(binding.entry_id, set()).add(binding.selector)
+            elif isinstance(binding, Pin):
+                key = binding.revision_id
+                if key not in self._revisions and (staged is None or key not in staged):
+                    raise KeyError(key)
+            elif not isinstance(binding, EarlierStep):
+                raise TypeError(f"Invalid refresh binding {binding!r}")
+        return sources
+
+    def _entry_sources(self, entry: ImageToolEntry) -> dict[str, set[str]]:
+        if entry.tracked_inputs:
+            return self._tool_sources(entry.tracked_inputs)
+        if entry.recipe is None:
+            return self._program_sources(self._revisions[entry.source_revision_id])
+        return self._sources(entry.recipe)
+
+    @staticmethod
+    def _program_sources(stored: _StoredRevision) -> dict[str, set[str]]:
+        sources: dict[str, set[str]] = {}
+        for _, source, _ in stored.links or ():
+            if isinstance(source, Follow):
+                sources.setdefault(source.entry_id, set()).add(source.selector)
+        return sources
+
+    def _tool_sources(self, inputs: tuple[ToolInput, ...]) -> dict[str, set[str]]:
+        sources: dict[str, set[str]] = {}
+        if len({item.name for item in inputs}) != len(inputs):
+            raise ValueError("Duplicate tool input")
+        if inputs and sum(item.primary for item in inputs) != 1:
+            raise ValueError("Expected one primary tool input")
+        views = [pair for item in inputs for pair in item.views]
+        if len(views) != len(set(views)):
+            raise ValueError("Duplicate tool output slot")
+        for item in inputs:
+            source = item.source
+            if isinstance(source, Follow):
+                self._bound_revision(source)
+                if not item.target:
+                    sources.setdefault(source.entry_id, set()).add(source.role)
+        return sources
+
+    def _resolved_target(self, item: ToolInput) -> ToolInput:
+        source = item.source
+        if isinstance(source, Follow):
+            return replace(item, revision_id=self._bound_revision(source))
+        return replace(item, source=Pin(item.revision_id), fixed_role=item.role)
+
+    def tool_target(self, uid: str, name: str) -> ToolInput | None:
+        """Resolve a separate output operand without updating the reference fit."""
+        for item in self._entries[uid].tracked_inputs:
+            if item.target and item.name == name:
+                return copy.deepcopy(self._resolved_target(item))
+        return None
+
+    def request_current(self, request: ToolRequest) -> bool:
+        job = self._running.get(request.entry_id)
+        return job is not None and job.request is request and job.pending.current(self)
+
+    def _drop_job(self, uid: str) -> None:
+        if (job := self._running.get(uid)) is not None:
+            job.pending.resources.close()
+
+    def _release_worker(self, job: _ToolRun) -> None:
+        if self._running.get(job.request.entry_id) is not job:
+            return
+        del self._running[job.request.entry_id]
+        job.cancel.set()
+        if job.finished is not None:
+            job.finished()
+
+    def abort_tool(self, request: ToolRequest, *, resume_pending: bool = True) -> None:
+        """Discard the command and release its inputs, even midway through a group."""
+        uid = request.entry_id
+        job = self._running.get(uid)
+        if job is None or job.request is not request:
+            return
+        superseded = not self.request_current(request)
+        self._drop_job(uid)
+        if not resume_pending:
+            self._auto_pending.pop(uid, None)
+            return
+        # A new request may already be waiting for a superseded worker to
+        # release the old inputs. Cancelling a current update stops the group.
+        if superseded:
+            self._post_waiting(job.pending.waiting)
+            if uid in job.pending.waiting:
+                return
+        if superseded and uid in self._stale:
+            self._queue_auto((uid,))
+
+    def _program_inputs_changed(self, stored: _StoredRevision) -> bool:
+        return any(
+            source.entry_id in self._stale
+            or (
+                used is not None
+                and self.has_source(source.entry_id)
+                and self._bound_revision(source) != used
+            )
+            for _, source, used in stored.links or ()
+            if isinstance(source, Follow)
+        )
+
+    def _tool_inputs_changed(self, inputs: tuple[ToolInput, ...]) -> bool:
+        return any(
+            source.entry_id in self._stale
+            or self._bound_revision(source) != item.revision_id
+            or (
+                source.entry_id in self._entries
+                and self._entries[source.entry_id].preview_unavailable
+            )
+            for item in inputs
+            if (source := item.dependency) is not None
+        )
+
+    @staticmethod
+    def _recipe_revisions(recipe: Recipe | FileLoad) -> set[str]:
+        nodes: set[str] = set()
+        pending = [recipe]
+        edits: set[PendingRecipe] = set()
+        while pending:
+            step = pending.pop()
+            if isinstance(step, Recipe):
+                for _, binding in step._captured.inputs:
+                    if isinstance(binding, Pin | EarlierStep):
+                        nodes.add(binding.revision_id)
+                    if (
+                        isinstance(binding, EarlierStep)
+                        and binding.pending is not None
+                        and binding.pending not in edits
+                    ):
+                        edits.add(binding.pending)
+                        pending.append(binding.pending.recipe)
+        return nodes
+
+    def _earlier_recipe(
+        self,
+        binding: EarlierStep,
+        *,
+        staged: Mapping[str, _StoredRevision] | None = None,
+    ) -> Recipe | FileLoad | None:
+        stored = None if staged is None else staged.get(binding.revision_id)
+        if stored is None:
+            stored = self._revisions[binding.revision_id]
+        if binding.pending is not None:
+            return binding.pending.recipe
+        if not stored.replayable:
+            raise ValueError("A source revision has no earlier producing step")
+        return stored.recipe
+
+    def _earlier_input_changed(
+        self, recipe: Recipe | FileLoad, staged: Mapping[str, _StoredRevision]
+    ) -> bool:
+        """Check a consumed earlier step against the inputs it would use now."""
+        if isinstance(recipe, FileLoad):
+            return False
+        pending = [
+            (binding, binding.revision_id)
+            for _, binding in recipe._captured.inputs
+            if isinstance(binding, EarlierStep)
+        ]
+        visited: set[tuple[EarlierStep, str]] = set()
+        while pending:
+            binding, node = pending.pop()
+            if (binding, node) in visited:
+                continue
+            visited.add((binding, node))
+            stored = staged.get(node) or self._revisions[node]
+            recipe = stored.recipe
+            if stored.links and self._program_inputs_changed(stored):
+                return True
+            if binding.pending is not None:
+                # Replacing an entry with its descendant can change only the
+                # bindings. If they read the same values, the result is current.
+                recipe = binding.pending.recipe
+                applied = stored.record.producer
+                if (
+                    not isinstance(recipe, Recipe)
+                    or not isinstance(applied, Application)
+                    or self._pending_application_changed(recipe, applied)
+                ):
+                    return True
+            if not isinstance(recipe, Recipe):
+                continue
+            applied = typing.cast("Application", stored.record.producer)
+            for (_, source), (_, used) in zip(
+                recipe._captured.inputs, applied.inputs, strict=True
+            ):
+                if isinstance(source, EarlierStep):
+                    if source.revision_id != used:
+                        return True
+                    pending.append((source, used))
+                elif self._bound_revision(source) != used:
+                    return True
+        return False
+
+    def _descendants(self, entry_ids: Iterable[str]) -> set[str]:
+        pending = list(entry_ids)
+        visited = set(pending)
+        descendants: set[str] = set()
+        while pending:
+            for child in self.followers(pending.pop()):
+                descendants.add(child)
+                if child not in visited:
+                    visited.add(child)
+                    pending.append(child)
+        return descendants
+
+    def auto_error(self, entry_id: str) -> str | None:
+        """Return the last automatic refresh error for this entry."""
+        if entry_id not in self._entries:
+            raise KeyError(entry_id)
+        return self._auto_errors.get(entry_id)
+
+    def auto_blockers(self, entry_id: str) -> frozenset[str]:
+        """Return stale sources that Auto must wait for before refreshing this entry."""
+        return frozenset(self.followed_entries(entry_id) & self._stale)
+
+    def _queue_auto(self, candidates: Iterable[str]) -> None:
+        for entry_id in candidates:
+            if entry_id in self._stale and self._entries[entry_id].auto:
+                self._auto_pending.setdefault(entry_id, None)
+        self._schedule_pending_auto()
+
+    def _post(self, callback: Callable[[], None]) -> None:
+        if self._schedule_update is None:
+            self.dispatch(callback)
+        else:
+            self._schedule_update(lambda: self.dispatch(callback))
+
+    def _schedule_pending_auto(self) -> None:
+        if self._auto_scheduled or self._posting_auto or not self._auto_pending:
+            return
+        # An inline scheduler finishes the pass before returning. Post its
+        # continuation iteratively; an event-loop scheduler posts one callback.
+        self._posting_auto = True
+        try:
+            while self._auto_pending and not self._auto_scheduled:
+                self._auto_scheduled = True
+                try:
+                    self._post(self._run_auto)
+                except Exception as exc:
+                    for entry_id in self._auto_pending:
+                        self._auto_errors[entry_id] = f"Could not schedule Auto: {exc}"
+                    self._auto_pending.clear()
+                    self._auto_scheduled = False
+        finally:
+            self._posting_auto = False
+
+    def _run_auto(self) -> None:
+        self._write_generation()
+        attempted: set[str] = set()
+        next_pass: dict[str, None] = {}
+        try:
+            while self._auto_pending:
+                entry_id, _ = self._auto_pending.popitem()
+                entry = self._entries[entry_id]
+                if (
+                    entry_id not in self._stale
+                    or not entry.auto
+                    or self.auto_blockers(entry_id)
+                ):
+                    continue
+                if entry_id in attempted:
+                    next_pass[entry_id] = None
+                    continue
+                attempted.add(entry_id)
+                try:
+                    self._run(_Update(entry_id, "refresh", automatic=True))
+                except _SupersededEvaluation:
+                    if entry_id in self._stale and self._entries[entry_id].auto:
+                        next_pass[entry_id] = None
+                except Exception as exc:
+                    # This failure belongs to the current inputs. A later input
+                    # change or an explicit retry will queue the entry again.
+                    self._auto_pending.pop(entry_id, None)
+                    if entry_id in self._stale and self._entries[entry_id].auto:
+                        self._auto_errors[entry_id] = failure_message(exc)
+        finally:
+            self._auto_scheduled = False
+        self._queue_auto(next_pass)
+
+    def live_sources(self, entry_id: str) -> tuple[str, ...]:
+        """List current input entries, including dependencies owned by the host."""
+        return tuple(self._live_sources(entry_id))
+
+    def _live_sources(self, entry_id: str) -> Iterable[str]:
+        entry = self._entries.get(entry_id)
+        if entry is not None and entry.tracked_inputs:
+            return dict.fromkeys(
+                source.entry_id
+                for item in entry.tracked_inputs
+                if (source := item.dependency) is not None
+            )
+        if entry is not None and entry.recipe is not None:
+            # Installed recipes have already passed binding validation. A simple
+            # selection or transform needs no traversal or per-role index.
+            if isinstance(entry.recipe, Recipe):
+                inputs = entry.recipe._captured.inputs
+                if len(inputs) == 1:
+                    binding = inputs[0][1]
+                    if isinstance(binding, Follow):
+                        return (binding.entry_id,)
+                    if isinstance(binding, Pin):
+                        return ()
+            return self._sources(entry.recipe)
+        if entry is not None and self._revisions[entry.source_revision_id].links:
+            return self._entry_sources(entry)
+        return (
+            ()
+            if self._checkpoint_sources is None
+            else self._checkpoint_sources(entry_id)
+        )
+
+    def _check_recipe(
+        self,
+        entry_id: str,
+        recipe: object,
+        *,
+        staged: Mapping[str, _StoredRevision] | None = None,
+    ) -> dict[str, set[str]]:
+        if not isinstance(recipe, Recipe | FileLoad):
+            raise TypeError("Expected an operation recipe or a file load")
+        sources = self._sources(recipe, staged=staged)
+        self._check_cycle(entry_id, sources)
+        return sources
+
+    def _check_cycle(self, entry_id: str, sources: dict[str, set[str]]) -> None:
+        if not sources:
+            return
+        if self._checkpoint_sources is None:
+            if entry_id in sources or not sources.keys().isdisjoint(
+                self._descendants([entry_id])
+            ):
+                raise ValueError("Refresh bindings would create a cycle")
+            return
+        if entry_id in self._entries and entry_id in self.source_chain(sources):
+            raise ValueError("Refresh bindings would create a cycle")
+
+    def source_chain(self, sources: Iterable[str]) -> Iterator[str]:
+        """Visit the given entries and their transitive live inputs once."""
+        pending = list(sources)
+        seen: set[str] = set()
+        while pending:
+            source = pending.pop()
+            if source not in seen:
+                seen.add(source)
+                yield source
+                pending.extend(self._live_sources(source))
+
+    def _trim_closed_outputs(self, source: str) -> None:
+        # A mesh window need not retain the full corrected scan. Keep the
+        # source and display together for a window with a display filter.
+        roles = self._followers[source].values()
+        needed = set().union(*roles)
+        if not all(roles) or needed.intersection({"source", "displayed"}):
+            needed.update(("source", "displayed"))
+        closed = self._closed[source]
+        for name in closed.keys() - needed:
+            del closed[name]
+
+    def _plan_current(self, plan: _Plan) -> bool:
+        return all(
+            self._entries.get(target) is observed and (target in self._stale) == stale
+            for target, (observed, stale) in plan.observed.items()
+        )
+
+    def _check_current(self, plan: _Plan) -> None:
+        if not self._plan_current(plan):
+            raise _SupersededEvaluation("Provenance changed during evaluation")
+
+    @contextmanager
+    def _ordered_commands(self) -> Iterator[None]:
+        """Drain nested requests when the outer command has finished its history."""
+        if self._requests is not None:
+            yield
+            return
+        requests: list[Callable[[], object]] = []
+        self._requests = requests
+        try:
+            yield
+            # A callback can append another request during iteration.
+            for request in requests:
+                notify_after_commit(request)
+        finally:
+            self._requests = None
+
+    def dispatch(self, request: Callable[[], _Member]) -> _Member | None:
+        """Run a user command after earlier commands and their observers."""
+        self._check_owner()
+        if self._requests is not None:
+            self._requests.append(request)
+            return None
+        with self._ordered_commands():
+            return request()
+
+    @contextmanager
+    def deliver(self) -> Iterator[None]:
+        """Defer commands until all observers have seen the same publication."""
+        with self._ordered_commands():
+            previous = self._delivering
+            self._delivering = True
+            try:
+                yield
+            finally:
+                self._delivering = previous
+
+    def _check_owner(self) -> None:
+        if threading.get_ident() != self._owner:
+            raise RuntimeError("Only the graph's owner thread can publish changes")
+        if self._reviewing_history:
+            raise RuntimeError("Cannot change provenance during workspace review")
+
+    def _write_generation(self) -> int:
+        self._check_owner()
+        if self._delivering:
+            raise RuntimeError("Cannot change provenance during result delivery")
+        return self._generation
+
+    def apply_tool(
+        self,
+        uid: str,
+        operation: ToolProvenanceOperation,
+        *more: ToolProvenanceOperation,
+    ) -> str | None:
+        """Apply the requested operations to the accepted inputs."""
+        self._check_owner()
+        edit = _ToolStep.edit(self._entries[uid], (operation, *more))
+        return self.dispatch(lambda: self._apply_edit(edit))
+
+    def clear_tool(self, uid: str, *, recalculate: bool | None = None) -> None:
+        """Discard a result in the current command, retaining its accepted inputs."""
+        self._write_generation()
+        edit = _ToolStep.edit(self._entries[uid], ())
+        self._apply_edit(replace(edit, recalculate=recalculate))
+
+    def import_tool_result(self, uid: str, result: ImportedResult) -> None:
+        """Replace the checkpoints of an external tool with no native producer."""
+        self._write_generation()
+        if self.tool_application(uid) is not None or uid in self._running:
+            raise ValueError("A native calculation owns this result")
+        self._apply_edit(_ToolStep.edit(self._entries[uid], (), result))
+
+    def _apply_edit(self, edit: _ToolStep) -> str | None:
+        self._write_generation()
+        uid = edit.entry.entry_id
+        if (job := self._running.get(uid)) is not None:
+            if job.pending.command.submitted is None:
+                raise ValueError("Wait for the current refresh to finish")
+            self.abort_tool(job.request)
+        return self._run(_Update(uid, "refresh", submitted=edit))
+
+    def _run(
+        self, command: _Update, *, registration: _Publication | None = None
+    ) -> str | None:
+        """Plan once, retaining every shared read until the command finishes."""
+        uid = command.entry_id
+        generation = self._write_generation()
+        recipe = self._entries[uid].recipe if registration is None else None
+        if (
+            command.submitted is None
+            and command.mode == "refresh"
+            and recipe is None
+            and uid not in self._stale
+        ):
+            _check_cancelled(command.is_cancelled)
+            return self.current_revision(uid)
+        with ExitStack() as cleanup:
+            # The plan can register more releases after an asynchronous step.
+            # Transfer the stack itself, including callbacks registered later.
+            resources = cleanup.enter_context(ExitStack())
+            plan = self._plan(
+                Follow(uid),
+                recipe=None if uid in command.reloaded_uids else recipe,
+                mode=command.mode,
+                reloaded_uids=command.reloaded_uids,
+                additional=command.additional,
+                submitted=command.submitted,
+                registration=registration,
+                resources=resources,
+            )
+            if self._generation != generation:
+                self._check_current(plan)
+            if plan.blocked:
+                if any(self._entries[key].preview_unavailable for key in plan.blocked):
+                    raise ValueError(_NO_TOOL_RESULT)
+                raise ValueError("Enable refitting or run the calculation in the tool")
+            for target in plan.observed:
+                job = self._running.get(target)
+                if job is None:
+                    continue
+                if registration is not None:
+                    raise ValueError("Cannot attach a tool while its source is running")
+                if command.submitted is not None and target != uid:
+                    # Pinned operands do not depend on a parent's pending job.
+                    # A change to the parent still invalidates our read set.
+                    continue
+                # Wait for the editor to release its run before refreshing
+                # the same calculation. An edit can change the operation.
+                # Preserve manual requests when Auto joins the same work.
+                if command.automatic:
+                    job.pending.waiting.setdefault(uid, command)
+                else:
+                    job.pending.waiting[uid] = command
+                return None
+            result = _Evaluation(sources=plan.sources)
+            if registration is not None:
+                result.revisions.update(registration.revisions)
+            return self._advance(
+                _PreparedUpdate(
+                    command,
+                    plan,
+                    result,
+                    self._evaluate_steps(plan, result, command.is_cancelled),
+                    cleanup.pop_all(),
+                )
+            )
+
+    def _advance(self, pending: _PreparedUpdate) -> str | None:
+        """Resume the ordered evaluation. Only a complete group can be installed."""
+        command, plan, result = pending.command, pending.plan, pending.result
+        uid = command.entry_id
+        destination = uid
+        forks: dict[str, Recipe | FileLoad | None] = {}
+        paused = False
+
+        def check_current() -> None:
+            _check_cancelled(command.is_cancelled)
+            self._check_current(plan)
+            for target in forks:
+                self._check_new_entry(target)
+
+        try:
+            check_current()
+            for work in pending.steps:
+                if command.choose_destination is not None and pending.reviewed is None:
+                    # Offer the changed scan before a group of long refits.
+                    # Mixed selections need one decision for all of their results.
+                    pending.reviewed = frozenset()
+                    if plan.all_wait_for_workers((uid, *command.also_open)):
+                        targets = self._reload_targets(
+                            command, result, pending.reviewed
+                        )
+                        if targets:
+                            check_current()
+                            break
+                        pending.reviewed = frozenset(result.entries)
+                check_current()
+                if not self._start_tool(work, pending):
+                    paused = True
+                    return None
+            else:
+                # Resampling can change a result grid even on a compatible scan.
+                targets = self._reload_targets(
+                    command, result, pending.reviewed or frozenset()
+                )
+                check_current()
+            if targets:
+                forks = result.fork(targets, self._revisions)
+                destination = targets.get(uid, next(iter(targets.values())))
+
+            # Installing a host checkpoint replaces its previous revision.
+            # Check that revision once, before the reversible installation.
+            for _, action in plan.steps:
+                if (
+                    isinstance(action, CheckpointStep)
+                    and action.check_current is not None
+                ):
+                    action.check_current()
+
+            if result.entries:
+                self._publish(
+                    result,
+                    recipes=forks,
+                    historical={uid}
+                    if command.submitted is not None
+                    and (accepted := result.entries[uid].calculation) is not None
+                    and self._tool_inputs_changed(accepted.entry.tracked_inputs)
+                    else set(),
+                    check_current=check_current,
+                    on_commit=pending.committed,
+                )
+        except Exception:
+            self._check_current(plan)
+            raise
+        finally:
+            if not paused:
+                pending.resources.close()
+
+        self._resume_waiting(pending.waiting)
+        return self.current_revision(destination)
+
+    def _post_waiting(self, waiting: Mapping[str, _Update]) -> None:
+        if not waiting:
+            return
+        self._post(lambda: self._resume_waiting(waiting))
+
+    def _resume_waiting(self, waiting: Mapping[str, _Update]) -> None:
+        for target, command in waiting.items():
+            if target not in self._entries or (
+                command.automatic and not self._entries[target].auto
+            ):
+                continue
+            if target in self._stale or command.mode == "reload":
+                try:
+                    self._run(command)
+                except Exception as exc:
+                    self._report_failure(command, exc)
+
+    def _report_failure(
+        self, command: _Update, exc: Exception, waiting: Iterable[_Update] = ()
+    ) -> None:
+        if isinstance(exc, (CancelledError, _SupersededEvaluation)):
+            return
+        if command.automatic:
+            self._auto_errors[command.entry_id] = failure_message(exc)
+            if all(
+                other.automatic
+                or (other.is_cancelled is not None and other.is_cancelled())
+                for other in waiting
+            ):
+                return
+        if self._update_failed is not None:
+            self._update_failed(exc)
+        else:
+            raise exc
+
+    @staticmethod
+    def _reload_targets(
+        command: _Update, result: _Evaluation, reviewed: frozenset[str]
+    ) -> Mapping[str, str]:
+        choose = command.choose_destination
+        if choose is None:
+            return {}
+        available = {
+            uid: value.displayed[1]
+            for uid, value in result.entries.items()
+            if value.calculation is None
+        }
+        views = {
+            key: readonly_data(data)
+            for key, data in available.items()
+            if key not in reviewed
+        }
+        if not views:
+            return {}
+        requested = tuple(
+            uid for uid in (command.entry_id, *command.also_open) if uid in available
+        ) or tuple(views)
+        targets = choose(views, requested)
+        if targets is None:
+            raise CancelledError("The reloaded data was not published")
+        if targets == "replace":
+            return {}
+        if targets.keys() != set(requested) or len(set(targets.values())) != len(
+            requested
+        ):
+            raise ValueError("Each requested result needs its own destination")
+        return targets
+
+    def _approval(
+        self,
+        entries: tuple[CodeTrustEntry, ...],
+        approvals: list[CodeTrustEntry] | None = None,
+    ) -> object | None:
+        if not entries:
+            return None
+        from erlab._code_trust import execution_capability_allows
+
+        if self._authorize is None:
+            raise PermissionError("The calculation requires approval")
+        capability = self._authorize(entries)
+        if not execution_capability_allows(capability, entries):
+            raise CancelledError("The calculation requires approval")
+        if approvals is not None:
+            approvals.extend(entries)
+        return capability
+
+    def _evaluate_tool(
+        self, uid: str, step: _ToolStep, evaluation: _Evaluation
+    ) -> Iterator[_Work]:
+        """Resolve the recorded operands and stage the completed result."""
+        entry = step.entry
+        applied = self.tool_application(uid)
+        sources = iter(step.inputs)
+        inputs = []
+        data = {}
+        for item in entry.tracked_inputs:
+            if not item.target:
+                binding = next(sources)
+                key, raw = evaluation.values[binding]
+                # The calculation may use a selection. Keep its exact raw operand
+                # until we know which editors will receive the new result.
+                evaluation.values[Pin(key)] = key, raw
+                item = self._resolved_operand(item, binding, key)
+                data[item.name] = self.read_operand(
+                    item, raw, approvals=evaluation.approvals
+                )
+            inputs.append(item)
+        operations = step.operations
+        if (
+            step.operations is None
+            and applied is not None
+            and entry.recalculate
+            and not entry.preview_unavailable
+        ):
+            _, setup = self._tool_setup(applied, entry.tracked_inputs)
+            operations = (*setup, applied.operation)
+        calculation = None
+        if operations:
+            operands = tool_operands(inputs, operations[-1].input_slots())
+            data = {slot: data[item.name] for slot, item in operands.items()}
+            setup = operations[-1].preview_setup(data["data"], operations[:-1])
+            calculation = Calculation(
+                data,
+                (*setup, operations[-1]),
+                code_owner=None if applied is None else applied.code_owner,
+            )
+            if step.operations is not None and applied is not None:
+                calculation = calculation.edited(
+                    applied,
+                    self._revisions[entry.revision_id].parts,
+                    lambda: self.tool_report(uid),
+                )
+        request = ToolRequest(uid, tuple(inputs))
+        work = _Work(request, calculation, step.completed)
+        yield work
+        self._accept_step(work, evaluation, data, step)
+
+    def _start_tool(self, task: _Work, pending: _PreparedUpdate) -> bool:
+        """Dispatch one graph calculation. The host only controls scheduling."""
+        request = task.request
+        uid = request.entry_id
+        previous = self._running.get(uid)
+        if previous is not None:
+            if previous.pending is not pending or previous.request._inputs:
+                raise _SupersededEvaluation(
+                    "A newer calculation started during the update"
+                )
+            # Consecutive steps without an editor use the same requesting window.
+            self._release_worker(previous)
+        job = self._running[uid] = _ToolRun(request, pending)
+        # A fit already staged for this group still owns its editor. Release all
+        # of them together after the last worker, even when a later step fails.
+        pending.resources.callback(self._release_worker, job)
+        try:
+            if task.calculation is None:
+                return True
+            # An operation can contain mutable options. Callers cannot modify
+            # the instructions the graph will record, even through a worker.
+            work = replace(
+                task.calculation, operations=copy.deepcopy(task.calculation.operations)
+            )
+            capability = self._approval(work.code_entries, pending.result.approvals)
+            self._check_tool_target(uid, request)
+            if isinstance(task.completed, CompletedCalculation):
+                task.future.set_result(task.completed.accept(work))
+                return True
+            if task.completed is not None:
+                work = task.completed.bind(work)
+            calculate = functools.partial(
+                work.run, authorization=capability, routine_source=self._routine_source
+            )
+            if (
+                self._schedule_tool is None
+                or work.synchronous
+                or uid not in self._entries
+            ):
+                task.future.set_result(
+                    calculate(pending.command.is_cancelled or job.cancel.is_set)
+                )
+                return True
+            # The scheduler can run the computation and signal completion. It
+            # has no interface for supplying a different result or operation.
+            future = job.future = task.future
+            cancelled = job.cancel.is_set
+            # The scheduler can accidentally dispatch a callback twice.
+            # Transfer ownership to the first invocation, even on failure.
+            once = threading.Lock()
+
+            def run() -> None:
+                if not once.acquire(blocking=False) or cancelled():
+                    return
+                try:
+                    future.set_result(calculate(cancelled))
+                except Exception as exc:
+                    future.set_exception(exc)
+
+            job.finished = self._schedule_tool(request, run)
+        except Exception:
+            self.abort_tool(request)
+            raise
+        return False
+
+    def pending_request(self, uid: str) -> ToolRequest | None:
+        """Return the update that owns this calculation, if any."""
+        job = self._running.get(uid)
+        return job.request if job is not None else None
+
+    def _accept_step(
+        self,
+        task: _Work,
+        evaluation: _Evaluation,
+        inputs: Mapping[str, xr.DataArray],
+        step: _ToolStep,
+    ) -> None:
+        imported = step.imported
+        request = task.request
+        uid = request.entry_id
+        self._check_tool_target(uid, request)
+        staged = evaluation.revisions
+        work = task.calculation
+        result = None
+        if imported is not None:
+            key = uuid.uuid4().hex
+            data = checkpoint_data(imported.data)
+            source = self._stage_raw_input(key, data, staged)
+            if imported.report is not None:
+                source.report = self._capture_report(imported.report)
+            outputs = []
+            for name, array in imported.outputs.items():
+                check_output_id(name)
+                other = uuid.uuid4().hex
+                self._stage_raw_input(other, checkpoint_data(array), staged)
+                outputs.append((name, other))
+            entry = replace(
+                self._empty_tool_entry(uid, request.inputs),
+                revision_id=key,
+                source_revision_id=key,
+                preview_unavailable=False,
+                outputs=tuple(outputs),
+                report_variables=()
+                if imported.report is None
+                else tuple(map(str, imported.report.data_vars)),
+            )
+            result = CalculationResult(
+                data,
+                secondary=tuple(
+                    protected_data(typing.cast("xr.DataArray", staged[k].checkpoint))
+                    for _, k in outputs
+                ),
+            )
+        elif work is None:
+            entry = self._empty_tool_entry(uid, request.inputs)
+            key = entry.revision_id
+            if key not in staged:
+                staged[key] = self._revisions[key]
+            if key in self._displayed:
+                data = self._displayed[key].data
+            else:
+                data = evaluation.values[Pin(key)][1]
+        else:
+            result = task.future.result()
+            entry, data = self._stage_tool_result(staged, request, work, result)
+        entry = replace(entry, auto=step.entry.auto, recalculate=step.entry.recalculate)
+        if result is not None:
+            for name, key in entry.outputs:
+                evaluation.values[Follow(uid, output_id=name)] = (
+                    key,
+                    typing.cast("xr.DataArray", staged[key].checkpoint),
+                )
+        key = entry.revision_id
+        value = key, data
+        stored = staged[key]
+        evaluation.values[Follow(uid)] = value
+        producer = stored.record.producer
+        application = (
+            producer
+            if result is not None and isinstance(producer, Application)
+            else None
+        )
+        report = stored.report if result is not None else None
+        if callable(report):
+            raise TypeError("A worker must return its complete report")
+        evaluation.entries[uid] = _EntryResult(
+            value,
+            value,
+            calculation=EvaluatedCalculation(
+                {k: protected_data(v) for k, v in inputs.items()},
+                copy.deepcopy(entry),
+                copy.deepcopy(application),
+                None
+                if result is None
+                else replace(
+                    result,
+                    data=protected_data(value[1]),
+                    report=None if report is None else self._capture_report(report),
+                    parts=(),
+                ),
+                inputs_changed=any(
+                    old.revision_id != new.revision_id
+                    for old, new in zip(
+                        step.entry.tracked_inputs, request.inputs, strict=True
+                    )
+                ),
+                steps=copy.deepcopy(work.operations) if work else (),
+            ),
+        )
+        if application is not None:
+            # A correction can use its own reference as a second input.
+            primary = next(item for item in entry.tracked_inputs if item.primary)
+            if primary.views:
+                source = application.inputs[0][1]
+                evaluation.values[Pin(source)] = source, inputs["data"]
+
+    def finish_worker(self, request: ToolRequest) -> None:
+        """Continue the original command on its owner thread, once per request."""
+        self.dispatch(lambda: self._finish_worker(request))
+
+    def _finish_worker(self, request: ToolRequest) -> None:
+        self._write_generation()
+        job = self._running.get(request.entry_id)
+        if job is None or job.request is not request or job.future is None:
+            return
+        if not self.request_current(request):
+            self.abort_tool(request)
+            return
+        if not job.future.done():
+            raise RuntimeError("The calculation has not finished")
+        try:
+            job.future = None
+            self._advance(job.pending)
+        except Exception as exc:
+            self.abort_tool(request)
+            self._report_failure(job.pending.command, exc, job.pending.waiting.values())
+
+    def _publish(
+        self,
+        result: _Evaluation,
+        *,
+        recipes: dict[str, Recipe | FileLoad | None],
+        historical: set[str],
+        check_current: Callable[[], None],
+        install_peers: AbstractContextManager[Installation] | None = None,
+        auto: Mapping[str, bool] | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> None:
+        def validate() -> None:
+            if result.approvals:
+                self._approval(tuple(result.approvals))
+            check_current()
+            result.files.verify()
+
+        validate()
+        sources = {
+            uid: self._sources(recipe, staged=result.revisions)
+            for uid, recipe in recipes.items()
+        }
+        if self._closed:
+            # A Reload can turn a closed file input into an owned earlier step.
+            for uid, staged in result.entries.items():
+                if (
+                    staged.calculation is None
+                    and uid not in sources
+                    and uid not in result.retained_recipes
+                ):
+                    effective = result.revisions[staged.source[0]].recipe
+                    if effective is not self._entries[uid].recipe:
+                        sources[uid] = self._sources(effective, staged=result.revisions)
+        source_changes = set()
+        display_changes = set()
+        for target, value in result.entries.items():
+            old = self._entries.get(target)
+            if old is None or old.source_revision_id != value.source[0]:
+                source_changes.add(target)
+            elif old.revision_id != value.displayed[0]:
+                display_changes.add(target)
+
+        if self._install is not None and result.entries:
+            published = {
+                key
+                for value in result.entries.values()
+                for key in (value.source[0], value.displayed[0])
+            }
+            updates = tuple(
+                value.for_host(
+                    target,
+                    result.revisions,
+                    published,
+                    source_changed=target in source_changes,
+                    previous=result.previous,
+                )
+                for target, value in result.entries.items()
+            )
+            installation = self._install(updates)
+        else:
+            installation = None
+        with ExitStack() as views:
+            installed = []
+            if installation is not None:
+                installed.append(views.enter_context(installation))
+                check_current()
+            update = _Publication(self, result.revisions)
+            for target, value in result.entries.items():
+                if value.calculation is not None:
+                    for item in value.calculation.entry.tracked_inputs:
+                        key = item.revision_id
+                        if not item.target and key in result.revisions:
+                            update._visible(key, result.values[Pin(key)][1])
+                    self._bind_tool(update, value.calculation.entry, value.source[1])
+                    if value.calculation.application is not None:
+                        self._bind_tool_views(update, target)
+            update.fresh.update(result.entries)
+            update.stale.difference_update(result.entries)
+            source_changes.update(
+                key for key, entry in update.entries.items() if entry.tracked_inputs
+            )
+            for target, value in result.entries.items():
+                if value.calculation is not None:
+                    continue
+                revision_id, data = value.displayed
+                source_id, source_data = value.source
+                old = self._entries.get(target)
+                effective = result.retained_recipes.get(
+                    target, result.revisions[source_id].recipe
+                )
+                enabled = old.auto if old is not None else False
+                if auto is not None:
+                    enabled = auto.get(target, enabled)
+                if old is None:
+                    entry = ImageToolEntry(
+                        target,
+                        revision_id,
+                        effective,
+                        enabled,
+                        source_id,
+                    )
+                else:
+                    entry = replace(
+                        old,
+                        revision_id=revision_id,
+                        tracked_inputs=old.tracked_inputs if effective is None else (),
+                        tool_invalidation=None,
+                        source_revision_id=source_id,
+                        recipe=effective,
+                        auto=enabled,
+                    )
+                update.bind(entry, source_data, data, sources.get(target))
+
+            # An earlier script can read a new value from this same publication.
+            # Bind the visible windows first so the script retains that value.
+            for key in result.previous:
+                if (
+                    stored := result.revisions.get(key)
+                ) is not None and stored.links is not None:
+                    for _, source, used in stored.links:
+                        if isinstance(source, EarlierStep) and used in result.revisions:
+                            update._visible(used, result.values[Pin(used)][1])
+                    update.retain_checkpoint(stored)
+            if install_peers is not None:
+                installed.append(views.enter_context(install_peers))
+                check_current()
+            for view in installed:
+                for checkpoint in view.checkpoints:
+                    if checkpoint.entry_id in update.entries:
+                        raise ValueError(
+                            "Each installed checkpoint needs a distinct entry"
+                        )
+                    self._bind_checkpoint(checkpoint, update)
+            if installed:
+                source_changes.update(update.entries.keys() - result.entries.keys())
+            update.invalidate(source_changes)
+            update.invalidate(display_changes, display_only=True)
+            update.stale.update(historical)
+            # Clearing a result can cancel a refresh. Keep the old input
+            # stale until the next source change or explicit refresh.
+            update.auto.update(
+                uid for uid in historical if not update.entries[uid].preview_unavailable
+            )
+            for uid, recipe in recipes.items():
+                entry = update.entries[uid]
+                parents = (
+                    sources[uid]
+                    if recipe is not None
+                    else self._program_sources(
+                        result.revisions[entry.source_revision_id]
+                    )
+                )
+                if any(
+                    parent in recipes
+                    or parent in update.stale
+                    or (parent in self._stale and parent not in update.fresh)
+                    for parent in parents
+                ) or (
+                    recipe is not None
+                    and self._earlier_input_changed(
+                        entry.recipe or recipe, result.revisions
+                    )
+                ):
+                    update.stale.add(uid)
+                    update.auto.add(uid)
+            reviews = [view.review for view in installed if view.review is not None]
+            if reviews:
+                validate()
+                with update.review_history():
+                    for review in reviews:
+                        review()
+            # Review can revoke approval or cancel the request. Check against
+            # the original graph while all host changes are still reversible.
+            validate()
+        update.commit(
+            on_commit,
+            *(view.bind for view in installed),
+            *(view.after_commit for view in installed),
+        )
+
+    def _restore_edit_bindings(
+        self,
+        entry_id: str,
+        result: _Evaluation,
+        edits: dict[EarlierStep, _EditedCalculation],
+    ) -> bool:
+        """Bind each rebuilt step to the inputs it should use on the next Refresh."""
+        historical = False
+        rebuilt: set[str] = set()
+        for edited, edit in edits.items():
+            key = (
+                result.entries[entry_id].source[0]
+                if edited == EarlierStep(self.source_revision(entry_id))
+                else result.values[edited][0]
+            )
+            stored = result.revisions[key]
+            original = edit.original_id or edited.revision_id
+            result.previous[key] = original
+            stored.display_layout = self._revisions[original].display_layout
+            rebuilt.add(key)
+            if isinstance(edit.next, FileLoad):
+                stored.recipe = edit.next
+                continue
+            applied = typing.cast("Application", stored.record.producer)
+            used = dict(applied.inputs)
+            inputs = tuple(
+                (
+                    slot,
+                    EarlierStep(used[slot]) if used.get(slot) in rebuilt else binding,
+                )
+                for slot, binding in edit.next._captured.inputs
+            )
+            stored.recipe = edit.next._with_inputs(inputs)
+            parents = set(used.values()) | self._recipe_revisions(stored.recipe)
+            stored.parents = tuple(
+                result.revisions.get(parent) or self._revisions[parent]
+                for parent in parents
+            )
+            historical |= self._pending_application_changed(stored.recipe, applied)
+        return historical
+
+    def _closed_file_branch(
+        self, binding: Follow, known: Collection[str] = ()
+    ) -> dict[str, tuple[str, ...]] | None:
+        """Find the recorded steps of a branch that leads only to closed files."""
+        if binding.entry_id not in self._closed:
+            return None
+        branch: dict[str, tuple[str, ...]] = {}
+        pending = [self._bound_revision(binding)]
+        while pending:
+            key = pending.pop()
+            if key in branch or key in known:
+                continue
+            stored = self._revisions.get(key)
+            if stored is None:
+                return None
+            producer = stored.record.producer
+            if isinstance(producer, FileLoad):
+                branch[key] = ()
+                continue
+            recipe = stored.recipe
+            if isinstance(producer, Application) and isinstance(recipe, Recipe):
+                bindings = tuple(source for _, source in recipe._captured.inputs)
+                parents = tuple(node for _, node in producer.inputs)
+            elif stored.links and not stored.has_unbound_inputs:
+                bindings = tuple(source for _, source, _ in stored.links)
+                parents = tuple(node for _, _, node in stored.links if node is not None)
+                if len(parents) != len(bindings):
+                    return None
+            else:
+                return None
+            if any(
+                isinstance(source, Pin)
+                or (isinstance(source, Follow) and source.entry_id in self._entries)
+                for source in bindings
+            ):
+                return None
+            # Closing the last follower can release the window IDs of its inputs.
+            # Both kinds of calculation retain the revisions they actually used.
+            branch[key] = parents
+            pending.extend(parents)
+        return branch
+
+    def can_reload_closed(self, binding: Follow) -> bool:
+        """Check whether Reload can rebuild this closed input from files."""
+        return self._closed_file_branch(binding) is not None
+
+    def _reload_binding(self, binding: Binding, closed: dict[str, Binding]) -> Binding:
+        if not isinstance(binding, Follow):
+            return binding
+        branch = self._closed_file_branch(binding, closed)
+        if branch is None:
+            return binding
+
+        # A duplicate can own the same revision and still follow a changed
+        # input. Keep the closed calculation separate from that live recipe.
+        for key in TopologicalSorter(branch).static_order():
+            if key in closed:
+                continue
+            applied = self._revisions[key].record.producer
+            if not isinstance(applied, Application):
+                closed[key] = EarlierStep(key)
+                continue
+            inputs = tuple((slot, closed[node]) for slot, node in applied.inputs)
+            recorded = Recipe._from_snapshot(
+                applied.operation,
+                inputs,
+                origins=_fixed_origins(applied.origins),
+                code_owner=applied.code_owner,
+            )
+            closed[key] = EarlierStep(key, PendingRecipe(recorded))
+        return closed[self._bound_revision(binding)]
+
+    def _checkpoint_step(
+        self,
+        binding: Follow | EarlierStep,
+        mode: _Mode,
+        resources: ExitStack | None,
+        closed: dict[str, Binding],
+    ) -> CheckpointStep | None:
+        """Resolve a script's inputs the same way before and after Replace."""
+        if self._plan_checkpoint is None:
+            return None
+        if isinstance(binding, Follow):
+            uid: str | None = binding.entry_id
+            key = self.source_revision(binding.entry_id)
+        else:
+            uid, key = None, binding.revision_id
+        stored = self._revisions[key]
+        reload = mode == "reload"
+
+        def select(source: Binding, used: str | None) -> Binding:
+            if not reload:
+                return source
+            if uid is None and key in closed and used is not None:
+                return closed[used]
+            return self._reload_binding(source, closed)
+
+        program = CheckpointProgram(
+            uid,
+            key,
+            stored.producer_id,
+            reload,
+            tuple(
+                (name, source, select(source, used))
+                for name, source, used in stored.links or ()
+            ),
+        )
+        return self._plan_checkpoint(program, resources)
+
+    def _plan_input(
+        self,
+        binding: Binding,
+        *,
+        mode: _Mode,
+        reloaded_uids: Collection[str],
+        resources: ExitStack | None,
+        closed: dict[str, Binding],
+    ) -> _Action:
+        if isinstance(binding, Follow):
+            if binding.view_id is not None:
+                # All views observe the same accepted result during one update.
+                return Follow(binding.entry_id)
+            entry = self._entries.get(binding.entry_id)
+            if (
+                entry is not None
+                and entry.recipe is not None
+                and mode in ("refresh", "reload")
+                and (mode == "reload" or isinstance(entry.recipe, Recipe))
+                and (
+                    binding.entry_id in self._stale
+                    or (mode == "reload" and binding.entry_id not in reloaded_uids)
+                )
+            ):
+                # Refresh the window once, even if other slots use its display.
+                if binding.role == "source":
+                    return Follow(binding.entry_id)
+                return entry.recipe
+            return Pin(self._bound_revision(binding))
+        if isinstance(binding, EarlierStep):
+            if mode != "displayed":
+                earlier = self._earlier_recipe(binding)
+                if earlier is not None:
+                    return earlier
+                # Refresh uses the last scan. Only Reload needs to run a
+                # program that reads its inputs entirely from files.
+                if mode != "reload" and not self._revisions[binding.revision_id].links:
+                    return Pin(binding.revision_id)
+                step = self._checkpoint_step(binding, mode, resources, closed)
+                if step is not None:
+                    return step
+                raise ValueError("The recorded calculation is no longer available.")
+            return Pin(binding.revision_id)
+
+        data = self._checkpoint_payload(binding.revision_id)
+        if data is not None:
+            return binding.revision_id, data
+        record = self._revisions[binding.revision_id].record
+        producer = record.producer
+        if isinstance(producer, FileLoad) and record.backing is not None:
+            # A standalone file contains its result, not copies of all scans.
+            def recorded_scan() -> xr.DataArray:
+                return self._read_scan(producer, record.backing)[0]
+
+            return binding.revision_id, recorded_scan
+        if isinstance(producer, Application):
+            return producer
+        raise ValueError(
+            f"The standalone result did not include input {binding.revision_id!r}."
+        )
+
+    def _plan(
+        self,
+        root: Binding,
+        *,
+        recipe: Recipe | FileLoad | None = None,
+        mode: _Mode = "displayed",
+        edits: dict[EarlierStep, _EditedCalculation] | None = None,
+        reloaded_uids: Collection[str] = (),
+        resources: ExitStack | None = None,
+        additional: Sequence[str] = (),
+        submitted: _ToolStep | None = None,
+        registration: _Publication | None = None,
+    ) -> _Plan:
+        plan: dict[Binding, _Action] = {}
+        producers: dict[str, list[Follow | EarlierStep]] = {}
+        producer_ids: dict[Binding, str] = {}
+        dependencies: dict[Binding, tuple[Binding, ...]] = {}
+        sources: dict[str, _StoredRevision] = {}
+        observed: dict[str, tuple[ImageToolEntry | None, bool]] = {}
+        if recipe is not None:
+            # Pending edits can pin inputs that Replace does not evaluate.
+            sources.update(
+                (node, self._revisions[node]) for node in self._recipe_revisions(recipe)
+            )
+        display_sources: dict[str, EarlierStep] = {}
+        recorded_files: dict[Binding, FileVersion] = {}
+        requested: dict[Binding, _Action] = {root: recipe} if recipe is not None else {}
+        if submitted is not None:
+            if not isinstance(root, Follow):
+                raise ValueError("Only a live calculation accepts edits")
+            entry = (self._entries if registration is None else registration.entries)[
+                root.entry_id
+            ]
+            items = entry.tracked_inputs
+            if registration is not None:
+                for key, stored in registration.revisions.items():
+                    if stored.checkpoint is None:
+                        raise ValueError("Missing initial tool input")
+                    sources[key] = stored
+                    requested[Pin(key)] = key, stored.checkpoint
+            # A user may intentionally work on a stale selection. Observe its
+            # live sources to reject intervening writes, but do not read them.
+            for item in items:
+                if source := item.dependency:
+                    key = source.entry_id
+                    observed[key] = self._entries.get(key), key in self._stale
+            if tuple(item.revision_id for item in items) != tuple(
+                item.revision_id for item in submitted.entry.tracked_inputs
+            ):
+                raise _SupersededEvaluation(
+                    "The selected inputs changed while an edit was waiting"
+                )
+            if submitted.recalculate is not None:
+                entry = replace(entry, recalculate=submitted.recalculate)
+            requested[root] = replace(submitted, entry=entry)
+        closed: dict[str, Binding] = {}
+        checkpoints: dict[str, CheckpointStep | _ToolStep | None] = {}
+        if edits:
+            requested.update((key, edit.recorded) for key, edit in edits.items())
+        pending: list[Binding] = [*(Follow(uid) for uid in additional), root]
+        while pending:
+            binding = pending.pop()
+            if binding in plan:
+                continue
+            if isinstance(binding, Follow):
+                observed[binding.entry_id] = (
+                    self._entries.get(binding.entry_id),
+                    binding.entry_id in self._stale,
+                )
+            elif binding.revision_id not in sources:
+                sources[binding.revision_id] = self._revisions[binding.revision_id]
+            step = (
+                requested[binding]
+                if binding in requested
+                else self._plan_input(
+                    binding,
+                    mode=mode,
+                    reloaded_uids=reloaded_uids,
+                    resources=resources,
+                    closed=closed,
+                )
+            )
+            if (
+                mode in ("refresh", "reload")
+                and isinstance(binding, Follow)
+                and binding.view_id is None
+                and binding not in requested
+                and (owner := self._entries.get(binding.entry_id)) is not None
+                and owner.recipe is None
+                and (
+                    binding.entry_id in self._stale
+                    or (mode == "reload" and binding.entry_id not in reloaded_uids)
+                )
+            ):
+                uid = binding.entry_id
+                if uid not in checkpoints:
+                    if owner.tracked_inputs:
+                        operands = [
+                            item for item in owner.tracked_inputs if not item.target
+                        ]
+                        checkpoints[uid] = _ToolStep(
+                            tuple(
+                                self._reload_binding(item.source, closed)
+                                if mode == "reload"
+                                else item.source
+                                for item in operands
+                            ),
+                            owner,
+                        )
+                    else:
+                        checkpoints[uid] = self._checkpoint_step(
+                            binding, mode, resources, closed
+                        )
+                checkpoint = checkpoints[uid]
+                if checkpoint is not None:
+                    step = (
+                        Follow(uid)
+                        if binding.role == "source" or binding.output_id is not None
+                        else checkpoint
+                    )
+                elif resources is not None and uid in self._stale:
+                    raise ValueError(f"Refresh the source of entry {uid!r} first")
+            if mode == "reload" and self._closed and isinstance(step, Recipe):
+                inputs_for_reload = tuple(
+                    (slot, self._reload_binding(source, closed))
+                    for slot, source in step._captured.inputs
+                )
+                if inputs_for_reload != step._captured.inputs:
+                    step = step._with_inputs(inputs_for_reload)
+            if mode in ("refresh", "reapply") and isinstance(step, FileLoad):
+                # Refresh can evaluate derived steps at the file version already loaded.
+                revision = (
+                    binding.revision_id
+                    if isinstance(binding, EarlierStep)
+                    else self._bound_revision(binding)
+                )
+                step = Pin(revision)
+            if edits and isinstance(step, FileLoad):
+                revision_id = (
+                    self.source_revision(binding.entry_id)
+                    if isinstance(binding, Follow)
+                    else binding.revision_id
+                )
+                record = self._revisions[revision_id].record
+                if isinstance(record.producer, FileLoad) and os.path.abspath(
+                    step.source.path
+                ) == os.path.abspath(record.producer.source.path):
+                    if record.backing is None:
+                        raise ValueError(
+                            "Reload the source to record its version before editing."
+                        )
+                    recorded_files[binding] = record.backing
+            if (
+                isinstance(binding, Follow)
+                and mode != "displayed"
+                and isinstance(step, Recipe | FileLoad)
+                and (entry := self._entries.get(binding.entry_id)) is not None
+                and (views := self._display_steps(entry))
+            ):
+                # Plan the source and accepted filter as two ordinary applications.
+                source = EarlierStep(entry.source_revision_id, PendingRecipe(step))
+                requested[source] = step
+                display_sources[entry.entry_id] = source
+                for view_id, view_recipe in views:
+                    step = view_recipe._with_inputs((("data", source),))
+                    if view_id != entry.revision_id:
+                        source = EarlierStep(view_id, PendingRecipe(step))
+                        requested[source] = step
+            if (
+                mode != "displayed"
+                and not isinstance(binding, Pin)
+                and isinstance(step, Recipe | FileLoad)
+            ):
+                revision_id = (
+                    self._entries[binding.entry_id].revision_id
+                    if isinstance(binding, Follow)
+                    else binding.revision_id
+                )
+                producer_id = self._revisions[revision_id].producer_id
+                producer_ids[binding] = producer_id
+                producers.setdefault(producer_id, []).append(binding)
+            plan[binding] = step
+            inputs = _step_inputs(step)
+            dependencies[binding] = inputs
+            pending.extend(inputs)
+
+        for bindings in producers.values():
+            _share_producer(bindings, plan, dependencies)
+        # A direct input update may leave the tool without a result. A consumer
+        # needs a completed run. Check the entire selection before starting work.
+        blocked: dict[str, None] = {}
+        if mode in ("refresh", "reload"):
+            for inputs in dependencies.values():
+                for source in inputs:
+                    if not isinstance(source, Follow):
+                        continue
+                    owner = self._entries.get(source.entry_id)
+                    if owner is None or not owner.tracked_inputs:
+                        continue
+                    action = plan[source]
+                    if owner.preview_unavailable or (
+                        isinstance(action, _ToolStep) and not owner.recalculate
+                    ):
+                        blocked[source.entry_id] = None
+        order = TopologicalSorter(dependencies)
+        return _Plan(
+            root,
+            mode,
+            tuple((key, plan[key]) for key in order.static_order()),
+            sources,
+            observed,
+            producer_ids,
+            display_sources,
+            recorded_files,
+            tuple(blocked),
+        )
+
+    def _evaluate(
+        self,
+        plan: _Plan,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        files: FileReads | None = None,
+    ) -> _Evaluation:
+        result = _Evaluation(
+            sources=plan.sources, files=files if files is not None else FileReads()
+        )
+        for _ in self._evaluate_steps(plan, result, is_cancelled):
+            raise ValueError("This operation needs a worker calculation")
+        return result
+
+    def _evaluate_steps(
+        self,
+        plan: _Plan,
+        result: _Evaluation,
+        is_cancelled: Callable[[], bool] | None,
+    ) -> Iterator[_Work]:
+        """Pause before a worker, then continue with its staged result."""
+        generation = self._generation
+        for binding, step in plan.steps:
+            _check_cancelled(is_cancelled)
+            if self._generation != generation:
+                self._check_current(plan)
+                generation = self._generation
+            if isinstance(step, tuple):
+                key, payload = step
+                data = payload() if callable(payload) else payload
+                backing = plan.sources[key].record.backing
+                if (
+                    backing is not None
+                    and not isinstance(payload, _CheckpointReader)
+                    and has_deferred_variables(data)
+                ):
+                    result.files.record(backing)
+                result.values[binding] = key, data
+            elif isinstance(step, Binding):
+                if (
+                    isinstance(binding, Follow)
+                    and binding.output_id is not None
+                    and isinstance(step, Follow)
+                ):
+                    # Named arrays are returned together by the primary calculation.
+                    if binding not in result.values:
+                        raise ValueError("Missing named calculation result")
+                    continue
+                if (
+                    isinstance(binding, Follow)
+                    and (entry := self._entries.get(binding.entry_id)) is not None
+                    and entry.preview_unavailable
+                ):
+                    raise ValueError(_NO_TOOL_RESULT)
+                if (
+                    isinstance(binding, Follow)
+                    and binding.role == "source"
+                    and isinstance(step, Follow)
+                ):
+                    result.values[binding] = result.entries[step.entry_id].source
+                else:
+                    result.values[binding] = result.values[step]
+            elif isinstance(step, _ToolStep):
+                uid = typing.cast("Follow", binding).entry_id
+                yield from self._evaluate_tool(uid, step, result)
+                continue
+            elif isinstance(step, CheckpointStep):
+                self._evaluate_checkpoint(result, binding, step)
+                continue
+            elif isinstance(step, Application):
+                revision_id = typing.cast("Pin", binding).revision_id
+                values = {node: result.values[Pin(node)][1] for _, node in step.inputs}
+                result.values[binding] = revision_id, self._apply(result, step, values)
+            else:
+                try:
+                    yield from self._evaluate_step(
+                        result,
+                        binding,
+                        step,
+                        plan.producer_ids.get(binding),
+                        plan.mode,
+                        owner=plan.root,
+                        recorded_file=plan.recorded_files.get(binding),
+                    )
+                except FileNotFoundError as exc:
+                    if not isinstance(step, FileLoad):
+                        raise
+                    displayed = (
+                        self._entries.get(plan.root.entry_id)
+                        if isinstance(plan.root, Follow)
+                        else None
+                    )
+                    raise MissingFileSource(step.source, displayed, exc) from exc
+            if (
+                isinstance(binding, Follow)
+                and binding.role == "displayed"
+                and binding.tool_output_id is None
+                and not isinstance(step, Pin)
+            ):
+                # A live entry publishes both roles even when a producer was shared.
+                shown = result.values[binding]
+                raw = shown
+                if (source := plan.display_sources.get(binding.entry_id)) is not None:
+                    raw = result.values[source]
+                    # Bind each display step to the newly evaluated input.
+                    current = result.revisions[shown[0]]
+                    entry = self._entries[binding.entry_id]
+                    current.display_layout = self._revisions[
+                        entry.revision_id
+                    ].display_layout
+                    while current.record.revision_id != raw[0]:
+                        parent_id = typing.cast(
+                            "Application", current.record.producer
+                        ).inputs[0][1]
+                        parent = result.revisions[parent_id]
+                        view_recipe = typing.cast("Recipe", current.recipe)
+                        current.recipe = view_recipe._with_inputs(
+                            (("data", EarlierStep(parent_id)),)
+                        )
+                        current.parents = (parent,)
+                        current = parent
+                result.entries[binding.entry_id] = _EntryResult(raw, shown)
+
+    def _read_scan(
+        self, step: FileLoad, recorded_file: FileVersion | None
+    ) -> tuple[xr.DataArray, FileVersion | None]:
+        if self._read_file is None:
+            raise ValueError(f"No file reader for {step.source.path!r}")
+        if recorded_file is not None:
+            recorded_file.verify()
+        loaded = self._read_file(step.source, copy.deepcopy(step._captured))
+        array, backing = loaded if isinstance(loaded, tuple) else (loaded, None)
+        if recorded_file is not None:
+            if backing is not None and backing != recorded_file:
+                array.close()
+                raise OSError(
+                    f"Recorded input {recorded_file.path!r} changed during edit."
+                )
+            backing = recorded_file
+        return checkpoint_data(array, backing=backing), backing
+
+    def _evaluate_checkpoint(
+        self, result: _Evaluation, binding: Binding, step: CheckpointStep
+    ) -> None:
+        """Stage the same program against the graph's selected input revisions."""
+        key = uuid.uuid4().hex
+        inputs = {}
+        for _, source in step.inputs:
+            revision, value = result.values[source]
+            inputs[source] = revision, readonly_data(value)
+        authorize = functools.partial(self._approval, approvals=result.approvals)
+        data = protected_data(step.evaluate(key, inputs, result.files, authorize))
+        if isinstance(binding, Follow):
+            previous = self._revisions[self.source_revision(binding.entry_id)]
+        else:
+            previous = result.sources[binding.revision_id]
+        stored = result.revisions[key] = _StoredRevision(
+            DataRevision(key, None, True), previous.producer_id, None, data, ()
+        )
+        if previous.links is not None:
+            stored.has_unbound_inputs = previous.has_unbound_inputs
+            result.previous[key] = previous.record.revision_id
+            # A released script can use a recorded fallback for an absent
+            # window. The fallback supplies a value, not a new binding.
+            links = [
+                link
+                for link in previous.links
+                if isinstance(binding, Follow)
+                and isinstance(link[1], Follow)
+                and not self.has_source(link[1].entry_id)
+            ]
+            for name, source in step.inputs:
+                if name is None:
+                    continue
+                used, value = inputs[source]
+                if isinstance(source, EarlierStep):
+                    # The program now owns the newly loaded file branch.
+                    source = EarlierStep(used)
+                    result.values[Pin(used)] = used, value
+                links.append((name, source, used))
+            stored.links = tuple(links)
+        if isinstance(binding, EarlierStep):
+            result.values[binding] = key, data
+            return
+
+        uid = typing.cast("Follow", binding).entry_id
+        raw = shown = key, data
+        view = self._revisions[self.current_revision(uid)].display_filter
+        if view is not None:
+            steps = self._record_display(
+                stored, Pin(key), uuid.uuid4().hex, view, data.dims
+            )
+            for item in steps:
+                result.revisions[item.record.revision_id] = item
+            shown = (
+                steps[-1].record.revision_id,
+                self._apply_display_steps(steps, data),
+            )
+        result.values[binding] = shown
+        result.entries[uid] = _EntryResult(raw, shown)
+
+    def _evaluate_step(
+        self,
+        result: _Evaluation,
+        binding: Binding,
+        step: Recipe | FileLoad,
+        producer_id: str | None,
+        mode: _Mode,
+        *,
+        owner: Binding,
+        recorded_file: FileVersion | None = None,
+    ) -> Iterator[_Work]:
+        producer: Application | FileLoad
+        backing = None
+        if isinstance(step, FileLoad):
+            result.files.watch(step.source.path)
+            data, backing = self._read_scan(step, recorded_file)
+            if backing is not None:
+                result.files.record(backing)
+            producer = step
+        else:
+            primary = step._captured.inputs[0][1]
+            if (
+                isinstance(primary, Follow)
+                and primary.view_id is not None
+                and (editor := result.entries.get(primary.entry_id)) is not None
+                and editor.calculation is not None
+            ):
+                # A primary view follows its fit's *new* selected input. Separate
+                # correction targets keep their own Follow or Pin unchanged.
+                record = result.revisions[editor.source[0]].record
+                if isinstance(record.producer, Application):
+                    selected = Pin(record.producer.inputs[0][1])
+                    slots = {
+                        slot
+                        for item in editor.calculation.entry.tracked_inputs
+                        if item.primary
+                        for view, slot in item.views
+                        if primary.view_id == view
+                    }
+                    if slots:
+                        step = step._with_inputs(
+                            tuple(
+                                (slot, selected if slot in slots else source)
+                                for slot, source in step._captured.inputs
+                            )
+                        )
+            inputs = tuple(
+                (slot, result.values[source][0])
+                for slot, source in step._captured.inputs
+            )
+            producer = step._captured.application(inputs)
+            if (
+                mode in ("refresh", "reload")
+                and isinstance(owner, Follow)
+                and Calculation.needs_worker(producer.operation)
+            ):
+                # The editor may have closed. Only the recorded call and its
+                # precise operands are needed to repeat an independent result.
+                calculation = Calculation(
+                    {
+                        slot: result.values[source][1]
+                        for slot, source in step._captured.inputs
+                    },
+                    (producer.operation,),
+                    code_owner=producer.code_owner,
+                )
+                work = _Work(ToolRequest(owner.entry_id, ()), calculation)
+                yield work
+                data = protected_data(work.future.result().data)
+            else:
+                values = dict(
+                    result.values[source] for _, source in step._captured.inputs
+                )
+                data = protected_data(self._apply(result, producer, values))
+            # The accepted earlier step supersedes its old revision. A pin
+            # still names an explicit checkpoint and a Follow stays live.
+            rebound = tuple(
+                (
+                    slot,
+                    EarlierStep(used)
+                    if isinstance(source, EarlierStep) and source.revision_id != used
+                    else source,
+                )
+                for (slot, source), (_, used) in zip(
+                    step._captured.inputs, inputs, strict=True
+                )
+            )
+            if rebound != step._captured.inputs:
+                step = step._with_inputs(rebound)
+        revision_id = self._stage_revision(
+            result,
+            step,
+            producer,
+            producer_id=producer_id,
+            checkpoint=data if isinstance(step, FileLoad) else None,
+            backing=backing,
+        )
+        if mode != "displayed":
+            # A previous display can also become the source after Revert.
+            previous = (
+                self._revisions[self.current_revision(binding.entry_id)]
+                if isinstance(binding, Follow)
+                else result.sources[binding.revision_id]
+            )
+            result.revisions[revision_id].display_layout = previous.display_layout
+            result.previous[revision_id] = previous.record.revision_id
+        result.values[binding] = (revision_id, data)
+
+    def _stage_revision(
+        self,
+        result: _Evaluation,
+        step: Recipe | FileLoad,
+        producer: Application | FileLoad,
+        *,
+        producer_id: str | None = None,
+        checkpoint: xr.DataArray | None = None,
+        backing: FileVersion | None = None,
+    ) -> str:
+        """Record one completed calculation and retain its exact and future inputs."""
+        revision_id = uuid.uuid4().hex
+        parent_ids = self._recipe_revisions(step)
+        if isinstance(producer, Application):
+            parent_ids.update(node for _, node in producer.inputs)
+        result.revisions[revision_id] = _StoredRevision(
+            DataRevision(revision_id, producer, isinstance(step, FileLoad), backing),
+            revision_id if producer_id is None else producer_id,
+            step,
+            checkpoint,
+            tuple(
+                result.revisions.get(node) or result.sources[node]
+                for node in parent_ids
+            ),
+        )
+        return revision_id

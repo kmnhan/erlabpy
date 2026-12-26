@@ -79,21 +79,16 @@ Composer. The dialog shows the keys for your operating system.
 
 The left pane lists ImageTool windows, analysis tools, figures, and derived ImageTool
 windows. Top-level ImageTools show an index and optional data name. A row produced by
-another row appears below its source. Selecting a row fills the right pane with its
+another row usually appears below its source. Selecting a row fills the right pane with its
 details, recorded steps, and preview.
-
-The primary input history forms the main sequence of recorded steps. Other inputs
-appear below the operation that uses them. {guilabel}`Open Input` opens recorded input
-data. Reverting a main step restores its saved data when available and drops later
-steps. Editing an earlier step repeats the later operations. Input labels show the
-current ImageTool index, a source file name, {guilabel}`Saved`, or {guilabel}`Missing`.
 
 The toolbar and row context menu provide these actions:
 
 - {guilabel}`Show`, {guilabel}`Hide`, and {guilabel}`Remove` control the selected
   windows. Removing a row also removes its managed window.
-- {guilabel}`Rename` changes displayed row names. {guilabel}`Duplicate` copies selected
-  windows and their current state.
+- {guilabel}`Rename` changes displayed row names. {guilabel}`Duplicate` copies the selected
+  branch. A copied child follows its copied parent. Inputs outside that branch still
+  refer to the original windows.
 - {guilabel}`Arrange Selected Windows…` places selected windows in a grid.
 - {guilabel}`Reset Index` renumbers top-level ImageTools from zero.
 - {guilabel}`Link` and {guilabel}`Unlink` control shared cursors, slices, bins, and plot
@@ -104,7 +99,8 @@ The toolbar and row context menu provide these actions:
   this operation.
 - {guilabel}`Concatenate` calls {func}`xarray.concat` for selected ImageTool data and
   opens the result.
-- {guilabel}`Open in ftool…` opens a weighted fit from two selected ImageTool rows.
+- {guilabel}`Open in ftool…` opens a {ref}`weighted fit <how-to-gui-weighted-fit>`
+  from two selected ImageTool rows.
   The dialog assigns one row to {guilabel}`Data` and one to
   {guilabel}`Standard uncertainty`; use {guilabel}`Swap` to exchange them. The data
   row remains the parent, and the uncertainty row remains a named `ftool` dependency.
@@ -114,33 +110,26 @@ The toolbar and row context menu provide these actions:
 - {guilabel}`New Empty Figure` creates a Figure Composer window without data sources or
   recipe steps.
 - {guilabel}`Add to Figure…` creates or updates a Figure Composer figure.
-- {guilabel}`Reload Data` resolves current sources and repeats the recorded operations.
-  Inputs captured by {guilabel}`Replace Current` retain their recorded data.
-  The action reports missing files or inputs when replay is not possible. Stored Python
-  remains paused until you review an unverified workspace.
 - {guilabel}`Edit Note` and {guilabel}`Copy Note` manage the plain-text note stored with
   a workspace row.
 
 Tree badges describe live state:
 
-- A colored badge identifies linked ImageTools. Its tooltip reports whether color
-  linking is on or off. Click the badge to open {guilabel}`Link Settings`. The
-  {guilabel}`Link color settings` checkbox enables or disables color linking for the
-  whole group. Select {guilabel}`OK` to apply the choice to subsequent changes without
-  replacing current color settings, or {guilabel}`Cancel` to keep the previous choice.
-  {guilabel}`Unlink This Window` removes only that window from the group. A saved
-  workspace preserves each group's color linking setting.
-- The Dask icon identifies chunked arrays.
-- A variable-name badge identifies a watched notebook variable.
-- {guilabel}`Stale`, {guilabel}`Unavailable`, and {guilabel}`Auto` describe update state
-  for child results.
-- {guilabel}`Changed` and {guilabel}`Missing` describe results that depend on several
-  live ImageTools.
+| Mark beside a row | Meaning |
+| --- | --- |
+| Colored link | The group shares cursor positions, bin widths and plot proportions. Select the link to change the group settings. |
+| Dask icon | The array is split into chunks. A scan {ref}`offloaded to a workspace <how-to-gui-reduce-manager-memory>` needs that file. |
+| Variable name | A {ref}`notebook watch <working-with-notebooks>` connects the row to a Python variable. |
+| {guilabel}`Changed` or {guilabel}`Missing` | An input or calculation changed, or an input window closed. Select the badge to check the available updates. |
+| {guilabel}`Stale` | The displayed result still uses an earlier input or setting. |
+| {guilabel}`Unavailable` | The Manager cannot currently repeat the calculation. Check its inputs. |
+| {guilabel}`Auto` | The result follows compatible input changes automatically. |
 
-```{versionchanged} 3.28.0
-Manager's {guilabel}`Link` action leaves color linking off by default. The link badge
-opens settings for the group.
-```
+Select the colored badge to open {guilabel}`Link Settings`. Change
+{guilabel}`Link color settings` to synchronize subsequent adjustments.
+Each window keeps its current colors. {guilabel}`Unlink This Window`
+removes only that window from the group. A saved workspace preserves
+each group's color linking setting.
 
 Enable {menuselection}`View --> Preview on Hover` to show row previews while moving the
 pointer over the tree.
@@ -149,9 +138,28 @@ pointer over the tree.
 
 ### Parent and child rows
 
-An ImageTool or analysis tool opened from another managed row appears below the row that
-created it. The child stores the source selection or operation needed to reproduce its
-data. Compatible source changes can mark the child as stale or update it automatically.
+A child usually appears below its primary input. A calculation can use
+several windows even though it has one parent.
+
+The {guilabel}`Provenance` tab follows the primary input. Expand a step
+to see its other inputs. {guilabel}`Open Input` opens the recorded data
+when available.
+
+| In {guilabel}`Provenance` | Which data the Manager uses |
+| --- | --- |
+| {guilabel}`Inputs used` | The inputs that produced the displayed result. {guilabel}`Copy Full Code` uses this history. |
+| {guilabel}`Inputs for next update` | {guilabel}`Refresh` uses the current values of linked inputs and keeps fixed inputs at their recorded values. |
+| {guilabel}`Reload Data` | Reads the recorded files again and repeats the operations. A watched input uses the last array accepted from the notebook. |
+
+A closed window can still supply its recorded data. Reloading from disk
+requires enough information to identify the files, arrays, and steps.
+If an older workspace lacks that information, you can still inspect
+the saved result.
+
+{guilabel}`Edit Step…` repeats later steps with the new settings.
+{guilabel}`Revert to This Step…` discards those later steps.
+{guilabel}`Reorder Steps…` changes their order. To edit a calculation
+that belongs to a linked input window, select that window first.
 
 (imagetool-manager-result-placement)=
 
@@ -160,10 +168,42 @@ data. Compatible source changes can mark the child as stale or update it automat
 ImageTool transformation dialogs use {guilabel}`Result Placement`:
 
 - {guilabel}`Open Child Window` preserves the source and records a child result.
-- {guilabel}`Open Top-Level Window` preserves the source but creates an independent
-  top-level row.
+- {guilabel}`Open Top-Level Window` gives the result its own index. Its recorded
+  inputs still apply.
 - {guilabel}`Replace Current` replaces the data in the active ImageTool and retains
   the earlier data and recorded steps in its history.
+
+A filter preview leaves existing results unchanged. Accepting, replacing
+or resetting a filter affects results that use displayed values, such as
+{guilabel}`Select Data`. {guilabel}`Shift` and {guilabel}`Concatenate`
+use the source arrays.
+
+For {guilabel}`Concatenate`, the order in the dialog sets the input order
+for {func}`xarray.concat`. {guilabel}`Replace Source Tool` selects the
+destination without changing that order. {guilabel}`Remove Source Tools`
+closes the other sources after success and keeps any ancestors the
+replacement needs.
+
+### Batch operations
+
+{menuselection}`Edit --> Batch Operation…` applies one set of controls to
+the selected scans. The Manager checks all the scans before it accepts
+the results. If a check or calculation fails, all selected windows keep their
+previous data.
+
+| Operation | How the settings apply to each scan |
+| --- | --- |
+| {guilabel}`Crop Between Cursors` and {guilabel}`Crop to View` | Bounds come from the first selected window. On nonuniform axes they can be indices. For physical limits on a monotonic axis, use {guilabel}`Select Data` with `sel`. |
+| Interpolation | {guilabel}`Custom Grid` uses the same coordinates. {guilabel}`Interpolate Uniform Grid` can use the same point count over each scan's own range. |
+| {guilabel}`Coordinate Editor` | {guilabel}`Scale/Offset` applies a formula to each scan. Entered values are fixed and must fit every scan. |
+| {guilabel}`Convert to kspace` | Edited settings apply to all scans. Leave photon energy unchanged to use each scan's own `hv`. |
+| {guilabel}`Filters` | The selected filter replaces the active filter in each window. |
+| {guilabel}`Remove Mesh` | The Fourier peak indices must correspond to the same mesh peaks in all scans. |
+| {guilabel}`Aggregate` and {guilabel}`Leading Edge` | Choose dimensions common to all scans. Each result must retain at least one dimension. {guilabel}`Leading Edge` needs real, finite, distinct coordinate values on each scan. |
+
+To follow the grid of another ImageTool, use {guilabel}`Interpolate`
+on a single scan and select {guilabel}`From ImageTool`. To combine
+several scans along a dimension, use {guilabel}`Concatenate`.
 
 (imagetool-manager-workspace-properties)=
 
@@ -171,7 +211,8 @@ ImageTool transformation dialogs use {guilabel}`Result Placement`:
 
 Open {menuselection}`File --> Workspace Properties` to inspect the active workspace.
 The dialog shows its path, file type, size, modification time, stored-code status,
-unsaved-change status, and number of open top-level windows.
+unsaved-change status, and number of open top-level windows. For interrupted saves,
+see {ref}`imagetool-manager-workspace-recovery`.
 
 (imagetool-manager-code-trust)=
 
@@ -246,7 +287,7 @@ and saves its state in the workspace. See {ref}`guide-angle-calculator`.
 
 Open the periodic table from {menuselection}`Apps --> Periodic Table` or {kbd}`Ctrl+Shift+P`.
 
-Use it when you want quick reference for core-level energies photoionization cross
+Use it when you want quick reference for core-level energies and photoionization cross
 sections.
 
 For the standalone tool page, see {ref}`guide-ptable`.
@@ -257,45 +298,49 @@ For quick calculations and data exploration without leaving the manager, the emb
 IPython console is useful.
 
 Toggle the embedded IPython console with {kbd}`Ctrl+J` or via the {guilabel}`View` menu.
-The console exposes a `tools` list containing a provenance-aware handle for every
-ImageTool. These handles are not {class}`xarray.DataArray` objects, but they support
-many of the same operations and keep track of the manager history. For example:
+The console exposes a handle in `tools` for each top-level ImageTool. These handles
+support many of the same operations as {class}`xarray.DataArray` and keep track of
+the Manager history. Enter `tools` to list the windows.
 
-  ```python
-  # Access the underlying DataArray of the first window
-  tools[0].data
+Each handle reads the displayed data, including accepted filters. For
+two scans on the same grid, the following example opens their difference
+in an ImageTool.
 
-  # Inspect the child rows under the first window
-  tools[0].children
+```python
+difference = tools[0] - tools[1]
+difference.qshow(manager=True)
+```
 
-  # Create an ImageTool containing the difference of the first two windows
-  tools[0] - tools[1]
+The difference keeps the values used in the calculation even if a scan
+changes before you open it. {guilabel}`Refresh` uses the current inputs.
+For a Python helper, the Manager records the array operations that ran.
+A branch chosen by an `if` statement and numbers obtained with `.item()`
+stay fixed on refresh.
 
-  # Use complicated expressions
-  tools[0].qsel(alpha=slice(-1, 1)).qsel.average("eV")
-  era.transform.rotate(tools[0], 2.0, axes=("alpha", "eV"), reshape=False)
+| Intent | Console expression |
+| --- | --- |
+| Inspect the displayed array | `tools[0].data` |
+| Inspect the child rows under the first window | `tools[0].children` |
+| Select an angular range and average over energy | `tools[0].qsel(alpha=slice(-1, 1)).qsel.mean("eV")` |
+| Rotate a cut | `era.transform.rotate(tools[0], 2.0, axes=("alpha", "eV"), reshape=False)` |
+| Replace row 0 and retain the calculation | `tools[0].replace(difference)` |
+| Combine two scans in order | `xr.concat([tools[0], tools[1]], dim="scan")` |
+| Use a supported function imported with `from xarray import concat` | `tools.apply(concat, [tools[0], tools[1]], dim="scan")` |
+| Record an edit to one pixel | `tools[0][0, 0] = 0.0` |
 
-  # Use a child ImageTool in a similar calculation
-  tools[0].children[0] - tools[1]
+For a function that needs a writable {class}`xarray.DataArray`, use
+`snapshot()`. A snapshot has independent values, coordinates and
+attributes. Writing directly to `tools[0].data.values` is unsupported.
 
-  # xarray module calls also keep manager inputs when they receive tool handles
-  xr.concat([tools[0], tools[1]], dim="scan")
+```python
+edited = tools[0].snapshot()
+edited[-1] = 0
+tools[0].replace(edited)
+```
 
-
-  # Simple helper functions defined in the console can receive tool handles directly
-  def normalize(data):
-      return data / data.max()
-
-
-  normalize(tools[0])
-
-  # Keep the result in the console, then open it later
-  diff = tools[0] - tools[1]
-  diff.qshow(manager=True)
-
-  # Replace data in the first window
-  tools[0].data = tools[0].assign_coords(time=tools[1].time)
-  ```
+Passing a plain array to `replace` starts a new history. The Manager
+cannot reproduce edits made outside the recorded calculation. A Dask
+snapshot stays lazy until replacement reads its values.
 
 :::{tip}
 Drag one row from the {guilabel}`Data/Tools` tree into the console to insert its
@@ -362,9 +407,15 @@ show_in_manager([data_a, data_b], link=True, target=1)
 replace_data(3, new_data, target=1)
 ```
 
+{func}`replace_data <erlab.interactive.imagetool.manager.replace_data>`
+removes the link to the previous file. To read an updated file and keep
+the link, use {guilabel}`Reload Data`. When you send a NumPy array, the
+Manager captures its values and coordinates so an acquisition program
+can reuse its input buffer.
+
 Additional functions and objects such as {data}`managers <erlab.interactive.imagetool.manager.managers>`, {func}`replace_data <erlab.interactive.imagetool.manager.replace_data>`, {func}`watch <erlab.interactive.imagetool.manager.watch>`, and {func}`manager_selection_info <erlab.interactive.imagetool.manager.manager_selection_info>` give you finer control when building custom acquisition pipelines or editor integrations.
 
-These functions use ZeroMQ to communicate with the GUI. The manager uses a user-specific
+These functions use ZeroMQ to communicate with a Manager in another process. The manager uses a user-specific
 live registry for discovery. Normal routing is for Python processes in the same user
 session as the manager. See the API documentation for details.
 

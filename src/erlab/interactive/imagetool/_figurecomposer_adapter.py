@@ -10,6 +10,7 @@ import numpy as np
 from qtpy import QtWidgets
 
 import erlab
+from erlab._provenance._operations._selection import qsel_args_from_indexers
 from erlab.interactive._figurecomposer._exceptions import (
     PLOT_SLICES_SELECTION_ERROR_TITLE,
     FigureComposerPlotSlicesSelectionError,
@@ -418,7 +419,7 @@ class _PlotOperationBuilder:
                     )
                     binned_dims = (dim_name,) if binned[axis] else ()
                     cursor_qsel_kwargs.update(
-                        erlab.interactive.imagetool.slicer.qsel_args_from_indexers(
+                        qsel_args_from_indexers(
                             public_data, {dim_name: indexer}, binned_dims
                         )
                     )

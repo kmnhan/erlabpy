@@ -2,6 +2,9 @@
 
 __all__ = [
     "FastInterpolator",
+    "interp",
+    "interp_like",
+    "interp_uniform",
     "interpn",
     "leading_edge",
     "slice_along_path",
@@ -11,7 +14,8 @@ __all__ = [
 import itertools
 import threading
 import typing
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
+from numbers import Integral
 
 import numba
 import numpy as np
@@ -20,9 +24,169 @@ import scipy.interpolate
 import scipy.optimize
 import xarray as xr
 import xarray.core.missing
+from pandas.errors import InvalidIndexError
 
 import erlab
 from erlab.accessors.utils import either_dict_or_kwargs
+
+
+def _prepare_interpolation_source(
+    data: xr.DataArray, dimensions: Collection[Hashable]
+) -> xr.DataArray:
+    indexers: dict[Hashable, slice | np.ndarray] = {}
+    for dim in dimensions:
+        values = np.asarray(data[dim].values)
+        if values.ndim != 1:
+            raise ValueError("Input DataArray is not 1-D.")
+        if np.all(values[1:] > values[:-1]):
+            continue
+        if np.all(values[1:] < values[:-1]):
+            indexers[dim] = slice(None, None, -1)
+        else:
+            indexers[dim] = np.argsort(values, kind="stable")
+    return data.isel(indexers) if indexers else data
+
+
+def _target_dimensions(
+    data: xr.DataArray, target: xr.DataArray, dimensions: tuple[Hashable, ...] | None
+) -> tuple[Hashable, ...]:
+    if dimensions is not None:
+        return dimensions
+    return tuple(
+        dim
+        for dim in data.dims
+        if len(target.xindexes.get_all_coords(dim, errors="ignore")) == 1
+    )
+
+
+def _validate_interpolation_coordinate(
+    values: np.ndarray, dim: Hashable, label: str
+) -> None:
+    if values.ndim != 1:
+        raise ValueError(f"The {label} coordinate {dim!r} must be one-dimensional.")
+    if values.dtype.kind not in "iuf":
+        raise TypeError(f"The {label} coordinate {dim!r} must contain real numbers.")
+    if values.size == 0 or not np.all(np.isfinite(values)):
+        raise ValueError(f"The {label} coordinate {dim!r} must be nonempty and finite.")
+
+
+def _validate_interpolation_source(
+    data: xr.DataArray, dimensions: Collection[Hashable]
+) -> None:
+    if not dimensions:
+        raise ValueError("Select at least one coordinate for interpolation.")
+    for dim in dimensions:
+        if dim not in data.dims:
+            raise ValueError(f"The source dimension {dim!r} is not available.")
+        coord = data[dim]
+        if coord.dims != (dim,):
+            raise ValueError(f"The source coordinate {dim!r} must be one-dimensional.")
+        values = np.asarray(coord.values)
+        _validate_interpolation_coordinate(values, dim, "source")
+        if not coord.to_index().is_unique:
+            raise InvalidIndexError(
+                f"The source coordinate {dim!r} values must be unique."
+            )
+
+
+def _validate_interp_like(
+    data: xr.DataArray, target: xr.DataArray, dimensions: tuple[Hashable, ...]
+) -> None:
+    if not dimensions:
+        raise ValueError("The target has no matching dimension coordinates.")
+    try:
+        _validate_interpolation_source(data, dimensions)
+    except InvalidIndexError as exc:
+        # interp_like reports invalid inputs as ValueError to the target chooser.
+        raise ValueError(str(exc)) from exc
+    for dim in dimensions:
+        if dim not in target.dims or dim not in target.coords:
+            raise ValueError(
+                f"The target dimension coordinate {dim!r} is not available."
+            )
+        coord = target.coords[dim]
+        if coord.dims != (dim,):
+            raise ValueError(f"The target coordinate {dim!r} must be one-dimensional.")
+        _validate_interpolation_coordinate(np.asarray(coord.values), dim, "target")
+
+
+def interp(
+    data: xr.DataArray,
+    coords: Mapping[Hashable, npt.ArrayLike],
+    *,
+    method: typing.Literal["linear", "nearest"] = "linear",
+) -> xr.DataArray:
+    """Interpolate an array at fixed coordinates along one or more dimensions.
+
+    Supply a mapping from each dimension to a sequence of target values.
+    Source coordinates must be real, finite and unique. The target values
+    retain their order. Points outside the source range give missing values.
+    Labeled indexers that share a dimension select pairs of points, as in
+    :meth:`xarray.DataArray.interp`.
+
+    A descending source uses a reversed view. Only unordered coordinates
+    require a permutation of the samples.
+    """
+    _validate_interpolation_source(data, coords)
+    indexers = {}
+    for dim, values in coords.items():
+        array = np.asarray(values)
+        _validate_interpolation_coordinate(array, dim, "target")
+        indexers[dim] = values if isinstance(values, xr.DataArray) else array
+    return _prepare_interpolation_source(data, coords).interp(
+        indexers, method=method, assume_sorted=True
+    )
+
+
+def interp_uniform(
+    data: xr.DataArray,
+    sizes: Mapping[Hashable, int],
+    *,
+    method: typing.Literal["linear", "nearest"] = "linear",
+) -> xr.DataArray:
+    """Interpolate each selected dimension at equally spaced coordinates.
+
+    Supply the number of points for each dimension in ``sizes``. Each grid
+    runs from the first coordinate to the last in the original array.
+    A descending axis stays descending. A count of one selects the first
+    coordinate. Source coordinates must be real, finite and unique.
+
+    Use :func:`interp` to apply the same fixed coordinates to several scans.
+    """
+    _validate_interpolation_source(data, sizes)
+    coords: dict[Hashable, np.ndarray] = {}
+    for dim, size in sizes.items():
+        if isinstance(size, bool) or not isinstance(size, Integral) or size < 1:
+            raise ValueError(f"The point count for {dim!r} must be a positive integer.")
+        values = data[dim].values
+        coords[dim] = np.linspace(float(values[0]), float(values[-1]), size)
+    return _prepare_interpolation_source(data, sizes).interp(
+        coords, method=method, assume_sorted=True
+    )
+
+
+def interp_like(
+    data: xr.DataArray,
+    target: xr.DataArray,
+    *,
+    dimensions: tuple[Hashable, ...] | None = None,
+    method: typing.Literal["linear", "nearest"] = "linear",
+) -> xr.DataArray:
+    """Interpolate along the real dimension coordinates of another array.
+
+    With no dimension selection, use all matching coordinates as in
+    :meth:`xarray.DataArray.interp_like`. With a selection, use the target's
+    labeled coordinate arrays as indexers. A sorted source keeps its data order.
+    Descending and unordered source coordinates are sorted before interpolation.
+    """
+    dims = _target_dimensions(data, target, dimensions)
+    _validate_interp_like(data, target, dims)
+    source = _prepare_interpolation_source(data, dims)
+    if dimensions is None:
+        return source.interp_like(target, method=method, assume_sorted=True)
+    return source.interp(
+        {dim: target.coords[dim] for dim in dims}, method=method, assume_sorted=True
+    )
 
 
 class FastInterpolator(scipy.interpolate.RegularGridInterpolator):
@@ -372,6 +536,14 @@ def _check_even(arr) -> bool:
     return np.allclose(dif, dif[0])
 
 
+def _path_segment_counts(points: npt.NDArray, step_size: float) -> list[int]:
+    """Count the samples on each segment, excluding the final endpoint."""
+    return [
+        round(np.linalg.norm(p2 - p1) / step_size) - 1
+        for p1, p2 in itertools.pairwise(points)
+    ]
+
+
 def slice_along_path(
     darr: xr.DataArray,
     vertices: Mapping[Hashable, Sequence[float]],
@@ -474,11 +646,7 @@ def slice_along_path(
 
     points: npt.NDArray[np.floating] = np.array(list(vertex_arrays.values())).T
 
-    # Calculate number of points for each segment
-    num_points = [
-        round(np.linalg.norm(p2 - p1) / step_size) - 1
-        for p1, p2 in itertools.pairwise(points)
-    ]
+    num_points = _path_segment_counts(points, step_size)
     # Generate points for each segment
     segments = [
         np.linspace(points[i], points[i + 1], num, axis=-1, endpoint=False)
@@ -697,11 +865,10 @@ def leading_edge(
     if on_failure not in {"nan", "raise"}:
         raise ValueError("on_failure must be 'nan' or 'raise'")
 
-    return xr.apply_ufunc(
+    return erlab.utils.array._apply_parallel_ufunc(
         _minimize_func,
         darr,
         input_core_dims=[[dim]],
-        dask="parallelized",
         output_dtypes=[float],
         vectorize=True,
         kwargs={

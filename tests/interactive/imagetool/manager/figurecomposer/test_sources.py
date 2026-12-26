@@ -20,6 +20,20 @@ import erlab.interactive._figurecomposer._ui._figure_window as figure_window_ui
 import erlab.interactive._stylesheets
 import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.plotting as eplt
+from erlab._provenance._model import (
+    ScriptInput,
+    ToolProvenanceSpec,
+    parse_tool_provenance_spec,
+    public_data,
+    script_input_dependency_refs,
+)
+from erlab._provenance._operations import (
+    IselOperation,
+    QSelAggregationOperation,
+    QSelOperation,
+)
+from erlab._provenance._replay import ResolvedReplayInput, compile_replay_graph
+from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import (
     FigureAxesSelectionState,
@@ -46,6 +60,7 @@ from erlab.interactive._figurecomposer._operations._plot_slices import (
 from erlab.interactive._figurecomposer._operations._plot_slices import (
     _model as plot_slices_model,
 )
+from erlab.interactive._figurecomposer._sources import ArraySourcePayload
 from erlab.interactive._figurecomposer._ui import (
     _source_inspector as figurecomposer_source_inspector,
 )
@@ -56,25 +71,7 @@ from erlab.interactive._figurecomposer._ui import (
     _toolbar_dialogs as figurecomposer_toolbar_dialogs,
 )
 from erlab.interactive.imagetool._provenance._execution import execute_replay_graph
-from erlab.interactive.imagetool._provenance._graph import (
-    ResolvedReplayInput,
-    compile_replay_graph,
-)
-from erlab.interactive.imagetool._provenance._model import (
-    ScriptInput,
-    ToolProvenanceSpec,
-    parse_tool_provenance_spec,
-    public_data,
-    script_input_dependency_refs,
-)
-from erlab.interactive.imagetool._provenance._operations import (
-    IselOperation,
-    QSelAggregationOperation,
-    QSelOperation,
-)
-from tests.interactive.imagetool.manager.helpers import _exec_generated_code
-
-from ._common import (
+from tests.interactive.imagetool.manager.figurecomposer._common import (
     _activate_combo_index,
     _clear_clipboard,
     _custom_order_step,
@@ -87,6 +84,7 @@ from ._common import (
     _restored_figure_composer_from_netcdf,
     _select_operation_rows,
 )
+from tests.interactive.imagetool.manager.helpers import _exec_generated_code
 
 
 def test_embedded_workspace_sources_filters_captured_array_inputs():
@@ -247,7 +245,6 @@ def test_source_bundle_rejects_corrupt_manifest(manifest, error, message):
 
 def test_source_bundle_missing_array_recovery_preserves_complete_sources():
     from erlab.interactive._figurecomposer._source_storage import decode_source_bundle
-    from erlab.interactive._figurecomposer._sources import ArraySourcePayload
 
     data = xr.DataArray(np.arange(3.0), dims="x", name="measurement")
     manifest = {
@@ -273,7 +270,6 @@ def test_source_bundle_native_slot_collision_and_unknown_type_roundtrip():
         encode_source_bundle,
     )
     from erlab.interactive._figurecomposer._sources import (
-        ArraySourcePayload,
         EncodedSourcePayload,
         OpaqueSourcePayload,
     )
@@ -325,7 +321,6 @@ def test_source_registry_rejects_ambiguous_registrations_and_unknown_payload(
 def test_document_source_refresh_recovers_valid_inputs_without_losing_payloads():
     from erlab.interactive._figurecomposer._model._document import FigureDocument
     from erlab.interactive._figurecomposer._sources import (
-        ArraySourcePayload,
         EncodedSourcePayload,
         OpaqueSourcePayload,
     )
@@ -346,9 +341,7 @@ def test_document_source_refresh_recovers_valid_inputs_without_losing_payloads()
     )
     initial_recipe = document.recipe
     initial_revision = document.source_revision
-    rejected = document.update_source_payloads({"array": future, "unknown": array})
-    assert not rejected
-    assert tuple(name for name, _ in rejected.skipped) == ("array", "unknown")
+    assert not document.replace_source("unknown", states[0], data)
     assert not document.add_sources((states[1],), {"future": data})
     assert not document.replace_source("array", states[1], data)
     assert document.recipe is initial_recipe
@@ -356,11 +349,10 @@ def test_document_source_refresh_recovers_valid_inputs_without_losing_payloads()
     assert changes == []
     assert document.source_payloads == {"array": array, "future": future}
 
-    refreshed = ArraySourcePayload(data + 10)
-    accepted = document.update_source_payloads({"array": refreshed, "future": array})
+    refreshed = data + 10
+    accepted = document.replace_source("array", states[0], refreshed)
     assert accepted.updated == ("array",)
-    assert tuple(name for name, _ in accepted.skipped) == ("future",)
-    assert document.source_payloads["array"] is refreshed
+    xr.testing.assert_identical(document.source_data["array"], refreshed)
     assert document.source_payloads["future"] is future
     assert changes == [(False, True)]
 
@@ -2474,23 +2466,6 @@ def test_figure_composer_plot_slices_legacy_selections_preserve_source_order(
             assert source.qsel == {"cut": expected_value}
 
 
-def test_figure_composer_source_display_helpers_use_alias_only() -> None:
-    source = FigureSourceState(name="data_0", label="ImageTool 0: sample_map")
-    assert figurecomposer_sources._source_display_label(source, "data_0") == "data_0"
-    assert (
-        figurecomposer_sources._source_display_tooltip(source, "data_0")
-        == "Alias: data_0"
-    )
-    assert (
-        figurecomposer_sources._source_display_label(
-            FigureSourceState(name="data_0", label="ImageTool"),
-            "data_0",
-            disambiguate=True,
-        )
-        == "data_0"
-    )
-
-
 def test_figure_composer_replace_source_preserves_alias_and_generated_code(
     qtbot, monkeypatch
 ) -> None:
@@ -2677,7 +2652,7 @@ def test_figure_composer_source_refresh_applies_saved_selection(
     assert not tool.source_panel.source_status_label.isHidden()
 
     refreshed = original + 20.0
-    tool.refresh_from_sources({"data": refreshed})
+    assert tool.replace_source_payload("data", source, ArraySourcePayload(refreshed))
     xr.testing.assert_identical(tool.source_data()["data"], refreshed.qsel(eV=0.0))
     assert tool.source_panel.source_status_label.isHidden()
 
@@ -2742,7 +2717,11 @@ def test_figure_composer_source_refresh_recomputes_transitive_selected_sources(
             {"base": replacement},
         )
     else:
-        tool.refresh_from_sources({"base": replacement})
+        assert tool.replace_source_payload(
+            "base",
+            tool._document.source_by_name()["base"],
+            ArraySourcePayload(replacement),
+        )
 
     expected_u = replacement.qsel(u=1.0)
     expected_v = expected_u.qsel(v=2.0)
@@ -2875,7 +2854,11 @@ def test_figure_composer_source_refresh_is_atomic_when_dependent_selection_fails
             {"base": incompatible},
         )
     else:
-        tool.refresh_from_sources({"base": incompatible})
+        assert not tool.replace_source_payload(
+            "base",
+            tool._document.source_by_name()["base"],
+            ArraySourcePayload(incompatible),
+        )
 
     assert tool.tool_status == original_status
     assert set(tool.source_data()) == set(original_data)
@@ -3088,7 +3071,9 @@ def test_figure_composer_replace_different_source_preserves_compatible_selection
     )
 
 
-def test_figure_composer_refresh_from_sources_covers_edge_paths(qtbot) -> None:
+def test_figure_composer_refresh_keeps_incompatible_source_and_updates_other(
+    qtbot,
+) -> None:
     first = xr.DataArray(
         np.arange(6.0).reshape(2, 3),
         dims=("eV", "alpha"),
@@ -3116,25 +3101,24 @@ def test_figure_composer_refresh_from_sources_covers_edge_paths(qtbot) -> None:
     )
     qtbot.addWidget(tool)
 
-    tool.refresh_from_sources({})
-    assert tool.source_panel.source_status_label.isHidden()
-
+    first_source, second_source = tool.source_states()
     incompatible = second + 10.0
-    tool.refresh_from_sources({"first": incompatible})
+    assert not tool.replace_source_payload(
+        "first", first_source, ArraySourcePayload(incompatible)
+    )
+    xr.testing.assert_identical(tool.source_data()["first"], first)
     assert not tool.source_panel.source_status_label.isHidden()
 
     refreshed_second = second + 20.0
     tool._document.replace_source_payloads(
         tool._document.source_data, {"second": second}
     )
-    tool.refresh_from_sources({"second": refreshed_second})
+    assert tool.replace_source_payload(
+        "second", second_source, ArraySourcePayload(refreshed_second)
+    )
     xr.testing.assert_identical(tool.source_data()["second"], refreshed_second)
     assert "second" not in tool._document.source_selection_base_data
     assert tool.source_panel.source_status_label.isHidden()
-
-    extra = xr.DataArray(np.arange(2.0), dims=("x",), name="extra")
-    tool.refresh_from_sources({"extra": extra})
-    xr.testing.assert_identical(tool.source_data()["extra"], extra)
 
 
 def test_figure_composer_batch_source_selection_skips_incompatible_sources(
@@ -3429,13 +3413,9 @@ def test_figure_composer_source_helpers_cover_selection_contract() -> None:
     )
     reserved = set()
     assert figurecomposer_sources._source_unique_name("gs0", reserved) == "gs0_source"
-    assert figurecomposer_sources._source_display_tooltip(None, "data_0") == (
-        "Alias: data_0"
-    )
     assert (
         "Original name: bad name"
         in figurecomposer_source_inspector.source_metadata_tooltip(
-            FigureSourceState(name="bad_name"),
             "bad_name",
             invalid_name,
         )
@@ -3729,7 +3709,7 @@ def test_figure_composer_source_inspector_is_sources_tab_compact(
     assert not tool.source_panel.source_inspector.details_label.isVisibleTo(
         tool.source_panel.source_inspector
     )
-    assert tool.source_panel.source_inspector.details_html() == ""
+    assert tool.source_panel.source_inspector.details_label.text() == ""
     assert format_calls == []
     assert (
         tool.source_panel.source_detail_content.property(
@@ -3775,7 +3755,8 @@ def test_figure_composer_source_inspector_is_sources_tab_compact(
         is True
     )
     assert (
-        tool.source_panel.source_inspector.details_html() == "<p>formatted details</p>"
+        tool.source_panel.source_inspector.details_label.text()
+        == "<p>formatted details</p>"
     )
     assert format_calls == [(("eV", "kx"), {"show_size": True, "show_summary": False})]
     tool.source_panel.source_inspector.details_button.setChecked(False)
@@ -3815,7 +3796,7 @@ def test_figure_composer_source_inspector_details_show_coord_values(qtbot) -> No
     tool.editor_tabs.setCurrentWidget(tool.source_panel)
     tool.show()
     tool.source_panel.source_inspector.details_button.setChecked(True)
-    html = tool.source_panel.source_inspector.details_html()
+    html = tool.source_panel.source_inspector.details_label.text()
 
     assert "0 : 1 : 2" in html
     assert ">20</td>" in html
@@ -3866,7 +3847,8 @@ def test_figure_composer_source_inspector_details_fallback_is_metadata_only(
     tool.show()
     tool.source_panel.source_inspector.details_button.setChecked(True)
     assert (
-        tool.source_panel.source_inspector.details_html() == "<p>fallback details</p>"
+        tool.source_panel.source_inspector.details_label.text()
+        == "<p>fallback details</p>"
     )
     assert format_calls[-1] == {
         "show_size": True,
@@ -4027,8 +4009,10 @@ def test_figure_composer_source_inspector_uses_public_nonuniform_dims(qtbot) -> 
     tool.editor_tabs.setCurrentWidget(tool.source_panel)
     tool.show()
     tool.source_panel.source_inspector.details_button.setChecked(True)
-    assert "sample_temp_idx" not in tool.source_panel.source_inspector.details_html()
-    assert "sample_temp" in tool.source_panel.source_inspector.details_html()
+    assert (
+        "sample_temp_idx" not in tool.source_panel.source_inspector.details_label.text()
+    )
+    assert "sample_temp" in tool.source_panel.source_inspector.details_label.text()
 
 
 def test_figure_composer_source_inspector_tracks_source_tab_selection(qtbot) -> None:
@@ -4119,17 +4103,8 @@ def test_figure_composer_source_inspector_helper_edges(qtbot) -> None:
         attrs={"note": "kept"},
         name="source",
     )
-    source = FigureSourceState(name="data", label="display")
-
-    missing_metadata = figurecomposer_source_inspector.source_metadata_tooltip(
-        source, "data", None
-    )
-    assert missing_metadata.startswith("data")
-    assert "unavailable" in missing_metadata
-
-    metadata = figurecomposer_source_inspector.source_metadata_tooltip(
-        source, "data", data
-    )
+    metadata = figurecomposer_source_inspector.source_metadata_tooltip("data", data)
+    assert metadata.startswith("data")
     assert "Dims: x: 2" in metadata
     assert "Shape: 2" in metadata
     assert "Dtype: float64" in metadata
@@ -4182,7 +4157,7 @@ def test_figure_composer_source_inspector_helper_edges(qtbot) -> None:
     assert not inspector.details_button.isEnabled()
 
     inspector._ensure_details_html()
-    assert inspector.details_html() == ""
+    assert inspector.details_label.text() == ""
 
 
 def test_figure_composer_source_inspector_target_fallbacks(qtbot) -> None:
@@ -4336,7 +4311,7 @@ def test_figure_composer_provenance_includes_sources_and_build_step(
     assert spec is not None
     assert spec.active_name == "fig"
     assert tuple(script_input.name for script_input in spec.script_inputs) == ("map",)
-    entries = spec.display_entries()
+    entries = [row.entry for row in spec.display_rows()]
     assert len(entries) == 3
     assert entries[1].code is None
     assert not entries[1].copyable
@@ -5868,20 +5843,6 @@ def test_figure_composer_selected_source_codegen_fallback_uses_base_input(
     assert skipped_names == frozenset()
     assert source_name_map == {}
 
-    cleanup_tool = FigureComposerTool.from_sources(
-        {"base": base_data, "selected": selected_data},
-        sources=(base_source, selected_source),
-        operations=(),
-        primary_source="base",
-    )
-    qtbot.addWidget(cleanup_tool)
-    cleanup_tool._document.replace_source_payloads(
-        cleanup_tool._document.source_data, {"selected": base_data}
-    )
-    cleanup_tool.set_missing_sources({"selected"})
-    assert "selected" not in cleanup_tool.source_data()
-    assert "selected" not in cleanup_tool._document.source_selection_base_data
-
 
 def test_figure_composer_source_selection_control_guard_paths(qtbot) -> None:
     plain = xr.DataArray(np.arange(2.0), dims=("x",), name="plain")
@@ -6081,7 +6042,6 @@ def _captured_fit_source():
 
 
 def test_figure_composer_fit_snapshot_is_detached_and_safe(monkeypatch) -> None:
-    import erlab.interactive.utils
     from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
 
     result, snapshot = _captured_fit_source()
@@ -6103,9 +6063,7 @@ def test_figure_composer_fit_snapshot_is_detached_and_safe(monkeypatch) -> None:
     def blocked_decode(*args, **kwargs):
         raise AssertionError("Native arrays must not decode a model")
 
-    monkeypatch.setattr(
-        erlab.interactive.utils, "_deserialize_fit_dataset_blob", blocked_decode
-    )
+    monkeypatch.setattr(fit_serialization, "deserialize_dataset", blocked_decode)
     xr.testing.assert_identical(restored.native_dataset.modelfit_best_fit, expected)
     xr.testing.assert_identical(
         restored.native_dataset.modelfit_weights,
@@ -6230,7 +6188,9 @@ def test_figure_composer_fit_clipboard_payload_and_refresh(qtbot) -> None:
     assert parsed[2] == {"fit": snapshot}
     tool = FigureComposerTool.empty()
     qtbot.addWidget(tool)
-    assert tool.add_fit_sources((source,), {"fit": snapshot}).added == (("fit", "fit"),)
+    assert tool.add_source_payloads((source,), {"fit": snapshot}).added == (
+        ("fit", "fit"),
+    )
     assert tool.tool_status.primary_source == "fit"
     assert tool.source_data() == {}
     assert tool.replace_source_payload(
@@ -6238,7 +6198,7 @@ def test_figure_composer_fit_clipboard_payload_and_refresh(qtbot) -> None:
     )
     assert tool.tool_status.sources[0].label == "updated"
     assert not tool.replace_source_payload("absent", source, snapshot)
-    updated = tool.add_fit_sources((source,), {"fit": snapshot})
+    updated = tool.add_source_payloads((source,), {"fit": snapshot})
     assert updated.updated == (("fit", "fit"),)
     assert tool.source_payloads() == {"fit": snapshot}
     assert not tool.replace_source(
@@ -6292,16 +6252,6 @@ def test_figure_composer_mixed_fit_array_source_roundtrip(
             restored._document.source_selection_base_data["line"], base
         )
 
-    legacy_saved = saved.drop_vars(_persistence_constants.SAVED_TOOL_DATA_NAME)
-    legacy_saved[_persistence_constants.SAVED_TOOL_DATA_NAME] = data
-    legacy_restored = erlab.interactive.utils.ToolWindow.from_dataset(legacy_saved)
-    qtbot.addWidget(legacy_restored)
-    assert isinstance(legacy_restored, FigureComposerTool)
-    assert legacy_restored.source_payloads()["fit"] == snapshot
-    assert set(legacy_restored.source_payloads()) == {"fit", "line"}
-    assert set(legacy_restored.source_data()) == {"line"}
-    xr.testing.assert_identical(legacy_restored.source_data()["line"], data)
-
 
 def test_figure_composer_rejects_invalid_fit_clipboard_payload(
     qtbot, monkeypatch
@@ -6338,9 +6288,14 @@ def test_manager_fit_source_workspace_roundtrip(
     import erlab.interactive.imagetool.manager._workspace._trust as workspace_trust
     from erlab.interactive._code_trust import document_trust_has_trusted_lineage
     from erlab.interactive._code_trust._application import reset_saved_code_trust
-
-    from ._common import _materialized_figure_tool
-    from .test_fit_plot import _assert_equal_artists, _render
+    from tests.interactive.imagetool.manager.figurecomposer._common import (
+        _fit_current_curve,
+        _materialized_figure_tool,
+    )
+    from tests.interactive.imagetool.manager.figurecomposer.test_fit_plot import (
+        _assert_equal_artists,
+        _render,
+    )
 
     x = np.linspace(-1.0, 1.0, 41)
     spectra = xr.DataArray(
@@ -6359,19 +6314,8 @@ def test_manager_fit_source_workspace_roundtrip(
         )
         fit_tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
         fit_uid = manager.add_childtool(fit_tool, script_inputs={"data": 0}, show=False)
-        job = fit_tool._fit_job()
-        fitted = (
-            fit_tool._fit_data()
-            .xlm.modelfit(
-                "energy",
-                model=fit_tool._model,
-                params=fit_tool._params,
-                method=fit_tool.method_combo.currentText(),
-                scale_covar=fit_tool.scale_covar_check.isChecked(),
-            )
-            .load()
-        )
-        fit_tool._set_fit_ds(fit_tool._fit_result_for_job(fitted, job), 0.0)
+        fit_tool.nfev_spin.setValue(0)
+        fitted = _fit_current_curve(qtbot, fit_tool)
         fit_tool._add_fit_to_figure()
         [figure_uid] = manager._figure_uids()
         composer = manager._child_node(figure_uid).tool_window
@@ -6381,7 +6325,7 @@ def test_manager_fit_source_workspace_roundtrip(
         assert composer._document.rename_source(original_alias, fit_alias)
         composer._apply_recipe_to_controls()
         composer._write_state()
-        assert manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert manager._figure_workflows._add_figure_sources_from_targets(
             figure_uid, (0,)
         )
         [array_source] = [

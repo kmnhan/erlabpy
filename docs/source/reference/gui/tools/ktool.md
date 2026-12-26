@@ -36,12 +36,17 @@ There are four ways to start `ktool`.
 
 4. From IPython using the `%ktool` magic described in {ref}`interactive-misc-magics`.
 
+If the analyzer configuration or a required coordinate is missing,
+ktool opens {guilabel}`Edit Input Coordinates`. Use the values recorded
+for the measurement. See {doc}`../../../explanation/momentum-conversion`
+for the angle conventions.
+
 The GUI has three tabs: {guilabel}`Parameters`, {guilabel}`Visualization`, and
 {guilabel}`Overlays`.
 
 ```{image} ../../../images/ktool_1_light.png
 :align: center
-:alt: KspaceTool 1
+:alt: Emission angles and momentum conversion parameters beside the preview
 :class: only-light
 ```
 
@@ -49,7 +54,7 @@ The GUI has three tabs: {guilabel}`Parameters`, {guilabel}`Visualization`, and
 
 ```{image} ../../../images/ktool_1_dark.png
 :align: center
-:alt: KspaceTool 1
+:alt: Emission angles and momentum conversion parameters beside the preview
 :class: only-dark
 ```
 
@@ -60,20 +65,40 @@ parameters. The image is updated in real time as you change the parameters. For
 angle-energy cuts, the preview keeps the full energy axis and displays the converted
 `k`/`eV` cut.
 
+On the {guilabel}`Parameters` tab, {guilabel}`Normal Emission` gives
+the measured angles at which electrons leave the sample perpendicular
+to its surface. These angles set the origin of in-plane momentum.
+
+Use the experimental alignment to check normal emission. The intensity
+maximum can lie elsewhere because photoemission intensity also depends
+on the transition matrix elements.
+
+{guilabel}`Bounds` and {guilabel}`Resolution` set the range and spacing
+of the output grid. Finer spacing increases the size of the array without
+improving the experimental momentum resolution.
+
 Clicking {guilabel}`Copy to clipboard` will copy the code for conversion to the
 clipboard, including any selected configuration change and momentum-conversion
 settings.
 
 Enable {guilabel}`Jacobian correction` to convert intensity per recorded angle to
-intensity per momentum interval or area. See {ref}`explanation-kspace-jacobian`.
+intensity per momentum interval or area. For a photon
+energy scan, the correction applies at each photon energy. It does
+not include a factor for the conversion from $h\nu$ to $k_z$.
+See {ref}`explanation-kspace-jacobian`.
 
 {guilabel}`Open in ImageTool` performs a full conversion. When `ktool` was opened from
 an ImageTool in the manager, the converted data opens as a child row under `ktool`;
 outside the manager, it opens as a normal standalone ImageTool window.
 
+In the Manager, changing the geometry or grid can make an existing
+result stale. {guilabel}`Refresh` converts the scan with the new settings.
+Enable {guilabel}`Auto` to update it automatically. Changing an overlay
+or the preview energy leaves the result current.
+
 ```{image} ../../../images/ktool_2_light.png
 :align: center
-:alt: KspaceTool 2
+:alt: Momentum map and Brillouin zone overlay in the Visualization tab
 :class: only-light
 ```
 
@@ -81,7 +106,7 @@ outside the manager, it opens as a normal standalone ImageTool window.
 
 ```{image} ../../../images/ktool_2_dark.png
 :align: center
-:alt: KspaceTool 2
+:alt: Momentum map and Brillouin zone overlay in the Visualization tab
 :class: only-dark
 ```
 
@@ -134,9 +159,14 @@ enable {guilabel}`Lock image` to prevent accidental dragging.
 You can pass some parameters to customize the GUI. For example, you can set the Brillouin zone size/orientation and the colormap like this:
 
 ```python
+import numpy as np
+
 data.kspace.interactive(
     avec=np.array([[-3.485, 6.03], [6.97, 0.0]]), rotate_bz=30.0, cmap="viridis"
 )
 ```
+
+The rows of `avec` are the real-space lattice vectors in Å. The rotation angle
+`rotate_bz` is in degrees.
 
 For all available parameters, see the documentation for {func}`erlab.interactive.ktool`.

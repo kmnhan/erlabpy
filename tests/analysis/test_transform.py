@@ -11,7 +11,13 @@ import xarray.testing
 import erlab.analysis.transform
 from erlab.analysis.transform import (
     _validate_shift_inputs,
+    affine_coord,
+    assign_coord,
+    divide_by_coord,
+    drop_scalar_coords,
+    replace_coord,
     rotate,
+    select_coord,
     shift,
     symmetrize,
     symmetrize_nfold,
@@ -53,6 +59,83 @@ def _symmetrize_nfold_reference(
             ],
             dim="rotation",
         ).mean("rotation", skipna=True)
+
+
+def test_coordinate_edits_keep_lazy_spectra_and_associated_coordinates() -> None:
+    data = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("scan", "pixel"),
+        coords={"angle": ("scan", [1.0, 2.0, 3.0], {"units": "deg"})},
+    ).chunk({"scan": 1})
+    tasks = []
+    with dask.callbacks.Callback(pretask=lambda key, *_: tasks.append(key)):
+        calibrated = affine_coord(data, "angle", scale=2.0, offset=0.5)
+        result = replace_coord(calibrated, "pixel", [0.0, 0.1, 0.3, 0.6])
+        result = assign_coord(result, "label", ["a", "b", "c"], dim="scan")
+        result = assign_coord(result, "hv", 21.25, add_only=True)
+        result = drop_scalar_coords(result, "hv")
+    assert not tasks
+    assert result.chunks == data.chunks
+    assert result.angle.chunks == data.angle.chunks
+    assert tuple(result.coords) == ("angle", "pixel", "label")
+    expected = data.compute().assign_coords(
+        angle=("scan", [2.5, 4.5, 6.5], {"units": "deg"}),
+        pixel=[0.0, 0.1, 0.3, 0.6],
+        label=("scan", ["a", "b", "c"]),
+    )
+    xr.testing.assert_identical(result.compute(), expected)
+    assert tuple(data.coords) == ("angle",)
+
+
+def test_assign_coord_requires_one_value_per_point() -> None:
+    data = xr.DataArray(np.ones(3), dims="scan")
+    with pytest.raises(ValueError, match="dimension"):
+        assign_coord(data, "temperature", [1, 2, 3])
+    with pytest.raises(ValueError, match="one-dimensional"):
+        assign_coord(data, "temperature", [[1, 2, 3]], dim="scan")
+    with pytest.raises(ValueError, match="already exists"):
+        assign_coord(data, "scan", [1, 2, 3], dim="scan", add_only=True)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int16])
+def test_select_coord_preserves_labels_and_uses_plot_precision(dtype) -> None:
+    scan = xr.DataArray(
+        np.ones(4),
+        dims="x",
+        coords={"temp": ("x", np.arange(4, dtype=dtype), {"units": "K"})},
+    ).chunk(x=2)
+    with dask.callbacks.Callback(pretask=lambda *_: pytest.fail("Loaded an array")):
+        raw = select_coord(scan, "temp")
+        profile = select_coord(scan, "temp", plot_dims=("x",))
+    assert raw.dtype == dtype
+    assert profile.dtype == (np.float32 if dtype is np.float32 else np.float64)
+    assert profile.chunks == raw.chunks
+    xr.testing.assert_identical(profile, scan.temp.astype(profile.dtype))
+    with pytest.raises(ValueError, match="temp"):
+        select_coord(scan, "temp", plot_dims=("x", "x"))
+
+
+def test_divide_by_coord_keeps_lazy_spectra_and_broadcasts_by_name() -> None:
+    spectra = xr.DataArray(
+        [[2.0, 4.0, 6.0], [4.0, 12.0, 20.0]],
+        dims=("scan", "energy"),
+        coords={"current": ("scan", [2.0, 4.0])},
+        name="intensity",
+    ).chunk({"scan": 1, "energy": 2})
+    result = divide_by_coord(spectra, "current")
+    assert result.chunks == spectra.chunks
+    expected = spectra.compute().copy(data=np.array([[1.0, 2.0, 3.0], [1.0, 3.0, 5.0]]))
+    xr.testing.assert_identical(result.compute(), expected)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [(0.0, "zero"), (1j, "real numbers"), (np.timedelta64(1, "s"), "real numbers")],
+)
+def test_divide_by_coord_rejects_invalid_divisors(value, message) -> None:
+    data = xr.DataArray([1.0, 2.0], dims="x", coords={"current": value})
+    with pytest.raises(ValueError, match=message):
+        divide_by_coord(data, "current")
 
 
 @pytest.mark.parametrize("use_dask", [False, True], ids=["no_dask", "dask"])
@@ -379,7 +462,7 @@ def test_rotate_linear_numba_dask_matches_eager(monkeypatch) -> None:
     with dask.callbacks.Callback(
         pretask=lambda key, *args: construction_tasks.append(key)
     ):
-        actual = rotate(darr.chunk({"eV": 1, "y": -1, "x": -1}), **kwargs)
+        actual = rotate(darr.chunk({"eV": 1, "y": 3, "x": 4}), **kwargs)
 
     assert construction_tasks == []
     assert actual.chunks is not None
@@ -443,7 +526,7 @@ def test_rotate_reshape_dask_is_lazy_and_geometry_based() -> None:
             "x": np.arange(-2.0, 3.0),
         },
     )
-    lazy = darr.chunk({"eV": 1, "y": -1, "x": -1})
+    lazy = darr.chunk({"eV": 1, "y": 2, "x": 3})
     construction_tasks = []
 
     with dask.callbacks.Callback(
@@ -489,7 +572,7 @@ def test_shift(use_dask) -> None:
         np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]]).astype(float), dims=["x", "y"]
     )
     if use_dask:
-        darr = darr.chunk()
+        darr = darr.chunk(y=2)
 
     # Create a test shift DataArray
     shift_arr = xr.DataArray([1, 0, 2], dims=["x"])
@@ -597,7 +680,7 @@ def test_shift_coords_preserves_integer_samples_next_to_nans(use_dask) -> None:
 )
 def test_shift_preserves_eager_auxiliary_coordinates(shift_coords, labels) -> None:
     data = xr.DataArray(np.arange(20.0).reshape(4, 5), dims=("channel", "time"))
-    data = data.chunk({"channel": 2, "time": 2 if shift_coords else -1}).assign_coords(
+    data = data.chunk({"channel": 2, "time": 2}).assign_coords(
         label=("channel", labels)
     )
 
@@ -1043,7 +1126,7 @@ def test_symmetrize_nfold(use_dask) -> None:
     darr.loc[{"ky": 0.0, "kx": 1.0}] = 1
 
     if use_dask:
-        darr = darr.chunk()
+        darr = darr.chunk(ky=2, kx=3)
 
     expected = xr.DataArray(
         np.zeros((5, 5), dtype=float),
@@ -1185,7 +1268,7 @@ def test_symmetrize_nfold_reshape_dask_is_lazy_and_geometry_based() -> None:
             "x": np.arange(-2.0, 3.0),
         },
     )
-    lazy = darr.chunk({"eV": 1, "y": -1, "x": -1})
+    lazy = darr.chunk({"eV": 1, "y": 2, "x": 3})
     executed_tasks = []
 
     with dask.callbacks.Callback(pretask=lambda key, *args: executed_tasks.append(key)):
@@ -1500,7 +1583,12 @@ def test_symmetrize(mode, part, expected):
         dims="x",
         coords={"x": np.linspace(-6, 5, 12)},
     )
-    sym_da = symmetrize(da, "x", center=0.0, mode=mode, part=part)
+    da.attrs["sample"] = "Au"
+    da.x.attrs["units"] = "eV"
+    with xr.set_options(keep_attrs=False):
+        sym_da = symmetrize(da, "x", center=0.0, mode=mode, part=part)
+    assert sym_da.attrs == da.attrs
+    assert sym_da.x.attrs == da.x.attrs
     expected = np.array(expected, dtype=float)
     np.testing.assert_allclose(sym_da.values, expected, rtol=1e-5)
 
@@ -1709,3 +1797,68 @@ def test_symmetrize_singleton_coord() -> None:
         match="Coordinate along dimension x must contain at least two values",
     ):
         symmetrize(da, "x", center=0.0)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("minmax", [[0, 0.5, 1], [0, 2 / 3, 1]]),
+        ("min", [[0, 30000, 60000], [0, 40000, 60000]]),
+        ("min_area", [[np.nan, np.nan, np.nan], [0, 12, 18]]),
+    ],
+)
+def test_normalize_signed_range(chunked, mode, expected):
+    scan = xr.DataArray(
+        np.array([[-30000, 0, 30000], [-30000, 10000, 30000]], dtype=np.int16),
+        dims=("scan", "energy"),
+    )
+    if chunked:
+        scan = scan.chunk({"scan": 1})
+    result = erlab.analysis.transform.normalize(scan, ("energy",), mode=mode)
+    assert (result.chunks is not None) == chunked
+    xr.testing.assert_allclose(result, xr.DataArray(expected, dims=scan.dims))
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_normalize_min_full_int64_range(chunked):
+    scan = xr.DataArray(
+        np.array([[-(2**63), 2**63 - 1], [2**62, 2**62 + 1]], dtype=np.int64),
+        dims=("scan", "energy"),
+    )
+    if chunked:
+        scan = scan.chunk({"scan": 1})
+    result = erlab.analysis.transform.normalize(scan, ("energy",), mode="min")
+    np.testing.assert_array_equal(
+        result, np.array([[0, 2**64 - 1], [0, 1]], dtype=np.uint64)
+    )
+
+
+@pytest.mark.parametrize("mode", ["area", "min", "minmax", "min_area"])
+def test_normalize_preserves_lazy_axes_and_name(mode):
+    scan = xr.DataArray(
+        np.arange(1.0, 25.0).reshape(2, 3, 4),
+        coords={"x": [2, 4], "eV": [0.0, 1.0, 2.0], "z": np.arange(4)},
+        name="intensity",
+        attrs={"units": "counts"},
+    )
+    scan.eV.attrs["units"] = "eV"
+    dims = ("x", "z")
+    with xr.set_options(keep_attrs=True):
+        shifted = scan if mode == "area" else scan - scan.min(dims)
+        if mode in {"area", "min_area"}:
+            expected = shifted / scan.mean(dims)
+        elif mode == "minmax":
+            expected = shifted / shifted.max(dims)
+        else:
+            expected = shifted
+        source = scan.chunk({"x": 1, "eV": 2, "z": 2})
+        tasks = []
+        with (
+            xr.set_options(arithmetic_broadcast=False),
+            dask.callbacks.Callback(pretask=lambda key, *args: tasks.append(key)),
+        ):
+            actual = erlab.analysis.transform.normalize(source, dims, mode=mode)
+        assert not tasks
+        assert actual.chunks == source.chunks
+        xr.testing.assert_identical(actual.compute(), expected)

@@ -28,22 +28,20 @@ import erlab.interactive.imagetool.manager._workspace._storage as workspace_stor
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
-from erlab.extensions._models import _script_name_key
-from erlab.interactive import _persistence_constants, _qt_state
-from erlab.interactive.imagetool._load_source import (
-    _deserialize_loader_kwargs,
-    _file_path_stem,
-)
-from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._files import _deserialize_loader_kwargs, _file_path_stem
+from erlab._provenance._migration import parse_legacy_history
+from erlab._provenance._model import (
     ScriptInputDataRole,
     ToolProvenanceSpec,
     parse_tool_provenance_spec,
     require_live_source_spec,
 )
-from erlab.interactive.imagetool._provenance._operations import (
-    ImageToolSelectionSourceBinding,
-)
+from erlab._provenance._operations import ImageToolSelectionSourceBinding
+from erlab.extensions._models import _script_name_key
+from erlab.interactive import _persistence_constants, _qt_state
+from erlab.interactive._code_trust import untrusted_document_trust
+from erlab.interactive.imagetool import _serialization
+from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._dialogs import (
     _ChooseFromDataTreeDialog,
     _ChooseFromWorkspaceManifestDialog,
@@ -59,6 +57,9 @@ from erlab.interactive.imagetool.manager._widgets import (
 from erlab.interactive.imagetool.manager._workspace._format import (
     _require_itws_workspace_path,
 )
+from erlab.interactive.imagetool.manager._workspace._migration import (
+    recover_legacy_graph,
+)
 from erlab.interactive.imagetool.manager._workspace._state import _WorkspaceScriptState
 
 if typing.TYPE_CHECKING:
@@ -73,7 +74,10 @@ if typing.TYPE_CHECKING:
 
     import h5py
 
+    from erlab._provenance._checkpoint import FileVersion
+    from erlab._provenance._document import GraphDocument
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
+    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.manager._workspace._controller import (
         _WorkspaceController,
@@ -166,7 +170,15 @@ def _workspace_load_stage(
 
 
 class _WorkspaceReplaceBackup:
-    __slots__ = ("file_path", "metadata", "snapshot", "sources", "tree")
+    __slots__ = (
+        "backing_versions",
+        "file_path",
+        "metadata",
+        "pending_images",
+        "snapshot",
+        "sources",
+        "tree",
+    )
 
     def __init__(
         self,
@@ -174,14 +186,15 @@ class _WorkspaceReplaceBackup:
         *,
         sources: tuple[_WorkspaceDocumentAccess, ...],
         metadata: dict[str, typing.Any],
-        tree: xr.DataTree | None = None,
         file_path: pathlib.Path | None = None,
     ) -> None:
         self.snapshot = snapshot
         self.sources = sources
         self.metadata = metadata
-        self.tree = tree
+        self.tree: xr.DataTree | None = None
         self.file_path = file_path
+        self.pending_images: dict[str, tuple[pathlib.Path, str]] = {}
+        self.backing_versions: dict[tuple[pathlib.Path, str], FileVersion] = {}
 
     def close(self) -> None:
         try:
@@ -227,6 +240,38 @@ def _workspace_payload_attrs_h5py(
         if not isinstance(obj, h5py.Group):
             return None
         return workspace_arrays._h5py_attrs_to_dict(obj.attrs)
+
+
+def _workspace_imagetool_history(
+    attrs: Mapping[typing.Any, typing.Any], *, has_graph: bool
+) -> ToolProvenanceSpec | None:
+    manager_key = _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+    image_key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    if has_graph:
+        if manager_key in attrs:
+            raise ValueError("Conflicting ImageTool history in workspace")
+        raw = attrs.get(image_key)
+        return None if raw is None else parse_tool_provenance_spec(json.loads(raw))
+
+    # Released files can have two different histories. The Manager copy
+    # takes precedence. Approval inspects both in the original manifest.
+    for key in (manager_key, image_key):
+        raw = attrs.get(key)
+        if raw is None:
+            continue
+        try:
+            spec = parse_legacy_history(json.loads(raw))
+        except Exception:
+            logger.warning(
+                "Ignoring invalid %s for node %s",
+                key,
+                attrs.get("manager_node_uid"),
+                exc_info=True,
+            )
+            continue
+        if spec is not None:
+            return spec
+    return None
 
 
 def _workspace_provenance_file_stems(
@@ -299,14 +344,9 @@ class _WorkspaceLoader:
         self._missing_workspace_colormaps: list[tuple[str, str]] = []
         self._skipped_workspace_nodes: list[tuple[str, str, str, Exception]] = []
         self._revision_load_roots: set[str] | None = None
-
-    @staticmethod
-    def _require_workspace_root_tool_is_figure(
-        tool: erlab.interactive.utils.ToolWindow,
-    ) -> None:
-        """Reject root ToolWindow payloads that do not belong to the figure pane."""
-        if tool.manager_collection != "figures":
-            raise ValueError("Workspace tool node has no parent")
+        self._incoming_graph: GraphDocument | None = None
+        self._incoming_reports: dict[str, xr.Dataset | Callable[[], xr.Dataset]] = {}
+        self._incoming_histories: dict[str, _ProvenanceRevision] = {}
 
     def _record_missing_workspace_colormap(
         self, cmap: str, node_path: str | None
@@ -316,18 +356,23 @@ class _WorkspaceLoader:
         if record not in self._missing_workspace_colormaps:
             self._missing_workspace_colormaps.append(record)
 
-    def _dataset_without_missing_workspace_colormap(
+    def _prepare_workspace_imagetool_state(
         self, ds: xr.Dataset, node_path: str | None
     ) -> xr.Dataset:
         state_payload = ds.attrs.get("itool_state")
-        if not isinstance(state_payload, str):
+        if not isinstance(state_payload, (str, bytes)):
             return ds
         try:
             state = json.loads(state_payload)
-        except Exception:
+        except ValueError:
             return ds
         if not isinstance(state, dict):
             return ds
+        if (
+            self._incoming_graph is not None
+            and workspace_format._FILTER_FIELDS.intersection(state)
+        ):
+            raise ValueError("Conflicting ImageTool filter settings in workspace")
         color_state = state.get("color")
         if not isinstance(color_state, dict):
             return ds
@@ -353,6 +398,7 @@ class _WorkspaceLoader:
         payload_path: str,
         *,
         load_data: bool,
+        image_backup: workspace_arrays._WorkspaceImageBackupCache | None = None,
     ) -> xr.Dataset:
         if not load_data:
             opened = workspace_arrays.open_workspace_dataset(
@@ -365,42 +411,23 @@ class _WorkspaceLoader:
             finally:
                 opened.close()
 
-        ds = workspace_arrays._read_workspace_dataset_group_h5py(
+        return workspace_arrays.load_workspace_dataset(
             workspace_path,
             payload_path,
-            preferred_data_name=_persistence_constants.ITOOL_DATA_NAME,
+            data_name=_persistence_constants.ITOOL_DATA_NAME,
+            image_backup=image_backup,
         )
-        if ds is not None:
-            return ds
-
-        opened = workspace_arrays.open_workspace_dataset(
-            workspace_path, payload_path, chunks=None
-        )
-        try:
-            return workspace_format._restore_workspace_dataset_attrs(opened.load())
-        finally:
-            opened.close()
 
     @staticmethod
     def _read_workspace_tool_payload_dataset(
         workspace_path: str | os.PathLike[str],
         payload_path: str,
     ) -> xr.Dataset:
-        ds = workspace_arrays._read_workspace_dataset_group_h5py(
+        return workspace_arrays.load_workspace_dataset(
             workspace_path,
             payload_path,
-            preferred_data_name=_persistence_constants.SAVED_TOOL_DATA_NAME,
+            data_name=_persistence_constants.SAVED_TOOL_DATA_NAME,
         )
-        if ds is not None:
-            return ds
-
-        opened = workspace_arrays.open_workspace_dataset(
-            workspace_path, payload_path, chunks=None
-        )
-        try:
-            return workspace_format._restore_workspace_dataset_attrs(opened.load())
-        finally:
-            opened.close()
 
     @staticmethod
     def _close_workspace_reference_datasets(
@@ -460,26 +487,6 @@ class _WorkspaceLoader:
             return owner_node._workspace_reference_dataset(key, _open)
         raise RuntimeError("Pending workspace reference data requires an owner")
 
-    def _saved_workspace_reference_source_data(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        *,
-        snapshot_token: str,
-        data_role: ScriptInputDataRole,
-        owner_node: _ImageToolWrapper | _ManagedWindowNode | None,
-        reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] | None,
-    ) -> xr.DataArray | None:
-        if not node.is_imagetool:
-            return None
-        return self._saved_workspace_reference_source_data_for_uid(
-            node.uid,
-            snapshot_token=snapshot_token,
-            data_role=data_role,
-            owner_node=owner_node,
-            reference_datasets=reference_datasets,
-            source_node=node,
-        )
-
     def _saved_workspace_reference_source_data_for_uid(
         self,
         node_uid: str,
@@ -488,69 +495,72 @@ class _WorkspaceLoader:
         data_role: ScriptInputDataRole,
         owner_node: _ImageToolWrapper | _ManagedWindowNode | None,
         reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] | None,
-        source_node: _ImageToolWrapper | _ManagedWindowNode | None = None,
-        workspace_path: str | os.PathLike[str] | None = None,
+        workspace_path: str | os.PathLike[str],
     ) -> xr.DataArray | None:
-        """Read a referenced ImageTool snapshot after its node was removed."""
-        pending_owner = (
-            None if owner_node is None else owner_node.pending_workspace_tool_payload
-        )
-        if workspace_path is None:
-            workspace_path = (
-                pending_owner[0]
-                if pending_owner is not None
-                else self._manager._workspace_state.path
-            )
-        if workspace_path is None:
+        """Read the referenced snapshot in the file that owns the saved tool."""
+        manifest = self._workspace_manifest_for_path(workspace_path)
+        payload = workspace_format._find_workspace_payload(manifest, node_uid)
+        if payload is None:
             return None
-        payload_path = self._workspace_payload_path_for_uid(workspace_path, node_uid)
-        opened = self._workspace_imagetool_reference_dataset_at(
-            workspace_path,
-            payload_path,
-            owner_node=owner_node,
-            reference_datasets=reference_datasets,
+        entry, payload_path = payload
+        if entry["kind"] != "imagetool":
+            return None
+
+        def dataset(path: str) -> xr.Dataset:
+            return self._workspace_imagetool_reference_dataset_at(
+                workspace_path,
+                path,
+                owner_node=owner_node,
+                reference_datasets=reference_datasets,
+            )
+
+        # A later save can keep the immutable array but change its metadata.
+        attrs = (
+            workspace_format._restore_workspace_manifest_attrs(entry["payload_attrs"])
+            if "payload_attrs" in entry
+            else workspace_format._restore_workspace_serialized_attrs(
+                dataset(payload_path).attrs
+            )
         )
-        ds = workspace_format._restore_workspace_dataset_attrs(opened.copy(deep=False))
         saved_uid = workspace_format._decode_workspace_attr_text(
-            ds.attrs.get("manager_node_uid")
+            attrs.get("manager_node_uid")
         )
         saved_kind = workspace_format._decode_workspace_attr_text(
-            ds.attrs.get("manager_node_kind")
+            attrs.get("manager_node_kind")
         )
         if saved_uid != node_uid or saved_kind != "imagetool":
             return None
         saved_token = workspace_format._decode_workspace_attr_text(
-            ds.attrs.get("manager_node_snapshot_token")
+            attrs.get("manager_node_snapshot_token")
             if data_role == "displayed"
-            else ds.attrs.get("manager_node_source_snapshot_token")
+            else attrs.get("manager_node_source_snapshot_token")
         )
         if snapshot_token is not None and saved_token != snapshot_token:
             return None
-        if source_node is not None:
-            return self.pending._workspace_imagetool_source_data(
-                source_node,
-                opened,
-                attrs=None,
-                data_role=data_role,
-            )
+        if data_role == "displayed" and manifest is not None:
+            document = workspace_format._workspace_operation_graph(manifest)
+            if (
+                document is not None
+                and (key := document.filtered_checkpoint_id(node_uid)) is not None
+            ):
+                checkpoint = dataset(
+                    workspace_store.WorkspaceStore.object_path(f"revision-{key}")
+                )
+                return workspace_revisions.revision_checkpoint_data(
+                    workspace_format._restore_workspace_dataset_attrs(checkpoint)
+                )
         saved_name = workspace_format._decode_workspace_attr_text(
-            ds.attrs.get("itool_name")
+            attrs.get("itool_name")
         )
         return self.pending._workspace_imagetool_source_data_from_payload(
-            opened,
-            attrs=ds.attrs,
+            dataset(payload_path),
+            attrs=attrs,
             data_role=data_role,
             name=saved_name or None,
             source_input_ndim=typing.cast(
-                "int | None", ds.attrs.get("manager_node_source_input_ndim")
+                "int | None", attrs.get("manager_node_source_input_ndim")
             ),
         )
-
-    @staticmethod
-    def _workspace_imagetool_payload_data(ds: xr.Dataset) -> xr.DataArray:
-        if _persistence_constants.ITOOL_DATA_NAME not in ds:
-            raise ValueError("Pending workspace payload has no ImageTool data")
-        return ds[_persistence_constants.ITOOL_DATA_NAME]
 
     def _workspace_tool_reference_source_data(
         self,
@@ -562,6 +572,11 @@ class _WorkspaceLoader:
     ) -> xr.DataArray:
         node = self._manager._node_for_target(target)
         if node.pending_workspace_memory_payload is not None:
+            if data_role == "displayed":
+                graph = self._manager._operations.graph
+                key = graph.filtered_checkpoint_id(node.uid)
+                if key is not None:
+                    return node._finalize_script_input_data(graph.data(key))
             return self.pending._pending_workspace_lazy_source_data(
                 node,
                 data_role=data_role,
@@ -570,11 +585,71 @@ class _WorkspaceLoader:
             )
         return node.data_for_role(data_role)
 
+    def _workspace_tool_array(
+        self,
+        ds: xr.Dataset,
+        owner: _ImageToolWrapper | _ManagedWindowNode | None,
+        *,
+        output_id: str | None = None,
+        slot: str | None = None,
+    ) -> xr.DataArray | None:
+        """Read the editor's accepted operand or result without following a window."""
+        # A visible editor can open before the incoming graph is installed.
+        # A pending editor uses the IDs of the already imported branch.
+        graph = self._manager._operations.graph
+        uid = self._workspace_saved_uid_from_dataset(ds) if owner is None else owner.uid
+        if uid is None:
+            return None
+        incoming = None
+        if owner is None:
+            if self._incoming_graph is None:
+                return None
+            incoming = self._incoming_graph.entries.get(uid)
+            if incoming is None:
+                return None
+
+        operand = None
+        if slot is not None:
+            inputs = (
+                graph.tracked_inputs(uid)
+                if incoming is None
+                else incoming.tracked_inputs
+            )
+            operand = _serialization.tool_input_slots(inputs).get(slot)
+            if operand is None:
+                return None
+            if incoming is None:
+                return graph.read_operand(operand)
+            key = operand.revision_id
+        elif incoming is None:
+            current = graph.tool_result_revisions(uid).get(output_id)
+            return graph.data(current) if current is not None else None
+        elif incoming.preview_unavailable:
+            return None
+        elif output_id is None:
+            key = incoming.displayed
+        else:
+            if output_id not in incoming.outputs:
+                return None
+            key = incoming.outputs[output_id]
+
+        store = self._manager._provenance_revisions
+        if (
+            self._revision_load_roots is None
+            or key not in self._revision_load_roots
+            or not store.has_data(key)
+        ):
+            return None
+        if operand is not None:
+            return graph.read_operand(operand, store._captured_data(key))
+        return store.resolve_data(key)
+
     def _workspace_tool_restore_references(
         self,
         ds: xr.Dataset,
         *,
         parent_target: int | str | None,
+        saved_parent_uid: str | None = None,
         loaded_targets_by_uid: Mapping[str, int | str] | None = None,
         owner_node: _ImageToolWrapper | _ManagedWindowNode | None = None,
         reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] | None = None,
@@ -589,16 +664,27 @@ class _WorkspaceLoader:
         def _source_data_for_target(
             target: int | str,
             data_role: ScriptInputDataRole = "displayed",
+            saved_uid: str | None = None,
         ) -> xr.DataArray:
             cache_key = (target, data_role)
             if cache_key in reference_cache:
                 return reference_cache[cache_key]
-            data = self._workspace_tool_reference_source_data(
-                target,
-                data_role=data_role,
-                owner_node=owner_node,
-                reference_datasets=reference_datasets,
-            )
+            # A visible tool can open before its hidden parent is bound.
+            if (
+                self._incoming_graph is not None
+                and data_role == "displayed"
+                and saved_uid is not None
+                and (key := self._incoming_graph.filtered_checkpoint_id(saved_uid))
+                is not None
+            ):
+                data = self._manager._provenance_revisions.resolve_data(key)
+            else:
+                data = self._workspace_tool_reference_source_data(
+                    target,
+                    data_role=data_role,
+                    owner_node=owner_node,
+                    reference_datasets=reference_datasets,
+                )
             reference_cache[cache_key] = data
             return data
 
@@ -612,63 +698,70 @@ class _WorkspaceLoader:
             )
             or _persistence_constants.TOOL_SOURCE_BINDING_ATTR in ds.attrs
         ):
-            source_parent_data = _source_data_for_target(parent_target)
+            if self._incoming_graph is not None and (
+                saved_parent_uid is None
+                or loaded_targets_by_uid is None
+                or loaded_targets_by_uid.get(saved_parent_uid) != parent_target
+            ):
+                raise ValueError("Workspace tool has an inconsistent parent")
+            source_parent_data = _source_data_for_target(
+                parent_target, saved_uid=saved_parent_uid
+            )
 
         def _tool_data_reference_resolver(
             payload: Mapping[str, typing.Any],
         ) -> xr.DataArray | None:
+            if payload.get("kind") == "graph_result":
+                return self._workspace_tool_array(
+                    ds, owner_node, output_id=payload["output_id"]
+                )
+            if payload.get("kind") == "graph_input":
+                return self._workspace_tool_array(ds, owner_node, slot=payload["slot"])
             node_uid = payload.get("node_uid")
             if not isinstance(node_uid, str) or not node_uid:
                 return None
-            target: int | str = node_uid
-            if loaded_targets_by_uid is not None:
-                target = loaded_targets_by_uid.get(node_uid, node_uid)
             data_role = payload.get("data_role", "displayed")
             if data_role not in {"source", "displayed"}:
                 return None
+            role = typing.cast("ScriptInputDataRole", data_role)
+            token = payload.get("node_snapshot_token")
+            if token is not None and (not isinstance(token, str) or not token):
+                return None
             try:
-                snapshot_token = payload.get("node_snapshot_token")
-                try:
-                    source_node = self._manager._node_for_target(target)
-                except resolver_error_types:
-                    pending_owner = (
-                        None
-                        if owner_node is None
-                        else owner_node.pending_workspace_tool_payload
-                    )
-                    if pending_owner is None:
+                target: int | str = node_uid
+                if loaded_targets_by_uid is None:
+                    source = self._manager._tool_graph.nodes.get(node_uid)
+                else:
+                    # A window already in the Manager can have the same ID.
+                    if node_uid not in loaded_targets_by_uid:
                         return None
-                    resolved = self._saved_workspace_reference_source_data_for_uid(
-                        node_uid,
-                        snapshot_token=(
-                            snapshot_token
-                            if isinstance(snapshot_token, str) and snapshot_token
-                            else None
-                        ),
-                        data_role=typing.cast("ScriptInputDataRole", data_role),
-                        owner_node=owner_node,
-                        reference_datasets=reference_datasets,
-                        workspace_path=pending_owner[0],
-                    )
-                    if resolved is None:
-                        return None
-                    return resolved
-                if (
-                    isinstance(snapshot_token, str)
-                    and snapshot_token
-                    and snapshot_token != source_node.snapshot_token_for_role(data_role)
+                    target = loaded_targets_by_uid[node_uid]
+                    source = self._manager._node_for_target(target)
+                if source is not None and (
+                    token is None or token == source.snapshot_token_for_role(role)
                 ):
-                    saved_data = self._saved_workspace_reference_source_data(
-                        source_node,
-                        snapshot_token=snapshot_token,
-                        data_role=typing.cast("ScriptInputDataRole", data_role),
-                        owner_node=owner_node,
-                        reference_datasets=reference_datasets,
-                    )
-                    if saved_data is not None:
-                        return saved_data
-                return _source_data_for_target(
-                    target, typing.cast("ScriptInputDataRole", data_role)
+                    return _source_data_for_target(target, role, node_uid)
+
+                # Never substitute an edited scan for the recorded spectrum.
+                if owner_node is None:
+                    return None
+                pending = owner_node.pending_workspace_tool_payload
+                if pending is not None:
+                    workspace_path = pending[0]
+                    if saved_uids := owner_node.pending_workspace_source_uids:
+                        node_uid = saved_uids.get(node_uid, node_uid)
+                else:
+                    associated = self._manager._workspace_state.path
+                    if source is None or associated is None:
+                        return None
+                    workspace_path = associated
+                return self._saved_workspace_reference_source_data_for_uid(
+                    node_uid,
+                    snapshot_token=token,
+                    data_role=role,
+                    owner_node=owner_node,
+                    reference_datasets=reference_datasets,
+                    workspace_path=workspace_path,
                 )
             except resolver_error_types:
                 if log_resolver_errors:
@@ -890,10 +983,7 @@ class _WorkspaceLoader:
 
     def _workspace_file_can_restore_replace_backup(self, path: pathlib.Path) -> bool:
         try:
-            root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(path)
-            schema_version, manifest = (
-                workspace_format._workspace_file_metadata_from_attrs(root_attrs)
-            )
+            _, generation = workspace_arrays._read_workspace_header(path)
         except Exception:
             logger.debug(
                 "Cannot use workspace file rollback backup for %s",
@@ -901,12 +991,7 @@ class _WorkspaceLoader:
                 exc_info=True,
             )
             return False
-        return (
-            workspace_format._workspace_schema_uses_immutable_generations(
-                schema_version
-            )
-            and manifest is not None
-        )
+        return generation is not None
 
     def _workspace_replace_backup_for_load(
         self,
@@ -936,12 +1021,38 @@ class _WorkspaceLoader:
                 metadata=metadata,
                 file_path=current_path,
             )
-        return _WorkspaceReplaceBackup(
-            snapshot,
-            sources=sources,
-            metadata=metadata,
-            tree=self._controller.saving._to_datatree(),
-        )
+        backup = _WorkspaceReplaceBackup(snapshot, sources=sources, metadata=metadata)
+        saving = self._controller.saving
+        datasets: dict[tuple[pathlib.Path, str], xr.Dataset] = {}
+        image_backup = workspace_arrays._WorkspaceImageBackupCache()
+
+        def capture_pending_image(
+            node: _ManagedWindowNode, node_path: str
+        ) -> xr.Dataset | None:
+            payload = node.pending_workspace_memory_payload
+            if payload is None or node.imagetool is not None:
+                return None
+            if payload not in datasets:
+                # Keep an independent fallback if the original document disappears.
+                datasets[payload] = self._read_workspace_imagetool_payload_dataset(
+                    *payload, load_data=True, image_backup=image_backup
+                )
+            ds = datasets[payload].copy(deep=False)
+            ds.attrs = saving._pending_workspace_imagetool_attrs(
+                node, stored_attrs=ds.attrs
+            )
+            backup.pending_images[node_path] = payload
+            return ds
+
+        try:
+            backup.tree = saving._to_datatree(
+                capture_pending_image=capture_pending_image
+            )
+            backup.backing_versions = image_backup.backing_versions
+        except Exception:
+            backup.close()
+            raise
+        return backup
 
     @contextlib.contextmanager
     def _workspace_node_load(
@@ -951,27 +1062,45 @@ class _WorkspaceLoader:
         workspace_path: str | os.PathLike[str] | None,
         manifest: Mapping[str, typing.Any] | None,
         profiler: _WorkspaceLoadProfiler,
-    ) -> Iterator[None]:
+        incoming_extension_state: _WorkspaceScriptState | None = None,
+        selected_paths: Collection[str] | None = None,
+    ) -> Iterator[dict[str, str]]:
         """Commit workspace nodes and their checkpoint sources together."""
-        revisions = self._manager._provenance_revisions
-        previous_revision_ids = revisions.revision_ids
+        incoming_graph = (
+            None
+            if manifest is None
+            else workspace_format._workspace_operation_graph(manifest)
+        )
+        previous_graph = self._incoming_graph
+        previous_reports = self._incoming_reports
+        previous_operations = self._manager._operations
+        revisions = previous_operations.revisions
+        previous_revision_ids = frozenset() if replace else revisions.revision_ids
         incoming_revisions = revisions.stage() if replace else revisions
+        previous_histories = self._incoming_histories
+        histories = {}
         if manifest is not None and workspace_path is not None:
-            workspace_revisions.restore_revision_store(
+            histories = workspace_revisions.restore_revision_store(
                 incoming_revisions,
                 manifest,
                 workspace_path,
+                document=incoming_graph,
                 source_access=self._controller._workspace_document_access,
             )
         backup = None
         if replace:
             with profiler.stage("rollback backup"):
                 backup = self._workspace_replace_backup_for_load(workspace_path)
-        previous_revisions = revisions.copy() if replace else None
         graph = self._manager._tool_graph
-        previous_bindings = {
-            uid: node.current_revision_id for uid, node in graph.nodes.items()
-        }
+        previous_bindings = (
+            {
+                uid: node.snapshot_revision_bindings()
+                for uid, node in graph.nodes.items()
+            }
+            if replace
+            else {}
+        )
+        existing_uids = set() if replace else set(graph.nodes)
         previous_scripts = self._manager._workspace_state.extension_scripts.copy()
         previous_roots = self._revision_load_roots
         incoming_ids = (
@@ -982,49 +1111,70 @@ class _WorkspaceLoader:
                 for entry in manifest.get("provenance_revisions", ())
             )
         )
+        transaction = (
+            previous_operations.replace_workspace(incoming_revisions)
+            if replace
+            else contextlib.nullcontext()
+        )
         try:
-            with incoming_revisions.retain(incoming_ids) as roots:
-                self._revision_load_roots = roots
+            with transaction:
                 try:
-                    if replace:
-                        with (
-                            self._controller._workspace_load_context(),
-                            profiler.stage("ui catch-up"),
-                        ):
-                            self._manager._workspace_state.advance_document_identity()
-                            self._manager.remove_all_tools()
-                            self._controller._drain_workspace_restore_events()
-                        manifest_link_id = (
-                            None
-                            if manifest is None
-                            else manifest.get("workspace_link_id")
+                    with incoming_revisions.retain(incoming_ids) as roots:
+                        self._incoming_graph = incoming_graph
+                        self._incoming_reports = {}
+                        self._incoming_histories = histories
+                        self._revision_load_roots = roots
+                        if replace:
+                            with (
+                                self._controller._workspace_load_context(),
+                                profiler.stage("ui catch-up"),
+                            ):
+                                self._manager._workspace_state.advance_document_identity()
+                                self._manager.remove_all_tools()
+                                self._controller._drain_workspace_restore_events()
+                            manifest_link_id = (
+                                None
+                                if manifest is None
+                                else manifest.get("workspace_link_id")
+                            )
+                            self._manager._workspace_state.link_id = (
+                                str(manifest_link_id)
+                                if manifest_link_id
+                                else uuid.uuid4().hex
+                            )
+                        reserved = self._reserve_workspace_uids(
+                            manifest,
+                            incoming_extension_state,
+                            selected_paths=selected_paths,
                         )
-                        self._manager._workspace_state.link_id = (
-                            str(manifest_link_id)
-                            if manifest_link_id
-                            else uuid.uuid4().hex
-                        )
-                    self._manager._provenance_revisions = incoming_revisions
-                    yield
-                except Exception:
+                        if incoming_graph is None:
+                            yield reserved
+                        else:
+                            with self._manager._operations.importing_entries(
+                                incoming_graph, reserved
+                            ):
+                                yield reserved
+                except BaseException:
                     with self._controller._workspace_load_context():
                         imported_roots = [
                             index
                             for index, node in graph.root_wrappers.items()
-                            if replace or node.uid not in previous_bindings
+                            if node.uid not in existing_uids
                         ]
                         imported_figures = [
-                            uid
-                            for uid in graph.figure_uids
-                            if replace or uid not in previous_bindings
+                            uid for uid in graph.figure_uids if uid not in existing_uids
                         ]
                         self._manager._remove_imagetools(
                             imported_roots, child_uids=imported_figures
                         )
                         self._controller._drain_workspace_restore_events()
-                        if previous_revisions is not None:
-                            self._manager._provenance_revisions = previous_revisions
                         if backup is not None:
+                            # A backup can reuse the rejected file's window IDs.
+                            # Restore its own settings and checkpoints.
+                            self._incoming_graph = previous_graph
+                            self._incoming_reports = previous_reports
+                            self._incoming_histories = previous_histories
+                            self._manager._operations.discard_workspace()
                             try:
                                 self._restore_replaced_workspace_backup(backup)
                             except Exception:
@@ -1034,19 +1184,21 @@ class _WorkspaceLoader:
                                 previous_scripts
                             )
                         if replace:
-                            for uid, revision_id in previous_bindings.items():
+                            for uid, bindings in previous_bindings.items():
                                 node = graph.nodes.get(uid)
                                 if node is not None:
-                                    node.restore_current_revision_id(revision_id)
+                                    node.restore_revision_bindings(bindings)
                     raise
         finally:
+            self._incoming_graph = previous_graph
+            self._incoming_reports = previous_reports
+            self._incoming_histories = previous_histories
             self._revision_load_roots = previous_roots
             if backup is not None:
                 backup.close()
             if self._manager._provenance_revisions is incoming_revisions:
-                incoming_revisions.discard_unreachable(
-                    workspace_revisions.retained_revision_ids(self._manager)
-                    | (frozenset() if replace else previous_revision_ids)
+                self._controller._discard_unreachable_provenance_revisions(
+                    previous_revision_ids
                 )
 
     def _restore_workspace_state_snapshot(
@@ -1079,28 +1231,14 @@ class _WorkspaceLoader:
     ) -> int | str:
         with _workspace_load_stage(profiler, "imagetool metadata restore"):
             uid = ds.attrs.get("manager_node_uid")
-            provenance_spec = ds.attrs.get(
-                _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
-            )
+            saved_uid = self._workspace_saved_uid_from_dataset(ds)
             live_source_spec = ds.attrs.get(
                 _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR
             )
             live_source_binding = ds.attrs.get("manager_node_live_source_binding")
-            parse_provenance_spec = parse_tool_provenance_spec
-            parsed_provenance_spec = None
-            if provenance_spec is not None:
-                try:
-                    provenance_payload = typing.cast(
-                        "Mapping[str, typing.Any]",
-                        json.loads(provenance_spec),
-                    )
-                    parsed_provenance_spec = parse_provenance_spec(provenance_payload)
-                except Exception:
-                    logger.warning(
-                        "Ignoring invalid saved manager provenance for node %s",
-                        uid,
-                        exc_info=True,
-                    )
+            parsed_provenance_spec = _workspace_imagetool_history(
+                ds.attrs, has_graph=self._incoming_graph is not None
+            )
             parsed_source_spec = None
             if live_source_spec is not None:
                 try:
@@ -1109,7 +1247,7 @@ class _WorkspaceLoader:
                         json.loads(live_source_spec),
                     )
                     parsed_source_spec = require_live_source_spec(
-                        parse_provenance_spec(source_payload)
+                        parse_tool_provenance_spec(source_payload)
                     )
                 except Exception:
                     logger.warning(
@@ -1132,15 +1270,6 @@ class _WorkspaceLoader:
                         uid,
                         exc_info=True,
                     )
-            if parsed_provenance_spec is None:
-                saved_itool_spec = ds.attrs.get(
-                    _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
-                )
-                if saved_itool_spec is not None:
-                    with contextlib.suppress(TypeError, ValueError):
-                        parsed_provenance_spec = parse_provenance_spec(
-                            json.loads(saved_itool_spec)
-                        )
             seed_id = None
             if (
                 _persistence_constants.WORKSPACE_REPLAY_SOURCE_BLOB_NAME in ds
@@ -1158,12 +1287,9 @@ class _WorkspaceLoader:
             )
             if parsed_provenance_spec is not None:
                 ds = ds.copy(deep=False)
-                saved_spec = json.dumps(parsed_provenance_spec.model_dump(mode="json"))
-                ds.attrs[_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR] = (
-                    saved_spec
+                workspace_format._set_imagetool_provenance_attrs(
+                    ds.attrs, parsed_provenance_spec
                 )
-                ds.attrs[_persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR] = saved_spec
-            saved_uid = self._workspace_saved_uid_from_dataset(ds)
             kwargs: dict[str, typing.Any] = {
                 "uid": (
                     saved_uid
@@ -1185,10 +1311,7 @@ class _WorkspaceLoader:
                 "source_auto_update": bool(
                     ds.attrs.get("manager_node_source_auto_update", False)
                 ),
-                "source_state": typing.cast(
-                    "_ManagedWindowNode._source_state_type",
-                    ds.attrs.get("manager_node_source_state", "fresh"),
-                ),
+                "source_state": ds.attrs.get("manager_node_source_state", "fresh"),
             }
             window_visible = _workspace_dataset_window_visible(ds, "itool")
             tool_kwargs: dict[str, typing.Any] = {
@@ -1210,7 +1333,7 @@ class _WorkspaceLoader:
             elif "itool_name" not in ds.attrs:
                 ds = ds.copy(deep=False)
                 ds.attrs["itool_name"] = ""
-            ds = self._dataset_without_missing_workspace_colormap(ds, node_path)
+            ds = self._prepare_workspace_imagetool_state(ds, node_path)
             if pending_workspace_memory_payload is not None:
                 pending_ds = self._workspace_dataset_with_reserved_uid(
                     ds, reserved_uids
@@ -1232,6 +1355,12 @@ class _WorkspaceLoader:
                 return target
 
         with _workspace_load_stage(profiler, "imagetool widget restore"):
+            if self._incoming_graph is not None and saved_uid is not None:
+                tool_kwargs["_filter_checkpoint"] = (
+                    self._manager._operations.filter_checkpoint(
+                        saved_uid, self._incoming_graph
+                    )
+                )
             tool = ImageTool.from_dataset(ds, **tool_kwargs)
 
         with _workspace_load_stage(profiler, "imagetool manager registration"):
@@ -1299,21 +1428,37 @@ class _WorkspaceLoader:
         ds: xr.Dataset,
         *,
         parent_target: int | str | None,
+        saved_parent_uid: str | None = None,
         loaded_targets_by_uid: dict[str, int | str] | None = None,
         profiler: _WorkspaceLoadProfiler | None = None,
         pending_workspace_tool_payload: tuple[str | os.PathLike[str], str]
         | None = None,
         reserved_uids: Mapping[str, str] | None = None,
     ) -> int | str:
-        if pending_workspace_tool_payload is not None:
-            ds = self._workspace_tool_dataset_with_canonical_inputs(
-                ds,
-                parent_target=parent_target,
+        saved_uid = self._workspace_saved_uid_from_dataset(ds)
+        entry = (
+            self._incoming_graph.entries.get(saved_uid)
+            if self._incoming_graph is not None and saved_uid is not None
+            else None
+        )
+        if entry is not None and saved_uid is not None and entry.report_variables:
+            variables = entry.report_variables
+            self._incoming_reports[saved_uid] = (
+                ds[list(variables)].load()
+                if pending_workspace_tool_payload is None
+                else functools.partial(
+                    self._load_report, pending_workspace_tool_payload, variables
+                )
             )
-            self.pending._validate_pending_workspace_tool_dataset(
+        graph_inputs = entry is not None and bool(entry.tracked_inputs)
+        if not graph_inputs:
+            ds = self._workspace_tool_dataset_with_canonical_inputs(
                 ds, parent_target=parent_target
             )
-            saved_uid = self._workspace_saved_uid_from_dataset(ds)
+        if pending_workspace_tool_payload is not None:
+            self.pending._validate_pending_workspace_tool_dataset(
+                ds, parent_target=parent_target, graph_inputs=graph_inputs
+            )
             pending_ds = self._workspace_dataset_with_reserved_uid(ds, reserved_uids)
             target = self.pending._register_pending_workspace_tool(
                 pending_ds,
@@ -1329,43 +1474,42 @@ class _WorkspaceLoader:
             )
             return target
 
-        uid = self._manager._next_node_uid(self._workspace_saved_uid_from_dataset(ds))
-        if parent_target is None:
-            location_prefix = f"figures/{uid}"
-        else:
-            parent_node = self._manager._node_for_target(parent_target)
-            location_prefix = (
-                f"{self._controller.saving._workspace_node_path_for_node(parent_node)}"
-                f"/childtools/{uid}"
-            )
+        uid = self._manager._next_node_uid(saved_uid)
         entry_locator = functools.partial(
             self._controller._locate_tool_code_trust_entries,
-            location_getter=lambda: location_prefix,
+            uid=uid,
         )
 
         reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] = {}
         try:
-            ds = self._workspace_tool_dataset_with_canonical_inputs(
-                ds,
-                parent_target=parent_target,
-            )
-            ds = self._tool_dataset_without_saved_input_provenance(ds)
+            if not graph_inputs:
+                ds = self._tool_dataset_without_saved_input_provenance(ds)
             with _workspace_load_stage(profiler, "tool reference restore"):
                 source_parent_data, tool_data_reference_resolver = (
                     self._workspace_tool_restore_references(
                         ds,
                         parent_target=parent_target,
+                        saved_parent_uid=saved_parent_uid,
                         loaded_targets_by_uid=loaded_targets_by_uid,
                         reference_datasets=reference_datasets,
                     )
                 )
 
             with _workspace_load_stage(profiler, "tool widget restore"):
+                routine_source = self._manager._extensions.execution.routine_source
                 tool: erlab.interactive.utils.ToolWindow = (
                     erlab.interactive.utils.ToolWindow.from_dataset(
                         ds,
+                        _graph_inputs=graph_inputs,
+                        _graph_calculation=(
+                            self._incoming_graph.tool_application(saved_uid)
+                            if self._incoming_graph is not None
+                            and saved_uid is not None
+                            else None
+                        ),
                         _source_parent_data=source_parent_data,
                         _tool_data_reference_resolver=tool_data_reference_resolver,
+                        _routine_source=routine_source,
                         _materialize_tool_data_references=True,
                         _defer_restore_work=True,
                         _code_trust=self._manager._workspace_state.code_trust,
@@ -1373,14 +1517,12 @@ class _WorkspaceLoader:
                     )
                 )
             with _workspace_load_stage(profiler, "tool manager registration"):
-                saved_uid = self._workspace_saved_uid_from_dataset(ds)
                 reserved_uid = (
                     saved_uid
                     if saved_uid is None or reserved_uids is None
                     else reserved_uids.get(saved_uid, saved_uid)
                 )
                 if parent_target is None:
-                    self._require_workspace_root_tool_is_figure(tool)
                     target = self._manager.add_figuretool(
                         tool,
                         show=_workspace_dataset_window_visible(ds, "tool"),
@@ -1396,6 +1538,7 @@ class _WorkspaceLoader:
                     target = self._manager._actions_controller._register_childtool(
                         tool,
                         parent_target,
+                        input_nodes=None,
                         show=_workspace_dataset_window_visible(ds, "tool"),
                         uid=reserved_uid,
                         snapshot_token=ds.attrs.get("manager_node_snapshot_token"),
@@ -1505,7 +1648,12 @@ class _WorkspaceLoader:
                         manifest_uids.add(uid)
                         incoming_uids.append(uid)
 
-        used = set(self._manager._tool_graph.nodes)
+        nodes = self._manager._tool_graph.nodes
+        used = set(nodes)
+        # Imported windows must not become live inputs of the open document.
+        used.update(
+            self._manager._lineage_controller._provenance_source_uids(nodes.values())
+        )
         reserved: dict[str, str] = {}
         for saved_uid in incoming_uids:
             candidate = saved_uid
@@ -1701,6 +1849,7 @@ class _WorkspaceLoader:
             Mapping[str, Mapping[str, typing.Any]] | None
         ) = None,
         manifest_direct_children: Mapping[str, tuple[str, ...]] | None = None,
+        pending_images: Mapping[str, tuple[pathlib.Path, str] | None] | None = None,
     ) -> int | str:
         if "imagetool" in node_tree:
             ds = None
@@ -1754,6 +1903,15 @@ class _WorkspaceLoader:
                     .to_dataset(inherit=False)
                     .load()
                 )
+            if (
+                pending_images is not None
+                and node_path is not None
+                and node_path in pending_images
+            ):
+                pending_imagetool_payload = pending_images[node_path]
+                if pending_imagetool_payload is None:
+                    # Each recovered window must own its mutable in-memory data.
+                    ds = ds.copy(deep=True)
             target = self._load_workspace_imagetool_dataset(
                 ds,
                 parent_target=parent_target,
@@ -1802,6 +1960,7 @@ class _WorkspaceLoader:
             target = self._load_workspace_tool_dataset(
                 ds,
                 parent_target=parent_target,
+                saved_parent_uid=None if entry is None else entry.get("parent_uid"),
                 loaded_targets_by_uid=loaded_targets_by_uid,
                 pending_workspace_tool_payload=pending_tool_payload,
                 reserved_uids=reserved_uids,
@@ -1850,6 +2009,7 @@ class _WorkspaceLoader:
                     reserved_uids=reserved_uids,
                     manifest_entries_by_path=manifest_entries_by_path,
                     manifest_direct_children=manifest_direct_children,
+                    pending_images=pending_images,
                 )
         return target
 
@@ -1868,6 +2028,7 @@ class _WorkspaceLoader:
             Mapping[str, Mapping[str, typing.Any]] | None
         ) = None,
         manifest_direct_children: Mapping[str, tuple[str, ...]] | None = None,
+        pending_images: Mapping[str, tuple[pathlib.Path, str] | None] | None = None,
     ) -> int | str | None:
         try:
             return self._load_workspace_node(
@@ -1881,6 +2042,7 @@ class _WorkspaceLoader:
                 reserved_uids=reserved_uids,
                 manifest_entries_by_path=manifest_entries_by_path,
                 manifest_direct_children=manifest_direct_children,
+                pending_images=pending_images,
             )
         except Exception as exc:
             self._record_skipped_workspace_node(node_path, exc)
@@ -1900,6 +2062,7 @@ class _WorkspaceLoader:
             Mapping[str, Mapping[str, typing.Any]] | None
         ) = None,
         manifest_direct_children: Mapping[str, tuple[str, ...]] | None = None,
+        pending_images: Mapping[str, tuple[pathlib.Path, str] | None] | None = None,
     ) -> int:
         loaded_count = 0
         for key in root_keys:
@@ -1918,6 +2081,7 @@ class _WorkspaceLoader:
                     reserved_uids=reserved_uids,
                     manifest_entries_by_path=manifest_entries_by_path,
                     manifest_direct_children=manifest_direct_children,
+                    pending_images=pending_images,
                 )
                 if target is not None:
                     loaded_count += 1
@@ -1979,6 +2143,73 @@ class _WorkspaceLoader:
                 loaded_count += 1
         return loaded_count
 
+    @staticmethod
+    def _load_report(
+        payload: tuple[str | os.PathLike[str], str], variables: tuple[str, ...]
+    ) -> xr.Dataset:
+        with workspace_arrays.open_workspace_dataset(*payload, chunks=None) as ds:
+            return ds[list(variables)].load()
+
+    def _restore_workspace_dependencies(
+        self,
+        targets: Mapping[str, int | str],
+        manifest: Mapping[str, typing.Any] | None,
+        *,
+        replace: bool,
+        legacy_payloads: Mapping[str, workspace_revisions.LegacyPayload] | None = None,
+    ) -> None:
+        operations = self._manager._operations
+        lineage = self._manager._lineage_controller
+        document = self._incoming_graph
+        incoming = (
+            self._revision_load_roots or set()
+            if document is None
+            else document.revisions.keys()
+        )
+        # An imported graph owns its calculations. Historical checkpoints
+        # outside the graph can still share the original recorded arrays.
+        copies = (
+            incoming
+            if document is not None and not replace
+            else incoming & operations.graph.revision_ids
+        )
+        uid_map, revision_map = lineage._rebase_loaded_workspace_dependency_refs(
+            targets,
+            replace=replace,
+            fork_revisions=operations.revisions.fork_sources(copies)
+            | self._incoming_histories,
+            document=document,
+        )
+        nodes = {
+            uid: self._manager._node_for_target(target)
+            for uid, target in targets.items()
+        }
+        if document is None:
+            recover_legacy_graph(operations, nodes.values(), legacy_payloads or {})
+            for node in nodes.values():
+                operations.attach_tool(node)
+            return
+        # Some virtual graph revisions have no legacy metadata to rebase.
+        ids = {key: revision_map.get(key) or uuid.uuid4().hex for key in copies}
+        ids.update(revision_map)
+        if manifest is None:
+            raise ValueError("Missing workspace manifest")
+        # Import can reuse an existing ID. Only the incoming manifest can
+        # establish which data are available when the file opens on its own.
+        operations.restore_document(
+            document,
+            nodes,
+            uid_map,
+            ids,
+            independent=not replace,
+            reports=self._incoming_reports,
+            checkpoint_ids=(
+                row["revision_id"]
+                for row in manifest.get("provenance_revisions", ())
+                if row.get("checkpoint_object_id") is not None
+            ),
+        )
+
     def _from_h5py_workspace_file(
         self,
         fname: str | os.PathLike[str],
@@ -2028,7 +2259,7 @@ class _WorkspaceLoader:
             raise ValueError("Workspace manifest has no loadable root nodes")
 
         loaded_targets_by_uid: dict[str, int | str] = {}
-        reserved_uids: dict[str, str] = {}
+        legacy_payloads: dict[str, workspace_revisions.LegacyPayload] = {}
         child_paths: dict[str, list[str]] = {path: [] for path in entries_by_path}
         for path in entries_by_path:
             if "/childtools/" not in path:
@@ -2158,6 +2389,13 @@ class _WorkspaceLoader:
                 ds = ds.copy(deep=False)
                 ds.attrs = current_attrs
             if is_imagetool:
+                payload = None
+                if self._incoming_graph is None and entry.get("payload_object_id"):
+                    payload = workspace_revisions.LegacyPayload.prepare(
+                        os.fsdecode(fname), payload_path, ds
+                    )
+                    if payload is not None:
+                        ds = payload.dataset
                 target = self._load_workspace_imagetool_dataset(
                     ds,
                     parent_target=parent_target,
@@ -2167,10 +2405,14 @@ class _WorkspaceLoader:
                     pending_workspace_memory_payload=pending_payload,
                     reserved_uids=reserved_uids,
                 )
+                if payload is not None:
+                    node = self._manager._node_for_target(target)
+                    legacy_payloads[node.uid] = payload
             else:
                 target = self._load_workspace_tool_dataset(
                     ds,
                     parent_target=parent_target,
+                    saved_parent_uid=entry.get("parent_uid"),
                     loaded_targets_by_uid=loaded_targets_by_uid,
                     profiler=profiler,
                     pending_workspace_tool_payload=pending_payload,
@@ -2214,6 +2456,9 @@ class _WorkspaceLoader:
         ) -> int | str | None:
             try:
                 return _load_path(path, parent_target)
+            except erlab.interactive.utils._ConflictingToolState:
+                # Skipping this editor would leave its graph results in the import.
+                raise
             except Exception as exc:
                 self._record_skipped_workspace_node(path, exc)
                 return None
@@ -2235,15 +2480,12 @@ class _WorkspaceLoader:
                 workspace_path=fname,
                 manifest=manifest,
                 profiler=profiler,
-            ),
+                incoming_extension_state=incoming_extension_state,
+                selected_paths=selected_paths,
+            ) as reserved_uids,
             maybe_guard,
         ):
             load_dialog_ref = workspace_load_dialog
-            reserved_uids = self._reserve_workspace_uids(
-                manifest,
-                incoming_extension_state,
-                selected_paths=selected_paths,
-            )
             if incoming_extension_state is not None:
                 incoming_extension_state = incoming_extension_state.copy()
                 incoming_extension_state.rebase_nodes(reserved_uids)
@@ -2261,9 +2503,13 @@ class _WorkspaceLoader:
             if loaded_count == 0 and self._skipped_workspace_nodes:
                 self._raise_no_workspace_windows_loaded()
             with profiler.stage("link/layout restore"):
-                self._manager._lineage_controller._rebase_loaded_workspace_dependency_refs(
-                    loaded_targets_by_uid
+                self._restore_workspace_dependencies(
+                    loaded_targets_by_uid,
+                    manifest,
+                    replace=replace,
+                    legacy_payloads=legacy_payloads,
                 )
+                legacy_payloads.clear()
                 self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
             if replace:
                 with profiler.stage("link/layout restore"):
@@ -2281,29 +2527,26 @@ class _WorkspaceLoader:
     def _restore_replaced_workspace(
         self,
         backup_tree: xr.DataTree,
+        pending_images: Mapping[str, tuple[pathlib.Path, str] | None],
     ) -> None:
         self._manager.remove_all_tools()
         self._controller._drain_workspace_restore_events()
-        self._load_workspace_roots(backup_tree, [str(key) for key in backup_tree])
+        self._load_workspace_roots(
+            backup_tree,
+            [str(key) for key in backup_tree],
+            pending_images=pending_images,
+        )
         self._load_workspace_figures(backup_tree)
         self._controller._drain_workspace_restore_events()
 
     def _restore_replaced_workspace_file(self, path: pathlib.Path) -> None:
         self._manager.remove_all_tools()
         self._controller._drain_workspace_restore_events()
-        root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(path)
-        schema_version, manifest = workspace_format._workspace_file_metadata_from_attrs(
-            root_attrs
-        )
-        if (
-            workspace_format._workspace_schema_uses_immutable_generations(
-                schema_version
-            )
-            and manifest is not None
-        ):
+        _, generation = workspace_arrays._read_workspace_header(path)
+        if generation is not None:
             self._from_h5py_workspace_file(
                 path,
-                manifest,
+                generation.manifest,
                 replace=False,
                 mark_dirty=False,
             )
@@ -2318,12 +2561,59 @@ class _WorkspaceLoader:
             )
         self._controller._drain_workspace_restore_events()
 
+    def _recoverable_pending_images(
+        self,
+        backup: _WorkspaceReplaceBackup,
+        tree: xr.DataTree,
+        *,
+        compare_contents: bool,
+    ) -> dict[str, tuple[pathlib.Path, str] | None]:
+        verified: set[FileVersion] = set()
+        for version in set(backup.backing_versions.values()):
+            with contextlib.suppress(OSError):
+                version.verify()
+                verified.add(version)
+        result: dict[str, tuple[pathlib.Path, str] | None] = {}
+        checked: dict[tuple[pathlib.Path, str], bool] = {}
+        cache = workspace_arrays._WorkspaceImageBackupCache()
+        for key, payload in backup.pending_images.items():
+            usable = backup.backing_versions.get(payload) in verified
+            if usable and compare_contents:
+                # Windows file change time can report creation time. Compare
+                # the captured variables before reconnecting an old window.
+                if payload not in checked:
+                    checked[payload] = False
+                    try:
+                        current = self._read_workspace_imagetool_payload_dataset(
+                            *payload, load_data=True, image_backup=cache
+                        )
+                        expected = typing.cast(
+                            "xr.DataTree", tree[f"{key}/imagetool"]
+                        ).to_dataset(inherit=False)
+                        checked[payload] = (
+                            workspace_arrays._WorkspaceDatasetSharing._equal(
+                                current, expected
+                            )
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Cannot verify pending ImageTool %s", key, exc_info=True
+                        )
+                usable = checked[payload]
+            result[key] = payload if usable else None
+        return result
+
     def _restore_replaced_workspace_backup(
         self, backup: _WorkspaceReplaceBackup
     ) -> None:
         with self._controller._workspace_load_context():
             if backup.tree is not None:
-                self._restore_replaced_workspace(backup.tree)
+                self._restore_replaced_workspace(
+                    backup.tree,
+                    self._recoverable_pending_images(
+                        backup, backup.tree, compare_contents=os.name == "nt"
+                    ),
+                )
             elif backup.file_path is not None:
                 self._restore_replaced_workspace_file(backup.file_path)
             self._restore_workspace_state_snapshot(backup.snapshot)
@@ -2355,7 +2645,7 @@ class _WorkspaceLoader:
         self._skipped_workspace_nodes = []
         opened_tree = tree
         try:
-            if not self._is_datatree_workspace(tree):
+            if not workspace_format._has_workspace_marker(tree.attrs):
                 raise ValueError("Not a valid workspace file")
 
             schema_version, manifest = (
@@ -2397,7 +2687,6 @@ class _WorkspaceLoader:
                 else contextlib.nullcontext()
             )
             loaded_targets_by_uid: dict[str, int | str] = {}
-            reserved_uids: dict[str, str] = {}
             with (
                 erlab.interactive.utils.wait_dialog(
                     self._manager, "Loading workspace..."
@@ -2407,12 +2696,11 @@ class _WorkspaceLoader:
                     workspace_path=workspace_file_path,
                     manifest=manifest,
                     profiler=profiler,
-                ),
+                ) as reserved_uids,
                 maybe_guard,
             ):
                 if replace:
                     self._manager._workspace_state.extension_scripts.clear()
-                reserved_uids = self._reserve_workspace_uids(manifest)
                 root_item = (
                     None if dialog is None else dialog._tree_widget.invisibleRootItem()
                 )
@@ -2441,8 +2729,8 @@ class _WorkspaceLoader:
                 if loaded_count == 0 and self._skipped_workspace_nodes:
                     self._raise_no_workspace_windows_loaded()
                 with profiler.stage("link/layout restore"):
-                    self._manager._lineage_controller._rebase_loaded_workspace_dependency_refs(
-                        loaded_targets_by_uid
+                    self._restore_workspace_dependencies(
+                        loaded_targets_by_uid, manifest, replace=replace
                     )
                     self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
                 if replace:
@@ -2484,13 +2772,6 @@ class _WorkspaceLoader:
         converted = xr.DataTree.from_dict(constructor)
         converted.attrs["imagetool_workspace_schema_version"] = 3
         return converted
-
-    def _is_datatree_workspace(self, tree: xr.DataTree) -> bool:
-        """Check if the given DataTree object is a valid workspace file."""
-        if "imagetool_workspace_schema_version" in tree.attrs:
-            return True
-        # Legacy format
-        return tree.attrs.get("is_itool_workspace", 0) == 1
 
     @staticmethod
     def _tree_item_child_by_key(
@@ -2698,7 +2979,7 @@ class _WorkspaceLoader:
         if state.saved_manifest is not None and pathlib.Path(fname) == state.path:
             return state.saved_manifest
         manifest = None
-        store = getattr(self._controller, "_workspace_store", None)
+        store = self._controller._workspace_store
         if (
             store is not None
             and not store.closed
@@ -2708,10 +2989,7 @@ class _WorkspaceLoader:
                 manifest = store.current_generation().manifest
         if manifest is None:
             with contextlib.suppress(Exception):
-                attrs = workspace_arrays._read_workspace_root_attrs_h5py(fname)
-                _schema, manifest = (
-                    workspace_format._workspace_file_metadata_from_attrs(attrs)
-                )
+                _, manifest = workspace_arrays._read_workspace_metadata(fname)
         return manifest
 
     def _workspace_payload_path_for_uid(
@@ -2720,9 +2998,10 @@ class _WorkspaceLoader:
         uid: str,
     ) -> str:
         manifest = self._workspace_manifest_for_path(fname)
-        payload_path = workspace_format._workspace_manifest_payload_path(manifest, uid)
-        if payload_path is not None:
-            return payload_path
+        if (
+            payload := workspace_format._find_workspace_payload(manifest, uid)
+        ) is not None:
+            return payload[1]
         return self._controller.saving._workspace_payload_path(uid)
 
     def _workspace_data_backing_snapshot(
@@ -2793,16 +3072,14 @@ class _WorkspaceLoader:
                     if old_path is None or old_path not in source_paths:
                         continue
                 rebind_chunks = {} if kind == "dask" else None
-                persistence = node.persistence_view(materialize_pending=False)
             else:
-                persistence = node.persistence_view(materialize_pending=False)
                 rebind_chunks = chunks
                 if rebind_chunks is _WORKSPACE_REBIND_KEEP_CHUNKS:
-                    rebind_chunks = {} if persistence.data_backing == "dask" else None
+                    rebind_chunks = {} if tool.slicer_area.data_chunked else None
             pending.append(
                 (
                     node,
-                    copy.deepcopy(persistence.state),
+                    copy.deepcopy(tool.slicer_area._slicer_state(include_filter=False)),
                     node.name,
                     rebind_chunks,
                 )
@@ -2810,12 +3087,7 @@ class _WorkspaceLoader:
         if not pending:
             return
         manifest = self._workspace_manifest_for_path(fname)
-        payload_paths = {
-            uid: payload_path
-            for uid, _kind, payload_path in (
-                workspace_format._workspace_manifest_payload_entries(manifest)
-            )
-        }
+        payload_paths = workspace_format._workspace_manifest_payload_paths(manifest)
         with self._controller._workspace_load_context():
             for node, state, name, chunks in pending:
                 tool = node.imagetool
@@ -2830,9 +3102,94 @@ class _WorkspaceLoader:
                     or self._controller.saving._workspace_payload_path(node.uid),
                 )
                 slicer_area.set_data(data, auto_compute=False)
-                slicer_area.state = state
+                slicer_area._set_state(
+                    state,
+                    filter_checkpoint=self._manager._operations.filter_checkpoint(
+                        node.uid
+                    ),
+                )
                 node._set_name(name, manual=False)
                 self._controller._sync_node_workspace_sources(node)
+
+    def _salvage_workspace_images(
+        self,
+        access: _WorkspaceDocumentAccess,
+        profiler: _WorkspaceLoadProfiler,
+        images: list[dict[str, typing.Any]],
+    ) -> bool:
+        """Open only independent source arrays from a damaged document."""
+        answer = QtWidgets.QMessageBox.question(
+            self._manager,
+            "Recover ImageTool data?",
+            "No complete save was found. Open the available ImageTool data "
+            "without calculation history, display filters or attached tools? "
+            "Use Save As to keep the recovered data in a separate file.",
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.Cancel,
+            QtWidgets.QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return False
+
+        def load() -> bool:
+            read_image = self.pending._workspace_imagetool_source_data_from_payload
+            with (
+                self._controller._workspace_load_context(),
+                self._workspace_node_load(
+                    replace=True,
+                    workspace_path=access.path,
+                    manifest=None,
+                    profiler=profiler,
+                ),
+            ):
+                self._install_extension_scripts(_WorkspaceScriptState(), replace=True)
+                for entry in images:
+                    try:
+                        with workspace_arrays.open_workspace_dataset(
+                            access.path, entry["payload_path"], chunks={}
+                        ) as ds:
+                            attrs = (
+                                workspace_format._restore_workspace_manifest_attrs(
+                                    entry["payload_attrs"]
+                                )
+                                if "payload_attrs" in entry
+                                else ds.attrs
+                            )
+                            data = read_image(
+                                ds,
+                                attrs=attrs,
+                                data_role="source",
+                                name=workspace_format._decode_workspace_attr_text(
+                                    attrs.get("itool_name")
+                                ),
+                                source_input_ndim=attrs.get(
+                                    "manager_node_source_input_ndim"
+                                ),
+                            )
+                            self._manager.add_imagetool(
+                                ImageTool(data, _in_manager=True, auto_compute=False),
+                                show=False,
+                            )
+                    except Exception as exc:
+                        self._record_skipped_workspace_node(entry["path"], exc)
+                if not self._manager.ntools:
+                    self._raise_no_workspace_windows_loaded()
+                self._restore_workspace_metadata(None)
+            return True
+
+        self._controller._load_with_code_trust(
+            untrusted_document_trust(), replace=True, load=load
+        )
+        state = self._manager._workspace_state
+        state.save_as_only = True
+        state.degraded_reasons = ("Recovered ImageTool source arrays",)
+        self._controller._associate_loaded_workspace_file(
+            access.path,
+            workspace_format._current_workspace_schema_version(),
+            workspace_access=access,
+            rebind_data=False,
+        )
+        return self._finish_workspace_file_load(True)
 
     def _load_workspace_file(
         self,
@@ -2855,11 +3212,10 @@ class _WorkspaceLoader:
         self._missing_workspace_colormaps = []
         self._skipped_workspace_nodes = []
         profiler = _WorkspaceLoadProfiler(fname)
-        schema_version = 1
         nodes_before_load = frozenset(self._manager._tool_graph.nodes)
 
         def _remember_associated_metadata(
-            path: pathlib.Path, manifest: Mapping[str, typing.Any] | None
+            path: pathlib.Path, manifest: dict[str, typing.Any] | None
         ) -> None:
             state = self._manager._workspace_state
             if state.path is None:
@@ -2871,9 +3227,7 @@ class _WorkspaceLoader:
                 if store is None:
                     return
                 manifest = store.current_generation().manifest
-            state.saved_manifest = (
-                None if manifest is None else copy.deepcopy(dict(manifest))
-            )
+            state.saved_manifest = manifest
             state.saved_extension_object_ids = (
                 frozenset()
                 if manifest is None
@@ -2885,193 +3239,152 @@ class _WorkspaceLoader:
                 )
             )
 
-        def _retain_imported_source(
-            access: _WorkspaceDocumentAccess, loaded: bool
-        ) -> bool:
-            finished = self._finish_workspace_file_load(loaded)
-            if finished:
-                candidate_uids = (
-                    frozenset(self._manager._tool_graph.nodes)
-                    if replace
-                    else frozenset(self._manager._tool_graph.nodes) - nodes_before_load
-                )
-                for uid in candidate_uids:
-                    self._controller._sync_node_workspace_sources(
-                        self._manager._tool_graph.nodes[uid]
-                    )
-            return finished
-
         try:
             with self._controller._workspace_document_access_context(fname) as access:
                 with profiler.stage("metadata read"):
                     workspace_storage._recover_workspace_transactions(access.path)
-                try:
-                    with profiler.stage("metadata read"):
-                        root_attrs = workspace_arrays._read_workspace_root_attrs_h5py(
+                    before_read = access.path.stat()
+                    try:
+                        attrs, generation = workspace_arrays._read_workspace_header(
                             access.path
                         )
-                        schema_version, manifest = (
-                            workspace_format._workspace_file_metadata_from_attrs(
-                                root_attrs
+                    except workspace_store.NoValidGenerationError:
+                        if not replace or not associate or select:
+                            raise
+                        with workspace_arrays._open_workspace_h5_file_for_read(
+                            access.path
+                        ) as file:
+                            images = workspace_store.WorkspaceStore.recoverable_images(
+                                file
                             )
-                        )
-                    if (
-                        workspace_format._workspace_schema_uses_immutable_generations(
-                            schema_version
-                        )
-                        and manifest is not None
-                    ):
-                        current_manifest = typing.cast(
-                            "Mapping[str, typing.Any]", manifest
-                        )
-                        load_store = None
-                        owns_load_store = False
-                        store_adopted = False
-                        if associate:
-                            load_store = workspace_store.WorkspaceStore.active(
-                                access.path
-                            )
-                            if load_store is None:
-                                load_store = workspace_store.WorkspaceStore(access.path)
-                                owns_load_store = True
-                        try:
-                            selected_paths: set[str] | None = None
-                            if select:
-                                with profiler.stage("selection dialog setup"):
-                                    dialog = _ChooseFromWorkspaceManifestDialog(
-                                        self._manager, current_manifest
-                                    )
-                                if (
-                                    dialog.exec()
-                                    != QtWidgets.QDialog.DialogCode.Accepted
-                                ):
-                                    return self._finish_workspace_file_load(False)
-                                selected_paths = dialog.selected_paths()
-                            incoming_extension_state = self._prepare_extension_scripts(
-                                access.path,
-                                current_manifest,
-                                selected_paths=selected_paths,
-                            )
-                            incoming_trust = (
-                                self._controller._loaded_workspace_code_trust(
-                                    access.path,
-                                    current_manifest,
-                                    selected_paths=selected_paths,
-                                )
-                            )
-                            loaded = self._controller._load_with_code_trust(
-                                incoming_trust,
-                                replace=replace,
-                                load=lambda: self._from_h5py_workspace_file(
-                                    access.path,
-                                    current_manifest,
-                                    replace=replace,
-                                    mark_dirty=mark_dirty,
-                                    selected_paths=selected_paths,
-                                    profiler=profiler,
-                                    incoming_extension_state=(incoming_extension_state),
-                                ),
-                            )
-                            if loaded and associate:
-                                self._controller._associate_loaded_workspace_file(
-                                    access.path,
-                                    schema_version,
-                                    native=native,
-                                    workspace_access=access,
-                                    rebind_data=False,
-                                )
-                                _remember_associated_metadata(access.path, manifest)
-                                store_adopted = (
-                                    self._controller._workspace_store is load_store
-                                )
-                                if replace:
-                                    self._restore_workspace_option_overrides(manifest)
-                                    self._restore_workspace_loader_state(
-                                        manifest, apply_explorer=False
-                                    )
-                            if loaded:
-                                self._manager._extensions.notify_unavailable_workspace_requirements()
-                            return _retain_imported_source(access, loaded)
-                        finally:
-                            if (
-                                owns_load_store
-                                and not store_adopted
-                                and load_store is not None
-                            ):
-                                load_store.close()
-                except Exception:
-                    if workspace_format._workspace_schema_uses_immutable_generations(
-                        schema_version
-                    ):
-                        raise
-                    logger.debug(
-                        "Failed h5py workspace load path; falling back to DataTree",
-                        exc_info=True,
+                        if not images:
+                            raise
+                        return self._salvage_workspace_images(access, profiler, images)
+                    # Recovery can select a released save after a failed migration.
+                    schema_version = (
+                        workspace_format._workspace_schema_version_from_attrs(attrs)
+                        if generation is None
+                        else generation.manifest["schema_version"]
                     )
-                fallback_store = None
-                owns_fallback_store = False
-                fallback_store_adopted = False
+
+                owned_store = None
                 if (
                     associate
                     and schema_version
                     >= _persistence_constants.WORKSPACE_LEGACY_SCHEMA_VERSION
+                    and workspace_store.WorkspaceStore.active(access.path) is None
                 ):
-                    fallback_store = workspace_store.WorkspaceStore.active(access.path)
-                    if fallback_store is None:
-                        fallback_store = workspace_store.WorkspaceStore(access.path)
-                        owns_fallback_store = True
+                    owned_store = workspace_store.WorkspaceStore(access.path)
+                    if generation is not None:
+                        owned_store.remember_objects(generation, before_read)
+                manifest: dict[str, typing.Any] | None
                 try:
-                    with profiler.stage("metadata read"):
-                        tree = workspace_arrays.open_workspace_datatree(
-                            access.path, chunks=None
+                    if generation is not None:
+                        # Restore can remap IDs. Keep the verified copy private.
+                        current_manifest = copy.deepcopy(generation.manifest)
+                        selected_paths: set[str] | None = None
+                        if select:
+                            with profiler.stage("selection dialog setup"):
+                                dialog = _ChooseFromWorkspaceManifestDialog(
+                                    self._manager, current_manifest
+                                )
+                            if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                                return self._finish_workspace_file_load(False)
+                            selected_paths = dialog.selected_paths()
+                        incoming_extension_state = self._prepare_extension_scripts(
+                            access.path,
+                            current_manifest,
+                            selected_paths=selected_paths,
                         )
-                        schema_version, manifest = (
-                            workspace_format._workspace_file_metadata_from_attrs(
-                                tree.attrs
-                            )
+                        incoming_trust = self._controller._loaded_workspace_code_trust(
+                            access.path,
+                            current_manifest,
+                            selected_paths=selected_paths,
                         )
-                    incoming_trust = self._controller._legacy_workspace_code_trust(
-                        access.path
-                    )
-                    loaded = self._controller._load_with_code_trust(
-                        incoming_trust,
-                        replace=replace,
-                        load=lambda: self._from_datatree(
-                            tree,
+                        loaded = self._controller._load_with_code_trust(
+                            incoming_trust,
                             replace=replace,
-                            mark_dirty=mark_dirty,
-                            select=select,
-                            workspace_file_path=access.path,
-                            profiler=profiler,
-                        ),
-                    )
-                    if replace:
-                        self._manager._workspace_state.save_as_only = False
-                        self._manager._workspace_state.degraded_reasons = ()
+                            load=lambda: self._from_h5py_workspace_file(
+                                access.path,
+                                current_manifest,
+                                replace=replace,
+                                mark_dirty=mark_dirty,
+                                selected_paths=selected_paths,
+                                profiler=profiler,
+                                incoming_extension_state=incoming_extension_state,
+                            ),
+                        )
+                        manifest = current_manifest
+                    else:
+                        with profiler.stage("metadata read"):
+                            tree = workspace_arrays.open_workspace_datatree(
+                                access.path, chunks=None
+                            )
+                            schema_version, manifest = (
+                                workspace_format._workspace_file_metadata_from_attrs(
+                                    tree.attrs
+                                )
+                            )
+                        incoming_trust = self._controller._legacy_workspace_code_trust(
+                            access.path
+                        )
+                        loaded = self._controller._load_with_code_trust(
+                            incoming_trust,
+                            replace=replace,
+                            load=lambda: self._from_datatree(
+                                tree,
+                                replace=replace,
+                                mark_dirty=mark_dirty,
+                                select=select,
+                                workspace_file_path=access.path,
+                                profiler=profiler,
+                            ),
+                        )
+                        if replace:
+                            self._manager._workspace_state.save_as_only = False
+                            self._manager._workspace_state.degraded_reasons = ()
                     if loaded and associate:
+                        if self._skipped_workspace_nodes:
+                            # A reader failure can leave useful data in a window
+                            # that this installation could not restore.
+                            state = self._manager._workspace_state
+                            state.save_as_only = True
+                            state.degraded_reasons += (
+                                "Some windows could not be loaded",
+                            )
                         self._controller._associate_loaded_workspace_file(
                             access.path,
                             schema_version,
                             native=native,
                             workspace_access=access,
+                            rebind_data=generation is None,
                         )
-                        _remember_associated_metadata(access.path, manifest)
-                        fallback_store_adopted = (
-                            self._controller._workspace_store is fallback_store
+                        _remember_associated_metadata(
+                            access.path,
+                            generation.manifest if generation is not None else manifest,
                         )
                         if replace:
                             self._restore_workspace_option_overrides(manifest)
                             self._restore_workspace_loader_state(
                                 manifest, apply_explorer=False
                             )
-                    return _retain_imported_source(access, loaded)
+                    if loaded and generation is not None:
+                        self._manager._extensions.notify_unavailable_workspace_requirements()
+                    if not self._finish_workspace_file_load(loaded):
+                        return False
+                    nodes = self._manager._tool_graph.nodes
+                    for uid, node in nodes.items():
+                        if replace or uid not in nodes_before_load:
+                            self._controller._sync_node_workspace_sources(node)
+                    if associate and replace and not select:
+                        self._controller.saving._bind_display_base(generation)
+                    return True
                 finally:
                     if (
-                        owns_fallback_store
-                        and not fallback_store_adopted
-                        and fallback_store is not None
+                        owned_store is not None
+                        and self._controller._workspace_store is not owned_store
                     ):
-                        fallback_store.close()
+                        owned_store.close()
         finally:
             self._missing_workspace_colormaps = previous_missing_colormaps
             self._skipped_workspace_nodes = previous_skipped_nodes

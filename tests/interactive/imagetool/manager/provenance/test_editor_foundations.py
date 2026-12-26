@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import gc
 import pathlib
 import types
@@ -20,15 +21,12 @@ import erlab.interactive.imagetool.manager._extensions._dialogs as extension_dia
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab.interactive._code_trust import (
-    issue_complete_execution_capability,
-    new_document_trust,
-)
-from erlab.interactive.imagetool._load_source import (
+from erlab._provenance._files import (
     _deserialize_loader_kwargs,
+    _load_provenance_from_file_details,
     _serialize_loader_kwargs,
 )
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
     FileLoadSource,
@@ -42,13 +40,12 @@ from erlab.interactive.imagetool._provenance._model import (
     full_data,
     script,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AffineCoordOperation,
     AssignAttrsOperation,
     AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
-    AverageOperation,
     BoxcarFilterOperation,
     CoarsenOperation,
     DenoiseOperation,
@@ -75,7 +72,11 @@ from erlab.interactive.imagetool._provenance._operations import (
     ThinOperation,
     UniformInterpolationOperation,
 )
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
+from erlab._provenance._trust import provenance_code_trust_entries
+from erlab.interactive._code_trust import (
+    issue_complete_execution_capability,
+    new_document_trust,
+)
 from erlab.interactive.imagetool.dialogs import SelectionDialog
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
@@ -87,8 +88,7 @@ from erlab.interactive.imagetool.manager._provenance_edit import (
     _files as provenance_edit_files,
 )
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
-
-from ._common import (
+from tests.interactive.imagetool.manager.provenance._common import (
     _fake_edit_controller,
     _fake_edit_node,
     _manager_provenance_file_spec,
@@ -148,6 +148,102 @@ def test_file_load_edit_dialog_uses_loader_options_widget(qtbot) -> None:
         "engine": "h5netcdf",
         "chunks": {"x": 1},
     }
+
+
+@pytest.mark.parametrize(
+    "settings", [{}, {"chunks": {}}, {"chunks": "auto"}, {"chunks": {"x": 2}}]
+)
+def test_file_load_editor_matches_engine_and_keeps_chunk_settings(qtbot, settings):
+    kwargs = {"engine": "h5netcdf", **settings}
+    spec = _load_provenance_from_file_details(
+        pathlib.Path("scan.h5"),
+        (xr.open_dataarray, kwargs, FileDataSelection(kind="dataarray")),
+    )
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    choices = {
+        "Other": (xr.open_dataarray, {"engine": "zarr", "chunks": "auto"}),
+        "Generic": (xr.open_dataarray, {}),
+        "HDF5": (xr.open_dataarray, {"engine": "h5netcdf", "chunks": "auto"}),
+    }
+    dialog = provenance_edit_files._FileLoadEditDialog(
+        spec.file_load_source,
+        parent,
+        file_loaders=lambda _path: choices,
+    )
+    qtbot.addWidget(dialog)
+    assert dialog.loader_options.checked_filter() == ("HDF5", xr.open_dataarray, kwargs)
+    assert choices["HDF5"][1]["chunks"] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("loader", "selection"),
+    [
+        (xr.open_dataarray, FileDataSelection(kind="dataarray")),
+        (xr.open_dataset, FileDataSelection(kind="dataset_variable", value="signal")),
+        (
+            xr.open_datatree,
+            FileDataSelection(kind="datatree_variable", value=("/run", "signal")),
+        ),
+    ],
+)
+def test_graph_file_load_keeps_recorded_reader_outside_open_menu(
+    qtbot, loader, selection
+):
+    kwargs = {"chunks": {"x": 2}}
+    spec = _load_provenance_from_file_details(
+        pathlib.Path("scan.nc"), (loader, kwargs, selection)
+    )
+    source = spec.file_load_source
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    dialog = provenance_edit_files._FileLoadEditDialog(source, parent, graph_load=True)
+    qtbot.addWidget(dialog)
+    assert dialog.loader_options.checked_filter()[1:] == (loader, kwargs)
+    dialog.path_edit.setText("moved.nc")
+    edited = dialog.provenance_spec(active_name="scan", replay_steps=())
+    assert edited.file_load_source.replay_call == source.replay_call
+    if loader is not xr.open_dataarray:
+        assert len(dialog.loader_options._valid_loaders) == 1
+
+
+def test_graph_file_load_filters_choices_during_path_edits(qtbot, example_loader):
+    plugin = example_loader()
+    kwargs = {"engine": "h5netcdf", "chunks": {"x": 2}}
+    spec = _load_provenance_from_file_details(
+        pathlib.Path("scan.h5"),
+        (xr.open_dataarray, kwargs, FileDataSelection(kind="dataarray")),
+    )
+
+    def file_loaders(path):
+        choices = {"Plugin": (plugin.load, {}), "Dataset": (xr.load_dataset, {})}
+        if path.suffix == ".h5":
+            choices["HDF5"] = (
+                xr.open_dataarray,
+                {"engine": "h5netcdf", "chunks": "auto"},
+            )
+        if path.suffix == ".ibw":
+            choices["Igor"] = (xr.load_dataarray, {"engine": "erlab-igor"})
+        return choices
+
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    dialog = provenance_edit_files._FileLoadEditDialog(
+        spec.file_load_source,
+        parent,
+        graph_load=True,
+        file_loaders=file_loaders,
+    )
+    qtbot.addWidget(dialog)
+    assert list(dialog.loader_options._valid_loaders) == ["HDF5"]
+    dialog.kwargs_edit.setText("engine='h5netcdf', chunks={'x': 3}")
+    for name in ("moved", "moved.h5"):
+        dialog.path_edit.setText(name)
+        assert len(dialog.loader_options._valid_loaders) == 1
+        assert dialog.loader_options.checked_filter()[2]["chunks"] == {"x": 3}
+    dialog.path_edit.setText("moved.ibw")
+    assert list(dialog.loader_options._valid_loaders) == ["Igor"]
+    assert dialog.loader_options.checked_filter()[2] == {"engine": "erlab-igor"}
 
 
 def test_file_load_edit_dialog_falls_back_to_unfiltered_loaders(
@@ -210,9 +306,12 @@ def test_file_load_edit_dialog_edits_extension_loader_parameters(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
+    from erlab._provenance._settings import ExecutionSettings
+
     data_path = tmp_path / "scan.txt"
     data_path.write_text("1\n")
     source_hash = "a" * 64
+    settings = ExecutionSettings.from_options({"arithmetic_join": "outer"})
     descriptor = erlab.extensions.LoaderDescriptor(
         id="load_lab_data",
         name="Load Lab Data",
@@ -235,9 +334,13 @@ def test_file_load_edit_dialog_edits_extension_loader_parameters(
         loader_id = "load_lab_data"
         __name__ = "load"
 
-        def __init__(self) -> None:
+        def __init__(self, execution=None) -> None:
             self.source_hash = source_hash
             self.descriptor = descriptor
+            self.execution = execution
+
+        def for_submission(self, execution):
+            return _LoaderCall(execution)
 
         def __call__(self, path: pathlib.Path, **kwargs: typing.Any) -> xr.DataArray:
             del path, kwargs
@@ -255,6 +358,7 @@ def test_file_load_edit_dialog_edits_extension_loader_parameters(
             target="lab_loader.py",
             source_hash=source_hash,
             capability_id="load_lab_data",
+            execution=settings,
             kwargs=_serialize_loader_kwargs({"scale": 2.0}),
             selection=FileDataSelection(kind="dataarray"),
         ),
@@ -308,6 +412,7 @@ def test_file_load_edit_dialog_edits_extension_loader_parameters(
     assert replay_call.target == "lab_loader.py"
     assert replay_call.source_hash == source_hash
     assert replay_call.capability_id == "load_lab_data"
+    assert replay_call.execution == settings
     assert _deserialize_loader_kwargs(replay_call.kwargs) == {"scale": 3.0}
 
     parameter_dialog_accepted = False
@@ -352,6 +457,58 @@ def test_file_load_edit_dialog_does_not_substitute_for_missing_extension_loader(
                 "Unrelated loader (*.txt)": (xr.load_dataarray, {})
             },
         )
+
+
+def test_unavailable_file_loader_stops_edit_before_replay(qtbot, monkeypatch, tmp_path):
+    path = tmp_path / "scan.h5"
+    spec = _manager_replay_file_spec(path)
+    node = _fake_edit_node(spec)
+    controller = _fake_edit_controller(node)
+    qtbot.addWidget(controller._manager)
+    reasons = []
+    monkeypatch.setattr(controller, "_show_unavailable", reasons.append)
+    monkeypatch.setattr(
+        controller, "_show_failed", lambda title, exc: pytest.fail(f"{title}: {exc}")
+    )
+    controller._manager._available_file_loaders = lambda _path: {
+        "Other": (xr.load_dataset, {})
+    }
+    row = next(
+        row
+        for row in spec.display_rows()
+        if row.edit_ref is not None and row.edit_ref.kind == "file_load"
+    )
+    controller.edit_row(row)
+    controller.edit_file_load_source(node, path)
+    assert len(reasons) == 2
+    assert all("xarray.load_dataarray" in reason for reason in reasons)
+    assert node.displayed_provenance_spec == spec
+
+
+def test_loader_disappears_during_path_edit(qtbot):
+    spec = _manager_replay_file_spec(pathlib.Path("scan.h5"))
+    choices = {"HDF5": (xr.load_dataarray, {"engine": "h5netcdf"})}
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    dialog = provenance_edit_files._FileLoadEditDialog(
+        spec.file_load_source, parent, file_loaders=lambda _path: choices.copy()
+    )
+    qtbot.addWidget(dialog)
+    dialog.kwargs_edit.setText("engine='h5netcdf', mask_and_scale=False")
+    ok = dialog.button_box.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+    saved = choices.pop("HDF5")
+    dialog.path_edit.setText("moved")
+    assert not ok.isEnabled()
+    assert not dialog.loader_options.isEnabled()
+    choices["Other"] = (xr.load_dataset, {})
+    dialog.path_edit.setText("moved.h5")
+    assert not ok.isEnabled()
+    assert not dialog.batch_note.isHidden()
+    choices.clear()
+    choices["HDF5"] = saved
+    dialog.path_edit.setText("replacement.h5")
+    assert ok.isEnabled()
+    assert dialog.loader_options.checked_filter()[2]["mask_and_scale"] is False
 
 
 def test_missing_extension_loader_provenance_is_not_editable(
@@ -526,6 +683,12 @@ def test_file_load_edit_dialog_allows_loader_change(
     assert replay_call.target == "example"
     assert replay_call.kwargs == {"single": True}
     assert replay_call.selection == FileDataSelection(kind="dataarray")
+
+    node = _fake_edit_node(spec)
+    controller = _fake_edit_controller(node)
+    qtbot.addWidget(controller._manager)
+    with pytest.raises(ValueError, match="file selection"):
+        controller._file_load_change(node, "recorded", spec)
 
 
 def test_file_load_edit_dialog_updates_loader_options_for_replacement_path(
@@ -717,6 +880,66 @@ def test_file_load_edit_dialog_batch_targets_and_path_mapping(
     item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
     multi_suffix_item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
     assert dialog.selected_batch_peers() == ()
+
+
+def test_file_load_batch_limits_only_shared_graph_loaders(qtbot, example_loader):
+    spec = _manager_replay_file_spec(pathlib.Path("scan.h5"))
+    peer_path = pathlib.Path("peer.h5")
+    peer_spec = _load_provenance_from_file_details(
+        peer_path,
+        (
+            xr.load_dataarray,
+            {"engine": "h5netcdf"},
+            FileDataSelection(kind="dataarray"),
+        ),
+    )
+    peer = provenance_edit_files._FileLoadBatchPeer(
+        node=_fake_edit_node(peer_spec, uid="peer"),
+        scope="display",
+        spec=peer_spec,
+        original_path=peer_path,
+        loader_summary="xarray.load_dataarray",
+        revision_id="recorded",
+    )
+    path_only = dataclasses.replace(
+        peer, node=_fake_edit_node(peer_spec, uid="other"), preserve_loader=True
+    )
+    plugin = example_loader()
+    choices = {
+        "HDF5": (xr.load_dataarray, {"engine": "h5netcdf"}),
+        "Plugin": (plugin.load, {}),
+        "Dataset": (xr.load_dataset, {}),
+    }
+    parent = QtWidgets.QWidget()
+    qtbot.addWidget(parent)
+    dialog = provenance_edit_files._FileLoadEditDialog(
+        spec.file_load_source,
+        parent,
+        batch_peers=(peer, path_only),
+        file_loaders=lambda _path: choices,
+    )
+    qtbot.addWidget(dialog)
+    group = dialog.loader_options._button_group
+    ok = dialog.button_box.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+    dialog.loader_options.check_filter("Plugin")
+    assert ok.isEnabled()
+    dialog.batch_apply_check.setChecked(True)
+    assert [button.isEnabled() for button in group.buttons()] == [True, False, False]
+    assert not ok.isEnabled()
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    item = dialog.batch_peer_tree.topLevelItem(0)
+    item.setCheckState(0, QtCore.Qt.CheckState.Unchecked)
+    assert dialog.selected_batch_peers() == (path_only,)
+    assert ok.isEnabled()
+    assert all(button.isEnabled() for button in group.buttons())
+    item.setCheckState(0, QtCore.Qt.CheckState.Checked)
+    dialog.loader_options.check_filter("HDF5")
+    assert ok.isEnabled()
+    assert (
+        dialog.peer_provenance_spec(peer).file_load_source.replay_call
+        == peer_spec.file_load_source.replay_call
+    )
 
 
 def test_file_load_edit_dialog_batch_manual_path_override(
@@ -917,7 +1140,6 @@ def test_file_load_edit_dialog_batch_disabled_without_peers(qtbot) -> None:
         IselOperation(kwargs={"x": 0}),
         SelOperation(kwargs={"x": 1.0}),
         SortByOperation(variables=("x",)),
-        AverageOperation(dims=("x",)),
         QSelAggregationOperation(dims=("x",), func="mean"),
         InterpolationOperation(dim="x", values=[0.0, 1.0]),
         UniformInterpolationOperation(sizes={"x": 3}),
@@ -1044,6 +1266,22 @@ def test_manager_provenance_editor_contract_rejects_group_without_matcher() -> N
         "_MissingGroupMatcherDialog declares ScriptCodeOperation as a grouped editor "
         "but does not override operation_group_for_edit"
     ) in errors
+
+
+def test_group_editor_kind_is_unique_across_operation_types() -> None:
+    class _OtherConversionDialog(imagetool_dialogs.KspaceConversionDialog):
+        __module__ = imagetool_dialogs.__name__
+        operation_types = (ScriptCodeOperation,)
+
+    try:
+        errors = provenance_editors._operation_editor_contract_errors()
+        assert any(
+            "_OtherConversionDialog" in error and "KspaceConversionDialog" in error
+            for error in errors
+        )
+    finally:
+        _OtherConversionDialog.operation_group_kind = None
+        _OtherConversionDialog.operation_types = ()
 
 
 def test_manager_provenance_editor_contract_rejects_mixed_editors() -> None:
@@ -1323,7 +1561,7 @@ def test_manager_selection_provenance_edit_restores_from_high_dimensional_source
             "built-in provenance must not use extension loader execution"
         ),
         execution=types.SimpleNamespace(
-            run_operation=lambda *_args, **_kwargs: pytest.fail(
+            routine_source=lambda *_args, **_kwargs: pytest.fail(
                 "built-in provenance must not use extension execution"
             ),
             capture_replay_sources=lambda: contextlib.nullcontext(
@@ -1395,58 +1633,42 @@ def test_manager_selection_provenance_edit_restores_from_high_dimensional_source
 
 
 def test_manager_source_bound_derivation_rows_are_metadata_only(
-    monkeypatch: pytest.MonkeyPatch,
+    manager_context, monkeypatch
 ) -> None:
-    calls: list[str] = []
+    from erlab.interactive.imagetool import itool
 
-    def record_apply(
-        self: ToolProvenanceOperation,
-        data: xr.DataArray,
-    ) -> xr.DataArray:
-        calls.append(self.op)
-        return data
+    def unexpected_read(*_args, **_kwargs):
+        pytest.fail("History rows must not read or recompute the source")
 
-    monkeypatch.setattr(
-        SymmetrizeNfoldOperation,
-        "apply",
-        record_apply,
-    )
-    monkeypatch.setattr(
-        KspaceConvertOperation,
-        "apply",
-        record_apply,
-    )
+    data = xr.DataArray(np.zeros((3, 4)), dims=("x", "y"))
     source_spec = full_data(
         SymmetrizeNfoldOperation(fold=4, axes=("x", "y")),
         KspaceConvertOperation(),
     )
-    parent = _fake_edit_node(full_data(), uid="parent")
-    parent.current_source_data = lambda: pytest.fail(
-        "metadata rendering must not compute parent source data"
-    )
-    child = _fake_edit_node(
-        None,
-        uid="child",
-        parent_uid="parent",
-        source_spec=source_spec,
-        source_display_spec=source_spec,
-    )
-    child.manager = types.SimpleNamespace(
-        _parent_node=lambda _node: parent,
-        _lineage_controller=types.SimpleNamespace(
-            _has_recorded_script_input=lambda _item: False
-        ),
-    )
-    child.derivation_display_rows_cache_key = (
-        manager_wrapper._ManagedWindowNode.derivation_display_rows_cache_key.fget(child)
-    )
-
-    rows = manager_wrapper._ManagedWindowNode.derivation_display_rows.fget(child)
-
-    assert calls == []
-    assert rows is not None
-    assert any(row.entry.label.startswith("Rotational Symmetrize") for row in rows)
-    assert any(row.entry.label.startswith("Convert to momentum") for row in rows)
+    with manager_context() as manager:
+        root = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        child = manager.add_imagetool_child(
+            itool(data, manager=False, execute=False),
+            root,
+            source_spec=source_spec,
+            show=False,
+        )
+        monkeypatch.setattr(
+            manager._node_for_target(root), "current_source_data", unexpected_read
+        )
+        for operation in (SymmetrizeNfoldOperation, KspaceConvertOperation):
+            monkeypatch.setattr(operation, "apply", unexpected_read)
+        node = manager._node_for_target(child)
+        node._mark_provenance_changed()
+        rows = [row for row in node.derivation_display_rows if row.edit_ref]
+        assert [row.edit_ref for row in rows] == [
+            _ProvenanceStepRef("operation", operation_index=i) for i in (0, 1)
+        ]
+        assert [row.entry for row in rows] == [
+            operation.derivation_entry() for operation in source_spec.operations
+        ]
 
 
 def test_manager_derivation_cache_key_supports_deep_lineages() -> None:
@@ -1582,23 +1804,18 @@ def test_manager_provenance_lightweight_helper_edges() -> None:
         type_badge_text="",
         name="",
     )
-    panel = types.SimpleNamespace(
-        _manager=types.SimpleNamespace(
-            _tool_graph=types.SimpleNamespace(
-                nodes={"parent": parent},
-                root_wrappers={},
-                node_path=lambda _node: None,
-            )
-        )
+    manager = types.SimpleNamespace(
+        _tool_graph=types.SimpleNamespace(
+            nodes={"parent": parent},
+            root_wrappers={},
+            node_path=lambda _node: None,
+        ),
+        _provenance_revisions=_ProvenanceRevisionStore(),
     )
-
-    assert (
-        manager_details_panel._DetailsPanelController._script_input_current_node_label(
-            typing.cast("typing.Any", panel),
-            child,
-        )
-        == "ImageTool child"
+    panel = manager_details_panel._DetailsPanelController(
+        typing.cast("typing.Any", manager)
     )
+    assert panel._script_input_current_node_label(child) == "ImageTool child"
 
     script_input_row = _ProvenanceDisplayRow(
         DerivationEntry("Use data_0 from Input", None),
@@ -1609,14 +1826,14 @@ def test_manager_provenance_lightweight_helper_edges() -> None:
         script_input_path=(0,),
     )
     assert (
-        manager_details_panel._DetailsPanelController._script_input_for_row(
+        panel._script_input_for_row(
             full_data(),
             script_input_row,
         )
         is None
     )
     assert (
-        manager_details_panel._DetailsPanelController._script_input_for_row(
+        panel._script_input_for_row(
             script(
                 start_label="Run script",
                 active_name="derived",
@@ -1658,7 +1875,7 @@ def test_manager_trust_required_script_can_reload_and_rebuilds_trusted(
                 "built-in provenance must not use extension loader execution"
             ),
             execution=types.SimpleNamespace(
-                run_operation=lambda *_args, **_kwargs: pytest.fail(
+                routine_source=lambda *_args, **_kwargs: pytest.fail(
                     "built-in provenance must not use extension execution"
                 )
             ),
@@ -1880,55 +2097,6 @@ def test_manager_edit_nested_script_code_row_replaces_nested_code(
     assert nested_candidate.operations[0].code == "derived = data + 3"
 
 
-def test_manager_edit_live_script_code_row_replays_with_data_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    parent_data = xr.DataArray([1.0, 2.0], dims=("x",))
-    spec = full_data(
-        ScriptCodeOperation(
-            label="Live user code",
-            code="derived = derived + 1",
-        )
-    )
-    node = _fake_edit_node(spec)
-    node.replay_source_data = parent_data
-    node.has_replay_source = True
-    controller = _fake_edit_controller(node)
-    applied: list[tuple[xr.DataArray, ToolProvenanceSpec]] = []
-
-    class FakeDialog:
-        def __init__(
-            self,
-            operation: ScriptCodeOperation,
-            _parent: QtWidgets.QWidget,
-        ) -> None:
-            assert operation.code == "derived = derived + 1"
-
-        def exec(self) -> int:
-            return int(QtWidgets.QDialog.DialogCode.Accepted)
-
-        def code(self) -> str:
-            return "derived = derived + 3"
-
-    monkeypatch.setattr(provenance_edit_controller, "_ScriptCodeEditDialog", FakeDialog)
-    monkeypatch.setattr(
-        controller,
-        "_replace_node_data",
-        lambda _node, _scope, data, candidate, _filter, **_kwargs: applied.append(
-            (data, candidate)
-        ),
-    )
-
-    row = spec.display_rows()[1]
-    assert controller.can_edit_row(row) == (True, "")
-    controller.edit_row(row)
-
-    assert len(applied) == 1
-    xr.testing.assert_identical(applied[0][0], parent_data + 3)
-    assert applied[0][1].kind == "full_data"
-    assert applied[0][1].operations[0].code == "derived = derived + 3"
-
-
 def test_manager_edit_script_code_trust_cancel_does_not_show_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1986,7 +2154,7 @@ def _staged_replay_controller():
         _provenance_revisions=store,
         _tool_graph=types.SimpleNamespace(nodes={}),
         _extensions=types.SimpleNamespace(
-            execution=types.SimpleNamespace(run_operation=None), replay_loader=None
+            execution=types.SimpleNamespace(routine_source=None), replay_loader=None
         ),
         _workspace_controller=types.SimpleNamespace(
             issue_code_execution_capability=lambda *_args, **_kwargs: None
@@ -2028,11 +2196,60 @@ def test_rebuild_discarded_captures_on_execution_failure() -> None:
     )
     initial = store.revision_ids
     for _ in range(3):
-        with pytest.raises(manager_widgets._ScriptRebuildError) as error:
+        with pytest.raises(ValueError, match="missing"):
             controller._rebuild_script_provenance(spec)
-        assert "ValueError:" in error.value.details
-        assert "missing" in error.value.details
         assert store.revision_ids == initial
+
+
+def test_rebuild_denoise_from_split_checkpoint(monkeypatch):
+    from erlab.analysis.image.ml import _denoise
+    from tests.interactive.imagetool.manager.helpers import _exec_generated_code
+    from tests.interactive.imagetool.manager.provenance._common import (
+        _authorize_execution,
+    )
+
+    controller, store, _ = _staged_replay_controller()
+    controller._authorize_provenance_execution = lambda entries, **_: (
+        _authorize_execution(entries)
+    )
+    data = xr.DataArray(
+        np.arange(120.0).reshape(5, 3, 8),
+        coords={"alpha": np.arange(5), "hv": [20, 25, 30], "eV": np.arange(8)},
+        name="scan",
+    )
+    data[0, 0, 0] = np.nan
+    saved = data.chunk(alpha=3, hv=1, eV=2)
+    revision = store.add(saved)
+    spec = script(
+        ScriptCodeOperation(label="Fill gaps", code="derived = scan.fillna(0)"),
+        DenoiseOperation(resize=(6, 6), along="alpha", tta=True, restore_size=False),
+        start_label="Scan",
+        active_name="derived",
+        script_inputs=(
+            ScriptInput(name="scan", revision_id=revision, follow_source=False),
+        ),
+    )
+    monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(_denoise, "_predict", lambda session, image, *a, **kw: image)
+
+    result = controller._rebuild_script_provenance(
+        spec, prefer_recorded_revisions=True
+    ).data
+    code = spec.display_code(input_store=store)
+    assert code
+    copied = _exec_generated_code(code, {"scan": saved})["derived"]
+    expected = erlab.analysis.image.ml.denoise(
+        data.fillna(0),
+        along="alpha",
+        resize=(6, 6),
+        tta=True,
+        restore_size=False,
+        num_threads=1,
+    )
+    for actual in (result, copied):
+        assert actual.chunksizes["hv"] == (1, 1, 1)
+        xr.testing.assert_identical(actual.compute(), expected)
+    assert store.resolve_data(revision).chunks == saved.chunks
 
 
 def test_rebuild_captures_commit_only_when_result_is_adopted() -> None:

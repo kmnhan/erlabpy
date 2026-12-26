@@ -1,48 +1,41 @@
-"""Serialized in-process execution for ImageTool Manager extensions."""
+"""Serialized execution for ImageTool Manager extensions."""
 
 from __future__ import annotations
 
 import collections.abc
 import contextlib
-import copy
 import dataclasses
-import hashlib
 import logging
-import os
+import operator
 import pathlib
-import re
-import sys
 import threading
 import time
 import traceback
 import typing
-import uuid
 from collections import deque
+from concurrent.futures import CancelledError
 
-import numpy as np
 import xarray as xr
 from qtpy import QtCore
 
 import erlab
+from erlab._provenance import CapturedCalculation, CapturedInput
+from erlab._provenance._operations import ExtensionRoutineOperation
+from erlab._provenance._settings import ExecutionSettings
 from erlab.extensions import (
     ExtensionExecutionError,
-    LoadedScript,
+    ExtensionImportError,
+    ExtensionNotFoundError,
+    ExtensionSignatureError,
     LoaderDescriptor,
     RoutineDescriptor,
 )
-from erlab.extensions._api import (
-    _CapabilityStatus,
-    _coerce_call_parameters,
-    _load_script_bytes,
-)
 from erlab.extensions._models import _require_finite_parameter_values, _script_name_key
-from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._model import (
-    compose_display_provenance,
-    full_data,
-)
-from erlab.interactive.imagetool._provenance._operations import (
-    ExtensionRoutineOperation,
+from erlab.extensions._routine import (
+    _descriptors,
+    _load,
+    routine_processes,
+    run_stored_python,
 )
 from erlab.interactive.imagetool.manager._extensions._catalog import (
     _capability_descriptor,
@@ -62,65 +55,13 @@ from erlab.io.dataloader import LoaderBase
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceOperation
+    from erlab.extensions._api import _CapabilityStatus
     from erlab.interactive.imagetool.manager._extensions._catalog import (
         _ExtensionCatalog,
     )
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
 logger = logging.getLogger(__name__)
-
-
-def _manager_module_name(
-    manager_session_id: str,
-    script_name: str,
-    source_hash: str,
-    registered_path: pathlib.Path,
-) -> str:
-    """Return an import name isolated to one manager and local script path."""
-    safe_session_id = re.sub(r"\W", "_", manager_session_id)
-    safe_script_name = re.sub(r"\W", "_", script_name)
-    script_token = hashlib.sha256(_script_name_key(script_name).encode()).hexdigest()[
-        :12
-    ]
-    path_token = hashlib.sha256(os.fspath(registered_path).encode()).hexdigest()[:12]
-    return (
-        f"_erlab_extension_{safe_session_id}_{safe_script_name}_"
-        f"{script_token}_{path_token}_{source_hash}"
-    )
-
-
-def _remove_manager_modules(manager_session_id: str) -> None:
-    """Release script modules after their owning manager stops all workers."""
-    safe_session_id = re.sub(r"\W", "_", manager_session_id)
-    prefix = f"_erlab_extension_{safe_session_id}_"
-    for module_name in tuple(sys.modules):
-        if module_name.startswith(prefix):
-            sys.modules.pop(module_name, None)
-
-
-def _cached_script(
-    modules: dict[tuple[str, str, str], LoadedScript],
-    *,
-    snapshot: _PinnedScript,
-    module_name: str,
-) -> LoadedScript:
-    """Import one exact script once during a manager execution lifetime."""
-    key = (
-        _script_name_key(snapshot.record.script_name),
-        snapshot.record.source_hash,
-        os.fspath(snapshot.registered_path),
-    )
-    loaded = modules.get(key)
-    if loaded is None:
-        loaded = _load_script_bytes(
-            snapshot.source_bytes,
-            snapshot.registered_path,
-            module_name=module_name,
-            expected_source_hash=snapshot.record.source_hash,
-        )
-        modules[key] = loaded
-    return loaded
 
 
 def _extension_error(error: BaseException, action: str) -> Exception:
@@ -130,10 +71,6 @@ def _extension_error(error: BaseException, action: str) -> Exception:
     return ExtensionExecutionError(
         f"Extension {action} stopped with {type(error).__name__}"
     )
-
-
-class _ExtensionSourceLoadFailure(ExtensionExecutionError):
-    """Identify a failure that occurred before extension function invocation."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -195,13 +132,9 @@ def _resolve_execution_capability(
 class _ExtensionRoutineJob:
     """Pinned source and input identity for one queued routine call."""
 
-    job_id: str
     snapshot: _PinnedScript
-    routine: RoutineDescriptor
-    parameters: dict[str, typing.Any]
-    input_uid: str
-    input_snapshot: str
-    input_data: xr.DataArray
+    operation: ExtensionRoutineOperation
+    input_data: CapturedInput
 
     @property
     def script_name(self) -> str:
@@ -215,7 +148,7 @@ class _ExtensionRoutineJob:
 @dataclasses.dataclass(frozen=True)
 class _ExtensionRoutineResult:
     job: _ExtensionRoutineJob
-    output: xr.DataArray | None
+    output: CapturedCalculation | None
     duration: float
     status: typing.Literal["success", "failed", "discarded"]
     traceback_text: str | None = None
@@ -274,6 +207,11 @@ class _ExtensionLoaderCall:
         repr=False, compare=False
     )
 
+    execution: ExecutionSettings | None = None
+
+    def for_submission(self, execution: ExecutionSettings) -> _ExtensionLoaderCall:
+        return dataclasses.replace(self, execution=execution)
+
     @property
     def script_name(self) -> str:
         return self.snapshot.record.script_name
@@ -310,7 +248,7 @@ class _ExtensionLoaderCall:
         self,
         path: pathlib.Path,
         parameters: Mapping[str, typing.Any],
-        script_modules: dict[tuple[str, str, str], LoadedScript],
+        settings: ExecutionSettings,
     ) -> xr.DataArray | xr.Dataset | xr.DataTree:
         """Import and invoke this pinned loader from the extension worker."""
         started = time.perf_counter()
@@ -325,27 +263,17 @@ class _ExtensionLoaderCall:
             "file_path": str(path),
         }
         try:
-            try:
-                logger.info("Importing extension loader source", extra=fields)
-                loaded = _cached_script(
-                    script_modules,
-                    snapshot=self.snapshot,
-                    module_name=_manager_module_name(
-                        self.manager_session_id,
-                        self.script_name,
-                        self.source_hash,
-                        self.registered_path,
-                    ),
-                )
-                entry = loaded.erlab.loaders.get(self.loader_id)
-                entry = _require_loader_entry(self, entry)
-            except BaseException as error:
-                raise _ExtensionSourceLoadFailure(
-                    f"Extension loader {self.loader_id!r} could not be imported"
-                ) from error
-            values = _coerce_call_parameters(entry[1], parameters)
             logger.info("Invoking extension loader", extra=fields)
-            result = _require_loader_output(entry[1](path, **values))
+            result = run_stored_python(
+                settings,
+                _load,
+                self.snapshot.source_bytes,
+                self.registered_path,
+                self.source_hash,
+                self.loader_id,
+                path,
+                parameters,
+            )
         except BaseException:
             logger.exception(
                 "Extension loader failed",
@@ -378,7 +306,6 @@ class _ExtensionLoaderWorker(QtCore.QRunnable):
         path: pathlib.Path,
         parameters: dict[str, typing.Any],
         catalog_store: _ExtensionCatalogStore,
-        script_modules: dict[tuple[str, str, str], LoadedScript],
         *,
         source_is_healthy: Callable[[str, str], bool],
     ) -> None:
@@ -387,7 +314,7 @@ class _ExtensionLoaderWorker(QtCore.QRunnable):
         self.path = path
         self.parameters = parameters
         self.catalog_store = catalog_store
-        self.script_modules = script_modules
+        self.settings = call.execution or ExecutionSettings.capture()
         self.source_is_healthy = source_is_healthy
         self.done = threading.Event()
         self.output: xr.DataArray | xr.Dataset | xr.DataTree | None = None
@@ -440,11 +367,14 @@ class _ExtensionLoaderWorker(QtCore.QRunnable):
                 )
             else:
                 self.output = self.call._invoke(
-                    self.path, self.parameters, self.script_modules
+                    self.path, self.parameters, self.settings
                 )
         except BaseException as error:
             self.traceback_text = traceback.format_exc()
-            self.source_failure = isinstance(error, _ExtensionSourceLoadFailure)
+            self.source_failure = isinstance(
+                error,
+                (ExtensionImportError, ExtensionNotFoundError, ExtensionSignatureError),
+            )
             self.error = _extension_error(error, "loader execution")
         finally:
             self.done.set()
@@ -461,7 +391,6 @@ class _ExtensionValidationWorker(QtCore.QRunnable):
         *,
         manager_session_id: str,
         catalog_store: _ExtensionCatalogStore,
-        script_modules: dict[tuple[str, str, str], LoadedScript],
         check_loader_filter_conflicts: bool = True,
         enable_script: bool = True,
         persist_result: bool = True,
@@ -472,7 +401,7 @@ class _ExtensionValidationWorker(QtCore.QRunnable):
         self.expected_record_generation = expected_record_generation
         self.manager_session_id = manager_session_id
         self.catalog_store = catalog_store
-        self.script_modules = script_modules
+        self.settings = ExecutionSettings.capture()
         self.check_loader_filter_conflicts = check_loader_filter_conflicts
         self.enable_script = enable_script
         self.persist_result = persist_result
@@ -525,8 +454,7 @@ class _ExtensionValidationWorker(QtCore.QRunnable):
                 self.catalog_store,
                 snapshot,
                 expected_record_generation=self.expected_record_generation,
-                manager_session_id=self.manager_session_id,
-                script_modules=self.script_modules,
+                settings=self.settings,
                 check_loader_filter_conflicts=self.check_loader_filter_conflicts,
                 enable_script=self.enable_script,
                 persist_result=self.persist_result,
@@ -573,6 +501,15 @@ class _DecoratedLoaderAdapter(LoaderBase):
         self.name = call.manager_loader_name
         self.description = call.descriptor.summary
         self.extensions = set(call.descriptor.extensions) or None  # type: ignore[misc]
+
+    @property
+    def execution(self) -> ExecutionSettings | None:
+        return self._extension_call.execution
+
+    def for_submission(self, execution: ExecutionSettings) -> Callable:
+        return type(self)(
+            self._extension_call.for_submission(execution)
+        ).load_for_manager
 
     @property
     def script_name(self) -> str:
@@ -632,126 +569,7 @@ class _DecoratedLoaderAdapter(LoaderBase):
 
 
 class _ExtensionWorkerSignals(QtCore.QObject):
-    started = QtCore.Signal()
     finished = QtCore.Signal(object)
-
-
-def _copied_xindexes(data: xr.DataArray) -> dict[typing.Hashable, xr.Index]:
-    """Copy each unique xarray index without splitting shared index groups."""
-    copies: dict[int, xr.Index] = {}
-    indexes: dict[typing.Hashable, xr.Index] = {}
-    for name, index in data.xindexes.items():
-        index_key = id(index)
-        copied = copies.get(index_key)
-        if copied is None:
-            copied = index.copy(deep=True)
-            copies[index_key] = copied
-        indexes[name] = copied
-    return indexes
-
-
-def _readonly_array(data: xr.DataArray) -> xr.DataArray:
-    """Return an isolated xarray wrapper backed by read-only NumPy views."""
-    values = data.data
-    if isinstance(values, np.ndarray):
-        values = values.view()
-        values.flags.writeable = False
-    coordinates: dict[typing.Hashable, xr.Variable] = {}
-    for name, coordinate in data.coords.items():
-        coordinate_data = coordinate.data
-        if isinstance(coordinate_data, np.ndarray):
-            coordinate_data = coordinate_data.view()
-            coordinate_data.flags.writeable = False
-        coordinates[name] = xr.Variable(
-            coordinate.dims,
-            coordinate_data,
-            attrs=copy.deepcopy(coordinate.attrs),
-            encoding=copy.deepcopy(coordinate.encoding),
-        )
-    result = xr.DataArray(
-        xr.Variable(
-            data.dims,
-            values,
-            attrs=copy.deepcopy(data.attrs),
-        ),
-        coords=xr.Coordinates(coordinates, indexes=_copied_xindexes(data)),
-        name=data.name,
-    )
-    result.encoding = copy.deepcopy(data.encoding)
-    for coordinate in result.coords.values():
-        if isinstance(coordinate.data, np.ndarray):
-            coordinate.data.flags.writeable = False
-    return result
-
-
-def _detached_routine_output(
-    output: xr.DataArray, input_data: xr.DataArray
-) -> xr.DataArray:
-    """Detach result buffers that are read-only or still alias the routine input."""
-    input_buffers = tuple(
-        value
-        for value in (
-            input_data.data,
-            *(coordinate.data for coordinate in input_data.coords.values()),
-        )
-        if isinstance(value, np.ndarray)
-    )
-
-    def detached(values: typing.Any) -> tuple[typing.Any, bool]:
-        if not isinstance(values, np.ndarray):
-            return values, False
-        if values.flags.writeable and not any(
-            np.may_share_memory(values, source) for source in input_buffers
-        ):
-            return values, False
-        return values.copy(), True
-
-    values, data_changed = detached(output.data)
-    coordinates: dict[typing.Hashable, xr.Variable] = {}
-    coordinates_changed = False
-    for name, coordinate in output.coords.items():
-        coordinate_values, changed = detached(coordinate.data)
-        coordinates_changed |= changed
-        coordinates[name] = xr.Variable(
-            coordinate.dims,
-            coordinate_values,
-            attrs=dict(coordinate.attrs),
-            encoding=dict(coordinate.encoding),
-        )
-    if not data_changed and not coordinates_changed:
-        return output
-    result = xr.DataArray(
-        xr.Variable(
-            output.dims,
-            values,
-            attrs=dict(output.attrs),
-        ),
-        coords=xr.Coordinates(coordinates, indexes=_copied_xindexes(output)),
-        name=output.name,
-    )
-    result.encoding = dict(output.encoding)
-    return result
-
-
-def _require_loader_entry(
-    call: _ExtensionLoaderCall,
-    entry: tuple[LoaderDescriptor, Callable[..., typing.Any]] | None,
-) -> tuple[LoaderDescriptor, Callable[..., typing.Any]]:
-    if entry is None:
-        raise ExtensionExecutionError(
-            f"Loader {call.loader_id!r} is missing from the registered source"
-        )
-    return entry
-
-
-def _require_loader_output(
-    value: typing.Any,
-) -> xr.DataArray | xr.Dataset | xr.DataTree:
-    if isinstance(value, (xr.DataArray, xr.Dataset, xr.DataTree)):
-        return value
-    raise ExtensionExecutionError(
-        f"Loader returned {type(value).__name__}; expected an xarray object"
-    )
 
 
 def _xarray_log_fields(
@@ -786,25 +604,6 @@ def _xarray_log_fields(
     return fields
 
 
-def _require_routine(
-    loaded: erlab.extensions.LoadedScript, routine_id: str
-) -> tuple[RoutineDescriptor, Callable[..., typing.Any]]:
-    entry = loaded.erlab.routines.get(routine_id)
-    if entry is None:
-        raise ExtensionExecutionError(
-            f"Routine {routine_id!r} is missing from the registered source"
-        )
-    return entry
-
-
-def _require_dataarray(value: typing.Any) -> xr.DataArray:
-    if not isinstance(value, xr.DataArray):
-        raise ExtensionExecutionError(
-            f"Routine returned {type(value).__name__}; expected DataArray"
-        )
-    return value
-
-
 def _reject_builtin_loader_filter_conflicts(
     record: _ScriptRecord,
 ) -> None:
@@ -827,8 +626,7 @@ def _validate_script_snapshot(
     snapshot: _PinnedScript,
     *,
     expected_record_generation: int,
-    manager_session_id: str,
-    script_modules: dict[tuple[str, str, str], LoadedScript],
+    settings: ExecutionSettings,
     check_loader_filter_conflicts: bool = True,
     enable_script: bool = True,
     persist_result: bool = True,
@@ -839,18 +637,13 @@ def _validate_script_snapshot(
         raise _ExtensionCatalogConflictError(
             f"Script {record.script_name!r} changed before validation"
         )
-    loaded = _cached_script(
-        script_modules,
-        snapshot=snapshot,
-        module_name=_manager_module_name(
-            manager_session_id,
-            record.script_name,
-            record.source_hash,
-            snapshot.registered_path,
-        ),
+    routines, loaders = run_stored_python(
+        settings,
+        _descriptors,
+        snapshot.source_bytes,
+        snapshot.registered_path,
+        record.source_hash,
     )
-    routines = tuple(item[0] for item in loaded.erlab.routines.values())
-    loaders = tuple(item[0] for item in loaded.erlab.loaders.values())
     validated_record = record.model_copy(
         update={
             "routines": routines,
@@ -880,59 +673,34 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
         *,
         manager_session_id: str,
         catalog_store: _ExtensionCatalogStore,
-        script_modules: dict[tuple[str, str, str], LoadedScript],
         source_is_healthy: Callable[[str, str], bool],
     ) -> None:
         super().__init__()
-        # Cancellation can inspect this runnable after its result is queued for the
-        # GUI thread. The caller retains ownership so tryTake cannot use a deleted task.
+        # The Manager retains the worker until it handles completion or shuts down.
         self.setAutoDelete(False)
         self.job = job
         self.manager_session_id = manager_session_id
         self.catalog_store = catalog_store
-        self.script_modules = script_modules
         self.source_is_healthy = source_is_healthy
         self.signals = _ExtensionWorkerSignals()
-        self.result: _ExtensionRoutineResult | None = None
-        self.done = threading.Event()
-        self._started = threading.Event()
-
-    @property
-    def started(self) -> bool:
-        """Return whether this job passed its queued-state enablement check."""
-        return self._started.is_set()
-
-    def discard_pending(self) -> None:
-        """Finish a job that the thread pool removed before execution."""
-        result = _ExtensionRoutineResult(
-            job=self.job,
-            output=None,
-            duration=0.0,
-            status="discarded",
-        )
-        self.result = result
-        try:
-            self.signals.finished.emit(result)
-        finally:
-            self.done.set()
 
     def run(self) -> None:
         started = time.perf_counter()
-        output: xr.DataArray | None = None
+        output: CapturedCalculation | None = None
         status: typing.Literal["success", "failed", "discarded"] = "failed"
         traceback_text: str | None = None
         source_failure = False
+        operand = self.job.input_data
         fields: dict[str, typing.Any] = {
             "manager_session_id": self.manager_session_id,
             "catalog_generation": self.job.snapshot.catalog_generation,
             "extension_script_name": self.job.script_name,
             "extension_source_hash": self.job.source_hash,
-            "capability_id": self.job.routine.id,
+            "capability_id": self.job.operation.routine_id,
             "extension_source": str(self.job.snapshot.registered_path),
-            "parameters": self.job.parameters,
-            "input_uid": self.job.input_uid,
-            "input_snapshot": self.job.input_snapshot,
-            "input": _xarray_log_fields(self.job.input_data),
+            "parameters": self.job.operation.parameters,
+            "input_uid": operand.entry_id,
+            "input_revision": operand.revision_id,
         }
         try:
             resolution = _resolve_execution_capability(
@@ -940,7 +708,7 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
                 self.job.script_name,
                 self.job.source_hash,
                 "routine",
-                self.job.routine.id,
+                self.job.operation.routine_id,
                 source_is_healthy=self.source_is_healthy,
             )
             if resolution.status != "ready":
@@ -953,37 +721,26 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
                     },
                 )
                 return
-            self._started.set()
-            self.signals.started.emit()
             logger.info("Importing extension source", extra=fields)
-            module_name = _manager_module_name(
-                self.manager_session_id,
-                self.job.script_name,
-                self.job.source_hash,
-                self.job.snapshot.registered_path,
-            )
+            script = self.job.snapshot.registered_path, self.job.snapshot.source_bytes
             try:
-                loaded = _cached_script(
-                    self.script_modules,
-                    snapshot=self.job.snapshot,
-                    module_name=module_name,
+                result = CapturedCalculation(
+                    self.job.operation,
+                    (operand,),
+                    routine_source=lambda *_: contextlib.nullcontext(script),
                 )
-                entry = _require_routine(loaded, self.job.routine.id)
-            except BaseException as error:
+                data = result.data
+            except (
+                ExtensionImportError,
+                ExtensionNotFoundError,
+                ExtensionSignatureError,
+            ):
                 source_failure = True
-                raise _ExtensionSourceLoadFailure(
-                    f"Extension routine {self.job.routine.id!r} could not be imported"
-                ) from error
-            parameters = _coerce_call_parameters(entry[1], self.job.parameters)
-            logger.info("Invoking extension routine", extra=fields)
-            result = _require_dataarray(
-                entry[1](_readonly_array(self.job.input_data), **parameters)
-            )
-            result = _detached_routine_output(result, self.job.input_data)
-            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(result)
+                raise
+            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(data)
             output = result
             status = "success"
-            fields["output"] = _xarray_log_fields(result)
+            fields["output"] = _xarray_log_fields(data)
         except BaseException:
             traceback_text = traceback.format_exc()
             logger.exception(
@@ -1014,11 +771,7 @@ class _ExtensionRoutineWorker(QtCore.QRunnable):
                 traceback_text=traceback_text,
                 source_failure=source_failure,
             )
-            self.result = result
-            try:
-                self.signals.finished.emit(result)
-            finally:
-                self.done.set()
+            self.signals.finished.emit(result)
 
 
 class _ExtensionExecutionController(QtCore.QObject):
@@ -1041,12 +794,12 @@ class _ExtensionExecutionController(QtCore.QObject):
         self._manager = manager
         self._catalog = catalog
         self._manager_session_id = manager._manager_record.internal_id
+        routine_processes.acquire()
         self._pool = QtCore.QThreadPool(self)
         self._pool.setStackSize(erlab.interactive.utils._python_thread_stack_size())
         self._pool.setMaxThreadCount(1)
-        self._script_modules: dict[tuple[str, str, str], LoadedScript] = {}
         self._pending: deque[_ExtensionRoutineJob] = deque()
-        self._active: tuple[_ExtensionRoutineJob, _ExtensionRoutineWorker] | None = None
+        self._active: _ExtensionRoutineWorker | None = None
         self._replay_source_captures: list[_ReplaySourceCapture] = []
         self._blocking_tasks: set[
             _ExtensionLoaderWorker | _ExtensionValidationWorker
@@ -1057,7 +810,6 @@ class _ExtensionExecutionController(QtCore.QObject):
         self._accepting = True
         self._shutdown_complete = False
         self._finished_slot = self._finished
-        self._started_slot = self._routine_started
 
     @property
     def validation_errors(self) -> dict[tuple[str, str], str]:
@@ -1100,24 +852,14 @@ class _ExtensionExecutionController(QtCore.QObject):
                 if key not in current:
                     self._validation_errors.pop(key)
 
-    @property
-    def active(self) -> _ExtensionRoutineJob | None:
-        active = self._active
-        if active is None or not active[1].started:
-            return None
-        return active[0]
-
-    @property
-    def queued(self) -> tuple[_ExtensionRoutineJob, ...]:
-        active = self._active
-        dispatched = () if active is None or active[1].started else (active[0],)
-        return (*dispatched, *self._pending)
-
     def uses_script(self, script_name: str) -> bool:
         """Return whether this manager retains work for one registered script."""
         script_key = _script_name_key(script_name)
         active = self._active
-        if active is not None and _script_name_key(active[0].script_name) == script_key:
+        if (
+            active is not None
+            and _script_name_key(active.job.script_name) == script_key
+        ):
             return True
         if any(
             _script_name_key(job.script_name) == script_key for job in self._pending
@@ -1150,6 +892,22 @@ class _ExtensionExecutionController(QtCore.QObject):
             capability_id,
             source_is_healthy=self._source_is_healthy,
         ).status
+
+    def prepare_routine_worker(self) -> None:
+        """Start the interpreter while the user chooses a routine."""
+
+        def prepare() -> None:
+            try:
+                # Load xarray's arithmetic path without importing any user script.
+                run_stored_python(
+                    ExecutionSettings(), operator.mul, xr.DataArray([1.0, 2.0]), 2.0
+                )
+            except Exception:
+                # Only a submitted request should report a startup error.
+                logger.debug("Could not prepare the extension worker", exc_info=True)
+
+        if self._accepting:
+            self._pool.tryStart(prepare)
 
     def ready_routines(
         self,
@@ -1253,7 +1011,9 @@ class _ExtensionExecutionController(QtCore.QObject):
         )
 
     @contextlib.contextmanager
-    def capture_replay_sources(self) -> Iterator[_ReplaySourceCapture]:
+    def capture_replay_sources(
+        self, staged: _ReplaySourceCapture | None = None
+    ) -> Iterator[_ReplaySourceCapture]:
         """Capture synchronous replay sources until final Manager publication.
 
         The caller must call :meth:`_ReplaySourceCapture.publish` only after it
@@ -1261,7 +1021,11 @@ class _ExtensionExecutionController(QtCore.QObject):
         discards the staged sources. A successful nested capture merges into its
         parent so only the outer publication changes workspace state.
         """
-        capture = _ReplaySourceCapture(publication_checker=self._check_replay_capture)
+        # A graph update can pause for a fit. Keep the capture off the stack
+        # during that time so unrelated UI actions cannot join the update.
+        capture = staged or _ReplaySourceCapture(
+            publication_checker=self._check_replay_capture
+        )
         self._replay_source_captures.append(capture)
         completed = False
         try:
@@ -1334,7 +1098,6 @@ class _ExtensionExecutionController(QtCore.QObject):
             path,
             parameters,
             self._catalog.store,
-            self._script_modules,
             source_is_healthy=self._source_is_healthy,
         )
         try:
@@ -1358,7 +1121,7 @@ class _ExtensionExecutionController(QtCore.QObject):
         source_hash: str,
         kind: typing.Literal["routine", "loader"],
         capability_id: str,
-    ) -> None:
+    ) -> _PinnedScript:
         """Reject output when its capability changed or stopped before delivery."""
         if not self._accepting:
             raise ExtensionExecutionError("Extension execution is shutting down")
@@ -1378,6 +1141,7 @@ class _ExtensionExecutionController(QtCore.QObject):
             resolution.snapshot.record.script_name,
             resolution.snapshot.record.source_hash,
         )
+        return resolution.snapshot
 
     def require_loader_publication(self, call: _ExtensionLoaderCall) -> None:
         """Reject a loader result if its pinned capability is no longer current."""
@@ -1404,7 +1168,6 @@ class _ExtensionExecutionController(QtCore.QObject):
             expected_record_generation,
             manager_session_id=self._manager_session_id,
             catalog_store=self._catalog.store,
-            script_modules=self._script_modules,
             check_loader_filter_conflicts=enable_script,
             enable_script=enable_script,
             persist_result=persist_result,
@@ -1465,31 +1228,26 @@ class _ExtensionExecutionController(QtCore.QObject):
         routine_id: str,
         parameters: Mapping[str, typing.Any],
         target: int | str,
-    ) -> str:
+    ) -> None:
         if not self._accepting:
             raise RuntimeError("Extension execution is shutting down")
         node = self._manager._node_for_target(target)
-        data = node.data_for_role("displayed")
         job = self._routine_job(
             script_name=script_name,
             source_hash=source_hash,
             routine_id=routine_id,
             parameters=parameters,
-            input_data=data,
-            input_uid=node.uid,
-            input_snapshot=node.snapshot_token,
+            input_data=self._manager._operations.capture_displayed(node),
         )
         self._pending.append(job)
         self.queue_changed.emit()
         self._start_next()
-        return job.job_id
 
-    def run_operation(
-        self, operation: ToolProvenanceOperation, data: xr.DataArray
-    ) -> xr.DataArray:
-        """Replay one pinned routine without nested Qt event dispatch."""
-        if not isinstance(operation, ExtensionRoutineOperation):
-            raise TypeError("Expected extension routine provenance")
+    @contextlib.contextmanager
+    def routine_source(
+        self, script_name: str, source_hash: str, routine_id: str
+    ) -> collections.abc.Iterator[tuple[pathlib.Path, bytes]]:
+        """Pin the registered source through replay and recheck it before delivery."""
         if QtCore.QThread.currentThread() != self.thread():
             raise ExtensionExecutionError(
                 "Manager extension replay must start on the manager thread"
@@ -1501,50 +1259,20 @@ class _ExtensionExecutionController(QtCore.QObject):
                 "Wait for background extension routines to finish before replaying "
                 "provenance"
             )
-        job = self._routine_job(
-            script_name=operation.script_name,
-            source_hash=operation.source_hash,
-            routine_id=operation.routine_id,
-            parameters=operation.parameters,
-            input_data=data,
-            input_uid="provenance-replay",
-            input_snapshot="pinned-source",
-        )
-        worker = self._routine_worker(job)
-        self._pool.start(worker)
-        worker.done.wait()
-        result = worker.result
-        if result is None:
-            raise ExtensionExecutionError("Extension replay ended without a result")
-        self._record_routine_result_health(result)
-        if result.status == "discarded":
-            raise ExtensionExecutionError("The extension is not enabled")
-        if result.status == "failed" or result.output is None:
-            raise ExtensionExecutionError(
-                f"Routine {operation.routine_id!r} could not complete"
-            )
+        snapshot, _ = self._resolve_routine(script_name, source_hash, routine_id)
+        try:
+            yield snapshot.registered_path, snapshot.source_bytes
+        except (ExtensionImportError, ExtensionNotFoundError, ExtensionSignatureError):
+            self._set_validation_error(script_name, source_hash, traceback.format_exc())
+            raise
         self._require_current_capability(
-            job.script_name,
-            job.source_hash,
-            "routine",
-            job.routine.id,
+            script_name, source_hash, "routine", routine_id
         )
-        self.stage_replay_source(job.snapshot, "routine", job.routine.id)
-        return result.output
+        self.stage_replay_source(snapshot, "routine", routine_id)
 
-    def _routine_job(
-        self,
-        *,
-        script_name: str,
-        source_hash: str,
-        routine_id: str,
-        parameters: Mapping[str, typing.Any],
-        input_data: xr.DataArray,
-        input_uid: str,
-        input_snapshot: str,
-    ) -> _ExtensionRoutineJob:
-        """Pin catalog state and input identity before queue admission."""
-        _require_finite_parameter_values(parameters)
+    def _resolve_routine(
+        self, script_name: str, source_hash: str, routine_id: str
+    ) -> tuple[_PinnedScript, RoutineDescriptor]:
         if self._catalog.load_error is not None:
             raise ExtensionExecutionError("The extension catalog is unavailable")
         catalog_store = self._catalog.store
@@ -1561,38 +1289,38 @@ class _ExtensionExecutionController(QtCore.QObject):
                 f"The extension is not enabled or available: {resolution.status}"
             )
         routine = typing.cast("RoutineDescriptor", resolution.descriptor)
+        return resolution.snapshot, routine
+
+    def _routine_job(
+        self,
+        *,
+        script_name: str,
+        source_hash: str,
+        routine_id: str,
+        parameters: Mapping[str, typing.Any],
+        input_data: CapturedInput,
+    ) -> _ExtensionRoutineJob:
+        """Pin catalog state and input identity before queue admission."""
+        _require_finite_parameter_values(parameters)
+        snapshot, routine = self._resolve_routine(script_name, source_hash, routine_id)
         return _ExtensionRoutineJob(
-            job_id=uuid.uuid4().hex,
-            snapshot=resolution.snapshot,
-            routine=routine,
-            parameters=dict(parameters),
-            input_uid=input_uid,
-            input_snapshot=input_snapshot,
+            snapshot=snapshot,
+            operation=ExtensionRoutineOperation(
+                script_name=snapshot.record.script_name,
+                source_hash=snapshot.record.source_hash,
+                routine_id=routine.id,
+                routine_name=routine.name,
+                parameters=dict(parameters),
+                execution_options=ExecutionSettings.capture().as_dict(),
+            ),
             input_data=input_data,
         )
-
-    @QtCore.Slot(str)
-    def remove_queued(self, job_id: str) -> None:
-        active = self._active
-        if (
-            active is not None
-            and active[0].job_id == job_id
-            and self._pool.tryTake(active[1])
-        ):
-            active[1].discard_pending()
-            return
-        kept = deque(job for job in self._pending if job.job_id != job_id)
-        if len(kept) == len(self._pending):
-            return
-        self._pending = kept
-        self.queue_changed.emit()
 
     def _routine_worker(self, job: _ExtensionRoutineJob) -> _ExtensionRoutineWorker:
         return _ExtensionRoutineWorker(
             job,
             manager_session_id=self._manager_session_id,
             catalog_store=self._catalog.store,
-            script_modules=self._script_modules,
             source_is_healthy=self._source_is_healthy,
         )
 
@@ -1603,8 +1331,7 @@ class _ExtensionExecutionController(QtCore.QObject):
             job = self._pending.popleft()
             worker = self._routine_worker(job)
             worker.signals.finished.connect(self._finished_slot)
-            worker.signals.started.connect(self._started_slot)
-            self._active = (job, worker)
+            self._active = worker
             self.queue_changed.emit()
             self._pool.start(worker)
             return
@@ -1613,24 +1340,30 @@ class _ExtensionExecutionController(QtCore.QObject):
     @QtCore.Slot(object)
     def _finished(self, result: _ExtensionRoutineResult) -> None:
         active = self._active
-        if active is None or active[0].job_id != result.job.job_id:
+        if active is None or active.job is not result.job:
             return
-        active[1].signals.finished.disconnect(self._finished_slot)
-        active[1].signals.started.disconnect(self._started_slot)
+        active.signals.finished.disconnect(self._finished_slot)
         self._active = None
-        self._record_routine_result_health(result)
-        if erlab.interactive.utils.qt_is_valid(self._manager):
-            if result.status == "failed":
+        try:
+            self._record_routine_result_health(result)
+            if not erlab.interactive.utils.qt_is_valid(self._manager):
+                return
+            error = result.traceback_text if result.status == "failed" else None
+            if result.output is not None:
+                try:
+                    self._insert_if_current(result)
+                except Exception:
+                    error = traceback.format_exc()
+            if error is not None:
                 erlab.interactive.utils.MessageDialog.critical(
                     self._manager,
                     "Extension Error",
-                    f"{result.job.routine.name} could not complete.",
-                    detailed_text=result.traceback_text,
+                    f"{result.job.operation.routine_name} could not complete.",
+                    detailed_text=error,
                 )
-            elif result.output is not None:
-                self._insert_if_current(result)
-        self.queue_changed.emit()
-        self._start_next()
+        finally:
+            self.queue_changed.emit()
+            self._start_next()
 
     def _record_routine_result_health(self, result: _ExtensionRoutineResult) -> None:
         if result.source_failure:
@@ -1644,103 +1377,45 @@ class _ExtensionExecutionController(QtCore.QObject):
                 result.job.script_name, result.job.source_hash, None
             )
 
-    @QtCore.Slot()
-    def _routine_started(self) -> None:
-        self.queue_changed.emit()
-
     def _insert_if_current(self, result: _ExtensionRoutineResult) -> None:
-        node = self._manager._tool_graph.nodes.get(result.job.input_uid)
-        input_is_current = (
-            node is not None and node.snapshot_token == result.job.input_snapshot
-        )
-        manager_closing = self._manager._workspace_state.closing_document
-        if not self._accepting or manager_closing or not input_is_current:
-            if not self._accepting:
-                final_status = "shutdown-after-finish"
-            elif manager_closing:
-                final_status = "manager-closing"
-            else:
-                final_status = "stale-input"
-            logger.info(
-                "Discarding stale extension result",
-                extra={
-                    "manager_session_id": self._manager_session_id,
-                    "extension_script_name": result.job.script_name,
-                    "extension_source_hash": result.job.source_hash,
-                    "capability_id": result.job.routine.id,
-                    "input_uid": result.job.input_uid,
-                    "input_snapshot": result.job.input_snapshot,
-                    "extension_status": final_status,
-                },
+        job = result.job
+        source = job.input_data
+        if not isinstance(result.output, CapturedCalculation):
+            raise TypeError("A queued routine requires a captured calculation")
+        manager = self._manager
+        operations = manager._operations
+
+        def cancelled() -> bool:
+            node = manager._tool_graph.nodes.get(source.entry_id)
+            return (
+                not self._accepting
+                or manager._workspace_state.closing_document
+                or manager._operations is not operations
+                or node is None
+                or source.presentation is None
+                or node.snapshot_token != source.presentation[1]
+                or not source.current(operations.graph)
             )
-            return
-        if node is None:  # pragma: no cover - narrowed by input_is_current above.
-            return
-        operation = ExtensionRoutineOperation(
-            script_name=result.job.script_name,
-            source_hash=result.job.source_hash,
-            routine_id=result.job.routine.id,
-            routine_name=result.job.routine.name,
-            parameters=result.job.parameters,
-        )
-        provenance = compose_display_provenance(
-            node.displayed_provenance_spec,
-            full_data(operation),
-            parent_data=result.job.input_data,
-        )
-        tool = ImageTool(
-            result.output,
-            options_model=self._manager.effective_interactive_options,
-        )
-        node = self._manager._tool_graph.nodes.get(result.job.input_uid)
+
         try:
-            self._require_current_capability(
-                result.job.script_name,
-                result.job.source_hash,
-                "routine",
-                result.job.routine.id,
+            operations.publish_calculation(
+                result.output,
+                window_options={"options_model": manager.effective_interactive_options},
+                is_cancelled=cancelled,
             )
-        except ExtensionExecutionError as error:
-            publication_error = str(error)
-        else:
-            publication_error = None
-        input_is_current = (
-            node is not None and node.snapshot_token == result.job.input_snapshot
-        )
-        manager_closing = self._manager._workspace_state.closing_document
-        if publication_error is not None or manager_closing or not input_is_current:
-            tool.close()
-            tool.deleteLater()
-            if publication_error is not None:
-                final_status = publication_error
-            elif manager_closing:
-                final_status = "manager-closing-before-insert"
-            else:
-                final_status = "stale-input-before-insert"
+        except (CancelledError, ExtensionExecutionError) as error:
             logger.info(
                 "Discarding stale extension result",
                 extra={
                     "manager_session_id": self._manager_session_id,
-                    "extension_script_name": result.job.script_name,
-                    "extension_source_hash": result.job.source_hash,
-                    "capability_id": result.job.routine.id,
-                    "input_uid": result.job.input_uid,
-                    "input_snapshot": result.job.input_snapshot,
-                    "extension_status": final_status,
+                    "extension_script_name": job.script_name,
+                    "extension_source_hash": job.source_hash,
+                    "capability_id": job.operation.routine_id,
+                    "input_uid": source.entry_id,
+                    "input_revision": source.revision_id,
+                    "extension_status": str(error),
                 },
             )
-            return
-        self._manager.add_imagetool(
-            tool,
-            activate=True,
-            provenance_spec=provenance,
-            replay_source_data=result.job.input_data,
-        )
-        self._manager._workspace_state.extension_scripts.remember_verified_source(
-            result.job.script_name,
-            result.job.source_hash,
-            result.job.snapshot.source_bytes,
-        )
 
     def shutdown(self) -> None:
         if self._shutdown_complete:
@@ -1761,12 +1436,9 @@ class _ExtensionExecutionController(QtCore.QObject):
             active = self._active
             if active is not None:
                 with contextlib.suppress(TypeError, RuntimeError):
-                    active[1].signals.finished.disconnect(self._finished_slot)
-                with contextlib.suppress(TypeError, RuntimeError):
-                    active[1].signals.started.disconnect(self._started_slot)
+                    active.signals.finished.disconnect(self._finished_slot)
                 self._active = None
         with self._blocking_tasks_lock:
             self._blocking_tasks.clear()
-        self._script_modules.clear()
-        _remove_manager_modules(self._manager_session_id)
+        routine_processes.release()
         self._shutdown_complete = True

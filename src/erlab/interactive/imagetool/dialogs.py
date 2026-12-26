@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import dataclasses
+import functools
 import math
 import operator
 import traceback
@@ -18,15 +20,13 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive.imagetool import _kspace_conversion
-from erlab.interactive.imagetool._dialog_widgets import (
-    CoordinateEditorWidget,
-    CoordinateGridWidget,
-    KspaceInputCoordinatesControl,
-    prompt_kspace_input_coordinates,
+from erlab._provenance import Follow, _kspace_conversion, _kspace_memory
+from erlab._provenance._code import (
+    _REPLAY_FRAMEWORK_IMPORTS,
+    _CodeAnalyzer,
+    _provenance_value_code,
 )
-from erlab.interactive.imagetool._provenance._code import _provenance_value_code
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     compose_full_provenance,
@@ -34,14 +34,13 @@ from erlab.interactive.imagetool._provenance._model import (
     public_data,
     require_live_source_spec,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     SHIFT_MODES,
     AffineCoordOperation,
     AssignAttrsOperation,
     AssignCoord1DOperation,
     AssignCoordsOperation,
     AssignScalarCoordOperation,
-    AverageOperation,
     BoxcarFilterOperation,
     CoarsenOperation,
     CorrectWithEdgeOperation,
@@ -79,6 +78,13 @@ from erlab.interactive.imagetool._provenance._operations import (
     ThinOperation,
     UniformInterpolationOperation,
 )
+from erlab.interactive.imagetool import _kspace_ui
+from erlab.interactive.imagetool._dialog_widgets import (
+    CoordinateEditorWidget,
+    CoordinateGridWidget,
+    KspaceInputCoordinatesControl,
+    prompt_kspace_input_coordinates,
+)
 from erlab.interactive.imagetool.viewer_state import _child_colormap_kwargs
 
 __all__ = [
@@ -114,6 +120,8 @@ __all__ = [
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, Sequence
 
+    from erlab._code_trust import CodeTrustEntry
+    from erlab._provenance._graph import DisplayFilter
     from erlab.interactive.imagetool.manager import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
     from erlab.interactive.imagetool.plot_items import ItoolPolyLineROI
@@ -363,8 +371,7 @@ class _DataManipulationDialog(QtWidgets.QDialog):
     enable_copy: bool = False
     """Whether to show a button to copy the code to the clipboard.
 
-    If True, the button will be shown in the dialog box. The `make_code` method must be
-    overridden to provide the code to be copied.
+    Transform dialogs generate code from their operations by default.
     """
 
     operation_types: typing.ClassVar[
@@ -383,14 +390,6 @@ class _DataManipulationDialog(QtWidgets.QDialog):
         | None
     ] = None
     """Operation classes accepted from this dialog during batch processing."""
-
-    batch_coordinate_replacement_types: typing.ClassVar[
-        tuple[
-            type[ToolProvenanceOperation],
-            ...,
-        ]
-    ] = ()
-    """Coordinate assignments that can replace existing batch target coordinates."""
 
     _sigCodeCopied = QtCore.Signal(str)
 
@@ -564,17 +563,19 @@ class _DataManipulationDialog(QtWidgets.QDialog):
 
 
 class DataTransformDialog(_DataManipulationDialog):
-    """Parent class for implementing data changes that affect both shape and values.
+    """Base dialog for transforming ImageTool data.
 
-    These changes are destructive and cannot be undone. The user can choose to open the
-    transformed data in a new window or replace the current data.
+    The user can open the result in a new window or replace the current data.
 
     - Override method `setup_widgets` to add widgets to the dialog.
 
-    - Override method `process_data` to implement the data transformation.
+    - Declare the operation classes in `operation_types`. Return the selected
+      operation from `source_transform_operation` or a sequence from
+      `source_operations`. The base dialog uses this definition for execution
+      and copied Python.
 
-    - Override `source_transform_operation` or `source_operations` to generate
-      operation-backed copy code, or override `make_code` only for non-operation code.
+    - Implement `restore_transform_operation` to edit a saved step. For a group
+      of steps, implement `restore_transform_operations` instead.
 
     - Override attribute `title` to set the title of the dialog window.
 
@@ -769,16 +770,6 @@ class DataTransformDialog(_DataManipulationDialog):
     def source_spec(self) -> ToolProvenanceSpec:
         return self.source_spec_for_data(self.data)
 
-    def _detached_provenance_spec(
-        self,
-        parent_provenance: ToolProvenanceSpec | None,
-        source_spec: ToolProvenanceSpec,
-    ) -> ToolProvenanceSpec:
-        return self._compose_transform_provenance(
-            parent_provenance,
-            source_spec,
-        )
-
     @staticmethod
     def _compose_transform_provenance(
         base_spec: ToolProvenanceSpec | None,
@@ -800,50 +791,6 @@ class DataTransformDialog(_DataManipulationDialog):
             raise RuntimeError("Could not compose ImageTool transform provenance.")
         return composed
 
-    def _compose_replace_source_spec(
-        self,
-        existing_spec: ToolProvenanceSpec,
-    ) -> ToolProvenanceSpec:
-        return self._compose_transform_provenance(
-            existing_spec,
-            self.source_spec(),
-        )
-
-    def _rewrite_target_provenance(
-        self,
-        target: int | str,
-        fallback_spec: ToolProvenanceSpec | None,
-    ) -> bool:
-        manager, _ = self._manager_target()
-        if manager is None:
-            return False
-        node = manager._node_for_target(target)
-        source_spec = node.displayed_source_spec
-        if source_spec is not None:
-            node.set_source_binding(
-                self._compose_replace_source_spec(source_spec),
-                auto_update=node.source_auto_update,
-                state=node.source_state,
-            )
-            return True
-        displayed_provenance = node.displayed_provenance_spec
-        replay_source_data = node.resolved_replay_source_data()
-        if displayed_provenance is not None:
-            node.set_detached_provenance(
-                node.normalize_detached_transform_provenance(
-                    self._compose_replace_source_spec(displayed_provenance)
-                ),
-                replay_source_data=replay_source_data,
-            )
-            return True
-        if fallback_spec is not None:
-            node.set_detached_provenance(
-                node.normalize_detached_transform_provenance(fallback_spec),
-                replay_source_data=replay_source_data,
-            )
-            return True
-        return False
-
     def _set_current_tool_provenance(
         self,
         provenance_spec: ToolProvenanceSpec | None,
@@ -852,14 +799,10 @@ class DataTransformDialog(_DataManipulationDialog):
         if hasattr(window, "set_provenance_spec"):
             typing.cast("typing.Any", window).set_provenance_spec(provenance_spec)
 
-    def _apply_source_transform(self, data: xr.DataArray) -> xr.DataArray:
-        operation = self.source_transform_operation()
-        if operation is None:
-            return data
-        return operation.apply(data)
-
     def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        return self._apply_source_transform(data)
+        for operation in self.source_operations():
+            data = operation.apply(data)
+        return data
 
     def preflight_data(self, data: xr.DataArray) -> None:
         """Validate a target before processing it."""
@@ -894,7 +837,10 @@ class DataTransformDialog(_DataManipulationDialog):
                     output_name=output_name,
                 )
 
-        if not erlab.utils.misc._is_valid_identifier(input_name):
+        if (
+            input_name in _REPLAY_FRAMEWORK_IMPORTS
+            or not erlab.utils.misc._is_valid_identifier(input_name)
+        ):
             input_name = "data"
         output_name = f"{input_name}{self.copy_output_suffix}"
         current_name = input_name
@@ -912,7 +858,15 @@ class DataTransformDialog(_DataManipulationDialog):
                 )
             )
             current_name = output_name
-        return "\n".join(lines)
+        code = "\n".join(lines)
+        if len(operations) == 1:
+            return code
+        # A conversion can include coordinate assignments before a metadata edit.
+        required = _CodeAnalyzer()(code).incoming_reads
+        imports = [
+            line for name, line in _REPLAY_FRAMEWORK_IMPORTS.items() if name in required
+        ]
+        return "\n".join([*imports, code])
 
     def make_code(self) -> str:
         try:
@@ -925,13 +879,9 @@ class DataTransformDialog(_DataManipulationDialog):
 
     def _itool_kwargs(
         self,
-        processed,
         slicer_area: ImageSlicerArea | None = None,
     ) -> dict[str, typing.Any]:
-        itool_kw: dict[str, typing.Any] = {
-            "data": processed,
-            "execute": False,
-        }
+        itool_kw: dict[str, typing.Any] = {}
 
         if slicer_area is None:
             slicer_area = self.slicer_area
@@ -958,15 +908,41 @@ class DataTransformDialog(_DataManipulationDialog):
             return None, None
         return manager, manager.target_from_slicer_area(self.slicer_area)
 
-    def _manager_target_for_nest(
+    # A dialog that combines steps can name the whole result, e.g. Crop.
+    _graph_output_name: typing.ClassVar[str | None] = None
+    _reviewed_entries: tuple[CodeTrustEntry, ...] = ()
+
+    @property
+    def graph_output_name(self) -> str:
+        """Name the result selected for this submission."""
+        name = self._graph_output_name
+        if name is None and len(self.operation_types) == 1:
+            name = self.operation_types[0].history_output_name
+        if not name:
+            raise ValueError("The transform has no result name.")
+        return name
+
+    def _submit_transform(
         self,
-    ) -> tuple[erlab.interactive.imagetool.manager.ImageToolManager, int | str]:
-        manager, target = self._manager_target()
-        if manager is None or target is None:
-            raise RuntimeError(
-                "Open Child Window is only available for manager-backed ImageTools"
-            )
-        return manager, target
+        manager: ImageToolManager,
+        operation: ToolProvenanceOperation,
+        *following: ToolProvenanceOperation,
+        data: Follow,
+        output_name: str,
+        **inputs: Follow,
+    ) -> None:
+        manager._operations.submit(
+            operation,
+            {"data": data, **inputs},
+            then=following,
+            placement=self.launch_mode,
+            destination=None if self.launch_mode == "detach" else data.entry_id,
+            window_options=self._itool_kwargs()
+            if self.launch_mode != "replace"
+            else None,
+            output_name=output_name,
+            reviewed_entries=self._reviewed_entries,
+        )
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -987,118 +963,60 @@ class DataTransformDialog(_DataManipulationDialog):
             super().accept()
             return
 
-        input_name = self.data.name
-
         try:
             input_data = self.data
             self.preflight_data(input_data)
-            processed = self.process_data(input_data)
-            processed = processed.rename(input_name)
-
             manager, target = self._manager_target()
-            source_spec = self.source_spec()
-            parent_provenance = self.slicer_area.displayed_provenance_spec()
             if manager is not None and target is not None:
-                with contextlib.suppress(Exception):
-                    parent_provenance = manager._node_for_target(
-                        target
-                    ).displayed_provenance_spec
-            nested_provenance_spec = compose_full_provenance(
-                parent_provenance,
-                source_spec,
-            )
-            detached_provenance_spec = self._detached_provenance_spec(
-                parent_provenance,
-                source_spec,
-            )
-
-            if self.launch_mode == "replace":
-                if (
-                    manager is not None
-                    and target is not None
-                    and manager._is_imagetool_target(target)
-                ):
-                    manager._node_for_target(target).revision_id_for_role("source")
-                    self._rewrite_target_provenance(
-                        target,
-                        detached_provenance_spec,
-                    )
-                else:
-                    self._set_current_tool_provenance(detached_provenance_spec)
-                self.slicer_area.replace_source_data(processed, emit_edited=True)
-                if (
-                    manager is not None
-                    and target is not None
-                    and manager._is_imagetool_target(target)
-                ):
-                    manager._node_for_target(target).revision_id_for_role("source")
+                node = manager._node_for_target(target)
+                self._submit_transform(
+                    manager,
+                    *self.source_spec_for_data(input_data).operations,
+                    data=Follow(node.uid, "displayed"),
+                    output_name=self.graph_output_name,
+                )
+                if self.launch_mode == "replace":
+                    self.slicer_area.sigDataEdited.emit()
             else:
-                itool_kw = self._itool_kwargs(processed)
-                if self.launch_mode == "nest":
-                    manager, target = self._manager_target_for_nest()
-                    tool = typing.cast(
-                        "QtWidgets.QWidget | None",
-                        erlab.interactive.itool(manager=False, **itool_kw),
-                    )
-                    if tool is not None:  # pragma: no branch
-                        typing.cast(
-                            "erlab.interactive.imagetool.ImageTool", tool
-                        ).set_provenance_spec(nested_provenance_spec)
-                        manager.add_imagetool_child(
-                            typing.cast("erlab.interactive.imagetool.ImageTool", tool),
-                            target,
-                            source_spec=source_spec,
-                        )
-                else:
-                    if manager is not None and self.slicer_area._in_manager:
-                        tool = typing.cast(
-                            "erlab.interactive.imagetool.ImageTool | None",
-                            erlab.interactive.itool(manager=False, **itool_kw),
-                        )
-                        if tool is not None:  # pragma: no branch
-                            if target is not None:
-                                detached_provenance_spec = manager._node_for_target(
-                                    target
-                                ).normalize_detached_transform_provenance(
-                                    detached_provenance_spec
-                                )
-                            tool.set_provenance_spec(detached_provenance_spec)
-                            replay_source_data = self.data
-                            if target is not None:
-                                replay_source_data = manager._node_for_target(
-                                    target
-                                ).resolved_replay_source_data()
-                            manager.add_imagetool(
-                                tool,
-                                activate=True,
-                                provenance_spec=detached_provenance_spec,
-                                replay_source_data=replay_source_data,
-                            )
-                    else:
-                        tool = typing.cast(
-                            "erlab.interactive.imagetool.ImageTool | None",
-                            erlab.interactive.itool(**itool_kw),
-                        )
-                        if tool is not None:
-                            tool.set_provenance_spec(
-                                detached_provenance_spec,
-                                _code_trust=typing.cast(
-                                    "erlab.interactive.imagetool.ImageTool",
-                                    self.slicer_area.window(),
-                                )._provenance_code_trust_for_copy(),
-                            )
-
-            del processed
-
+                self._apply_standalone(input_data)
         except Exception as exc:
             if self._handle_process_error(exc):
                 return
             erlab.interactive.utils.MessageDialog.critical(
-                self, "Error", "An error occurred while processing data."
+                self,
+                "Error",
+                "An error occurred while processing data.",
+                informative_text=str(exc),
             )
             return
 
         super().accept()
+
+    def _apply_standalone(self, data: xr.DataArray) -> None:
+        if self.launch_mode == "nest":
+            raise RuntimeError("Open Child Window requires a managed ImageTool.")
+        processed = self.process_data(data)
+        provenance = self._compose_transform_provenance(
+            self.slicer_area.displayed_provenance_spec(), self.source_spec()
+        )
+        if self.launch_mode == "replace":
+            self.slicer_area.replace_source_data(processed, emit_edited=True)
+            self._set_current_tool_provenance(provenance)
+            return
+
+        tool = typing.cast(
+            "erlab.interactive.imagetool.ImageTool | None",
+            erlab.interactive.itool(
+                data=processed, execute=False, **self._itool_kwargs()
+            ),
+        )
+        if tool is not None:
+            tool.set_provenance_spec(
+                provenance,
+                _code_trust=typing.cast(
+                    "erlab.interactive.imagetool.ImageTool", self.slicer_area.window()
+                )._provenance_code_trust_for_copy(),
+            )
 
 
 class DataFilterDialog(_DataManipulationDialog):
@@ -1139,10 +1057,9 @@ class DataFilterDialog(_DataManipulationDialog):
             dialog_parent=dialog_parent,
         )
         self._previewed: bool = False
-        self._starting_applied_func = self.slicer_area._applied_func
-        self._starting_filter_operation = (
-            self.slicer_area._accepted_filter_provenance_operation
-        )
+        self._editing_filter: DisplayFilter | None = None
+        self._starting_filter_revision = slicer_area.accepted_filter_revision
+        self._starting_applied_func = slicer_area._applied_func
 
         if (
             self.enable_preview
@@ -1161,6 +1078,11 @@ class DataFilterDialog(_DataManipulationDialog):
         if operation is not None:
             self.restore_filter_operation(operation)
 
+    def _restore_display_filter(self, view: DisplayFilter) -> None:
+        """Edit an accepted view in its original calculation order."""
+        self._editing_filter = view
+        self.restore_filter_operation(view.operation)
+
     def restore_filter_operation(
         self,
         operation: ToolProvenanceOperation,
@@ -1168,86 +1090,61 @@ class DataFilterDialog(_DataManipulationDialog):
         """Restore widgets from an active filter operation when supported."""
         del operation
 
-    def _uses_process_only_filter(self) -> bool:
-        return (
-            type(self).filter_operation is DataFilterDialog.filter_operation
-            and type(self).process_data is not _DataManipulationDialog.process_data
-        )
-
-    def _apply_current_filter(
-        self,
-        *,
-        update: bool = True,
-        emit_edited: bool = False,
-        preview: bool = False,
-    ) -> None:
+    def process_data(self, data: xr.DataArray) -> xr.DataArray:
         operation = self.filter_operation()
-        if operation is not None:
-            filtered = self.slicer_area._applied_filter_data
-            if (
-                not preview
-                and self._previewed
-                and operation == self.slicer_area._applied_provenance_operation
-                and filtered is not None
-            ):
-                self.slicer_area._apply_filter_result(
-                    filtered,
-                    self.slicer_area._filter_func_from_operation(operation),
-                    update=update,
-                    operation=operation,
-                    accept=True,
-                    emit_edited=emit_edited,
-                )
-                return
-            self.slicer_area.apply_filter_operation(
-                operation,
-                update=update,
-                emit_edited=emit_edited,
-                preview=preview,
-            )
-            return
-        if self._uses_process_only_filter():
+        return data if operation is None else operation.apply(data)
+
+    def _apply_current_filter(self, *, preview: bool = False) -> None:
+        if (
+            type(self).filter_operation is DataFilterDialog.filter_operation
+            and type(self).process_data is not DataFilterDialog.process_data
+        ):
             raise NotImplementedError(
                 "DataFilterDialog subclasses must implement filter_operation() "
                 "to apply accepted filters."
             )
-        self.slicer_area.apply_filter_operation(
-            None,
-            update=update,
-            emit_edited=emit_edited,
-            preview=preview,
+        operation = self.filter_operation()
+        view = (
+            dataclasses.replace(self._editing_filter, operation=operation)
+            if self._editing_filter is not None and operation is not None
+            else None
         )
+        if preview:
+            if view is None:
+                self.slicer_area.apply_filter_operation(operation, preview=True)
+            else:
+                self.slicer_area._apply_recorded_filter(
+                    view, update=True, emit_edited=False, preview=True
+                )
+            self._previewed = True
+        else:
+            self.slicer_area._accept_display_filter(
+                view if view is not None else operation, reuse_preview=self._previewed
+            )
 
     @QtCore.Slot()
-    def _preview(self):
-        self._previewed = True
-        self._apply_current_filter(preview=True)
+    def _preview(self) -> None:
+        try:
+            self._apply_current_filter(preview=True)
+        except Exception:
+            erlab.interactive.utils.MessageDialog.critical(
+                self, "Error", "Could not preview the display filter."
+            )
 
     @QtCore.Slot()
     def reject(self) -> None:
         if self._previewed:
-            if self._starting_filter_operation is not None:
-                accepted = self.slicer_area._accepted_filter_data
-                if (
-                    self._starting_filter_operation
-                    == self.slicer_area._accepted_filter_provenance_operation
-                    and accepted is not None
-                ):
-                    self.slicer_area._apply_filter_result(
-                        accepted,
-                        self.slicer_area._filter_func_from_operation(
-                            self._starting_filter_operation
-                        ),
-                        operation=self._starting_filter_operation,
-                    )
-                else:
-                    self.slicer_area.apply_filter_operation(
-                        self._starting_filter_operation,
-                        preview=True,
-                    )
+            area = self.slicer_area
+            view = area._recorded_filter
+            accepted = area._accepted_filter_data
+            if view is not None and accepted is not None:
+                area._apply_filter_result(accepted, view.apply, view=view)
             else:
-                self.slicer_area.apply_func(
-                    self._starting_applied_func,
+                # A reset while the dialog was open supersedes the original view.
+                area.apply_func(
+                    self._starting_applied_func
+                    if area.accepted_filter_revision == self._starting_filter_revision
+                    else None,
                     preview=True,
                 )
         super().reject()
@@ -1272,17 +1169,7 @@ class DataFilterDialog(_DataManipulationDialog):
             return
 
         try:
-            operation = self.filter_operation()
-            emit_edited = (
-                operation is not None
-                or self._starting_filter_operation is not None
-                or self._starting_applied_func is not None
-                or self.slicer_area.has_active_filter
-            )
-            self.slicer_area.record_history_mutation(
-                None,
-                lambda: self._apply_current_filter(emit_edited=emit_edited),
-            )
+            self._apply_current_filter()
         except Exception:
             erlab.interactive.utils.MessageDialog.critical(
                 self, "Error", "An error occurred while processing data."
@@ -1318,6 +1205,7 @@ class DataFilterDialog(_DataManipulationDialog):
 
 class KspaceConversionDialog(DataTransformDialog):
     title = "Convert to kspace"
+    _graph_output_name = "converted"
     enable_copy = True
     grouped_operation_only = True
     operation_group_kind = _kspace_conversion.KSPACE_CONVERSION_GROUP_KIND
@@ -1334,7 +1222,6 @@ class KspaceConversionDialog(DataTransformDialog):
         AssignAttrsOperation,
         AssignScalarCoordOperation,
     )
-    batch_coordinate_replacement_types = (AssignScalarCoordOperation,)
 
     _OFFSET_LABELS: typing.ClassVar[dict[str, str]] = {"V0": "V₀", "wf": "𝜙"}
     _OFFSET_UNITS: typing.ClassVar[dict[str, str]] = {"V0": " eV", "wf": " eV"}
@@ -1356,12 +1243,19 @@ class KspaceConversionDialog(DataTransformDialog):
 
     def setup_widgets(self) -> None:
         self.setObjectName("kspaceConversionDialog")
+        self._editing: (
+            tuple[
+                tuple[ToolProvenanceOperation, ...], tuple[ToolProvenanceOperation, ...]
+            ]
+            | None
+        ) = None
         self._source_data = self.data
         self._compatible = bool(self._source_data.kspace._interactive_compatible)
         self._coordinate_preflight_cancelled = False
         self._input_coordinates_signal_connected = False
         self._control_data = self._source_data
         self._normal_delta: float | None = None
+        self._fixed_angle_scales: tuple[float | None, float | None] = (None, None)
         self._source_configuration_missing = (
             _kspace_conversion.kspace_configuration(self._source_data) is None
         )
@@ -1389,7 +1283,7 @@ class KspaceConversionDialog(DataTransformDialog):
         self.configuration_combo = QtWidgets.QComboBox()
         for configuration in erlab.constants.AxesConfiguration:
             self.configuration_combo.addItem(
-                _kspace_conversion.configuration_text(configuration),
+                _kspace_ui.configuration_text(configuration),
                 int(configuration),
             )
         self.configuration_combo.currentIndexChanged.connect(
@@ -1414,7 +1308,7 @@ class KspaceConversionDialog(DataTransformDialog):
 
         self.jacobian_check = QtWidgets.QCheckBox("Jacobian correction")
         self.jacobian_check.setObjectName("jacobian_check")
-        self.jacobian_check.setToolTip(_kspace_conversion.JACOBIAN_CORRECTION_TOOLTIP)
+        self.jacobian_check.setToolTip(_kspace_ui.JACOBIAN_CORRECTION_TOOLTIP)
         self.jacobian_check.toggled.connect(self._update_memory_estimate)
         self.layout_.addRow(self.jacobian_check)
 
@@ -1553,27 +1447,15 @@ class KspaceConversionDialog(DataTransformDialog):
             self.normal_emission if hasattr(self, "_normal_emission_spins") else None
         )
         delta = self._normal_delta
-        mapped_control_data = self._control_data.kspace.as_configuration(
-            self.current_configuration
+        change = _kspace_ui.remap_input_coordinates(
+            self.configuration_combo,
+            self._control_data,
+            self._source_configured_data,
+            self._input_coordinates_widget.edited_names,
         )
-        mapped_input_values = _kspace_conversion.kspace_input_coordinate_values(
-            mapped_control_data
-        )
-        target_base_values = _kspace_conversion.kspace_input_coordinate_values(
-            self._source_data_for_configuration(self.current_configuration)
-        )
-        edited_names = {
-            name
-            for name, value in mapped_input_values.items()
-            if name in self._input_coordinates_widget.edited_names
-            or (
-                value is not None
-                and (
-                    (base_value := target_base_values[name]) is None
-                    or not np.isclose(value, base_value)
-                )
-            )
-        }
+        if change is None:
+            return
+        _, mapped_input_values, edited_names = change
         if not self._set_control_configuration(
             int(self.current_configuration),
             input_values=mapped_input_values,
@@ -1731,7 +1613,7 @@ class KspaceConversionDialog(DataTransformDialog):
 
     def _seed_from_current_view(self) -> None:
         initial_normal_emission, initial_delta = (
-            _kspace_conversion.initial_normal_emission_from_slicer_area(
+            _kspace_ui.initial_normal_emission_from_slicer_area(
                 self.slicer_area,
                 configuration=self._control_data.kspace.configuration,
             )
@@ -1755,6 +1637,10 @@ class KspaceConversionDialog(DataTransformDialog):
             edited_names=ktool._input_coordinates_widget.edited_names,
         )
         self._control_data.kspace.angle_scales = ktool.data.kspace.angle_scales
+        self._fixed_angle_scales = (
+            ktool.data.kspace.alpha_scale,
+            ktool.data.kspace.beta_scale,
+        )
         self._rebuild_kspace_controls(
             initial_normal_emission=ktool._current_normal_emission_angles(),
             initial_delta=ktool.offset_dict["delta"],
@@ -1803,19 +1689,19 @@ class KspaceConversionDialog(DataTransformDialog):
 
     @property
     def _work_function(self) -> float:
-        return _kspace_conversion.rounded_spin_value(self._offset_spins["wf"])
+        return _kspace_ui.rounded_spin_value(self._offset_spins["wf"])
 
     @property
     def _inner_potential(self) -> float | None:
         if "V0" not in self._offset_spins:
             return None
-        return _kspace_conversion.rounded_spin_value(self._offset_spins["V0"])
+        return _kspace_ui.rounded_spin_value(self._offset_spins["V0"])
 
     @property
     def normal_emission(self) -> tuple[float, float]:
         return (
-            _kspace_conversion.rounded_spin_value(self._normal_emission_spins["alpha"]),
-            _kspace_conversion.rounded_spin_value(self._normal_emission_spins["beta"]),
+            _kspace_ui.rounded_spin_value(self._normal_emission_spins["alpha"]),
+            _kspace_ui.rounded_spin_value(self._normal_emission_spins["beta"]),
         )
 
     @property
@@ -1858,26 +1744,6 @@ class KspaceConversionDialog(DataTransformDialog):
             beta_scale=self._control_data.kspace.beta_scale,
         )
 
-    def _conversion_input_for_data(self, data: xr.DataArray) -> xr.DataArray:
-        source_data = data
-        if _kspace_conversion.kspace_configuration(source_data) is None:
-            source_data = _kspace_conversion.assign_kspace_configuration(
-                source_data,
-                self._source_configuration,
-            )
-        if int(source_data.kspace.configuration) != int(self.current_configuration):
-            source_data = source_data.kspace.as_configuration(
-                self.current_configuration
-            )
-        source_data = _kspace_conversion.assign_kspace_input_coordinates(
-            source_data,
-            self._input_coordinates_for_data(source_data),
-        )
-        return self._parameterized_data(
-            source_data.copy(deep=False),
-            source_data=source_data,
-        )
-
     def _input_coordinates_for_data(
         self,
         data: xr.DataArray,
@@ -1908,22 +1774,27 @@ class KspaceConversionDialog(DataTransformDialog):
     def conversion_estimate_for_data(
         self,
         data: xr.DataArray,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
-        return _kspace_conversion.estimate_kspace_conversion(
-            self._conversion_input_for_data(data),
-            bounds=self.bounds,
-            resolution=self.resolution,
-            jacobian=self.jacobian_check.isChecked(),
+    ) -> _kspace_memory.KspaceConversionEstimate:
+        # Estimate the grid after the same setup steps that Refresh will run.
+        *setup, conversion = self._operations_for_data(data)
+        conversion = typing.cast("KspaceConvertOperation", conversion)
+        for operation in setup:
+            data = operation.apply(data)
+        return _kspace_memory.estimate_kspace_conversion(
+            data,
+            bounds=conversion.bounds,
+            resolution=conversion.resolution,
+            jacobian=conversion.jacobian,
         )
 
     def _set_memory_estimate(
         self,
-        estimate: _kspace_conversion.KspaceConversionEstimate,
+        estimate: _kspace_memory.KspaceConversionEstimate,
     ) -> None:
         if not hasattr(self, "_memory_estimate_label"):
             return
         self._memory_estimate_label.setText(
-            _kspace_conversion.kspace_conversion_estimate_text(estimate)
+            _kspace_ui.kspace_conversion_estimate_text(estimate)
         )
         self._memory_estimate_label.updateGeometry()
         self._memory_estimate_label.setProperty(
@@ -1955,19 +1826,19 @@ class KspaceConversionDialog(DataTransformDialog):
         estimate = self.conversion_estimate_for_data(data)
         self._set_memory_estimate(estimate)
         if not estimate.is_safe:
-            raise _kspace_conversion.KspaceConversionMemoryError(estimate)
+            raise _kspace_memory.KspaceConversionMemoryError(estimate)
 
     def _handle_process_error(self, exc: BaseException) -> bool:
-        if not isinstance(exc, _kspace_conversion.KspaceConversionMemoryError):
+        if not isinstance(exc, _kspace_memory.KspaceConversionMemoryError):
             return False
         erlab.interactive.utils.MessageDialog.critical(
             self,
-            _kspace_conversion.kspace_conversion_memory_dialog_title(),
-            _kspace_conversion.kspace_conversion_memory_dialog_text(),
-            informative_text=_kspace_conversion.kspace_conversion_memory_dialog_info(
+            _kspace_ui.kspace_conversion_memory_dialog_title(),
+            _kspace_ui.kspace_conversion_memory_dialog_text(),
+            informative_text=_kspace_ui.kspace_conversion_memory_dialog_info(
                 exc.estimate
             ),
-            detailed_text=_kspace_conversion.kspace_conversion_memory_dialog_details(
+            detailed_text=_kspace_ui.kspace_conversion_memory_dialog_details(
                 exc.estimate
             ),
             buttons=QtWidgets.QDialogButtonBox.StandardButton.Ok,
@@ -2014,7 +1885,7 @@ class KspaceConversionDialog(DataTransformDialog):
             source_configuration = erlab.constants.AxesConfiguration(
                 self._source_configuration
             )
-        return _kspace_conversion.kspace_conversion_operations(
+        operations = _kspace_conversion.kspace_conversion_operations(
             source_data,
             target_configuration=self.current_configuration,
             source_configuration=source_configuration,
@@ -2022,14 +1893,24 @@ class KspaceConversionDialog(DataTransformDialog):
             inner_potential=self._inner_potential,
             normal_emission=self.normal_emission,
             delta=self._normal_delta,
-            alpha_scale=self._control_data.kspace.alpha_scale,
-            beta_scale=self._control_data.kspace.beta_scale,
+            alpha_scale=self._fixed_angle_scales[0],
+            beta_scale=self._fixed_angle_scales[1],
             bounds=self.bounds,
             resolution=self.resolution,
             force_scalars=True,
             input_coordinates=self._input_coordinates_for_data(source_data),
+            edited_coordinates=self._input_coordinates_widget.edited_names,
             jacobian=self.jacobian_check.isChecked(),
         )
+        if self._editing is None:
+            return operations
+        # Compare controls with their initial values. Rounding a spin box or
+        # displaying an automatic grid must not change a recorded parameter.
+        recorded, initial = self._editing
+        edit = _kspace_conversion.KspaceConversionEdit.capture(
+            operations, previous=initial
+        )
+        return edit.apply(recorded) if edit.changes else recorded
 
     def source_operations(
         self,
@@ -2079,6 +1960,7 @@ class KspaceConversionDialog(DataTransformDialog):
         if group != (0, len(operations)):
             raise ValueError("Expected a complete kspace conversion operation group")
 
+        self._editing = None
         normal: tuple[float, float] | None = None
         delta: float | None = None
         bounds: dict[str, tuple[float, float]] | None = None
@@ -2143,6 +2025,7 @@ class KspaceConversionDialog(DataTransformDialog):
                 KspaceSetNormalOperation,
             ):
                 normal = (operation.alpha, operation.beta)
+                self._fixed_angle_scales = (operation.alpha_scale, operation.beta_scale)
                 delta = operation.delta
                 if operation.alpha_scale is not None:
                     self._control_data.kspace.alpha_scale = operation.alpha_scale
@@ -2176,6 +2059,8 @@ class KspaceConversionDialog(DataTransformDialog):
             for axis, value in resolution.items():
                 if axis in self._resolution_spins:
                     self._resolution_spins[axis].setValue(value)
+        self._editing = tuple(operations), self._operations_for_data(self._source_data)
+        self._update_memory_estimate()
 
     def restore_transform_operation(
         self,
@@ -2287,10 +2172,7 @@ class RotationDialog(DataTransformDialog):
 class AggregateDialog(DataTransformDialog):
     title = "Aggregate Over Dimensions"
     enable_copy = True
-    operation_types = (
-        AverageOperation,
-        QSelAggregationOperation,
-    )
+    operation_types = (QSelAggregationOperation,)
 
     def setup_widgets(self) -> None:
         dim_group = QtWidgets.QGroupBox("Dimensions")
@@ -2298,6 +2180,7 @@ class AggregateDialog(DataTransformDialog):
         dim_group.setLayout(dim_layout)
 
         self.dim_checks: dict[Hashable, QtWidgets.QCheckBox] = {}
+        self._restored_dims: tuple[Hashable, ...] = ()
 
         for d in self.data.dims:
             self.dim_checks[d] = QtWidgets.QCheckBox(str(d))
@@ -2311,48 +2194,51 @@ class AggregateDialog(DataTransformDialog):
 
     @property
     def _target_dims(self) -> tuple[Hashable, ...]:
-        return tuple(k for k, v in self.dim_checks.items() if v.isChecked())
+        selected = tuple(
+            dim for dim, check in self.dim_checks.items() if check.isChecked()
+        )
+        # The checkboxes show the input order. A reducer edit must keep the
+        # dimension order recorded by a console call or a previous layout.
+        if set(selected) == set(self._restored_dims):
+            return self._restored_dims
+        return selected
 
     @property
     def _reducer(self) -> typing.Literal["mean", "min", "max", "sum"]:
         return _current_reducer(self.reducer_combo)
 
-    def source_transform_operation(
-        self,
-    ) -> ToolProvenanceOperation:
-        if not self._target_dims:
+    def source_transform_operation(self) -> QSelAggregationOperation:
+        dims = self._target_dims
+        if not dims:
             raise ValueError("No dimensions selected")
-        return QSelAggregationOperation(
-            dims=self._target_dims,
-            func=self._reducer,
-        )
+        return QSelAggregationOperation(dims=dims, func=self._reducer)
 
     def restore_transform_operation(
         self,
         operation: ToolProvenanceOperation,
     ) -> None:
-        if isinstance(
-            operation,
-            AverageOperation,
-        ):
-            dims = operation.dims
-            func = "mean"
-        elif isinstance(
-            operation,
-            QSelAggregationOperation,
-        ):
-            dims = operation.dims
-            func = operation.func
-        else:
+        if not isinstance(operation, QSelAggregationOperation):
             return
         for check in self.dim_checks.values():
             check.setChecked(False)
-        for dim in dims:
+        for dim in operation.dims:
             if dim not in self.dim_checks:
                 raise ValueError(f"Dimension {dim!r} is not available")
             self.dim_checks[dim].setChecked(True)
-        if not _set_combo_data(self.reducer_combo, func):
-            raise ValueError(f"Reducer {func!r} is not available")
+        if not _set_combo_data(self.reducer_combo, operation.func):
+            raise ValueError(f"Reducer {operation.func!r} is not available")
+        self._restored_dims = operation.dims
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        dims = self._target_dims
+        missing = [dim for dim in dims if dim not in data.dims]
+        if missing:
+            raise ValueError(
+                f"Missing dimensions {missing!r}. "
+                "Select dimensions available in all inputs."
+            )
+        if data.ndim <= len(dims):
+            raise ValueError("Leave at least one dimension to display the result.")
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -2364,19 +2250,14 @@ class AggregateDialog(DataTransformDialog):
             )
             return
 
-        if (self.data.ndim - len(self._target_dims)) < 1:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Not Enough Dimensions Left",
-                "Data must have at least 1 dimension after aggregation to be "
-                "displayed.",
-            )
-            return
+        if self.batch_manager is None:
+            try:
+                self.preflight_data(self.data)
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(self, "Invalid Dimensions", str(exc))
+                return
 
         super().accept()
-
-
-AverageDialog = AggregateDialog
 
 
 class _SelectionRow:
@@ -2702,6 +2583,7 @@ class _SelectionRow:
 
 class SelectionDialog(DataTransformDialog):
     title = "Select Data"
+    _graph_output_name = IselOperation.history_output_name
     enable_copy = True
     operation_types = (
         IselOperation,
@@ -2866,15 +2748,19 @@ class SelectionDialog(DataTransformDialog):
             operations.append(QSelOperation(kwargs=qsel_kwargs))
         return operations
 
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        isel_kwargs, sel_kwargs, qsel_kwargs = self._selection_kwargs()
-        if isel_kwargs:
-            data = data.isel(isel_kwargs)
-        if sel_kwargs:
-            data = data.sel(sel_kwargs)
-        if qsel_kwargs:
-            data = data.qsel(qsel_kwargs)
-        return data
+    def preflight_data(self, data: xr.DataArray) -> None:
+        # Point selections remove one dimension each, including a binned point.
+        # Check the target's dimensions without averaging its signal a second time.
+        remaining = set(data.dims)
+        for row in self.rows:
+            if not row.use_check.isChecked():
+                continue
+            if row.dim not in remaining:
+                raise ValueError(f"Dimension {row.dim!r} is not available.")
+            if row.kind == "point":
+                remaining.remove(row.dim)
+        if not 2 <= len(remaining) <= 4:
+            raise ValueError("Select a range or leave 2 to 4 dimensions in the result.")
 
     def restore_transform_operation(
         self,
@@ -2918,64 +2804,64 @@ class SelectionDialog(DataTransformDialog):
     @QtCore.Slot(bool)
     @QtCore.Slot(object)
     def update_preview(self, *args) -> None:
+        self._selection_error = ""
         try:
             selected = self.process_data(self.public_data)
         except Exception as exc:
-            self.preview_label.setText(f"Invalid selection: {exc}")
-            self.code_preview.setPlainText(self.make_code())
-            ok_button = self.buttonBox.button(
-                QtWidgets.QDialogButtonBox.StandardButton.Ok
-            )
-            if ok_button is not None:
-                ok_button.setEnabled(False)
-            return
-
-        shape = " × ".join(str(size) for size in selected.shape)
-        dims = ", ".join(str(dim) for dim in selected.dims)
-        self.preview_label.setText(f"{selected.ndim}D ({shape}) [{dims}]")
+            self._selection_error = f"Invalid selection: {exc}"
+            self.preview_label.setText(self._selection_error)
+        else:
+            shape = " × ".join(str(size) for size in selected.shape)
+            dims = ", ".join(str(dim) for dim in selected.dims)
+            description = f"{selected.ndim}D ({shape}) [{dims}]"
+            if not any(row.use_check.isChecked() for row in self.rows):
+                self._selection_error = "Select at least one dimension before applying."
+            elif self.is_provenance_edit_mode and self.public_data.ndim == 1:
+                # The history editor also restores crops of one-dimensional profiles.
+                if selected.ndim != 1 or not selected.size:
+                    self._selection_error = "Select a nonempty range on the profile."
+            elif not 2 <= selected.ndim <= 4 or not selected.size:
+                self._selection_error = (
+                    "Select a nonempty range with 2 to 4 dimensions."
+                )
+            if self._selection_error:
+                description += f"\n{self._selection_error}"
+            self.preview_label.setText(description)
         self.code_preview.setPlainText(self.make_code())
         ok_button = self.buttonBox.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
         if ok_button is not None:
-            ok_button.setEnabled(
-                bool(self.source_operations())
-                and 2 <= selected.ndim <= 4
-                and selected.size > 0
-            )
+            ok_button.setEnabled(not self._selection_error)
 
     @QtCore.Slot()
     def accept(self) -> None:
-        if not self.source_operations():
+        if self._selection_error:
             QtWidgets.QMessageBox.warning(
-                self,
-                "No Selection",
-                "Select at least one dimension before applying.",
-            )
-            return
-
-        try:
-            selected = self.process_data(self.public_data)
-        except Exception:
-            erlab.interactive.utils.MessageDialog.critical(
-                self, "Error", "An error occurred while selecting data."
-            )
-            return
-
-        if not (2 <= selected.ndim <= 4) or selected.size == 0:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Invalid Selection",
-                "Selected data must have 2 to 4 dimensions and contain at least "
-                "one value.",
+                self, "Invalid Selection", self._selection_error
             )
             return
 
         super().accept()
 
 
+def _source_coordinate_error(coord: npt.NDArray) -> str | None:
+    if coord.ndim != 1:
+        return "The selected dimension coordinate must be one-dimensional."
+    if coord.dtype.kind not in "iuf":
+        return "The selected dimension coordinate must contain real numbers."
+    numeric = coord.astype(np.float64, copy=False)
+    if not np.all(np.isfinite(numeric)):
+        return "The selected dimension coordinate must be finite."
+    if np.unique(numeric).size != numeric.size:
+        return "The selected dimension coordinate values must be unique."
+    return None
+
+
 class InterpolationDialog(DataTransformDialog):
     title = "Interpolate"
     enable_copy = True
     operation_types = (InterpolationOperation, InterpolationFromInputOperation)
+    batch_operation_types = (InterpolationOperation,)
+    _graph_output_name = InterpolationOperation.history_output_name
 
     def __init__(
         self,
@@ -3000,7 +2886,7 @@ class InterpolationDialog(DataTransformDialog):
     def setup_widgets(self) -> None:
         self._source_data = self.data
         self._custom_grids: dict[Hashable, CoordinateGridWidget] = {}
-        self._custom_coord_templates: dict[Hashable, xr.DataArray] = {}
+        self._custom_coord_templates: dict[Hashable, npt.NDArray | xr.DataArray] = {}
         self._target_uid: str | None = None
         self._target_dimensions: tuple[Hashable, ...] | None = None
         self._recorded_target: xr.DataArray | None = None
@@ -3029,12 +2915,15 @@ class InterpolationDialog(DataTransformDialog):
         target_layout = QtWidgets.QVBoxLayout(target_page)
         from erlab.interactive.imagetool.manager._source_selector import (
             ManagerSourceSelector,
+            _DeferredSourceEligibility,
         )
 
         manager, target = self._manager_target()
         target_layout.addWidget(QtWidgets.QLabel("ImageTool"))
         self.target_tool_selector = ManagerSourceSelector(
-            manager, eligibility=self._target_candidate_error, parent=self
+            manager,
+            eligibility=_DeferredSourceEligibility(self._target_eligibility),
+            parent=self,
         )
         target_layout.addWidget(self.target_tool_selector)
         self.all_coords_check = QtWidgets.QCheckBox("All matching coordinates")
@@ -3070,6 +2959,11 @@ class InterpolationDialog(DataTransformDialog):
         )
         self.target_tool_selector.setEnabled(self._manager_targets_available)
         self.target_tabs.addTab(target_page, "From ImageTool")
+        if self.is_batch_mode:
+            self.target_tabs.setTabEnabled(1, False)
+            self.target_tabs.setTabToolTip(
+                1, "Open Interpolate from one ImageTool to use another scan's grid."
+            )
         self.target_tool_selector.selectionChanged.connect(self._refresh_target)
         self.target_tool_selector.refreshed.connect(self._refresh_target)
         self.target_tabs.currentChanged.connect(self._target_tab_changed)
@@ -3104,10 +2998,6 @@ class InterpolationDialog(DataTransformDialog):
         return self.target_tabs.currentIndex() == 1
 
     @property
-    def _selected_target_dimensions(self) -> tuple[Hashable, ...] | None:
-        return self._target_dimensions
-
-    @property
     def _selected_dim(self) -> Hashable | None:
         if self.dim_combo.currentIndex() < 0:
             return None
@@ -3122,19 +3012,10 @@ class InterpolationDialog(DataTransformDialog):
         return np.asarray(self._source_data.coords[dim].values)
 
     def _source_coord_error(self, dim: Hashable) -> str | None:
-        coord = self._source_coord_values(dim)
-        if coord.ndim != 1:
-            return "The selected dimension coordinate must be one-dimensional."
-        if not np.issubdtype(coord.dtype, np.number) or np.issubdtype(
-            coord.dtype, np.complexfloating
-        ):
-            return "The selected dimension coordinate must contain real numbers."
-        numeric = coord.astype(np.float64, copy=False)
-        if not np.all(np.isfinite(numeric)):
-            return "The selected dimension coordinate must be finite."
-        if np.unique(numeric).size != numeric.size:
-            return "The selected dimension coordinate values must be unique."
-        return None
+        if self.is_batch_mode:
+            # The Manager checks all selected scans and identifies the invalid row.
+            return None
+        return _source_coordinate_error(self._source_coord_values(dim))
 
     @QtCore.Slot()
     @QtCore.Slot(int)
@@ -3146,7 +3027,7 @@ class InterpolationDialog(DataTransformDialog):
             self._grid_stack.setCurrentWidget(self._custom_grids[dim])
             return
         template = self._custom_coord_templates.get(dim)
-        if template is not None:
+        if isinstance(template, xr.DataArray):
             self.coord_widget.set_reference_coord(template.values)
             self._restore_grid_values(self.coord_widget, template)
             return
@@ -3162,12 +3043,8 @@ class InterpolationDialog(DataTransformDialog):
             coord = np.arange(self._source_data.sizes[dim], dtype=np.float64)
         self.coord_widget.set_reference_coord(coord)
 
-    def _candidate_data(
-        self,
-        manager: ImageToolManager,
-        uid: str,
-        source_data: xr.DataArray,
-    ) -> xr.DataArray:
+    @staticmethod
+    def _current_target_node(manager: ImageToolManager, uid: str) -> _ManagedWindowNode:
         node = manager._tool_graph.nodes.get(uid)
         if node is None or not node.is_imagetool:
             raise ValueError("The selected target ImageTool is no longer available.")
@@ -3176,15 +3053,32 @@ class InterpolationDialog(DataTransformDialog):
             "missing",
         }:
             raise ValueError("The selected target ImageTool is not current.")
-        target_data = node.data_for_role("displayed", owner_node=node)
+        return node
+
+    def _target_coordinates_error(
+        self, source_data: xr.DataArray, target_data: xr.DataArray
+    ) -> str | None:
         matching = self._matching_dimensions(source_data, target_data)
         if not matching:
-            raise ValueError("The ImageTools have no matching dimension coordinates.")
+            return "The ImageTools have no matching dimension coordinates."
         if all(
             self._coordinate_error(source_data, target_data, dim) is not None
             for dim in matching
         ):
-            raise ValueError("The ImageTools have no usable matching coordinates.")
+            return "The ImageTools have no usable matching coordinates."
+        return None
+
+    def _candidate_data(
+        self,
+        manager: ImageToolManager,
+        uid: str,
+        source_data: xr.DataArray,
+    ) -> xr.DataArray:
+        node = self._current_target_node(manager, uid)
+        target_data = node.data_for_role("displayed", owner_node=node)
+        error = self._target_coordinates_error(source_data, target_data)
+        if error is not None:
+            raise ValueError(error)
         return target_data
 
     @staticmethod
@@ -3205,23 +3099,46 @@ class InterpolationDialog(DataTransformDialog):
             return str(exc)
         return None
 
-    def _target_candidate_error(self, node: _ManagedWindowNode) -> str | None:
+    def _target_eligibility(self) -> Callable[[_ManagedWindowNode], str | None]:
         manager, target = self._manager_target()
         if manager is None or target is None or self.is_batch_mode:
-            return "Select a target from an individual ImageTool in Manager."
+            return lambda _node: (
+                "Select a target from an individual ImageTool in Manager."
+            )
         try:
-            if node.uid == manager._node_for_target(target).uid:
-                return "Select another ImageTool as the interpolation target."
-            self._candidate_data(manager, node.uid, self._source_data)
-        except (LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            return str(exc)
-        return None
+            source_uid = manager._node_for_target(target).uid
+        except LookupError as exc:
+            message = str(exc)
+            return lambda _node: message
+        coordinate_error = functools.partial(
+            self._target_coordinates_error, self._source_data
+        )
+        check_pending = (
+            manager._workspace_controller.loading.pending._pending_coordinate_check(
+                coordinate_error
+            )
+        )
+
+        def check(node: _ManagedWindowNode) -> str | None:
+            try:
+                if node.uid == source_uid:
+                    return "Select another ImageTool as the interpolation target."
+                self._current_target_node(manager, node.uid)
+                if node.pending_workspace_memory_payload is not None:
+                    return check_pending(node)
+                return coordinate_error(
+                    node.data_for_role("displayed", owner_node=node)
+                )
+            except (LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                return str(exc)
+
+        return check
 
     def _target_data(self) -> xr.DataArray:
         uid = self.target_tool_selector.current_uid
+        if self._recorded_target is not None:
+            return self._recorded_target
         if uid is None:
-            if self._recorded_target is not None:
-                return self._recorded_target
             raise ValueError("Select a target ImageTool.")
         manager, _target = self._manager_target()
         if manager is None:
@@ -3422,7 +3339,12 @@ class InterpolationDialog(DataTransformDialog):
         self, dim: Hashable, values: npt.NDArray
     ) -> npt.NDArray | xr.DataArray:
         template = self._custom_coord_templates.get(dim)
-        return values if template is None else template.copy(data=values)
+        # Editing the method alone must not change the precision of a saved grid.
+        if template is not None and np.array_equal(values, np.asarray(template)):
+            return template
+        return (
+            template.copy(data=values) if isinstance(template, xr.DataArray) else values
+        )
 
     def source_transform_operation(
         self,
@@ -3485,11 +3407,7 @@ class InterpolationDialog(DataTransformDialog):
                 self.dim_combo.addItem(str(dim), userData=dim)
         self.custom_summary.hide()
         coords = operation.decoded_coords
-        self._custom_coord_templates = {
-            dim: values.copy(deep=True)
-            for dim, values in coords.items()
-            if isinstance(values, xr.DataArray)
-        }
+        self._custom_coord_templates = coords
         if len(coords) > 1:
             with QtCore.QSignalBlocker(self.dim_combo):
                 self.dim_combo.clear()
@@ -3548,7 +3466,7 @@ class InterpolationDialog(DataTransformDialog):
                 )
             else:
                 grid.spin1.setValue(float(values[-1]))
-        grid._set_table_values(values)
+        grid._set_table_values(values.astype(np.float64, copy=False))
 
     def restore_manager_target(
         self,
@@ -3558,9 +3476,7 @@ class InterpolationDialog(DataTransformDialog):
         recorded_data: xr.DataArray | None = None,
     ) -> None:
         self.target_tool_selector.set_current_uid(uid)
-        self._recorded_target = (
-            recorded_data if self.target_tool_selector.current_uid is None else None
-        )
+        self._recorded_target = recorded_data
         self.restore_transform_operation(operation)
 
     def _copy_code_for_operations(
@@ -3595,61 +3511,20 @@ class InterpolationDialog(DataTransformDialog):
         uid = self.target_tool_selector.current_uid
         if uid is None:
             raise ValueError("Select a target ImageTool.")
-        data = current_node.data_for_role("displayed", owner_node=current_node)
-        target_data = self._candidate_data(manager, uid, data)
-        operation = typing.cast(
-            "InterpolationFromInputOperation", self.source_transform_operation()
-        )
+        operation = self.source_transform_operation()
         if self.launch_mode == "replace" and not self._replacement_is_safe():
             raise ValueError(
                 "Replacement would create a dependency cycle. Select a child or "
                 "top-level result."
             )
-        processed = operation.apply_with_inputs(data, {"target": target_data}).rename(
-            data.name
+
+        self._submit_transform(
+            manager,
+            operation,
+            data=Follow(current_node.uid, "displayed"),
+            target=Follow(uid, "displayed"),
+            output_name="interpolated",
         )
-        provenance_spec = manager._multi_input_operation_provenance(
-            (target, uid),
-            operation=operation,
-            active_name="interpolated",
-            start_label="Interpolate ImageTool data",
-            detached_input_uid=(
-                current_node.uid if self.launch_mode == "replace" else None
-            ),
-            data_role="displayed",
-            input_names=("data", "target"),
-            primary_input="data",
-            input_bindings={"target": "target"},
-        )
-        if self.launch_mode == "replace":
-            current_node.replace_with_detached_data(
-                processed,
-                provenance_spec,
-                propagate_descendants=True,
-                preserve_filter=False,
-                replay_source_data=data,
-            )
-            manager.tree_view.refresh(current_node.uid)
-            manager._sigDataReplaced.emit()
-        else:
-            tool = typing.cast(
-                "erlab.interactive.imagetool.ImageTool | None",
-                erlab.interactive.itool(manager=False, **self._itool_kwargs(processed)),
-            )
-            if tool is None:
-                raise RuntimeError("Could not create the interpolated ImageTool.")
-            if self.launch_mode == "nest":
-                manager.add_imagetool_child(
-                    tool,
-                    target,
-                    activate=True,
-                    provenance_spec=provenance_spec,
-                    source_state="fresh",
-                )
-            else:
-                manager.add_imagetool(
-                    tool, activate=True, provenance_spec=provenance_spec
-                )
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -3695,7 +3570,7 @@ class InterpolationDialog(DataTransformDialog):
 
 
 class _UniformInterpolationDialog(DataTransformDialog):
-    """Parameter editor for interpolation over current coordinate bounds."""
+    """Set the point count for each selected dimension of the current grid."""
 
     title = "Interpolate Uniform Grid"
     enable_copy = True
@@ -3746,6 +3621,30 @@ class _UniformInterpolationDialog(DataTransformDialog):
             ),
         )
 
+    @QtCore.Slot()
+    def accept(self) -> None:
+        sizes = self._sizes
+        if not sizes:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "No Dimensions Selected",
+                "Choose at least one dimension to interpolate.",
+            )
+            return
+        if not self.is_batch_mode:
+            for dim in sizes:
+                error = _source_coordinate_error(
+                    np.asarray(self._source_data[dim].values)
+                )
+                if error is not None:
+                    QtWidgets.QMessageBox.warning(
+                        self,
+                        "Invalid Source Coordinate",
+                        f"{error} Check the coordinate for {dim!r}.",
+                    )
+                    return
+        super().accept()
+
     def restore_transform_operation(
         self,
         operation: ToolProvenanceOperation,
@@ -3769,14 +3668,29 @@ class _UniformInterpolationDialog(DataTransformDialog):
             )
 
 
-class _ImageDerivativeDialog(DataTransformDialog):
-    """Parameter editor for image-derivative provenance."""
+class _ImageTransformDialog(DataTransformDialog):
+    """Check a single image with the same rules as each scan in a batch."""
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if not self.is_batch_mode:
+            for operation in self.source_operations():
+                operation.validate_batch_input(data)
+
+    def _handle_process_error(self, exc: BaseException) -> bool:
+        if not isinstance(exc, (TypeError, ValueError, FileNotFoundError, ImportError)):
+            return False
+        QtWidgets.QMessageBox.warning(self, f"Cannot Apply {self.title}", str(exc))
+        return True
+
+
+class _ImageDerivativeDialog(_ImageTransformDialog):
+    """Apply an image derivative with the selected method and dimensions."""
 
     title = "Image Derivative"
     enable_copy = True
     operation_types = (ImageDerivativeOperation,)
     _METHODS: typing.ClassVar[tuple[tuple[str, str], ...]] = (
-        ("diffn", "Second Derivative"),
+        ("diffn", "Derivative"),
         ("scaled_laplace", "Scaled Laplace"),
         ("curvature1d", "1D Curvature"),
         ("curvature", "2D Curvature"),
@@ -3914,8 +3828,8 @@ class _ImageDerivativeDialog(DataTransformDialog):
         self._sync_method_controls()
 
 
-class _DenoiseDialog(DataTransformDialog):
-    """Parameter editor for denoising provenance."""
+class _DenoiseDialog(_ImageTransformDialog):
+    """Denoise the energy and angle planes of an image."""
 
     title = "Denoise"
     enable_copy = True
@@ -4011,8 +3925,13 @@ class _DenoiseDialog(DataTransformDialog):
 
     def source_transform_operation(self) -> DenoiseOperation:
         along = self.along_combo.currentData(QtCore.Qt.ItemDataRole.UserRole)
-        if "eV" not in self.data.dims or not isinstance(along, str):
-            raise ValueError("Denoising requires energy and angle dimensions")
+        if not isinstance(along, str) or (
+            not self.is_batch_mode and "eV" not in self.data.dims
+        ):
+            raise ValueError(
+                "Denoising requires energy and angle dimensions. "
+                "Choose a scan with 'eV' and a named angle dimension."
+            )
         return DenoiseOperation(
             along=along,
             resize=(self.energy_spin.value(), self.angle_spin.value()),
@@ -4047,8 +3966,8 @@ class _DenoiseDialog(DataTransformDialog):
         self.size_check.setChecked(operation.restore_size)
 
 
-class _RemoveMeshDialog(DataTransformDialog):
-    """Parameter editor for mesh-removal provenance."""
+class _RemoveMeshDialog(_ImageTransformDialog):
+    """Remove a mesh pattern or extract the mesh."""
 
     title = "Remove Mesh"
     enable_copy = True
@@ -4070,11 +3989,19 @@ class _RemoveMeshDialog(DataTransformDialog):
         peak_layout.addWidget(QtWidgets.QLabel("eV index"), 0, 2)
         alpha_max = max(0, self._source_data.sizes.get("alpha", 1) - 1)
         energy_max = max(0, self._source_data.sizes.get("eV", 1) - 1)
+        hint = QtWidgets.QLabel(
+            "Enter two distinct peaks in the unpadded Fourier image. "
+            "Indices start at zero."
+        )
+        hint.setWordWrap(True)
+        peak_layout.addWidget(hint, 4, 0, 1, 3)
         for row, label in enumerate(("Center", "Peak 1", "Peak 2"), start=1):
             alpha_spin = QtWidgets.QSpinBox()
             energy_spin = QtWidgets.QSpinBox()
             alpha_spin.setRange(0, alpha_max)
             energy_spin.setRange(0, energy_max)
+            alpha_spin.setValue((alpha_max + 1) // 2)
+            energy_spin.setValue((energy_max + 1) // 2)
             self.peak_spins.append((alpha_spin, energy_spin))
             peak_layout.addWidget(QtWidgets.QLabel(label), row, 0)
             peak_layout.addWidget(alpha_spin, row, 1)
@@ -4135,10 +4062,9 @@ class _RemoveMeshDialog(DataTransformDialog):
             values,
         )
 
-    def preflight_data(self, data: xr.DataArray) -> None:
-        missing = {"alpha", "eV"} - set(data.dims)
-        if missing:
-            raise ValueError("Mesh removal requires 'alpha' and 'eV' dimensions")
+    @property
+    def graph_output_name(self) -> str:
+        return str(self.output_combo.currentData())
 
     def source_transform_operation(self) -> RemoveMeshOperation:
         return RemoveMeshOperation(
@@ -4376,10 +4302,8 @@ class LeadingEdgeDialog(DataTransformDialog):
     operation_types = (LeadingEdgeOperation,)
 
     def setup_widgets(self) -> None:
-        self._source_data = self.data
-
         self.dim_combo = QtWidgets.QComboBox()
-        for dim in self._source_data.dims:
+        for dim in self.data.dims:
             self.dim_combo.addItem(str(dim), userData=dim)
         ev_index = self.dim_combo.findData("eV", QtCore.Qt.ItemDataRole.UserRole)
         if ev_index >= 0:
@@ -4399,9 +4323,9 @@ class LeadingEdgeDialog(DataTransformDialog):
         self.layout_.addRow("Direction", self.direction_combo)
 
     @property
-    def _selected_dim(self) -> Hashable | None:
+    def _selected_dim(self) -> Hashable:
         if self.dim_combo.currentIndex() < 0:
-            return None
+            raise ValueError("No dimension selected. Choose a dimension to process.")
         return typing.cast(
             "Hashable",
             self.dim_combo.currentData(QtCore.Qt.ItemDataRole.UserRole),
@@ -4414,33 +4338,33 @@ class LeadingEdgeDialog(DataTransformDialog):
             self.direction_combo.currentData(QtCore.Qt.ItemDataRole.UserRole),
         )
 
-    def _source_coord_error(self, dim: Hashable) -> str | None:
-        coord = np.asarray(self._source_data[dim].values)
-        if coord.ndim != 1:
-            return "The selected dimension coordinate must be one-dimensional."
-        if not np.issubdtype(coord.dtype, np.number) or np.issubdtype(
-            coord.dtype, np.complexfloating
-        ):
-            return "The selected dimension coordinate must contain real numbers."
-        numeric = coord.astype(np.float64, copy=False)
-        if not np.all(np.isfinite(numeric)):
-            return "The selected dimension coordinate must be finite."
-        if np.unique(numeric).size != numeric.size:
-            return "The selected dimension coordinate values must be unique."
-        return None
-
-    def source_transform_operation(
-        self,
-    ) -> LeadingEdgeOperation:
+    def _validate_input(self, data: xr.DataArray) -> None:
         dim = self._selected_dim
-        if dim is None:
-            raise ValueError("No dimension selected")
-        source_error = self._source_coord_error(dim)
-        if source_error is not None:
-            raise ValueError(source_error)
+        if dim not in data.dims:
+            raise ValueError(
+                f"Dimension {dim!r} is not available. "
+                "Choose a dimension present in all inputs."
+            )
+        if data.ndim < 2:
+            raise ValueError(
+                "Leading Edge removes one dimension. "
+                "Choose data with at least two dimensions."
+            )
+        error = _source_coordinate_error(np.asarray(data[dim].values))
+        if error is not None:
+            raise ValueError(f"{error} Check the coordinate for {dim!r}.")
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        # Batch settings are shared. Check the coordinate on each selected row.
+        if self.is_batch_mode:
+            self._validate_input(data)
+
+    def source_transform_operation(self) -> LeadingEdgeOperation:
+        if not self.is_batch_mode:
+            self._validate_input(self.data)
         return LeadingEdgeOperation(
             fraction=float(self.fraction_spin.value()),
-            dim=dim,
+            dim=self._selected_dim,
             direction=self._direction,
         )
 
@@ -4448,10 +4372,7 @@ class LeadingEdgeDialog(DataTransformDialog):
         self,
         operation: ToolProvenanceOperation,
     ) -> None:
-        if not isinstance(
-            operation,
-            LeadingEdgeOperation,
-        ):
+        if not isinstance(operation, LeadingEdgeOperation):
             return
         if not _set_combo_data(self.dim_combo, operation.dim):
             raise ValueError(f"Dimension {operation.dim!r} is not available")
@@ -4461,22 +4382,14 @@ class LeadingEdgeDialog(DataTransformDialog):
 
     @QtCore.Slot()
     def accept(self) -> None:
-        dim = self._selected_dim
-        if dim is None:
-            QtWidgets.QMessageBox.warning(
-                self, "No Dimension Selected", "Choose a dimension to process."
-            )
-            return
-
-        source_error = self._source_coord_error(dim)
-        if source_error is not None:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Invalid Source Coordinate",
-                source_error,
-            )
-            return
-
+        if not self.is_batch_mode:
+            try:
+                self._validate_input(self.data)
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(
+                    self, "Invalid Source Coordinate", str(exc)
+                )
+                return
         super().accept()
 
 
@@ -4485,23 +4398,7 @@ class CoarsenDialog(DataTransformDialog):
     enable_copy = True
     operation_types = (CoarsenOperation,)
 
-    _REDUCERS: tuple[str, ...] = (
-        "all",
-        "any",
-        "count",
-        "max",
-        "mean",
-        "median",
-        "min",
-        "prod",
-        "std",
-        "sum",
-        "var",
-    )
-
     def setup_widgets(self) -> None:
-        self._source_data = self.data
-
         dim_group = QtWidgets.QGroupBox("Dimensions")
         dim_layout = QtWidgets.QGridLayout()
         dim_group.setLayout(dim_layout)
@@ -4512,7 +4409,7 @@ class CoarsenDialog(DataTransformDialog):
         self.dim_checks: dict[Hashable, QtWidgets.QCheckBox] = {}
         self.window_spins: dict[Hashable, QtWidgets.QSpinBox] = {}
 
-        for row, dim in enumerate(self._source_data.dims, start=1):
+        for row, dim in enumerate(self.data.dims, start=1):
             check = QtWidgets.QCheckBox(str(dim))
             spin = QtWidgets.QSpinBox()
             spin.setRange(1, 2_147_483_647)
@@ -4547,7 +4444,7 @@ class CoarsenDialog(DataTransformDialog):
         options_layout.addRow("Coordinate Function", self.coord_func_combo)
 
         self.reducer_combo = QtWidgets.QComboBox()
-        self.reducer_combo.addItems(list(self._REDUCERS))
+        self.reducer_combo.addItems(list(CoarsenOperation.reducers))
         self.reducer_combo.setCurrentText("mean")
         options_layout.addRow("Reducer", self.reducer_combo)
 
@@ -4608,6 +4505,41 @@ class CoarsenDialog(DataTransformDialog):
             if not _set_combo_text(combo, value):
                 raise ValueError(f"Option {value!r} is not available")
 
+    def _window_error(self, data: xr.DataArray) -> tuple[str, str] | None:
+        windows = self._selected_windows
+        missing = [dim for dim in windows if dim not in data.dims]
+        if missing:
+            return (
+                "Missing Dimensions",
+                f"Missing dimensions {missing!r}. "
+                "Select dimensions available in all inputs.",
+            )
+        if self.boundary_combo.currentText() == "exact":
+            invalid = [
+                str(dim) for dim, size in windows.items() if data.sizes[dim] % size
+            ]
+            if invalid:
+                return (
+                    "Incompatible Window Size",
+                    "Window sizes must evenly divide the selected dimensions when "
+                    "boundary is exact: "
+                    f"{', '.join(invalid)}. Try trim or pad instead.",
+                )
+        if self.boundary_combo.currentText() == "trim":
+            empty = [
+                str(dim) for dim, size in windows.items() if data.sizes[dim] < size
+            ]
+            if empty:
+                return (
+                    "No Output Blocks",
+                    f"Trim boundary would remove all data along: {', '.join(empty)}.",
+                )
+        return None
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if self.is_batch_mode and (error := self._window_error(data)) is not None:
+            raise ValueError(error[1])
+
     @QtCore.Slot()
     def accept(self) -> None:
         if not self._selected_windows:
@@ -4618,37 +4550,12 @@ class CoarsenDialog(DataTransformDialog):
             )
             return
 
-        if self.boundary_combo.currentText() == "exact":
-            invalid_dims = [
-                str(dim)
-                for dim, window in self._selected_windows.items()
-                if self._source_data.sizes[dim] % window != 0
-            ]
-            if invalid_dims:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "Incompatible Window Size",
-                    "Window sizes must evenly divide the selected dimensions when "
-                    "boundary is exact: "
-                    f"{', '.join(invalid_dims)}. Try trim or pad instead.",
-                )
-                return
-
-        if self.boundary_combo.currentText() == "trim":
-            empty_dims = [
-                str(dim)
-                for dim, window in self._selected_windows.items()
-                if self._source_data.sizes[dim] // window == 0
-            ]
-            if empty_dims:
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "No Output Blocks",
-                    "Trim boundary would remove all data along: "
-                    f"{', '.join(empty_dims)}.",
-                )
-                return
-
+        if (
+            not self.is_batch_mode
+            and (error := self._window_error(self.data)) is not None
+        ):
+            QtWidgets.QMessageBox.warning(self, *error)
+            return
         super().accept()
 
 
@@ -4858,7 +4765,10 @@ class SqueezeDialog(DataTransformDialog):
                 "Choose at least one dimension to squeeze.",
             )
             return
-        if len(self._selected_dims) >= self._source_data.ndim:
+        if (
+            not self.is_batch_mode
+            and len(self._selected_dims) >= self._source_data.ndim
+        ):
             QtWidgets.QMessageBox.warning(
                 self,
                 "No Displayable Dimensions",
@@ -5138,34 +5048,43 @@ class SymmetrizeNfoldDialog(DataTransformDialog):
 
 class EdgeCorrectionDialog(DataTransformDialog):
     title = "Edge Correction"
+    _graph_output_name = CorrectWithEdgeOperation.history_output_name
     enable_copy = False
 
     def setup_widgets(self) -> None:
+        self._recorded_fit: CorrectWithEdgeOperation | None = None
         self.shift_coord_check = QtWidgets.QCheckBox("Shift Coordinates")
         self.shift_coord_check.setChecked(True)
 
         self.layout_.addRow(self.shift_coord_check)
 
-    def source_transform_operation(
-        self,
-    ) -> ToolProvenanceOperation:
-        edge_fit = getattr(self, "_edge_fit", None)
-        if edge_fit is None:
+    def source_transform_operation(self) -> CorrectWithEdgeOperation:
+        if getattr(self, "_edge_fit", None) is None:
             raise RuntimeError("Edge correction fit data has not been loaded.")
-        return CorrectWithEdgeOperation(
-            edge_fit=edge_fit,
-            shift_coords=self.shift_coord_check.isChecked(),
+        if self._recorded_fit is None:
+            from erlab._provenance._trust import provenance_operation_code_trust_entries
+
+            self._recorded_fit = CorrectWithEdgeOperation.from_fit(
+                self._edge_fit,
+                shift_coords=True,
+                reviewed_payload=self._reviewed_payload,
+            )
+            # Only the fit loaded by the file review belongs to this edit.
+            self._reviewed_entries = (
+                provenance_operation_code_trust_entries(self._recorded_fit)
+                if self._reviewed_payload is not None
+                else ()
+            )
+        return self._recorded_fit.model_copy(
+            update={"shift_coords": self.shift_coord_check.isChecked()}
         )
 
     def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        edge_fit = getattr(self, "_edge_fit", None)
-        if edge_fit is None:
-            raise RuntimeError("Edge correction fit data has not been loaded.")
-        return erlab.analysis.gold.correct_with_edge(
-            data,
-            edge_fit,
-            shift_coords=self.shift_coord_check.isChecked(),
-        )
+        operation = self.source_transform_operation()
+        if operation.serialized_result:
+            # File review covered the loaded object only. Do not deserialize it again.
+            return operation.correction_call(self._edge_fit).evaluate({"data": data})
+        return operation.apply(data)
 
     def _validate(self) -> QtWidgets.QDialog.DialogCode:
         if "eV" not in self.data.dims:
@@ -5176,10 +5095,11 @@ class EdgeCorrectionDialog(DataTransformDialog):
             )
             return QtWidgets.QDialog.DialogCode.Rejected
 
-        self._edge_fit: xr.Dataset | None = erlab.interactive.utils.load_fit_ui()
-        if self._edge_fit is None:
-            # User canceled the fit dialog
+        selected = erlab.interactive.utils._select_fit_file(parent=self)
+        if selected is None:
             return QtWidgets.QDialog.DialogCode.Rejected
+        self._edge_fit, self._reviewed_payload = selected
+        self._recorded_fit = None
         return super()._validate()
 
 
@@ -5192,6 +5112,7 @@ class ShiftDialog(DataTransformDialog):
 
     _SOURCE_SCALAR = "scalar"
     _SOURCE_MANAGER = "manager"
+    _SOURCE_RECORDED = "recorded"
     _CONSTANT_MODES = frozenset(("constant", "grid-constant"))
     _BOUNDARY_MODES = SHIFT_MODES
 
@@ -5339,6 +5260,17 @@ class ShiftDialog(DataTransformDialog):
             == self._SOURCE_MANAGER
         )
 
+    @property
+    def uses_recorded_shift(self) -> bool:
+        return self.shift_source_combo.currentData() == self._SOURCE_RECORDED
+
+    def use_recorded_shift(self) -> None:
+        if self.shift_source_combo.findData(self._SOURCE_RECORDED) < 0:
+            self.shift_source_combo.addItem(
+                "Recorded offset", userData=self._SOURCE_RECORDED
+            )
+        _set_combo_data(self.shift_source_combo, self._SOURCE_RECORDED)
+
     def source_transform_operation(self) -> ShiftOperation:
         return ShiftOperation(
             shift=float(self.shift_value_spin.value()),
@@ -5382,20 +5314,22 @@ class ShiftDialog(DataTransformDialog):
     @QtCore.Slot(int)
     def _sync_shift_controls(self, *_args: object) -> None:
         manager_shift = self.uses_manager_shift
-        self.shift_value_spin.setEnabled(not manager_shift)
+        self.shift_value_spin.setEnabled(
+            not (manager_shift or self.uses_recorded_shift)
+        )
         self.shift_tool_selector.setEnabled(manager_shift)
         self.cval_spin.setEnabled(self.boundary_mode in self._CONSTANT_MODES)
         self._sync_replacement_availability()
 
     def _current_manager_context(
         self,
-    ) -> tuple[ImageToolManager, int | str, typing.Any]:
+    ) -> tuple[ImageToolManager, _ManagedWindowNode]:
         manager, target = self._manager_target()
         if manager is None or target is None:
             raise RuntimeError(
                 "An existing ImageTool shift requires a manager-backed ImageTool."
             )
-        return manager, target, manager._node_for_target(target)
+        return manager, manager._node_for_target(target)
 
     def _candidate_data(
         self,
@@ -5475,7 +5409,7 @@ class ShiftDialog(DataTransformDialog):
         if selected_uid is None:
             return False
         try:
-            manager, _target, current_node = self._current_manager_context()
+            manager, current_node = self._current_manager_context()
         except RuntimeError:
             return False
         return not manager._dependency_tracker.transitively_depends_on(
@@ -5510,18 +5444,15 @@ class ShiftDialog(DataTransformDialog):
         operations: Sequence[ToolProvenanceOperation],
         input_name: str,
     ) -> str:
-        if not self.uses_manager_shift:
+        if not (self.uses_manager_shift or self.uses_recorded_shift):
             return super()._copy_code_for_operations(operations, input_name)
-        operation = self.source_transform_operation()
-        shift_arg = "|-shift|" if operation.negate else "|shift|"
-        return erlab.interactive.utils.generate_code(
-            erlab.analysis.transform.shift,
-            ["|data|", shift_arg],
-            operation.code_kwargs,
-            module="era.transform",
-            assign="shifted",
-            remove_defaults=False,
+        return self._bound_shift_operation().replay_code(
+            "data", output_name="shifted", bound_inputs={"shift": "shift"}
         )
+
+    def _bound_shift_operation(self) -> ShiftFromInputOperation:
+        settings = self.source_transform_operation()
+        return ShiftFromInputOperation(negate=settings.negate, **settings.kwargs)
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -5532,8 +5463,9 @@ class ShiftDialog(DataTransformDialog):
         ):
             super().accept()
             return
+
         try:
-            manager, target, current_node = self._current_manager_context()
+            manager, current_node = self._current_manager_context()
             selected_uid = self.shift_tool_selector.current_uid
             if selected_uid is None:
                 QtWidgets.QMessageBox.warning(
@@ -5543,7 +5475,7 @@ class ShiftDialog(DataTransformDialog):
                 )
                 return
             data = current_node.data_for_role("source", owner_node=current_node)
-            shift_data = self._candidate_data(manager, selected_uid, data)
+            self._candidate_data(manager, selected_uid, data)
             if self.launch_mode == "replace" and not self._replacement_is_safe():
                 QtWidgets.QMessageBox.warning(
                     self,
@@ -5552,75 +5484,14 @@ class ShiftDialog(DataTransformDialog):
                     "top-level result.",
                 )
                 return
-            operation = self.source_transform_operation()
-            effective_shift = -shift_data if operation.negate else shift_data
-            processed = erlab.analysis.transform.shift(
-                data,
-                effective_shift,
-                **operation.kwargs,
-            ).rename(data.name)
-            provenance_spec = manager._multi_input_operation_provenance(
-                (target, selected_uid),
-                operation=ShiftFromInputOperation(
-                    negate=operation.negate,
-                    along=operation.along,
-                    shift_coords=operation.shift_coords,
-                    keep_dim_order=operation.keep_dim_order,
-                    assume_sorted=operation.assume_sorted,
-                    order=operation.order,
-                    mode=operation.mode,
-                    cval=operation.cval,
-                    prefilter=operation.prefilter,
-                ),
-                active_name="shifted",
-                start_label="Shift ImageTool data",
-                detached_input_uid=(
-                    current_node.uid if self.launch_mode == "replace" else None
-                ),
-                data_role="source",
-                input_names=("data", "shift"),
-                primary_input="data",
-                input_bindings={"shift": "shift"},
+
+            self._submit_transform(
+                manager,
+                self._bound_shift_operation(),
+                data=Follow(current_node.uid, "source"),
+                shift=Follow(selected_uid, "source"),
+                output_name="shifted",
             )
-            if self.launch_mode == "replace":
-                current_node.replace_with_detached_data(
-                    processed,
-                    provenance_spec,
-                    propagate_descendants=True,
-                    preserve_filter=False,
-                    replay_source_data=data,
-                )
-                manager.tree_view.refresh(current_node.uid)
-                manager._sigDataReplaced.emit()
-            else:
-                tool = typing.cast(
-                    "erlab.interactive.imagetool.ImageTool | None",
-                    erlab.interactive.itool(
-                        manager=False,
-                        **self._itool_kwargs(processed),
-                    ),
-                )
-                if tool is None:
-                    erlab.interactive.utils.MessageDialog.critical(
-                        self,
-                        "Error",
-                        "Could not create the shifted ImageTool.",
-                    )
-                    return
-                if self.launch_mode == "nest":
-                    manager.add_imagetool_child(
-                        tool,
-                        target,
-                        activate=True,
-                        provenance_spec=provenance_spec,
-                        source_state="fresh",
-                    )
-                else:
-                    manager.add_imagetool(
-                        tool,
-                        activate=True,
-                        provenance_spec=provenance_spec,
-                    )
         except (KeyError, TypeError, ValueError) as exc:
             QtWidgets.QMessageBox.warning(self, "Cannot Shift", str(exc))
             return
@@ -5636,6 +5507,7 @@ class ShiftDialog(DataTransformDialog):
 
 class _BaseCropDialog(DataTransformDialog):
     enable_copy = True
+    _graph_output_name = "cropped"
     operation_types = (
         SelOperation,
         IselOperation,
@@ -5649,11 +5521,6 @@ class _BaseCropDialog(DataTransformDialog):
         self,
     ) -> list[ToolProvenanceOperation]:
         return list(self.array_slicer.crop_selection(self._slice_kwargs))
-
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        for operation in self.source_operations():
-            data = operation.apply(data)
-        return data
 
 
 class CropToViewDialog(_BaseCropDialog):
@@ -5856,12 +5723,6 @@ class NormalizeDialog(DataFilterDialog):
             next(i for i, opt in enumerate(self.opts) if opt.isChecked())
         ]
 
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        operation = self.filter_operation()
-        if operation is None:
-            return data
-        return operation.apply(data)
-
     def filter_operation(
         self,
     ) -> ToolProvenanceOperation | None:
@@ -5902,14 +5763,8 @@ class DivideByCoordDialog(DataTransformDialog):
         self.coord_combo = QtWidgets.QComboBox()
         self.coord_dims_label = QtWidgets.QLabel()
 
-        data_dims = set(self._source_data.dims)
         for name, coord in self._source_data.coords.items():
-            coord_dims = tuple(coord.dims)
-            if (
-                set(coord_dims).issubset(data_dims)
-                and np.issubdtype(coord.dtype, np.number)
-                and not np.issubdtype(coord.dtype, np.complexfloating)
-            ):
+            if coord.dtype.kind in "iuf":
                 self.coord_combo.addItem(str(name), userData=name)
 
         self.coord_combo.currentIndexChanged.connect(self._update_coord_dims_label)
@@ -5958,18 +5813,19 @@ class DivideByCoordDialog(DataTransformDialog):
                 "Choose a coordinate to divide by.",
             )
             return
-        coord = self._source_data.coords[coord_name]
-        try:
-            DivideByCoordOperation._raise_if_zero(coord)
-        except ValueError:
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Zero Coordinate Values",
-                "The selected coordinate contains zero values and cannot be used as a "
-                "divisor.",
-            )
-            return
+        if not self.is_batch_mode:
+            try:
+                erlab.analysis.transform._division_coord(self.data, coord_name)
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(
+                    self, "Invalid Divisor", f"{exc} Choose a different coordinate."
+                )
+                return
         super().accept()
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if self.is_batch_mode:
+            erlab.analysis.transform._division_coord(data, self._selected_coord_name)
 
     def source_transform_operation(
         self,
@@ -6150,29 +6006,13 @@ class GaussianFilterDialog(DataFilterDialog):
         value = self._spin_value(self.fwhm_spins[dim]) / _GAUSSIAN_FWHM_FACTOR
         self._set_synced_exact_value(self.sigma_spins[dim], value)
 
-    def _sigma_values(self) -> tuple[dict[Hashable, float], dict[Hashable, str]]:
+    def filter_operation(self) -> ToolProvenanceOperation | None:
         self._commit_numeric_inputs()
-
-        sigma_values: dict[Hashable, float] = {}
-        sigma_literals: dict[Hashable, str] = {}
-        for dim in self._source_data.dims:
-            if not self.dim_checks[dim].isChecked():
-                continue
-            sigma_literal = self._spin_literal(self.sigma_spins[dim])
-            sigma_literals[dim] = sigma_literal
-            sigma_values[dim] = float(sigma_literal)
-        return sigma_values, sigma_literals
-
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        sigma_values, _ = self._sigma_values()
-        if not sigma_values:
-            return data
-        return erlab.analysis.image.gaussian_filter(data, sigma=sigma_values)
-
-    def filter_operation(
-        self,
-    ) -> ToolProvenanceOperation | None:
-        sigma_values, _ = self._sigma_values()
+        sigma_values = {
+            dim: float(self._spin_literal(self.sigma_spins[dim]))
+            for dim, check in self.dim_checks.items()
+            if check.isChecked()
+        }
         if not sigma_values:
             return None
         return GaussianFilterOperation(sigma=sigma_values)
@@ -6197,7 +6037,7 @@ class GaussianFilterDialog(DataFilterDialog):
 
 
 class _BoxcarFilterDialog(DataFilterDialog):
-    """Parameter editor for boxcar-filter provenance."""
+    """Average samples along the selected dimensions."""
 
     title = "Boxcar Filter"
     enable_copy = True
@@ -6237,6 +6077,15 @@ class _BoxcarFilterDialog(DataFilterDialog):
         self.cval_spin.setRange(-1e12, 1e12)
         self.cval_spin.setDecimals(8)
         self.layout_.addRow("Constant Value", self.cval_spin)
+        self.mode_combo.currentIndexChanged.connect(self._update_constant_value)
+        self._update_constant_value()
+
+    @QtCore.Slot()
+    def _update_constant_value(self) -> None:
+        self.cval_spin.setEnabled(self.mode_combo.currentData() == "constant")
+        self.cval_spin.setToolTip(
+            "Select Constant as the boundary mode to set this value."
+        )
 
     @property
     def _sizes(self) -> dict[Hashable, int]:
@@ -6245,12 +6094,6 @@ class _BoxcarFilterDialog(DataFilterDialog):
             for dim, check in self.dim_checks.items()
             if check.isChecked()
         }
-
-    def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        operation = self.filter_operation()
-        if operation is None:
-            return data
-        return operation.apply(data)
 
     def filter_operation(self) -> ToolProvenanceOperation | None:
         if not (sizes := self._sizes):
@@ -6375,12 +6218,16 @@ class SwapDimsDialog(DataTransformDialog):
             return
         super().accept()
 
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if self.is_batch_mode:
+            erlab.analysis.transform._validate_swap_coords(data, self._swap_mapping)
+
     def source_transform_operation(
         self,
     ) -> ToolProvenanceOperation:
         if not self._swap_mapping:
             raise ValueError("No dimensions changed")
-        return SwapDimsOperation(mapping=self._swap_mapping)
+        return SwapDimsOperation(mapping=self._swap_mapping, require_coords=True)
 
     def restore_transform_operation(
         self,
@@ -6408,14 +6255,8 @@ class RenameDimsCoordsDialog(DataTransformDialog):
     operation_types = (RenameDimsCoordsOperation,)
 
     def setup_widgets(self) -> None:
-        self._source_data = self.data
-
-        self._rename_sources: list[Hashable] = [*self._source_data.dims]
-        self._rename_sources.extend(
-            name
-            for name in self._source_data.coords
-            if name not in self._source_data.dims
-        )
+        data = self.data
+        self._rename_sources = list(dict.fromkeys((*data.dims, *data.coords)))
 
         self.table = QtWidgets.QTableWidget()
         self.table.setColumnCount(2)
@@ -6463,19 +6304,29 @@ class RenameDimsCoordsDialog(DataTransformDialog):
                 mapping[name] = new_name
         return mapping
 
-    @property
-    def _final_names(self) -> tuple[Hashable, ...]:
+    def _name_error(self, data: xr.DataArray) -> str | None:
         mapping = self._rename_mapping
-        return tuple(mapping.get(name, name) for name in self._rename_sources)
-
-    def _duplicate_final_names(self) -> list[Hashable]:
+        sources = dict.fromkeys((*data.dims, *data.coords))
+        missing = [name for name in mapping if name not in sources]
+        if missing:
+            return (
+                f"Names {missing!r} are missing. Select names available in all inputs."
+            )
         seen: set[Hashable] = set()
         duplicates: list[Hashable] = []
-        for name in self._final_names:
+        for source in sources:
+            name = mapping.get(source, source)
             if name in seen and name not in duplicates:
                 duplicates.append(name)
             seen.add(name)
-        return duplicates
+        if duplicates:
+            duplicate_text = ", ".join(str(name) for name in duplicates)
+            return f"Names must be unique after renaming: {duplicate_text}."
+        return None
+
+    def preflight_data(self, data: xr.DataArray) -> None:
+        if self.is_batch_mode and (error := self._name_error(data)) is not None:
+            raise ValueError(error)
 
     @QtCore.Slot()
     def accept(self) -> None:
@@ -6488,10 +6339,7 @@ class RenameDimsCoordsDialog(DataTransformDialog):
             )
             return
 
-        empty_names = [
-            str(name) for name, new_name in mapping.items() if new_name == ""
-        ]
-        if empty_names:
+        if "" in mapping.values():
             QtWidgets.QMessageBox.warning(
                 self,
                 "Empty Name",
@@ -6499,14 +6347,11 @@ class RenameDimsCoordsDialog(DataTransformDialog):
             )
             return
 
-        duplicates = self._duplicate_final_names()
-        if duplicates:
-            duplicate_text = ", ".join(str(name) for name in duplicates)
-            QtWidgets.QMessageBox.warning(
-                self,
-                "Duplicate Names",
-                f"Names must be unique after renaming: {duplicate_text}.",
-            )
+        if (
+            not self.is_batch_mode
+            and (error := self._name_error(self.data)) is not None
+        ):
+            QtWidgets.QMessageBox.warning(self, "Duplicate Names", error)
             return
 
         super().accept()
@@ -6542,6 +6387,7 @@ class RenameDimsCoordsDialog(DataTransformDialog):
 
 class AssignCoordsDialog(DataTransformDialog):
     title = "Coordinate Editor"
+    _graph_output_name = AffineCoordOperation.history_output_name
     operation_types = (
         AffineCoordOperation,
         AssignCoordsOperation,
@@ -6872,11 +6718,13 @@ class AssignCoordsDialog(DataTransformDialog):
                 return AssignScalarCoordOperation(
                     coord_name=name,
                     value=values,
+                    add_only=True,
                 )
             return AssignCoord1DOperation(
                 coord_name=name,
                 dim=dim,
                 values=values,
+                add_only=True,
             )
         if self.coord_widget.use_affine_transform:
             return AffineCoordOperation(
@@ -6966,9 +6814,14 @@ class AssignCoordsDialog(DataTransformDialog):
             self._add_kind_combo.setCurrentText("1D Along Coordinate")
             if not _set_combo_data(self._add_ref_combo, operation.dim):
                 raise ValueError(f"Dimension {operation.dim!r} is not available")
-            self._add_value_mode_combo.setCurrentText("Numeric Values")
-            self._add_reference_changed()
-            self._add_coord_widget._set_table_values(operation.decoded_values)
+            values = operation.decoded_values
+            if values.dtype.kind == "f":
+                self._add_value_mode_combo.setCurrentText("Numeric Values")
+                self._add_reference_changed()
+                self._add_coord_widget._set_table_values(values)
+            else:
+                self._add_value_mode_combo.setCurrentText("Python Literal")
+                self._add_literal_edit.setText(repr(values.tolist()))
             self._sync_add_widgets()
 
 
@@ -7205,97 +7058,192 @@ class AssignAttrsDialog(DataTransformDialog):
                 value_item.setText(value_text)
 
 
-class ROIPathDialog(DataTransformDialog):
-    title = "Slice Along ROI Path"
+class _ROIDialog(DataTransformDialog):
+    """Use physical vertices from the plot or from an earlier calculation."""
+
     enable_copy = True
 
-    def __init__(self, roi: ItoolPolyLineROI) -> None:
-        self.roi = roi
-        super().__init__(self.roi.plot_item.slicer_area)
-
-    def setup_widgets(self) -> None:
-        group = QtWidgets.QGroupBox()
-        layout = QtWidgets.QFormLayout()
-        group.setLayout(layout)
-
-        decimals = max(
-            self.array_slicer.get_significant(ax, uniform=False)
-            for ax in self.roi.plot_item.display_axis
+    def __init__(
+        self,
+        roi: ItoolPolyLineROI | ImageSlicerArea,
+        *,
+        provenance_edit_mode: bool = False,
+        dialog_parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        if isinstance(roi, erlab.interactive.imagetool.viewer.ImageSlicerArea):
+            # History provides the recorded input, even if the ROI no longer exists.
+            self.roi = None
+            area = roi
+        else:
+            self.roi = roi
+            area = roi.slicer_area
+            self._plot_vertices = roi._get_vertices()
+            self._required_coords = tuple(
+                dim for dim in self._plot_vertices if dim in area.displayed_data.coords
+            )
+        self._vertex_table: QtWidgets.QTableWidget | None = None
+        super().__init__(
+            area,
+            provenance_edit_mode=provenance_edit_mode,
+            dialog_parent=dialog_parent,
         )
-        default_step = min(
-            self.roi.slicer_area.array_slicer.incs[ax]
-            for ax in self.roi.plot_item.display_axis
-        )  # Reasonable default step size
 
-        # TODO: add vertice customization
-
-        self._step_spin = pg.SpinBox()
-        self._step_spin.setDecimals(decimals)
-        self._step_spin.setSingleStep(10 ** (-decimals))
-        self._step_spin.setMinimum(10 ** (-decimals - 1))
-        self._step_spin.setOpts(compactHeight=False)
-        self._step_spin.setValue(round(default_step, decimals))
-
-        layout.addRow("Step Size", self._step_spin)
-
-        self._dim_name_line = QtWidgets.QLineEdit()
-        self._dim_name_line.setText("path")
-        layout.addRow("New Dim Name", self._dim_name_line)
-
-        self.layout_.addRow(group)
-
-    @property
-    def _params(self) -> dict[str, typing.Any]:
-        vert_dict = self.roi._get_vertices()
-
-        if self.roi.closed:
-            for k, v in dict(vert_dict).items():
-                vert_dict[k] = [*v, v[0]]  # Close the path
-
-        return {
-            "vertices": vert_dict,
-            "step_size": self._step_spin.value(),
-            "dim_name": self._dim_name_line.text().strip(),
-        }
-
-    def source_transform_operation(
+    def _restore_vertices(
         self,
-    ) -> ToolProvenanceOperation:
-        return SliceAlongPathOperation(**self._params)
+        dims: tuple[Hashable, ...],
+        points: npt.NDArray,
+        required_coords: tuple[Hashable, ...],
+    ) -> None:
+        # On a nonuniform axis the plot editor uses display indices. History
+        # already has physical coordinates and must never map them a second time.
+        self._dims = dims
+        self._required_coords = required_coords
+        if self._vertex_table is None:
+            self._vertex_table = QtWidgets.QTableWidget()
+            self.layout_.insertRow(
+                0, "Vertices in axis coordinates", self._vertex_table
+            )
+        self._vertex_table.setRowCount(len(points))
+        self._vertex_table.setColumnCount(len(dims))
+        self._vertex_table.setHorizontalHeaderLabels([str(dim) for dim in dims])
+        for i, point in enumerate(points):
+            for j, value in enumerate(point):
+                self._vertex_table.setItem(
+                    i, j, QtWidgets.QTableWidgetItem(str(float(value)))
+                )
+
+    def _vertices(self) -> dict[Hashable, list[float]]:
+        if self._vertex_table is None:
+            if self.roi is None:
+                raise ValueError("Select an ROI operation to edit.")
+            return {dim: list(points) for dim, points in self._plot_vertices.items()}
+
+        vertices: dict[Hashable, list[float]] = {dim: [] for dim in self._dims}
+        for i in range(self._vertex_table.rowCount()):
+            for j, dim in enumerate(self._dims):
+                item = self._vertex_table.item(i, j)
+                try:
+                    vertices[dim].append(float(item.text() if item else ""))
+                except ValueError:
+                    raise ValueError(
+                        f"Enter a number for {dim} at vertex {i + 1}."
+                    ) from None
+        return vertices
+
+    def _valid_roi(self) -> bool:
+        try:
+            self.source_transform_operation()
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, "Invalid ROI", str(exc))
+            return False
+        return True
+
+    @QtCore.Slot()
+    def accept(self) -> None:
+        if self._valid_roi():
+            super().accept()
+
+    @QtCore.Slot()
+    def _copy(self) -> None:
+        if self._valid_roi():
+            super()._copy()
 
 
-class ROIMaskDialog(DataTransformDialog):
-    title = "Mask with ROI"
-    enable_copy = True
-
-    def __init__(self, roi: ItoolPolyLineROI) -> None:
-        self.roi = roi
-        super().__init__(self.roi.plot_item.slicer_area)
+class ROIPathDialog(_ROIDialog):
+    title = "Slice Along ROI Path"
+    operation_types = (SliceAlongPathOperation,)
 
     def setup_widgets(self) -> None:
-        group = QtWidgets.QGroupBox()
-        layout = QtWidgets.QFormLayout()
-        group.setLayout(layout)
+        self._step_spin = erlab.interactive.utils.BetterSpinBox(
+            compact=False, exact_float=True
+        )
+        self._closed_check = QtWidgets.QCheckBox("Close Path")
+        if self.roi is not None:
+            axes = self.roi.plot_item.display_axis
+            decimals = max(self.array_slicer.get_significant(ax) for ax in axes)
+            default_step = min(abs(self.array_slicer.incs[ax]) for ax in axes)
+            self._step_spin.setSingleStep(10 ** (-decimals))
+            self._step_spin.setValue(round(default_step, decimals))
+            self._closed_check.setChecked(self.roi.closed)
+        self._dim_name_line = QtWidgets.QLineEdit("path")
+        self.layout_.addRow("Step Size", self._step_spin)
+        self.layout_.addRow("New Dim Name", self._dim_name_line)
+        self.layout_.addRow(self._closed_check)
 
+    def source_transform_operation(self) -> SliceAlongPathOperation:
+        vertices = self._vertices()
+        if self._closed_check.isChecked():
+            for values in vertices.values():
+                if values:
+                    values.append(values[0])
+        operation = SliceAlongPathOperation(
+            vertices=vertices,
+            required_coords=self._required_coords,
+            step_size=self._step_spin.value(),
+            dim_name=self._dim_name_line.text().strip(),
+        )
+        operation.validate_input(self.data)
+        # A segment with no samples loses a vertex in the interpolated path.
+        counts = erlab.analysis.interpolate._path_segment_counts(
+            np.column_stack(tuple(vertices.values())), operation.step_size
+        )
+        if min(counts) < 1:
+            raise ValueError(
+                "The step size skips a path vertex. Reduce Step Size or move "
+                "the vertices farther apart."
+            )
+        return operation
+
+    def restore_transform_operation(self, operation: ToolProvenanceOperation) -> None:
+        if not isinstance(operation, SliceAlongPathOperation):
+            return
+        operation.validate_input(self.data)
+        points = np.column_stack(tuple(operation.vertices.values()))
+        closed = np.array_equal(points[0], points[-1])
+        self._restore_vertices(
+            tuple(operation.vertices),
+            points[:-1] if closed else points,
+            operation.required_coords,
+        )
+        self._closed_check.setChecked(closed)
+        self._step_spin.setValue(operation.step_size)
+        self._dim_name_line.setText(operation.dim_name)
+
+
+class ROIMaskDialog(_ROIDialog):
+    title = "Mask with ROI"
+    operation_types = (MaskWithPolygonOperation,)
+
+    def setup_widgets(self) -> None:
         self._invert_check = QtWidgets.QCheckBox("Invert Mask")
-        layout.addRow(self._invert_check)
-
+        self.layout_.addRow(self._invert_check)
         self._drop_check = QtWidgets.QCheckBox("Drop Masked Values")
-        layout.addRow(self._drop_check)
+        self.layout_.addRow(self._drop_check)
 
-        self.layout_.addRow(group)
+    def source_transform_operation(self) -> MaskWithPolygonOperation:
+        vertices = self._vertices()
+        x, y = vertices
+        points = list(zip(vertices[x], vertices[y], strict=True))
+        if self._vertex_table is None and len(set(points)) < 3:
+            raise ValueError(
+                "A polygon needs three distinct vertices. Click a segment to add a "
+                "vertex or move a handle."
+            )
+        operation = MaskWithPolygonOperation(
+            vertices=points,
+            dims=(x, y),
+            required_coords=self._required_coords,
+            invert=self._invert_check.isChecked(),
+            drop=self._drop_check.isChecked(),
+        )
+        operation.validate_input(self.data)
+        return operation
 
-    @property
-    def _params(self) -> dict[str, typing.Any]:
-        vert_dict = self.roi._get_vertices()
-        return {
-            "vertices": np.column_stack(tuple(vert_dict.values())),
-            "dims": tuple(vert_dict.keys()),
-            "invert": self._invert_check.isChecked(),
-            "drop": self._drop_check.isChecked(),
-        }
-
-    def source_transform_operation(
-        self,
-    ) -> ToolProvenanceOperation:
-        return MaskWithPolygonOperation(**self._params)
+    def restore_transform_operation(self, operation: ToolProvenanceOperation) -> None:
+        if not isinstance(operation, MaskWithPolygonOperation):
+            return
+        self._restore_vertices(
+            operation.dims, np.asarray(operation.vertices), operation.required_coords
+        )
+        self._invert_check.setChecked(operation.invert)
+        self._drop_check.setChecked(operation.drop)

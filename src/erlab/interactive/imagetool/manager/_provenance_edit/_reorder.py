@@ -9,7 +9,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 if typing.TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
-    from erlab.interactive.imagetool._provenance._model import (
+    from erlab._provenance._model import (
         _ProvenanceOperationBlockRef,
         _ProvenanceReorderBlock,
         _ProvenanceReorderSection,
@@ -391,12 +391,6 @@ class _ProvenanceReorderDialog(QtWidgets.QDialog):
         if not isinstance(widget, _ProvenanceReorderListView):
             raise TypeError("Reorder dialog does not have a current step list")
         return widget
-
-    def view_for_section(
-        self,
-        section_ref: _ProvenanceReorderSectionRef,
-    ) -> _ProvenanceReorderListView:
-        return self._views_by_section[section_ref]
 
     @QtCore.Slot(int)
     def _set_current_scope(self, index: int) -> None:

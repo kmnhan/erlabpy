@@ -425,9 +425,12 @@ def test_remove_stripe(gold_fine):
 
     corrupted = gold_fine * stripe
 
-    _, stripe_poly = era.image.remove_stripe(
-        corrupted, deg=23, eV=slice(-1.2, -0.2), full=True
-    )
+    corrupted.attrs["sample"] = "Au"
+    with xr.set_options(keep_attrs=False):
+        corrected, stripe_poly = era.image.remove_stripe(
+            corrupted, deg=23, eV=slice(-1.2, -0.2), full=True
+        )
+    assert corrected.attrs == stripe_poly.attrs == corrupted.attrs
 
     assert np.abs((stripe_poly - (1 / stripe)).sel(alpha=slice(-14, 14)).mean()) < 1e-4
 

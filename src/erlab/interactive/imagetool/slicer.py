@@ -10,8 +10,11 @@ import warnings
 import numpy as np
 import numpy.typing as npt
 from qtpy import QtCore, QtWidgets
+from xarray.indexes import PandasIndex
 
 import erlab
+from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._operations._selection import _get_inc, qsel_args_from_indexers
 from erlab.interactive import _shortcut_sequences
 from erlab.interactive.imagetool._colorlevels import (
     display_safe_values,
@@ -27,7 +30,7 @@ if typing.TYPE_CHECKING:
     import dask.array
     import xarray as xr
 
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceOperation
+    from erlab._provenance._model import ToolProvenanceOperation
 
 
 class ArraySlicerState(typing.TypedDict):
@@ -89,14 +92,6 @@ def _cursor_compatibility_pair(
     old_view = _drop_unmatched_stack_dim(old, new)
     new_view = _drop_unmatched_stack_dim(new, old_view)
     return old_view, new_view
-
-
-def _get_inc(coord):
-    try:
-        return coord[1] - coord[0]
-    except IndexError:
-        # Coord size is 1, assume increment of 1
-        return 1
 
 
 def _interp_geometry(values, source, target) -> np.ndarray:
@@ -252,88 +247,6 @@ def _minmax_darr_quiet(data: xr.DataArray) -> tuple[float, float]:
         return erlab.utils.array.minmax_darr(data)
 
 
-def qsel_args_from_indexers(
-    data: xr.DataArray,
-    indexers: Mapping[Hashable, slice | int],
-    binned_dims: Sequence[Hashable],
-) -> dict[Hashable, float]:
-    """Build ``qsel`` keyword arguments from index selections.
-
-    Parameters
-    ----------
-    data
-        Data whose current coordinates should be used for the returned ``qsel`` values.
-    indexers
-        Dimension names mapped to integer indices or index slices.
-    binned_dims
-        Dimensions whose index slices should become ``qsel`` center and width
-        arguments.
-
-    Notes
-    -----
-    Dimensions without indexes use temporary coordinates from zero to ``n - 1``.
-    This matches the positional selection behavior of :meth:`xarray.DataArray.qsel`.
-
-    Returns
-    -------
-    dict
-        Keyword arguments suitable for :meth:`xarray.DataArray.qsel`.
-
-    Raises
-    ------
-    ValueError
-        If a requested dimension is missing or a binned selection cannot be expressed
-        by the current coordinate values.
-    """
-    for dim in indexers:
-        if dim not in data.dims:
-            raise ValueError(f"Dimension `{dim}` not found in data")
-
-    temporary_coords = {
-        dim: np.arange(data.sizes[dim]) for dim in indexers if dim not in data.indexes
-    }
-    selection_data = data.assign_coords(temporary_coords) if temporary_coords else data
-
-    out: dict[Hashable, float] = {}
-    binned_dim_set = set(binned_dims)
-
-    for dim, selector in indexers.items():
-        coord_values = selection_data[dim].values
-        inc = _get_inc(coord_values)
-        order = 3 if inc == 0 else erlab.utils.array.effective_decimals(inc)
-
-        if dim in binned_dim_set:
-            if not isinstance(selector, slice):
-                raise ValueError(
-                    f"Bin selection for dimension `{dim}` must be an index slice"
-                )
-            coord = selection_data[dim][selector].values
-            if coord.size == 0:
-                raise ValueError(f"Bin selection for dimension `{dim}` is empty")
-            center = float(np.round(coord.mean(), order))
-            width = float(np.abs(np.round(coord[-1] - coord[0] + inc, order)))
-
-            out[dim] = center
-            slice_obj = slice(center - width / 2, center + width / 2)
-            if coord[0] > coord[-1]:
-                slice_obj = slice(
-                    slice_obj.stop,
-                    slice_obj.start,
-                    -slice_obj.step if slice_obj.step is not None else None,
-                )
-
-            if not np.allclose(selection_data[dim].sel({dim: slice_obj}).values, coord):
-                raise ValueError(
-                    "Bin does not contain the same values as the original data."
-                )
-
-            out[str(dim) + "_width"] = width
-        else:
-            out[dim] = float(np.round(coord_values[selector], order))
-
-    return out
-
-
 class ArraySlicer(QtCore.QObject):
     """Internal class used to slice a :class:`xarray.DataArray` rapidly.
 
@@ -391,8 +304,10 @@ class ArraySlicer(QtCore.QObject):
         parent: QtCore.QObject,
         *,
         display_value_abs_limit: float | None = None,
+        protect_values: bool = False,
     ) -> None:
         super().__init__(parent)
+        self._protect_values = protect_values
         self.display_value_abs_limit = float(
             display_value_abs_limit
             if display_value_abs_limit is not None
@@ -431,6 +346,7 @@ class ArraySlicer(QtCore.QObject):
         *,
         copy_values: bool = True,
         preserve_dims: Sequence[Hashable] | None = None,
+        keep_layout: bool = True,
     ) -> bool:
         """Set the DataArray object to be sliced.
 
@@ -452,6 +368,8 @@ class ArraySlicer(QtCore.QObject):
             Dimension order to preserve after validation. This is used when rebuilding
             the slicer from the public source array without disturbing the current view
             layout.
+        keep_layout
+            Keep the current dimension order when the coordinates are compatible.
 
         Returns
         -------
@@ -466,7 +384,11 @@ class ArraySlicer(QtCore.QObject):
             obj_original = self._to_physical_data(obj_original.copy(deep=False))
 
         if validate:
-            self._obj = self.validate_array(xarray_obj, copy_values=copy_values)
+            self._obj = self.validate_array(
+                xarray_obj,
+                copy_values=copy_values,
+                copy_coords=not self._protect_values,
+            )
             self._dimension_mapping: dict[Hashable, Hashable] = {
                 f"{dim}_idx": dim
                 for dim in xarray_obj.dims
@@ -479,8 +401,16 @@ class ArraySlicer(QtCore.QObject):
                 - self._dimension_mapping.keys()
                 - set(xarray_obj.dims)
             )
+            # The renderer adds integer indexes to unlabelled axes. A selection
+            # of the source must preserve the original coordinates.
+            self._display_only_coords = self._display_only_dims | (
+                set(xarray_obj.dims) - xarray_obj.coords.keys()
+            )
         else:
             self._obj = xarray_obj
+
+        if self._protect_values:
+            self._obj = protected_data(self._obj)
 
         if (
             preserve_dims is not None
@@ -491,7 +421,9 @@ class ArraySlicer(QtCore.QObject):
 
         if (obj_original is not None) and reset:
             # If same coords, keep cursors
-            if check_cursors_compatible(
+            if (
+                keep_layout or self._obj.dims == original_dims
+            ) and check_cursors_compatible(
                 obj_original, self._to_physical_data(self._obj)
             ):
                 if set(self._obj.dims) == set(original_dims):
@@ -639,6 +571,19 @@ class ArraySlicer(QtCore.QObject):
         return self.coords_uniform
 
     @property
+    def dims(self) -> tuple[Hashable, ...]:
+        """Dimension names in the renderer's axis order."""
+        return self._obj.dims
+
+    @property
+    def ndim(self) -> int:
+        return self._obj.ndim
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._obj.shape
+
+    @property
     def physical_dims(self) -> tuple[Hashable, ...]:
         """Dimension names for analysis, in the current displayed axis order."""
         return self._physical_dims
@@ -651,10 +596,8 @@ class ArraySlicer(QtCore.QObject):
         )
         if promoted_dims:
             data = data.squeeze(promoted_dims, drop=True)
-        promoted_coords = tuple(
-            dim for dim in self._display_only_dims if dim in data.coords
-        )
-        return data.drop_vars(promoted_coords) if promoted_coords else data
+        synthetic = self._display_only_coords.intersection(data.coords)
+        return data.drop_vars(synthetic) if synthetic else data
 
     @functools.cached_property
     def _physical_obj(self) -> xr.DataArray:
@@ -672,10 +615,7 @@ class ArraySlicer(QtCore.QObject):
         self, indexers: Mapping[Hashable, slice]
     ) -> tuple[ToolProvenanceOperation, ...]:
         """Normalize inclusive display bounds into physical data selections."""
-        from erlab.interactive.imagetool._provenance._operations import (
-            IselOperation,
-            SelOperation,
-        )
+        from erlab._provenance._operations import IselOperation, SelOperation
 
         sel_indexers: dict[Hashable, slice] = {}
         isel_indexers: dict[Hashable, slice] = {}
@@ -689,7 +629,10 @@ class ArraySlicer(QtCore.QObject):
                 start, stop = sorted((start, stop))
                 if self.incs_uniform[axis] < 0:
                     start, stop = stop, start
-            if axis in self._nonuniform_axes_set:
+            if (
+                axis in self._nonuniform_axes_set
+                or display_dim in self._display_only_coords
+            ):
                 isel_indexers[physical_dim] = self._obj.get_index(
                     display_dim
                 ).slice_indexer(start, stop, step)
@@ -872,7 +815,9 @@ class ArraySlicer(QtCore.QObject):
         self.twin_coord_names = set(state.get("twin_coord_names", set()))
 
     @staticmethod
-    def validate_array(data: xr.DataArray, copy_values: bool = True) -> xr.DataArray:
+    def validate_array(
+        data: xr.DataArray, copy_values: bool = True, *, copy_coords: bool = True
+    ) -> xr.DataArray:
         """Validate a given :class:`xarray.DataArray`.
 
         If data has two momentum axes (``kx`` and ``ky``), set them (and ``eV`` if
@@ -891,6 +836,9 @@ class ArraySlicer(QtCore.QObject):
             If `True`, copy the underlying values while validating. Set to `False` when
             the caller intentionally wants the validated array to share the same values
             buffer as the source array.
+        copy_coords
+            Copy dimension coordinates. A managed viewer can reuse an already owned,
+            contiguous coordinate with a standard index.
 
         Returns
         -------
@@ -922,18 +870,24 @@ class ArraySlicer(QtCore.QObject):
         if data.ndim > 4:
             raise ValueError("Data must have at most four dimensions.")
 
-        for d in data.dims:
-            if data[d].ndim != 1:
-                raise ValueError(f"Coordinate of dimension {d} is not one-dimensional.")
-
-        # Convert coords to C-contiguous array
-        data = erlab.utils.array.sort_coord_order(
-            data.assign_coords(
-                {d: data[d].astype(data[d].dtype, order="C") for d in data.dims}
-            ),
-            keys=data.coords.keys(),
-            dims_first=False,
-        )
+        coords = {}
+        for dim in data.dims:
+            coord = data[dim]
+            if coord.ndim != 1:
+                raise ValueError(
+                    f"Coordinate of dimension {dim} is not one-dimensional."
+                )
+            # Reassigning even an unchanged dimension rebuilds its pandas index.
+            if (
+                copy_coords
+                or type(data.xindexes.get(dim)) is not PandasIndex
+                or not coord.values.flags.c_contiguous
+            ):
+                coords[dim] = coord.astype(coord.dtype, order="C")
+        if coords:
+            data = erlab.utils.array.sort_coord_order(
+                data.assign_coords(coords), keys=data.coords.keys(), dims_first=False
+            )
 
         # Cast to float64 if not a floating point type (e.g. int)
         display_dtype = image_display_dtype(data.dtype)
@@ -1089,31 +1043,8 @@ class ArraySlicer(QtCore.QObject):
         return has_nonuniform
 
     def values_of_dim(self, dim: Hashable) -> npt.NDArray[np.floating]:
-        """Fast equivalent of :code:`self._obj[dim].values`.
-
-        Returns the cached pointer of the underlying coordinate array, achieving a ~80x
-        speedup. This should work most of the time since we only assume floating point
-        values, but does require further testing. May break for future versions of
-        :obj:`pandas` or :obj:`xarray`. See Notes.
-
-        Parameters
-        ----------
-        dim
-            Name of the dimension to get the values from.
-
-        Returns
-        -------
-        numpy.ndarray
-
-        Notes
-        -----
-        Looking at the implementation, I think this may return a pandas array in some
-        cases, but I'm not sure so I'll just leave it this way. When something breaks,
-        replacing with :code:`self._obj._coords[dim]._data.array.array._ndarray` may
-        do the trick.
-
-        """
-        return self._obj._coords[dim]._data.array._data  # type: ignore[union-attr]
+        """Get axis values without constructing an intermediate DataArray."""
+        return self._obj._coords[dim].values
 
     def get_significant(self, axis: int, uniform: bool = False) -> int:
         """Return the number of significant digits for a given axis."""
@@ -1447,7 +1378,7 @@ class ArraySlicer(QtCore.QObject):
     def selection_operations(
         self, cursor: int, disp: Sequence[int], *, prefer_qsel: bool = True
     ) -> tuple[ToolProvenanceOperation, ...]:
-        from erlab.interactive.imagetool._provenance._operations import (
+        from erlab._provenance._operations import (
             IselOperation,
             QSelAggregationOperation,
             QSelOperation,
@@ -1468,18 +1399,14 @@ class ArraySlicer(QtCore.QObject):
         return tuple(operations)
 
     def qsel_code(self, cursor: int, disp: Sequence[int]) -> str:
-        from erlab.interactive.imagetool._provenance._model import (
-            operations_expression_code,
-        )
+        from erlab._provenance._model import operations_expression_code
 
         return operations_expression_code(
             self.selection_operations(cursor, disp), "data"
         ).removeprefix("data")
 
     def isel_code(self, cursor: int, disp: Sequence[int]) -> str:
-        from erlab.interactive.imagetool._provenance._model import (
-            operations_expression_code,
-        )
+        from erlab._provenance._model import operations_expression_code
 
         return operations_expression_code(
             self.selection_operations(cursor, disp, prefer_qsel=False), "data"

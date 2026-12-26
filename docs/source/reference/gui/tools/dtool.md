@@ -32,17 +32,24 @@ The `%dtool` line magic (see {ref}`interactive-misc-magics`) provides the same e
 
 :::
 
-- The first section interpolates the data to a grid prior to smoothing.
+dtool applies interpolation and smoothing before differentiation.
+For a derivative or one-dimensional curvature, choose the dimension
+along which to differentiate. A derivative can amplify noise. When
+increasing the smoothing, check that nearby peaks remain distinct.
 
-- The second section applies smoothing prior to differentiation.
+{guilabel}`Copy code to clipboard` reproduces the preview, including each
+smoothing pass. {guilabel}`Open in ImageTool` restores the original axis
+order. The Manager includes this step in {guilabel}`Copy Full Code`.
+You can also right-click either plot to open its data in ImageTool.
 
-- In the third section, selecting different tabs will apply different methods.
-  Each tab contains parameters relevant to the selected method.
+## Comparing two derivative settings
 
-- Clicking the copy button will copy the code for differentiation to the clipboard.
+1. In a managed dtool, choose {guilabel}`Open in ImageTool`. Leave
+   {guilabel}`Auto` off for the result.
+2. Change the derivative or smoothing settings.
+3. Choose {guilabel}`Open in ImageTool` again and select
+   {guilabel}`Open New` to compare the two results.
 
-- Both the smoothed data and the result can be opened in ImageTool from the right-click
-  menu of each plot, where it can be analyzed further or saved to disk. When `dtool`
-  was opened from an ImageTool in the manager, these ImageTool windows stay under
-  `dtool` in the manager tree and can be updated when the ImageTool that opened
-  `dtool` changes.
+The first window keeps its data and copied code until you
+{guilabel}`Refresh` it. Changing the color limits leaves the calculation
+unchanged.

@@ -30,7 +30,6 @@ if typing.TYPE_CHECKING:
         FigureSourceState,
         FigureSubplotsState,
     )
-    from erlab.interactive._figurecomposer._model._document import FigureSourceAddResult
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
     from erlab.interactive._fit1d import Fit1DTool
     from erlab.interactive.imagetool.manager._figurecomposer._collection import (
@@ -60,7 +59,6 @@ class _FigureComposerWorkflowController(QtCore.QObject):
     ) -> None:
         from erlab.interactive._figurecomposer import FigureComposerTool
 
-        tool._refresh_reload_data_action()
         if isinstance(tool, FigureComposerTool):
             tool.set_options_getter(lambda: self._host.effective_interactive_options)
             tool.set_settings_opener(self._host.open_settings)
@@ -185,11 +183,12 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         from erlab.interactive.kspace import KspaceTool
 
         node = self._host._node_for_target(target)
-        if node.output_id == KspaceTool.Output.CONVERTED.value:
-            parent = self._host._parent_node(node)
-            if isinstance(parent.tool_window, KspaceTool):
+        binding = node.output_binding
+        if binding is not None and binding[1] == KspaceTool.Output.CONVERTED.value:
+            editor = self._host._tool_graph.nodes.get(binding[0])
+            if editor is not None and isinstance(editor.tool_window, KspaceTool):
                 return _seeding.bz_overlay_operation_from_ktool(
-                    parent.tool_window,
+                    editor.tool_window,
                     data,
                     axes=axes,
                 )
@@ -444,33 +443,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
             return selected_uids[0]
         return None
 
-    def _add_sources_to_figure(
-        self,
-        figure_uid: str,
-        sources: tuple[FigureSourceState, ...],
-        source_data: Mapping[str, xr.DataArray],
-        *,
-        show: bool = True,
-    ) -> FigureSourceAddResult | None:
-        """Add or update figure sources without appending recipe operations."""
-        from erlab.interactive._figurecomposer import FigureComposerTool
-
-        if not self._host._is_figure_uid(figure_uid):
-            return None
-        node = self._host._child_node(figure_uid)
-        tool = node.tool_window
-        if not isinstance(tool, FigureComposerTool):
-            return None
-        result = tool.add_sources(sources, source_data)
-        if not result:
-            return result
-        self._host._mark_workspace_dirty(uid=figure_uid, state=True)
-        self._collection.select_uid(figure_uid)
-        if show:
-            node.show()
-        return result
-
-    def _add_imagetool_sources_to_figure(
+    def _add_figure_sources_from_targets(
         self,
         figure_uid: str,
         targets: Iterable[int | str | FigureSourceTarget],
@@ -515,36 +488,6 @@ class _FigureComposerWorkflowController(QtCore.QObject):
                 detail for _name, detail in result.skipped
             )
         tool._set_source_panel_status(status)
-        return True
-
-    def _replace_figure_source(
-        self,
-        figure_uid: str,
-        alias: str,
-        sources: tuple[FigureSourceState, ...],
-        source_data: Mapping[str, xr.DataArray],
-        *,
-        show: bool = True,
-    ) -> bool:
-        """Replace one stored figure source with one selected ImageTool source."""
-        from erlab.interactive._figurecomposer import FigureComposerTool
-
-        if len(sources) != 1 or not self._host._is_figure_uid(figure_uid):
-            return False
-        replacement = sources[0]
-        data = source_data.get(replacement.name)
-        if data is None:
-            return False
-        node = self._host._child_node(figure_uid)
-        tool = node.tool_window
-        if not isinstance(tool, FigureComposerTool):
-            return False
-        if not tool.replace_source(alias, replacement, data):
-            return False
-        self._host._mark_workspace_dirty(uid=figure_uid, state=True)
-        self._collection.select_uid(figure_uid)
-        if show:
-            node.show()
         return True
 
     def _replace_figure_source_payload(
@@ -627,7 +570,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         )
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return False
-        return self._add_imagetool_sources_to_figure(
+        return self._add_figure_sources_from_targets(
             figure_uid, dialog.selected_targets(), show=False
         )
 
@@ -644,7 +587,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         targets = self._figure_source_uids_from_mime(mime)
         if not targets:
             return False
-        return self._add_imagetool_sources_to_figure(figure_uid, targets, show=False)
+        return self._add_figure_sources_from_targets(figure_uid, targets, show=False)
 
     @staticmethod
     def _figure_source_state(
@@ -1086,16 +1029,6 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         self._collection.select_uid(uid)
         return uid
 
-    def _add_fit_targets_to_figure(
-        self,
-        figure_uid: str,
-        targets: Iterable[int | str | FigureSourceTarget],
-        *,
-        show: bool = False,
-    ) -> bool:
-        """Compatibility entry point for existing fit actions."""
-        return self._add_imagetool_sources_to_figure(figure_uid, targets, show=show)
-
     def _append_provider_targets_to_figure(
         self,
         figure_uid: str,
@@ -1329,7 +1262,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         if action == _dialogs._FIGURE_DIALOG_NEW:
             self.create_figure_from_targets(targets)
         elif action == _dialogs._FIGURE_DIALOG_ADD_SOURCE:
-            self._add_imagetool_sources_to_figure(
+            self._add_figure_sources_from_targets(
                 dialog.figure_uid(), targets, show=True
             )
         elif action == _dialogs._FIGURE_DIALOG_REPLACE_SOURCE and len(sources) == 1:

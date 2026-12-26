@@ -1215,20 +1215,6 @@ class _ImageToolWrapperItemModel(QtCore.QAbstractItemModel):
         self._childtool_uids(parent_wrapper)
         return self._visible_child_row_cache[parent_uid].get(uid)
 
-    def _childtool_uid(
-        self,
-        row_index: QtCore.QModelIndex | int,
-        parent_wrapper: _ImageToolWrapper | str,
-    ) -> str:
-        if isinstance(row_index, QtCore.QModelIndex):
-            row_index = row_index.row()
-        return self._childtool_uids(parent_wrapper)[row_index]
-
-    def _childtool(
-        self, row_index: QtCore.QModelIndex, parent_wrapper: _ImageToolWrapper | str
-    ) -> _ManagedWindowNode:
-        return self.manager._child_node(self._childtool_uid(row_index, parent_wrapper))
-
     def _row_index(self, index_or_uid: int | str) -> QtCore.QModelIndex:
         """Get the corresponding QModelIndex for a parent index or child UID."""
         if isinstance(index_or_uid, str):
@@ -1682,25 +1668,6 @@ class _ImageToolWrapperItemModel(QtCore.QAbstractItemModel):
             if isinstance(uid, str) and uid not in output:
                 output.append(uid)
         return tuple(output)
-
-    @staticmethod
-    def _contiguous_runs(rows: list[int]) -> list[tuple[int, int]]:
-        """Convert sorted rows to list of (start, length).
-
-        Example: [2,3,4,7,8] -> [(2,3), (7,2)]
-        """
-        runs: list[tuple[int, int]] = []
-        if not rows:
-            return runs
-        start = prev = rows[0]
-        for r in rows[1:]:
-            if r == prev + 1:
-                prev = r
-                continue
-            runs.append((start, prev - start + 1))
-            start = prev = r
-        runs.append((start, prev - start + 1))
-        return runs
 
     def canDropMimeData(
         self,
@@ -2244,13 +2211,6 @@ class _ImageToolWrapperTreeView(QtWidgets.QTreeView):
             if tool_idx == index:  # pragma: no branch
                 self._model.remove_rows(i, 1)
                 break
-
-    def clear_imagetools(self) -> None:
-        """Clear all top-level ImageTool rows in a single model reset."""
-        self.clearSelection()
-        self._model.beginResetModel()
-        self._model.manager._tool_graph.clear_root_order()
-        self._model.endResetModel()
 
     @contextlib.contextmanager
     def bulk_remove_reset(self, root_indices: Iterable[int]) -> Iterator[None]:

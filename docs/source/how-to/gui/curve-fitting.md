@@ -12,14 +12,12 @@ For measured-reference fitting and Fermi edge correction with goldtool, see
 ## Fitting one curve
 
 1. Open the curve in ftool. See {ref}`guide-ftool` for the available entry points.
-2. Select the model and model options in {guilabel}`Setup`.
-3. Set the fit window with {guilabel}`X range` or the dashed bounds in the plot.
-4. Open {guilabel}`Fit` and choose {guilabel}`Guess` when the model provides suitable
-   initial estimates.
-5. Inspect and adjust parameter values, bounds, and expressions.
-6. Choose {guilabel}`Fit`.
-7. Inspect the data, best fit, components, residual behavior, parameter uncertainties,
-   and fit statistics.
+2. Choose a model on the {guilabel}`Setup` tab. Set {guilabel}`X range` or
+   drag the dashed lines to define the fit interval.
+3. On the {guilabel}`Fit` tab, set the initial parameter values and bounds.
+   Use {guilabel}`Guess` if the model can estimate them from the data.
+4. Select {guilabel}`Fit`. Compare the fitted curve with the data. A peak
+   in the residuals can indicate a feature the model misses.
 
 If the fit reaches {guilabel}`Max nfev`, increase the limit only after checking the
 model and initial parameters. Use {guilabel}`Fit ×20` when repeated optimization from
@@ -36,13 +34,10 @@ Use {ref}`how-to-gui-fit-stack-with-ftool` for a stack of curves and
 
 ## Reusing a fit setup on new data
 
-1. Open the destination ftool in the same Manager as the source.
-2. Set the model and parameters in the source ftool. For a two-dimensional source,
-   select the curve whose settings you want to reuse.
-3. In the destination ftool, choose {guilabel}`File` →
-   {guilabel}`Import fit setup…`.
-4. Select the source ftool and import its setup.
-5. Inspect the imported parameters, then start the fit.
+1. Open the source and destination in the same Manager. For a two-dimensional
+   source, select the curve whose settings you want to reuse.
+2. In the destination ftool, choose {menuselection}`File --> Import fit setup…`
+   and select the source ftool.
 
 The import copies the source model, current parameter values, bounds, fixed or free
 settings, expressions, and coordinate bindings. A completed source fit is not required.
@@ -76,39 +71,53 @@ button opens the relevant Matplotlib reference.
 
 ## Fitting with standard uncertainties
 
-1. Open the measured values and their absolute standard uncertainties as two ImageTool
-   rows in Manager.
-2. Select both rows.
-3. Right-click either selected row and choose {guilabel}`Open in ftool…`.
-4. Confirm the {guilabel}`Data` and {guilabel}`Standard uncertainty` assignments. Use
-   {guilabel}`Swap` if they are reversed.
-5. Select {guilabel}`OK`.
-6. Continue with the fitting procedure in {ref}`how-to-gui-fit-data`.
+Use absolute standard uncertainties in the same units as the measured
+intensities. ftool uses these values for the error bars and their
+reciprocals for the fit weights.
 
-The uncertainty coordinates must align with the data coordinates. Its dimensions must
-be a subset of the data dimensions so that xarray can broadcast it to the data shape.
-Uncertainty values must be finite and positive where the data is finite.
+1. Select the data and uncertainty rows in the Manager. Right-click
+   either row and choose {guilabel}`Open in ftool…`.
+2. Check the {guilabel}`Data` and {guilabel}`Standard uncertainty` assignments.
+   Choose {guilabel}`Swap` if they are reversed.
+3. Select {guilabel}`OK`. Set up the model and fit the data as in
+   {ref}`how-to-gui-fit-data`.
+
+The uncertainty array can omit dimensions that share the same uncertainties.
+Coordinates on the remaining dimensions must match the data. Uncertainties
+must be finite and positive wherever the data are finite.
 
 (how-to-gui-fit-stack-with-ftool)=
 
 ## Fitting a stack of curves
 
-1. Open the two-dimensional data in ftool.
-2. Confirm that the fitted coordinate is horizontal. Choose {guilabel}`Transpose` if
-   the image has the wrong orientation.
-3. Set the curve fit window with {guilabel}`X range`.
-4. Set the sequence range with {guilabel}`Y range`.
-5. Select a representative curve with {guilabel}`Index` or the yellow cursor.
-6. Fit that curve and confirm that its model and parameters are suitable.
-7. Select a {guilabel}`Fill mode`:
+ftool fits along the horizontal axis. For an energy–momentum cut, use
+{guilabel}`Transpose` to choose which curves to fit.
 
-   - Use {guilabel}`Previous` to initialize from the last good fit.
-   - Use {guilabel}`Extrapolate` to project parameters from the previous two fits.
-   - Use {guilabel}`None` when each curve already has suitable initial values.
+| To fit | Horizontal axis | Each curve is taken at |
+| --- | --- | --- |
+| Energy distribution curves (EDCs) | Energy | Fixed momentum |
+| Momentum distribution curves (MDCs) | Momentum | Fixed energy |
 
-8. Choose {guilabel}`Fit ⤒` or {guilabel}`Fit ⤓` for the required sequence direction.
-9. Inspect the parameter plot and fitted curve at each suspicious or failed index.
-10. Correct failed fits before choosing {guilabel}`Save fit` or {guilabel}`Copy code`.
+1. Right-click the image in ImageTool and choose {guilabel}`ftool`.
+   Orient the image as shown in the table.
+2. Set {guilabel}`X range` to the fit interval within each curve.
+   {guilabel}`Y range` selects the curves to fit.
+3. Use {guilabel}`Index` or the yellow cursor to select a representative
+   curve. Set up the model and {ref}`fit that curve <how-to-gui-fit-data>`
+   first.
+4. Choose a {guilabel}`Fill mode`. Use {guilabel}`Previous` when the
+   parameters change slowly, {guilabel}`Extrapolate` when they follow
+   a steady trend, or {guilabel}`None` to keep individual starting values.
+5. Select {guilabel}`Fit ⤒` to fit toward the upper bound of the Y range
+   or {guilabel}`Fit ⤓` for the lower bound. Return to your starting
+   curve to fit in the other direction.
+
+If you save a Manager workspace during a fit, it keeps the results from
+before you started that run. Save again after ftool finishes the selected
+curves to keep the new results.
+
+If a fitted parameter jumps, select that curve and compare the fit with
+its neighbors. In a fit with several peaks, two peaks can exchange labels.
 
 To fit selected parameter values with their standard errors, right-click the parameter
 plot and choose {guilabel}`Open parameter values in ftool`. This action omits points
@@ -117,7 +126,7 @@ open.
 
 When ftool is managed, parameter values opened in ImageTool appear as children of ftool.
 
-To plot the selected parameters plot in Figure Composer, right-click the plot and choose
+To plot the selected parameter in Figure Composer, right-click the plot and choose
 {guilabel}`Add parameter plot to Figure…`. The figure stores the parameter values and
 standard errors directly from ftool. Use {guilabel}`Refresh` in the composer's
 {guilabel}`Sources` tab to capture completed fits in ftool's current scan range.
@@ -142,8 +151,7 @@ fit_result = load_fit("fit-result.h5")
 eri.ftool(fit_result)
 ```
 
-Confirm that the saved model and fitted parameter values are present. For a
-two-dimensional fit, every saved curve must use the same model definition.
+For a two-dimensional fit, every saved curve must use the same model definition.
 
 The saved data is limited to the fit range stored in the result. Use a Manager workspace
 instead when the full source data, ftool state, fit result, and child ImageTools must be

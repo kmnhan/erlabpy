@@ -8,11 +8,9 @@ import typing
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive.imagetool._provenance._model import (
-    ToolProvenanceOperation,
-    operations_expression_code,
-)
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._files import _processed_ndim_from_shape
+from erlab._provenance._model import ToolProvenanceOperation, operations_expression_code
+from erlab._provenance._operations import (
     IselOperation,
     QSelAggregationOperation,
     QSelOperation,
@@ -25,7 +23,7 @@ from erlab.interactive.imagetool.dialogs import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Hashable
+    from collections.abc import Callable, Hashable
 
     import xarray as xr
 
@@ -142,8 +140,11 @@ class _HighDimensionalReductionDialog(QtWidgets.QDialog):
         self,
         parent: QtWidgets.QWidget | None,
         data: xr.DataArray,
+        *,
+        evaluate: Callable[[list[ToolProvenanceOperation]], xr.DataArray] | None = None,
     ) -> None:
         super().__init__(parent)
+        self._evaluate = evaluate
         self.setWindowTitle("Reduce Dimensions to Open")
         self.setModal(True)
         if parent is not None:
@@ -259,7 +260,10 @@ class _HighDimensionalReductionDialog(QtWidgets.QDialog):
         return operations
 
     def process_data(self, data: xr.DataArray) -> xr.DataArray:
-        for operation in self.source_operations():
+        operations = self.source_operations()
+        if self._evaluate is not None:
+            return self._evaluate(operations)
+        for operation in operations:
             data = operation.apply(data)
         return data
 
@@ -271,14 +275,6 @@ class _HighDimensionalReductionDialog(QtWidgets.QDialog):
             )
         except Exception:
             return ""
-
-    @staticmethod
-    def _processed_ndim_from_shape(shape: tuple[int, ...]) -> int:
-        if len(shape) == 1:
-            return 2
-        if len(shape) > 4:
-            return sum(size != 1 for size in shape)
-        return len(shape)
 
     def _preview_dims_shape(self) -> tuple[tuple[Hashable, ...], tuple[int, ...]]:
         dims = list(self.data.dims)
@@ -296,7 +292,7 @@ class _HighDimensionalReductionDialog(QtWidgets.QDialog):
         dims: tuple[Hashable, ...],
         shape: tuple[int, ...],
     ) -> bool:
-        processed_ndim = self._processed_ndim_from_shape(shape)
+        processed_ndim = _processed_ndim_from_shape(shape)
         shape_text = " x ".join(str(size) for size in shape)
         dims_text = ", ".join(str(dim) for dim in dims)
         if processed_ndim != len(shape):

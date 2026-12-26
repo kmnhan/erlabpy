@@ -14,17 +14,24 @@ import logging
 import pathlib
 import typing
 
+import numpy as np
 import pydantic
+from xarray.coding.times import TIME_UNITS
 
+from erlab._provenance._document import GraphDocument
 from erlab.extensions._models import _script_name_key, _validate_source_hash
-from erlab.interactive import _persistence_constants
+from erlab.interactive import _persistence_constants, _qt_state
 from erlab.interactive.imagetool import _serialization
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     import os
     from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 
+    import h5py
     import xarray as xr
+
+    from erlab._provenance._model import ToolProvenanceSpec
 
 logger = logging.getLogger(__name__)
 
@@ -124,8 +131,8 @@ def _iter_workspace_manifest_node_entries(
 
 def _workspace_manifest_payload_entries(
     manifest: Mapping[str, typing.Any] | None,
-) -> list[tuple[str, str, str]]:
-    entries: list[tuple[str, str, str]] = []
+) -> Iterator[tuple[Mapping[str, typing.Any], str]]:
+    """Pair each node's saved attributes with its data location."""
     for entry in _iter_workspace_manifest_node_entries(manifest):
         uid = entry.get("uid")
         kind = entry.get("kind")
@@ -143,18 +150,25 @@ def _workspace_manifest_payload_entries(
             and kind in {"imagetool", "tool"}
             and isinstance(path, str)
         ):
-            entries.append((uid, kind, path))
-    return entries
+            yield entry, path
 
 
-def _workspace_manifest_payload_path(
+def _workspace_manifest_payload_paths(
+    manifest: Mapping[str, typing.Any] | None,
+) -> dict[str, str]:
+    return {
+        entry["uid"]: path
+        for entry, path in _workspace_manifest_payload_entries(manifest)
+    }
+
+
+def _find_workspace_payload(
     manifest: Mapping[str, typing.Any] | None,
     uid: str,
-) -> str | None:
-    """Return the immutable payload path for one manifest node."""
-    for entry_uid, _kind, payload_path in _workspace_manifest_payload_entries(manifest):
-        if entry_uid == uid:
-            return payload_path
+) -> tuple[Mapping[str, typing.Any], str] | None:
+    for entry, path in _workspace_manifest_payload_entries(manifest):
+        if entry["uid"] == uid:
+            return entry, path
     return None
 
 
@@ -186,10 +200,20 @@ def _decode_workspace_attr_text(value: object) -> str | None:
     return None
 
 
+def _workspace_schema_version_from_attrs(attrs: Mapping[typing.Any, typing.Any]) -> int:
+    version = attrs.get("imagetool_workspace_schema_version", 1)
+    # h5py can return a one-element array for a scalar NetCDF attribute.
+    if isinstance(version, np.ndarray):
+        if version.size != 1:
+            raise ValueError("Workspace schema version must contain one value")
+        version = version.item()
+    return int(version)
+
+
 def _workspace_file_metadata_from_attrs(
     attrs: Mapping[typing.Any, typing.Any],
 ) -> tuple[int, dict[str, typing.Any] | None]:
-    schema_version = int(attrs.get("imagetool_workspace_schema_version", 1))
+    schema_version = _workspace_schema_version_from_attrs(attrs)
     manifest = None
     # Schema 4 introduced the root manifest.
     if schema_version >= 4:
@@ -229,10 +253,26 @@ def _workspace_schema_requires_conversion(schema_version: int) -> bool:
     return schema_version < _persistence_constants.WORKSPACE_LEGACY_SCHEMA_VERSION
 
 
+def _workspace_operation_graph(
+    manifest: Mapping[str, typing.Any],
+) -> GraphDocument | None:
+    """Use the schema version to distinguish a released file from a damaged save."""
+    if int(manifest.get("schema_version", 1)) < 8:
+        if "operation_graph" in manifest:
+            raise ValueError(
+                "Unsupported development workspace with an operation graph"
+            )
+        return None
+    if "operation_graph" not in manifest:
+        raise ValueError("Missing workspace operation graph")
+    return GraphDocument.model_validate(manifest["operation_graph"])
+
+
 def _workspace_manifest_payload(
     *,
     root_order: Iterable[typing.Any],
     nodes: Iterable[Mapping[str, typing.Any]],
+    document: GraphDocument,
     erlab_version: str,
     workspace_link_id: str | None = None,
     manager_layout: Mapping[str, typing.Any] | None = None,
@@ -246,6 +286,7 @@ def _workspace_manifest_payload(
     manifest: dict[str, typing.Any] = {
         "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
         "erlab_version": erlab_version,
+        "operation_graph": document.model_dump(mode="json"),
         # HDF5 group order is not the manager's authoritative top-level order.
         "root_order": list(root_order),
         # Stable manager UIDs map to payload groups and link/data metadata here.
@@ -280,6 +321,127 @@ def _workspace_manifest_payload(
     return manifest
 
 
+_MANAGER_DISPLAY_FIELDS = frozenset({"window_state", "main_splitter", "right_splitter"})
+_WINDOW_STATE_KEY = _serialization.encode_attr_key("itool_window_state")
+
+
+def _window_slot(entry: Mapping[str, typing.Any]) -> int | None:
+    """Locate the display field without decoding any other payload attributes."""
+    if entry.get("kind") != "imagetool":
+        return None
+    slot = None
+    for i, (name, _) in enumerate(entry.get("payload_attrs", ())):
+        if name == _WINDOW_STATE_KEY:
+            if slot is not None:
+                raise ValueError("Duplicate ImageTool window state")
+            slot = i
+    return slot
+
+
+def _generation_nodes(manifest: Mapping[str, typing.Any]) -> list[typing.Any]:
+    """Reject malformed tables before copying them for a display edit."""
+    nodes = manifest.get("nodes")
+    if not isinstance(nodes, list):
+        raise TypeError("Workspace generation nodes are not a list")
+    return nodes
+
+
+def _split_workspace_display(
+    manifest: dict[str, typing.Any],
+) -> tuple[dict[str, str], dict[str, typing.Any]]:
+    """Take display values out of a shallow copy, preserving attribute order."""
+    windows: dict[str, str] = {}
+    nodes = _generation_nodes(manifest).copy()
+    manifest["nodes"] = nodes
+    for i, entry in enumerate(nodes):
+        slot = _window_slot(entry)
+        if slot is None:
+            continue
+        uid = entry["uid"]
+        if not isinstance(uid, str) or not uid or uid in windows:
+            raise ValueError("Invalid ImageTool window UID")
+        attrs = list(entry["payload_attrs"])
+        name, value = attrs[slot]
+        windows[uid] = _serialization.decode_attr_value(value)
+        attrs[slot] = [name, None]
+        nodes[i] = dict(entry, payload_attrs=attrs)
+    layout = dict(manifest.get("manager_layout", {}))
+    if layout:
+        manifest["manager_layout"] = layout
+    return windows, {
+        key: layout.pop(key) for key in _MANAGER_DISPLAY_FIELDS if key in layout
+    }
+
+
+def _unique_fields(items: list[tuple[str, typing.Any]]) -> dict[str, typing.Any]:
+    """Reject ambiguous window owners and duplicate display fields in JSON."""
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("Duplicate workspace display field")
+    return fields
+
+
+def _validate_window_state(state: object) -> None:
+    if (
+        not isinstance(state, dict)
+        or state.keys() - _qt_state.QtWindowState.model_fields.keys()
+    ):
+        raise ValueError("Invalid workspace window state")
+    _qt_state.QtWindowState.model_validate(state)
+
+
+def _apply_workspace_display(
+    manifest: dict[str, typing.Any],
+    windows: object,
+    layout: object,
+    *,
+    restoring: bool = False,
+) -> dict[str, typing.Any]:
+    """Fill all the slots in a new body, or replace just the changed rows."""
+    if (
+        not isinstance(windows, dict)
+        or not isinstance(layout, dict)
+        or layout.keys() - _MANAGER_DISPLAY_FIELDS
+    ):
+        raise ValueError("Invalid workspace display table")
+    for key, value in layout.items():
+        if key == "window_state":
+            _validate_window_state(value)
+        elif not isinstance(value, str):
+            raise ValueError("Invalid workspace splitter state")
+    result = dict(manifest)
+    saved_layout = manifest.get("manager_layout", {})
+    if not isinstance(saved_layout, dict):
+        raise TypeError("Invalid workspace layout")
+    if restoring and saved_layout.keys() & _MANAGER_DISPLAY_FIELDS:
+        raise ValueError("Duplicate Manager display state")
+    if layout:
+        result["manager_layout"] = {**saved_layout, **layout}
+    nodes = _generation_nodes(manifest).copy()
+    remaining = dict(windows)
+    for i, entry in enumerate(nodes):
+        if not isinstance(entry, dict):
+            raise TypeError("Workspace generation node is not an object")
+        uid = entry.get("uid")
+        if not restoring and uid not in remaining:
+            continue
+        slot = _window_slot(entry)
+        if slot is None:
+            continue
+        attrs = list(entry["payload_attrs"])
+        key, value = attrs[slot]
+        raw = remaining.pop(uid, None)
+        if (restoring and value is not None) or not isinstance(raw, str):
+            raise ValueError("Invalid ImageTool window state")
+        _validate_window_state(json.loads(raw, object_pairs_hook=_unique_fields))
+        attrs[slot] = [key, _serialization.encode_attr_value(raw)]
+        nodes[i] = dict(entry, payload_attrs=attrs)
+    if remaining:
+        raise ValueError("Unknown ImageTool window UID")
+    result["nodes"] = nodes
+    return result
+
+
 def _is_workspace_internal_group_name(name: typing.Any) -> bool:
     return str(name).startswith(
         (
@@ -290,6 +452,96 @@ def _is_workspace_internal_group_name(name: typing.Any) -> bool:
             _persistence_constants.WORKSPACE_TRANSACTION_GROUP_PREFIX,
         )
     )
+
+
+def _imagetool_history_json(spec: ToolProvenanceSpec | None) -> str | None:
+    """Use the same history encoding for new and reused payloads."""
+    return None if spec is None else json.dumps(spec.model_dump(mode="json"))
+
+
+def _set_imagetool_provenance_attrs(
+    attrs: MutableMapping[typing.Any, typing.Any], spec: ToolProvenanceSpec | None
+) -> None:
+    """Keep one history for the Manager and ImageTool, including hidden windows."""
+    attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)
+    key = _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    history = _imagetool_history_json(spec)
+    if history is None:
+        attrs.pop(key, None)
+    else:
+        attrs[key] = history
+
+
+_TOOL_BINDING_ATTRS = frozenset(
+    (
+        _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR,
+        _persistence_constants.TOOL_PRIMARY_INPUT_ATTR,
+        _persistence_constants.TOOL_SOURCE_SPEC_ATTR,
+        _persistence_constants.TOOL_SOURCE_BINDING_ATTR,
+        _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR,
+        _persistence_constants.TOOL_SOURCE_STATE_ATTR,
+        _persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR,
+    )
+)
+
+
+_IMAGETOOL_UPDATE_ATTRS = (
+    _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR,
+    "manager_node_live_source_binding",
+    "manager_node_output_id",
+    "manager_node_source_state",
+    "manager_node_source_auto_update",
+)
+
+
+_FILTER_FIELDS = frozenset({"filter_operation", "filter_input_dims"})
+
+
+def _workspace_node_manifest_attrs(
+    attrs: MutableMapping[typing.Any, typing.Any],
+    *,
+    graph_updates: bool,
+) -> list[list[dict[str, typing.Any]]]:
+    """Keep new node payloads and the active manifest in agreement."""
+    if graph_updates:
+        for name in _IMAGETOOL_UPDATE_ATTRS:
+            attrs.pop(name, None)
+    return _workspace_manifest_attrs(attrs)
+
+
+def _reused_imagetool_manifest_attrs(
+    payload: list[list[dict[str, typing.Any]]],
+    spec: ToolProvenanceSpec | None,
+    *,
+    graph_updates: bool,
+) -> list[list[dict[str, typing.Any]]]:
+    """Update history and settings without decoding other attributes."""
+    obsolete = [
+        _serialization.encode_attr_key(
+            _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR
+        )
+    ]
+    if graph_updates:
+        obsolete.extend(map(_serialization.encode_attr_key, _IMAGETOOL_UPDATE_ATTRS))
+    key = _serialization.encode_attr_key(
+        _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR
+    )
+    history = _imagetool_history_json(spec)
+    expected = None if history is None else _serialization.encode_attr_value(history)
+    current = None
+    has_obsolete = False
+    for name, value in payload:
+        if name in obsolete:
+            has_obsolete = True
+        elif name == key:
+            current = value
+    if not has_obsolete and current == expected:
+        return payload
+
+    updated = [item for item in payload if item[0] not in obsolete and item[0] != key]
+    if expected is not None:
+        updated.append([key, expected])
+    return updated
 
 
 def _workspace_manifest_attrs(
@@ -316,6 +568,8 @@ def _workspace_manifest_attrs(
 
 def _restore_workspace_manifest_attrs(
     payload: object,
+    *,
+    keys: frozenset[str] | None = None,
 ) -> dict[typing.Hashable, typing.Any]:
     """Decode dataset attributes stored in a generation manifest."""
     if not isinstance(payload, list):
@@ -324,9 +578,9 @@ def _restore_workspace_manifest_attrs(
     for item in payload:
         if not isinstance(item, list) or len(item) != 2:
             raise TypeError("Workspace manifest attribute entry is invalid")
-        attrs[_serialization.decode_attr_key(item[0])] = (
-            _serialization.decode_attr_value(item[1])
-        )
+        key = _serialization.decode_attr_key(item[0])
+        if keys is None or key in keys:
+            attrs[key] = _serialization.decode_attr_value(item[1])
     return attrs
 
 
@@ -359,10 +613,27 @@ def _workspace_root_keys(
     return root_keys
 
 
-def _workspace_file_is_workspace(h5_file) -> bool:
-    if "imagetool_workspace_schema_version" in h5_file.attrs:
-        return True
-    return h5_file.attrs.get("is_itool_workspace", 0) == 1
+def _has_workspace_marker(attrs: Mapping[typing.Any, typing.Any]) -> bool:
+    """Recognize current and legacy workspaces from the root attributes alone."""
+    return "imagetool_workspace_schema_version" in attrs or bool(
+        attrs.get("is_itool_workspace", 0) == 1
+    )
+
+
+# These keys describe the scan. If written as native NetCDF attributes,
+# xarray can interpret them as instructions to transform the saved values.
+_NETCDF_ENCODING_ATTRS = frozenset(
+    {
+        "_Encoding",
+        "_FillValue",
+        "_Unsigned",
+        "add_offset",
+        "calendar",
+        "dtype",
+        "missing_value",
+        "scale_factor",
+    }
+)
 
 
 def _workspace_serializable_attrs(
@@ -378,8 +649,21 @@ def _workspace_serializable_attrs(
             if existing_entries is not None:
                 encoded_entries.extend(existing_entries)
                 continue
+        time_units = (
+            key == "units"
+            and isinstance(value, str)
+            and ("since" in value or value in TIME_UNITS)
+        )
+        # netCDF cannot distinguish a scalar from a one-element attribute.
+        # Keep the shape and container of real arrays and sequences explicitly.
+        singleton = (
+            isinstance(value, np.ndarray) and (value.ndim == 0 or len(value) == 1)
+        ) or (isinstance(value, list | tuple) and len(value) == 1)
         if (
             key != _persistence_constants.WORKSPACE_ENCODED_ATTRS_ATTR
+            and key not in _NETCDF_ENCODING_ATTRS
+            and not time_units
+            and not singleton
             and _serialization.attr_value_writes_natively(value)
         ):
             serializable[key] = value
@@ -463,12 +747,52 @@ def _restore_workspace_serialized_attrs(
     return restored
 
 
-def _sanitize_workspace_attr_names(ds: xr.Dataset) -> xr.Dataset:
-    sanitized = ds.copy(deep=False)
+def _independent_item_dimension(name: str, dataset: h5py.Dataset) -> str | None:
+    """Identify a stored reference or an encoded array alongside a window's data."""
+    if dataset.ndim != 1 or name == _persistence_constants.ITOOL_DATA_NAME:
+        return None
+    if _persistence_constants.TOOL_DATA_BLOB_NAME_ATTR in dataset.attrs:
+        return _serialization.tool_data_blob_dim(name)
+    if not dataset.size:
+        # Fast writes omit the scale. A netCDF write preserves the dimension
+        # and distinguishes a reference from an empty Figure Composer array.
+        dim = _persistence_constants.SAVED_TOOL_DATA_REFERENCE_DIM
+        axis = dataset.dims[0]
+        if not len(axis) or (
+            len(axis) == 1 and dim in dataset.parent and axis[0] == dataset.parent[dim]
+        ):
+            return dim
+    return None
+
+
+def _revision_metadata(
+    name: str, coordinates: str
+) -> tuple[collections.abc.Hashable, set[collections.abc.Hashable]]:
+    """Decode the names needed to restore a revision checkpoint."""
+    encoded = json.loads(coordinates)
+    if not isinstance(encoded, list):
+        raise TypeError("Invalid revision coordinates")
+    names = {_serialization.decode_attr_key(item) for item in encoded}
+    if len(names) != len(encoded):
+        raise ValueError("Duplicate revision coordinates")
+    return _serialization.decode_attr_key(json.loads(name)), names
+
+
+def _sanitize_workspace_attr_names(ds: xr.Dataset, *, copy: bool = True) -> xr.Dataset:
+    sanitized = ds.copy(deep=False) if copy else ds
     sanitized.attrs = _workspace_serializable_attrs(sanitized.attrs)
     for variable in sanitized.variables.values():
         variable.attrs = _workspace_serializable_attrs(variable.attrs)
     return sanitized
+
+
+def _restore_unlabeled_dims(ds: xr.Dataset) -> xr.Dataset:
+    """Remove HDF5 dimension scales that were absent from the original array."""
+    raw = ds.attrs.get("manager_node_unlabeled_dims")
+    if raw is None:
+        return ds
+    dims = [dim for dim in json.loads(raw) if dim in ds.dims and dim in ds.coords]
+    return ds.drop_vars(dims) if dims else ds
 
 
 def _restore_workspace_dataset_attrs(ds: xr.Dataset) -> xr.Dataset:
@@ -476,4 +800,6 @@ def _restore_workspace_dataset_attrs(ds: xr.Dataset) -> xr.Dataset:
     restored.attrs = _restore_workspace_serialized_attrs(restored.attrs)
     for variable in restored.variables.values():
         variable.attrs = _restore_workspace_serialized_attrs(variable.attrs)
-    return _serialization.restore_private_coords(restored)
+    return _restore_unlabeled_dims(
+        _netcdf.restore_private_coords(restored, _persistence_constants.ITOOL_DATA_NAME)
+    )

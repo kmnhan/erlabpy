@@ -7,20 +7,13 @@ manage workspaces.
 
 ## Keeping source data during a transformation
 
-Use a managed child result when an ImageTool transformation must preserve the source
-data and record how the result was made.
+1. In a managed ImageTool, choose a transformation from the
+   {guilabel}`Edit` menu and set its parameters.
+2. Set {guilabel}`Result Placement` to {guilabel}`Open Child Window`.
 
-1. Open the source data in ImageTool Manager.
-2. Open the required transformation from the ImageTool {guilabel}`Edit` menu.
-3. Enter the transformation parameters.
-4. Set {guilabel}`Result Placement` to {guilabel}`Open Child Window`.
-5. Open the result and inspect it before continuing the analysis.
-
-The Manager places the result below its source and records the operation. Use
-{guilabel}`Copy Code` in the dialog or {guilabel}`Copy Full Code` in the Manager to
-reproduce it in Python.
-
-Use {guilabel}`Replace Current` only when replacing the current ImageTool is intended.
+The Manager adds the result below its source and records the operation.
+Choose {guilabel}`Open Top-Level Window` to give the result its own index.
+Both placements keep the original data and the link to the input.
 See {ref}`imagetool-editing` for the available operations and
 {ref}`imagetool-manager-result-placement` for all placement states.
 
@@ -30,19 +23,18 @@ See {ref}`imagetool-editing` for the available operations and
 
 ## Repeating an analysis after an input change
 
-When a source row changes, select its derived row and check the state badge:
+1. Select the result in the Manager and open {guilabel}`Provenance`.
+   A {guilabel}`Stale` result still shows the previous calculation.
+2. Check {guilabel}`Inputs for next update`. Choose {guilabel}`Refresh` to
+   repeat the calculation with those inputs. Enable {guilabel}`Auto`
+   to follow future changes automatically.
 
-- {guilabel}`Stale` means the recorded operation can be repeated with the current
-  source.
-- {guilabel}`Unavailable` means the current source no longer satisfies the recorded
-  selection or operation.
-- {guilabel}`Auto` means automatic updates are enabled and the row is current.
+If the result is {guilabel}`Unavailable`, check for missing inputs or
+dimensions that the operation needs. The previous result stays visible
+until the update succeeds.
 
-Click the badge or the update banner in the tool window. Choose
-{guilabel}`Update Now` to repeat the operation once. To change future behavior, enable
-or disable automatic updates and choose {guilabel}`Save`. Saving the preference does
-not update the current result.
-
+For an analysis tool, click its status badge or update banner and choose
+{guilabel}`Update Now`.
 For ftool, goldtool, or restool, enable {guilabel}`Refit after update` only when the same
 fit model and settings remain valid for the changed input. Inspect the repeated fit
 before using its parameters.
@@ -51,16 +43,26 @@ before using its parameters.
 
 ### Updating a result with several inputs
 
-For a concatenation or console expression made from several ImageTools:
+Expand the operation in {guilabel}`Provenance`. {guilabel}`Inputs used`
+lists the data that produced the displayed result. Compare this list with
+{guilabel}`Inputs for next update` before refreshing. For example, an
+interpolation can follow a scan in one window and a grid in another.
 
-1. Confirm whether the badge is {guilabel}`Changed` or {guilabel}`Missing`.
-2. Check whether a closed input has recorded data or an available source file.
-3. Choose {guilabel}`Reload Data`.
-4. Inspect the recomputed result and its input list.
+- Choose {guilabel}`Refresh` to use the current input arrays. If you
+  closed the grid window, the Manager can still use its recorded grid.
+- Choose {guilabel}`Reload Data` to read the source files again. If a
+  file moved, edit its load step. Enable {guilabel}`Also relink selected
+  file loads` to change related paths together.
 
-If a recorded file moved, edit the file-load step and enable
-{guilabel}`Also relink selected file loads` to update related inputs together. Only
-replay console expressions from workspaces you trust.
+When you reload several results that share a calculation, the Manager
+updates them together. If you cancel a fit, the group keeps its previous
+values. Independent groups can finish separately.
+
+If an update would reset cursor positions, the Manager lists the affected
+views. Choose {guilabel}`Open as New` to keep all current views or
+{guilabel}`Replace and Reset View` to reset only the incompatible ones.
+If a source file changes during the update, wait for the write to finish
+and try again.
 
 Use {ref}`how-to-gui-reuse-manager-operations` when the recorded steps must be applied
 to a different open dataset.
@@ -71,20 +73,23 @@ to a different open dataset.
 
 ## Applying recorded operations to other data
 
-1. Select the derived ImageTool row whose operation sequence must be reused.
-2. In the side panel, inspect the recorded inputs and steps.
-3. Right-click the step list and copy the required steps.
-4. Select the target ImageTool row.
-5. Choose {guilabel}`Paste` and inspect the generated result.
+1. Select the result in the Manager and open {guilabel}`Provenance`.
+2. Select the steps to reuse, right-click them, and choose {guilabel}`Copy`.
+3. Select the target ImageTool and choose {guilabel}`Paste` in its history.
 
-Use {guilabel}`Reorder Steps…` before copying when the recorded order must change. A
-step can be reused only when the target data contains compatible dimensions,
-coordinates, and metadata.
+The target must have compatible dimensions, coordinates, and metadata.
+When you paste a Python step from another Manager, the target supplies
+the primary input. The other inputs keep their recorded sources.
 
-To continue in Python, copy the selected steps or choose {guilabel}`Copy Full Code`.
-Inspect file paths, variable names, and operation parameters before running the code.
-Code for data loaded from files includes the load operation. Code for watched data uses
-the watched variable name.
+To reproduce the displayed result in Python, choose {guilabel}`Copy Full Code`.
+The code uses the recorded inputs and checks file versions when available.
+For a disconnected notebook variable, supply the array that produced the
+result.
+
+If a file changed and the Manager still has the original array, the dialog
+can offer a `tools.checkpoint(...)` command. Choose a distinct variable
+name and run the assignment in the Manager console before using the copied
+code. To use the new file instead, reload the source and refresh the result.
 
 (how-to-gui-save-manager-workspace)=
 
@@ -92,28 +97,20 @@ the watched variable name.
 
 ## Saving and reopening a workspace
 
-1. In Manager or any managed child window, press {kbd}`Ctrl+S`.
-2. Choose a `.itws` path and save the workspace.
-3. Confirm the active path with {menuselection}`File --> Workspace Properties`.
+Press {kbd}`Ctrl+S` in the Manager or a managed window to save the session
+as an `.itws` file.
 
 The workspace stores managed windows, their state, row notes, recorded input data,
 analysis history, derived relationships, and Figure Composer recipes. Row notes remain
 workspace metadata and do not modify the
 underlying {class}`DataArray <xarray.DataArray>` attributes.
 
-Reloading data and refreshing derived results retain the exact historical inputs
-needed by saved analyses. Superseded refresh arrays are released when no analysis
-needs them. Recorded operations and their restore checkpoints remain available.
-Identical arrays saved together share storage while keeping separate window and
-revision metadata.
-Older workspaces keep their existing checkpoints when refresh boundaries are not
-recorded.
-
 To reclaim space from obsolete saved data, reopen the workspace and choose
 {menuselection}`File --> Compact Workspace`. Ordinary saves reuse unchanged data;
 they do not rewrite the complete file to remove unused space.
 
 {menuselection}`File --> Save Workspace As…` creates an independent workspace.
+Use a different filename to keep the original available to earlier releases.
 
 :::{important}
 Keep the original measurement files and record the software environment separately. A
@@ -135,9 +132,12 @@ Watched notebook rows reopen disconnected. Recreate their variables and follow
 
 ### Opening a workspace after an interrupted write
 
-After a crash or forced quit, a workspace can retain a marker that says a write is
-in progress. The file may also be incomplete or damaged. Manager does not clear
-this marker automatically.
+Try opening the workspace normally first. If the latest save was
+interrupted, the Manager can open an earlier complete save when one is
+available. Check the last changes you made and save a copy under a new name.
+
+If HDF5 still reports that the file is **open for writing** after a crash,
+a write marker may remain.
 
 The [HDF5 `h5clear` utility](https://support.hdfgroup.org/documentation/hdf5/latest/_h5_t_o_o_l__c_r__u_g.html)
 can clear this marker so you can inspect the file. HDF5 is the file format used by
@@ -195,14 +195,9 @@ for a controlled analysis folder.
 
 ## Reducing Manager memory use
 
-1. Save the current Manager session as a workspace.
-2. Select the ImageTool rows whose data can be read from the workspace on demand.
-3. Choose {guilabel}`Offload to Workspace`.
-4. Confirm that the rows show the Dask badge and that their ImageTools still display
-   the required slices.
+1. Save the workspace.
+2. Select the ImageTool rows to offload and choose {guilabel}`Offload to Workspace`.
 
-Offloaded data uses less memory but responds more slowly because slices are read from
-the workspace file. Keep the workspace file available at its saved path.
-
-To restore selected data to memory, use {menuselection}`Dask --> Load Into Memory` in
-ImageTool.
+Keep the workspace file available. ImageTool reads slices from it as needed.
+To load the array back into memory, choose {menuselection}`Dask --> Load Into Memory`
+in ImageTool.

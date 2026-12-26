@@ -1,15 +1,15 @@
 import collections
 import contextlib
 import functools
-import gc
 import io
 import json
 import os
 import re
-import threading
 import types
 import typing
 import warnings
+
+from erlab.analysis.fit import _serialization as fit_serialization
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -21,10 +21,12 @@ import pytest
 import scipy.interpolate
 import xarray as xr
 import xarray_lmfit
-from qtpy import PYSIDE6, QtCore, QtWidgets
+from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive._fit2d as fit2d_module
+from erlab._provenance._model import ScriptInput, parse_tool_provenance_spec, script
+from erlab._provenance._operations import ModelFitOperation, ScriptCodeOperation
 from erlab.interactive import _fit1d as fit1d_module
 from erlab.interactive._code_trust import (
     create_entry,
@@ -36,27 +38,7 @@ from erlab.interactive._code_trust._api import _document_trust_after_save
 from erlab.interactive._code_trust._payloads import store_code_payload_entries
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
-from erlab.interactive.imagetool._provenance._model import ScriptInput, script
-from erlab.interactive.imagetool._provenance._operations import (
-    ModelFitOperation,
-    ScriptCodeOperation,
-)
 from tests._qt_helpers import signal_receiver_count
-
-
-@pytest.fixture
-def _collect_qt_cycles_before_refit() -> None:
-    if not PYSIDE6:
-        return
-
-    # Release Qt cycles left by earlier tests before a fit worker can collect them.
-    app = QtWidgets.QApplication.instance()
-    deferred_delete = QtCore.QEvent.Type.DeferredDelete.value
-    if app is not None:
-        app.sendPostedEvents(None, deferred_delete)
-    gc.collect()
-    if app is not None:
-        app.sendPostedEvents(None, deferred_delete)
 
 
 def _exec_generated_code(code: str, **namespace_items: object) -> dict[str, object]:
@@ -517,7 +499,7 @@ def test_fit2d_import_setup_rejects_incompatible_refresh_before_replacement(
     qtbot, coordinate
 ) -> None:
     target = _make_imported_coordinate_fit2d_tool(qtbot)
-    previous_data = target.tool_data
+    previous_data = target._data_full
     replacement = (previous_data * 2.0).drop_vars("temp")
     if coordinate == "fit_axis":
         replacement = replacement.assign_coords(
@@ -536,7 +518,7 @@ def test_fit2d_import_setup_rejects_incompatible_refresh_before_replacement(
         with pytest.raises(ValueError, match="temp"):
             update({"data": replacement})
 
-        assert target.tool_data is previous_data
+        assert target._data_full is previous_data
         assert target.centralWidget() is previous_central
         assert target._model is previous_model
         assert target._params is previous_params
@@ -991,13 +973,11 @@ def _seed_fit2d_full_results(win: Fit2DTool, model, params) -> None:
     for idx in range(len(win._result_ds_full)):
         fit_data = win._data_full.isel({win._y_dim_name: idx})
         fit_ds = fit_data.xlm.modelfit(
-            win._coord_name,
-            model=model,
-            params=params,
-            max_nfev=10,
+            win._coord_name, model=model, params=params
         ).load()
         fit_ds = win._fit_result_with_range(fit_ds)
-        result = fit_ds.modelfit_results.compute().item()
+        result = fit_ds.modelfit_results.item()
+        assert result.success, result.message
         win._result_ds_full[idx] = fit_ds
         win._params_full[idx] = result.params.copy()
         win._params_from_coord_full[idx] = {}
@@ -1553,7 +1533,7 @@ def test_fit2d_run_fit(qtbot, exp_decay_model, monkeypatch) -> None:
     assert not warnings
     assert not errors
 
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert "modelfit" in code
     assert ".isel(" in code
 
@@ -1590,7 +1570,8 @@ def test_fit2d_weighted_fit_broadcasts_uncertainty(
     assert isinstance(win, Fit2DTool)
     warnings, errors = _configure_fit2d_for_tests(win, monkeypatch)
 
-    assert win.uncertainty is uncertainty
+    xr.testing.assert_identical(win.uncertainty, uncertainty)
+    assert not np.shares_memory(win.uncertainty.values, uncertainty.values)
     assert not win.scale_covar_check.isChecked()
     np.testing.assert_allclose(win.data_errorbar.opts["top"], uncertainty)
 
@@ -1615,14 +1596,14 @@ def test_fit2d_weighted_fit_broadcasts_uncertainty(
         "sigma": uncertainty,
         "xr": xr,
     }
-    exec(win._copy_code_full(), unnormalized_namespace)  # noqa: S102
+    exec(win.copy_code(), unnormalized_namespace)  # noqa: S102
     unnormalized_replay = unnormalized_namespace["result"]
     for result in unnormalized_replay.modelfit_results.compute().values:
         np.testing.assert_allclose(result.weights, 1.0 / uncertainty.values)
 
     win.normalize_check.setChecked(True)
     namespace = dict(unnormalized_namespace)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert "input_uncertainty" not in code
     exec(code, namespace)  # noqa: S102
     replayed = namespace["result"]
@@ -1651,7 +1632,9 @@ def test_fit2d_weighted_fit_broadcasts_uncertainty(
 
     assert win.current_provenance_spec() is None
     assert win.detached_output_imagetool_provenance(data) is None
-    assert win._parameter_model_fit_operation("n0", stderr=False) is None
+    assert (
+        win._parameter_model_fit_operation("n0", model=win._model, stderr=False) is None
+    )
     values_output_id = Fit2DTool._parameter_output_id(
         Fit2DTool.Output.PARAMETER_VALUES,
         "n0",
@@ -1794,6 +1777,7 @@ def test_fit2d_update_inputs_preserves_state_and_refit(
         .xlm.modelfit(win._coord_name, model=win._model, params=win._params)
         .load()
     )
+    win._sync_fit_result_state(notify=False)
 
     called: list[bool] = []
     monkeypatch.setattr(win, "_run_fit", lambda: called.append(True) or True)
@@ -1803,7 +1787,11 @@ def test_fit2d_update_inputs_preserves_state_and_refit(
     new_data.data = np.asarray(new_data.data) * 1.1
     win.update_inputs({"data": new_data})
 
-    assert win.tool_status == status
+    # The new scan has no fitted parameters to overlay yet.
+    assert win.tool_status.params == status.params
+    assert win.tool_status.state2d.y_limits == status.state2d.y_limits
+    assert win.y_index_spin.value() == 1
+    assert all(row is None for row in win._result_ds_full)
     xr.testing.assert_identical(win.tool_data, new_data)
     assert win._fit_is_current is False
     assert not called
@@ -1813,6 +1801,7 @@ def test_fit2d_update_inputs_preserves_state_and_refit(
         .xlm.modelfit(win._coord_name, model=win._model, params=win._params)
         .load()
     )
+    win._sync_fit_result_state(notify=False)
     win.refit_on_source_update_check.setChecked(True)
     newer_data = new_data.copy(deep=True)
     newer_data.data = np.asarray(newer_data.data) * 1.05
@@ -2077,7 +2066,7 @@ def test_fit2d_active_fit_locks_inputs_and_rejects_slice_change(
     win = erlab.interactive.ftool(_make_2d_data(), execute=False)
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
-    monkeypatch.setattr(threading.Thread, "start", lambda _thread: None)
+    monkeypatch.setattr(fit1d_module._FitWorker, "start", lambda _thread: None)
     start_index = win._current_idx
     target_index = 0 if start_index != 0 else 1
 
@@ -2106,6 +2095,44 @@ def test_fit2d_active_fit_locks_inputs_and_rejects_slice_change(
     assert win.parameters_group.isEnabled()
     assert win.current_param_group.isEnabled()
     assert win.index_group.isEnabled()
+
+
+@pytest.mark.parametrize("changed", ["data", "uncertainty"])
+def test_fit2d_rejects_result_after_input_rebinding(
+    qtbot, monkeypatch, changed
+) -> None:
+    scan = _make_2d_data()
+    tool = erlab.interactive.ftool(
+        scan,
+        uncertainty=xr.ones_like(scan),
+        uncertainty_name="uncertainty",
+        execute=False,
+    )
+    qtbot.addWidget(tool)
+    inputs = tuple(
+        ScriptInput(name=name, revision_id=name) for name in ("data", "uncertainty")
+    )
+    tool.set_script_inputs(inputs, primary_input="data")
+    monkeypatch.setattr(fit1d_module._FitWorker, "start", lambda _thread: None)
+    assert tool._run_fit()
+    thread = tool._fit_thread
+    submitted = tool._fit_worker_callbacks[thread].job
+    assert tool._fit_job_is_current(submitted)
+    tool.set_script_inputs(
+        tuple(
+            item.model_copy(update={"revision_id": "replacement"})
+            if item.name == changed
+            else item
+            for item in inputs
+        ),
+        primary_input="data",
+    )
+    assert not tool._fit_job_is_current(submitted)
+    thread._outcome = fit1d_module._FitWorkerOutcome(
+        "success", result=_fit_result_dataset(tool._params)
+    )
+    tool._finalize_fit_thread(thread)
+    assert all(ds is None for ds in tool._result_ds_full)
 
 
 def test_fit2d_apply_inputs_auto_refit_after_waiting_cancelled_thread(
@@ -2147,6 +2174,7 @@ def test_fit2d_apply_inputs_auto_refit_after_waiting_cancelled_thread(
         .xlm.modelfit(win._coord_name, model=win._model, params=win._params)
         .load()
     )
+    win._sync_fit_result_state(notify=False)
     win.refit_on_source_update_check.setChecked(True)
 
     started: list[bool] = []
@@ -2182,7 +2210,6 @@ def test_fit2d_next_step_is_deferred(qtbot, monkeypatch) -> None:
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2192,7 +2219,7 @@ def test_fit2d_next_step_is_deferred(qtbot, monkeypatch) -> None:
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         win._fit_start_time = 0.0
         if step == 1:
@@ -2224,7 +2251,6 @@ def test_fit2d_stale_deferred_step_does_not_modify_new_sequence(
     monkeypatch.setattr(win, "_fill_params_from", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2234,7 +2260,7 @@ def test_fit2d_stale_deferred_step_does_not_modify_new_sequence(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append((phase[0], step))
         win._fit_start_time = 0.0
         if phase[0] == "old":
@@ -2276,10 +2302,8 @@ def test_fit2d_next_step_requests_paint_before_deferred_next_step(
         win, "_refresh_slider_from_model", lambda: events.append("slider")
     )
 
-    def _update_param_plot(*, notify: bool = True) -> None:
-        events.append(f"plot-{notify}")
-
-    monkeypatch.setattr(win, "_update_param_plot", _update_param_plot)
+    monkeypatch.setattr(win, "_update_param_plot", lambda: events.append("plot"))
+    win.sigDataChanged.connect(lambda: events.append("accepted"))
     monkeypatch.setattr(win, "_fit_2d_live_refresh_due", lambda: True)
     monkeypatch.setattr(win, "_request_fit_step_paint", lambda: events.append("paint"))
     monkeypatch.setattr(win, "_fill_params_from", lambda *args, **kwargs: None)
@@ -2287,7 +2311,6 @@ def test_fit2d_next_step_requests_paint_before_deferred_next_step(
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2297,7 +2320,7 @@ def test_fit2d_next_step_requests_paint_before_deferred_next_step(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         events.append(f"start-{step}")
         win._fit_start_time = 0.0
         if step == 1:
@@ -2311,7 +2334,7 @@ def test_fit2d_next_step_requests_paint_before_deferred_next_step(
     events.clear()
     win._run_fit_2d("up")
 
-    assert events == ["start-1", "curve", "slider", "plot-False", "paint"]
+    assert events == ["start-1", "curve", "slider", "plot", "paint"]
     qtbot.waitUntil(lambda: "start-2" in events, timeout=1000)
     paint_after_first_start = events.index("paint", events.index("start-1"))
     assert paint_after_first_start < events.index("start-2")
@@ -2334,7 +2357,6 @@ def test_fit2d_paints_once_between_finished_step_and_next_worker(
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2344,7 +2366,7 @@ def test_fit2d_paints_once_between_finished_step_and_next_worker(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         events.append(f"start-{step}")
         win._fit_start_time = 0.0
         if step == 1:
@@ -2378,17 +2400,14 @@ def test_fit2d_sequence_throttles_expensive_live_refreshes(qtbot, monkeypatch) -
         win, "_update_param_plot_options", lambda: events.append("options")
     )
 
-    def _update_param_plot(*, notify: bool = True) -> None:
-        events.append(f"plot-{notify}")
-
-    monkeypatch.setattr(win, "_update_param_plot", _update_param_plot)
+    monkeypatch.setattr(win, "_update_param_plot", lambda: events.append("plot"))
+    win.sigDataChanged.connect(lambda: events.append("accepted"))
     monkeypatch.setattr(win, "_request_fit_step_paint", lambda: events.append("paint"))
     monkeypatch.setattr(win, "_fill_params_from", lambda *args, **kwargs: None)
     monkeypatch.setattr(win, "_show_warning", lambda *args, **kwargs: None)
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2398,7 +2417,7 @@ def test_fit2d_sequence_throttles_expensive_live_refreshes(qtbot, monkeypatch) -
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         events.append(f"start-{step}")
         win._fit_start_time = 0.0
         on_success(_fit_result_dataset(win._params))
@@ -2418,11 +2437,12 @@ def test_fit2d_sequence_throttles_expensive_live_refreshes(qtbot, monkeypatch) -
         "start-1",
         "start-2",
         "options",
-        "plot-False",
+        "plot",
         "paint",
         "start-3",
         "options",
-        "plot-True",
+        "plot",
+        "accepted",
     ]
 
 
@@ -2472,7 +2492,6 @@ def test_fit2d_sequence_skips_visible_refresh_for_hidden_steps(
     monkeypatch.setattr(erlab.interactive.utils, "single_shot", _queue_single_shot)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2482,7 +2501,7 @@ def test_fit2d_sequence_skips_visible_refresh_for_hidden_steps(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         win._fit_start_time = 0.0
         on_success(_fit_result_dataset(win._params))
@@ -2521,9 +2540,7 @@ def test_fit2d_set_fit_ds_updates_slice_state_before_fit_finished(
     events: list[str] = []
     win.param_model.sigParamsChanged.connect(lambda: param_changed.append(None))
     win.sigFitFinished.connect(lambda params: events.append("finished"))
-    monkeypatch.setattr(
-        win, "_update_param_plot", lambda *, notify=True: events.append("plot")
-    )
+    monkeypatch.setattr(win, "_update_param_plot", lambda: events.append("plot"))
 
     win._set_fit_ds(result_ds, 0.0)
 
@@ -2591,14 +2608,14 @@ def test_fit2d_sequence_state_and_history_edges(qtbot, monkeypatch) -> None:
     monkeypatch.setattr(
         win,
         "_update_param_plot",
-        lambda *, notify=True: events.append(f"plot-{notify}"),
+        lambda: events.append("plot"),
     )
 
     win._fit_2d_param_plot_refresh_pending = False
     win._flush_fit_2d_sequence_param_plot()
     assert events == []
     win._flush_fit_2d_sequence_param_plot(force=True, notify=False)
-    assert events == ["options", "plot-False"]
+    assert events == ["options", "plot"]
 
 
 def test_fit2d_sequence_view_live_refresh_edges(qtbot, monkeypatch) -> None:
@@ -2653,7 +2670,6 @@ def test_fit2d_cancelled_before_deferred_next_step_stops_sequence(
     monkeypatch.setattr(win, "_show_error", lambda *args, **kwargs: None)
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -2663,7 +2679,7 @@ def test_fit2d_cancelled_before_deferred_next_step_stops_sequence(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         win._fit_start_time = 0.0
         if step == 1:
@@ -2754,7 +2770,7 @@ def test_fit2d_stale_revision_finishes_sequence(qtbot, monkeypatch) -> None:
     finished: list[bool] = []
     generation = 1
     win._fit_2d_generation = generation
-    win._fit_2d_revision = win._fit_config_revision
+    win._fit_2d_job = win._fit_job()
     win._fit_config_revision += 1
     monkeypatch.setattr(win, "_finish_fit_2d_sequence", lambda: finished.append(True))
 
@@ -2874,7 +2890,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "model": exp_decay_model,
         "xr": xr,
     }
-    exec(win._copy_code_full(), namespace)  # noqa: S102
+    exec(win.copy_code(), namespace)  # noqa: S102
     xr.testing.assert_identical(
         namespace["result"].modelfit_weights,
         weighted_fit_ds.modelfit_weights,
@@ -2900,7 +2916,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "model": exp_decay_model,
         "xr": xr,
     }
-    exec(win._copy_code_full(), normalized_namespace)  # noqa: S102
+    exec(win.copy_code(), normalized_namespace)  # noqa: S102
     for idx, result in enumerate(
         normalized_namespace["result"].modelfit_results.compute().values
     ):
@@ -2945,7 +2961,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "model": exp_decay_model,
         "xr": xr,
     }
-    exec(y_weighted._copy_code_full(), y_weighted_namespace)  # noqa: S102
+    exec(y_weighted.copy_code(), y_weighted_namespace)  # noqa: S102
     xr.testing.assert_identical(
         y_weighted_namespace["result"].modelfit_weights,
         y_weighted_fit_ds.modelfit_weights.isel(y=slice(1, 3)),
@@ -2995,7 +3011,7 @@ def test_fit2d_open_weighted_saved_fit_dataset(
         "crop_weights": crop_weights,
         "xr": xr,
     }
-    exec(cropped._copy_code_full(), cropped_namespace)  # noqa: S102
+    exec(cropped.copy_code(), cropped_namespace)  # noqa: S102
     xr.testing.assert_identical(
         cropped_namespace["result"].modelfit_weights,
         crop_weights.sel(x=slice(-0.5, 0.5)).rename("modelfit_weights"),
@@ -3071,6 +3087,7 @@ def test_fit2d_save_full_preserves_direct_weight_dimensions(
         win.nfev_spin.setValue(0)
         win._run_fit_2d("up")
         qtbot.waitUntil(lambda: not win._fit_2d_sequence_active(), timeout=10000)
+        assert not errors
 
     saved_fits: list[xr.Dataset] = []
 
@@ -3130,23 +3147,30 @@ def test_fit2d_rejects_ambiguous_internal_weighting(qtbot) -> None:
         )
 
 
-@pytest.mark.parametrize("defer_restore", [False, True])
-def test_fit2d_persistence_roundtrip_preserves_fit_results(
-    qtbot, exp_decay_model, defer_restore
-) -> None:
+@pytest.fixture
+def fitted_decay_stack(qtbot, exp_decay_model) -> Fit2DTool:
     t = np.linspace(0.0, 4.0, 25)
     y = np.arange(3)
-    data = np.stack([((1.0 + 0.5 * idx) * np.exp(-t / 2.0)) for idx in y], axis=0)
-    data = xr.DataArray(data, dims=("y", "t"), coords={"y": y, "t": t}, name="decay2d")
-
+    data = xr.DataArray(
+        (1.0 + 0.5 * y[:, None]) * np.exp(-t / 2.0),
+        coords={"y": y, "t": t},
+        name="decay2d",
+    )
     params = exp_decay_model.make_params(n0=1.0, tau=1.0)
     win = erlab.interactive.ftool(
         data, model=exp_decay_model, params=params, execute=False
     )
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
-
     _seed_fit2d_full_results(win, exp_decay_model, params)
+    return win
+
+
+@pytest.mark.parametrize("defer_restore", [False, True])
+def test_fit2d_persistence_roundtrip_preserves_fit_results(
+    qtbot, fitted_decay_stack, defer_restore
+) -> None:
+    win = fitted_decay_stack
     win.param_plot_combo.setCurrentIndex(1)
     selected_param = win.param_plot_combo.currentText()
     assert selected_param
@@ -3175,22 +3199,17 @@ def test_fit2d_persistence_roundtrip_preserves_fit_results(
     np.testing.assert_array_equal(actual_y, plot_y)
     assert all(ds is not None for ds in win_restored._result_ds_full)
     _assert_fit_result_list_equivalent(win_restored._result_ds_full, expected_results)
-    assert win_restored.tool_status.model_dump() == expected_status
+    np.testing.assert_equal(win_restored.tool_status.model_dump(), expected_status)
     assert win_restored.copy_full_button.isEnabled()
     assert win_restored.save_full_button.isEnabled()
     assert win_restored.current_provenance_spec() is not None
 
 
 @pytest.mark.parametrize("selection", [None, "unavailable_parameter"])
-def test_fit2d_restore_missing_param_plot_selection(
-    qtbot, exp_decay_model, selection
-) -> None:
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
-    win = erlab.interactive.ftool(
-        _make_2d_data(), model=exp_decay_model, params=params, execute=False
-    )
-    qtbot.addWidget(win)
-    _seed_fit2d_full_results(win, exp_decay_model, params)
+def test_fit2d_restore_missing_param_plot_selection(qtbot, selection) -> None:
+    win, model, params = _make_linear_fit2d_tool(qtbot)
+    _seed_fit2d_full_results(win, model, params)
+    assert win.param_plot_combo.count() > 1
     dataset = win.to_dataset()
     status = json.loads(dataset.attrs["tool_state"])
     if selection is None:
@@ -3252,22 +3271,9 @@ def test_fit2d_irregular_current_slice_disables_unsafe_segments(
 
 
 def test_fit2d_persistence_roundtrip_preserves_sparse_results(
-    qtbot, exp_decay_model
+    qtbot, fitted_decay_stack
 ) -> None:
-    t = np.linspace(0.0, 4.0, 25)
-    y = np.arange(3)
-    data = np.stack([((1.0 + 0.5 * idx) * np.exp(-t / 2.0)) for idx in y], axis=0)
-    data = xr.DataArray(data, dims=("y", "t"), coords={"y": y, "t": t}, name="decay2d")
-
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
-    win = erlab.interactive.ftool(
-        data, model=exp_decay_model, params=params, execute=False
-    )
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-
-    _seed_fit2d_full_results(win, exp_decay_model, params)
-
+    win = fitted_decay_stack
     win._result_ds_full[1] = None
     win.y_index_spin.setValue(0)
     win._mark_fit_stale()
@@ -3288,7 +3294,7 @@ def test_fit2d_persistence_roundtrip_preserves_sparse_results(
         True,
     ]
     _assert_fit_result_list_equivalent(win_restored._result_ds_full, expected_results)
-    assert win_restored.tool_status.model_dump() == expected_status
+    np.testing.assert_equal(win_restored.tool_status.model_dump(), expected_status)
     assert win_restored._fit_is_current is False
     assert not win_restored.copy_full_button.isEnabled()
     assert not win_restored.save_full_button.isEnabled()
@@ -3296,40 +3302,13 @@ def test_fit2d_persistence_roundtrip_preserves_sparse_results(
 
 
 def test_fit2d_deferred_restore_preserves_raw_fit_blob_until_needed(
-    qtbot, exp_decay_model, monkeypatch
+    qtbot, fitted_decay_stack, monkeypatch
 ) -> None:
-    t = np.linspace(0.0, 4.0, 25)
-    y = np.arange(3)
-    data = np.stack([((1.0 + 0.5 * idx) * np.exp(-t / 2.0)) for idx in y], axis=0)
-    data = xr.DataArray(data, dims=("y", "t"), coords={"y": y, "t": t}, name="decay2d")
-    params = exp_decay_model.make_params(n0=1.0, tau=1.0)
-    win = erlab.interactive.ftool(
-        data, model=exp_decay_model, params=params, execute=False
-    )
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-    _seed_fit2d_full_results(win, exp_decay_model, params)
+    win = fitted_decay_stack
     expected_results = [
         None if ds is None else ds.copy(deep=True) for ds in win._result_ds_full
     ]
     saved = win.to_dataset()
-    calls = []
-    fail_next_deserialize = {"value": False}
-    original = erlab.interactive.utils._deserialize_fit_dataset_blob
-
-    def _tracked_deserialize(blob):
-        calls.append(np.asarray(blob).size)
-        if fail_next_deserialize["value"]:
-            fail_next_deserialize["value"] = False
-            raise RuntimeError("fit deserialize failed")
-        return original(blob)
-
-    monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_deserialize_fit_dataset_blob",
-        _tracked_deserialize,
-    )
-
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
         saved,
         _defer_restore_work=True,
@@ -3337,34 +3316,39 @@ def test_fit2d_deferred_restore_preserves_raw_fit_blob_until_needed(
     )
     qtbot.addWidget(restored)
     assert isinstance(restored, Fit2DTool)
-    assert calls == []
+    assert all(ds is None for ds in restored._result_ds_full)
     assert restored._serialized_fit_result_blob is not None
     assert restored._pending_persisted_fit_is_current is True
 
+    from unittest.mock import Mock
+
+    load = Mock(wraps=restored._restore_persisted_fit_result_blob)
+    monkeypatch.setattr(restored, "_restore_persisted_fit_result_blob", load)
     resaved = restored.to_dataset()
-    assert calls == []
+    load.assert_not_called()
     np.testing.assert_array_equal(
         resaved[Fit2DTool._PERSISTED_FIT_RESULT_VAR].values,
         saved[Fit2DTool._PERSISTED_FIT_RESULT_VAR].values,
     )
 
-    fail_next_deserialize["value"] = True
+    load.side_effect = RuntimeError("fit deserialize failed")
     with pytest.raises(RuntimeError, match="fit deserialize failed"):
         restored._flush_restore_work()
-    assert len(calls) == 1
+    load.assert_called_once()
     assert restored._serialized_fit_result_blob is not None
     assert restored._pending_persisted_fit_is_current is True
 
     resaved_after_failure = restored.to_dataset()
-    assert len(calls) == 1
+    load.assert_called_once()
     np.testing.assert_array_equal(
         resaved_after_failure[Fit2DTool._PERSISTED_FIT_RESULT_VAR].values,
         saved[Fit2DTool._PERSISTED_FIT_RESULT_VAR].values,
     )
 
+    load.side_effect = None
     restored._flush_restore_work()
 
-    assert len(calls) == 2
+    assert load.call_count == 2
     assert restored._pending_persisted_fit_is_current is None
     _assert_fit_result_list_equivalent(restored._result_ds_full, expected_results)
 
@@ -3835,12 +3819,12 @@ def test_fit2d_worker_inputs_exclude_fit_range_coordinates(
     submitted: list[xr.DataArray] = []
     original_init = fit1d_module._FitWorker.__init__
 
-    def tracked_init(worker, fit_data, *args, **kwargs) -> None:
-        submitted.append(fit_data)
-        original_init(worker, fit_data, *args, **kwargs)
+    def tracked_init(worker, operation, inputs, *args, **kwargs) -> None:
+        submitted.append(inputs["data"])
+        original_init(worker, operation, inputs, *args, **kwargs)
 
     monkeypatch.setattr(fit1d_module._FitWorker, "__init__", tracked_init)
-    monkeypatch.setattr(threading.Thread, "start", lambda _thread: None)
+    monkeypatch.setattr(fit1d_module._FitWorker, "start", lambda _thread: None)
 
     if operation == "fit":
         assert win._run_fit()
@@ -3911,16 +3895,16 @@ def test_fit2d_concat_strategy_depends_on_recorded_ranges(
     concat_options: list[tuple[str, str]] = []
     reorder_calls = 0
     original_concat = xr.concat
-    original_restore_order = win._restore_fit_coord_order
+    original_restore_order = fit2d_module.recorded_fit._restore_fit_coord_order
 
     def tracked_concat(*args, **kwargs):
         concat_options.append((kwargs["coords"], kwargs["join"]))
         return original_concat(*args, **kwargs)
 
-    def tracked_restore_order(result_ds):
+    def tracked_restore_order(data, coordinate, result_ds):
         nonlocal reorder_calls
         reorder_calls += 1
-        return original_restore_order(result_ds)
+        return original_restore_order(data, coordinate, result_ds)
 
     @contextlib.contextmanager
     def wait_stub(_parent, _message):
@@ -3928,7 +3912,9 @@ def test_fit2d_concat_strategy_depends_on_recorded_ranges(
 
     saved: list[xr.Dataset] = []
     monkeypatch.setattr(fit2d_module.xr, "concat", tracked_concat)
-    monkeypatch.setattr(win, "_restore_fit_coord_order", tracked_restore_order)
+    monkeypatch.setattr(
+        fit2d_module.recorded_fit, "_restore_fit_coord_order", tracked_restore_order
+    )
     monkeypatch.setattr(erlab.interactive.utils, "wait_dialog", wait_stub)
     monkeypatch.setattr(
         erlab.interactive.utils,
@@ -4019,8 +4005,8 @@ def test_fit2d_concat_preserves_parameter_axes(
         assert selected.modelfit_coefficients.sel(param=missing).isnull().all()
     _assert_fit_result_list_equivalent(results, originals)
 
-    blob = erlab.interactive.utils._serialize_fit_dataset_blob(combined)
-    decoded = erlab.interactive.utils._deserialize_fit_dataset_blob(blob)
+    blob = fit_serialization.serialize_dataset(combined)
+    decoded = fit_serialization.deserialize_dataset(blob)
     tool._apply_restored_fit_result(decoded, fit_is_current=False)
     _assert_fit_result_list_equivalent(
         tool._result_ds_full, originals, require_model_type=False
@@ -4065,9 +4051,7 @@ def test_fit2d_mixed_parameter_axes_preserve_sparse_results_without_errors(
             coords="all",
             join="outer",
         )
-        tool._serialized_fit_result_blob = (
-            erlab.interactive.utils._serialize_fit_dataset_blob(combined)
-        )
+        tool._serialized_fit_result_blob = fit_serialization.serialize_dataset(combined)
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
         tool.to_dataset(), _code_trust=new_document_trust()
     )
@@ -4176,7 +4160,12 @@ def test_fit2d_refit_after_peak_shape_change(qtbot, monkeypatch, operation) -> N
     # not make historical results appear reproducible with that one model.
     assert all("p0_sigma" not in p for p in tool._params_full if p is not None)
     assert tool._build_full_copy_prelude(warn=False) == ""
-    assert tool._parameter_model_fit_operation("p0_center", stderr=False) is None
+    assert (
+        tool._parameter_model_fit_operation(
+            "p0_center", model=tool._model, stderr=False
+        )
+        is None
+    )
     assert "p0_sigma" in tool._param_plot_names()
     expected = [result.copy(deep=True) for result in tool._result_ds_full]
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
@@ -4217,7 +4206,7 @@ def test_fit2d_refit_after_peak_shape_change(qtbot, monkeypatch, operation) -> N
     # exact seed for every slice so both executions have identical inputs.
     seed_params = tool._params.copy()
     tool._params_full = [seed_params.copy() for _ in tool._params_full]
-    code = tool._copy_code_full()
+    code = tool.copy_code()
     namespace = _exec_generated_code(
         code, data=data, erlab=erlab, era=erlab.analysis, np=np, xr=xr, lmfit=lmfit
     )
@@ -4275,9 +4264,7 @@ def test_fit2d_completion_failure_allows_refit(
 
     with monkeypatch.context() as patch:
         if failure == "serialize":
-            patch.setattr(
-                erlab.interactive.utils, "_serialize_fit_dataset_blob", fail_serialize
-            )
+            patch.setattr(fit_serialization, "serialize_dataset", fail_serialize)
         else:
             patch.setattr(tool, sync_method, fail_sync)
         if operation == "fit-20":
@@ -4460,8 +4447,8 @@ def test_fit2d_saved_custom_model_accepts_original_and_copies_code(qtbot, kind) 
         coords={"y": [0, 1], "x": x},
     )
     result = data.xlm.modelfit("x", model=model, params=params).load()
-    decoded = erlab.interactive.utils._deserialize_fit_dataset_blob(
-        erlab.interactive.utils._serialize_fit_dataset_blob(result)
+    decoded = fit_serialization.deserialize_dataset(
+        fit_serialization.serialize_dataset(result)
     )
     inferred = erlab.interactive.ftool(decoded, execute=False)
     qtbot.addWidget(inferred)
@@ -4481,7 +4468,7 @@ def test_fit2d_saved_custom_model_accepts_original_and_copies_code(qtbot, kind) 
     assert tool._build_full_copy_prelude(warn=False)
     seed = tool._params.copy()
     tool._params_full = [seed.copy() for _ in range(2)]
-    code = tool._copy_code_full()
+    code = tool.copy_code()
     namespace = _exec_generated_code(code, saved=decoded, model=model, np=np, xr=xr)
     expected = data.xlm.modelfit(
         "x",
@@ -4704,7 +4691,7 @@ def test_fit2d_mixed_slice_ranges_copy_and_output_provenance(
     assert current_spec is not None
     current_code = current_spec.display_code()
     assert current_code is not None
-    copied_code = win._copy_code_full()
+    copied_code = win.copy_code()
     assert copied_code
 
     for code in (current_code, copied_code):
@@ -4750,7 +4737,7 @@ def test_fit2d_mixed_slice_ranges_copy_and_output_provenance(
         "era": erlab.analysis,
         "xr": xr,
     }
-    exec(win._copy_code_full(), namespace)  # noqa: S102
+    exec(win.copy_code(), namespace)  # noqa: S102
     xr.testing.assert_identical(
         namespace["result"].modelfit_weights,
         direct_weights.rename("modelfit_weights"),
@@ -4923,7 +4910,7 @@ def test_fit2d_copy_code_full_inconsistent_expr_warning(qtbot, monkeypatch) -> N
         warnings.append((title, text))
 
     monkeypatch.setattr(win, "_show_warning", _warn)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert not code
     assert warnings
 
@@ -4945,7 +4932,7 @@ def test_fit2d_copy_code_full_missing_fit_warning(qtbot, monkeypatch) -> None:
         warnings.append((title, text))
 
     monkeypatch.setattr(win, "_show_warning", _warn)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert not code
     assert warnings
 
@@ -4973,7 +4960,7 @@ def test_fit2d_copy_code_full_inconsistent_params_warning(qtbot, monkeypatch) ->
         warnings.append((title, text))
 
     monkeypatch.setattr(win, "_show_warning", _warn)
-    code = win._copy_code_full()
+    code = win.copy_code()
     assert not code
     assert warnings
 
@@ -5068,10 +5055,10 @@ def test_fit2d_preparation_error_resets_sequence_state(qtbot, monkeypatch) -> No
         ),
     )
 
-    def _raise_fit_data() -> xr.DataArray:
+    def _raise_inputs():
         raise RuntimeError("unexpected preparation failure")
 
-    monkeypatch.setattr(win, "_fit_data", _raise_fit_data)
+    monkeypatch.setattr(win, "_calculation_inputs", _raise_inputs)
 
     win._run_fit_2d("up")
 
@@ -5232,7 +5219,8 @@ def test_fit2d_parameter_output_provenance_uses_distinct_active_names(qtbot) -> 
     assert weighted_fit_values_spec.active_name == "parameter_values"
     assert isinstance(values_spec.operations[-1], ModelFitOperation)
     assert isinstance(stderr_spec.operations[-1], ModelFitOperation)
-    assert isinstance(weighted_fit_values_spec.operations[-1], ScriptCodeOperation)
+    assert isinstance(weighted_fit_values_spec.operations[-1], ModelFitOperation)
+    assert weighted_fit_values_spec.operations[-1].output == "value_valid_stderr"
 
     values_code = values_spec.display_code()
     stderr_code = stderr_spec.display_code()
@@ -5240,10 +5228,10 @@ def test_fit2d_parameter_output_provenance_uses_distinct_active_names(qtbot) -> 
     assert values_code is not None
     assert stderr_code is not None
     assert weighted_fit_values_code is not None
-    assert ".modelfit_coefficients.sel(" in values_code
-    assert ".modelfit_stderr.sel(" in stderr_code
-    assert "param='p0_center'" in values_code
-    assert "param='p0_center'" in stderr_code
+    assert "era.fit.fit_parameter(" in values_code
+    assert "output='stderr'" in stderr_code
+    assert "parameter='p0_center'" in values_code
+    assert "parameter='p0_center'" in stderr_code
     assert "fit_data = " in values_code
     assert "fit_data = " in stderr_code
     assert "_itool_replay_" not in values_code
@@ -5290,8 +5278,8 @@ def test_fit2d_parameter_output_provenance_uses_distinct_active_names(qtbot) -> 
     assert bound_values_spec is not None
     bound_values_code = bound_values_spec.display_code()
     assert bound_values_code is not None
-    assert "param='p0_center'" in bound_values_code
-    assert "param='p0_width'" not in bound_values_code
+    assert "parameter='p0_center'" in bound_values_code
+    assert "parameter='p0_width'" not in bound_values_code
 
     win._set_uncertainty(xr.ones_like(win._data_full))
     assert win.output_imagetool_provenance(values_output_id, values) is None
@@ -5551,7 +5539,7 @@ def test_fit2d_parameter_output_resolution_edges(qtbot, monkeypatch) -> None:
         win.output_imagetool_provenance("other.output", values)
 
     with monkeypatch.context() as patch:
-        patch.setattr(win, "_full_fit_parameter_specs", lambda **_kwargs: None)
+        patch.setattr(win, "_full_fit_parameter_specs", lambda _model, **_kwargs: None)
         assert win.output_imagetool_provenance(values_output_id, values) is None
 
     direct_input = script(
@@ -5590,7 +5578,10 @@ def test_fit2d_parameter_output_resolution_edges(qtbot, monkeypatch) -> None:
     assert "imagetool" not in fallback_code
 
     win._set_direct_weights(xr.ones_like(data))
-    assert win._parameter_model_fit_operation(center_name, stderr=False) is None
+    assert (
+        win._parameter_model_fit_operation(center_name, model=win._model, stderr=False)
+        is None
+    )
 
     win.param_plot_combo.clear()
     assert win.output_imagetool_data(Fit2DTool.Output.PARAMETER_VALUES) is None
@@ -5616,21 +5607,18 @@ def test_fit2d_parameter_output_provenance_preserves_standalone_data_name(
         coords={"y": np.arange(3), "x": x},
     )
     model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    params = model.make_params(c0=0.0, c1=0.0)
     win = erlab.interactive.ftool(
         source_spectrum,
         model=model,
-        params=model.make_params(c0=0.0, c1=0.0),
+        params=params,
         data_name="source_spectrum",
         execute=False,
     )
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
 
-    for index in range(source_spectrum.sizes["y"]):
-        win._set_current_index(index)
-        assert win._run_fit()
-        qtbot.waitUntil(lambda: win._fit_thread is None, timeout=10000)
-        assert win._last_result_ds.modelfit_results.item().success
+    _seed_fit2d_full_results(win, model, params)
     win.param_plot_combo.setCurrentText("c1")
     values = win.output_imagetool_data(Fit2DTool.Output.PARAMETER_VALUES)
     assert values is not None
@@ -5653,6 +5641,132 @@ def test_fit2d_parameter_output_provenance_preserves_standalone_data_name(
     actual = namespace[spec.active_name]
     assert isinstance(actual, xr.DataArray)
     xr.testing.assert_allclose(actual, values)
+
+
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
+@pytest.mark.parametrize("stack", [False, True], ids=["fit1d", "fit2d"])
+def test_refit_after_update_records_replacement_for_curves_and_parameters(
+    qtbot, stack
+) -> None:
+    x = np.linspace(-1.0, 1.0, 21)
+    scan = xr.DataArray(
+        np.stack([1 + x + 0.1 * x**2, 2 + 3 * x + 0.01 * x**2]),
+        coords={"scan": [0.0, 1.0], "x": x},
+    )
+    if not stack:
+        scan = scan.isel(scan=0, drop=True)
+    model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    tool = erlab.interactive.ftool(scan, model=model, data_name="data", execute=False)
+    qtbot.addWidget(tool)
+    original = ScriptInput(name="data", revision_id="original")
+    replacement = ScriptInput(name="data", revision_id="replacement")
+    tool.set_script_inputs((original,), primary_input="data")
+    tool.refit_on_source_update_check.setChecked(True)
+    if stack:
+        tool._set_current_index(0)
+        tool.y_max_spin.setValue(0)
+    assert tool._run_fit()
+    qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+
+    updated = scan * 3
+    assert tool._apply_inputs({"data": updated}, (replacement,)) is False
+    assert tool.script_inputs == (original,)
+    qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    assert tool.script_inputs == (replacement,)
+    curve = parse_tool_provenance_spec(
+        tool.figure_fit_source_snapshot().provenance_spec
+    )
+    assert curve.script_inputs == (replacement,)
+    if stack:
+        fitted = tool._completed_fits().operation.apply(updated)
+        spec = parse_tool_provenance_spec(
+            tool.figure_parameter_source_snapshot().provenance_spec
+        )
+        assert spec.script_inputs == (replacement,)
+        code = spec.display_code()
+        replay = _exec_generated_code(code, data=updated)["fit_parameters"]
+        xr.testing.assert_allclose(replay, fitted.isel(scan=tool._y_range_slice()))
+        np.testing.assert_allclose(
+            erlab.analysis.fit.select_parameter(replay, "c1"), [3.0]
+        )
+
+
+def test_fit2d_sequence_is_independent_of_backend_changes(qtbot, monkeypatch):
+    scan = _make_2d_data()
+    model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    tool = erlab.interactive.ftool(scan, model=model, execute=False)
+    qtbot.addWidget(tool)
+    tool._set_current_index(0)
+    errors = []
+    pending = []
+    monkeypatch.setattr(tool, "_fit_errored", errors.append)
+    with monkeypatch.context() as pause, xr.set_options(keep_attrs=False):
+        pause.setattr(tool, "_defer_next_fit_step", pending.append)
+        tool._run_fit_2d("up")
+        qtbot.waitUntil(lambda: bool(pending or errors), timeout=10000)
+    assert not errors
+    with xr.set_options(keep_attrs=True):
+        pending.pop()()
+        qtbot.waitUntil(lambda: not tool._fit_running_multi, timeout=20000)
+        assert xr.get_options()["keep_attrs"]
+    assert not errors
+    operation = tool._completed_fits().operation
+    assert all("execution_options" not in row.model_dump() for row in operation.rows)
+    row = operation.rows[0]
+    with pytest.raises(ValueError, match="user code"):
+        type(row).model_validate(
+            {**row.model_dump(), "execution_options": {"keep_attrs": False}}
+        )
+    # With x symmetric around zero the intercept is the mean of each row.
+    intercepts = erlab.analysis.fit.select_parameter(operation.apply(scan), "c0")
+    np.testing.assert_allclose(intercepts, scan.mean("x"), rtol=1e-6)
+
+
+def test_fit2d_preview_uses_submitted_settings_and_initial_values(qtbot) -> None:
+    data = _make_2d_data().drop_vars("y")
+    model = erlab.analysis.fit.models.PolynomialModel(degree=1)
+    tool = erlab.interactive.ftool(data, model=model, data_name="scan", execute=False)
+    qtbot.addWidget(tool)
+    tool.y_min_spin.setValue(1)
+    tool.nfev_spin.setValue(8)
+    tool.normalize_check.setChecked(True)
+    for index in (1, 2):
+        tool._set_current_index(index)
+        tool._params["c0"].set(value=2.0 + index * 1e-8)
+        assert tool._run_fit()
+        qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    tool.normalize_check.setChecked(False)
+    tool.nfev_spin.setValue(100)
+    tool._params["c0"].set(value=8.0)
+    operation = tool._completed_fits().operation
+    assert [row.index for row in operation.rows] == [1, 2]
+    assert [r.parameters["c0"].value for r in operation.rows] == [
+        2.00000001,
+        2.00000002,
+    ]
+    for row in operation.rows:
+        assert row.normalize
+        assert row.max_nfev == 8
+    table = operation.apply(data).isel(y=tool._y_range_slice())
+    np.testing.assert_array_equal(table.y, [1, 2])
+    spec = parse_tool_provenance_spec(
+        tool.figure_parameter_source_snapshot().provenance_spec
+    )
+    replay = _exec_generated_code(spec.display_code(), scan=data)["fit_parameters"]
+    xr.testing.assert_allclose(replay, table)
+
+    # A refit changes only the requested row. Both settings must replay.
+    assert tool._run_fit()
+    qtbot.waitUntil(lambda: tool._fit_thread is None, timeout=10000)
+    mixed = tool._completed_fits().operation
+    assert mixed.rows[0] == operation.rows[0]
+    assert not mixed.rows[1].normalize
+    assert mixed.rows[1].max_nfev == 100
+    replay = mixed.apply(data).isel(y=tool._y_range_slice())
+    xr.testing.assert_allclose(
+        erlab.analysis.fit.select_parameter(replay, "c0"),
+        tool._param_plot_dataarray("c0"),
+    )
 
 
 def test_fit2d_expression_model_parameter_output_provenance_executes(qtbot) -> None:
@@ -5794,21 +5908,27 @@ def _seed_param_plot_for_figure(
 class _FakeFigureManager:
     def __init__(
         self,
-        managed: Fit2DTool,
         *,
         figure_return: str | None = "figure",
         weighted_ftool_return: str | None = "weighted_ftool",
     ) -> None:
-        self._managed = managed
+        from erlab._provenance import ProvenanceGraph
+
+        self.uid = "ftool"
+        self.graph = ProvenanceGraph()
+        self.manager = self
         self._figure_workflows = self
+        self._tool_graph = self
+        self.outputs: dict[str, str] = {}
         self._figure_return = figure_return
         self._weighted_ftool_return = weighted_ftool_return
         self.parameter_figure_calls: list[tuple[Fit2DTool, str]] = []
         self.weighted_ftool_calls: list[tuple[str, str]] = []
         self.remove_calls: list[str] = []
 
-    def _node_uid_from_window(self, widget) -> str | None:
-        return "ftool" if widget is self._managed else None
+    def output_target(self, parent_uid: str, output_id: str) -> str | None:
+        assert parent_uid == "ftool"
+        return self.outputs.get(output_id)
 
     def add_fit_parameters_to_figure(
         self, tool: Fit2DTool, *, parameter: str
@@ -5838,27 +5958,15 @@ def test_fit2d_parameter_child_launches_match_named_output_data(
     sparse = win._param_plot_dataarray(param_name)
     np.testing.assert_array_equal(sparse.y, [0.0, 2.0])
 
-    manager = _FakeFigureManager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
-    return_widget = QtWidgets.QWidget()
-    qtbot.addWidget(return_widget)
-    shown: dict[str, xr.DataArray] = {}
-    opened: dict[str, xr.DataArray] = {}
+    manager = _FakeFigureManager()
+    win._set_managed_node(manager)
+    opened = []
 
-    def launch(data: xr.DataArray, *, output_id: str) -> QtWidgets.QWidget:
-        shown[output_id] = data.copy(deep=True)
-        return return_widget
+    def open_output(*, output_id, prompt_on_reuse=True):
+        opened.append((output_id, prompt_on_reuse))
+        return win
 
-    def open_output(
-        data: xr.DataArray, *, output_id: str, **_kwargs
-    ) -> QtWidgets.QWidget:
-        opened[output_id] = data.copy(deep=True)
-        return return_widget
-
-    monkeypatch.setattr(win, "_launch_output_imagetool", launch)
-    monkeypatch.setattr(win, "_open_output_imagetool", open_output)
+    monkeypatch.setattr(win, "_launch_output_imagetool", open_output)
     stderr_id = win._parameter_output_id(win.Output.PARAMETER_STDERR, param_name)
     monkeypatch.setattr(
         win,
@@ -5876,39 +5984,19 @@ def test_fit2d_parameter_child_launches_match_named_output_data(
     weighted_id = win._parameter_output_id(
         win.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT, param_name
     )
-    assert set(shown) == {values_id, stderr_id}
-    assert set(opened) == {weighted_id, stderr_id}
-    for output_id, payload in (*shown.items(), *opened.items()):
-        expected = win.output_imagetool_data(output_id)
-        assert expected is not None
-        xr.testing.assert_identical(payload, expected)
+    assert opened == [
+        (values_id, True),
+        (stderr_id, True),
+        (weighted_id, False),
+        (stderr_id, False),
+    ]
+    for output_id, _ in opened:
+        payload = win.output_imagetool_data(output_id)
+        assert payload is not None
         np.testing.assert_array_equal(payload.y, [0.0, 1.0, 2.0])
         assert np.isnan(payload.sel(y=1.0))
     assert manager.weighted_ftool_calls == [("values_target", "stderr_target")]
     xr.testing.assert_identical(win._param_plot_dataarray(param_name), sparse)
-
-
-def test_fit2d_parameter_child_launches_skip_unavailable_named_output(
-    qtbot, monkeypatch
-) -> None:
-    win = erlab.interactive.ftool(_make_2d_data(), execute=False)
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-    calls = []
-    monkeypatch.setattr(
-        win, "_launch_output_imagetool", lambda *args, **kwargs: calls.append(args)
-    )
-    monkeypatch.setattr(
-        win, "_open_output_imagetool", lambda *args, **kwargs: calls.append(args)
-    )
-    data = xr.DataArray([1.0, 2.0], dims="y")
-    output_id = win._parameter_output_id(win.Output.PARAMETER_VALUES, "missing")
-    win._show_dataarray_in_itool(data, output_id=output_id)
-    assert (
-        win._parameter_output_target("missing", win.Output.PARAMETER_VALUES, data)
-        is None
-    )
-    assert not calls
 
 
 def test_fit2d_param_plot_open_parameter_values_uses_managed_outputs(
@@ -5921,44 +6009,30 @@ def test_fit2d_param_plot_open_parameter_values_uses_managed_outputs(
 
     param_name = "p0_center"
     _seed_param_plot_for_figure(win, param_name, stderrs=(0.01, None, 0.03))
-    manager = _FakeFigureManager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
-    output_calls: list[tuple[str, Fit2DTool.Output, xr.DataArray]] = []
+    manager = _FakeFigureManager()
+    win._set_managed_node(manager)
+    output_calls = []
 
-    def _target_stub(param: str, output: Fit2DTool.Output, da: xr.DataArray) -> str:
-        output_calls.append((param, output, da.copy(deep=True)))
+    def target(param, output):
+        output_calls.append((param, output))
         return (
-            "values_target"
-            if output == Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
-            else "stderr_target"
+            "stderr_target"
+            if output == Fit2DTool.Output.PARAMETER_STDERR
+            else "values_target"
         )
 
-    param_data_calls = 0
-    param_plot_data = win._param_plot_data
-
-    def _param_plot_data(param: str, *, include_missing: bool = False):
-        nonlocal param_data_calls
-        param_data_calls += 1
-        return param_plot_data(param, include_missing=include_missing)
-
-    monkeypatch.setattr(win, "_param_plot_data", _param_plot_data)
-    monkeypatch.setattr(win, "_parameter_output_target", _target_stub)
-
+    monkeypatch.setattr(win, "_parameter_output_target", target)
     win.param_plot._open_parameter_values_in_ftool()
-
-    assert [(param, output, da.name) for param, output, da in output_calls] == [
-        (
-            param_name,
-            Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT,
-            f"{param_name}_values",
-        ),
-        (param_name, Fit2DTool.Output.PARAMETER_STDERR, f"{param_name}_stderr"),
+    assert output_calls == [
+        (param_name, Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT),
+        (param_name, Fit2DTool.Output.PARAMETER_STDERR),
     ]
-    np.testing.assert_allclose(output_calls[0][2].values, [0.1, np.nan, 0.3])
-    np.testing.assert_allclose(output_calls[1][2].values, [0.01, np.nan, 0.03])
-    assert param_data_calls == 1
+    weighted_id = win._parameter_output_id(
+        win.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT, param_name
+    )
+    np.testing.assert_allclose(
+        win.output_imagetool_data(weighted_id).values, [0.1, np.nan, 0.3]
+    )
     np.testing.assert_allclose(
         win._param_plot_dataarray(param_name).values, [0.1, 0.2, 0.3]
     )
@@ -5975,7 +6049,6 @@ def test_fit2d_param_plot_open_parameter_values_requires_managed_context(
     assert isinstance(win, Fit2DTool)
 
     _seed_param_plot_for_figure(win, "p0_center")
-    monkeypatch.setattr(erlab.interactive.imagetool.manager, "_manager_instance", None)
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
         win.param_plot,
@@ -6001,10 +6074,8 @@ def test_fit2d_param_plot_open_parameter_values_does_not_launch_without_valid_st
 
     param_name = "p0_center"
     _seed_param_plot_for_figure(win, param_name, stderrs=(None, None, None))
-    manager = _FakeFigureManager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager()
+    win._set_managed_node(manager)
     output_calls: list[object] = []
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -6044,14 +6115,14 @@ def test_fit2d_parameter_output_target_uses_managed_output_state(
     win = erlab.interactive.ftool(data, execute=False)
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
-    opened: list[tuple[xr.DataArray, dict[str, object]]] = []
+    opened = []
     state: dict[str, object | None] = {"tool": None, "target": None}
 
-    def open_output(output_data: xr.DataArray, **kwargs: object) -> object | None:
-        opened.append((output_data, kwargs))
+    def open_output(*, output_id, prompt_on_reuse=True):
+        opened.append((output_id, prompt_on_reuse))
         return state["tool"]
 
-    monkeypatch.setattr(win, "_open_output_imagetool", open_output)
+    monkeypatch.setattr(win, "_launch_output_imagetool", open_output)
     monkeypatch.setattr(
         win,
         "_output_imagetool_target",
@@ -6059,29 +6130,23 @@ def test_fit2d_parameter_output_target_uses_managed_output_state(
     )
 
     assert (
-        win._parameter_output_target(
-            "p0_center", Fit2DTool.Output.PARAMETER_VALUES, data
-        )
+        win._parameter_output_target("p0_center", Fit2DTool.Output.PARAMETER_VALUES)
         is None
     )
 
     state.update(tool=object(), target="values_target")
     assert (
-        win._parameter_output_target(
-            "p0_center", Fit2DTool.Output.PARAMETER_VALUES, data
-        )
+        win._parameter_output_target("p0_center", Fit2DTool.Output.PARAMETER_VALUES)
         == "values_target"
     )
 
     state["target"] = object()
     assert (
-        win._parameter_output_target(
-            "p0_center", Fit2DTool.Output.PARAMETER_VALUES, data
-        )
+        win._parameter_output_target("p0_center", Fit2DTool.Output.PARAMETER_VALUES)
         is None
     )
-    assert len(opened) == 3
-    assert all(call[1]["prompt_on_reuse"] is False for call in opened)
+    output = win._parameter_output_id(win.Output.PARAMETER_VALUES, "p0_center")
+    assert opened == [(output, False)] * 3
 
 
 @pytest.mark.parametrize(
@@ -6105,15 +6170,11 @@ def test_fit2d_param_plot_open_parameter_values_does_not_launch_on_output_failur
     assert isinstance(win, Fit2DTool)
 
     _seed_param_plot_for_figure(win, "p0_center")
-    manager = _FakeFigureManager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager()
+    win._set_managed_node(manager)
     output_calls: list[Fit2DTool.Output] = []
 
-    def _target_stub(
-        _param: str, output: Fit2DTool.Output, _data: xr.DataArray
-    ) -> str | None:
+    def _target_stub(_param: str, output: Fit2DTool.Output) -> str | None:
         output_calls.append(output)
         if output == failed_output:
             return None
@@ -6127,13 +6188,7 @@ def test_fit2d_param_plot_open_parameter_values_does_not_launch_on_output_failur
         values_output_id = win._parameter_output_id(
             Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT, "p0_center"
         )
-        monkeypatch.setattr(
-            win,
-            "_output_imagetool_target",
-            lambda output_id: (
-                "values_target" if output_id == values_output_id else None
-            ),
-        )
+        manager.outputs[values_output_id] = "values_target"
     monkeypatch.setattr(win, "_parameter_output_target", _target_stub)
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -6182,52 +6237,23 @@ def test_fit2d_param_plot_open_parameter_values_cleans_up_failed_launch(
 
     param_name = "p0_center"
     _seed_param_plot_for_figure(win, param_name)
-    manager = _FakeFigureManager(win, weighted_ftool_return=None)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager(weighted_ftool_return=None)
+    win._set_managed_node(manager)
     monkeypatch.setattr(
         win,
         "_parameter_output_target",
-        lambda _param, output, _data: (
+        lambda _param, output: (
             "values_target"
             if output == Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
             else "stderr_target"
         ),
     )
-    output_ids = {
-        output: win._parameter_output_id(output, param_name)
-        for output in (
-            Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT,
-            Fit2DTool.Output.PARAMETER_STDERR,
-        )
-    }
-    monkeypatch.setattr(
-        win,
-        "_output_imagetool_target",
-        lambda output_id: (
-            "preexisting"
-            if any(output_id == output_ids[output] for output in preexisting)
-            else None
-        ),
-    )
-    cleared_output_ids: list[str] = []
-    monkeypatch.setattr(
-        win, "_clear_output_imagetool_target", cleared_output_ids.append
-    )
-
+    for output in preexisting:
+        manager.outputs[win._parameter_output_id(output, param_name)] = "preexisting"
     win.param_plot._open_parameter_values_in_ftool()
 
     assert manager.weighted_ftool_calls == [("values_target", "stderr_target")]
     assert manager.remove_calls == expected_removals
-    assert cleared_output_ids == [
-        output_ids[
-            Fit2DTool.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
-            if target == "values_target"
-            else Fit2DTool.Output.PARAMETER_STDERR
-        ]
-        for target in expected_removals
-    ]
 
 
 def test_fit2d_param_plot_add_to_figure_requires_manager(qtbot, monkeypatch) -> None:
@@ -6242,7 +6268,6 @@ def test_fit2d_param_plot_add_to_figure_requires_manager(qtbot, monkeypatch) -> 
     monkeypatch.setattr(
         win, "_show_warning", lambda title, text: warnings.append((title, text))
     )
-    monkeypatch.setattr(erlab.interactive.imagetool.manager, "_manager_instance", None)
 
     win.param_plot._add_parameter_plot_to_figure()
 
@@ -6260,10 +6285,8 @@ def test_fit2d_param_plot_add_to_figure_uses_direct_source(
 
     param_name = "p0_center"
     _seed_param_plot_for_figure(win, param_name)
-    manager = _FakeFigureManager(win, figure_return=figure_return)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
+    manager = _FakeFigureManager(figure_return=figure_return)
+    win._set_managed_node(manager)
     output_calls: list[object] = []
     monkeypatch.setattr(
         win, "_parameter_output_target", lambda *args: output_calls.append(args)
@@ -6357,6 +6380,7 @@ def test_fit2d_param_plot_rejects_unfitted_model_results(qtbot) -> None:
     ]
     win._update_param_plot_options()
 
+    assert win._initial_calculation() == ()
     assert win._param_plot_names() == []
     assert win.param_plot_combo.count() == 0
     assert not win.param_plot_combo.isEnabled()
@@ -6599,44 +6623,6 @@ def test_fit2d_param_plot_save_dataarray_as_hdf5_handles_write_error(
     assert pg.PlotItem.lastFileDir == str(tmp_path / "previous")
 
 
-def test_fit2d_is_in_manager_false_when_no_manager(qtbot, monkeypatch) -> None:
-    data = _make_2d_data()
-    win = erlab.interactive.ftool(data, execute=False)
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-
-    monkeypatch.setattr(erlab.interactive.imagetool.manager, "_manager_instance", None)
-    assert win._is_in_manager() is False
-
-
-def test_fit2d_is_in_manager_node_lookup(qtbot, monkeypatch) -> None:
-    data = _make_2d_data()
-    win = erlab.interactive.ftool(data, execute=False)
-    qtbot.addWidget(win)
-    assert isinstance(win, Fit2DTool)
-
-    class _Manager:
-        def __init__(self, managed: object | None) -> None:
-            self._managed = managed
-
-        def _node_uid_from_window(self, widget) -> str | None:
-            if widget is self._managed:
-                return "y"
-            return None
-
-    manager = _Manager(win)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
-    assert win._is_in_manager() is True
-
-    manager = _Manager(None)
-    monkeypatch.setattr(
-        erlab.interactive.imagetool.manager, "_manager_instance", manager
-    )
-    assert win._is_in_manager() is False
-
-
 def test_fit2d_show_dataarray_in_itool_non_widget_return(qtbot, monkeypatch) -> None:
     data = _make_2d_data()
     win = erlab.interactive.ftool(data, execute=False)
@@ -6754,7 +6740,8 @@ def test_fit2d_tool_data_and_refresh_multipeak_model(qtbot) -> None:
     win = erlab.interactive.ftool(data, execute=False)
     qtbot.addWidget(win)
     assert isinstance(win, Fit2DTool)
-    assert win.tool_data is win._data_full
+    xr.testing.assert_identical(win.tool_data, win._data_full)
+    assert np.shares_memory(win.tool_data.values, win._data_full.values)
 
     other_idx = 0 if win._current_idx != 0 else 1
     win._params_full[other_idx] = win._params.copy()
@@ -6996,8 +6983,8 @@ def test_fit2d_sequence_serializes_full_results_once(qtbot, monkeypatch) -> None
         return np.array([1], dtype=np.uint8)
 
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_serialize_fit_dataset_blob",
+        fit_serialization,
+        "serialize_dataset",
         tracked_serialize,
     )
     monkeypatch.setattr(tool, "_invalidate_fit_result_payload", tracked_invalidate)
@@ -7055,7 +7042,6 @@ def test_fit2d_multi_fit_serializes_full_results_once_at_completion(
         return original_saved_tool_data_dataset()
 
     def _start_fit_worker(
-        fit_data,
         params,
         *,
         multi,
@@ -7065,7 +7051,7 @@ def test_fit2d_multi_fit_serializes_full_results_once_at_completion(
         on_timeout,
         on_error,
     ) -> bool:
-        del fit_data, params, multi, total, on_timeout, on_error
+        del params, multi, total, on_timeout, on_error
         started_steps.append(step)
         tool._fit_start_time = fit1d_module.time.perf_counter()
         on_success(_fit_result_dataset(tool._params, nfev=step))
@@ -7081,8 +7067,8 @@ def test_fit2d_multi_fit_serializes_full_results_once_at_completion(
         tracked_saved_tool_data_dataset,
     )
     monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_serialize_fit_dataset_blob",
+        fit_serialization,
+        "serialize_dataset",
         tracked_serialize,
     )
 
@@ -7237,18 +7223,10 @@ def test_fit2d_reset_discards_pending_result_restore(qtbot, monkeypatch) -> None
     _seed_fit2d_full_results(tool, model, params)
     tool._cache_fit_result_payload()
     blob = np.array(tool._serialized_fit_result_blob, copy=True)
-    deserialize_calls: list[int] = []
-    original_deserialize = erlab.interactive.utils._deserialize_fit_dataset_blob
+    from unittest.mock import Mock
 
-    def tracked_deserialize(blob):
-        deserialize_calls.append(np.asarray(blob).size)
-        return original_deserialize(blob)
-
-    monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_deserialize_fit_dataset_blob",
-        tracked_deserialize,
-    )
+    load = Mock(wraps=fit1d_module._load_lmfit_for_ftool_restore)
+    monkeypatch.setattr(fit1d_module, "_load_lmfit_for_ftool_restore", load)
 
     tool._last_result_ds = None
     tool._result_ds_full = [None] * len(tool._result_ds_full)
@@ -7256,7 +7234,7 @@ def test_fit2d_reset_discards_pending_result_restore(qtbot, monkeypatch) -> None
     tool._restore_persisted_fit_result_blob(blob, fit_is_current=True)
     assert np.array_equal(tool._serialized_fit_result_blob, blob)
     assert tool._pending_persisted_fit_is_current is True
-    assert deserialize_calls == []
+    load.assert_not_called()
 
     monkeypatch.setattr(
         QtWidgets.QMessageBox,
@@ -7270,7 +7248,7 @@ def test_fit2d_reset_discards_pending_result_restore(qtbot, monkeypatch) -> None
 
     tool.set_document_trust(new_document_trust())
 
-    assert deserialize_calls == []
+    load.assert_not_called()
     assert tool._last_result_ds is None
     assert all(result is None for result in tool._result_ds_full)
     assert tool._PERSISTED_FIT_RESULT_VAR not in tool.to_dataset()
@@ -7286,7 +7264,7 @@ def test_fit2d_source_replacement_discards_pending_result_retry(qtbot) -> None:
         .xlm.modelfit("x", model=unsafe_model, params=unsafe_params, max_nfev=1)
         .load()
     )
-    blob = erlab.interactive.utils._serialize_fit_dataset_blob(unsafe_result)
+    blob = fit_serialization.serialize_dataset(unsafe_result)
     tool.set_document_trust(untrusted_document_trust(), notify=False)
 
     tool._restore_persisted_fit_result_blob(blob, fit_is_current=True)

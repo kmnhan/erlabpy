@@ -20,6 +20,8 @@ env:
 jobs:
   partition-check:
     name: Verify Test Partition
+    outputs:
+      groups: ${{ steps.partition.outputs.groups }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -30,63 +32,40 @@ jobs:
           python-version: "3.13"
 
       - name: Verify coverage shard partition
-        run: uv run --no-sync python -m scripts.ci_test_groups --check-partition
+        id: partition
+        run: |
+          uv run --no-sync python -m scripts.ci_test_groups --check-partition
+          echo "groups=$(uv run --no-sync python -m scripts.ci_test_groups --coverage-matrix)" >> "$GITHUB_OUTPUT"
 
   coverage:
-    name: Coverage ${{ matrix.group }}
+    name: Coverage ${{ matrix.group }} (${{ matrix.part }}/${{ matrix.total }})
     needs: partition-check
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.timeout-minutes }}
+    timeout-minutes: 15
     env:
-      DISPLAY: ":99.0"
       QT_API: "pyqt6"
+      # Each of the two test workers has two logical CPUs.
+      NUMBA_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
       PYTEST_QT_API: "pyqt6"
+      SHARD: ${{ matrix.group }}-${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - group: "cov-core-a"
-            timeout-minutes: 25
-            use-xdist: true
-          - group: "cov-core-b"
-            timeout-minutes: 25
-            use-xdist: true
-          - group: "cov-io"
-            timeout-minutes: 25
-            use-xdist: true
-          - group: "cov-qt-imagetool"
-            timeout-minutes: 30
-            use-xdist: true
-          - group: "cov-qt-manager-figurecomposer"
-            timeout-minutes: 20
-            use-xdist: true
-          - group: "cov-qt-manager-mainwindow"
-            timeout-minutes: 25
-            use-xdist: true
-          - group: "cov-qt-manager-workspace-a"
-            timeout-minutes: 20
-            use-xdist: true
-          - group: "cov-qt-manager-workspace-b"
-            timeout-minutes: 20
-            use-xdist: true
-          - group: "cov-qt-manager-provenance-console"
-            timeout-minutes: 30
-            use-xdist: true
-          - group: "cov-qt-tools"
-            timeout-minutes: 25
-            use-xdist: true
-          - group: "cov-qt-ux"
-            timeout-minutes: 25
-            use-xdist: true
+        include: ${{ fromJSON(needs.partition-check.outputs.groups) }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
-      - uses: pyvista/setup-headless-display-action@v5
-        with:
-          pyvista: false
-          qt: true
+      - name: Install Qt runtime and Xvfb
+        run: |
+          packages=(xvfb xauth libegl1 libopengl0 libxcb-cursor0 libxcb-icccm4
+            libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-xinput0 libxkbcommon-x11-0)
+          # Use the runner's package index unless its packages have moved.
+          if ! sudo apt-get install --yes --no-install-recommends "${packages[@]}"; then
+            sudo apt-get -o Acquire::Languages=none update
+            sudo apt-get install --yes --no-install-recommends "${packages[@]}"
+          fi
 
       - name: Load test data configuration
         if: matrix.group == 'cov-io'
@@ -173,29 +152,26 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t targets < "$RUNNER_TEMP/targets.txt"
-          pytest_args=(
-            --capture=tee-sys
-            --no-qt-log
-            -o faulthandler_timeout=300
-            -o faulthandler_exit_on_timeout=true
-            --cov
-            --cov-report=
-            --junitxml "junit-${{ matrix.group }}.xml"
-            -o junit_family=legacy
-          )
-          if [[ "${{ matrix.use-xdist }}" == "true" ]]; then
-            pytest_args+=(-n auto --dist=loadgroup --max-worker-restart=0)
-          fi
-          uv run pytest "${pytest_args[@]}" "${targets[@]}"
+          xvfb-run -a --server-args="-screen 0 1024x768x24 -noreset" uv run pytest \
+            -n auto --dist=loadgroup --max-worker-restart=0 \
+            --ci-shard ${{ matrix.part }} ${{ matrix.total }} \
+            --capture=tee-sys \
+            --no-qt-log \
+            -o faulthandler_timeout=300 \
+            -o faulthandler_exit_on_timeout=true \
+            --cov --cov-report= \
+            --junitxml "junit-$SHARD.xml" \
+            -o junit_family=legacy \
+            "${targets[@]}"
 
       - name: Package shard artifacts
         if: always()
         shell: bash
         run: |
           set -euo pipefail
-          artifact_dir="$RUNNER_TEMP/artifacts/${{ matrix.group }}"
+          artifact_dir="$RUNNER_TEMP/artifacts/${{ env.SHARD }}"
           mkdir -p "$artifact_dir"
-          cp "junit-${{ matrix.group }}.xml" "$artifact_dir/"
+          cp "junit-${{ env.SHARD }}.xml" "$artifact_dir/"
           shopt -s nullglob
           coverage_files=(.coverage*)
           if ((${#coverage_files[@]} == 0)); then
@@ -206,7 +182,7 @@ jobs:
           for coverage_file in "${coverage_files[@]}"; do
             cp \
               "$coverage_file" \
-              "$artifact_dir/coverage-data-${{ matrix.group }}-${coverage_index}"
+              "$artifact_dir/coverage-data-${{ env.SHARD }}-${coverage_index}"
             coverage_index=$((coverage_index + 1))
           done
 
@@ -214,8 +190,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-${{ matrix.group }}
-          path: ${{ runner.temp }}/artifacts/${{ matrix.group }}/
+          name: coverage-${{ env.SHARD }}
+          path: ${{ runner.temp }}/artifacts/${{ env.SHARD }}/
           if-no-files-found: error
 
   smoke:
@@ -242,8 +218,6 @@ jobs:
             qt-api: "pyside6"
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Install Qt runtime libraries
         run: |
@@ -272,6 +246,7 @@ jobs:
             uv run pytest \
             --capture=tee-sys \
             --no-qt-log \
+            -n auto --dist=loadgroup --max-worker-restart=0 \
             -m compat \
             -o faulthandler_timeout=300 \
             -o faulthandler_exit_on_timeout=true \

@@ -1201,7 +1201,7 @@ def _da_cut(slit, beta, energy, reference, configuration, *, delta, xi, chi):
     varying = any(np.ndim(angle) for angle in angles)
     shared = any(axis in getattr(v, "dims", ()) for v in (energy, beta, *angles))
     core = [axis] if varying and axis in slit.dims and not shared else []
-    return xarray.apply_ufunc(
+    return erlab.utils.array._apply_parallel_ufunc(
         _deflector_cut,
         _momentum_magnitude(energy),
         _geometry_value(beta),
@@ -1214,8 +1214,6 @@ def _da_cut(slit, beta, energy, reference, configuration, *, delta, xi, chi):
             "axis": _cut_axis(reference),
             "configuration": configuration,
         },
-        dask="parallelized",
-        dask_gufunc_kwargs={"allow_rechunk": True},
         output_dtypes=[np.float64],
     )
 
@@ -1293,7 +1291,7 @@ def _interpolate_cut(source, fields, target, dim):
     target = target.astype(float, copy=False)
 
     def interpolate(field):
-        result = xarray.apply_ufunc(
+        result = erlab.utils.array._apply_parallel_ufunc(
             _interp_monotonic,
             source,
             field.astype(float, copy=False),
@@ -1301,9 +1299,7 @@ def _interpolate_cut(source, fields, target, dim):
             input_core_dims=[[dim], [dim], [target_dim]],
             output_core_dims=[[target_dim]],
             exclude_dims={dim},
-            dask="parallelized",
             dask_gufunc_kwargs={
-                "allow_rechunk": True,
                 "output_sizes": {target_dim: target.sizes[target_dim]},
             },
             output_dtypes=[np.float64],
@@ -1555,7 +1551,7 @@ def _fixed_hv_cut(configuration, offset, *, slit, kz, hv, reference, **params):
     if dims:
         slit, kz = xarray.broadcast(slit, kz)
         core = [d for d in slit.dims if d not in dims]
-    solution = xarray.apply_ufunc(
+    solution = erlab.utils.array._apply_parallel_ufunc(
         solve,
         slit,
         kz,
@@ -1563,8 +1559,6 @@ def _fixed_hv_cut(configuration, offset, *, slit, kz, hv, reference, **params):
         input_core_dims=[core, core] + [[]] * len(constants),
         output_core_dims=[core] * 4,
         vectorize=bool(dims),
-        dask="parallelized",
-        dask_gufunc_kwargs={"allow_rechunk": True},
         output_dtypes=[np.float64] * 4,
     )
     return xarray.apply_ufunc(

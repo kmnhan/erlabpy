@@ -9,7 +9,8 @@ import numpy.typing as npt
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive.imagetool import _kspace_conversion
+from erlab._provenance import _kspace_conversion
+from erlab.interactive.imagetool import _kspace_ui
 
 __all__ = [
     "CoordinateEditorWidget",
@@ -209,7 +210,7 @@ class KspaceInputCoordinatesDialog(QtWidgets.QDialog):
             self.configuration_combo.addItem("Select configuration…", None)
             for configuration in erlab.constants.AxesConfiguration:
                 self.configuration_combo.addItem(
-                    _kspace_conversion.configuration_text(configuration),
+                    _kspace_ui.configuration_text(configuration),
                     int(configuration),
                 )
             self.configuration_combo.currentIndexChanged.connect(
@@ -666,7 +667,14 @@ class CoordinateGridWidget(QtWidgets.QWidget):
                     raise ValueError(f"Missing value in row {row}.")
                 continue
             try:
-                flat_values[row] = float(item.text())
+                value = float(item.text())
+                if values.dtype.kind in "iu":
+                    limits = np.iinfo(values.dtype)
+                    if not value.is_integer() or not limits.min <= value <= limits.max:
+                        # A measured coordinate can replace an integer pixel index.
+                        values = values.astype(np.float64)
+                        flat_values = values.reshape(-1)
+                flat_values[row] = value
             except Exception as exc:
                 raise ValueError(f"Invalid value in row {row}: {item.text()}") from exc
         return values
@@ -922,11 +930,7 @@ class CoordinateEditorWidget(QtWidgets.QWidget):
 
     def _affine_supported(self) -> bool:
         values = np.asarray(self._old_coord)
-        return (
-            values.ndim <= 1
-            and np.issubdtype(values.dtype, np.number)
-            and not np.issubdtype(values.dtype, np.complexfloating)
-        )
+        return values.ndim <= 1 and values.dtype.kind in "iuf"
 
     def _sync_affine_state(self) -> None:
         affine_supported = self._affine_supported()

@@ -1,10 +1,18 @@
 """Transformations."""
 
 __all__ = [
+    "affine_coord",
+    "assign_coord",
+    "divide_by_coord",
+    "drop_scalar_coords",
+    "normalize",
+    "replace_coord",
     "rotate",
     "rotateinplane",
     "rotatestackinplane",
+    "select_coord",
     "shift",
+    "swap_to_coords",
     "symmetrize",
     "symmetrize_nfold",
 ]
@@ -12,11 +20,12 @@ __all__ = [
 import threading
 import typing
 import warnings
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 
 import numba
 import numpy as np
+import numpy.typing as npt
 import scipy
 import xarray as xr
 
@@ -512,13 +521,12 @@ def rotate(
         apply_kwargs = {}
         vectorize = True
 
-    rotated: xr.DataArray = xr.apply_ufunc(
+    rotated: xr.DataArray = erlab.utils.array._apply_parallel_ufunc(
         apply_affine,
         darr,
         input_core_dims=[[plane.ydim, plane.xdim]],
         output_core_dims=output_core_dims,
         kwargs=apply_kwargs,
-        dask="parallelized",
         output_dtypes=[darr.dtype],
         dask_gufunc_kwargs={"output_sizes": output_sizes},
         vectorize=vectorize,
@@ -773,13 +781,12 @@ def symmetrize_nfold(
         apply_kwargs = {}
         vectorize = True
 
-    out = xr.apply_ufunc(
+    out = erlab.utils.array._apply_parallel_ufunc(
         average_rotations,
         rotated_input,
         input_core_dims=[[plane.ydim, plane.xdim]],
         output_core_dims=output_core_dims,
         kwargs=apply_kwargs,
-        dask="parallelized",
         output_dtypes=[dtype],
         dask_gufunc_kwargs={"output_sizes": output_sizes},
         vectorize=vectorize,
@@ -1049,8 +1056,6 @@ def shift(
             )
         output_coords = out.coords.to_dataset().pad({along: (left, right)})
         output_coords = output_coords.assign_coords({along: new_along})
-        if out.chunks:
-            out = out.copy(deep=False, data=out.variable.chunk({along: -1}).data)
     else:
         shift = shift.fillna(0.0)
         output_grid = input_grid
@@ -1067,7 +1072,7 @@ def shift(
         if not (lower <= cval <= upper and int(cval) == cval):
             out = out.astype(float)
 
-    out = xr.apply_ufunc(
+    out = erlab.utils.array._apply_parallel_ufunc(
         _shift_1d,
         out,
         shift.variable,  # Already aligned by _align_shift_indexes.
@@ -1076,21 +1081,12 @@ def shift(
         output_core_dims=[[output_dim]],
         kwargs={"input_grid": input_grid, **shift_kwargs},
         vectorize=True,
-        dask="parallelized",
         output_dtypes=[out.dtype],
         keep_attrs=True,
     )
     if shift_coords:
         out = out.rename({output_dim: along}).assign_coords(output_coords.coords)
-    if out.chunks:
-        # Match lazy coordinates to the data without creating dimension indexes.
-        lazy_coords = {
-            name: var.chunk(out.variable.chunksizes)
-            for name, var in out.coords.variables.items()
-            if var.chunks is not None
-        }
-        if lazy_coords:
-            out.coords.update(xr.Coordinates(lazy_coords, indexes={}))
+    out = erlab.utils.array._match_coordinate_chunks(out)
     if keep_dim_order:
         out = out.transpose(*darr.dims)
     return out
@@ -1194,126 +1190,112 @@ def symmetrize(
     is_increasing = darr[dim].values[1] > darr[dim].values[0]
     out = darr if is_increasing else darr.isel({dim: slice(None, None, -1)})
 
-    with xr.set_options(keep_attrs=True):
-        coord: xr.DataArray = out[dim]
+    coord: xr.DataArray = out[dim]
 
-        step = float(np.abs(coord[1] - coord[0]))
-        closest_val = (
-            float(typing.cast("xr.DataArray", np.abs(coord - center)).idxmin(dim))
-            - center
-        )  # displacement relative to nearest grid point
+    step = float(np.abs(coord[1] - coord[0]))
+    closest_val = (
+        float(typing.cast("xr.DataArray", np.abs(coord - center)).idxmin(dim)) - center
+    )  # displacement relative to nearest grid point
 
-        shifted_coords = coord.values - closest_val - step / 2
-        shifted_coords = np.append(shifted_coords, shifted_coords[-1] + step)
+    shifted_coords = coord.values - closest_val - step / 2
+    shifted_coords = np.append(shifted_coords, shifted_coords[-1] + step)
 
-        # Prevent interpolation outside of original coordinate range
-        if shifted_coords[0] < coord[0]:
-            shifted_coords = shifted_coords[1:]
-        if shifted_coords[-1] > coord[-1]:
-            shifted_coords = shifted_coords[:-1]
+    # Prevent interpolation outside of original coordinate range
+    if shifted_coords[0] < coord[0]:
+        shifted_coords = shifted_coords[1:]
+    if shifted_coords[-1] > coord[-1]:
+        shifted_coords = shifted_coords[:-1]
 
-        # Interpolate to shifted coordinate grid
-        out_shifted = out.interp({dim: shifted_coords}, **interp_kw)
+    # Interpolate to shifted coordinate grid
+    out_shifted = out.interp({dim: shifted_coords}, **interp_kw)
 
-        # Split into parts below and above center
-        shifted_values = out_shifted[dim].values
-        below = out_shifted.isel(
-            {
-                dim: slice(
-                    None, int(np.searchsorted(shifted_values, center, side="left"))
-                )
-            }
-        )
-        above = out_shifted.isel(
-            {
-                dim: slice(
-                    int(np.searchsorted(shifted_values, center, side="right")), None
-                )
-            }
-        )
+    # Split into parts below and above center
+    shifted_values = out_shifted[dim].values
+    below = out_shifted.isel(
+        {dim: slice(None, int(np.searchsorted(shifted_values, center, side="left")))}
+    )
+    above = out_shifted.isel(
+        {dim: slice(int(np.searchsorted(shifted_values, center, side="right")), None)}
+    )
 
-        n_below, n_above = len(below[dim]), len(above[dim])
-        if n_below == 0 or n_above == 0:
-            raise ValueError("Center does not lie within the coordinate range")
+    n_below, n_above = len(below[dim]), len(above[dim])
+    if n_below == 0 or n_above == 0:
+        raise ValueError("Center does not lie within the coordinate range")
 
-        if mode == "valid":
-            len_valid = min(n_below, n_above)
-            below = below.isel({dim: slice(-len_valid, None)})
-            above = above.isel({dim: slice(0, len_valid)})
+    if mode == "valid":
+        len_valid = min(n_below, n_above)
+        below = below.isel({dim: slice(-len_valid, None)})
+        above = above.isel({dim: slice(0, len_valid)})
 
-        # Reflect above
-        above = above.assign_coords({dim: center - (above[dim] - center)}).isel(
-            {dim: slice(None, None, -1)}
-        )
+    # Reflect above
+    above = above.assign_coords({dim: center - (above[dim] - center)}).isel(
+        {dim: slice(None, None, -1)}
+    )
 
-        # Ensure flipped coord matches exactly with original
-        match mode:
-            case "valid":
-                above = above.assign_coords({dim: below[dim]})
-            case "full":
-                if n_below > n_above:
-                    above = (
-                        above.assign_coords(
-                            {dim: below[dim].isel({dim: slice(-n_above, None)})}
-                        )
-                        .reindex({dim: below[dim]}, fill_value=0.0)
-                        .fillna(0.0)
+    # Ensure flipped coord matches exactly with original
+    match mode:
+        case "valid":
+            above = above.assign_coords({dim: below[dim]})
+        case "full":
+            if n_below > n_above:
+                above = (
+                    above.assign_coords(
+                        {dim: below[dim].isel({dim: slice(-n_above, None)})}
                     )
-                else:
-                    below = (
-                        below.assign_coords(
-                            {dim: above[dim].isel({dim: slice(-n_below, None)})}
-                        )
-                        .reindex({dim: above[dim]}, fill_value=0.0)
-                        .fillna(0.0)
+                    .reindex({dim: below[dim]}, fill_value=0.0)
+                    .fillna(0.0)
+                )
+            else:
+                below = (
+                    below.assign_coords(
+                        {dim: above[dim].isel({dim: slice(-n_below, None)})}
                     )
+                    .reindex({dim: above[dim]}, fill_value=0.0)
+                    .fillna(0.0)
+                )
 
-        # Symmetrize
-        sym_below = (below - above) if subtract else (below + above)
-        del out_shifted, below, above
-        if average:
-            overlap_size = min(n_below, n_above)
-            overlap_divisor = np.ones(sym_below.sizes[dim], dtype=float)
-            overlap_divisor[-overlap_size:] = 2.0
-            sym_below = sym_below / xr.DataArray(
-                overlap_divisor,
-                dims=(dim,),
-                coords={dim: sym_below[dim]},
-                name=sym_below.name,
-            )
-
-        # Retain coordinate attributes
-        sym_below = sym_below.assign_coords(
-            {dim: sym_below[dim].assign_attrs(coord.attrs)}
+    # Symmetrize
+    sym_below = (below - above) if subtract else (below + above)
+    del out_shifted, below, above
+    if average:
+        overlap_size = min(n_below, n_above)
+        overlap_divisor = np.ones(sym_below.sizes[dim], dtype=float)
+        overlap_divisor[-overlap_size:] = 2.0
+        sym_below = sym_below / xr.DataArray(
+            overlap_divisor,
+            dims=(dim,),
+            coords={dim: sym_below[dim]},
+            name=sym_below.name,
         )
 
-        if part == "below":
-            return (
-                sym_below
-                if is_increasing
-                else sym_below.isel({dim: slice(None, None, -1)})
-            )
+    sym_below.attrs = darr.attrs
+    sym_below = sym_below.assign_coords({dim: sym_below[dim].assign_attrs(coord.attrs)})
 
-        # Flip symmetrized data
-        sym_above = sym_below.assign_coords(
-            {dim: center - (sym_below[dim] - center)}
-        ).isel({dim: slice(None, None, -1)})
-        if subtract:
-            sym_above = -sym_above
+    if part == "below":
+        return (
+            sym_below if is_increasing else sym_below.isel({dim: slice(None, None, -1)})
+        )
 
-        if part == "above":
-            return (
-                sym_above
-                if is_increasing
-                else sym_above.isel({dim: slice(None, None, -1)})
-            )
+    # Flip symmetrized data
+    sym_above = sym_below.assign_coords({dim: center - (sym_below[dim] - center)}).isel(
+        {dim: slice(None, None, -1)}
+    )
+    if subtract:
+        sym_above = -sym_above
+    sym_above.attrs = darr.attrs
+    sym_above[dim].attrs = coord.attrs
 
-        out = xr.concat([sym_below, sym_above], dim=dim)
+    if part == "above":
+        return (
+            sym_above if is_increasing else sym_above.isel({dim: slice(None, None, -1)})
+        )
 
-        if not is_increasing:
-            out = out.isel({dim: slice(None, None, -1)})
+    out = xr.concat([sym_below, sym_above], dim=dim)
 
-        return out
+    if not is_increasing:
+        out = out.isel({dim: slice(None, None, -1)})
+
+    return out
 
 
 def rotateinplane(data: xr.DataArray, rotate, **interp_kwargs):  # pragma: no cover
@@ -1359,3 +1341,369 @@ def rotatestackinplane(data: xr.DataArray, rotate, **interp_kwargs):  # pragma: 
     x = xr.DataArray(data[d0] * np.cos(theta) - data[d1] * np.sin(theta))
     y = xr.DataArray(data[d0] * np.sin(theta) + data[d1] * np.cos(theta))
     return data.interp({d0: x, d1: y}, **interp_kwargs)
+
+
+def _assign_ordered_coord(
+    data: xr.DataArray, coord_name: Hashable, value: typing.Any
+) -> xr.DataArray:
+    return erlab.utils.array.sort_coord_order(
+        data.assign_coords({coord_name: value}),
+        keys=data.coords.keys(),
+        dims_first=False,
+    )
+
+
+def _validate_coord_assignment(
+    data: xr.DataArray,
+    coord_name: Hashable,
+    value: typing.Any,
+    *,
+    dim: Hashable | None,
+    add_only: bool,
+) -> None:
+    if add_only and (coord_name in data.dims or coord_name in data.coords):
+        raise ValueError(
+            f"Coordinate or dimension {coord_name!r} already exists. "
+            "Choose another name or edit the existing coordinate."
+        )
+    if dim is None:
+        if np.ndim(value) != 0:
+            raise ValueError("Specify a dimension for a 1D coordinate.")
+        return
+    if np.ndim(value) != 1:
+        raise ValueError("1D coordinate values must be one-dimensional.")
+    if dim not in data.sizes:
+        raise ValueError(f"Dimension {dim!r} is not present in the data.")
+    if len(value) != data.sizes[dim]:
+        raise ValueError(
+            f"Coordinate {coord_name!r} has length {len(value)}, expected "
+            f"{data.sizes[dim]} for dimension {dim!r}."
+        )
+
+
+def assign_coord(
+    data: xr.DataArray,
+    coord_name: Hashable,
+    value: typing.Any,
+    *,
+    dim: Hashable | None = None,
+    add_only: bool = False,
+) -> xr.DataArray:
+    """Assign a scalar or 1D coordinate and keep the existing coordinate order.
+
+    Supply ``dim`` for a 1D coordinate with one value per point along that
+    dimension. A new coordinate follows the existing coordinates. Set
+    ``add_only=True`` to reject an existing coordinate or dimension name.
+    To keep the attributes of a coordinate when changing its values, use
+    :func:`replace_coord`.
+    """
+    _validate_coord_assignment(data, coord_name, value, dim=dim, add_only=add_only)
+    if dim is not None:
+        value = ((dim,), np.asarray(value))
+    return _assign_ordered_coord(data, coord_name, value)
+
+
+def _replacement_coord(
+    data: xr.DataArray, coord_name: Hashable, values: npt.ArrayLike
+) -> xr.DataArray:
+    if coord_name not in data.coords and coord_name not in data.dims:
+        raise ValueError(f"Coordinate {coord_name!r} is not present in the data.")
+    coord = data[coord_name]
+    if np.shape(values) != coord.shape:
+        raise ValueError(
+            f"Coordinate {coord_name!r} has shape {coord.shape}. "
+            f"Supply values with this shape instead of {np.shape(values)}."
+        )
+    return coord
+
+
+def replace_coord(
+    data: xr.DataArray, coord_name: Hashable, values: npt.ArrayLike
+) -> xr.DataArray:
+    """Replace the values of a coordinate without changing its attributes or order.
+
+    The values must have the same shape as the coordinate. For a dimension
+    without explicit coordinates, supply one value per point on that axis.
+    """
+    coord = _replacement_coord(data, coord_name, values)
+    return _assign_ordered_coord(data, coord_name, coord.copy(data=np.asarray(values)))
+
+
+def _validate_scalar_coords(data: xr.DataArray, names: Sequence[Hashable]) -> None:
+    for name in names:
+        if name not in data.coords:
+            raise ValueError(f"Coordinate {name!r} is not present in the data.")
+        if data.coords[name].ndim != 0:
+            raise ValueError(f"Coordinate {name!r} must be scalar.")
+
+
+def drop_scalar_coords(data: xr.DataArray, names: Sequence[Hashable]) -> xr.DataArray:
+    """Remove the listed coordinates only if each exists and is scalar.
+
+    Pass a list of names, for example ``["temperature", "pressure"]``.
+    This check protects coordinates that vary along an axis in another scan.
+    """
+    if isinstance(names, str):
+        names = [names]
+    _validate_scalar_coords(data, names)
+    return data.reset_coords(list(names), drop=True)
+
+
+def _coordinate_offset(
+    data: xr.DataArray, offset: float, offset_coord: str | None, offset_coord_sign: int
+) -> float:
+    if offset_coord is None:
+        return offset
+    if offset_coord not in data.coords:
+        raise ValueError(
+            f"Offset coordinate {offset_coord!r} is not present in the data."
+        )
+    coord = data.coords[offset_coord]
+    values = np.asarray(coord.values)
+    if values.ndim != 0:
+        raise ValueError(f"Offset coordinate {offset_coord!r} must be scalar.")
+    if values.dtype.kind not in "iuf":
+        raise ValueError(
+            f"Offset coordinate {offset_coord!r} must contain a real number."
+        )
+    value = float(values)
+    if not np.isfinite(value):
+        raise ValueError(f"Offset coordinate {offset_coord!r} must be finite.")
+    return offset + offset_coord_sign * value
+
+
+def _affine_coord_inputs(
+    data: xr.DataArray,
+    coord_name: str,
+    offset: float,
+    offset_coord: str | None,
+    offset_coord_sign: int,
+) -> tuple[xr.DataArray, float]:
+    if coord_name not in data.coords and coord_name not in data.dims:
+        raise ValueError(f"Coordinate {coord_name!r} is not present in the data.")
+    coord = data[coord_name]
+    if coord.ndim > 1 or coord.dtype.kind not in "iuf":
+        raise ValueError(
+            f"Coordinate {coord_name!r} must be a real numeric scalar or 1D coordinate."
+        )
+    return coord, _coordinate_offset(data, offset, offset_coord, offset_coord_sign)
+
+
+def affine_coord(
+    data: xr.DataArray,
+    coord_name: str,
+    *,
+    scale: float = 1.0,
+    offset: float = 0.0,
+    offset_coord: str | None = None,
+    offset_coord_sign: typing.Literal[-1, 1] = 1,
+) -> xr.DataArray:
+    """Scale a coordinate and add a constant and an optional signed scalar coordinate.
+
+    The offsets are combined before adding them to the scaled coordinate. The
+    result retains the coordinate attributes and the original coordinate order.
+    """
+    coord, shift = _affine_coord_inputs(
+        data, coord_name, offset, offset_coord, offset_coord_sign
+    )
+    return _assign_ordered_coord(
+        data, coord_name, coord.copy(data=scale * coord.data + shift)
+    )
+
+
+def _validate_swap_coords(
+    data: xr.DataArray, mapping: Mapping[Hashable, Hashable]
+) -> None:
+    for dim, target in mapping.items():
+        if target not in data.coords or data.coords[target].dims != (dim,):
+            raise ValueError(
+                f"Cannot swap {dim!r} with {target!r}. "
+                f"Choose a 1D coordinate along {dim!r} in every input."
+            )
+
+
+def swap_to_coords(
+    data: xr.DataArray, mapping: Mapping[Hashable, Hashable]
+) -> xr.DataArray:
+    """Use existing 1D coordinates as dimensions.
+
+    Each key in `mapping` is a dimension and its value is the name of a
+    coordinate along that dimension. For example, ``{"pixel": "angle"}``
+    uses the measured angles as the axis. If the calibration is missing,
+    raise :class:`ValueError` before :meth:`xarray.DataArray.swap_dims` can
+    create a dimension without coordinate values.
+    """
+    _validate_swap_coords(data, mapping)
+    return data.swap_dims(mapping)
+
+
+def select_coord(
+    data: xr.DataArray,
+    coord_name: Hashable,
+    *,
+    plot_dims: Sequence[Hashable] | None = None,
+) -> xr.DataArray:
+    """Select a coordinate, optionally for a plot with known dimensions.
+
+    With no `plot_dims`, use the same lookup as ``data.coords[coord_name]``.
+    Supply the dimensions of a profile or image to require an explicit
+    real numeric coordinate on those axes. The order can change when the
+    data is transposed. The result keeps the current order and uses the
+    ImageTool display precision. Float32 values keep their precision and
+    all other real values use float64.
+    """
+    if plot_dims is None:
+        return data.coords[coord_name].copy(deep=False)
+
+    # xarray can supply positional indices for an unlabelled dimension.
+    if coord_name not in data.coords:
+        raise ValueError(
+            f"Coordinate {coord_name!r} is missing. Restore the coordinate "
+            "or open a different associated coordinate."
+        )
+    coord = data.coords[coord_name]
+    dims = tuple(plot_dims)
+    if (
+        not dims
+        or len(dims) != coord.ndim
+        or set(coord.dims) != set(dims)
+        or coord.dtype.kind not in "iuf"
+    ):
+        raise ValueError(
+            f"Coordinate {coord_name!r} must have real numeric values on "
+            f"{dims!r}. Restore the original axes and values or open a new result."
+        )
+    if coord.dtype not in (np.float32, np.float64):
+        return coord.astype(np.float64)
+    return coord.copy(deep=False)
+
+
+def _division_coord(data: xr.DataArray, coord_name: Hashable) -> xr.DataArray:
+    if coord_name not in data.coords:
+        raise ValueError(f"Coordinate {coord_name!r} is not available.")
+    coord = data.coords[coord_name]
+    if coord.dtype.kind not in "iuf":
+        raise ValueError(f"Coordinate {coord_name!r} must contain real numbers.")
+    if np.any(coord.data == 0):
+        raise ValueError(
+            f"Coordinate {coord_name!r} contains zero values and cannot be a divisor."
+        )
+    return coord
+
+
+def divide_by_coord(data: xr.DataArray, coord_name: Hashable) -> xr.DataArray:
+    """Divide data by a coordinate and keep the array name.
+
+    The coordinate must contain real numbers and no zeros. For example, a
+    beam current recorded for each scan can scale every spectrum in that scan.
+    The coordinate broadcasts over the other dimensions by name.
+    """
+    coord = _division_coord(data, coord_name)
+    return (data / coord).rename(data.name)
+
+
+def _safe_denominator(
+    denominator: xr.DataArray, scale: xr.DataArray, rtol: float
+) -> xr.DataArray:
+    threshold = np.maximum(
+        scale * rtol,
+        np.finfo(np.float64).tiny,
+    )
+    return denominator.where(
+        np.isfinite(denominator)
+        & np.isfinite(scale)
+        & (np.abs(denominator) > threshold)
+    )
+
+
+def _abs_extrema(minimum: xr.DataArray, maximum: xr.DataArray) -> xr.DataArray:
+    # The absolute value of the most negative signed integer does not fit.
+    if minimum.dtype.kind == "i":
+        minimum = minimum.astype(np.float64)
+        maximum = maximum.astype(np.float64)
+    return typing.cast("xr.DataArray", np.maximum(abs(minimum), abs(maximum)))
+
+
+def _finite_abs_scale(data: xr.DataArray, dims: tuple[Hashable, ...]) -> xr.DataArray:
+    if data.dtype.kind in "iu":
+        return _abs_extrema(
+            data.min(dims, keepdims=True), data.max(dims, keepdims=True)
+        )
+    if data.chunks is not None or data.dtype.kind != "f":
+        return abs(data).where(np.isfinite(data)).max(dims, skipna=True, keepdims=True)
+    finite = np.isfinite(data.data)
+    minimum = data.reduce(np.min, dims, keepdims=True, where=finite, initial=np.inf)
+    maximum = data.reduce(np.max, dims, keepdims=True, where=finite, initial=-np.inf)
+    return _abs_extrema(minimum, maximum)
+
+
+def _subtract_minimum(data: xr.DataArray, minimum: xr.DataArray) -> xr.DataArray:
+    if data.dtype.kind == "i":
+        if data.dtype.itemsize == 8:
+            # The nonnegative difference fits exactly in uint64, even when
+            # consecutive counts above 2**53 would round to the same float.
+            return data.astype(np.uint64) - minimum.data.astype(np.uint64)
+        minimum = minimum.astype(np.int64)
+    return data - minimum.data
+
+
+def _subtract_and_divide(
+    data: xr.DataArray, minimum: xr.DataArray, denominator: xr.DataArray
+) -> xr.DataArray:
+    shifted = _subtract_minimum(data, minimum)
+    if (
+        shifted.dtype.kind in "fc"
+        and np.result_type(shifted.dtype, denominator.dtype) == shifted.dtype
+    ):
+        shifted /= denominator.data
+        return shifted
+    return shifted / denominator.data
+
+
+def normalize(
+    data: xr.DataArray,
+    dims: tuple[Hashable, ...],
+    *,
+    mode: typing.Literal["area", "minmax", "min", "min_area"] = "area",
+    denominator_rtol: float = 1e-12,
+) -> xr.DataArray:
+    """Normalize an array along the given dimensions.
+
+    Area normalization divides by the mean. Min-max normalization subtracts
+    the minimum and divides by the range. Min normalization only subtracts
+    the minimum. Min-area normalization subtracts the minimum and divides by
+    the original mean. Nonfinite or near-zero denominators give NaN.
+    """
+    if mode not in {"area", "minmax", "min", "min_area"}:
+        raise ValueError(f"Unknown normalization mode {mode!r}")
+    if not dims:
+        return data
+
+    # Keep one element on each reduced axis. Arithmetic on the reduced
+    # buffers then broadcasts by position without aligning coordinates.
+    if mode in {"area", "min_area"}:
+        denominator = _safe_denominator(
+            data.mean(dims, keepdims=True),
+            _finite_abs_scale(data, dims),
+            denominator_rtol,
+        )
+        if mode == "area":
+            result = data / denominator.data
+        else:
+            result = _subtract_and_divide(
+                data, data.min(dims, keepdims=True), denominator
+            )
+    else:
+        minimum = data.min(dims, keepdims=True)
+        if mode == "min":
+            result = _subtract_minimum(data, minimum)
+        else:
+            maximum = data.max(dims, keepdims=True)
+            denominator = _safe_denominator(
+                _subtract_minimum(maximum, minimum),
+                _abs_extrema(minimum, maximum),
+                denominator_rtol,
+            )
+            result = _subtract_and_divide(data, minimum, denominator)
+    # A Dask buffer has a task name of its own.
+    return result.rename(data.name)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import collections.abc
-import contextlib
 import json
 import math
 import numbers
@@ -12,7 +11,6 @@ import typing
 
 import numpy as np
 import packaging.version
-import xarray as xr
 
 import erlab
 from erlab.interactive import _persistence_constants
@@ -20,9 +18,11 @@ from erlab.interactive import _persistence_constants
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Mapping
 
+    import xarray as xr
 
-# Coordinates with whitespace in their names use private variables plus a name map.
-PRIVATE_COORDS_ATTR = "_erlab_imagetool_private_coords"
+    from erlab._provenance._document import _ToolOperand
+    from erlab._provenance._records import ToolInput
+
 
 _STALE_BACKEND_ENCODING_KEYS = frozenset(
     (
@@ -37,6 +37,122 @@ _STALE_BACKEND_ENCODING_KEYS = frozenset(
         "source",
     )
 )
+
+
+def tool_data_blob_dim(variable_name: str) -> str:
+    return (
+        f"{_persistence_constants.SAVED_TOOL_DATA_BLOB_DIM_PREFIX}"
+        f"{variable_name.encode().hex()}>"
+    )
+
+
+def tool_input_slots(
+    inputs: collections.abc.Iterable[ToolInput | _ToolOperand],
+) -> dict[str, ToolInput | _ToolOperand]:
+    """Map each saved input variable to the operand selected by the graph."""
+    result = {}
+    for item in inputs:
+        name = (
+            _persistence_constants.SAVED_TOOL_DATA_NAME if item.primary else item.name
+        )
+        if name in result:
+            raise ValueError("Duplicate tool input slot")
+        result[name] = item
+    return result
+
+
+def decode_tool_data_references(
+    payload: object,
+) -> dict[str, dict[str, typing.Any]]:
+    """Decode the input and result references of a tool without opening it."""
+    if payload is None:
+        return {}
+    if not isinstance(payload, str | bytes):
+        raise TypeError("Saved tool data references must be JSON text")
+    decoded = json.loads(payload)
+    if not isinstance(decoded, dict):
+        raise TypeError("Saved tool data references must be a JSON object")
+    references: dict[str, dict[str, typing.Any]] = {}
+    for variable_name, reference in decoded.items():
+        if not isinstance(variable_name, str) or not variable_name:
+            raise TypeError("Saved tool data reference names must be strings")
+        if not isinstance(reference, dict):
+            raise TypeError(
+                f"Saved tool data reference {variable_name!r} must be an object"
+            )
+        kind = reference.get("kind")
+        if kind == "manager_node":
+            uid = reference.get("node_uid")
+            if not isinstance(uid, str) or not uid:
+                raise ValueError("Saved tool data reference needs a node ID")
+            if reference.get("data_role", "displayed") not in ("source", "displayed"):
+                raise ValueError("Invalid saved tool data reference role")
+            token = reference.get("node_snapshot_token")
+            if token is not None and (not isinstance(token, str) or not token):
+                raise ValueError("Invalid saved tool data reference token")
+        elif kind in {"graph_input", "graph_result"}:
+            if reference.keys() != {"kind"}:
+                raise ValueError("Only the graph can supply a tool input or result")
+            if (
+                kind == "graph_result"
+                and variable_name == _persistence_constants.SAVED_TOOL_DATA_NAME
+            ):
+                raise ValueError("A tool input cannot be a graph result")
+        elif kind != "parent_source":
+            raise ValueError(f"Unsupported saved tool data reference kind: {kind!r}")
+        references[variable_name] = reference
+    return references
+
+
+def calculation_chunks(dataset: xr.Dataset) -> str:
+    """Record each calculation array's chunks independently of HDF5 storage."""
+    return json.dumps(
+        [
+            (encode_attr_key(name), variable.chunks)
+            for name, variable in dataset.variables.items()
+        ]
+    )
+
+
+def calculation_chunk_layouts(
+    serialized: str,
+) -> dict[Hashable, list[list[int]] | None]:
+    """Read the recorded calculation layout without opening the arrays."""
+    layouts = {}
+    for key, chunks in json.loads(serialized):
+        name = decode_attr_key(key)
+        if name in layouts or (
+            chunks is not None
+            and (
+                not isinstance(chunks, list)
+                or any(
+                    not isinstance(axis, list)
+                    or not axis
+                    or any(type(size) is not int or size < 0 for size in axis)
+                    for axis in chunks
+                )
+            )
+        ):
+            raise ValueError("Invalid calculation chunk layout")
+        layouts[name] = chunks
+    return layouts
+
+
+def restore_calculation_chunks(dataset: xr.Dataset, serialized: str) -> xr.Dataset:
+    """Restore the NumPy or Dask input used for each variable."""
+    layouts = calculation_chunk_layouts(serialized)
+    # The workspace store may add dimension coordinates for a shared HDF5 group.
+    dataset = dataset.drop_vars(
+        [name for name in dataset.coords if name not in layouts]
+    )
+    for name, chunks in layouts.items():
+        variable = dataset.variables[name]
+        if chunks is None:
+            dataset[name] = variable.copy(deep=False).load()
+        else:
+            layout = dict(zip(variable.dims, map(tuple, chunks), strict=True))
+            dataset[name] = variable.chunk(layout)
+    return dataset
 
 
 def restore_legacy_nonuniform_data(
@@ -226,199 +342,6 @@ def restore_tool_dataset_attrs(ds: xr.Dataset) -> xr.Dataset:
         if name not in restored.variables:
             raise ValueError(f"Encoded attributes refer to missing variable {name!r}")
         _decode_tool_attrs(restored[name].attrs, entries, root=False)
-    return restored
-
-
-def coord_name_needs_private_storage(name: Hashable) -> bool:
-    return isinstance(name, str) and any(char.isspace() for char in name)
-
-
-def _private_coord_variable_name(existing: set[Hashable], index: int) -> str:
-    while True:
-        name = f"__erlab_imagetool_coord_{index}"
-        if name not in existing:
-            return name
-        index += 1
-
-
-def _decode_attr(value: object) -> object:
-    if isinstance(value, bytes):
-        with contextlib.suppress(UnicodeDecodeError):
-            return value.decode()
-    return value
-
-
-def private_coord_records_from_attrs(
-    attrs: Mapping[Hashable, object],
-) -> tuple[dict[str, typing.Any], ...] | None:
-    raw = _decode_attr(attrs.get(PRIVATE_COORDS_ATTR))
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        return ()
-    with contextlib.suppress(json.JSONDecodeError):
-        payload = json.loads(raw)
-        if isinstance(payload, list):
-            records: list[dict[str, typing.Any]] = []
-            for item in payload:
-                if not isinstance(item, dict):
-                    return ()
-                coord_name = item.get("coord_name")
-                variable_name = item.get("variable_name")
-                dims = item.get("dims")
-                if (
-                    not isinstance(coord_name, str)
-                    or not isinstance(variable_name, str)
-                    or not isinstance(dims, list)
-                    or not all(isinstance(dim, str) for dim in dims)
-                ):
-                    return ()
-                records.append(
-                    {
-                        "coord_name": coord_name,
-                        "variable_name": variable_name,
-                        "dims": tuple(dims),
-                    }
-                )
-            return tuple(records)
-    return ()
-
-
-def private_coord_variable_names(
-    ds: xr.Dataset,
-    data_name: Hashable = _persistence_constants.ITOOL_DATA_NAME,
-) -> tuple[str, ...]:
-    if data_name not in ds.data_vars:
-        return ()
-    records = private_coord_records_from_attrs(ds[data_name].attrs)
-    if not records:
-        return ()
-    return tuple(str(record["variable_name"]) for record in records)
-
-
-def _coord_dims_fit_data(coord: xr.DataArray, data_array: xr.DataArray) -> bool:
-    data_dims = set(data_array.dims)
-    return all(dim in data_dims for dim in coord.dims)
-
-
-def encode_private_coords(
-    ds: xr.Dataset,
-    data_name: Hashable = _persistence_constants.ITOOL_DATA_NAME,
-) -> xr.Dataset:
-    if data_name not in ds.data_vars:
-        return ds
-
-    data_array = ds[data_name]
-    coord_names = [
-        name
-        for name, coord in ds.coords.items()
-        if isinstance(name, str)
-        and name not in data_array.dims
-        and coord_name_needs_private_storage(name)
-        and _coord_dims_fit_data(coord, data_array)
-    ]
-    if not coord_names:
-        return ds
-
-    encoded = ds.copy(deep=False)
-    records: list[dict[str, typing.Any]] = []
-    existing: set[Hashable] = set(encoded.variables)
-    for index, coord_name in enumerate(coord_names):
-        coord = encoded.coords[coord_name]
-        variable_name = _private_coord_variable_name(existing, index)
-        existing.add(variable_name)
-        records.append(
-            {
-                "coord_name": coord_name,
-                "variable_name": variable_name,
-                "dims": list(coord.dims),
-            }
-        )
-
-        # Keep the public coordinate name out of NetCDF's whitespace-delimited
-        # coordinate list; the private variable name is safe and restored on load.
-        private_coord = xr.DataArray(
-            coord.variable,
-            dims=coord.dims,
-            attrs=dict(coord.attrs),
-            name=variable_name,
-        )
-        private_coord.encoding.update(coord.encoding)
-        encoded = encoded.drop_vars(coord_name)
-        encoded[variable_name] = private_coord
-
-    data_attrs = dict(encoded[data_name].attrs)
-    data_attrs[PRIVATE_COORDS_ATTR] = json.dumps(records, separators=(",", ":"))
-    encoded[data_name].attrs = data_attrs
-    return encoded
-
-
-def _legacy_spaced_coord_records(
-    ds: xr.Dataset,
-    data_name: Hashable,
-) -> tuple[dict[str, typing.Any], ...]:
-    data_dims = set(ds[data_name].dims)
-    records: list[dict[str, typing.Any]] = []
-    for variable_name, variable in ds.data_vars.items():
-        if variable_name == data_name:
-            continue
-        if not coord_name_needs_private_storage(variable_name):
-            continue
-        if not all(dim in data_dims for dim in variable.dims):
-            continue
-        records.append(
-            {
-                "coord_name": variable_name,
-                "variable_name": variable_name,
-                "dims": tuple(variable.dims),
-            }
-        )
-    return tuple(records)
-
-
-def restore_private_coords(
-    ds: xr.Dataset,
-    data_name: Hashable = _persistence_constants.ITOOL_DATA_NAME,
-) -> xr.Dataset:
-    if data_name not in ds.data_vars:
-        return ds
-
-    restored = ds.copy(deep=False)
-    data_attrs = dict(restored[data_name].attrs)
-    records = private_coord_records_from_attrs(data_attrs)
-    if records is None:
-        records = _legacy_spaced_coord_records(restored, data_name)
-    else:
-        data_attrs.pop(PRIVATE_COORDS_ATTR, None)
-        restored[data_name].attrs = data_attrs
-
-    drop_names: list[Hashable] = []
-    data_dims = set(restored[data_name].dims)
-    for record in records:
-        coord_name = record["coord_name"]
-        variable_name = record["variable_name"]
-        dims = tuple(record["dims"])
-        if variable_name not in restored.data_vars:
-            continue
-        variable = restored[variable_name]
-        if len(dims) != variable.ndim or not all(dim in data_dims for dim in dims):
-            continue
-
-        if variable_name == coord_name:
-            restored = restored.set_coords(variable_name)
-        else:
-            coord = xr.DataArray(
-                variable.variable,
-                dims=dims,
-                attrs=dict(variable.attrs),
-                name=coord_name,
-            )
-            coord.encoding.update(variable.encoding)
-            restored = restored.assign_coords({coord_name: coord})
-            drop_names.append(variable_name)
-
-    if drop_names:
-        restored = restored.drop_vars(drop_names)
     return restored
 
 

@@ -27,8 +27,6 @@ while the application builds caches. Later launches are faster.
 1. Choose {menuselection}`File --> Add Data Files…`, or drag the files into the Manager.
 2. Select the loader that matches the acquisition format.
 3. If required, expand {guilabel}`Loader Extensions` and enter temporary load options.
-4. Open the files and inspect the resulting dimensions, coordinates, and attributes in
-   ImageTool.
 
 To add or replace coordinates and attributes while loading files, use
 {ref}`Acquisition Context <imagetool-manager-acquisition-context>`.
@@ -56,14 +54,15 @@ dimensions in {guilabel}`Reduce Dimensions to Open` until the preview is a non-e
 
 ## Saving ImageTool data to a file
 
-1. Activate the ImageTool that contains the data to save.
-2. Choose {menuselection}`File --> Save As…`.
-3. Select NetCDF, HDF5, or Igor Binary Wave (`.ibw`) from the file-type list.
-4. Choose the output path and save the file.
+In ImageTool, choose {menuselection}`File --> Save As…`. This saves the
+full array with any applied filters, including dimensions outside the
+current view.
 
-Open the saved file with xarray or ImageTool and confirm that its dimensions,
-coordinates, and attributes are present. Igor Binary Wave supports fewer dimensions and
-metadata structures than HDF5 or NetCDF.
+Use NetCDF or HDF5 to keep auxiliary coordinates and nonuniform axes.
+An {func}`Igor Binary Wave <erlab.io.igor.save_wave>` (`.ibw`) omits auxiliary
+coordinates and replaces nonuniform scales with indices. To keep the
+windows and analysis history together, {ref}`save a workspace
+<how-to-gui-save-manager-workspace>`.
 
 (how-to-gui-correct-manager-metadata)=
 
@@ -75,13 +74,16 @@ Use Acquisition Context to add missing acquisition coordinates or attributes, or
 replace incorrect values from the data files. Some endstations store incomplete or
 incorrect metadata.
 
-Open {menuselection}`File --> Acquisition Context…` and enter the current values. You
-can enter fields directly or use {guilabel}`Add from Selected ImageTool…` to copy them
-from a selected ImageTool.
+1. Choose {menuselection}`File --> Acquisition Context…`. Enter the shared
+   values or use {menuselection}`Add --> Add from Selected ImageTool…` to
+   copy fields from an open scan.
+2. For each field, {guilabel}`Keep Existing` fills only missing values.
+   To override file metadata, choose {guilabel}`Edit…` and set
+   {guilabel}`If Present` to {guilabel}`Replace Existing`.
+3. Enable {guilabel}`Apply automatically when loading data from files`
+   and save the context.
 
-When the current context must be applied as you load new files, turn on
-{guilabel}`Apply automatically when loading data from files` and save. Update the
-context whenever acquisition conditions change.
+Update or disable the context when the acquisition conditions change.
 
 Load one file and inspect its coordinates and attributes before applying the context to
 the rest of the acquisition. To change data that is already open, use

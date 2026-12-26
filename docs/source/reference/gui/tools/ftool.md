@@ -61,6 +61,7 @@ a plot on the right, as shown below. The controls have two tabs: {guilabel}`Setu
 
 ```{image} ../../../images/ftool_1d_setup_light.png
 :align: center
+:alt: Model and fit interval for one curve
 :class: only-light
 ```
 
@@ -68,6 +69,7 @@ a plot on the right, as shown below. The controls have two tabs: {guilabel}`Setu
 
 ```{image} ../../../images/ftool_1d_setup_dark.png
 :align: center
+:alt: Model and fit interval for one curve
 :class: only-dark
 ```
 
@@ -78,6 +80,7 @@ a plot on the right, as shown below. The controls have two tabs: {guilabel}`Setu
 
 ```{image} ../../../images/ftool_1d_fit_light.png
 :align: center
+:alt: Model parameters and fitted curve in ftool
 :class: only-light
 ```
 
@@ -85,6 +88,7 @@ a plot on the right, as shown below. The controls have two tabs: {guilabel}`Setu
 
 ```{image} ../../../images/ftool_1d_fit_dark.png
 :align: center
+:alt: Model parameters and fitted curve in ftool
 :class: only-dark
 ```
 
@@ -125,8 +129,10 @@ Some models have additional options that appear below the model selector that ar
 
 - {class}`MultiPeakModel <erlab.analysis.fit.models.MultiPeakModel>`:
 
-  - {guilabel}`# Peaks` and {guilabel}`Peak shape` define how many components are fit and whether they are Lorentzian or Gaussian.
-  - {guilabel}`Background` and {guilabel}`Degree` add a constant, linear, or polynomial background.
+  - {guilabel}`# Peaks` sets the number of components. For {guilabel}`Peak shape`,
+    choose Voigt, Lorentzian, or Gaussian.
+  - {guilabel}`Background` can be constant, linear, polynomial, Shirley, or absent.
+    {guilabel}`Degree` sets the polynomial degree.
   - {guilabel}`Fermi-Dirac` multiplies the peaks by a Fermi-Dirac distribution.
   - {guilabel}`Convolve` applies instrumental broadening; {guilabel}`Oversample` controls the internal sampling density used for the convolution.
 
@@ -149,11 +155,28 @@ nonlinear or highly correlated model converge after one fit stops near a solutio
 For two-dimensional input, ftool shows an image, one selected curve, and a
 parameter-versus-coordinate plot. {guilabel}`Transpose` controls which dimension is the
 fitted coordinate. {guilabel}`Index` and the yellow cursor select the curve displayed
-in the fit panel.
+in the fit panel. When you update the input with {guilabel}`Refit after update`
+enabled, ftool refits each previously fitted curve with its saved settings.
+Moving the cursor does not change which curves are fitted.
 
 When working in ImageTool Manager, open the parameter values in `ftool` to fit them
 using their standard errors. The weighted fit omits points without a finite, positive
 standard error. If no valid points remain, `ftool` does not open.
+
+In ImageTool Manager, each parameter output keeps the parameter you selected
+when you opened it. Changing the plotted parameter leaves the open outputs
+unchanged. When you fit the curves again, use {guilabel}`Refresh` on an output
+to read the new values or standard errors. With {guilabel}`Auto` enabled, the
+output updates automatically. Both actions use the fit results already in
+`ftool`. A curve without a result has a missing value.
+
+For a complete fit with a supported model and common settings,
+{guilabel}`Copy Full Code` on an output uses
+{func}`erlab.analysis.fit.fit_parameter` to repeat the fit in Python and
+{func}`erlab.analysis.fit.select_parameter` to select the recorded parameter.
+For a subsequent weighted fit, `output="value_valid_stderr"` keeps only finite
+values with finite, positive standard errors. For a partial fit, the Manager
+can ask for the name of the saved parameter table instead.
 
 :::::{tab-set}
 
@@ -161,6 +184,7 @@ standard error. If no valid points remain, `ftool` does not open.
 
 ```{image} ../../../images/ftool_2d_setup_light.png
 :align: center
+:alt: Image, selected curve, and model controls for a series of fits
 :class: only-light
 ```
 
@@ -168,6 +192,7 @@ standard error. If no valid points remain, `ftool` does not open.
 
 ```{image} ../../../images/ftool_2d_setup_dark.png
 :align: center
+:alt: Image, selected curve, and model controls for a series of fits
 :class: only-dark
 ```
 
@@ -178,6 +203,7 @@ standard error. If no valid points remain, `ftool` does not open.
 
 ```{image} ../../../images/ftool_2d_fit_light.png
 :align: center
+:alt: Fit sequence controls and fitted parameters plotted against the scan coordinate
 :class: only-light
 ```
 
@@ -185,6 +211,7 @@ standard error. If no valid points remain, `ftool` does not open.
 
 ```{image} ../../../images/ftool_2d_fit_dark.png
 :align: center
+:alt: Fit sequence controls and fitted parameters plotted against the scan coordinate
 :class: only-dark
 ```
 
@@ -193,8 +220,11 @@ standard error. If no valid points remain, `ftool` does not open.
 
 :::::
 
-{guilabel}`Fill mode` controls parameter initialization during a fit sequence.
-{guilabel}`Previous` uses the last good fit, {guilabel}`Extrapolate` projects from the
-previous two fits, and {guilabel}`None` keeps the existing initial values.
+{guilabel}`Fill mode` determines the starting values for each curve
+in a {ref}`fit sequence <how-to-gui-fit-stack-with-ftool>`.
 
-For the work procedure, see {ref}`how-to-gui-fit-stack-with-ftool`.
+| Mode | Initial parameter values |
+| --- | --- |
+| {guilabel}`Previous` | Values from the preceding curve |
+| {guilabel}`Extrapolate` | Linear extrapolation from the preceding two curves, or {guilabel}`Previous` when only one is available |
+| {guilabel}`None` | Values already set for each curve |

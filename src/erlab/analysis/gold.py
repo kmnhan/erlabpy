@@ -3,6 +3,8 @@
 __all__ = [
     "correct_with_edge",
     "edge",
+    "edge_model_data",
+    "evaluate_edge",
     "guess_edge_fit_range",
     "poly",
     "poly_from_edge",
@@ -29,6 +31,7 @@ import scipy
 import xarray as xr
 
 import erlab
+from erlab.analysis.fit._parameter import _fit_along
 
 if typing.TYPE_CHECKING:
     import joblib
@@ -41,17 +44,21 @@ else:
 _FWHM_TO_SIGMA = 1 / np.sqrt(8 * np.log(2))
 
 
-def _eval_edge(modelresult: lmfit.model.ModelResult, *, evalute_at: npt.NDArray):
+def _eval_edge(
+    modelresult: lmfit.model.ModelResult | npt.NDArray, *, evaluate_at: npt.NDArray
+):
+    if isinstance(modelresult, np.ndarray):
+        return np.polynomial.polynomial.polyval(evaluate_at, modelresult)
     model = modelresult.model
     if isinstance(model, erlab.analysis.fit.models.FermiEdge2dModel):
         return np.polynomial.polynomial.polyval(
-            evalute_at,
+            evaluate_at,
             tuple(
                 modelresult.best_values[f"c{i}"]
                 for i in range(modelresult.model.func.poly.degree + 1)
             ),
         )
-    return modelresult.eval(x=evalute_at)
+    return modelresult.eval(x=evaluate_at)
 
 
 def _normalize_range_bounds(
@@ -694,30 +701,126 @@ def guess_edge_fit_range(
     )
 
 
-def _evaluate_edge_model(
+def edge_model_data(
+    modelresult: xr.Dataset | scipy.interpolate.BSpline,
+) -> xr.DataArray:
+    """Extract the numerical model needed to apply a fitted Fermi edge on another grid.
+
+    .. versionadded:: 3.31.0
+
+    Parameters
+    ----------
+    modelresult
+        Polynomial fit from :func:`poly` or smoothing spline from
+        :func:`spline_from_edge`.
+
+    Returns
+    -------
+    xarray.DataArray
+        Polynomial coefficients or spline coefficients and knots. The array can be
+        saved without the fit object. Pass it to :func:`evaluate_edge` or
+        :func:`correct_with_edge` to use the fit on a different angular grid.
+    """
+    if isinstance(modelresult, xr.Dataset):
+        coeffs = modelresult.get("modelfit_coefficients")
+        if (
+            coeffs is None
+            or not coeffs.sizes.get("param")
+            or list(coeffs.param.values)
+            != [f"c{i}" for i in range(coeffs.sizes["param"])]
+        ):
+            raise ValueError(
+                "Expected a polynomial edge fit with coefficients c0, c1, ..."
+            )
+        # A fit can retain an evaluable model even when the optimizer reports
+        # no convergence and xarray-lmfit fills the coefficient table with NaNs.
+        # Use the same parameters as ModelResult.eval on the accepted curve.
+        results = modelresult.get("modelfit_results")
+        if results is not None and results.ndim == 0 and results.chunks is None:
+            result = results.item()
+            if isinstance(result, lmfit.model.ModelResult):
+                if not isinstance(
+                    result.model, erlab.analysis.fit.models.PolynomialModel
+                ):
+                    raise TypeError("Expected a polynomial edge fit")
+                values = [result.params[name].value for name in coeffs.param.values]
+                coeffs = coeffs.copy(data=np.asarray(values))
+        return coeffs.rename("edge_model").assign_attrs(gold_edge_model="polynomial")
+
+    knots, coefficients, degree = modelresult.tck
+    if coefficients.ndim != 1:
+        raise ValueError("Expected a spline for a single edge")
+    # BSpline accepts one coefficient per knot and ignores the final k+1
+    # entries. This keeps both numerical arrays on a common dimension.
+    count = len(knots) - degree - 1
+    return xr.DataArray(
+        np.pad(coefficients[:count], (0, degree + 1)),
+        dims="term",
+        coords={"knot": ("term", knots)},
+        name="edge_model",
+        attrs={
+            "gold_edge_model": "spline",
+            "degree": degree,
+            "extrapolate": "periodic"
+            if modelresult.extrapolate == "periodic"
+            else int(modelresult.extrapolate),
+        },
+    )
+
+
+def _spline_from_model(model: xr.DataArray) -> scipy.interpolate.BSpline:
+    """Restore the accepted spline directly from its saved knots and coefficients."""
+    return scipy.interpolate.BSpline(
+        model.coords["knot"].values,
+        model.values,
+        model.attrs["degree"],
+        extrapolate=model.attrs["extrapolate"],
+    )
+
+
+def evaluate_edge(
     darr: xr.DataArray,
     modelresult: lmfit.model.ModelResult
     | xr.Dataset
+    | xr.DataArray
     | npt.NDArray[np.floating]
     | Callable
     | tuple[float, ...],
     *,
     along: str = "alpha",
 ) -> xr.DataArray:
+    """Evaluate a fitted Fermi edge on the angular grid of a spectrum.
+
+    .. versionadded:: 3.31.0
+
+    Parameters
+    ----------
+    darr
+        Spectrum whose angular coordinate supplies the evaluation points.
+    modelresult
+        Fit result, numerical model from :func:`edge_model_data`, callable,
+        polynomial coefficients in ascending order, or evaluated edge positions.
+    along
+        Angular dimension in `darr`.
+
+    Returns
+    -------
+    xarray.DataArray
+        Fermi edge positions in eV along `along`.
+    """
+    results = None
+    core_dims: list[str] = []
+    if isinstance(modelresult, xr.DataArray):
+        kind = modelresult.attrs.get("gold_edge_model")
+        if kind == "spline":
+            modelresult = _spline_from_model(modelresult)
+        elif kind == "polynomial":
+            core_dims = ["param"]
+            results = modelresult.copy(deep=False).rename("modelfit_results")
+            results.attrs = {}
     if isinstance(modelresult, xr.Dataset):
         if "modelfit_results" in modelresult:
             results = modelresult.modelfit_results
-            modelresult = xr.apply_ufunc(
-                _eval_edge,
-                results,
-                output_core_dims=[[along]],
-                output_dtypes=[float],
-                dask="parallelized",
-                dask_gufunc_kwargs={"output_sizes": {along: darr.sizes[along]}},
-                vectorize=True,
-                kwargs={"evalute_at": darr[along].values},
-            ).assign_coords({along: darr[along]})
-
         elif "modelfit_coefficients" in modelresult:
             # Only coefficients are provided
             coeffs = modelresult.modelfit_coefficients
@@ -735,8 +838,19 @@ def _evaluate_edge_model(
             raise ValueError(
                 "Fit result dataset does not seem to contain valid fit results."
             )
-    if isinstance(modelresult, lmfit.model.ModelResult):
-        modelresult = _eval_edge(modelresult, evalute_at=darr[along].values)
+    if results is not None:
+        modelresult = erlab.utils.array._apply_parallel_ufunc(
+            _eval_edge,
+            results,
+            input_core_dims=[core_dims],
+            output_core_dims=[[along]],
+            output_dtypes=[float],
+            dask_gufunc_kwargs={"output_sizes": {along: darr.sizes[along]}},
+            vectorize=True,
+            kwargs={"evaluate_at": darr[along].values},
+        ).assign_coords({along: darr[along]})
+    elif isinstance(modelresult, lmfit.model.ModelResult):
+        modelresult = _eval_edge(modelresult, evaluate_at=darr[along].values)
 
     if callable(modelresult):
         edge_quad = modelresult(darr[along].values)
@@ -758,7 +872,7 @@ def _evaluate_edge_model(
     else:
         raise TypeError(
             "modelresult must be one of lmfit.model.ModelResult, xarray.Dataset, "
-            "numpy.ndarray, callable, or tuple of float."
+            "xarray.DataArray, numpy.ndarray, callable, or tuple of float."
         )
 
     if np.isscalar(edge_quad) or (
@@ -779,6 +893,7 @@ def correct_with_edge(
     darr: xr.DataArray,
     modelresult: lmfit.model.ModelResult
     | xr.Dataset
+    | xr.DataArray
     | npt.NDArray[np.floating]
     | Callable
     | tuple[float, ...],
@@ -789,7 +904,7 @@ def correct_with_edge(
     plot_kw: dict | None = None,
     **shift_kwargs,
 ) -> xr.DataArray:
-    """Corrects the given data array `darr` with the given values or fit result.
+    """Shift the spectra so the fitted Fermi edge lies at zero energy.
 
     .. versionchanged:: 3.28.0
         Non-index coordinates on the evaluated edge array are ignored.
@@ -803,7 +918,8 @@ def correct_with_edge(
         of `lmfit.model.ModelResult`, a numpy array containing the edge position at each
         angle, a fit result dataset that contains polynomial coefficients, a callable
         function that takes an array of angles and returns the corresponding energy
-        value, or a tuple of coefficients for a polynomial (lowest order first).
+        value, an array from :func:`edge_model_data`, or a tuple of coefficients
+        for a polynomial (lowest order first).
     along
         The angular dimension name in the data.
     shift_coords
@@ -832,7 +948,7 @@ def correct_with_edge(
     if plot_kw is None:  # pragma: no branch
         plot_kw = {}
 
-    edge_quad = _evaluate_edge_model(darr, modelresult, along=along)
+    edge_quad = evaluate_edge(darr, modelresult, along=along)
 
     corrected = erlab.analysis.transform.shift(
         darr, -edge_quad, "eV", shift_coords=shift_coords, **shift_kwargs
@@ -866,6 +982,33 @@ def correct_with_edge(
         axes[1].set_title("Edge Corrected")
 
     return corrected
+
+
+def _prepare_edge(
+    gold: xr.DataArray,
+    along: str,
+    bin_size: tuple[int, int],
+    temp: float | None,
+    use_step_edge: bool,
+) -> tuple[xr.DataArray, float]:
+    """Read the original temperature and bin the signal before fitting."""
+    if temp is None:
+        temp = gold.qinfo.get_value("sample_temp")
+        if temp is None:
+            if use_step_edge:
+                temp = 10.0
+            else:
+                raise ValueError(
+                    "Temperature not found in data attributes, please provide manually"
+                )
+
+    if any(b != 1 for b in bin_size):
+        gold_binned = gold.coarsen(
+            {along: bin_size[0], "eV": bin_size[1]}, boundary="trim"
+        )
+        gold = gold_binned.mean()  # type: ignore[attr-defined]
+
+    return gold, temp
 
 
 def edge(
@@ -971,12 +1114,7 @@ def edge(
     """
     use_step_edge = _parse_deprecated_fast(use_step_edge, kwargs)
 
-    if any(b != 1 for b in bin_size):
-        gold_binned = gold.coarsen(
-            {along: bin_size[0], "eV": bin_size[1]}, boundary="trim"
-        )
-        gold = gold_binned.mean()  # type: ignore[attr-defined]
-
+    gold, temp = _prepare_edge(gold, along, bin_size, temp, use_step_edge)
     gold_sel = gold.sel(
         {
             along: _range_slice_for_coord(gold[along], angle_range),
@@ -984,23 +1122,18 @@ def edge(
         }
     )
 
-    if temp is None:
-        temp = gold.qinfo.get_value("sample_temp")
-        if temp is None:
-            if use_step_edge:
-                temp = 10.0
-            else:
-                raise ValueError(
-                    "Temperature not found in data attributes, please provide manually"
-                )
-
     if adaptive and kwargs.get("skipna") is False:
         raise ValueError("adaptive fitting requires skipna=True")
 
     if normalize:
         # Normalize energy coordinates
-        avgx, stdx = gold_sel.eV.values.mean(), gold_sel.eV.values.std()
-        gold_sel = gold_sel.assign_coords(eV=(gold_sel.eV - avgx) / stdx)
+        energy = gold_sel.eV
+        avgx, stdx = energy.values.mean(), energy.values.std()
+        # Use the energy buffer directly. NumPy scalars otherwise trigger
+        # xarray's automatic broadcasting during the fit.
+        gold_sel = gold_sel.assign_coords(
+            eV=energy.copy(data=(energy.data - avgx) / stdx)
+        )
 
     if normalize:
         fit_temp = float(temp / stdx)
@@ -1066,20 +1199,20 @@ def edge(
                         **range_kwargs,
                     )
                 else:
-                    lower, upper = xr.apply_ufunc(
+                    lower, upper = erlab.utils.array._apply_parallel_ufunc(
                         _guess_edge_fit_range_or_default,
                         data["eV"],
                         data,
                         input_core_dims=[["eV"], ["eV"]],
                         output_core_dims=[[], []],
                         vectorize=True,
-                        dask="parallelized",
                         output_dtypes=[float, float],
                         kwargs=range_kwargs,
                     )
                 energy = data["eV"]
                 data = data.where((energy >= lower) & (energy <= upper))
-            return data.xlm.modelfit(
+            return _fit_along(
+                data,
                 "eV",
                 model=model,
                 params=params,
@@ -1140,8 +1273,8 @@ def edge(
         vals, errs = (vals.where(~mask, drop=True), errs.where(~mask, drop=True))
 
     if normalize:
-        vals = vals * stdx + avgx
-        errs = errs * stdx
+        vals = vals.copy(data=vals.data * stdx + avgx)
+        errs = errs.copy(data=errs.data * stdx)
 
     # Clear attrs to match previous behavior
     vals.attrs = {}
@@ -1183,7 +1316,8 @@ def poly_from_edge(
         polynomial coefficients and fit result. The input `center` is not modified.
     """
     model = erlab.analysis.fit.models.PolynomialModel(degree=degree)
-    return center.xlm.modelfit(
+    return _fit_along(
+        center,
         along,
         model=model,
         guess=True,
@@ -1479,7 +1613,7 @@ def poly(
             fig, gold, along, angle_range, eV_range, center_arr, center_stderr, results
         )
     if return_edge:
-        return _evaluate_edge_model(gold, results, along=along)
+        return evaluate_edge(gold, results, along=along)
     if correct:
         if crop_correct:
             gold = gold.sel(
@@ -1553,7 +1687,7 @@ def spline(
             fig, gold, along, angle_range, eV_range, center_arr, center_stderr, spl
         )
     if return_edge:
-        return _evaluate_edge_model(gold, spl, along=along)
+        return evaluate_edge(gold, spl, along=along)
     if correct:
         if crop_correct:
             gold = gold.sel(
@@ -1651,13 +1785,12 @@ def quick_fit(
         The input is not modified.
 
     """
-    with xr.set_options(keep_attrs=True):
-        data = darr.mean([d for d in darr.dims if d != "eV"])
-        data_fit = (
-            data.sel(eV=_range_slice_for_coord(data["eV"], eV_range))
-            if eV_range is not None
-            else data
-        )
+    data = darr.mean([d for d in darr.dims if d != "eV"], keep_attrs=True)
+    data_fit = (
+        data.sel(eV=_range_slice_for_coord(data["eV"], eV_range))
+        if eV_range is not None
+        else data
+    )
 
     if temp is None:
         temp = data.qinfo.get_value("sample_temp")
@@ -1689,7 +1822,8 @@ def quick_fit(
         params["center"]["vary"] = False
 
     kwargs.setdefault("guess", True)
-    fit_result = data_fit.xlm.modelfit(
+    fit_result = _fit_along(
+        data_fit,
         "eV",
         model=erlab.analysis.fit.models.FermiEdgeModel(),
         method=method,

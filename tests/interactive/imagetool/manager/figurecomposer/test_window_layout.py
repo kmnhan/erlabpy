@@ -6,6 +6,7 @@ import typing
 import warnings
 from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -31,6 +32,7 @@ import erlab.interactive._figurecomposer._ui._editor_controls as _editor_control
 import erlab.interactive._figurecomposer._ui._figure_window as figure_window_ui
 import erlab.interactive._figurecomposer._ui._tick_params as figurecomposer_tick_params
 import erlab.interactive._stylesheets
+from erlab._provenance._model import script
 from erlab.interactive._completion import CompletingLineEdit, CompletingPlainTextEdit
 from erlab.interactive._figurecomposer import (
     FigureAxesSelectionState,
@@ -87,12 +89,10 @@ from erlab.interactive._figurecomposer._ui._toolbar_dialogs import (
 from erlab.interactive._options import options
 from erlab.interactive._options.core import model_with_workspace_overrides
 from erlab.interactive._options.schema import FigureOptions
-from erlab.interactive.imagetool._provenance._model import script
 from erlab.interactive.imagetool.manager._workspace import (
     _controller as workspace_controller,
 )
-
-from ._common import (
+from tests.interactive.imagetool.manager.figurecomposer._common import (
     _COLLAPSED_LAYOUT_WARNING,
     _activate_combo_index,
     _activate_combo_text,
@@ -1649,44 +1649,43 @@ def test_figure_display_window_uses_qt_window_ownership(qtbot) -> None:
 
 
 def test_figure_composer_managed_display_window_configures_save_shortcut(
-    qtbot, monkeypatch
+    manager_context, monkeypatch
 ) -> None:
-    tool = FigureComposerTool(_figure_composer_image_source("data"))
-    qtbot.addWidget(tool)
     monkeypatch.setattr(
         figurecomposer_tool_module,
         "_render_preview",
         lambda *_args, **_kwargs: None,
     )
     save_calls: list[bool] = []
-    controller = object.__new__(workspace_controller._WorkspaceController)
-    controller._manager = types.SimpleNamespace(
-        save=lambda *, native=True: save_calls.append(native) or True
-    )
-    tool._set_managed_secondary_window_callback(
-        controller._install_workspace_save_shortcut
-    )
+    with manager_context() as manager:
+        monkeypatch.setattr(
+            manager, "save", lambda *, native=True: save_calls.append(native) or True
+        )
+        tool = FigureComposerTool(_figure_composer_image_source("data"))
+        uid = manager.add_figuretool(tool, show=False)
+        with pytest.raises(ValueError, match="already managed"):
+            manager.add_figuretool(tool, show=False)
+        assert manager._node_uid_from_window(tool) == uid
+        tool.show_figure_window(activate=False)
+        figure_window = tool.figure_window
 
-    tool.show_figure_window(activate=False)
-    figure_window = tool.figure_window
+        save_shortcuts = [
+            shortcut
+            for shortcut in figure_window.findChildren(QtWidgets.QShortcut)
+            if shortcut.objectName() == "managerWorkspaceSaveShortcut"
+        ]
+        assert len(save_shortcuts) == 1
+        save_event = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.ShortcutOverride,
+            QtCore.Qt.Key.Key_S,
+            QtCore.Qt.KeyboardModifier.ControlModifier,
+        )
+        assert figure_window.eventFilter(figure_window.canvas, save_event)
+        assert save_event.isAccepted()
+        assert save_calls == [True]
 
-    save_shortcuts = [
-        shortcut
-        for shortcut in figure_window.findChildren(QtWidgets.QShortcut)
-        if shortcut.objectName() == "managerWorkspaceSaveShortcut"
-    ]
-    assert len(save_shortcuts) == 1
-    save_event = QtGui.QKeyEvent(
-        QtCore.QEvent.Type.ShortcutOverride,
-        QtCore.Qt.Key.Key_S,
-        QtCore.Qt.KeyboardModifier.ControlModifier,
-    )
-    assert figure_window.eventFilter(figure_window.canvas, save_event)
-    assert save_event.isAccepted()
-    assert save_calls == [True]
-
-    save_shortcuts[0].activated.emit()
-    assert save_calls == [True, True]
+        save_shortcuts[0].activated.emit()
+        assert save_calls == [True, True]
 
 
 def test_figure_composer_manual_redraw_controls(qtbot, monkeypatch) -> None:
@@ -8724,6 +8723,7 @@ def test_figure_composer_toolbar_axes_labels_offer_completion(qtbot, name) -> No
     assert _method_operations(tool, FigureMethodFamily.AXES, f"set_{name}") == ()
 
     edit.setFocus()
+    qtbot.waitUntil(edit.hasFocus)
     edit.completion_shortcut.activated.emit()
     assert edit.completion_completer.completionCount() == len(
         completion_values.LABEL_COMPLETIONS
@@ -9942,6 +9942,17 @@ def test_figure_composer_editor_widget_rebuilds_are_deferred(
     qtbot.waitUntil(lambda: rebuild_calls == [None], timeout=1000)
     assert tool._operation_editor_update_pending is False
 
+    def check_rebuild_waits() -> None:
+        # Run one queued attempt while the guard is active. Keep the original
+        # timer for the update after the interaction ends.
+        assert tool._operation_editor_update_pending
+        with mock.patch.object(
+            tool, "_schedule_queued_operation_editor_update"
+        ) as retry:
+            tool._run_queued_operation_editor_update()
+            retry.assert_called_once_with()
+        assert rebuild_calls == []
+
     active_popup: list[QtWidgets.QWidget | None] = [QtWidgets.QMenu(tool)]
     monkeypatch.setattr(
         QtWidgets.QApplication,
@@ -9957,9 +9968,7 @@ def test_figure_composer_editor_widget_rebuilds_are_deferred(
     values_edit.editingFinished.emit()
 
     assert tool.tool_status.operations[0].slice_values == (1.0,)
-    assert tool._operation_editor_update_pending is True
-    qtbot.wait(100)
-    assert rebuild_calls == []
+    check_rebuild_waits()
 
     active_popup[0] = None
     qtbot.waitUntil(lambda: rebuild_calls == [None], timeout=1000)
@@ -9970,16 +9979,20 @@ def test_figure_composer_editor_widget_rebuilds_are_deferred(
     )
     assert dimension_combo is not None
     rebuild_calls.clear()
-    tool.operation_editor.eventFilter(
-        dimension_combo,
-        QtCore.QEvent(QtCore.QEvent.Type.MouseButtonPress),
-    )
+    # Updating the recipe can process events past the interaction timeout.
+    # Release the guard only after the queued rebuild has tried to run.
+    with mock.patch.object(erlab.interactive.utils, "single_shot") as timer:
+        tool.operation_editor.eventFilter(
+            dimension_combo,
+            QtCore.QEvent(QtCore.QEvent.Type.MouseButtonPress),
+        )
+    timer.assert_called_once_with(tool.operation_editor, mock.ANY, mock.ANY)
+    end_interaction = timer.call_args.args[2]
     assert tool.operation_editor.rebuild_must_wait()
     tool.operation_editor.request_update_rebuild(slice_values=(0.0, 1.0))
 
-    assert tool._operation_editor_update_pending is True
-    qtbot.wait(100)
-    assert rebuild_calls == []
+    check_rebuild_waits()
+    end_interaction()
     qtbot.waitUntil(lambda: rebuild_calls == [None], timeout=1000)
     assert tool._operation_editor_update_pending is False
 
@@ -10119,6 +10132,11 @@ def test_figure_composer_retired_editor_widgets_drain_after_popup(
 def test_figure_composer_retired_editor_control_signal_is_ignored(
     qtbot, monkeypatch
 ) -> None:
+    # Keep the control alive through the stale signal, including when an
+    # earlier rebuild would already have scheduled its deletion.
+    monkeypatch.setattr(
+        FigureOperationEditor, "_queue_retired_drain", lambda self: None
+    )
     data = xr.DataArray(
         np.arange(8.0).reshape(2, 2, 2),
         dims=("eV", "kx", "ky"),

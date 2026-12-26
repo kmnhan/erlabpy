@@ -865,21 +865,16 @@ def test_manager_combined_image_steps_preserve_direction_and_aspect(
         tool.close()
 
 
-def test_manager_bz_overlay_ignores_converted_output_without_ktool_parent() -> None:
+def test_manager_bz_overlay_ignores_converted_output_without_ktool() -> None:
     class FakeNode:
-        output_id = "ktool.converted_output"
-
-    class FakeParent:
-        tool_window = object()
+        output_binding = ("editor", "ktool.converted_output")
 
     class FakeManager:
+        _tool_graph = types.SimpleNamespace(nodes={})
+
         def _node_for_target(self, target: int | str) -> FakeNode:
             assert target == "converted"
             return FakeNode()
-
-        def _parent_node(self, node: FakeNode) -> FakeParent:
-            assert isinstance(node, FakeNode)
-            return FakeParent()
 
     data = xr.DataArray(
         np.arange(4.0).reshape(2, 2),

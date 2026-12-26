@@ -31,10 +31,10 @@ For launch and notebook integration procedures, see
 
 ImageTool accepts these Python entry points:
 
-- {meth}`xarray.DataArray.qshow` opens a DataArray:
+- {meth}`xarray.DataArray.qshow` opens a DataArray with two to four dimensions.
 
   ```python
-  data.qshow(link=True)
+  data.qshow()
   ```
 
 - {func}`erlab.interactive.imagetool.itool` opens one object or a list of objects:
@@ -51,7 +51,7 @@ ImageTool accepts these Python entry points:
 
 - The `%itool` IPython magic opens a variable from the current namespace:
 
-  ```python
+  ```ipython
   %load_ext erlab.interactive
   %itool data
   ```
@@ -116,15 +116,14 @@ reduction dialog before ImageTool creates a window.
 - Non-uniform coordinates are converted with a `_idx` suffix for plotting. Their true values are displayed in the cursor readouts.
 
 - Use {menuselection}`Edit --> Edit Coordinates` to open the {guilabel}`Coordinate
-  Editor` dialog. This dialog is an interface for
-  {meth}`xarray.DataArray.assign_coords`. Use the dialog to do these actions:
+  Editor` dialog. Changing the calibration does not resample the intensity.
 
-  - Set the start and end values.
-  - Edit individual values.
-  - Scale and offset a numeric scalar or 1D coordinate with
-    `new = scale * old + offset`.
-  - Add a scalar coordinate.
-  - Add a 1D associated coordinate along an existing dimension.
+  | Coordinate change | Interpretation |
+  | --- | --- |
+  | {guilabel}`Edit Existing` | {func}`~erlab.analysis.transform.replace_coord` assigns a range or values in the existing order and retains coordinate attributes. |
+  | {guilabel}`Scale/Offset` | {func}`~erlab.analysis.transform.affine_coord` scales the original coordinate, then adds the offset. The offset can include another scalar coordinate. |
+  | {guilabel}`Add Coordinate` | {func}`~erlab.analysis.transform.assign_coord` takes a scalar or one value per point along a dimension. For text labels, select {guilabel}`Python Literal` and enter a list of strings. |
+  | {guilabel}`Remove Coordinates` | {func}`~erlab.analysis.transform.drop_scalar_coords` removes scalar coordinates. |
 
 - Use {menuselection}`Edit --> Edit Attributes` to open the {guilabel}`Attribute Editor`
   dialog. This is a GUI for {meth}`xarray.DataArray.assign_attrs` that lets you change
@@ -136,21 +135,26 @@ reduction dialog before ImageTool creates a window.
   Dimensions` dialog. This is a GUI for {meth}`xarray.DataArray.rename` that lets you
   rename coordinates and dimensions.
 
-- Use {menuselection}`Edit --> Swap Dimensions` to open the {guilabel}`Swap Dimensions` dialog.
-  This is an interface for {meth}`xarray.DataArray.swap_dims`.
+- Use {menuselection}`Edit --> Swap Dimensions` to make an associated coordinate
+  the new dimension with {func}`erlab.analysis.transform.swap_to_coords`.
 
-- Dask-backed arrays are fully supported. The dedicated {guilabel}`Dask` menu exposes
-  actions to compute the array into memory, rechunk automatically, or choose custom
-  chunk shapes within ImageTool.
+Use {menuselection}`View --> Plot Associated Coordinates` to overlay a
+numeric coordinate, such as sample temperature, on a line profile.
+Right-click the intensity readout in the cursor panel to show the
+coordinate at the active cursor.
 
-- Overlay plots of numeric non-dimensional coordinates, such as temperature, on profile
-  plots from {menuselection}`View --> Plot Associated Coordinates`. Multi-dimensional
-  coordinates are sliced with the active cursor and averaged over binned hidden
-  dimensions. Right-click a profile plot to open associated coordinates in a new
-  ImageTool window.
+Right-click a profile and choose {guilabel}`Open Associated Coordinate`.
+A one-dimensional coordinate opens directly. For a multidimensional
+coordinate, {guilabel}`Displayed Profile` uses the current slice and bins.
+{guilabel}`Full Coordinate` opens the entire coordinate. The copied code
+uses {func}`erlab.analysis.transform.select_coord`.
 
-- Use {menuselection}`View --> Set Cursor Colors by Coordinate…` to color cursors by a
-  dimension coordinate or numeric associated coordinate value at each cursor position.
+{menuselection}`Dask --> Chunk…` changes how an array is divided for
+processing. {guilabel}`Auto Chunk` lets Dask choose the sizes. Its choice
+can change with the shape of the input. {guilabel}`Load Into Memory` reads
+the entire array. These actions apply to the source before the display
+filter. If the Manager cannot reconstruct the original input from a file,
+it may need to read it to keep a copy.
 
 (imagetool-slicing)=
 
@@ -160,12 +164,10 @@ reduction dialog before ImageTool creates a window.
   wheel to zoom. Scroll on an individual axis to zoom only that dimension.
 
 - Drag a cursor line to change the slicing position. You can also hold
-  {kbd}`Command` on macOS or {kbd}`Ctrl` on other platforms, and then drag on a plot.
-  The {menuselection}`View --> Cursor Control` submenu lists keyboard commands for
-  moving the active cursor.
+  {kbd}`Ctrl` and drag on a plot. See {ref}`imagetool-shortcuts` for other gestures.
 
 - Binning displays the average over the selected bin width. Shaded regions beside the
-  cursor lines show the averaged range. Binning does not change the stored data.
+  cursor lines show the averaged range.
 
 - {menuselection}`Edit --> Aggregate…` and {guilabel}`Coarsen` reduce the underlying
   data. Use these operations when the result must contain fewer data points.
@@ -177,27 +179,29 @@ For a procedure that synchronizes slices and bins across windows, see
 
 ## Cursor control and context menus
 
-- Hover over any toolbar icon to see a short description of its function.
-
-- Copy the numeric readouts at any time with {kbd}`Ctrl+Shift+C` (cursor values) or
-  {kbd}`Ctrl+Alt+C` (cursor indices). ImageTool copies native Python literals so you can
-  paste them directly into scripts.
-
-- Right-click the data value readout in the cursor panel to switch it between the data
-  value and any currently plotted associated coordinate value at the active cursor.
-
 - Multiple cursors can be added to the image using the {material-regular}`add` button in
   the cursor panel. They can each be dragged independently, and their bin widths can be
   set separately in the binning panel. To switch the active cursor, simply click on it
-  or select it from dropdown menu in the cursor panel.
+  or select it from the dropdown menu in the cursor panel.
+  The {menuselection}`View --> Cursor Control` submenu lists the movement commands.
 
-- To move all cursors simultaneously, hold {kbd}`Option` on macOS or {kbd}`Alt` on
-  other platforms while you drag a cursor line. On the image, use
-  {kbd}`Command+Option` on macOS or {kbd}`Ctrl+Alt` on other platforms.
+- Right-click an image or line plot to work with its current selection.
+  Hold {kbd}`Alt` while the menu is open. Commands marked {guilabel}`(Crop)`
+  then use only the visible range.
 
-- Right-click on an image plot or line plot to open a useful context menu. Common
-  options include copying the slicing code, locking the aspect ratio on image plots,
-  exporting the current selection, and opening tools.
+  - {guilabel}`Equal aspect ratio` sets the same scale for both image axes.
+  - {guilabel}`New Window` opens the selection with its filters and color
+    settings. In the Manager, the new window keeps the selection made
+    when it opened. Moving the original cursor leaves that selection
+    in place. {guilabel}`Refresh` reapplies it to updated data.
+  - {guilabel}`Save data as HDF5…` saves the slice or line profile at the
+    active cursor. Use {ref}`File → Save As… <how-to-gui-export-data-from-imagetool>`
+    for the full array.
+  - {guilabel}`Copy selection code` gives the {ref}`Python expression
+    <how-to-gui-copy-imagetool-code>` for the active cursor.
+  - {guilabel}`Add Polygon ROI` on an image starts a
+    {ref}`path <how-to-gui-extract-polygon-path>` or a
+    {ref}`mask <how-to-gui-mask-polygon>`.
 
   On image plots, the context menu can launch {ref}`goldtool <guide-goldtool>`,
   {ref}`restool <guide-restool>`, {ref}`dtool <guide-dtool>`, {ref}`dntool
@@ -206,24 +210,16 @@ For a procedure that synchronizes slices and bins across windows, see
   Image and line plot context menus can also send the current plot to
   {ref}`Figure Composer <figure-composer>`.
 
-  Tools opened from ImageTool remember the slice or selection that opened them. If that
-  ImageTool is updated with compatible data, the tool shows a {guilabel}`Stale` badge
-  instead of silently keeping old input. Click the badge inside the tool window to
-  update it from the latest compatible data, or enable automatic updates for future
-  changes. When ImageTool is open in the manager, ImageTool windows opened from those
-  tools can appear as child rows under the tool row; see
-  {ref}`imagetool-manager-nested-results` and {ref}`imagetool-manager-refresh`.
-
-  :::{hint}
-  Holding {kbd}`Alt` while opening the menu switches many actions to cropped mode, which crops the data to what is currently visible in the plot before performing the action. This is useful for conducting analysis on a specific region.
-  :::
+  Tools opened from ImageTool remember the slice or selection that opened them.
+  See {ref}`imagetool-manager-nested-results` and {ref}`imagetool-manager-refresh`
+  for updating a tool after its input changes.
 
 - Use {menuselection}`View --> Rotation Guidelines` to add guidelines for azimuthal offsets or
   symmetry operations.
 
-  The guideline center moves together with the cursor. The center and the angle of the
-  guidelines feed directly into the {guilabel}`Rotate` dialog and {guilabel}`ktool` for
-  fast alignment.
+  By default, the guideline center moves together with the cursor. Turn off
+  {guilabel}`Follow Active Cursor` to move it independently. The center and angle
+  set the initial values in the {guilabel}`Rotate` dialog and {guilabel}`ktool`.
 
 - Use {menuselection}`View --> Open ktool` and {menuselection}`View --> Open meshtool` for tools
   launched from the main menu rather than the plot context menu.
@@ -250,26 +246,39 @@ top-level row, or replace the current row.
 - {menuselection}`Edit --> Rotate` applies
   {func}`erlab.analysis.transform.rotate`. A visible rotation guideline supplies the
   initial angle and center.
-- {menuselection}`Edit --> Select Data…` builds selections with
-  {meth}`xarray.DataArray.qsel`, {meth}`xarray.DataArray.sel`, or
-  {meth}`xarray.DataArray.isel`.
+- {menuselection}`Edit --> Select Data…` applies {meth}`xarray.DataArray.isel`,
+  {meth}`xarray.DataArray.sel`, and {meth}`xarray.DataArray.qsel` in that order.
+  Use indices for `isel`, labels or coordinate ranges for `sel`, and `qsel` for
+  the nearest point or an average over a bin.
 - {menuselection}`Edit --> Aggregate…` reduces selected dimensions with mean, minimum,
-  maximum, or sum.
+  maximum, or sum. Numeric coordinates use the mean even when intensities are summed.
 - {menuselection}`Edit --> Interpolate…` interpolates with `linear` or `nearest`.
-  In {guilabel}`Custom Grid`, set the target coordinate values for a dimension.
+  In {guilabel}`Custom Grid`, {func}`erlab.analysis.interpolate.interp` keeps the
+  specified target coordinates on refresh. Points outside the input range have
+  missing values.
   In {guilabel}`From ImageTool`, select another ImageTool from the Manager tree.
   Leave all matching coordinates checked to use {meth}`xarray.DataArray.interp_like`,
   or check only the coordinates to match with {meth}`xarray.DataArray.interp`.
   The list shows the input and target point counts and the target coordinate range.
   A result in Manager keeps both input tools as dependencies. Refresh the result
   after an input changes. This mode is available for individual tools in Manager.
+- {menuselection}`Edit --> Interpolate Uniform Grid…` uses
+  {func}`erlab.analysis.interpolate.interp_uniform` to space a fixed number of
+  points between the current endpoints. Descending axes stay descending.
 - {menuselection}`Edit --> Sort By…` calls {meth}`xarray.DataArray.sortby` with one or
   more coordinate keys.
-- {menuselection}`Edit --> Leading Edge…` calls
-  {func}`erlab.analysis.interpolate.leading_edge` along a selected dimension.
+- {menuselection}`Edit --> Leading Edge…` searches from the peak for a
+  fraction of its height. {guilabel}`Positive` searches toward increasing
+  coordinates and {guilabel}`Negative` toward decreasing coordinates, even
+  on a descending axis. See {func}`erlab.analysis.interpolate.leading_edge`.
 - {menuselection}`Edit --> Coarsen` provides window, boundary, side, coordinate, and
-  reduction controls for {meth}`xarray.DataArray.coarsen`.
-- {menuselection}`Edit --> Thin` calls {meth}`xarray.DataArray.thin`.
+  reduction controls for {meth}`xarray.DataArray.coarsen`. The `exact` boundary
+  requires complete groups. `trim` drops a partial group and `pad` fills it with
+  missing values.
+- {menuselection}`Edit --> Thin` keeps samples at a fixed interval, starting with
+  the first. See {meth}`xarray.DataArray.thin`.
+- {menuselection}`Edit --> Squeeze…` removes dimensions of size one. Their coordinates
+  remain as scalars unless you select {guilabel}`Drop squeezed coordinates`.
 - {menuselection}`Edit --> Symmetrize --> Mirror…` applies reflection or
   antisymmetrization about a selected coordinate.
 - {menuselection}`Edit --> Symmetrize --> Rotational…` applies rotational
@@ -277,17 +286,42 @@ top-level row, or replace the current row.
   count.
 - {menuselection}`Edit --> Crop` selects data between cursors.
   {menuselection}`Edit --> Crop to View` selects the visible coordinate range.
+  On nonuniform axes the recorded bounds are indices.
 - {menuselection}`Edit --> Shift…` shifts data along one dimension with a scalar or a
   compatible ImageTool in the same Manager. A managed ImageTool source is recorded as
   a second input to the result. The operation uses
   {func}`erlab.analysis.transform.shift`.
-- {menuselection}`Edit --> Correct With Edge…` loads a saved fit with
-  {func}`xarray_lmfit.load_fit` and applies
-  {func}`erlab.analysis.gold.correct_with_edge`.
-- {menuselection}`View --> Normalize` applies a reversible display filter with area,
+- {menuselection}`Edit --> Convert to kspace…` converts emission angles to
+  momentum. Check the input coordinates, normal emission angles and work
+  function. If the output array exceeds available memory, reduce the momentum
+  range or increase the grid spacing.
+- {menuselection}`Edit --> Image Derivative…` applies a derivative, scaled
+  Laplace, curvature or minimum gradient. For a derivative or 1D curvature,
+  choose the dimension along which to differentiate.
+- {menuselection}`Edit --> Denoise…` processes each plane defined by `eV`
+  and the selected angle dimension. Choose the model and grid size.
+  Leave {guilabel}`Restore original grid` checked to keep the input coordinates.
+- {menuselection}`Edit --> Remove Mesh…` takes the center and two first-order
+  peaks of the unpadded Fourier image. Enter indices starting at zero, with
+  `alpha` first and `eV` second. Choose {guilabel}`Corrected Data` to keep
+  all dimensions or {guilabel}`Extracted Mesh` to inspect the mesh pattern.
+- {menuselection}`Edit --> Correct With Edge…` applies a saved fit with
+  {func}`erlab.analysis.gold.correct_with_edge`. For an ERLab polynomial
+  edge, the Manager records the coefficients. {guilabel}`Refresh` evaluates
+  the polynomial at the current angles. {guilabel}`Copy Full Code` includes
+  the coefficients. A serialized model can require code approval.
+- {menuselection}`Edit --> Divide by Coordinate…` divides the intensity
+  by a real, nonzero coordinate such as the beam current. See
+  {func}`erlab.analysis.transform.divide_by_coord`.
+- {menuselection}`View --> Normalize…` applies a reversible display filter with area,
   min-max, and baseline options.
-- {menuselection}`View --> Gaussian Filter` applies a reversible, coordinate-aware
+- {menuselection}`View --> Gaussian Filter…` applies a reversible, coordinate-aware
   Gaussian display filter.
+- {menuselection}`View --> Boxcar Filter…` specifies the filter width in samples.
+
+{guilabel}`Preview` changes only the open view. {guilabel}`Cancel` restores
+the accepted display. {guilabel}`OK` applies the filter to the original
+data in the window and replaces the previous filter.
 
 {menuselection}`Edit --> Undo` and {menuselection}`Edit --> Redo` move through editing
 history. {menuselection}`View --> Reset` removes the active display filter. Opening the
@@ -337,22 +371,15 @@ Most actions advertise their shortcut directly in the menu bar. The table below
 highlights common gestures. Replace {kbd}`Ctrl` with {kbd}`⌘` and {kbd}`Alt` with
 {kbd}`⌥` on macOS.
 
-:::{list-table}
-:header-rows: 1
-
-- - Shortcut
-  - Description
-- - {kbd}`LMB` Drag
-  - Pan
-- - {kbd}`RMB` Drag
-  - Zoom and scale
-- - {kbd}`Ctrl+LMB` Drag
-  - Move active cursor
-- - {kbd}`Ctrl+Alt+LMB` Drag
-  - Move all cursors simultaneously
-- - {kbd}`Alt` while dragging a cursor line
-  - Move all cursor lines along
-:::
-
-Rule of thumb: hold {kbd}`Alt` to apply actions to all cursors. Shortcuts for 'shifting'
-a cursor involves the {kbd}`Shift` key.
+| Shortcut | Action |
+| --- | --- |
+| Left drag | Pan |
+| Right drag or mouse wheel | Zoom |
+| Scroll on an axis | Zoom only that dimension |
+| {kbd}`Ctrl` and left drag | Move the active cursor |
+| {kbd}`Ctrl+Alt` and left drag | Move all cursors |
+| {kbd}`Alt` and drag a cursor line | Move all cursors along that axis |
+| {kbd}`Shift` and an arrow key | Move the active cursor by one sample |
+| {kbd}`Ctrl+Shift` and an arrow key | Move the active cursor by ten samples |
+| {kbd}`Ctrl+Shift+C` | Copy cursor coordinates as Python values |
+| {kbd}`Ctrl+Alt+C` | Copy cursor indices as Python integers |

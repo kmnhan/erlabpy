@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import ast
 import pathlib
-from collections import Counter, defaultdict
+import zlib
+from collections import defaultdict
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -10,29 +10,6 @@ if TYPE_CHECKING:
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 TESTS_ROOT = REPO_ROOT / "tests"
-
-
-def _test_function_names(file_target: str) -> tuple[str, ...]:
-    file_path = REPO_ROOT / file_target
-    tree = ast.parse(file_path.read_text())
-    return tuple(
-        node.name
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
-    )
-
-
-def _split_test_file_targets(
-    file_target: str, *, index: int, total: int
-) -> tuple[str, ...]:
-    if not 0 <= index < total:
-        raise ValueError("split index must be in range(total)")
-    nodeids = tuple(
-        f"{file_target}::{name}" for name in _test_function_names(file_target)
-    )
-    if not nodeids:
-        raise ValueError(f"No top-level test functions found in {file_target}")
-    return nodeids[index::total]
 
 
 COMPAT_TARGETS: tuple[str, ...] = (
@@ -102,7 +79,23 @@ PLATFORM_SPECIFIC_TARGETS: tuple[str, ...] = (
 )
 
 
+# Put the longest jobs first in the matrix. They can otherwise spend
+# several minutes waiting for a runner before the tests even start.
 COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
+    "cov-qt-tools": (
+        "tests/interactive/test_bzplot.py",
+        "tests/interactive/test_dask.py",
+        "tests/interactive/test_denoise.py",
+        "tests/interactive/test_derivative.py",
+        "tests/interactive/test_explorer.py",
+        "tests/interactive/test_fastbinning.py",
+        "tests/interactive/test_fermiedge.py",
+        "tests/interactive/test_fit1d.py",
+        "tests/interactive/test_fit2d.py",
+        "tests/interactive/test_kspace.py",
+        "tests/interactive/test_magic.py",
+        "tests/interactive/test_mesh.py",
+    ),
     "cov-core-a": (
         "tests/accessors",
         "tests/analysis/test_kspace.py",
@@ -125,6 +118,7 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/test_constants.py",
         "tests/test_lattice.py",
         "tests/test_extensions.py",
+        "tests/test_provenance_graph.py",
         "tests/test_rtd_sphinx.py",
     ),
     "cov-io": ("tests/io",),
@@ -143,6 +137,10 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
     "cov-qt-manager-figurecomposer": (
         "tests/interactive/imagetool/manager/figurecomposer",
     ),
+    "cov-qt-manager-operations": (
+        "tests/interactive/imagetool/manager/provenance/test_derivation_ui.py",
+        "tests/interactive/imagetool/manager/provenance/test_tool_ownership.py",
+    ),
     "cov-qt-manager-mainwindow": (
         "tests/interactive/imagetool/manager/test_mainwindow.py",
         "tests/interactive/imagetool/manager/test_modelview.py",
@@ -151,62 +149,69 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/imagetool/manager/test_wrapper.py",
         "tests/interactive/imagetool/manager/test_extensions.py",
     ),
-    "cov-qt-manager-workspace-a": (
-        "tests/interactive/imagetool/manager/workspace/test_arrays.py",
-        "tests/interactive/imagetool/manager/workspace/test_format.py",
-        "tests/interactive/imagetool/manager/workspace/test_pending_persistence.py",
-        "tests/interactive/imagetool/manager/workspace/test_saving.py",
-    ),
-    "cov-qt-manager-workspace-b": (
-        "tests/interactive/imagetool/manager/workspace/test_document.py",
-        "tests/interactive/imagetool/manager/workspace/test_file_copy.py",
-        "tests/interactive/imagetool/manager/workspace/test_figure_repair_cache.py",
-        "tests/interactive/imagetool/manager/workspace/test_loading.py",
-        "tests/interactive/imagetool/manager/workspace/test_platform_files.py",
-        "tests/interactive/imagetool/manager/workspace/test_pending.py",
-        "tests/interactive/imagetool/manager/workspace/test_pending_preview.py",
-        "tests/interactive/imagetool/manager/workspace/test_storage.py",
-        "tests/interactive/imagetool/manager/workspace/test_store.py",
-        "tests/interactive/imagetool/manager/workspace/test_trust.py",
-    ),
+    "cov-qt-manager-workspace": ("tests/interactive/imagetool/manager/workspace",),
     "cov-qt-manager-provenance-console": (
-        "tests/interactive/imagetool/manager/provenance",
+        "tests/interactive/imagetool/manager/provenance/test_clipboard.py",
+        "tests/interactive/imagetool/manager/provenance/test_dependencies.py",
+        "tests/interactive/imagetool/manager/provenance/test_editor_foundations.py",
+        "tests/interactive/imagetool/manager/provenance/test_file_relinking.py",
+        "tests/interactive/imagetool/manager/provenance/test_operation_editing.py",
+        "tests/interactive/imagetool/manager/provenance/test_restore_transforms.py",
+        "tests/interactive/imagetool/manager/provenance/test_watched_tools.py",
         "tests/interactive/imagetool/manager/test_console.py",
         "tests/interactive/imagetool/manager/test_app.py",
         "tests/interactive/imagetool/manager/test_dialogs.py",
         "tests/interactive/imagetool/manager/test_registry_server.py",
         "tests/interactive/imagetool/manager/test_warnings.py",
     ),
-    "cov-qt-tools": (
-        "tests/interactive/test_bzplot.py",
-        "tests/interactive/test_dask.py",
-        "tests/interactive/test_derivative.py",
-        "tests/interactive/test_denoise.py",
-        "tests/interactive/test_explorer.py",
-        "tests/interactive/test_fastbinning.py",
-        "tests/interactive/test_fermiedge.py",
-        "tests/interactive/test_fit1d.py",
-        "tests/interactive/test_fit2d.py",
-        "tests/interactive/test_kspace.py",
-        "tests/interactive/test_magic.py",
-        "tests/interactive/test_mesh.py",
-    ),
     "cov-qt-ux": (
         "tests/interactive/test_angle_calculator.py",
-        "tests/interactive/test_angle_calculator_widgets.py",
-        "tests/interactive/test_momentum_overlays.py",
         "tests/interactive/test_angle_calculator_calculation.py",
-        "tests/interactive/test_momentum_overlay_geometry.py",
-        "tests/interactive/test_platform_specific.py",
+        "tests/interactive/test_angle_calculator_widgets.py",
         "tests/interactive/test_code_trust.py",
         "tests/interactive/test_colors.py",
+        "tests/interactive/test_momentum_overlay_geometry.py",
+        "tests/interactive/test_momentum_overlays.py",
         "tests/interactive/test_options.py",
         "tests/interactive/test_options_parameters.py",
         "tests/interactive/test_options_tree.py",
+        "tests/interactive/test_platform_specific.py",
         "tests/interactive/test_ptable.py",
         "tests/interactive/test_utils.py",
     ),
 }
+
+# Split slow groups by collected case, including parameter values. Each job
+# still uses loadgroup to keep Qt modules and HDF5 caches on one worker.
+_PARTS = {
+    "cov-qt-tools": 4,
+    "cov-core-a": 5,
+    "cov-core-b": 3,
+    "cov-qt-imagetool": 2,
+    "cov-qt-manager-figurecomposer": 4,
+    "cov-qt-manager-operations": 14,
+    "cov-qt-manager-mainwindow": 4,
+    "cov-qt-manager-workspace": 9,
+    "cov-qt-manager-provenance-console": 6,
+    "cov-qt-ux": 2,
+}
+
+
+def coverage_matrix() -> list[dict[str, str | int]]:
+    jobs: list[dict[str, str | int]] = []
+    for group in COVERAGE_GROUPS:
+        total = _PARTS.get(group, 1)
+        jobs.extend(
+            {"group": group, "part": part, "total": total}
+            for part in range(1, total + 1)
+        )
+    return jobs
+
+
+def shard_for(nodeid: str, total: int) -> int:
+    # All runners must choose the same job, independent of collection order.
+    return 1 + zlib.crc32(nodeid.encode()) % total
+
 
 GUI_PREFIXES: tuple[str, ...] = ("tests/interactive/",)
 GUI_TARGETS: tuple[str, ...] = ()
@@ -255,14 +260,6 @@ def iter_all_test_files() -> list[str]:
 def expand_targets(targets: Sequence[str]) -> list[str]:
     expanded: list[str] = []
     for target in targets:
-        if "::" in target:
-            file_target, _ = target.split("::", maxsplit=1)
-            file_path = REPO_ROOT / file_target
-            if not file_path.is_file():
-                raise ValueError(f"Unknown test node target: {target}")
-            expanded.append(target)
-            continue
-
         path = REPO_ROOT / target
         if path.is_dir():
             expanded.extend(
@@ -278,10 +275,6 @@ def expand_targets(targets: Sequence[str]) -> list[str]:
     return expanded
 
 
-def expand_file_targets(targets: Sequence[str]) -> list[str]:
-    return [target for target in expand_targets(targets) if "::" not in target]
-
-
 def get_group_targets(group: str) -> tuple[str, ...]:
     if group == "compat":
         return COMPAT_TARGETS
@@ -293,85 +286,26 @@ def get_group_targets(group: str) -> tuple[str, ...]:
         raise KeyError(f"Unknown test group: {group}") from exc
 
 
-def get_group_file_targets(group: str) -> list[str]:
-    return expand_file_targets(get_group_targets(group))
-
-
-def coverage_membership() -> dict[str, list[str]]:
-    membership: dict[str, list[str]] = defaultdict(list)
-    for group_name, targets in COVERAGE_GROUPS.items():
-        for file_target in expand_file_targets(targets):
-            membership[file_target].append(group_name)
-    return dict(membership)
-
-
-def coverage_nodeid_membership() -> dict[str, dict[str, list[str]]]:
-    membership: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
-    for group_name, targets in COVERAGE_GROUPS.items():
-        for target in expand_targets(targets):
-            if "::" not in target:
-                continue
-            file_target, nodeid = target.split("::", maxsplit=1)
-            membership[file_target][nodeid].append(group_name)
-    return {file_target: dict(nodeids) for file_target, nodeids in membership.items()}
-
-
 def check_coverage_partition() -> list[str]:
     all_files = set(iter_all_test_files())
-    membership = coverage_membership()
-    nodeid_membership = coverage_nodeid_membership()
-    counts = Counter(
-        {file_target: len(groups) for file_target, groups in membership.items()}
-    )
+    membership: dict[str, list[str]] = defaultdict(list)
+    for group, targets in COVERAGE_GROUPS.items():
+        for path in expand_targets(targets):
+            membership[path].append(group)
 
-    missing = sorted(all_files - counts.keys() - nodeid_membership.keys())
-    duplicate_members = {
-        file_target: groups
-        for file_target, groups in sorted(membership.items())
-        if len(groups) > 1
-    }
-    split_and_file_members = sorted(counts.keys() & nodeid_membership.keys())
-    extras = sorted((counts.keys() | nodeid_membership.keys()) - all_files)
-
-    errors: list[str] = []
-    if missing:
-        errors.append("Missing from coverage partition:")
-        errors.extend(f"  - {file_target}" for file_target in missing)
-    if duplicate_members:
-        errors.append("Covered by multiple groups:")
-        errors.extend(
-            f"  - {file_target}: {', '.join(groups)}"
-            for file_target, groups in duplicate_members.items()
-        )
-    if split_and_file_members:
-        errors.append("Covered both as a full file and split nodeids:")
-        errors.extend(f"  - {file_target}" for file_target in split_and_file_members)
-    for file_target, nodeids in sorted(nodeid_membership.items()):
-        expected_nodeids = set(_test_function_names(file_target))
-        missing_nodeids = sorted(expected_nodeids - nodeids.keys())
-        extra_nodeids = sorted(nodeids.keys() - expected_nodeids)
-        duplicate_nodeids = {
-            nodeid: groups
-            for nodeid, groups in sorted(nodeids.items())
-            if len(groups) > 1
-        }
-        if missing_nodeids:
-            errors.append(
-                f"Missing split nodeids from coverage partition: {file_target}"
-            )
-            errors.extend(f"  - {nodeid}" for nodeid in missing_nodeids)
-        if duplicate_nodeids:
-            errors.append(f"Split nodeids covered by multiple groups: {file_target}")
-            errors.extend(
-                f"  - {nodeid}: {', '.join(groups)}"
-                for nodeid, groups in duplicate_nodeids.items()
-            )
-        if extra_nodeids:
-            errors.append(f"Unknown split nodeids in coverage partition: {file_target}")
-            errors.extend(f"  - {nodeid}" for nodeid in extra_nodeids)
-    if extras:
-        errors.append("Unknown files referenced by coverage groups:")
-        errors.extend(f"  - {file_target}" for file_target in extras)
+    errors = [
+        f"Invalid shard count for {group}"
+        for group, total in _PARTS.items()
+        if group not in COVERAGE_GROUPS or total < 1
+    ]
+    for path in sorted(all_files | membership.keys()):
+        groups = membership[path]
+        if path not in all_files:
+            errors.append(f"Unknown test file: {path}")
+        elif not groups:
+            errors.append(f"Missing from coverage partition: {path}")
+        elif len(groups) > 1:
+            errors.append(f"Duplicate coverage for {path}: {', '.join(groups)}")
     return errors
 
 

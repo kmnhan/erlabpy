@@ -10,14 +10,8 @@ import xarray as xr
 from qtpy import QtCore, QtGui
 
 import erlab
-from erlab.accessors.kspace import IncompleteDataError, MomentumAccessor
-from erlab.constants import AxesConfiguration
-from erlab.interactive import _persistence_constants
-from erlab.interactive._momentum_overlays._state import PocketState
-from erlab.interactive._options.schema import AppOptions
-from erlab.interactive.imagetool import _dialog_widgets, _kspace_conversion
-from erlab.interactive.imagetool import dialogs as imagetool_dialogs
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import _kspace_conversion, _kspace_memory
+from erlab._provenance._model import (
     ScriptInput,
     full_data,
     operation_group_range,
@@ -26,17 +20,24 @@ from erlab.interactive.imagetool._provenance._model import (
     stamp_operation_group,
     strip_operation_groups,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AssignAttrsOperation,
     AssignScalarCoordOperation,
-    AverageOperation,
     IselOperation,
     KspaceConfigurationOperation,
     KspaceConvertOperation,
     KspaceInnerPotentialOperation,
     KspaceSetNormalOperation,
     KspaceWorkFunctionOperation,
+    QSelAggregationOperation,
 )
+from erlab.accessors.kspace import IncompleteDataError, MomentumAccessor
+from erlab.constants import AxesConfiguration
+from erlab.interactive import _persistence_constants
+from erlab.interactive._momentum_overlays._state import PocketState
+from erlab.interactive._options.schema import AppOptions
+from erlab.interactive.imagetool import _dialog_widgets, _kspace_ui
+from erlab.interactive.imagetool import dialogs as imagetool_dialogs
 from erlab.interactive.imagetool.dialogs import KspaceConversionDialog
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
@@ -186,7 +187,7 @@ def test_ktool_jacobian_preview_output_history_and_persistence(
         win._preview_angle_data(), win.bounds, win.resolution
     )
     output_key = win._output_memory_estimate_key(win.bounds, win.resolution)
-    estimate = win._conversion_estimate(win._prepared_output_data())
+    estimate = win._output_conversion_estimate()
 
     win.jacobian_check.setChecked(True)
     qtbot.wait_until(lambda: win.undoable)
@@ -204,19 +205,26 @@ def test_ktool_jacobian_preview_output_history_and_persistence(
         angular, win.bounds, win.resolution
     )
     assert output_key != win._output_memory_estimate_key(win.bounds, win.resolution)
-    corrected_estimate = win._conversion_estimate(win._prepared_output_data())
+    corrected_estimate = win._output_conversion_estimate()
     assert corrected_estimate.final_bytes == estimate.final_bytes
     assert corrected_estimate.peak_bytes > estimate.peak_bytes
 
     converted = win._converted_output()
     namespace = _exec_generated_code(win.copy_code(), data=data.copy(deep=True))
     xr.testing.assert_identical(namespace["data_kconv"], converted)
-    launched = []
-    monkeypatch.setattr(
-        win, "_launch_output_imagetool", lambda data, **kwargs: launched.append(data)
-    )
+    evaluated = []
+    evaluate = KspaceConvertOperation.evaluate
+
+    def record_conversion(operation, operands):
+        evaluated.append(operation)
+        return evaluate(operation, operands)
+
+    monkeypatch.setattr(KspaceConvertOperation, "evaluate", record_conversion)
     win.show_converted()
-    xr.testing.assert_identical(launched[0], converted)
+    assert len(evaluated) == 1
+    assert evaluated[0].jacobian
+    xr.testing.assert_identical(win._itool.slicer_area.data, converted)
+    win._itool.close()
 
     saved = tmp_path / "jacobian.h5"
     win.to_file(saved)
@@ -318,9 +326,9 @@ def _memory_budget(
     *,
     total: int = 64 * _GIB,
     available: int = 48 * _GIB,
-) -> _kspace_conversion.KspaceMemoryBudget:
+) -> _kspace_memory.KspaceMemoryBudget:
     reserve = min(max(2 * _GIB, int(0.2 * total)), int(0.5 * available))
-    return _kspace_conversion.KspaceMemoryBudget(
+    return _kspace_memory.KspaceMemoryBudget(
         total_bytes=total,
         available_bytes=available,
         reserve_bytes=reserve,
@@ -333,15 +341,15 @@ def _conversion_estimate_stub(
     safe: bool = True,
     final_bytes: int = 8,
     peak_bytes: int = 8,
-) -> _kspace_conversion.KspaceConversionEstimate:
+) -> _kspace_memory.KspaceConversionEstimate:
     available_bytes = final_bytes if safe else max(0, final_bytes - 1)
-    budget = _kspace_conversion.KspaceMemoryBudget(
+    budget = _kspace_memory.KspaceMemoryBudget(
         total_bytes=max(available_bytes, final_bytes),
         available_bytes=available_bytes,
         reserve_bytes=1,
         safe_budget_bytes=max(0, available_bytes - 1),
     )
-    return _kspace_conversion.KspaceConversionEstimate(
+    return _kspace_memory.KspaceConversionEstimate(
         input_dims=(),
         output_dims=(),
         axis_sizes={},
@@ -752,6 +760,7 @@ def test_kspace_conversion_dialog_assigns_missing_scalar_angle_coordinates(
 
     expected = dialog.process_data(data.copy(deep=True))
     code = dialog.make_code()
+    assert code.count("import erlab.analysis as era") == 1
     namespace = _exec_generated_code(code, data=data.copy(deep=True))
 
     xr.testing.assert_allclose(namespace["data_kconv"], expected)
@@ -938,6 +947,22 @@ def test_kspace_conversion_provenance_edit_restores_before_coordinate_prompt(
     )
 
 
+def test_kspace_history_edit_keeps_unedited_parameters(qtbot, anglemap):
+    data = anglemap.qsel(eV=-0.1).copy(deep=True)
+    win = erlab.interactive.itool(data, manager=False, execute=False)
+    _add_hidden_tool(qtbot, win)
+    dialog = _add_kspace_conversion_dialog(qtbot, win.slicer_area)
+    normal = KspaceSetNormalOperation(alpha=1.23456789, beta=0.0, delta=0.0)
+    conversion = KspaceConvertOperation(resolution={"kx": 0.0123467}, method="nearest")
+    operations = stamp_operation_group(
+        (normal, conversion), kind=_kspace_conversion.KSPACE_CONVERSION_GROUP_KIND
+    )
+    dialog.restore_transform_operations(operations)
+    dialog.jacobian_check.setChecked(True)
+    edited = strip_operation_groups(dialog.source_operations())
+    assert edited == (normal, conversion.model_copy(update={"jacobian": True}))
+
+
 def test_ktool_assigns_missing_deflector_angle_coordinates(
     qtbot,
     anglemap,
@@ -1054,8 +1079,8 @@ def test_kspace_conversion_seed_helpers_cover_nonuniform_guidelines() -> None:
         ),
     )
 
-    normal_emission, delta = (
-        _kspace_conversion.initial_normal_emission_from_slicer_area(slicer_area)
+    normal_emission, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
+        slicer_area
     )
 
     assert normal_emission == pytest.approx((0.5, 30.0))
@@ -1104,8 +1129,8 @@ def test_kspace_conversion_seed_infers_delta_from_configuration_and_axis_order(
         ),
     )
 
-    normal_emission, delta = (
-        _kspace_conversion.initial_normal_emission_from_slicer_area(slicer_area)
+    normal_emission, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
+        slicer_area
     )
 
     assert normal_emission == pytest.approx((0.0, 0.0))
@@ -1132,14 +1157,14 @@ def test_kspace_conversion_seed_uses_base_sign_without_configuration() -> None:
         ),
     )
 
-    normal_emission, delta = (
-        _kspace_conversion.initial_normal_emission_from_slicer_area(slicer_area)
+    normal_emission, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
+        slicer_area
     )
 
     assert normal_emission == pytest.approx((0.0, 0.0))
     assert delta == pytest.approx(-12.0)
 
-    _, delta = _kspace_conversion.initial_normal_emission_from_slicer_area(
+    _, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
         slicer_area,
         configuration=AxesConfiguration.Type2,
     )
@@ -1173,8 +1198,8 @@ def test_kspace_conversion_seed_ignores_guidelines_outside_first_two_angle_axes(
         ),
     )
 
-    normal_emission, delta = (
-        _kspace_conversion.initial_normal_emission_from_slicer_area(slicer_area)
+    normal_emission, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
+        slicer_area
     )
 
     assert normal_emission == pytest.approx((0.0, 0.0))
@@ -1348,8 +1373,43 @@ def test_kspace_input_coordinate_configuration_selection(qtbot, anglemap) -> Non
     assert ok_button.isEnabled()
 
 
+def test_configuration_change_cannot_replace_a_scanned_angle_with_a_scalar(
+    qtbot, anglemap, monkeypatch
+):
+    scan = anglemap.isel(eV=0)
+    win = erlab.interactive.itool(scan, manager=False, execute=False)
+    _add_hidden_tool(qtbot, win)
+    dialog = _add_kspace_conversion_dialog(qtbot, win.slicer_area)
+    editor = ktool(scan, execute=False)
+    _add_hidden_tool(qtbot, editor)
+    warnings = []
+    monkeypatch.setattr(
+        imagetool_dialogs.QtWidgets.QMessageBox,
+        "warning",
+        lambda *args: warnings.append(args),
+    )
+    changes = []
+    monkeypatch.setattr(
+        editor, "_notify_output_settings_changed", lambda *args: changes.append(args)
+    )
+    original = editor._copy_operations()
+    for control in (editor, dialog):
+        combo = control.configuration_combo
+        # In configuration 2 the polar angle is xi, which must be scalar.
+        combo.setCurrentIndex(combo.findData(int(AxesConfiguration.Type2)))
+        assert control.current_configuration == AxesConfiguration.Type1
+    assert len(warnings) == 2
+    assert not changes
+    assert strip_operation_groups(editor._copy_operations()) == strip_operation_groups(
+        original
+    )
+    assert "beta" in editor.data.dims
+    assert "beta" in dialog._control_data.dims
+
+
 def test_ktool_configuration_change_prompts_for_new_coordinate(
     qtbot,
+    monkeypatch,
     anglemap,
     accept_dialog,
 ) -> None:
@@ -1358,6 +1418,11 @@ def test_ktool_configuration_change_prompts_for_new_coordinate(
     assert isinstance(win, KspaceTool)
     _add_hidden_tool(qtbot, win)
     original_values = win.input_coordinates
+    events = []
+    monkeypatch.setattr(
+        win, "_notify_output_settings_changed", lambda *args: events.append("edit")
+    )
+    win.sigProvenanceChanged.connect(lambda: events.append("provenance"))
     target_index = win.configuration_combo.findData(int(AxesConfiguration.Type1DA))
     assert target_index >= 0
 
@@ -1368,6 +1433,8 @@ def test_ktool_configuration_change_prompts_for_new_coordinate(
     )
     assert win.current_configuration == AxesConfiguration.Type1
     assert win.input_coordinates == original_values
+    assert "edit" not in events
+    events.clear()
 
     accept_dialog(
         lambda: win.configuration_combo.setCurrentIndex(target_index),
@@ -1375,6 +1442,8 @@ def test_ktool_configuration_change_prompts_for_new_coordinate(
     )
     assert win.current_configuration == AxesConfiguration.Type1DA
     assert win.input_coordinates["beta"] == pytest.approx(1.0)
+    assert events[0] == "edit", events
+    assert events.count("edit") == 1
 
 
 def test_kspace_dialog_configuration_change_cancel_restores_coordinates(
@@ -1448,7 +1517,7 @@ def test_kspace_conversion_estimate_matches_safe_output(
     kind: str,
 ) -> None:
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(),
     )
@@ -1465,7 +1534,7 @@ def test_kspace_conversion_estimate_matches_safe_output(
         data.kspace.inner_potential = 10.0
     data.kspace.work_function = 4.5
 
-    estimate = _kspace_conversion.estimate_kspace_conversion(data)
+    estimate = _kspace_memory.estimate_kspace_conversion(data)
     converted = data.kspace.convert()
 
     assert estimate.output_sizes == dict(converted.sizes)
@@ -1487,7 +1556,7 @@ def test_kspace_conversion_estimate_hv_maps(
     if len(photon_energies) > 1:
         bounds["kz"] = (2.7, 2.9)
     resolution = dict.fromkeys(bounds, 0.1)
-    estimate = _kspace_conversion.estimate_kspace_conversion(
+    estimate = _kspace_memory.estimate_kspace_conversion(
         data,
         bounds=bounds,
         resolution=resolution,
@@ -1505,12 +1574,12 @@ def test_kspace_conversion_memory_budget_uses_available_physical_memory(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(
-        _kspace_conversion.psutil,
+        _kspace_memory.psutil,
         "virtual_memory",
         lambda: SimpleNamespace(total=64 * _GIB, available=10 * _GIB),
     )
 
-    budget = _kspace_conversion.system_memory_budget()
+    budget = _kspace_memory.system_memory_budget()
 
     assert budget.reserve_bytes == 5 * _GIB
     assert budget.safe_budget_bytes == 5 * _GIB
@@ -1523,13 +1592,13 @@ def test_kspace_conversion_estimate_blocks_unsafe_final_array(
     data = _make_ktool_data(anglemap, AxesConfiguration.Type1, {"xi": 0.0})
     data.kspace.work_function = 4.5
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(total=4, available=2),
     )
 
-    with pytest.raises(_kspace_conversion.KspaceConversionMemoryError) as exc_info:
-        _kspace_conversion.validate_kspace_conversion_memory(
+    with pytest.raises(_kspace_memory.KspaceConversionMemoryError) as exc_info:
+        _kspace_memory.validate_kspace_conversion_memory(
             data,
             bounds={"kx": (-1.0, 1.0), "ky": (-1.0, 1.0)},
             resolution={"kx": 0.0001, "ky": 0.0001},
@@ -1545,12 +1614,12 @@ def test_kspace_conversion_estimate_validates_bounds_and_resolution(
     data = _make_ktool_data(anglemap, AxesConfiguration.Type1, {"xi": 0.0})
     data.kspace.work_function = 4.5
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(),
     )
 
-    assert _kspace_conversion.validate_kspace_conversion_memory(
+    assert _kspace_memory.validate_kspace_conversion_memory(
         data,
         bounds={"kx": (-1.0, 1.0), "ky": (-1.0, 1.0)},
         resolution={"kx": 1.0, "ky": 1.0},
@@ -1560,36 +1629,36 @@ def test_kspace_conversion_estimate_validates_bounds_and_resolution(
         final_bytes=8,
         peak_bytes=48,
     ).is_safe
-    estimate_text = _kspace_conversion.kspace_conversion_estimate_text(
+    estimate_text = _kspace_ui.kspace_conversion_estimate_text(
         _conversion_estimate_stub(final_bytes=8, peak_bytes=48)
     )
     assert estimate_text.startswith("Output: scalar\n")
     assert "Final array:" in estimate_text
     assert "Available memory:" not in estimate_text
-    unsafe_estimate_text = _kspace_conversion.kspace_conversion_estimate_text(
+    unsafe_estimate_text = _kspace_ui.kspace_conversion_estimate_text(
         _conversion_estimate_stub(safe=False, final_bytes=8, peak_bytes=48),
     )
     assert "Open in ImageTool unavailable." in unsafe_estimate_text
     assert "Final array:" in unsafe_estimate_text
     assert "Available memory:" not in unsafe_estimate_text
-    preview_estimate_text = _kspace_conversion.kspace_conversion_estimate_text(
+    preview_estimate_text = _kspace_ui.kspace_conversion_estimate_text(
         _conversion_estimate_stub(safe=False, final_bytes=8, peak_bytes=48),
         preview=True,
     )
     assert "Preview unavailable." in preview_estimate_text
     assert "Available memory:" not in preview_estimate_text
     with pytest.raises(ValueError, match="finite"):
-        _kspace_conversion.estimate_kspace_conversion(
+        _kspace_memory.estimate_kspace_conversion(
             data,
             bounds={"kx": (np.nan, 1.0)},
         )
     with pytest.raises(ValueError, match="increasing"):
-        _kspace_conversion.estimate_kspace_conversion(
+        _kspace_memory.estimate_kspace_conversion(
             data,
             bounds={"kx": (1.0, -1.0)},
         )
     with pytest.raises(ValueError, match="positive"):
-        _kspace_conversion.estimate_kspace_conversion(
+        _kspace_memory.estimate_kspace_conversion(
             data,
             resolution={"kx": 0.0},
         )
@@ -1619,7 +1688,7 @@ def test_kspace_conversion_estimate_uses_explicit_grid_directly(
         _unexpected_estimate_resolution,
     )
 
-    estimate = _kspace_conversion.estimate_kspace_conversion(
+    estimate = _kspace_memory.estimate_kspace_conversion(
         data,
         bounds={"kx": (-1.0, 1.0), "ky": (-2.0, 2.0)},
         resolution={"kx": 1.0, "ky": 2.0},
@@ -1657,12 +1726,10 @@ def test_kspace_conversion_console_group_stamping_focuses_rows() -> None:
         "normal_emission",
         "bounds_resolution",
     ]
+    assert _kspace_ui.incomplete_kspace_conversion_edit_reason(operations[0]) is None
     assert (
-        _kspace_conversion.incomplete_kspace_conversion_edit_reason(operations[0])
+        _kspace_conversion._focus_for_operation(QSelAggregationOperation(dims=("x",)))
         is None
-    )
-    assert (
-        _kspace_conversion._focus_for_operation(AverageOperation(dims=("x",))) is None
     )
     assert (
         _kspace_conversion.stamp_kspace_conversion_groups(
@@ -1859,12 +1926,12 @@ def test_ktool_unsafe_preview_clears_kspace_image(
         raise AssertionError("unsafe preview conversion should not run")
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _unsafe_estimate,
     )
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: estimate.memory,
     )
@@ -1899,15 +1966,15 @@ def test_ktool_preview_memory_estimate_uses_preview_data_synchronously(
     win.resolution_supergroup.setChecked(True)
 
     preview_data = win._preview_angle_data()
-    output_data = win._prepared_output_data()
+    output_data, _ = win._prepare_output_conversion()
     large_budget = _memory_budget()
-    preview_estimate = _kspace_conversion.estimate_kspace_conversion(
+    preview_estimate = _kspace_memory.estimate_kspace_conversion(
         preview_data,
         bounds=win.bounds,
         resolution=win.resolution,
         memory=large_budget,
     )
-    output_estimate = _kspace_conversion.estimate_kspace_conversion(
+    output_estimate = _kspace_memory.estimate_kspace_conversion(
         output_data,
         bounds=win.bounds,
         resolution=win.resolution,
@@ -1916,19 +1983,19 @@ def test_ktool_preview_memory_estimate_uses_preview_data_synchronously(
     assert output_estimate.total_points > preview_estimate.total_points
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: large_budget,
     )
     estimated_dims: list[tuple[str, ...]] = []
-    original_estimate = _kspace_conversion.estimate_kspace_conversion
+    original_estimate = _kspace_memory.estimate_kspace_conversion
 
     def _record_estimate(data, **kwargs):
         estimated_dims.append(tuple(data.dims))
         return original_estimate(data, **kwargs)
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _record_estimate,
     )
@@ -1966,7 +2033,7 @@ def test_ktool_preview_memory_estimate_runs_before_preview_conversion(
         return original_convert(self, *args, **kwargs)
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _estimate,
     )
@@ -2003,12 +2070,12 @@ def test_ktool_preview_memory_estimate_cached_for_identical_state(
         return _memory_budget()
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _estimate,
     )
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         _budget,
     )
@@ -2049,7 +2116,7 @@ def test_ktool_full_output_unsafe_does_not_block_safe_preview(
         return _conversion_estimate_stub(safe=True, peak_bytes=16)
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _estimate,
     )
@@ -2087,13 +2154,13 @@ def test_ktool_memory_label_uses_full_output_estimate(
     preview_data = win._preview_angle_data()
     output_data = win._assign_params(win.data.copy(deep=False))
     large_budget = _memory_budget()
-    preview_estimate = _kspace_conversion.estimate_kspace_conversion(
+    preview_estimate = _kspace_memory.estimate_kspace_conversion(
         preview_data,
         bounds=win.bounds,
         resolution=win.resolution,
         memory=large_budget,
     )
-    output_estimate = _kspace_conversion.estimate_kspace_conversion(
+    output_estimate = _kspace_memory.estimate_kspace_conversion(
         output_data,
         bounds=win.bounds,
         resolution=win.resolution,
@@ -2102,7 +2169,7 @@ def test_ktool_memory_label_uses_full_output_estimate(
     assert output_estimate.final_bytes > preview_estimate.final_bytes
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: large_budget,
     )
@@ -2160,7 +2227,7 @@ def test_ktool_preview_memory_estimate_recomputed_for_slice_change(
         return _conversion_estimate_stub(safe=True)
 
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "estimate_kspace_conversion",
         _estimate,
     )
@@ -2212,7 +2279,7 @@ def test_ktool_unsafe_output_shows_blocking_error(
         staticmethod(lambda *args, **kwargs: messages.append((args, kwargs)) or 0),
     )
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(total=4, available=2),
     )
@@ -2231,20 +2298,27 @@ def test_ktool_unsafe_output_shows_blocking_error(
     assert getattr(win, "_itool", None) is None
 
 
-@pytest.mark.parametrize(
-    ("has_hv", "preview_data", "expected"),
-    [
-        (False, xr.DataArray(np.zeros((2, 3)), dims=("ky", "kx")), True),
-        (False, xr.DataArray(np.zeros((2, 3)), dims=("eV", "kx")), False),
-        (True, xr.DataArray(np.zeros((2, 3)), dims=("kz", "kx")), True),
-        (True, xr.DataArray(np.zeros((2, 3)), dims=("ky", "kx")), False),
-        (False, xr.DataArray(np.zeros((2, 3, 4)), dims=("eV", "ky", "kx")), False),
-    ],
-)
-def test_ktool_preview_supports_bz(has_hv, preview_data, expected) -> None:
-    stub = SimpleNamespace(data=SimpleNamespace(kspace=SimpleNamespace(_has_hv=has_hv)))
-
-    assert KspaceTool._preview_supports_bz(stub, preview_data) is expected
+@pytest.mark.parametrize("photon_energy_scan", [False, True])
+def test_ktool_preview_supports_bz(qtbot, anglemap, photon_energy_scan) -> None:
+    data = (
+        generate_hvdep_cuts((8, 10, 7), hvrange=(20.0, 30.0), noise=False)
+        if photon_energy_scan
+        else anglemap.isel(eV=0)
+    )
+    tool = _add_hidden_tool(qtbot, ktool(data, execute=False))
+    plane = np.zeros((2, 3))
+    assert (
+        tool._preview_supports_bz(xr.DataArray(plane, dims=("ky", "kx")))
+        is not photon_energy_scan
+    )
+    assert (
+        tool._preview_supports_bz(xr.DataArray(plane, dims=("kz", "kx")))
+        is photon_energy_scan
+    )
+    assert not tool._preview_supports_bz(xr.DataArray(plane, dims=("eV", "kx")))
+    assert not tool._preview_supports_bz(
+        xr.DataArray(np.zeros((2, 3, 4)), dims=("eV", "ky", "kx"))
+    )
 
 
 @pytest.mark.parametrize(
@@ -2496,7 +2570,7 @@ def test_kspace_conversion_dialog_unsafe_accept_shows_error(
         staticmethod(lambda *args, **kwargs: messages.append((args, kwargs)) or 0),
     )
     monkeypatch.setattr(
-        _kspace_conversion,
+        _kspace_memory,
         "system_memory_budget",
         lambda: _memory_budget(total=4, available=2),
     )
@@ -2504,7 +2578,7 @@ def test_kspace_conversion_dialog_unsafe_accept_shows_error(
     for spin in dialog._resolution_spins.values():
         spin.setValue(0.0001)
 
-    with pytest.raises(_kspace_conversion.KspaceConversionMemoryError) as exc_info:
+    with pytest.raises(_kspace_memory.KspaceConversionMemoryError) as exc_info:
         dialog.preflight_data(data)
 
     assert dialog._handle_process_error(exc_info.value)
@@ -3080,6 +3154,52 @@ def test_ktool_output_provenance_uses_converted_output_name(qtbot) -> None:
     assert "beta_scale" not in code
 
 
+def test_ktool_conversion_changes_exclude_preview_settings(
+    qtbot, anglemap, monkeypatch
+):
+    win = ktool(anglemap, execute=False)
+    _add_hidden_tool(qtbot, win)
+    steps = win._copy_operations()
+    changes = []
+    monkeypatch.setattr(
+        win,
+        "_notify_output_settings_changed",
+        lambda _, edit: changes.append(edit.apply(steps)[-1].jacobian),
+    )
+    monkeypatch.setattr(
+        KspaceConvertOperation, "evaluate", lambda *_: pytest.fail("Full conversion")
+    )
+    win.width_spin.setValue(3)
+    win.preview_symmetry_group.setChecked(True)
+    win.overlays.add_pocket()
+    win.update()
+    assert changes == []
+
+    win.jacobian_check.setChecked(True)
+    win.jacobian_check.setChecked(False)
+    assert changes == [True, False]
+
+
+def test_ktool_restores_source_scale_when_conversion_resets_it(qtbot, anglemap):
+    data = _make_da_ktool_data(anglemap)
+    data.kspace.alpha_scale = 1.25
+    source = data.copy(deep=True)
+    win = ktool(data, data_name="scan", execute=False)
+    _add_hidden_tool(qtbot, win)
+    win._angle_scale_spins["alpha"].setValue(1.0)
+    data.values[...] += 1.0
+    xr.testing.assert_identical(win._calculation_inputs()["data"], source)
+
+    restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
+    _add_hidden_tool(qtbot, restored)
+    assert restored._calculation_inputs()["data"].kspace.alpha_scale == 1.25
+    assert restored.tool_data.kspace.alpha_scale == 1.0
+    code = restored.copy_code()
+    assert "alpha_scale=1.0" in code
+    namespace = _exec_generated_code(code, scan=source)
+    xr.testing.assert_identical(namespace["scan_kconv"], restored._converted_output())
+
+
 def test_ktool_angle_scales_are_set_normal_provenance_kwargs(qtbot, anglemap) -> None:
     data = _make_da_ktool_data(anglemap)
     win = ktool(data, data_name="scan", execute=False)
@@ -3531,13 +3651,13 @@ def test_ktool_standalone_and_update_inputs_calculate_defaults_eager(
     original_bounds = KspaceTool.calculate_bounds
     original_resolution = KspaceTool.calculate_resolution
 
-    def record_calculate_bounds(self: KspaceTool) -> None:
+    def record_calculate_bounds(self: KspaceTool, **kwargs) -> None:
         calls.append(("bounds", self))
-        original_bounds(self)
+        original_bounds(self, **kwargs)
 
-    def record_calculate_resolution(self: KspaceTool) -> None:
+    def record_calculate_resolution(self: KspaceTool, **kwargs) -> None:
         calls.append(("resolution", self))
-        original_resolution(self)
+        original_resolution(self, **kwargs)
 
     monkeypatch.setattr(KspaceTool, "calculate_bounds", record_calculate_bounds)
     monkeypatch.setattr(KspaceTool, "calculate_resolution", record_calculate_resolution)

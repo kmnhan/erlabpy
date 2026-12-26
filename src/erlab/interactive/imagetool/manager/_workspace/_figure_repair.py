@@ -18,6 +18,7 @@ import erlab
 import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
+import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab.interactive import _persistence_constants
@@ -27,7 +28,7 @@ if typing.TYPE_CHECKING:
     import os
     from collections.abc import Callable, Hashable, Mapping
 
-    from erlab.interactive.imagetool._provenance._model import ScriptInputDataRole
+    from erlab._provenance._model import ScriptInputDataRole
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +193,7 @@ class _WorkspaceFigureSource:
     data: xr.DataArray | None = None
     dataset: xr.Dataset | None = None
     pending: tuple[pathlib.Path, str] | None = None
+    is_checkpoint: bool = False
     attrs: Mapping[Any, Any] | None = None
     name: str | None = None
     source_input_ndim: int | None = None
@@ -228,6 +230,10 @@ class _WorkspaceFigureRepair:
                     *source.pending, chunks={}
                 )
                 opened[source.pending] = dataset
+        if source.is_checkpoint:
+            return workspace_revisions.revision_checkpoint_data(
+                workspace_format._restore_workspace_dataset_attrs(dataset)
+            )
         from erlab.interactive.imagetool.manager._workspace._pending import (
             _PendingWorkspacePayloads,
         )
@@ -330,7 +336,6 @@ class _WorkspaceFigureRepair:
                     stored = None
                 references[variable_name] = {
                     "kind": "manager_node",
-                    "source": source.name,
                     "node_uid": source.node_uid,
                     "node_snapshot_token": source_node.snapshot_token,
                     "data_role": source.data_role,
@@ -396,8 +401,8 @@ class _WorkspaceFigureRepair:
                 workspace_id = workspace_store.WorkspaceStore._workspace_id_from_file(
                     h5_file
                 )
-                schema_version = int(
-                    h5_file.attrs.get("imagetool_workspace_schema_version", 0)
+                schema_version = workspace_format._workspace_schema_version_from_attrs(
+                    h5_file.attrs
                 )
                 immutable = (
                     workspace_format._workspace_schema_uses_immutable_generations(

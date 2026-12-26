@@ -18,7 +18,6 @@ from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive._options.core
-import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._loading as workspace_loading
@@ -30,6 +29,8 @@ import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.imagetool.manager._workspace._trust as workspace_trust
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
+from erlab._code_trust import CodeTrustReason
+from erlab._provenance._trust import provenance_spec_normalizer
 from erlab.interactive import _persistence_constants, _shortcut_sequences
 from erlab.interactive._code_trust import (
     approve_document_trust,
@@ -52,14 +53,8 @@ from erlab.interactive._code_trust import (
     trusted_location_document_trust,
     untrusted_document_trust,
 )
-from erlab.interactive._code_trust._application import (
-    load_document_trust,
-    load_imported_document_trust,
-    save_document_trust,
-)
-from erlab.interactive._code_trust._core import CodeTrustReason
+from erlab.interactive._code_trust._application import save_document_trust
 from erlab.interactive._code_trust._ui import confirm_code_trust
-from erlab.interactive.imagetool._provenance._trust import provenance_spec_normalizer
 from erlab.interactive.imagetool.manager import _desktop
 from erlab.interactive.imagetool.manager._revisions import (
     _remap_provenance_revision_ids,
@@ -71,12 +66,14 @@ from erlab.interactive.imagetool.manager._widgets import (
     _manager_settings,
     _show_workspace_file_lock_error,
     _show_workspace_hdf5_consistency_error,
+    _strip_workspace_modified_placeholder,
     _window_title_with_modified_placeholder,
     _WorkspaceDocumentAccess,
     _WorkspaceDocumentLock,
     _WorkspacePropertiesDialog,
     _WorkspacePropertiesState,
 )
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
@@ -84,14 +81,14 @@ if typing.TYPE_CHECKING:
     import h5py
     import xarray as xr
 
-    from erlab.interactive._code_trust._api import _DocumentTrust
-    from erlab.interactive._code_trust._core import (
+    from erlab._code_trust import (
         CodeTrustEntry,
         CodeTrustEntrySource,
         CodeTrustManifest,
     )
+    from erlab._provenance._model import ToolProvenanceSpec
+    from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool._mainwindow import ImageTool
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._workspace._state import (
         _WorkspaceStateSnapshot,
@@ -150,6 +147,7 @@ class _WorkspaceController:
             workspace_saving._WorkspaceSaveResultReceiver | None
         ) = None
         self._background_save_requested = False
+        self._deferred_saves: list[Callable[[], object]] | None = None
         self._workspace_store: workspace_store.WorkspaceStore | None = None
         self._workspace_sources: weakref.WeakValueDictionary[
             pathlib.Path, _WorkspaceDocumentLock
@@ -162,6 +160,7 @@ class _WorkspaceController:
         self._workspace_save_after_gc: Callable[[], None] | None = None
         self._code_trust_manifest_binding_depth = 0
         self._code_trust_manifest_binding_pending = False
+        self._provenance_inspections: workspace_trust.ProvenanceInspections = {}
         self._local_provenance_changes: (
             list[
                 tuple[
@@ -184,9 +183,13 @@ class _WorkspaceController:
     ) -> _DocumentTrust:
         if workspace_trust.workspace_path_is_trusted(path):
             return trusted_location_document_trust()
+        loaded_locations: dict[str, str] = {}
         try:
             imported_manifest = workspace_trust.workspace_code_trust_manifest(
-                manifest, selected_paths=selected_paths
+                manifest,
+                selected_paths=selected_paths,
+                inspections=self._provenance_inspections,
+                loaded_locations=loaded_locations,
             )
         except (TypeError, ValueError):
             logger.warning(
@@ -194,14 +197,16 @@ class _WorkspaceController:
                 exc_info=True,
             )
             return untrusted_document_trust()
-        if selected_paths is None:
-            return load_document_trust(imported_manifest)
-        try:
-            code_manifest = workspace_trust.workspace_code_trust_manifest(manifest)
-        except (TypeError, ValueError):
+        complete = None
+        if selected_paths is not None:
             # An unavailable unselected tool must not prevent a safe selected import.
-            return load_document_trust(imported_manifest)
-        return load_imported_document_trust(code_manifest, imported_manifest)
+            with contextlib.suppress(TypeError, ValueError):
+                complete = workspace_trust.workspace_code_trust_manifest(
+                    manifest, inspections=self._provenance_inspections
+                )
+        return workspace_trust.load_workspace_code_trust(
+            imported_manifest, complete, loaded_locations
+        )
 
     def _legacy_workspace_code_trust(
         self, path: str | os.PathLike[str]
@@ -228,7 +233,9 @@ class _WorkspaceController:
             # Imported node paths can be rebased after this merge. Do not let a
             # signed pre-rebase location authorize an equal existing location.
             incoming = untrusted_document_trust(incoming.manifest)
-        self._merge_workspace_code_trust(incoming, replace=replace)
+        self._set_workspace_code_trust(
+            incoming if replace else self._imported_code_trust(incoming)
+        )
         self._code_trust_manifest_binding_depth += 1
         try:
             loaded = load()
@@ -261,40 +268,49 @@ class _WorkspaceController:
         if previous == trust:
             return
         state.code_trust = trust
+        if self._manager._workspace_ui_refresh_defer_depth:
+            self._manager._deferred_workspace_trust_refresh = True
+            return
         self._refresh_code_trust_ui()
         self._notify_code_trust_changed()
 
-    def _merge_workspace_code_trust(
-        self, incoming: _DocumentTrust, *, replace: bool = False
-    ) -> None:
-        self._set_workspace_code_trust(
-            merge_document_trust(
-                self._manager._workspace_state.code_trust,
-                incoming,
-                replace=replace,
+    def _imported_code_trust(self, incoming: _DocumentTrust) -> _DocumentTrust:
+        """Preserve the current owners before importing code that needs review."""
+        current = self._manager._workspace_state.code_trust
+        if document_trust_needs_review(incoming) and current.reason in {
+            CodeTrustReason.LOCAL_LINEAGE,
+            CodeTrustReason.TRUSTED_LOCATION,
+        }:
+            # Local edits do not maintain an inventory. Capture it once, before
+            # any incoming code can appear in the workspace as a local edit.
+            current = bind_document_trust_manifest(
+                current,
+                workspace_trust.current_workspace_code_trust_manifest(self._manager),
             )
-        )
+        return merge_document_trust(current, incoming, replace=False)
 
     def adopt_external_code(self, entries: CodeTrustEntrySource) -> None:
         """Merge executable content imported from outside the manager document."""
         resolved_entries = tuple(entries() if callable(entries) else entries)
         if not resolved_entries:
             return
-        self._merge_workspace_code_trust(
-            external_document_trust(
-                create_manifest(
-                    workspace_trust.WORKSPACE_CODE_TRUST_DOMAIN,
-                    workspace_trust.WORKSPACE_CODE_TRUST_POLICY_VERSION,
-                    resolved_entries,
-                )
+        incoming = external_document_trust(
+            create_manifest(
+                workspace_trust.WORKSPACE_CODE_TRUST_DOMAIN,
+                workspace_trust.WORKSPACE_CODE_TRUST_POLICY_VERSION,
+                resolved_entries,
             )
         )
+        self._set_workspace_code_trust(self._imported_code_trust(incoming))
 
     def _notify_code_trust_changed(self) -> None:
         for node in self._manager._tool_graph.nodes.values():
-            if node.tool_window is not None:
+            tool = node.tool_window
+            # A row can be reserved before its tool reads the workspace policy.
+            # Attaching the host delivers the first effective change.
+            if tool is not None and tool._code_trust_state_getter is not None:
                 try:
-                    node.tool_window._code_trust_changed()
+                    tool._code_trust_changed()
                 except Exception:
                     logger.exception(
                         "Could not update %s after the workspace trust changed",
@@ -310,7 +326,9 @@ class _WorkspaceController:
     ) -> None:
         state = self._manager._workspace_state
         try:
-            code_manifest = workspace_trust.workspace_code_trust_manifest(manifest)
+            code_manifest = workspace_trust.workspace_code_trust_manifest(
+                manifest, inspections=self._provenance_inspections
+            )
         except (TypeError, ValueError):
             logger.warning(
                 "Saved workspace Python content could not be inspected",
@@ -376,13 +394,49 @@ class _WorkspaceController:
         self._prepare_workspace_provenance()
 
     def _prepare_workspace_provenance(self) -> None:
+        # Convert older fit payloads when they enter the document or receive
+        # approval. Saving a window state must not start a provenance edit.
         self._normalize_approved_workspace_provenance()
         self._discard_unreachable_provenance_revisions()
 
-    def _discard_unreachable_provenance_revisions(self) -> None:
+    def _discard_unreachable_provenance_revisions(
+        self, extra_roots: frozenset[str] = frozenset()
+    ) -> None:
         self._manager._provenance_revisions.discard_unreachable(
             workspace_revisions.retained_revision_ids(self._manager)
+            | self._manager._operations.graph.revision_ids
+            | extra_roots
         )
+
+    @contextlib.contextmanager
+    def remap_provenance_owners(
+        self, transform: Callable[[ToolProvenanceSpec], ToolProvenanceSpec]
+    ) -> Iterator[bool]:
+        """Replace shared recipes once and update their owners as one transaction."""
+        revisions = self._manager._provenance_revisions
+        roots = workspace_revisions.retained_revision_ids(
+            self._manager, include_retained_roots=False
+        )
+        with revisions.normalize_provenance_revisions(transform, roots=roots) as ids:
+
+            def remap(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+                return _remap_provenance_revision_ids(transform(spec), ids)
+
+            applied = []
+            try:
+                for node in tuple(self._manager._tool_graph.nodes.values()):
+                    snapshot, changed = node.remap_provenance_owners(
+                        remap, revision_ids=ids
+                    )
+                    if changed:
+                        applied.append((node, snapshot))
+                yield bool(applied)
+                for node, _snapshot in applied:
+                    node.commit_provenance_owner_remap()
+            except Exception:
+                for node, snapshot in reversed(applied):
+                    node.restore_provenance_owners(snapshot)
+                raise
 
     def _normalize_approved_workspace_provenance(self) -> None:
         """Adopt data-only fit payloads across all approved provenance owners."""
@@ -401,8 +455,6 @@ class _WorkspaceController:
         if capability is None:
             return
         normalize = provenance_spec_normalizer(authorization=capability)
-        revisions = self._manager._provenance_revisions
-        applied: list[tuple[typing.Any, typing.Any]] = []
         try:
             with (
                 contextlib.ExitStack() as staged,
@@ -410,29 +462,8 @@ class _WorkspaceController:
                     execution_entries=manifest.entries, adopt_derived_entries=True
                 ),
             ):
-                revision_ids = staged.enter_context(
-                    revisions.normalize_provenance_revisions(
-                        normalize,
-                        roots=workspace_revisions.retained_revision_ids(
-                            self._manager, include_retained_roots=False
-                        ),
-                    )
-                )
-
-                def remap(spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
-                    return _remap_provenance_revision_ids(normalize(spec), revision_ids)
-
-                for node in tuple(self._manager._tool_graph.nodes.values()):
-                    snapshot, changed = node.remap_provenance_owners(
-                        remap, revision_ids=revision_ids
-                    )
-                    if changed:
-                        applied.append((node, snapshot))
-                for node, _snapshot in applied:
-                    node.commit_provenance_owner_remap()
+                staged.enter_context(self.remap_provenance_owners(normalize))
         except Exception:
-            for node, snapshot in reversed(applied):
-                node.restore_provenance_owners(snapshot)
             self._set_workspace_code_trust(previous)
             raise
 
@@ -442,6 +473,7 @@ class _WorkspaceController:
         *,
         focus_on_block: bool = False,
         allow_partial: bool = False,
+        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
     ) -> object | None:
         """Issue a capability for one exact workspace execution inventory.
 
@@ -449,6 +481,22 @@ class _WorkspaceController:
         its execution boundary. All other callers require the complete inventory.
         """
         resolved_entries = tuple(entries() if callable(entries) else entries)
+        trust = self._manager._workspace_state.code_trust
+        # These locations identify a specific calculation. A signature on
+        # another fit must not authorize an edit, even with identical code.
+        if trust.reason == CodeTrustReason.SIGNATURE and any(
+            entry.location.startswith(("operation-graph/", "revisions/", "nodes/"))
+            and entry.document_identity() not in trust.document_identities
+            and entry not in reviewed_entries
+            for entry in resolved_entries
+        ):
+            # Reject the proposal without revoking approval of the current data.
+            return None
+        if reviewed_entries:
+            _, capability = issue_local_edit_capability(
+                trust, resolved_entries, edited_entries=reviewed_entries
+            )
+            return capability
         if self._local_edit_capability is not None and (
             execution_capability_allows(
                 self._local_edit_capability,
@@ -471,10 +519,7 @@ class _WorkspaceController:
             if allow_partial
             else issue_complete_execution_capability
         )
-        trust, capability = issuer(
-            self._manager._workspace_state.code_trust,
-            resolved_entries,
-        )
+        trust, capability = issuer(trust, resolved_entries)
         self._set_workspace_code_trust(trust)
         if capability is None and focus_on_block:
             self._manager.code_trust_banner.setFocus()
@@ -526,8 +571,9 @@ class _WorkspaceController:
         | None = None,
         execution_entries: CodeTrustEntrySource = (),
         adopt_derived_entries: bool = False,
-    ) -> Iterator[None]:
-        """Publish owned provenance once, after the complete local action succeeds."""
+        publish_trust: Callable[[_DocumentTrust], None] | None = None,
+    ) -> Iterator[bool]:
+        """Yield whether this action must review the proposed graph before commit."""
         change = (
             edited_entries,
             execution_entries,
@@ -537,7 +583,7 @@ class _WorkspaceController:
         if self._local_provenance_changes is not None:
             start = len(self._local_provenance_changes)
             try:
-                yield
+                yield True
             except Exception:
                 del self._local_provenance_changes[start:]
                 raise
@@ -548,7 +594,7 @@ class _WorkspaceController:
             self._code_trust_manifest_binding_depth
             or self._manager._workspace_state.closing_document
         ):
-            yield
+            yield False
             return
         state = self._manager._workspace_state
         previous = state.code_trust
@@ -556,25 +602,29 @@ class _WorkspaceController:
             CodeTrustReason.LOCAL_LINEAGE,
             CodeTrustReason.TRUSTED_LOCATION,
         }:
-            yield
+            yield False
             return
+        if publish_trust is None:
+            publish_trust = self._set_workspace_code_trust
         previous_manifest = workspace_trust.current_workspace_code_trust_manifest(
             self._manager
         )
         previous_revision_ids = self._manager._provenance_revisions.revision_ids
-        node_paths = {
-            uid: self.saving._workspace_node_path(uid)
-            for uid in self._manager._tool_graph.nodes
+        previous_programs = {
+            uid: program
+            for uid in self._manager._operations.graph.entry_ids
+            if (program := workspace_trust.displayed_program(self._manager, uid))
+            is not None
         }
         revision_caches = {
-            uid: (node._current_revision_id, node._revision_ids_by_role.copy())
+            uid: node.snapshot_revision_bindings()
             for uid, node in self._manager._tool_graph.nodes.items()
         }
         previous_pending = self._code_trust_manifest_binding_pending
         self._local_provenance_changes = []
         self._code_trust_manifest_binding_depth += 1
         try:
-            yield
+            yield True
             self._local_provenance_changes.append(change)
             if state.code_trust == previous:
                 authored: list[CodeTrustEntry] = []
@@ -589,61 +639,61 @@ class _WorkspaceController:
                     ).items():
                         sources.setdefault(uid, set()).update(inputs)
                     adopt_derived |= derived
-                self._commit_provenance_change(
+                committed = self._commit_provenance_change(
                     previous,
                     previous_manifest,
                     previous_revision_ids,
-                    node_paths,
+                    previous_programs,
                     authored,
                     executed,
                     sources,
                     adopt_derived_entries=adopt_derived,
                 )
+                publish_trust(committed)
+            elif document_trust_needs_review(state.code_trust):
+                manifest = workspace_trust.current_workspace_code_trust_manifest(
+                    self._manager
+                )
+                publish_trust(bind_document_trust_manifest(state.code_trust, manifest))
         except Exception:
             # A failed action must not retain checkpoint copies that were never
             # published. Their immutable records can be collected when unreachable.
-            for uid, (current, roles) in revision_caches.items():
+            for uid, bindings in revision_caches.items():
                 node = self._manager._tool_graph.nodes.get(uid)
                 if node is not None:
-                    node._current_revision_id = current
-                    node._revision_ids_by_role = roles
+                    node.restore_revision_bindings(bindings)
             raise
         finally:
             self._local_provenance_changes = None
             self._code_trust_manifest_binding_depth -= 1
             self._code_trust_manifest_binding_pending = previous_pending
-        self._bind_current_workspace_manifest_if_review_needed()
 
     def _commit_provenance_change(
         self,
         previous: _DocumentTrust,
         previous_manifest: CodeTrustManifest,
         previous_revision_ids: frozenset[str],
-        node_paths: Mapping[str, str],
+        previous_programs: Mapping[str, str],
         edited_entries: Collection[CodeTrustEntry],
         execution_entries: Iterable[CodeTrustEntry],
         source_owners: Mapping[str, Iterable[str]],
         *,
         adopt_derived_entries: bool,
-    ) -> None:
-        try:
-            manifest = workspace_trust.current_workspace_code_trust_manifest(
-                self._manager
-            )
-        except (TypeError, ValueError):
-            logger.warning(
-                "Edited workspace Python content could not be inspected", exc_info=True
-            )
-            return
+    ) -> _DocumentTrust:
+        manifest = workspace_trust.current_workspace_code_trust_manifest(self._manager)
         if (
             not edited_entries
             and manifest.canonical_bytes() == previous_manifest.canonical_bytes()
         ):
-            return
+            return (
+                bind_document_trust_manifest(previous, manifest)
+                if document_trust_needs_review(previous)
+                else previous
+            )
         owned_entries = workspace_trust.owned_provenance_code_trust_entries(
             self._manager,
             previous_revision_ids=previous_revision_ids,
-            node_paths=node_paths,
+            previous_programs=previous_programs,
             previous_entries=previous_manifest.entries,
             execution_entries=execution_entries,
             edited_entries=edited_entries,
@@ -666,8 +716,9 @@ class _WorkspaceController:
             document_manifest=manifest,
             adopt_derived_entries=adopt_derived_entries,
         )
-        if committed != previous:
-            self._set_workspace_code_trust(committed)
+        if committed == previous and document_trust_needs_review(previous):
+            return bind_document_trust_manifest(previous, manifest)
+        return committed
 
     def _refresh_code_trust_ui(self) -> None:
         trust = self._manager._workspace_state.code_trust
@@ -694,48 +745,54 @@ class _WorkspaceController:
 
     @staticmethod
     def _locate_tool_code_trust_entries(
-        entries: Iterable[CodeTrustEntry], *, location_getter: Callable[[], str]
+        entries: Iterable[CodeTrustEntry], *, uid: str
     ) -> tuple[CodeTrustEntry, ...]:
         """Map feature-relative tool entries to exact workspace locations."""
         return relocate_manifest_entries(
             create_manifest("erlab.workspace-tool-location", 1, entries),
-            location_prefix=location_getter(),
+            location_prefix=workspace_trust.node_location(uid),
         )
 
-    def _configure_tool_code_trust(
+    def _prepare_tool_code_trust(
         self,
         tool: ToolWindow,
         *,
-        location_getter: Callable[[], str] | None = None,
-    ) -> None:
-        """Connect one materialized tool to the manager-owned trust decision."""
+        uid: str,
+    ) -> Callable[[], None]:
+        """Validate the incoming manifest before connecting a tool to the workspace."""
         incoming_trust = tool._document_trust
         current_trust = self._manager._workspace_state.code_trust
         if incoming_trust == current_trust:
-            incoming_trust = None
-        elif location_getter is not None:
+            merged = None
+        else:
             manifest = tool._current_code_trust_manifest()
             if manifest is not None:
                 incoming_trust = relocate_document_trust(
                     incoming_trust,
                     manifest,
-                    location_prefix=location_getter(),
+                    location_prefix=workspace_trust.node_location(uid),
                 )
-        if incoming_trust is not None:
-            self._merge_workspace_code_trust(incoming_trust)
-        tool._set_code_trust_host(
-            self.issue_code_execution_capability,
-            local_edit_context=self.local_code_edit,
-            state_getter=lambda: self._manager._workspace_state.code_trust,
-            entry_locator=(
-                None
-                if location_getter is None
-                else functools.partial(
-                    self._locate_tool_code_trust_entries,
-                    location_getter=location_getter,
+            merged = self._imported_code_trust(incoming_trust)
+
+        def attach() -> None:
+            if merged is not None:
+                # Publication can revoke approval after this tool was prepared.
+                latest = self._manager._workspace_state.code_trust
+                self._set_workspace_code_trust(
+                    merged
+                    if latest is current_trust
+                    else merge_document_trust(latest, incoming_trust, replace=False)
                 )
-            ),
-        )
+            tool._set_code_trust_host(
+                self.issue_code_execution_capability,
+                local_edit_context=self.local_code_edit,
+                state_getter=lambda: self._manager._workspace_state.code_trust,
+                entry_locator=functools.partial(
+                    self._locate_tool_code_trust_entries, uid=uid
+                ),
+            )
+
+        return attach
 
     def _locate_imagetool_code_trust_entries(
         self,
@@ -745,9 +802,15 @@ class _WorkspaceController:
     ) -> tuple[CodeTrustEntry, ...]:
         """Map runtime provenance entries to one ImageTool document location."""
         node = node_getter()
-        location_prefix = (
-            f"{self.saving._workspace_node_path_for_node(node)}/provenance"
-        )
+        location_prefix = workspace_trust.provenance_location(self._manager, node.uid)
+        spec = node.passive_displayed_provenance_spec
+        if spec is not None:
+            return workspace_trust.locate_replay_code_entries(
+                self._manager._provenance_revisions,
+                spec,
+                entries,
+                location_prefix=location_prefix,
+            )
         return relocate_manifest_entries(
             create_manifest("erlab.workspace-imagetool-location", 1, entries),
             location_prefix=location_prefix,
@@ -806,6 +869,11 @@ class _WorkspaceController:
         *,
         owner_node: _ManagedWindowNode,
     ) -> bool:
+        from erlab._provenance._model import (
+            parse_tool_provenance_spec,
+            require_live_source_spec,
+        )
+
         if not self._tool_data_reference_matches_current_snapshot(reference):
             return False
         if reference.get("kind") != "manager_node":
@@ -821,6 +889,9 @@ class _WorkspaceController:
             tool = owner_node.tool_window
             if tool is None:
                 return False
+            source_spec = require_live_source_spec(
+                parse_tool_provenance_spec(reference.get("source_spec"))
+            )
             input_name = reference.get("input_name")
             script_input = next(
                 (
@@ -831,31 +902,28 @@ class _WorkspaceController:
                 None,
             )
             authorization = None
-            if script_input is not None:
+            if script_input is not None and source_spec is not None:
                 index, item = script_input
                 entries = tuple(
                     tool._source_spec_code_trust_entries(
-                        item.parsed_source_spec(),
+                        source_spec,
                         location_prefix=f"tool-inputs/{index}:{item.name}/source",
                     )
                 )
                 if entries:
                     entries = self._locate_tool_code_trust_entries(
                         entries,
-                        location_getter=lambda: (
-                            self.saving._workspace_node_path_for_node(owner_node)
-                        ),
+                        uid=owner_node.uid,
                     )
                     authorization = self.issue_code_execution_capability(entries)
                     if authorization is None:
                         return False
-            resolved = (
-                erlab.interactive.utils.ToolWindow._apply_saved_tool_data_reference(
-                    reference,
+            if source_spec is not None:
+                resolved = source_spec.apply(
                     resolved,
                     authorization=authorization,
+                    routine_source=self._manager._extensions.execution.routine_source,
                 )
-            )
         except Exception:
             return False
         return erlab.interactive.utils.ToolWindow._reference_resolves_current_tool_data(
@@ -900,17 +968,20 @@ class _WorkspaceController:
                 break
         return recent_paths
 
-    def _recent_workspace_paths(self) -> list[pathlib.Path]:
-        limit = erlab.interactive.options.model.io.recent_workspace_limit
+    @staticmethod
+    def _stored_recent_workspace_paths() -> list[str]:
         settings = _manager_settings()
         settings.sync()
         values = settings.value(_RECENT_WORKSPACES_SETTINGS_KEY, [])
         if isinstance(values, str):
-            stored_paths = [values] if values else []
-        elif isinstance(values, (list, tuple)):
-            stored_paths = [str(value) for value in values if value]
-        else:
-            stored_paths = []
+            return [values] if values else []
+        if isinstance(values, (list, tuple)):
+            return [str(value) for value in values if value]
+        return []
+
+    def _recent_workspace_paths(self) -> list[pathlib.Path]:
+        limit = erlab.interactive.options.model.io.recent_workspace_limit
+        stored_paths = self._stored_recent_workspace_paths()
         recent_paths = self._normalize_recent_workspace_paths(
             stored_paths,
             limit=limit,
@@ -940,14 +1011,14 @@ class _WorkspaceController:
         path = pathlib.Path(fname).expanduser().resolve()
         if path.suffix.lower() != ".itws":
             return
-        path_key = os.path.normcase(str(path))
-        paths = [
-            existing
-            for existing in self._recent_workspace_paths()
-            if os.path.normcase(str(existing)) != path_key
-        ]
-        self._set_recent_workspace_paths([path, *paths])
-        self._refresh_open_recent_menu_action()
+        # Saving the current file again need not resolve other recent files.
+        stored = self._stored_recent_workspace_paths()
+        limit = erlab.interactive.options.model.io.recent_workspace_limit
+        if not stored or stored[0] != str(path) or len(stored) > limit:
+            self._set_recent_workspace_paths([path, *stored])
+        self._manager.open_recent_menu.setEnabled(
+            not self._manager._workspace_state.save_in_progress
+        )
         if erlab.utils.misc._IS_PACKAGED:
             _desktop.record_recent_workspace(path)
 
@@ -1078,7 +1149,9 @@ class _WorkspaceController:
         path = pathlib.Path(fname).expanduser().resolve()
         explicit_workspace = workspace_format._workspace_path_is_itws(path)
         try:
-            tree = workspace_arrays.open_workspace_datatree(path, chunks=None)
+            # Recognition must not open every stored array before the real load.
+            with workspace_arrays._open_workspace_h5_file_for_read(path) as h5_file:
+                is_workspace = workspace_format._has_workspace_marker(h5_file.attrs)
         except Exception as exc:
             if workspace_storage._is_workspace_file_lock_error(exc):
                 logger.info(
@@ -1100,13 +1173,9 @@ class _WorkspaceController:
                     "An error occurred while loading the workspace file.",
                 )
                 return "handled"
-            logger.debug("Failed to open %s as datatree workspace", path, exc_info=True)
+            logger.debug("Failed to identify %s as a workspace", path, exc_info=True)
             return "not-workspace"
 
-        try:
-            is_workspace = self.loading._is_datatree_workspace(tree)
-        finally:
-            tree.close()
         if not is_workspace:
             if not explicit_workspace:
                 return "not-workspace"
@@ -1255,6 +1324,7 @@ class _WorkspaceController:
         self._workspace_window_state_applied = (window_file_path, title, modified)
 
     def _release_workspace_lock(self) -> None:
+        self.saving._bind_display_base(None)
         if self._workspace_store is not None:
             self._workspace_store.close()
             self._workspace_store = None
@@ -1386,12 +1456,7 @@ class _WorkspaceController:
         *,
         manifest: Mapping[str, typing.Any],
     ) -> None:
-        payload_paths = {
-            uid: payload_path
-            for uid, _kind, payload_path in (
-                workspace_format._workspace_manifest_payload_entries(manifest)
-            )
-        }
+        payload_paths = workspace_format._workspace_manifest_payload_paths(manifest)
         for uid, node in self._manager._tool_graph.nodes.items():
             pending = node.pending_workspace_payload
             kind = node.pending_workspace_payload_kind
@@ -1410,13 +1475,13 @@ class _WorkspaceController:
         workspace_path: str | os.PathLike[str],
         snapshot: workspace_saving._WorkspaceSaveSnapshot,
         *,
-        manifest: Mapping[str, typing.Any],
+        manifest: dict[str, typing.Any],
     ) -> None:
         """Apply one committed generation to live manager references."""
         self.saving._adopt_figure_repair_cache(snapshot)
         state = self._manager._workspace_state
         if pathlib.Path(workspace_path) == state.path:
-            state.saved_manifest = copy.deepcopy(dict(manifest))
+            state.saved_manifest = manifest
             state.saved_extension_object_ids = (
                 workspace_store.WorkspaceStore.manifest_extension_object_ids(manifest)
                 & {item.object_id for item in snapshot.generation_plan.objects}
@@ -1620,7 +1685,7 @@ class _WorkspaceController:
                     continue
                 original_data_items = {
                     name: data.copy(deep=False)
-                    for name, data in tool._persistence_data_items().items()
+                    for name, data in tool._all_persistence_data_items().items()
                 }
                 rebind_names: set[str] = set()
                 retargets_current_workspace = False
@@ -1672,7 +1737,7 @@ class _WorkspaceController:
                         replace_ds = workspace_format._restore_workspace_dataset_attrs(
                             opened
                         )
-                        replace_ds = imagetool_serialization.restore_private_coords(
+                        replace_ds = _netcdf.restore_private_coords(
                             replace_ds, _persistence_constants.SAVED_TOOL_DATA_NAME
                         )
                         source_parent_data, reference_resolver = (
@@ -1687,13 +1752,11 @@ class _WorkspaceController:
                             replace_ds,
                             source_parent_data=source_parent_data,
                             reference_resolver=reference_resolver,
+                            routine_source=self._manager._extensions.execution.routine_source,
                             document_trust=self._manager._workspace_state.code_trust,
                             entry_locator=functools.partial(
                                 self._locate_tool_code_trust_entries,
-                                location_getter=functools.partial(
-                                    self.saving._workspace_node_path_for_node,
-                                    node,
-                                ),
+                                uid=node.uid,
                             ),
                             variable_names=rebind_names,
                         )
@@ -2012,9 +2075,11 @@ class _WorkspaceController:
                 blocks.append(f"{label}:\n" + "\n".join(f"- {item}" for item in items))
         return "\n\n".join(blocks)
 
-    def _set_node_window_modified(self, uid: str, modified: bool) -> None:
+    def _set_node_window_modified(
+        self, uid: str, modified: bool, *, display: bool = False
+    ) -> None:
         self._pending_node_window_modified.pop(uid, None)
-        self._apply_node_window_modified(uid, modified)
+        self._apply_node_window_modified(uid, modified, display=display)
 
     def _queue_node_window_modified(self, uid: str, modified: bool) -> None:
         self._pending_node_window_modified[uid] = modified
@@ -2030,7 +2095,9 @@ class _WorkspaceController:
             return
         self._apply_node_window_modified(uid, modified)
 
-    def _apply_node_window_modified(self, uid: str, modified: bool) -> None:
+    def _apply_node_window_modified(
+        self, uid: str, modified: bool, *, display: bool = False
+    ) -> None:
         node = self._manager._tool_graph.nodes.get(uid)
         if node is None:
             self._node_window_state_applied.pop(uid, None)
@@ -2043,6 +2110,13 @@ class _WorkspaceController:
                 if display_name
                 else node.tool_window.tool_name
             )
+        elif (
+            display
+            and window is not None
+            and erlab.interactive.utils.qt_is_valid(window)
+        ):
+            # A window event cannot change the title. Avoid rebuilding the label.
+            base_title = _strip_workspace_modified_placeholder(window.windowTitle())
         else:
             base_title = node.label_text
         windows: list[tuple[QtWidgets.QWidget | None, str]] = [(window, base_title)]
@@ -2079,7 +2153,7 @@ class _WorkspaceController:
         self, event: workspace_state._WorkspaceDirtyEvent
     ) -> bool:
         if event.uid is not None and (event.added or event.data or event.state):
-            self._set_node_window_modified(event.uid, True)
+            self._set_node_window_modified(event.uid, True, display=event.display)
         return self._manager._workspace_state.apply_dirty_event(event)
 
     def _mark_workspace_dirty(
@@ -2088,6 +2162,7 @@ class _WorkspaceController:
         uid: str | None = None,
         data: bool = False,
         state: bool = False,
+        display: bool = False,
         added: bool = False,
         removed: str | None = None,
         structure: str | None = None,
@@ -2095,6 +2170,7 @@ class _WorkspaceController:
         if (
             self._manager._workspace_state.loading_depth > 0
             or self._manager._workspace_state.saving_depth > 0
+            or (uid is not None and self._manager._operations.installing(uid))
         ):
             return False
         event = workspace_state._WorkspaceDirtyEvent(
@@ -2102,28 +2178,32 @@ class _WorkspaceController:
             uid=uid,
             data=data,
             state=state,
+            display=display,
             added=added,
             removed=removed,
             structure=structure,
         )
         was_modified = self._manager.is_workspace_modified
-        node_was_modified = event.uid is not None and event.uid in (
-            self._manager._workspace_state.dirty_added
-            | self._manager._workspace_state.dirty_data
-            | self._manager._workspace_state.dirty_state
-        )
+        workspace = self._manager._workspace_state
         if (
             event.uid is not None
             and (event.added or event.data or event.state)
-            and not node_was_modified
+            and event.uid not in workspace.dirty_added
+            and event.uid not in workspace.dirty_data
+            and event.uid not in workspace.dirty_state
         ):
-            self._queue_node_window_modified(event.uid, True)
-        dirty_changed = self._manager._workspace_state.mark_dirty(event)
+            if event.display:
+                self._set_node_window_modified(event.uid, True, display=True)
+            else:
+                self._queue_node_window_modified(event.uid, True)
+        dirty_changed = workspace.mark_dirty(event)
         if not was_modified and self._manager.is_workspace_modified:
             self._update_workspace_window_title(force=False)
         return dirty_changed
 
     def _mark_node_added(self, uid: str) -> bool:
+        if self._manager._operations.installing(uid):
+            return False
         changed = self._mark_workspace_dirty(
             uid=uid, added=True, structure="Added window"
         )
@@ -2131,6 +2211,8 @@ class _WorkspaceController:
         return changed
 
     def _mark_node_data_dirty(self, uid: str) -> bool:
+        if self._manager._operations.installing(uid):
+            return False
         changed = self._mark_workspace_dirty(uid=uid, data=True)
         if (node := self._manager._tool_graph.nodes.get(uid)) is not None:
             self._sync_node_workspace_sources(node)
@@ -2140,7 +2222,8 @@ class _WorkspaceController:
         return self._mark_workspace_dirty(uid=uid, state=True)
 
     def _mark_tool_info_dirty(self, uid: str) -> bool:
-        if uid not in self._manager._workspace_state.dirty_state:
+        state = self._manager._workspace_state
+        if uid not in state.dirty_state or state.display_only or state.save_in_progress:
             return self._mark_node_state_dirty(uid)
         return False
 
@@ -2180,18 +2263,22 @@ class _WorkspaceController:
             self._update_workspace_window_title(force=False)
 
     def _mark_workspace_clean(self) -> None:
-        self._manager._workspace_state.mark_clean()
-        for uid in tuple(self._manager._tool_graph.nodes):
-            self._set_node_window_modified(uid, False)
-        self._update_workspace_window_title()
+        self._restore_workspace_dirty_events(())
 
     def _restore_workspace_dirty_events(
-        self, events: Iterable[workspace_state._WorkspaceDirtyEvent]
+        self,
+        events: Iterable[workspace_state._WorkspaceDirtyEvent],
+        *,
+        display_windows: Iterable[str] | None = None,
     ) -> None:
         retained_events = list(events)
         self._manager._workspace_state.mark_clean()
-        for uid in tuple(self._manager._tool_graph.nodes):
-            self._set_node_window_modified(uid, False)
+        if display_windows is None:
+            for uid in tuple(self._manager._tool_graph.nodes):
+                self._set_node_window_modified(uid, False)
+        else:
+            for uid in display_windows:
+                self._set_node_window_modified(uid, False, display=True)
         for event in retained_events:
             self._apply_workspace_dirty_event(event)
         self._manager._workspace_state.dirty_events = retained_events
@@ -2213,6 +2300,66 @@ class _WorkspaceController:
         self._send_workspace_posted_events(QtCore.QEvent.Type.MetaCall)
         self._send_workspace_posted_events(QtCore.QEvent.Type.DeferredDelete)
 
+    @contextlib.contextmanager
+    def defer_saves(self) -> Iterator[None]:
+        """Postpone reentrant saves until the changed views commit or roll back."""
+        if self._deferred_saves is not None:
+            yield
+            return
+        pending: list[Callable[[], object]] = []
+        self._deferred_saves = pending
+        try:
+            yield
+        finally:
+            self._deferred_saves = None
+            for request in pending:
+                QtCore.QTimer.singleShot(0, request)
+
+    def _defer_save(
+        self, request: Callable[[], bool], on_finished: Callable[[bool], None] | None
+    ) -> None:
+        document_id = self._manager._workspace_state.document_id
+
+        def resume() -> None:
+            if (
+                erlab.interactive.utils.qt_is_valid(self._manager)
+                and self._manager._workspace_state.document_id == document_id
+                and not self._manager._workspace_state.closing_document
+            ):
+                request()
+            elif on_finished is not None:
+                on_finished(False)
+
+        if self._deferred_saves is None:
+            raise RuntimeError("No publication in progress")
+        self._deferred_saves.append(resume)
+
+    @contextlib.contextmanager
+    def _workspace_save_context(self) -> Iterator[None]:
+        """Keep queued Qt events from replacing the document during capture."""
+        if self._deferred_saves is not None:
+            raise workspace_store.WorkspaceStoreConflictError(
+                "Wait for the current window update to finish before saving."
+            )
+        state = self._manager._workspace_state
+        document_id, path, store = state.document_id, state.path, self._workspace_store
+        previous = state.save_in_progress
+        state.save_in_progress = True
+        try:
+            yield
+            if (
+                state is not self._manager._workspace_state
+                or state.document_id != document_id
+                or state.path != path
+                or self._workspace_store is not store
+                or (store is not None and (store.closed or store.path != path))
+            ):
+                raise workspace_store.WorkspaceStoreConflictError(
+                    "The workspace changed during save"
+                )
+        finally:
+            state.save_in_progress = previous
+
     def _drain_workspace_deferred_events(self) -> None:
         self._send_workspace_posted_events(QtCore.QEvent.Type.MetaCall)
         for _ in range(3):
@@ -2227,11 +2374,17 @@ class _WorkspaceController:
             node_uid_counter=self._manager._tool_graph.uid_counter
         )
 
-    def _install_workspace_save_shortcut(self, widget: QtWidgets.QWidget) -> None:
+    def _install_workspace_save_shortcut(
+        self, widget: QtWidgets.QWidget, *, rollback: contextlib.ExitStack | None = None
+    ) -> None:
         for shortcut in widget.findChildren(QtWidgets.QShortcut):
             if shortcut.objectName() == _WORKSPACE_SAVE_SHORTCUT_OBJECT_NAME:
                 return
         shortcut = QtWidgets.QShortcut(_shortcut_sequences.WORKSPACE_SAVE, widget)
+        if rollback is not None:
+            rollback.callback(shortcut.deleteLater)
+            rollback.callback(shortcut.setParent, None)
+            rollback.callback(shortcut.setEnabled, False)
         shortcut.setObjectName(_WORKSPACE_SAVE_SHORTCUT_OBJECT_NAME)
         shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(self._manager.save)
@@ -2317,25 +2470,6 @@ class _WorkspaceController:
             return "discard"
         return "cancel"
 
-    def _run_after_dirty_workspace_saved_or_discarded(
-        self,
-        action_text: str,
-        continuation: Callable[[], bool | None],
-        *,
-        native: bool = True,
-    ) -> bool:
-        choice = self._dirty_workspace_save_choice(action_text)
-        if choice == "cancel":
-            return False
-        if choice in {"clean", "discard"}:
-            return bool(continuation())
-
-        def _continue_after_save(save_succeeded: bool) -> None:
-            if save_succeeded and not self._manager.is_workspace_modified:
-                continuation()
-
-        return self.save(native=native, on_finished=_continue_after_save)
-
     def _show_legacy_workspace_upgrade_message(
         self, fname: str | os.PathLike[str]
     ) -> None:
@@ -2402,10 +2536,14 @@ class _WorkspaceController:
     ) -> None:
         associated_fname = fname
         associated_access: _WorkspaceDocumentAccess | None = None
-        if workspace_format._workspace_schema_requires_conversion(schema_version):
-            converted = self._save_legacy_workspace_as_current(
-                fname, native=native, existing_access=workspace_access
-            )
+        if (
+            workspace_format._workspace_schema_requires_conversion(schema_version)
+            and not self._manager._workspace_state.save_as_only
+        ):
+            with self._workspace_save_context():
+                converted = self._save_legacy_workspace_as_current(
+                    fname, native=native, existing_access=workspace_access
+                )
             if converted is None:
                 self._set_workspace_path(None)
                 self._mark_workspace_structure_dirty(
@@ -2574,7 +2712,7 @@ class _WorkspaceController:
     def _start_workspace_save_worker(
         self,
         fname: str | os.PathLike[str],
-        snapshot: workspace_saving._WorkspaceSaveSnapshot,
+        snapshot: workspace_saving._SaveRequest,
         *,
         on_finished: Callable[
             [float, workspace_saving._WorkspaceSaveError | None], None
@@ -2602,8 +2740,11 @@ class _WorkspaceController:
             fname,
             snapshot,
             store=store,
-            reader_closers=self.saving._workspace_reader_closers(target_path),
+            reader_closers=self.saving._workspace_reader_closers(
+                target_path, display=isinstance(snapshot, workspace_saving._DisplaySave)
+            ),
         )
+        self._manager._workspace_state.save_in_progress = True
         previous_action_states = self._set_workspace_save_actions_enabled(False)
 
         def _finish(
@@ -2647,7 +2788,6 @@ class _WorkspaceController:
         )
         worker.signals.waiting.connect(receiver.wait)
         worker.signals.finished.connect(receiver.finish)
-        self._manager._workspace_state.save_in_progress = True
         self._background_save_worker = worker
         self._background_save_receiver = receiver
         try:
@@ -2758,12 +2898,63 @@ class _WorkspaceController:
             "Live workspace data references need refresh"
         )
 
+    def _post_save_events(
+        self, generation: int
+    ) -> tuple[workspace_state._WorkspaceDirtyEvent, ...]:
+        """Include signals still queued for windows in the captured edit set."""
+        state = self._manager._workspace_state
+        with self._workspace_save_context():
+            self._drain_workspace_deferred_events()
+        return tuple(
+            event for event in state.dirty_events if event.generation > generation
+        )
+
+    def _finish_saved_edits(
+        self,
+        snapshot: workspace_saving._SaveRequest,
+        later_events: tuple[workspace_state._WorkspaceDirtyEvent, ...],
+        elapsed: float,
+    ) -> None:
+        """Clear only captured edits and bind the committed state for the next save."""
+        state = self._manager._workspace_state
+        still_modified = bool(later_events) or (
+            state.dirty_generation > snapshot.generation
+            and self._manager.is_workspace_modified
+        )
+        display_windows = None
+        if isinstance(snapshot, workspace_saving._DisplaySave):
+            self.saving._adopt_display_save(snapshot)
+            display_windows = snapshot.windows
+        if later_events or not still_modified:
+            self._restore_workspace_dirty_events(
+                later_events, display_windows=display_windows
+            )
+        if still_modified:
+            message = "Workspace saved; new changes remain unsaved"
+        elif elapsed >= _WORKSPACE_SAVE_WAIT_DIALOG_THRESHOLD_SECONDS:
+            message = f"Workspace saved in {elapsed:.1f} s"
+        else:
+            message = "Workspace saved"
+        self._manager._status_bar.showMessage(message, 5000)
+        if isinstance(snapshot, workspace_saving._WorkspaceSaveSnapshot):
+            self._record_saved_workspace_code_trust(
+                snapshot.generation_plan.manifest,
+                trusted_lineage=snapshot.trusted_lineage,
+                current_document=not still_modified,
+            )
+            self.saving._bind_display_base(
+                None
+                if still_modified or snapshot.repair_embedded_figure_data
+                else snapshot.committed,
+                graph_version=snapshot.graph_version,
+            )
+
     def _finish_workspace_save_result(
         self,
         *,
         document_id: str,
         workspace_path: pathlib.Path,
-        snapshot: workspace_saving._WorkspaceSaveSnapshot,
+        snapshot: workspace_saving._SaveRequest,
         worker_elapsed: float,
         error: workspace_saving._WorkspaceSaveError | None,
         origin: QtWidgets.QWidget | None,
@@ -2787,60 +2978,38 @@ class _WorkspaceController:
             )
             return False
         if error is not None:
+            # A failure after the HDF5 move can leave a committed generation.
+            # Revalidate through the full writer before retrying.
+            self.saving._bind_display_base(None)
             self._manager._status_bar.clearMessage()
             self._manager._show_workspace_save_worker_error(error)
             if restore_focus:
                 self._restore_focus_after_workspace_save(origin)
             return False
 
-        self._drain_workspace_deferred_events()
-        post_save_events = tuple(
-            event
-            for event in self._manager._workspace_state.dirty_events
-            if event.generation > snapshot.generation
-        )
-        has_new_dirty_generation = (
-            self._manager._workspace_state.dirty_generation > snapshot.generation
-            and self._manager.is_workspace_modified
-        )
-        self._adopt_committed_workspace_generation(
-            workspace_path,
-            snapshot,
-            manifest=snapshot.generation_plan.manifest,
-        )
-        post_save_uids = frozenset(
-            event.uid for event in post_save_events if event.uid is not None
-        )
-        try:
-            self._rebind_imported_workspace_imagetools_after_save(
+        post_save_events = self._post_save_events(snapshot.generation)
+        if isinstance(snapshot, workspace_saving._WorkspaceSaveSnapshot):
+            self._adopt_committed_workspace_generation(
                 workspace_path,
-                imported_backing_snapshot,
-                exclude_uids=post_save_uids,
+                snapshot,
+                manifest=snapshot.generation_plan.manifest,
             )
-        except _WorkspacePostSaveBindingError:
-            self._mark_workspace_post_save_binding_refresh_failed()
-            self._show_workspace_post_save_binding_error(workspace_path)
-            if restore_focus:
-                self._restore_focus_after_workspace_save(origin)
-            return False
-        if post_save_events:
-            self._restore_workspace_dirty_events(post_save_events)
-            message = "Workspace saved; new changes remain unsaved"
-        elif has_new_dirty_generation:
-            message = "Workspace saved; new changes remain unsaved"
-        else:
-            self._mark_workspace_clean()
-            message = (
-                f"Workspace saved in {total_elapsed:.1f} s"
-                if total_elapsed >= _WORKSPACE_SAVE_WAIT_DIALOG_THRESHOLD_SECONDS
-                else "Workspace saved"
+            post_save_uids = frozenset(
+                event.uid for event in post_save_events if event.uid is not None
             )
-        self._manager._status_bar.showMessage(message, 5000)
-        self._record_saved_workspace_code_trust(
-            snapshot.generation_plan.manifest,
-            trusted_lineage=snapshot.trusted_lineage,
-            current_document=not post_save_events and not has_new_dirty_generation,
-        )
+            try:
+                self._rebind_imported_workspace_imagetools_after_save(
+                    workspace_path,
+                    imported_backing_snapshot,
+                    exclude_uids=post_save_uids,
+                )
+            except _WorkspacePostSaveBindingError:
+                self._mark_workspace_post_save_binding_refresh_failed()
+                self._show_workspace_post_save_binding_error(workspace_path)
+                if restore_focus:
+                    self._restore_focus_after_workspace_save(origin)
+                return False
+        self._finish_saved_edits(snapshot, post_save_events, total_elapsed)
         if restore_focus:
             self._restore_focus_after_workspace_save(origin)
         self._record_recent_workspace(workspace_path)
@@ -2851,7 +3020,7 @@ class _WorkspaceController:
         *,
         document_id: str,
         workspace_path: pathlib.Path,
-        snapshot: workspace_saving._WorkspaceSaveSnapshot,
+        snapshot: workspace_saving._SaveRequest,
         worker_elapsed: float,
         error: workspace_saving._WorkspaceSaveError | None,
         origin: QtWidgets.QWidget | None,
@@ -2875,15 +3044,18 @@ class _WorkspaceController:
                 restore_focus=restore_focus,
                 imported_backing_snapshot=imported_backing_snapshot,
             )
-            queued = self._background_save_requested
+            if save_succeeded and snapshot.committed is not None:
+                # The queued save may publish nothing. Keep the cleanup request
+                # until all saves for this document have finished.
+                self._workspace_gc_requested |= snapshot.committed.needs_gc
             if (
                 save_succeeded
-                and queued
+                and self._background_save_requested
                 and self._manager.is_workspace_modified
                 and self._current_workspace_document_path() == workspace_path
             ):
                 QtCore.QTimer.singleShot(0, self.save)
-            elif save_succeeded:
+            elif save_succeeded and self._workspace_gc_requested:
                 self._schedule_workspace_gc()
             if on_finished is not None:
                 on_finished(save_succeeded)
@@ -2910,6 +3082,17 @@ class _WorkspaceController:
         restore_focus: bool = True,
     ) -> bool:
         """Start a non-blocking save for the current workspace document."""
+        if self._deferred_saves is not None:
+            self._defer_save(
+                functools.partial(
+                    self.save,
+                    native=native,
+                    on_finished=on_finished,
+                    restore_focus=restore_focus,
+                ),
+                on_finished,
+            )
+            return True
         workspace_path = self._current_workspace_document_path()
         if workspace_path is None:
             return self.save_as(native=native, on_finished=on_finished)
@@ -2947,13 +3130,19 @@ class _WorkspaceController:
 
         origin = self._active_managed_window()
         document_id = self._manager._workspace_state.document_id
-        imported_backing_snapshot = self._imported_workspace_backing_snapshot()
-        self._manager._status_bar.showMessage("Saving workspace...")
+        self._background_save_requested = False
         started_at = time.perf_counter()
-        snapshot: workspace_saving._WorkspaceSaveSnapshot | None = None
+        snapshot: workspace_saving._SaveRequest | None = None
         try:
-            snapshot_started_at = time.perf_counter()
-            snapshot = self.saving._workspace_save_snapshot(workspace_path)
+            with self._workspace_save_context():
+                self._manager._status_bar.showMessage("Saving workspace...")
+                snapshot_started_at = time.perf_counter()
+                snapshot = self.saving._workspace_save_snapshot(workspace_path)
+                imported_backing_snapshot = (
+                    None
+                    if isinstance(snapshot, workspace_saving._DisplaySave)
+                    else self._imported_workspace_backing_snapshot()
+                )
             snapshot_elapsed = time.perf_counter() - snapshot_started_at
         except Exception:
             if snapshot is not None:
@@ -2982,7 +3171,6 @@ class _WorkspaceController:
             if on_finished is not None:
                 on_finished(False)
 
-        self._background_save_requested = False
         return self._start_workspace_save_worker(
             workspace_path,
             snapshot,
@@ -3009,6 +3197,12 @@ class _WorkspaceController:
         on_finished: Callable[[bool], None] | None = None,
     ) -> bool:
         """Save the current workspace under a new path and bind to that path."""
+        if self._deferred_saves is not None:
+            self._defer_save(
+                functools.partial(self.save_as, native=native, on_finished=on_finished),
+                on_finished,
+            )
+            return True
         if self._manager._workspace_state.save_in_progress:
             self._manager._status_bar.showMessage(
                 "Workspace save already in progress", 3000
@@ -3017,7 +3211,16 @@ class _WorkspaceController:
                 on_finished(False)
             return False
         origin = self._active_managed_window()
-        fname = self._workspace_save_dialog(native=native, caption="Save Workspace As")
+        try:
+            with self._workspace_save_context():
+                fname = self._workspace_save_dialog(
+                    native=native, caption="Save Workspace As"
+                )
+        except workspace_store.WorkspaceStoreConflictError as exc:
+            self._manager._show_operation_error(
+                "Error while saving workspace", str(exc)
+            )
+            fname = None
         if fname is None:
             if on_finished is not None:
                 on_finished(False)
@@ -3034,8 +3237,8 @@ class _WorkspaceController:
             if self._manager._workspace_state.save_as_only:
                 self._manager._show_operation_error(
                     "Select a different workspace file",
-                    "This workspace cannot overwrite the original file because "
-                    "some extension content is unavailable.",
+                    "Some workspace content is unavailable. Save the open windows "
+                    "to a different file to preserve the original.",
                 )
                 if on_finished is not None:
                     on_finished(False)
@@ -3046,41 +3249,35 @@ class _WorkspaceController:
             )
         old_workspace_path = self._manager._workspace_state.path
         document_id = self._manager._workspace_state.document_id
-        backing_snapshot = self.loading._workspace_data_backing_snapshot()
         access: _WorkspaceDocumentAccess | None = None
         snapshot: workspace_saving._WorkspaceSaveSnapshot | None = None
         target_expected_state: workspace_storage._WorkspacePublicationState | None = (
             None
         )
         worker_path: pathlib.Path | None = None
-        self._manager._status_bar.showMessage("Saving workspace...")
         started_at = time.perf_counter()
         try:
-            access = self._workspace_document_access(fname)
-            target_expected_state = workspace_storage._workspace_publication_state(
-                access.path
-            )
-            worker_path = access.path.with_name(
-                f".{access.path.name}.tmp-{uuid.uuid4().hex}"
-            )
-            self._drain_workspace_deferred_events()
-            self._prepare_workspace_provenance()
-            generation = self._manager._workspace_state.dirty_generation
-            self._manager._workspace_state.saving_depth += 1
-            try:
+            with self._workspace_save_context():
+                self._manager._status_bar.showMessage("Saving workspace...")
+                backing_snapshot = self.loading._workspace_data_backing_snapshot()
+                access = self._workspace_document_access(fname)
+                target_expected_state = workspace_storage._workspace_publication_state(
+                    access.path
+                )
+                worker_path = access.path.with_name(
+                    f".{access.path.name}.tmp-{uuid.uuid4().hex}"
+                )
                 snapshot_started_at = time.perf_counter()
-                snapshot = self.saving._workspace_generation_save_snapshot(
-                    generation,
-                    fname=worker_path,
-                    defer_figure_repairs=True,
+                # A fresh path cannot reuse this document's display table.
+                snapshot = typing.cast(
+                    "workspace_saving._WorkspaceSaveSnapshot",
+                    self.saving._workspace_save_snapshot(worker_path),
                 )
                 # Successful Save As adopts this directory with the new path.
                 snapshot.generation_plan.manifest["loader_state"][
                     "recent_directory"
                 ] = str(access.path.parent)
                 snapshot_elapsed = time.perf_counter() - snapshot_started_at
-            finally:
-                self._manager._workspace_state.saving_depth -= 1
         except Exception:
             if snapshot is not None:
                 snapshot.close()
@@ -3172,12 +3369,7 @@ class _WorkspaceController:
                     on_finished(False)
                 return
 
-            self._drain_workspace_deferred_events()
-            pre_rebind_post_save_events = tuple(
-                event
-                for event in self._manager._workspace_state.dirty_events
-                if event.generation > snapshot.generation
-            )
+            pre_rebind_post_save_events = self._post_save_events(snapshot.generation)
             post_save_uids = frozenset(
                 event.uid
                 for event in pre_rebind_post_save_events
@@ -3229,39 +3421,13 @@ class _WorkspaceController:
                 if on_finished is not None:
                     on_finished(False)
                 return
-            self._drain_workspace_deferred_events()
-            post_save_events = tuple(
-                event
-                for event in self._manager._workspace_state.dirty_events
-                if event.generation > snapshot.generation
+            self._finish_saved_edits(
+                snapshot, self._post_save_events(snapshot.generation), total_elapsed
             )
-            has_new_dirty_generation = (
-                self._manager._workspace_state.dirty_generation > snapshot.generation
-                and self._manager.is_workspace_modified
-            )
-            if post_save_events:
-                self._restore_workspace_dirty_events(post_save_events)
-            elif not has_new_dirty_generation:
-                self._mark_workspace_clean()
             self._record_recent_workspace(saved_path)
-            if post_save_events or has_new_dirty_generation:
-                message = "Workspace saved; new changes remain unsaved"
-            else:
-                message = (
-                    f"Workspace saved in {total_elapsed:.1f} s"
-                    if total_elapsed >= _WORKSPACE_SAVE_WAIT_DIALOG_THRESHOLD_SECONDS
-                    else "Workspace saved"
-                )
-            self._manager._status_bar.showMessage(message, 5000)
-            self._record_saved_workspace_code_trust(
-                snapshot.generation_plan.manifest,
-                trusted_lineage=snapshot.trusted_lineage,
-                current_document=(
-                    not post_save_events and not has_new_dirty_generation
-                ),
-            )
             self._restore_focus_after_workspace_save(origin)
-            self._schedule_workspace_gc()
+            if snapshot.committed is not None and snapshot.committed.needs_gc:
+                self._schedule_workspace_gc()
             if on_finished is not None:
                 on_finished(True)
 
@@ -3338,38 +3504,40 @@ class _WorkspaceController:
             )
             return False
         serialized_reader_pins = store.serialized_reader_pin_snapshot()
-        if (
-            not serialized_reader_pins.empty
-            and not self._confirm_compaction_with_exported_readers(
-                origin or self._manager
-            )
-        ):
-            self._restore_focus_after_workspace_save(origin)
-            return False
         try:
-            with erlab.interactive.utils.wait_dialog(
-                origin or self._manager, "Compacting workspace..."
-            ):
-                self.saving._close_workspace_idle_readers(workspace_path)
+            with self._workspace_save_context():
                 if (
-                    self._manager.is_workspace_modified
-                    or self._manager._workspace_state.schema_version
-                    < workspace_format._current_workspace_schema_version()
+                    not serialized_reader_pins.empty
+                    and not self._confirm_compaction_with_exported_readers(
+                        origin or self._manager
+                    )
                 ):
-                    self.saving._save_workspace_document(
-                        workspace_path,
-                        mark_clean=False,
-                    )
-                if store.leased_legacy_group_paths:
-                    workspace_storage._rebind_equivalent_legacy_readers(
+                    self._restore_focus_after_workspace_save(origin)
+                    return False
+                with erlab.interactive.utils.wait_dialog(
+                    origin or self._manager, "Compacting workspace..."
+                ):
+                    self.saving._close_workspace_idle_readers(workspace_path)
+                    if (
+                        self._manager.is_workspace_modified
+                        or self._manager._workspace_state.schema_version
+                        < workspace_format._current_workspace_schema_version()
+                    ):
+                        self.saving._save_workspace_document(
+                            workspace_path,
+                            mark_clean=False,
+                        )
+                    if store.leased_legacy_group_paths:
+                        workspace_storage._rebind_equivalent_legacy_readers(
+                            store,
+                            store.current_generation().manifest,
+                        )
+                    workspace_storage._compact_workspace_store(
                         store,
-                        store.current_generation().manifest,
+                        discard_serialized_reader_pins=serialized_reader_pins,
                     )
-                workspace_storage._compact_workspace_store(
-                    store,
-                    discard_serialized_reader_pins=serialized_reader_pins,
-                )
             store.release_serialized_reader_pins(serialized_reader_pins)
+            self.saving._bind_display_base(None)
             self._manager._status_bar.showMessage("Workspace compacted", 5000)
             self._mark_workspace_clean()
         except Exception as exc:

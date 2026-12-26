@@ -1536,25 +1536,6 @@ class FigureDocument:
             )
         return FigureSourceAddResult(tuple(added), tuple(updated), tuple(skipped))
 
-    def update_source_payloads(
-        self, source_payloads: Mapping[str, object]
-    ) -> FigureSourceUpdateResult:
-        """Refresh existing payloads without source-specific lifecycle branches."""
-        payloads = dict(self.source_payloads)
-        updated: list[str] = []
-        skipped: list[tuple[str, str]] = []
-        source_by_name = self.source_by_name()
-        for name, payload in source_payloads.items():
-            source = source_by_name.get(name)
-            if source is None or source_payload_kind(payload) != source.kind:
-                skipped.append((name, f"{name} (source type does not match)"))
-                continue
-            payloads[name] = payload
-            updated.append(name)
-        if updated:
-            self.replace_payloads(payloads)
-        return FigureSourceUpdateResult(tuple(updated), tuple(skipped))
-
     def add_sources(
         self,
         sources: Sequence[FigureSourceState],
@@ -1776,72 +1757,6 @@ class FigureDocument:
             candidate_bases,
         )
         return FigureSourceUpdateResult(updated=(replacement_name,))
-
-    def refresh_sources(
-        self, source_data: Mapping[str, xr.DataArray]
-    ) -> FigureSourceUpdateResult:
-        """Refresh source payloads atomically per requested source."""
-        source_by_name = self.source_by_name()
-        candidate_data = dict(self.source_data)
-        candidate_bases = dict(self.source_selection_base_data)
-        updated: list[str] = []
-        skipped: list[tuple[str, str]] = []
-        for source_name, data in source_data.items():
-            source = source_by_name.get(source_name)
-            if source is None:
-                selected_data = data
-            else:
-                try:
-                    selected_data = self.source_data_from_selection(data, source)
-                except (IndexError, KeyError, TypeError, ValueError) as exc:
-                    skipped.append((source_name, str(exc) or exc.__class__.__name__))
-                    continue
-            trial_data = dict(candidate_data)
-            trial_data[source_name] = selected_data
-            trial_bases = dict(candidate_bases)
-            if source is not None and _source_has_selection(source):
-                trial_bases[source_name] = data
-            else:
-                trial_bases.pop(source_name, None)
-            try:
-                trial_data, trial_bases = self.recompute_source_dependents(
-                    trial_data,
-                    trial_bases,
-                    (source_name,),
-                    source_by_name=source_by_name,
-                )
-            except ValueError as exc:
-                skipped.append((source_name, str(exc)))
-                continue
-            candidate_data = trial_data
-            candidate_bases = trial_bases
-            updated.append(source_name)
-        result = FigureSourceUpdateResult(
-            updated=tuple(updated), skipped=tuple(skipped)
-        )
-        if not result:
-            return result
-        self.replace_source_payloads(candidate_data, candidate_bases)
-        return result
-
-    def discard_source_data(self, names: Iterable[str]) -> tuple[str, ...]:
-        """Discard captured payloads for recipe sources that became unavailable."""
-        recipe_names = {source.name for source in self.recipe.sources}
-        discarded = tuple(
-            name
-            for name in dict.fromkeys(names)
-            if name in recipe_names and name in self.source_payloads
-        )
-        if not discarded:
-            return ()
-        self.replace_payloads(
-            {
-                name: payload
-                for name, payload in self.source_payloads.items()
-                if name not in discarded
-            }
-        )
-        return discarded
 
     def axes_selection_has_invalid_target(
         self, selection: FigureAxesSelectionState

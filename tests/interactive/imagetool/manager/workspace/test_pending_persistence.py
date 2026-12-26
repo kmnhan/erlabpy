@@ -19,9 +19,7 @@ import erlab.interactive.imagetool.manager._workspace._loading as workspace_load
 import erlab.interactive.imagetool.manager._workspace._pending as workspace_pending
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.viewer_linking as imagetool_viewer_linking
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     FileDataSelection,
     ScriptInput,
     compose_display_provenance,
@@ -29,12 +27,14 @@ from erlab.interactive.imagetool._provenance._model import (
     full_data,
     parse_script_inputs,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AssignAttrsOperation,
-    AverageOperation,
     ImageToolSelectionSourceBinding,
     IselOperation,
+    QSelAggregationOperation,
 )
+from erlab.interactive import _persistence_constants
+from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
@@ -62,10 +62,12 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _publish_workspace_manifest,
     _request_workspace_save_and_wait,
     _request_workspace_save_as_and_wait,
+    _save_legacy_generation,
     _workspace_test_file_spec,
     _WorkspaceManagerReferenceFigureTool,
     _WorkspaceSweepFigureTool,
     add_source_childtool,
+    assert_numpy_backed,
 )
 
 
@@ -1249,7 +1251,7 @@ def test_manager_pending_memory_file_source_full_code_uses_saved_load_code(
 
         node = manager._tool_graph.root_wrappers[0]
         node.set_detached_provenance(
-            full_data(AverageOperation(dims=("alpha",))),
+            full_data(QSelAggregationOperation(dims=("alpha",))),
             replay_source_data=None,
         )
 
@@ -1300,6 +1302,7 @@ def test_manager_pending_memory_file_source_full_code_uses_saved_load_code(
 
 def test_manager_replay_source_survives_pending_workspace_load_and_duplicate(
     qtbot,
+    accept_dialog,
     tmp_path,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -1325,9 +1328,7 @@ def test_manager_replay_source_survives_pending_workspace_load_and_duplicate(
         tool.hide()
 
         fname = tmp_path / "pending-replay-source.itws"
-        manager._workspace_controller.saving._save_workspace_document(
-            fname,
-        )
+        _save_legacy_generation(manager, fname)
         assert manager._workspace_controller.loading._load_workspace_file(
             fname,
             replace=True,
@@ -1338,8 +1339,13 @@ def test_manager_replay_source_survives_pending_workspace_load_and_duplicate(
 
         wrapper = manager._tool_graph.root_wrappers[0]
         assert wrapper.pending_workspace_memory_payload is not None
-        source_revision = wrapper.provenance_spec.replay_inputs[0].revision_id
-        assert source_revision is not None
+        graph = manager._operations.graph
+        source_revision, first, _ = (
+            step.revision_id
+            for step in graph.recorded_lineage(graph.source_revision(wrapper.uid))
+        )
+        assert wrapper.provenance_spec.replay_inputs[0].revision_id == first
+        assert not manager._provenance_revisions.has_data(first)
         assert manager._provenance_revisions.has_data(source_revision)
         select_tools(manager, [0])
         manager._update_info(uid=wrapper.uid)
@@ -1353,11 +1359,30 @@ def test_manager_replay_source_survives_pending_workspace_load_and_duplicate(
 
         duplicate_index = typing.cast("int", manager.duplicate_imagetool(0))
         duplicate = manager._tool_graph.root_wrappers[duplicate_index]
-        assert duplicate.provenance_spec.replay_inputs[0].revision_id == source_revision
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(source_revision).compute(),
-            source,
+        duplicate_history = graph.recorded_lineage(graph.source_revision(duplicate.uid))
+        assert duplicate_history[0].revision_id == source_revision
+        assert (
+            duplicate.provenance_spec.replay_inputs[0].revision_id
+            == duplicate_history[1].revision_id
         )
+        # The two same-type steps must move by revision ID, even after import.
+        select_tools(manager, [0])
+        manager._update_info(uid=wrapper.uid)
+
+        def reorder(dialog):
+            assert dialog.current_view.move_current(1)
+            dialog.apply_button.click()
+
+        accept_dialog(
+            manager._provenance_edit_controller.open_reorder_dialog, accept_call=reorder
+        )
+        changed = graph.source_revision(wrapper.uid)
+        assert graph.data(changed).attrs["order"] == "first"
+        assert (
+            graph.data(graph.source_revision(duplicate.uid)).attrs["order"] == "second"
+        )
+        assert graph.recorded_lineage(changed)[0].revision_id == source_revision
+        assert graph.has_recipe(wrapper.uid)
 
 
 def test_generation_save_copies_pending_tools_without_construction(
@@ -1433,6 +1458,69 @@ def test_generation_save_copies_pending_tools_without_construction(
                 )
                 in h5_file
             )
+
+
+def test_import_rebases_pending_tool_selection_before_save_as(
+    tmp_path, manager_context
+) -> None:
+    source = tmp_path / "selection.itws"
+    copied = tmp_path / "combined.itws"
+    scan = xr.DataArray(np.arange(20.0).reshape(5, 4), dims=("x", "y"), name="scan")
+    selected = scan.isel(x=slice(1, None))
+    spec = full_data(IselOperation(kwargs={"x": slice(1, None)}))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        original_uid = manager._node_for_target(0).uid
+        child = _AddedTimeChildTool(selected)
+        child.set_script_inputs(
+            (
+                ScriptInput(
+                    name="counts",
+                    data_role="source",
+                    source_spec=spec.model_dump(mode="json"),
+                ),
+            ),
+            primary_input="counts",
+        )
+        manager.add_childtool(child, script_inputs={"counts": 0}, show=False)
+        manager._workspace_controller.saving._save_workspace_document(source)
+
+    with manager_context() as manager:
+        # The same ID already belongs to a different scan with the same shape.
+        manager.add_imagetool(
+            itool(scan + 100, manager=False, execute=False),
+            uid=original_uid,
+            show=False,
+        )
+        controller = manager._workspace_controller
+        assert controller.loading._load_workspace_file(
+            source, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        parent = manager._node_for_target(1)
+        assert parent.uid != original_uid
+        (child_uid,) = parent._childtool_indices
+        node = manager._child_node(child_uid)
+        assert node.pending_workspace_tool_payload is not None
+        assert node.tool_script_inputs[0].node_uid == parent.uid
+        controller.saving._save_workspace_document(copied)
+        assert node.pending_workspace_tool_payload is not None
+        attrs = _current_workspace_payload_attrs(copied, f"1/childtools/{child_uid}")
+        references = json.loads(attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR])
+        reference = references[_persistence_constants.SAVED_TOOL_DATA_NAME]
+        assert "input_name" not in reference
+        assert reference["node_uid"] == parent.uid
+        assert reference["node_snapshot_token"] == parent.source_snapshot_token
+        assert reference["data_role"] == "source"
+        assert reference["source_spec"] == spec.model_dump(mode="json")
+
+    source.unlink()
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            copied, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        restored = manager.get_childtool(child_uid)
+        assert restored.primary_input == "counts"
+        xr.testing.assert_identical(restored.tool_data, selected)
 
 
 def test_generation_save_embeds_pending_tool_data_after_source_removal(
@@ -1828,7 +1916,7 @@ def test_manager_duplicate_pending_memory_uses_saved_payload(
 
         assert wrapper.pending_workspace_memory_payload is None
         duplicated = manager.get_imagetool(duplicate_index).slicer_area
-        assert workspace_arrays.dataarray_is_numpy_backed(duplicated._data)
+        assert_numpy_backed(duplicated._data)
         np.testing.assert_array_equal(duplicated._data.values, data.values)
 
 
@@ -2019,7 +2107,7 @@ def test_manager_promote_pending_child_memory_uses_saved_payload(
         child.hide()
 
         fname = tmp_path / "promote-child-hidden-memory.itws"
-        manager._workspace_controller.saving._save_workspace_document(fname)
+        _save_legacy_generation(manager, fname)
         assert manager._workspace_controller.loading._load_workspace_file(
             fname, replace=True, associate=True, mark_dirty=False, select=False
         )
@@ -2028,9 +2116,10 @@ def test_manager_promote_pending_child_memory_uses_saved_payload(
         root_node = manager._tool_graph.root_wrappers[0]
         assert child_node.pending_workspace_memory_payload is not None
         assert root_node.pending_workspace_memory_payload is not None
-        source_revision = root_node.provenance_spec.replay_inputs[0].revision_id
-        assert source_revision is not None
-        assert manager._provenance_revisions.has_data(source_revision)
+        graph = manager._operations.graph
+        source_revision = graph.recorded_lineage(graph.source_revision(root_node.uid))[
+            0
+        ].revision_id
 
         with monkeypatch.context() as patch:
             patch.setattr(
@@ -2050,12 +2139,12 @@ def test_manager_promote_pending_child_memory_uses_saved_payload(
         assert promoted_node.provenance_spec is not None
         select_tools(manager, [promoted_index])
         manager._update_info(uid=promoted_node.uid)
-        assert manager._provenance_edit_controller.can_reorder_steps()[0]
+        # The promoted child follows the root. Its only operation cannot
+        # be moved into the root's two-step history.
+        assert not manager._provenance_edit_controller.can_reorder_steps()[0]
+        assert graph.followed_entries(promoted_node.uid) == {root_node.uid}
         xr.testing.assert_identical(
-            manager._provenance_edit_controller._replay_candidate_result(
-                promoted_node, "display", promoted_node.provenance_spec
-            ).data,
-            child_data,
+            graph.data(graph.source_revision(promoted_node.uid)), child_data
         )
 
 
@@ -2261,6 +2350,36 @@ def test_manager_save_as_rebinds_new_external_lazy_figure_data(
             assert _compute_first_value(rebound) == 0.0
     finally:
         external.close()
+
+
+def test_resaving_tool_switches_between_references_and_embedded_data(
+    manager_context, tmp_path
+):
+    path = tmp_path / "references.itws"
+    data = xr.DataArray(np.arange(25.0).reshape(5, 5), dims=("x", "y"), name="source")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source = manager._tool_graph.root_wrappers[0].uid
+        uid = manager.add_figuretool(
+            _WorkspaceManagerReferenceFigureTool(data.copy(), reference_uid=source),
+            show=False,
+        )
+        controller = manager._workspace_controller
+        for reference in (source, None, source):
+            # A metadata edit can change how the same values are stored.
+            tool = manager.get_childtool(uid)
+            tool._reference_uid = reference
+            controller._mark_node_state_dirty(uid)
+            controller.saving._save_workspace_document(path)
+            assert controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            restored = manager.get_childtool(uid)
+            xr.testing.assert_equal(restored.tool_data, data)
+            refs = manager._node_for_target(uid)._workspace_tool_data_references
+            assert (_persistence_constants.SAVED_TOOL_DATA_NAME in refs) == (
+                reference is not None
+            )
 
 
 def test_manager_save_as_rebind_failure_keeps_old_live_references(
@@ -2576,7 +2695,7 @@ def test_manager_save_as_repoints_imported_pending_payload(
 def test_import_retains_reachable_revision_checkpoint_source(
     qtbot, monkeypatch, tmp_path, manager_context, finish
 ) -> None:
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceSpec
+    from erlab._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._workspace import (
         _storage as workspace_storage,
     )

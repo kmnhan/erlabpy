@@ -1,4 +1,3 @@
-import contextlib
 import dataclasses
 import datetime
 import json
@@ -14,21 +13,20 @@ import xarray as xr
 from qtpy import QtCore, QtGui
 
 import erlab
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._load_source import (
-    _load_code_from_file_details,
+from erlab._provenance._files import (
     _load_provenance_from_file_details,
-    _load_source_label_and_text,
+    _load_source_details_from_file,
     _loader_callable_text,
 )
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     FileDataSelection,
     ScriptInput,
     ToolProvenanceSpec,
     full_data,
 )
-from erlab.interactive.imagetool._provenance._trust import remap_script_input_provenance
+from erlab._provenance._trust import remap_script_input_provenance
+from erlab.interactive import _persistence_constants
+from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager._wrapper import (
     _coerce_added_time,
     _coerce_note,
@@ -71,21 +69,24 @@ def test_manager_activation_respects_show_option(
         assert window.isVisible() is show
 
 
-def test_reapplying_workspace_link_state_keeps_color_cache_valid() -> None:
-    invalidated: list[None] = []
-    node = types.SimpleNamespace(
-        _workspace_link_key="link-group",
-        _workspace_link_colors=True,
-        manager=types.SimpleNamespace(
-            _invalidate_workspace_link_color_cache=lambda: invalidated.append(None)
-        ),
-    )
+def test_reapplying_workspace_link_state_keeps_color_cache_valid(
+    manager_context,
+) -> None:
+    with manager_context() as manager:
+        data = xr.DataArray(np.arange(12.0).reshape(3, 4))
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        node.set_workspace_link_state("link-group", link_colors=True)
+        manager._reconcile_workspace_link_color_cache()
+        state = manager._workspace_state
+        previous = state.binding_generation
 
-    _ManagedWindowNode.set_workspace_link_state(node, "link-group", link_colors=False)
+        node.set_workspace_link_state("link-group", link_colors=False)
 
-    assert invalidated == []
-    assert node._workspace_link_key == "link-group"
-    assert node._workspace_link_colors is False
+        assert not manager._workspace_link_color_cache_dirty
+        assert node.workspace_link_key == "link-group"
+        assert not node.workspace_link_colors
+        assert state.binding_generation > previous
 
 
 def test_wrapper_provenance_value_remap_updates_input_specs() -> None:
@@ -190,8 +191,9 @@ def test_wrapper_provenance_owner_remap_rolls_back_atomically(
         assert len(applied) == 2
         assert applied[-1] == before
 
-        monkeypatch.setattr(node, "_manager", lambda: None)
-        node.commit_provenance_owner_remap()
+        with monkeypatch.context() as detached:
+            detached.setattr(node, "_manager", lambda: None)
+            node.commit_provenance_owner_remap()
 
 
 def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
@@ -219,7 +221,7 @@ def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
         _set_workspace_tool_data_references=lambda _references: None,
         _source_spec=None,
         _provenance_spec=None,
-        _current_revision_id=None,
+        _legacy_source_history_id=None,
         _revision_ids_by_role={},
         _mark_provenance_changed=lambda **_kwargs: None,
     )
@@ -242,7 +244,7 @@ def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
         tool_input_state=state,
         pending_payload_attrs=None,
         workspace_tool_data_references={},
-        node_current_revision_id=None,
+        node_legacy_source_history_id=None,
         node_revision_ids_by_role={},
     )
 
@@ -260,9 +262,14 @@ def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
 
 
 @pytest.mark.parametrize("pending", [False, True])
-def test_wrapper_remaps_saved_data_references(
-    tmp_path, manager_context, pending: bool
+@pytest.mark.parametrize("native", [True, False], ids=["graph", "callback"])
+def test_wrapper_remaps_only_tool_owned_references(
+    tmp_path, manager_context, pending: bool, native: bool
 ) -> None:
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _AddedTimeChildTool,
+    )
+
     data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     original = full_data().model_dump(mode="json")
     replacement = ToolProvenanceSpec(kind="public_data")
@@ -272,7 +279,11 @@ def test_wrapper_remaps_saved_data_references(
         manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data, _in_manager=True), show=False
         )
-        tool = erlab.interactive.derivative.DerivativeTool(data)
+        tool = (
+            erlab.interactive.derivative.DerivativeTool(data)
+            if native
+            else _AddedTimeChildTool(data)
+        )
         tool.set_script_inputs(
             (ScriptInput(name="data", source_spec=original),), primary_input="data"
         )
@@ -286,6 +297,20 @@ def test_wrapper_remaps_saved_data_references(
             )
         node = manager._child_node(uid)
         before = node._provenance_owner_snapshot()
+        if native:
+            graph = manager._operations.graph
+            tracked = graph.tracked_inputs(uid)
+            assert before.tool_input_state is None
+            if pending:
+                assert (
+                    _persistence_constants.TOOL_SCRIPT_INPUTS_ATTR
+                    not in node.pending_workspace_payload_attrs
+                )
+            _, changed = node.remap_provenance_owners(lambda _spec: replacement)
+            assert not changed
+            assert graph.tracked_inputs(uid) == tracked
+            assert manager.get_childtool(uid).script_inputs[0].source_spec == original
+            return
         if not pending:
             assert (
                 before.workspace_tool_data_references[data_key]["source_spec"]
@@ -310,31 +335,6 @@ def test_wrapper_remaps_saved_data_references(
             )
         node.restore_provenance_owners(snapshot)
         assert node._provenance_owner_snapshot() == before
-
-
-def test_wrapper_parent_refresh_marks_missing_output_unavailable() -> None:
-    states: list[str] = []
-    node = types.SimpleNamespace(
-        tool_window=None,
-        _output_id="missing-output",
-        _source_auto_update=True,
-        imagetool=object(),
-        source_state="fresh",
-        manager=types.SimpleNamespace(
-            _extensions=types.SimpleNamespace(
-                execution=types.SimpleNamespace(
-                    capture_replay_sources=lambda: contextlib.nullcontext()
-                )
-            )
-        ),
-        _resolved_output_payload=lambda: None,
-        _set_source_state=states.append,
-    )
-
-    assert not _ManagedWindowNode.handle_parent_source_replaced(
-        typing.cast("_ManagedWindowNode", node), xr.DataArray([1.0])
-    )
-    assert states == ["unavailable"]
 
 
 def test_wrapper_preview_fallback_branches(monkeypatch) -> None:
@@ -520,10 +520,10 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
     _missing_attr_loader.__qualname__ = "missing_loader"
     dataarray_selection = FileDataSelection(kind="dataarray")
 
-    assert _load_code_from_file_details(file_path, None) is None
+    assert _load_source_details_from_file(file_path, None).load_code is None
     assert _load_provenance_from_file_details(file_path, None) is None
     with pytest.raises(TypeError, match="FileDataSelection"):
-        _load_code_from_file_details(
+        _load_source_details_from_file(
             file_path,
             typing.cast("typing.Any", ("example", {}, 0)),
         )
@@ -540,10 +540,10 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
     assert provenance.file_load_source is not None
     assert provenance.file_load_source.replay_call is not None
     assert provenance.file_load_source.replay_call.target == "xarray.load_dataarray"
-    selected_code = _load_code_from_file_details(
+    selected_code = _load_source_details_from_file(
         file_path,
         ("example", {}, FileDataSelection(kind="sequence_index", value=1)),
-    )
+    ).load_code
     assert selected_code is not None
     assert "data_loaded" not in selected_code
     assert "isinstance" not in selected_code
@@ -560,10 +560,10 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
     assert selected_loaders == ["example"]
     xr.testing.assert_identical(namespace["data"], expected)
     assert (
-        _load_code_from_file_details(
+        _load_source_details_from_file(
             file_path,
             ("example", {}, FileDataSelection(kind="parsed_index", value=0)),
-        )
+        ).load_code
         is None
     )
     assert (
@@ -574,10 +574,10 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
         is None
     )
     assert (
-        _load_code_from_file_details(
+        _load_source_details_from_file(
             file_path,
             (_local_loader, {}, dataarray_selection),
-        )
+        ).load_code
         is None
     )
     assert (
@@ -588,32 +588,34 @@ def test_wrapper_loader_code_and_metadata_helper_branches(
         is None
     )
     assert _loader_callable_text(_local_loader) is None
-    assert _load_source_label_and_text(None) == ("Loader", "(unavailable)")
-    assert _load_source_label_and_text(("example", {}, dataarray_selection)) == (
-        "Loader",
-        "example",
-    )
-    assert _load_source_label_and_text((_local_loader, {}, dataarray_selection)) == (
-        "Load Function",
-        repr(_local_loader),
-    )
+    for loader, label, text in (
+        (None, "Loader", "(unavailable)"),
+        (("example", {}, dataarray_selection), "Loader", "example"),
+        (
+            (_local_loader, {}, dataarray_selection),
+            "Load Function",
+            repr(_local_loader),
+        ),
+    ):
+        details = _load_source_details_from_file(file_path, loader)
+        assert (details.loader_label, details.loader_text) == (label, text)
     assert _loader_callable_text(_missing_module_loader) == (
         "missing_erlab_loader_module.load"
     )
     assert _loader_callable_text(_missing_attr_loader) == "math.missing_loader"
 
-    math_code = _load_code_from_file_details(
+    math_code = _load_source_details_from_file(
         file_path,
         (math.sqrt, {"bad-key": 1}, dataarray_selection),
-    )
+    ).load_code
     assert math_code == (
         f'import math\n\ndata = math.sqrt({str(file_path)!r}, **{{"bad-key": 1}})'
     )
 
-    missing_module_code = _load_code_from_file_details(
+    missing_module_code = _load_source_details_from_file(
         file_path,
         (_missing_module_loader, {}, dataarray_selection),
-    )
+    ).load_code
     assert missing_module_code == (
         "import missing_erlab_loader_module\n\n"
         f"data = missing_erlab_loader_module.load({str(file_path)!r})"
@@ -714,19 +716,178 @@ def test_wrapper_source_data_replaced_uses_parent_fallback(
         wrapper = manager._tool_graph.root_wrappers[0]
         updated = test_data.copy(deep=True)
         updated.data = np.asarray(updated.data) * 7
-        propagated: list[tuple[str, xr.DataArray]] = []
+        reads = 0
 
-        monkeypatch.setattr(
-            wrapper.slicer_area, "_tool_source_parent_data", lambda: updated
-        )
-        monkeypatch.setattr(
-            manager._lineage_controller,
-            "_propagate_source_change_from_uid",
-            lambda uid, data: propagated.append((uid, data)),
-        )
+        def read():
+            nonlocal reads
+            reads += 1
+            return updated
 
+        monkeypatch.setattr(wrapper, "current_source_data", read)
+        wrapper._handle_source_data_replaced(object())
+        assert reads == 0
+        children = [
+            manager.add_imagetool_child(
+                itool(test_data, manager=False, execute=False),
+                wrapper.index,
+                source_spec=full_data(),
+                source_auto_update=True,
+                show=False,
+            )
+            for _ in range(2)
+        ]
+
+        # Registration reads the parent to compose each initial history.
+        reads = 0
         wrapper._handle_source_data_replaced(object())
 
-        assert len(propagated) == 1
-        assert propagated[0][0] == wrapper.uid
-        xr.testing.assert_identical(propagated[0][1], updated)
+        assert reads == 1
+        for uid in children:
+            xr.testing.assert_identical(
+                manager._child_node(uid).current_public_data(), updated
+            )
+
+
+@pytest.mark.parametrize("case", ["ordinary", "filtered", "promoted_1d", "no_array"])
+def test_graph_captures_the_signaled_public_data(manager_context, monkeypatch, case):
+    from erlab._provenance._operations import NormalizeOperation
+
+    arr = xr.DataArray(
+        np.arange(12.0).reshape(4, 3) + 1,
+        dims=("x", "y"),
+        coords={"x": [0.0, 1.0, 3.0, 7.0], "y": [0.0, 1.0, 2.0]},
+        attrs={"sample": ["original"]},
+        name="test",
+    )
+    if case == "promoted_1d":
+        arr = arr.isel(y=0, drop=True)
+    with manager_context() as manager:
+        tool = itool(arr, manager=False, execute=False)
+        index = manager.add_imagetool(tool, show=False, source_input_ndim=arr.ndim)
+        node = manager._node_for_target(index)
+        operations = manager._operations
+        operations.observe(node)
+        previous = operations.graph.current_revision(node.uid)
+        requested = []
+        data_for_role = node.data_for_role
+
+        def record(role, **kwargs):
+            requested.append(role)
+            return data_for_role(role, **kwargs)
+
+        monkeypatch.setattr(node, "data_for_role", record)
+        if case == "filtered":
+            tool.slicer_area.apply_filter_operation(
+                NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
+            )
+        elif case == "no_array":
+            node._handle_source_data_replaced(None)
+        else:
+            manager._data_replace(
+                [(arr + 3).assign_attrs(arr.attrs).rename(arr.name)], [index]
+            )
+
+        key = operations.graph.current_revision(node.uid)
+        assert key != previous
+        assert key in node.active_revision_ids()
+        if case != "filtered":
+            assert previous not in node.active_revision_ids()
+        assert requested.count("displayed") == (1 if case == "no_array" else 0)
+        expected = data_for_role("displayed")
+        stored = operations.graph.data(key)
+        xr.testing.assert_identical(stored, expected)
+        if case == "promoted_1d":
+            xr.testing.assert_identical(
+                stored, (arr + 3).assign_attrs(arr.attrs).rename(arr.name)
+            )
+        if case == "filtered":
+            assert not stored.equals(data_for_role("source"))
+        with pytest.raises(ValueError, match="read-only"):
+            expected.values[:] = -123
+        xr.testing.assert_identical(operations.graph.data(key), stored)
+
+
+@pytest.mark.parametrize("grid_size", [2, 512])
+def test_managed_operation_shares_published_result_on_create_and_refresh(
+    qtbot, manager_context, grid_size
+):
+    from erlab.interactive.imagetool.dialogs import InterpolationDialog
+
+    def window(data):
+        return itool(data, manager=False, execute=False)
+
+    spectrum = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+        name="source",
+    )
+    spectrum = spectrum.assign_coords(detector=spectrum + 100)
+    axis = np.linspace(0, 2, grid_size)
+    grid = xr.DataArray(
+        np.zeros((grid_size, grid_size)),
+        dims=("x", "y"),
+        coords={"x": axis, "y": axis},
+        name="grid",
+    )
+    with manager_context() as manager:
+        source = manager._node_for_target(
+            manager.add_imagetool(window(spectrum), show=False)
+        )
+        target = manager._node_for_target(
+            manager.add_imagetool(window(grid), show=False)
+        )
+        dialog = InterpolationDialog(source.slicer_area)
+        qtbot.addWidget(dialog)
+        dialog.target_tabs.setCurrentIndex(1)
+        dialog.target_tool_selector.set_current_uid(target.uid)
+        dialog.accept()
+        child = manager._child_node(source._childtool_indices[-1])
+        graph = manager._operations.graph
+
+        def check_published(expected):
+            key = graph.current_revision(child.uid)
+            public = child.slicer_area.displayed_data
+            stored = manager._provenance_revisions._captured_data(key)
+            xr.testing.assert_identical(public, expected)
+            captured = graph._displayed[key].data
+            for value in (public, stored):
+                for actual, reference in (
+                    (value, captured),
+                    (value.detector, captured.detector),
+                ):
+                    assert np.shares_memory(actual.values, reference.values)
+                    assert not actual.values.flags.writeable
+            return public
+
+        before = check_published(spectrum.interp_like(grid))
+        changed = grid.assign_coords(x=0.5 + 0.5 * grid.x)
+        target.slicer_area.replace_source_data(changed)
+        manager._set_metadata_node(child)
+        manager.refresh_revision_button.click()
+        check_published(spectrum.interp_like(changed))
+        xr.testing.assert_identical(before, spectrum.interp_like(grid))
+
+
+@pytest.mark.parametrize("nonuniform", [False, True])
+def test_managed_slicer_shares_the_owned_dimension_in_a_promoted_spectrum(
+    manager_context, nonuniform
+):
+    indices = np.arange(2048, dtype=np.float64)
+    if nonuniform:
+        indices[-1] += 0.5
+    spectrum = xr.DataArray(np.zeros_like(indices), dims="x", coords={"x": indices})
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(spectrum, manager=False, execute=False), show=False
+        )
+        area = manager._node_for_target(index).slicer_area
+        stored = area.displayed_data.x.values
+        rendered = area.data
+        assert len(rendered.stack_dim) == 1
+        assert ("x_idx" in rendered.dims) is nonuniform
+        assert not np.shares_memory(stored, indices)
+        assert np.shares_memory(rendered.x.values, stored)
+        assert not stored.flags.writeable
+        indices[:] = -1
+        assert rendered.x.values[-1] == (2047.5 if nonuniform else 2047.0)

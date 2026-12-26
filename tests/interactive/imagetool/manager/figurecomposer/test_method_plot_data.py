@@ -1227,7 +1227,6 @@ def test_figure_composer_axes_plot_data_helper_edges() -> None:
     )
     source_data = {"source": source_with_grid_coord}
 
-    assert method_plot_editor._plot_data_mode_text("unknown") == "Enter values"
     assert method_plot_editor._plot_value_display(None) == "Choose values"
     assert method_plot_data._plot_value_options(source_data, None) == ()
     assert method_plot_data._plot_value_options(source_data, "missing") == ()

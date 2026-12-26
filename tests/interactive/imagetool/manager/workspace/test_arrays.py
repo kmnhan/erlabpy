@@ -21,11 +21,11 @@ import xarray
 import xarray as xr
 
 import erlab
-import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab.interactive import _persistence_constants
+from erlab.utils import _netcdf
 from tests.interactive.imagetool.manager.workspace._support import (
     _assert_rich_workspace_attr,
     _hdf5_blosc2_level_codec,
@@ -158,10 +158,8 @@ def test_workspace_lazy_numeric_writes_bound_reads(monkeypatch, tmp_path):
         create_default_indexes=False,
     ) as opened:
         monkeypatch.setattr(h5py.Dataset, "__getitem__", read_values)
-        private_names = imagetool_serialization.private_coord_variable_names(
-            opened, name
-        )
-        restored = imagetool_serialization.restore_private_coords(opened, name)
+        private_names = _netcdf.private_coord_variable_names(opened, name)
+        restored = _netcdf.restore_private_coords(opened, name)
         assert not reads
         assert not restored[name].variable._in_memory
         assert not restored["Motor Position"].variable._in_memory
@@ -750,19 +748,10 @@ def test_workspace_dataset_encoding_persists_dask_chunksizes() -> None:
     }
 
 
-def test_workspace_chunksizes_rejects_invalid_chunk_shapes() -> None:
-    assert (
-        workspace_arrays._workspace_chunksizes_for_dataarray(
-            types.SimpleNamespace(chunks=((1,),), ndim=1, shape=(0,))
-        )
-        is None
-    )
-    assert (
-        workspace_arrays._workspace_chunksizes_for_dataarray(
-            types.SimpleNamespace(chunks=((0,),), ndim=1, shape=(5,))
-        )
-        is None
-    )
+@pytest.mark.parametrize("chunks", [(0,), (0, 5)])
+def test_workspace_encoding_skips_empty_first_chunk(chunks) -> None:
+    ds = xr.Dataset({"data": ("x", np.arange(sum(chunks)))}).chunk({"x": chunks})
+    assert workspace_arrays.workspace_dataset_encoding(ds, compress=False) == {}
 
 
 def test_workspace_xarray_path_helpers_cover_fallbacks(monkeypatch, tmp_path) -> None:
@@ -1292,19 +1281,23 @@ def test_workspace_file_manager_serialization_pins_exact_payload(tmp_path) -> No
             path,
             group_path="/legacy",
         )
-        assert store.serialized_object_ids == set()
+        assert store.serialized_reader_pin_snapshot().empty
         state = manager.__getstate__()
         legacy_manager.__getstate__()
-        assert store.serialized_object_ids == {"payload"}
-        assert store.serialized_legacy_group_paths == {"/legacy"}
+        pins = store.serialized_reader_pin_snapshot()
+        assert pins.object_ids == {"payload"}
+        assert pins.legacy_group_paths == {"/legacy"}
 
-        store.clear_serialized_reader_pins()
+        store.release_serialized_reader_pins(pins)
         forwarded_manager = workspace_arrays.WorkspaceFileManager.__new__(
             workspace_arrays.WorkspaceFileManager
         )
         forwarded_manager.__setstate__(state)
         forwarded_manager.__getstate__()
-        assert store.serialized_object_ids == {"payload"}
+        forwarded = store.serialized_reader_pin_snapshot()
+        assert forwarded.object_ids == {"payload"}
+        assert not forwarded.legacy_group_paths
+        store.release_serialized_reader_pins(forwarded)
         del manager, legacy_manager
         gc.collect()
 
@@ -1323,8 +1316,9 @@ def test_detached_workspace_file_manager_serialization_pins_legacy_group(
     manager.__getstate__()
 
     with workspace_store.WorkspaceStore(path) as store:
-        assert store.serialized_legacy_group_paths == {"/legacy"}
-        store.clear_serialized_reader_pins()
+        pins = store.serialized_reader_pin_snapshot()
+        assert pins.legacy_group_paths == {"/legacy"}
+        store.release_serialized_reader_pins(pins)
     manager.close()
 
 
@@ -1384,11 +1378,13 @@ def test_workspace_dask_tokenization_pins_only_serialized_graph(tmp_path) -> Non
             chunks={},
         )
         try:
-            assert store.serialized_object_ids == set()
+            assert store.serialized_reader_pin_snapshot().empty
             pickle.dumps(
                 opened[_persistence_constants.ITOOL_DATA_NAME].data.__dask_graph__()
             )
-            assert store.serialized_object_ids == {object_id}
+            pins = store.serialized_reader_pin_snapshot()
+            assert pins.object_ids == {object_id}
+            store.release_serialized_reader_pins(pins)
         finally:
             opened.close()
 
@@ -1487,7 +1483,7 @@ def test_workspace_root_attrs_require_valid_generation(tmp_path) -> None:
         h5_file.attrs["imagetool_workspace_schema_version"] = 5
 
     with pytest.raises(ValueError, match="no committed generation"):
-        workspace_arrays._read_workspace_root_attrs_h5py(path)
+        workspace_arrays._read_workspace_header(path)
 
     with h5py.File(path, "r+") as h5_file:
         generations = h5_file.create_group(
@@ -1496,7 +1492,7 @@ def test_workspace_root_attrs_require_valid_generation(tmp_path) -> None:
         generations.create_group("invalid-name")
         generations.create_group("00000000000000000001")
     with pytest.raises(ValueError, match="no valid committed generation"):
-        workspace_arrays._read_workspace_root_attrs_h5py(path)
+        workspace_arrays._read_workspace_header(path)
 
 
 @pytest.mark.parametrize("cache", [None, False])
@@ -1624,7 +1620,7 @@ def test_workspace_h5py_attrs_and_root_validation(tmp_path) -> None:
         pass
 
     with pytest.raises(ValueError, match="Not a valid workspace file"):
-        workspace_arrays._read_workspace_root_attrs_h5py(fname)
+        workspace_arrays._read_workspace_header(fname)
 
 
 def test_workspace_h5py_attrs_excludes_values_before_reading(
@@ -1824,7 +1820,7 @@ def test_workspace_h5py_fast_path_roundtrips_saved_tool_extra_blob(
 
     assert loaded is not None
     assert workspace_arrays._workspace_dataset_can_write_h5py(
-        imagetool_serialization.encode_private_coords(ds, data_name)
+        _netcdf.encode_private_coords(ds, data_name)
     )
     with h5py.File(fname, "r") as h5_file:
         assert hdf5plugin.Blosc2.filter_id in _hdf5_filter_ids(h5_file["0/tool/data_1"])
@@ -2126,6 +2122,78 @@ def test_workspace_h5py_fast_path_keeps_numeric_since_units(tmp_path) -> None:
     assert loaded.coords["elapsed"].attrs["units"] == "seconds since start"
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+def test_workspace_readers_distinguish_scalar_and_singleton_attrs(tmp_path, chunked):
+    path = tmp_path / "attrs.itws"
+    name = _persistence_constants.ITOOL_DATA_NAME
+    data = xr.DataArray(np.arange(6.0), coords={"x": np.arange(6)}, name=name)
+    for variable in (data, data.x):
+        variable.attrs.update(
+            temperature=30.0, offsets=np.array([0.1]), labels=["sample"]
+        )
+    if chunked:
+        data = data.chunk(x=2)
+    workspace_arrays._write_workspace_dataset_group_to_file(
+        path, "scan", data.to_dataset()
+    )
+    eager = workspace_arrays.load_workspace_dataset(path, "scan", data_name=name)
+    with workspace_arrays.open_workspace_dataset(path, "scan", chunks={}) as ds:
+        lazy = workspace_format._restore_workspace_dataset_attrs(ds)
+        for variable in (eager[name], eager.x, lazy[name], lazy.x):
+            attrs = variable.attrs
+            assert np.isscalar(attrs["temperature"])
+            assert attrs["temperature"] == 30
+            np.testing.assert_array_equal(
+                attrs["offsets"], np.array([0.1]), strict=True
+            )
+            assert attrs["labels"] == ["sample"]
+
+
+def test_report_attributes_keep_their_shape_with_a_referenced_input(tmp_path):
+    path = tmp_path / "report.itws"
+    name = _persistence_constants.SAVED_TOOL_DATA_NAME
+    report = xr.DataArray([1.0, 2.0], coords={"x": [1, 2]}, attrs={"temperature": 100})
+    ds = xr.Dataset(
+        {
+            name: (
+                _persistence_constants.SAVED_TOOL_DATA_REFERENCE_DIM,
+                np.empty(0, dtype=np.uint8),
+            ),
+            "result": report,
+        }
+    )
+    workspace_arrays._write_workspace_dataset_group_to_file(path, "fit", ds)
+    with workspace_arrays.open_workspace_dataset(path, "fit", chunks=None) as saved:
+        assert np.isscalar(saved.result.attrs["temperature"])
+        xr.testing.assert_identical(saved.result, report.rename("result"))
+
+
+def test_released_h5py_attributes_survive_checkpoint_link(tmp_path):
+    path = tmp_path / "linked.itws"
+    name = _persistence_constants.ITOOL_DATA_NAME
+    data = xr.DataArray(np.arange(6.0), coords={"x": np.arange(6)}, name=name)
+    workspace_arrays._write_workspace_dataset_group_to_file(
+        path, "scan", data.to_dataset()
+    )
+    with h5py.File(path, "r+") as file:
+        for key in (name, "x"):
+            attrs = file["scan"][key].attrs
+            attrs["temperature"] = 30.0
+            attrs["offsets"] = np.array([0.1], dtype=np.float32)
+        workspace_arrays._WorkspaceDatasetSharing._link_variables(
+            file, "checkpoint", data.to_dataset(), "scan"
+        )
+    eager = workspace_arrays.load_workspace_dataset(path, "checkpoint", data_name=name)
+    with workspace_arrays.open_workspace_dataset(path, "checkpoint", chunks={}) as ds:
+        for variable in (eager[name], eager.x, ds[name], ds.x):
+            assert np.isscalar(variable.attrs["temperature"])
+            np.testing.assert_array_equal(
+                variable.attrs["offsets"],
+                np.array([0.1], dtype=np.float32),
+                strict=True,
+            )
+
+
 def test_workspace_writer_roundtrips_non_native_attr_values_from_fast_path(
     tmp_path,
 ) -> None:
@@ -2293,7 +2361,7 @@ def test_workspace_h5py_fast_path_rejects_invalid_payloads(
     caplog, monkeypatch, tmp_path
 ) -> None:
     data_name = _persistence_constants.ITOOL_DATA_NAME
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
 
     assert not workspace_arrays._workspace_dataset_can_write_h5py(
         xr.Dataset(
@@ -2371,7 +2439,7 @@ def test_workspace_h5py_fast_path_rejects_invalid_payloads(
 def test_workspace_h5py_reader_rejects_malformed_groups(tmp_path) -> None:
 
     data_name = _persistence_constants.ITOOL_DATA_NAME
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
     fname = tmp_path / "malformed-reader.itws"
 
     with h5py.File(fname, "w") as h5_file:
@@ -2505,7 +2573,7 @@ def test_workspace_h5py_reader_rejects_malformed_groups(tmp_path) -> None:
 def test_workspace_h5py_reader_restores_legacy_spaced_coords(tmp_path) -> None:
 
     data_name = _persistence_constants.ITOOL_DATA_NAME
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
     fname = tmp_path / "legacy-spaced-coord.itws"
 
     with h5py.File(fname, "w") as h5_file:
@@ -2562,7 +2630,7 @@ def test_workspace_h5py_reader_restores_legacy_spaced_coords(tmp_path) -> None:
 def test_workspace_h5py_writer_replaces_groups_and_preserves_attrs(tmp_path) -> None:
 
     data_name = _persistence_constants.ITOOL_DATA_NAME
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
     fname = tmp_path / "writer-attrs.itws"
     ds = xr.Dataset(
         {

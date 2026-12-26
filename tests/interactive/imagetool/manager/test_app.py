@@ -30,10 +30,10 @@ import erlab.interactive.imagetool.manager._mainwindow as manager_mainwindow
 import erlab.interactive.imagetool.manager._updater_core as manager_updater_core
 import erlab.interactive.imagetool.manager._updater_gui as manager_updater_gui
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
+from erlab._provenance._model import ScriptInput
 from erlab.interactive._options.schema import AppOptions
 from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
 from erlab.interactive.imagetool._frozen_numba_cache import PyInstallerCacheLocator
-from erlab.interactive.imagetool._provenance._model import ScriptInput
 from erlab.interactive.imagetool.manager import load_in_manager
 from erlab.interactive.imagetool.manager._server import (
     AddDataPacket,
@@ -811,16 +811,18 @@ def test_manager_main_configure_packaged_runtime_caches_skips_source_launch(
     assert manager_main.sys.pycache_prefix is None
 
 
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
 def test_manager_main_configure_packaged_runtime_caches_sets_packaged_env(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, platform
 ) -> None:
+    monkeypatch.setattr(os, "environ", os.environ.copy())
     cache_root = tmp_path / "cache-root"
     monkeypatch.delenv("MPLCONFIGDIR", raising=False)
     monkeypatch.delenv("NUMBA_CACHE_DIR", raising=False)
     monkeypatch.delenv("NUMBA_CACHE_LOCATOR_CLASSES", raising=False)
     monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
     monkeypatch.setattr(manager_main.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(manager_main.sys, "platform", "win32")
+    monkeypatch.setattr(manager_main.sys, "platform", platform)
     monkeypatch.setattr(
         manager_main.sys, "_MEIPASS", str(tmp_path / "_MEI"), raising=False
     )
@@ -844,35 +846,18 @@ def test_manager_main_configure_packaged_runtime_caches_sets_packaged_env(
     pycache_dir = cache_dir / "python-pycache"
     assert os.environ["MPLCONFIGDIR"] == str(mpl_cache_dir)
     assert "NUMBA_CACHE_DIR" not in os.environ
-    assert (
-        os.environ["NUMBA_CACHE_LOCATOR_CLASSES"] == manager_main._NUMBA_CACHE_LOCATOR
-    )
-    assert fake_numba_config.CACHE_LOCATOR_CLASSES == manager_main._NUMBA_CACHE_LOCATOR
+    if platform == "win32":
+        locator = manager_main._NUMBA_CACHE_LOCATOR
+        assert os.environ["NUMBA_CACHE_LOCATOR_CLASSES"] == locator
+        assert locator == fake_numba_config.CACHE_LOCATOR_CLASSES
+    else:
+        assert "NUMBA_CACHE_LOCATOR_CLASSES" not in os.environ
+        assert fake_numba_config.CACHE_LOCATOR_CLASSES == ""
     assert os.environ["PYTHONPYCACHEPREFIX"] == str(pycache_dir)
     assert manager_main.sys.pycache_prefix == str(pycache_dir)
     assert manager_main.sys.dont_write_bytecode is False
     assert mpl_cache_dir.is_dir()
     assert pycache_dir.is_dir()
-
-
-def test_manager_main_packaged_numba_locator_is_windows_only(
-    tmp_path, monkeypatch
-) -> None:
-    monkeypatch.delenv("NUMBA_CACHE_LOCATOR_CLASSES", raising=False)
-    monkeypatch.setattr(manager_main.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(manager_main.sys, "platform", "darwin")
-    monkeypatch.setattr(
-        manager_main.sys, "_MEIPASS", str(tmp_path / "_MEI"), raising=False
-    )
-    monkeypatch.setattr(
-        manager_main.QtCore.QStandardPaths,
-        "writableLocation",
-        lambda location: str(tmp_path / "cache-root"),
-    )
-
-    manager_main._configure_packaged_runtime_caches()
-
-    assert "NUMBA_CACHE_LOCATOR_CLASSES" not in os.environ
 
 
 def test_packaged_numba_cache_locator_stabilizes_relative_paths(

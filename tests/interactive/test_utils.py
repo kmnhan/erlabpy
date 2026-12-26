@@ -6,7 +6,6 @@ import io
 import json
 import logging
 import sys
-import tempfile
 import types
 import typing
 import warnings
@@ -26,6 +25,25 @@ from qtpy import PYQT6, QtCore, QtGui, QtTest, QtWidgets
 import erlab.interactive._plot_state
 import erlab.interactive.colors
 import erlab.interactive.utils
+from erlab._provenance._model import (
+    FileDataSelection,
+    FileLoadSource,
+    FileReplayCall,
+    ScriptInput,
+    compose_full_provenance,
+    file_load,
+    full_data,
+    script,
+    selection,
+)
+from erlab._provenance._operations import (
+    ImageToolSelectionSourceBinding,
+    IselOperation,
+    ModelFitOperation,
+    ScriptCodeOperation,
+    _ModelFitParameterSpec,
+)
+from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
     create_entry,
@@ -43,28 +61,6 @@ from erlab.interactive._file_loaders import (
 )
 from erlab.interactive.imagetool import ImageTool
 from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
-from erlab.interactive.imagetool._provenance._model import (
-    FileDataSelection,
-    FileLoadSource,
-    FileReplayCall,
-    ScriptInput,
-    ToolProvenanceSpec,
-    compose_full_provenance,
-    file_load,
-    full_data,
-    script,
-    selection,
-)
-from erlab.interactive.imagetool._provenance._operations import (
-    ImageToolSelectionSourceBinding,
-    IselOperation,
-    ModelFitOperation,
-    ScriptCodeOperation,
-    _ModelFitParameterSpec,
-)
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_operation_code_trust_entries,
-)
 from erlab.interactive.imagetool.manager._dependency import _ManagerDependencyTracker
 from erlab.interactive.imagetool.manager._modelview import (
     _FIGURE_SOURCE_MIME,
@@ -74,8 +70,10 @@ from erlab.interactive.imagetool.manager._modelview import (
     _ImageToolWrapperItemModel,
 )
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._tool_graph import _ManagerToolGraph
+from erlab.interactive.imagetool.manager._workspace._state import _ManagerWorkspaceState
 from erlab.interactive.imagetool.manager._wrapper import (
     _ImageToolWrapper,
     _ManagedWindowNode,
@@ -2101,40 +2099,129 @@ def fit_result_ds():
     return test_data.xlm.modelfit("x", model=model, params={"a": 2, "b": 0})
 
 
-def test_save_fit_ui(qtbot, accept_dialog, fit_result_ds):
-    tmp_dir = tempfile.TemporaryDirectory()
-    filename = f"{tmp_dir.name}/fit_save.h5"
+def test_save_fit_ui(accept_dialog, fit_result_ds, tmp_path):
+    path = tmp_path / "fit_save.h5"
 
     def _go_to_file(dialog: QtWidgets.QFileDialog):
-        dialog.setDirectory(tmp_dir.name)
-        dialog.selectFile(filename)
+        dialog.setDirectory(str(tmp_path))
+        dialog.selectFile(str(path))
         focused = dialog.focusWidget()
         if isinstance(focused, QtWidgets.QLineEdit):
-            focused.setText("fit_save.h5")
+            focused.setText(path.name)
 
-    # Save fit
+    def _approve_file(dialog: QtWidgets.QMessageBox):
+        # A file change while the user reviews the model must not affect the result.
+        path.write_bytes(b"replaced")
+        (approve,) = (
+            button
+            for button in dialog.buttons()
+            if dialog.buttonRole(button) == QtWidgets.QMessageBox.ButtonRole.AcceptRole
+        )
+        approve.click()
+
     accept_dialog(lambda: save_fit_ui(fit_result_ds), pre_call=_go_to_file)
+    loaded = []
+    accept_dialog(
+        lambda: loaded.append(load_fit_ui()),
+        chained_dialogs=2,
+        pre_call=_go_to_file,
+        accept_call=[None, _approve_file],
+    )
+    (result,) = loaded
+    xr.testing.assert_identical(
+        result.drop_vars("modelfit_results"),
+        fit_result_ds.drop_vars("modelfit_results"),
+    )
+    np.testing.assert_allclose(
+        result.modelfit_results.item().eval(),
+        fit_result_ds.modelfit_results.item().eval(),
+    )
 
-    # Load fit
-    accept_dialog(lambda: load_fit_ui(), pre_call=_go_to_file)
 
-    tmp_dir.cleanup()
+@pytest.mark.parametrize("outcome", ["cancel", "deny", "changed", "invalid"])
+def test_load_fit_ui_requires_approval_before_decode(monkeypatch, tmp_path, outcome):
+    import xarray_lmfit
+
+    utils = erlab.interactive.utils
+    path = tmp_path / "selected.h5"
+    if outcome == "invalid":
+        path.write_bytes(b"invalid file")
+    else:
+        data = _fit_dataset_with_hint("expression").drop_vars("sample temperature")
+        xarray_lmfit.save_fit(data, path, engine="h5netcdf")
+    events = []
+
+    def review(_parent, manifest, **_kwargs):
+        events.append("review")
+        if outcome == "changed":
+            manifest.entries[0].context["changed"] = True
+        return outcome != "deny"
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "exec", lambda _: outcome != "cancel")
+    monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda _: [str(path)])
+    monkeypatch.setattr(utils, "confirm_code_trust", review)
+    monkeypatch.setattr(
+        fit_serialization,
+        "deserialize_dataset",
+        lambda _: pytest.fail("Unexpected decode"),
+    )
+    monkeypatch.setattr(
+        utils.MessageDialog, "critical", lambda *_: events.append("error")
+    )
+    assert load_fit_ui() is None
+    assert events == {"cancel": [], "invalid": ["error"]}.get(outcome, ["review"])
+
+
+@pytest.mark.parametrize("kind", ["builtin", "erlab", "netcdf3", "coefficients"])
+def test_load_fit_ui_safe_inputs_need_no_review(monkeypatch, tmp_path, kind):
+    import xarray_lmfit
+
+    utils = erlab.interactive.utils
+    path = tmp_path / "selected.nc"
+    if kind == "erlab":
+        data = _fit_dataset_with_hint("erlab")
+        path.write_bytes(fit_serialization.serialize_dataset(data).tobytes())
+    elif kind == "coefficients":
+        data = xr.Dataset(
+            {"modelfit_coefficients": ("param", [0.1, 0.2])},
+            coords={"param": ["c0", "c1"]},
+        )
+        data.to_netcdf(path, engine="h5netcdf")
+    else:
+        data = _fit_dataset_with_hint("builtin").drop_vars("sample temperature")
+        xarray_lmfit.save_fit(
+            data, path, engine="scipy" if kind == "netcdf3" else "h5netcdf"
+        )
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "exec", lambda _: True)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "selectedFiles", lambda _: [str(path)])
+    monkeypatch.setattr(
+        utils, "confirm_code_trust", lambda *_a, **_k: pytest.fail("Unexpected review")
+    )
+    monkeypatch.setattr(
+        utils.MessageDialog, "critical", lambda *_: pytest.fail("Load failed")
+    )
+    result = load_fit_ui()
+    xr.testing.assert_identical(
+        result.modelfit_coefficients, data.modelfit_coefficients
+    )
+    if kind != "coefficients":
+        np.testing.assert_allclose(
+            result.modelfit_results.item().eval(), data.modelfit_results.item().eval()
+        )
 
 
 def test_fit_dataset_private_coord_data_name_edge_cases() -> None:
-    utils = erlab.interactive.utils
-
-    assert utils._fit_dataset_private_coord_data_name(xr.Dataset()) is None
+    assert fit_serialization.private_coord_data_name(xr.Dataset()) is None
     result_only = xr.Dataset({"modelfit_results": xr.DataArray("serialized")})
-    assert utils._fit_dataset_private_coord_data_name(result_only) == "modelfit_results"
+    assert fit_serialization.private_coord_data_name(result_only) == "modelfit_results"
 
 
 def test_empty_fit_dataset_blob_roundtrip_has_no_private_coord_data() -> None:
-    utils = erlab.interactive.utils
     empty = xr.Dataset()
 
-    blob = utils._serialize_fit_dataset_blob(empty)
-    restored = utils._deserialize_fit_dataset_blob(blob)
+    blob = fit_serialization.serialize_dataset(empty)
+    restored = fit_serialization.deserialize_dataset(blob)
 
     xr.testing.assert_identical(restored, empty)
 
@@ -2173,7 +2260,7 @@ def _fit_dataset_with_hint(kind: str = "builtin") -> xr.Dataset:
 def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released):
     import xarray_lmfit
 
-    from erlab.interactive._fit_code_trust import lmfit_result_code_entry
+    from erlab._provenance._fit_code_trust import lmfit_result_code_entry
 
     dataset = _fit_dataset_with_hint(kind)
     original = dataset.modelfit_results.item()
@@ -2186,7 +2273,7 @@ def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released)
             external.modelfit_results.item().eval(), original.eval()
         )
     else:
-        blob = erlab.interactive.utils._serialize_fit_dataset_blob(dataset)
+        blob = fit_serialization.serialize_dataset(dataset)
 
     for _roundtrip in range(2):
         entry = lmfit_result_code_entry(
@@ -2198,7 +2285,7 @@ def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released)
             or (released and kind.startswith("erlab") and _roundtrip == 0)
         )
         assert (entry is not None) is requires_code
-        restored = erlab.interactive.utils._deserialize_fit_dataset_blob(blob)
+        restored = fit_serialization.deserialize_dataset(blob)
         xr.testing.assert_identical(
             restored.drop_vars("modelfit_results"),
             dataset.drop_vars("modelfit_results"),
@@ -2216,7 +2303,7 @@ def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released)
                 parameter.expr,
                 parameter.vary,
             )
-        normalized = erlab.interactive.utils._normalize_fit_dataset_blob(blob)
+        normalized = fit_serialization.normalize_dataset(blob)
         if kind == "callable":
             np.testing.assert_array_equal(normalized, blob)
         normalized_entry = lmfit_result_code_entry(
@@ -2227,18 +2314,19 @@ def test_fit_dataset_blob_preserves_model_data_and_code_boundary(kind, released)
         )
         if kind == "expression":
             assert normalized_entry.execution_identity() == entry.execution_identity()
-        normalized_dataset = erlab.interactive.utils._deserialize_fit_dataset_blob(
-            normalized
-        )
+        normalized_dataset = fit_serialization.deserialize_dataset(normalized)
         xr.testing.assert_identical(
             normalized_dataset.drop_vars("modelfit_results"),
             dataset.drop_vars("modelfit_results"),
         )
-        blob = erlab.interactive.utils._serialize_fit_dataset_blob(restored)
+        blob = fit_serialization.serialize_dataset(restored)
 
 
 @pytest.mark.parametrize("consumer", ["figure", "provenance"])
 def test_builtin_fit_result_consumers_need_no_code_approval(qtbot, consumer):
+    from erlab._provenance._model import parse_tool_provenance_spec
+    from erlab._provenance._operations import CorrectWithEdgeOperation
+    from erlab._provenance._trust import provenance_requires_code_trust
     from erlab.interactive._figurecomposer import (
         FigureComposerTool,
         FigureOperationState,
@@ -2246,15 +2334,6 @@ def test_builtin_fit_result_consumers_need_no_code_approval(qtbot, consumer):
         _rendering,
     )
     from erlab.interactive._figurecomposer._fit_sources import FigureFitSourceSnapshot
-    from erlab.interactive.imagetool._provenance._model import (
-        parse_tool_provenance_spec,
-    )
-    from erlab.interactive.imagetool._provenance._operations import (
-        CorrectWithEdgeOperation,
-    )
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_requires_code_trust,
-    )
 
     dataset = _fit_dataset_with_hint()
     if consumer == "figure":
@@ -2326,8 +2405,8 @@ def test_fit_dataset_blob_restores_multipeak_components(nested, prefix) -> None:
         {"spectrum_modelfit_results": xr.DataArray([[result, result]], dims=("a", "b"))}
     )
 
-    restored = erlab.interactive.utils._deserialize_fit_dataset_blob(
-        erlab.interactive.utils._serialize_fit_dataset_blob(dataset)
+    restored = fit_serialization.deserialize_dataset(
+        fit_serialization.serialize_dataset(dataset)
     )
 
     assert restored.spectrum_modelfit_results.shape == (1, 2)
@@ -3200,7 +3279,7 @@ def test_better_axis_item_preserves_negative_axis_scale_si_prefix(qtbot) -> None
 def test_tool_window_reload_refresh_ignores_deleted_file_menu(qtbot) -> None:
     tool = erlab.interactive.utils.ToolWindow()
     qtbot.addWidget(tool)
-    tool._set_managed_source_reload(lambda: True, lambda: True)
+    tool._set_input_resolver(lambda: ({}, ()))
 
     menu = tool._tool_file_menu
     menu.deleteLater()
@@ -3208,7 +3287,7 @@ def test_tool_window_reload_refresh_ignores_deleted_file_menu(qtbot) -> None:
     QtWidgets.QApplication.processEvents()
     qtbot.wait_until(lambda: not qt_is_valid(menu), timeout=1000)
 
-    tool._set_managed_source_reload(None)
+    tool._set_input_resolver(None)
     assert not tool.reload_source_data()
 
 
@@ -3234,44 +3313,6 @@ def test_reload_unavailable_dialog_executes_information_message(
     assert result == int(QtWidgets.QDialog.DialogCode.Accepted)
     assert exec_calls
     assert exec_calls[0].informativeText() == "specific reason"
-
-
-def test_tool_window_reload_unavailable_reason_falls_back_after_callback_error(
-    qtbot,
-    monkeypatch,
-) -> None:
-    tool = erlab.interactive.utils.ToolWindow()
-    qtbot.addWidget(tool)
-    unavailable_reasons: list[str] = []
-    monkeypatch.setattr(
-        erlab.interactive.utils,
-        "_show_reload_unavailable_dialog",
-        lambda _parent, reason: unavailable_reasons.append(reason),
-    )
-
-    tool._set_managed_source_reload(
-        lambda: True,
-        lambda: False,
-        lambda: "custom reason",
-    )
-    assert tool._source_reload_unavailable_reason() == "custom reason"
-    assert tool.reload_data_action.isVisible()
-    assert tool.reload_data_action.isEnabled()
-    tool._set_managed_source_reload(lambda: True, lambda: False)
-    assert tool._source_reload_unavailable_reason()
-
-    def _raise_reason() -> str:
-        raise RuntimeError("boom")
-
-    tool._set_managed_source_reload(
-        lambda: True,
-        lambda: False,
-        _raise_reason,
-    )
-    assert not tool.reload_source_data()
-    assert unavailable_reasons
-    assert unavailable_reasons[-1]
-    assert unavailable_reasons[-1] == tool.reload_data_action.toolTip()
 
 
 def test_close_shortcut_reaches_child_line_edit(qtbot) -> None:
@@ -3459,7 +3500,9 @@ def test_close_shortcut_filter_ignores_missing_callback(qtbot) -> None:
     assert not event.isAccepted()
 
 
-def test_qt_object_is_valid_uses_shiboken_when_available(monkeypatch) -> None:
+def test_qt_object_is_valid_uses_shiboken_when_available(
+    monkeypatch, reloadable_interactive_utils
+) -> None:
     sentinel = object()
     other = object()
     calls: list[object] = []
@@ -3471,38 +3514,29 @@ def test_qt_object_is_valid_uses_shiboken_when_available(monkeypatch) -> None:
 
     fake_shiboken6.isValid = _fake_is_valid
 
-    try:
-        with monkeypatch.context() as context:
-            context.setattr(qtpy, "PYSIDE6", True, raising=False)
-            context.setattr(qtpy, "PYQT6", False, raising=False)
-            context.setitem(sys.modules, "shiboken6", fake_shiboken6)
+    monkeypatch.setattr(qtpy, "PYSIDE6", True)
+    monkeypatch.setattr(qtpy, "PYQT6", False)
+    monkeypatch.setitem(sys.modules, "shiboken6", fake_shiboken6)
+    reloaded = importlib.reload(reloadable_interactive_utils)
 
-            reloaded = importlib.reload(erlab.interactive.utils)
-
-            assert reloaded._qt_object_is_valid(sentinel)
-            assert not reloaded._qt_object_is_valid(other)
-            assert not reloaded._qt_object_is_valid(None)
-            assert calls.count(sentinel) == 1
-            assert calls.count(other) == 1
-            assert None not in calls
-    finally:
-        importlib.reload(erlab.interactive.utils)
+    assert reloaded._qt_object_is_valid(sentinel)
+    assert not reloaded._qt_object_is_valid(other)
+    assert not reloaded._qt_object_is_valid(None)
+    assert calls == [sentinel, other]
 
 
-def test_toolwindow_subclass_checks_survive_utils_reload(qtbot) -> None:
-    class _ReloadedBaseTool(erlab.interactive.utils.ToolWindow):
+def test_toolwindow_subclass_checks_survive_utils_reload(
+    qtbot, reloadable_interactive_utils
+) -> None:
+    class _ReloadedBaseTool(reloadable_interactive_utils.ToolWindow):
         pass
 
-    try:
-        reloaded = importlib.reload(erlab.interactive.utils)
+    reloaded = importlib.reload(reloadable_interactive_utils)
+    tool = _ReloadedBaseTool()
+    qtbot.addWidget(tool)
 
-        tool = _ReloadedBaseTool()
-        qtbot.addWidget(tool)
-
-        assert issubclass(_ReloadedBaseTool, reloaded.ToolWindow)
-        assert isinstance(tool, reloaded.ToolWindow)
-    finally:
-        importlib.reload(erlab.interactive.utils)
+    assert issubclass(_ReloadedBaseTool, reloaded.ToolWindow)
+    assert isinstance(tool, reloaded.ToolWindow)
 
 
 def test_format_kwargs_treats_python_keywords_as_mapping_keys() -> None:
@@ -4585,6 +4619,122 @@ def test_tool_window_output_definition_rejects_duplicate_normalized_ids() -> Non
         _DuplicateOutputTool._image_output_definitions()
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "additional", "message"),
+    [
+        ("", "b", True, "non-empty"),
+        ("a", None, True, "non-empty"),
+        (_persistence_constants.SAVED_TOOL_DATA_NAME, "b", True, "reserved"),
+        ("a", "a", True, "Duplicate"),
+        ("a", "b", False, "one primary"),
+        (None, "b", True, "one primary"),
+    ],
+)
+def test_tool_window_rejects_ambiguous_results(first, second, additional, message):
+    output = erlab.interactive.utils.ToolImageOutputDefinition
+
+    class _InvalidTool(_PersistentTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "input.a": output("_first", result_key=first),
+            "input.b": output(
+                "_second", result_key=second, additional_result=additional
+            ),
+        }
+
+    with pytest.raises(ValueError, match=message):
+        _InvalidTool._result_definitions()
+
+
+def test_declared_outputs_import_values_without_executing_code(qtbot) -> None:
+    from erlab._provenance._graph import ImportedResult
+
+    output = erlab.interactive.utils.ToolImageOutputDefinition
+    declaration = erlab.interactive.utils.ToolScriptProvenanceDefinition(
+        start_label="Start from input",
+        operations_method="_select",
+        active_name_method="_name",
+    )
+
+    class _PairTool(_PersistentTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "pair.first": output("_first", result_key="first", provenance=declaration),
+            "pair.last": output(
+                "_last",
+                result_key="last",
+                provenance=declaration,
+                additional_result=True,
+            ),
+        }
+
+        def _first(self):
+            return self.tool_data.isel(x=0).rename("first")
+
+        def _last(self):
+            return self.tool_data.isel(x=-1).rename("last")
+
+        def _name(self, *, data, primary_input):
+            return data.name
+
+        def _select(self, *, data, primary_input):
+            pytest.fail("A code renderer cannot supply an operation for imported data")
+
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    tool = _PairTool(data)
+    qtbot.addWidget(tool)
+    result = tool._initial_calculation()
+    assert isinstance(result, ImportedResult)
+    xr.testing.assert_identical(result.data, data.isel(x=0).rename("first"))
+    xr.testing.assert_identical(
+        result.outputs["pair.last"], data.isel(x=-1).rename("last")
+    )
+
+
+def test_tool_results_require_one_complete_calculation(qtbot) -> None:
+    output = erlab.interactive.utils.ToolImageOutputDefinition
+
+    class _PairTool(_PersistentTool):
+        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+            "pair.mean": output("_mean", result_key="mean"),
+            "pair.std": output("_std", result_key="std", additional_result=True),
+        }
+        deviation = None
+        average = None
+
+        def _mean(self):
+            return self.average
+
+        def _std(self):
+            return self.deviation
+
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    tool = _PairTool(data)
+    qtbot.addWidget(tool)
+    tool.average = data.mean("y")
+    with pytest.raises(ValueError, match="incomplete"):
+        tool.to_dataset()
+    tool.deviation = 1.0
+    with pytest.raises(TypeError, match="DataArray"):
+        tool._initial_calculation()
+    tool.deviation = data.std("y")
+    with (
+        tool._save_tool_data_reference_context(graph_results=frozenset({"mean"})),
+        pytest.raises(ValueError, match="workspace checkpoints"),
+    ):
+        tool.to_dataset()
+    assert tool.to_dataset()["std"].size
+
+    class _ConflictingTool(_PairTool):
+        def _persistence_data_items(self):
+            return {**super()._persistence_data_items(), "std": self.tool_data}
+
+    conflict = _ConflictingTool(data)
+    qtbot.addWidget(conflict)
+    conflict.average = tool.average
+    conflict.deviation = tool.deviation
+    with pytest.raises(ValueError, match="conflicts"):
+        conflict.to_dataset()
+
+
 def test_tool_script_provenance_rejects_invalid_expression(qtbot) -> None:
     class _DummyState(pydantic.BaseModel):
         value: int = 0
@@ -4882,63 +5032,19 @@ def test_tool_window_copy_provenance_code_handles_empty_specs(
     assert copied == [expected_code]
 
 
-def test_tool_window_output_target_cleanup_branches(qtbot, monkeypatch) -> None:
-    manager_module = erlab.interactive.imagetool.manager
+def test_standalone_output_destruction_keeps_the_new_target(qtbot) -> None:
     tool = _PersistentTool(xr.DataArray(np.arange(4.0), dims=("x",), name="data"))
     qtbot.addWidget(tool)
-
-    tool._output_imagetool_targets["out"] = "child"
-    monkeypatch.setattr(manager_module, "_manager_instance", None)
+    first = QtWidgets.QWidget()
+    second = QtWidgets.QWidget()
+    tool._track_standalone_output("out", first)
+    tool._track_standalone_output("out", second)
+    with qtbot.wait_signal(first.destroyed):
+        first.deleteLater()
+    assert tool._output_imagetool_target("out") is second
+    with qtbot.wait_signal(second.destroyed):
+        second.deleteLater()
     assert tool._output_imagetool_target("out") is None
-    assert "out" not in tool._output_imagetool_targets
-
-    widget = QtWidgets.QWidget()
-    qtbot.addWidget(widget)
-    tool._output_imagetool_targets["out"] = widget
-    monkeypatch.setattr(erlab.interactive.utils, "qt_is_valid", lambda *_args: False)
-    assert tool._output_imagetool_target("out") is None
-
-    class _FakeManager:
-        def __init__(self) -> None:
-            self._tool_graph = _ManagerToolGraph()
-
-        def _node_uid_from_window(self, window: object) -> str:
-            assert window is tool
-            return "parent"
-
-        def _node_for_target(self, target: int | str) -> object:
-            return self._tool_graph.node(target)
-
-    fake_manager = _FakeManager()
-    monkeypatch.setattr(manager_module, "_manager_instance", fake_manager)
-    monkeypatch.setattr(erlab.interactive.utils, "qt_is_valid", lambda *_args: True)
-
-    stale_widget = QtWidgets.QWidget()
-    qtbot.addWidget(stale_widget)
-    tool._output_imagetool_targets["out"] = stale_widget
-    assert tool._output_imagetool_target("out") is None
-    assert "out" not in tool._output_imagetool_targets
-
-    tool._output_imagetool_targets["out"] = "missing"
-    assert tool._output_imagetool_target("out") is None
-
-    fake_manager._tool_graph.nodes["wrong-parent"] = types.SimpleNamespace(
-        is_imagetool=True,
-        parent_uid="other",
-    )
-    tool._output_imagetool_targets["out"] = "wrong-parent"
-    assert tool._output_imagetool_target("out") is None
-
-    fake_manager._tool_graph.nodes["child"] = types.SimpleNamespace(
-        is_imagetool=True,
-        parent_uid="parent",
-    )
-    tool._output_imagetool_targets["out"] = "child"
-    assert tool._output_imagetool_target("out") == "child"
-
-    del tool._output_imagetool_targets
-    tool._clear_output_imagetool_target_if_matches("out", "child")
-    assert tool._output_imagetool_targets == {}
 
 
 def test_tool_window_prompt_existing_output_choices(qtbot, monkeypatch) -> None:
@@ -5329,11 +5435,11 @@ def test_tool_window_source_refresh_guards(qtbot, monkeypatch) -> None:
     tool._source_refreshing = True
     tool._rerun_source_refresh()
     tool._source_refreshing = False
-    tool._source_refresh_deferred = True
+    tool._standalone_refresh_deferred = True
     tool._rerun_source_refresh()
     assert update_calls == []
 
-    tool._source_refresh_deferred = False
+    tool._standalone_refresh_deferred = False
     tool._source_auto_update = False
     tool._rerun_source_refresh()
     assert update_calls == []
@@ -6274,9 +6380,26 @@ def test_tool_window_rejects_unreplayable_saved_source_reference() -> None:
             )
 
 
+@pytest.mark.parametrize("name", ["denoised", "unknown"])
+def test_tool_window_requires_the_saved_graph_result(name) -> None:
+    from erlab.interactive._dntool import DenoiseTool
+
+    with pytest.raises(ValueError, match=name):
+        DenoiseTool._resolve_saved_tool_data_reference(
+            name,
+            {"kind": "graph_result"},
+            xr.Dataset(),
+            source_parent_data=None,
+            reference_resolver=lambda _reference: None,
+        )
+
+
 def test_tool_window_resolves_saved_reference_errors() -> None:
     data = xr.DataArray(np.arange(2.0), dims=("x",))
     ds = xr.Dataset({_persistence_constants.SAVED_TOOL_DATA_NAME: data})
+    ds.attrs[_persistence_constants.TOOL_SOURCE_SPEC_ATTR] = (
+        full_data().model_dump_json()
+    )
 
     with pytest.raises(ValueError, match="parent data is unavailable"):
         erlab.interactive.utils.ToolWindow._resolve_saved_tool_data_reference(
@@ -6315,54 +6438,41 @@ def test_tool_window_resolves_saved_reference_errors() -> None:
         )
 
 
-def test_tool_window_saved_source_reference_authorizes_before_execution(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    data = xr.DataArray(np.arange(4.0), dims=("x",), coords={"x": np.arange(4.0)})
-    operation = _expression_fit_operation()
+def test_tool_window_saved_source_reference_authorizes_before_execution() -> None:
+    from unittest.mock import patch
+
+    from erlab.extensions import _routine
+
+    x = np.arange(4.0)
+    data = xr.DataArray(x, coords={"x": x})
     ds = xr.Dataset({_persistence_constants.SAVED_TOOL_DATA_NAME: data})
-    ds.attrs[_persistence_constants.TOOL_SOURCE_SPEC_ATTR] = json.dumps(
-        full_data(operation).model_dump(mode="json")
-    )
-    executions: list[None] = []
+    ds.attrs[_persistence_constants.TOOL_SOURCE_SPEC_ATTR] = full_data(
+        _expression_fit_operation()
+    ).model_dump_json()
 
-    def apply(
-        operation: ModelFitOperation,
-        source: xr.DataArray,
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        entries = provenance_operation_code_trust_entries(
-            operation,
-            location_prefix="runtime-operation",
-        )
-        assert execution_capability_allows(authorization, entries)
-        executions.append(None)
-        return source
-
-    monkeypatch.setattr(ModelFitOperation, "apply", apply)
-
-    with pytest.raises(ValueError, match="untrusted code"):
-        erlab.interactive.utils.ToolWindow._resolve_saved_tool_data_reference(
+    def resolve(trust):
+        return erlab.interactive.utils.ToolWindow._resolve_saved_tool_data_reference(
             "data",
             {"kind": "parent_source"},
             ds,
             source_parent_data=data,
             reference_resolver=None,
-            document_trust=untrusted_document_trust(),
+            document_trust=trust,
         )
-    assert executions == []
 
-    resolved = erlab.interactive.utils.ToolWindow._resolve_saved_tool_data_reference(
-        "data",
-        {"kind": "parent_source"},
-        ds,
-        source_parent_data=data,
-        reference_resolver=None,
-        document_trust=new_document_trust(),
-    )
-    xr.testing.assert_identical(resolved, data)
-    assert executions == [None]
+    with patch.object(
+        _routine, "run_stored_python", wraps=_routine.run_stored_python
+    ) as dispatch:
+        with pytest.raises(ValueError, match="untrusted code"):
+            resolve(untrusted_document_trust())
+        dispatch.assert_not_called()
+
+        resolved = resolve(new_document_trust())
+        dispatch.assert_called_once()
+
+    # The saved model is c0 * (1 + 2 * x).
+    basis = 1 + 2 * x
+    assert resolved.item() == pytest.approx((basis @ x) / (basis @ basis))
 
 
 def test_tool_window_manifest_includes_saved_source_expressions() -> None:
@@ -6435,10 +6545,8 @@ def _released_tool_fit_input(kind: str):
 
     import xarray_lmfit
 
-    from erlab.interactive.imagetool._provenance._code import _FIT_DATASET_MARKER
-    from erlab.interactive.imagetool._provenance._operations import (
-        CorrectWithEdgeOperation,
-    )
+    from erlab._provenance._code import _FIT_DATASET_MARKER
+    from erlab._provenance._operations import CorrectWithEdgeOperation
 
     fitted = _fit_dataset_with_hint(
         "callable" if kind == "callable" else f"erlab-{kind}"
@@ -6469,7 +6577,6 @@ def _released_tool_fit_input(kind: str):
 def test_standalone_tool_adopts_released_fit_provenance(
     qtbot, tmp_path, monkeypatch, kind, signed
 ) -> None:
-    from erlab.analysis.fit import _serialization as fit_serialization
     from erlab.interactive._code_trust import document_trust_is_trusted
     from erlab.interactive._code_trust._application import (
         reset_saved_code_trust,
@@ -6540,7 +6647,8 @@ def test_standalone_tool_adopts_released_fit_provenance(
     )
     capability = restored._issue_code_execution_capability(entries)
     xr.testing.assert_identical(spec.apply(data, authorization=capability), expected)
-    assert loads
+    # Only data-only models can be decoded in the host.
+    assert bool(loads) is (kind == "builtin")
     saved = tmp_path / "normalized-tool.h5"
     restored.to_file(saved)
     signed_copy = _PersistentTool.from_file(saved)
@@ -6577,13 +6685,11 @@ def test_standalone_tool_normalizes_approved_provenance_before_save(qtbot) -> No
 def test_standalone_fit_child_save_refresh_save_preserves_trust(
     qtbot, tmp_path, auto_update
 ) -> None:
+    from erlab._code_trust import CodeTrustReason
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab._provenance._trust import provenance_code_trust_entries
     from erlab.interactive._code_trust import document_trust_is_trusted
-    from erlab.interactive._code_trust._core import CodeTrustReason
     from erlab.interactive._fit1d import Fit1DTool
-    from erlab.interactive.imagetool._provenance._operations import NormalizeOperation
-    from erlab.interactive.imagetool._provenance._trust import (
-        provenance_code_trust_entries,
-    )
 
     _data, corrected, released_input = _released_tool_fit_input("builtin")
     parent = ImageTool(corrected)
@@ -6707,7 +6813,6 @@ def _saved_imagetool_with_fit_provenance(qtbot, tmp_path, kind):
 def test_external_imagetool_fit_child_requires_provenance_approval(
     qtbot, tmp_path, monkeypatch, kind
 ) -> None:
-    from erlab.analysis.fit import _serialization as fit_serialization
     from erlab.interactive._code_trust import document_trust_is_trusted
     from erlab.interactive._code_trust._application import reset_saved_code_trust
     from erlab.interactive._fit1d import Fit1DTool
@@ -6738,7 +6843,7 @@ def test_external_imagetool_fit_child_requires_provenance_approval(
         child.refit_on_source_update_check.setChecked(False)
         expected = child.tool_data.copy(deep=True)
         inherited = child.script_inputs
-        assert tuple(child._script_inputs_code_trust_entries(inherited))
+        assert tuple(child._input_code_trust_entries(inherited))
         assert not document_trust_is_trusted(child._current_document_trust())
         assert child.reload_source_data()
         assert child.script_inputs == inherited
@@ -6894,9 +6999,8 @@ def test_managed_imagetool_duplicates_transfer_host_provenance_approval(
 def test_standalone_refresh_adopts_physical_data_without_authorizing_new_code(
     qtbot, tmp_path, monkeypatch, deferred, incoming_kind
 ) -> None:
-    from erlab.analysis.fit import _serialization as fit_serialization
+    from erlab._code_trust import CodeTrustReason
     from erlab.interactive._code_trust import document_trust_is_trusted
-    from erlab.interactive._code_trust._core import CodeTrustReason
 
     _data, previous_data, previous_input = _released_tool_fit_input(
         "callable" if incoming_kind == "expression" else "expression"
@@ -6936,7 +7040,7 @@ def test_standalone_refresh_adopts_physical_data_without_authorizing_new_code(
     assert tool.script_inputs == (refreshed,)
     xr.testing.assert_identical(tool.tool_data, expected)
     assert not document_trust_is_trusted(tool._current_document_trust())
-    entries = tuple(tool._script_inputs_code_trust_entries((refreshed,)))
+    entries = tuple(tool._input_code_trust_entries((refreshed,)))
     assert entries
     assert tool._issue_code_execution_capability(entries) is None
     monkeypatch.setattr(
@@ -7577,6 +7681,9 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     class _FakeManager(QtWidgets.QWidget):
         def __init__(self) -> None:
             super().__init__()
+            self._workspace_state = _ManagerWorkspaceState()
+            self._operations = _ManagedOperations(self)
+            self._provenance_revisions = self._operations.revisions
             self.tree_view = _FakeTreeView()
             self.updated: list[str] = []
             self.propagated: list[tuple[str, object | None]] = []
@@ -7590,12 +7697,14 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
             self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.retired_windows: list[QtWidgets.QWidget] = []
-            self.interaction_activity_count = 0
             self._tool_graph = _ManagerToolGraph(self._handle_node_change)
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
+            self._dependency_tracker = _ManagerDependencyTracker(
+                self._tool_graph, operation_graph=lambda: self._operations.graph
+            )
             self._workspace_controller = types.SimpleNamespace(
-                _configure_tool_code_trust=lambda _tool, **_kwargs: None,
+                _prepare_tool_code_trust=lambda _tool, **_kwargs: lambda: None,
+                _install_workspace_save_shortcut=lambda _tool, **_kwargs: None,
                 _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,
             )
             self._lineage_controller = types.SimpleNamespace(
@@ -7670,9 +7779,6 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
             with contextlib.suppress(ValueError):
                 self.retired_windows.remove(widget)
 
-        def _note_interaction_activity(self) -> None:
-            self.interaction_activity_count += 1
-
         def _queue_idle_work(
             self,
             _key: typing.Hashable,
@@ -7720,7 +7826,7 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     image_node = _ManagedWindowNode(
         manager,
         "image-child",
-        None,
+        node.uid,
         None,
         window_kind="imagetool",
     )
@@ -7748,10 +7854,9 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
         )
 
     image_node.set_output_binding("out", auto_update=True, state="stale")
-    assert image_node.output_id == "out"
-    assert image_node._source_state == "stale"
-    assert image_node._source_auto_update is True
-    assert image_node._output_id == "out"
+    assert image_node.output_binding == (node.uid, "out")
+    assert image_node.source_state == "stale"
+    assert image_node.source_auto_update
     assert manager.tree_view.refreshed[-1] == "image-child"
 
     source_spec = full_data()
@@ -7772,7 +7877,6 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     assert node.source_state == "stale"
     assert node.source_auto_update is True
     assert node.has_source_binding is True
-    assert node.tree_uid_text == "child"
     with pytest.raises(TypeError, match="Window transfer"):
         node.take_window()
 
@@ -7836,21 +7940,61 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
     assert node.imagetool is None
 
 
-def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
-    parent_data = xr.DataArray(np.arange(4.0), dims=("x",), name="parent")
+def test_managed_imagetool_materializes_selection_before_display(
+    manager_context,
+) -> None:
+    data = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"), name="scan")
+    binding = ImageToolSelectionSourceBinding(
+        selection_mode="isel", selection_indexers={"x": slice(0, 2)}
+    )
+    with manager_context() as manager:
+        index = manager.add_imagetool(ImageTool(data), show=False)
+        parent = manager._node_for_target(index)
+        node = _ManagedWindowNode(
+            manager,
+            "selection",
+            parent.uid,
+            None,
+            window_kind="imagetool",
+            source_binding=binding,
+        )
+        manager._register_child_node(node)
+        assert node.source_binding is None
+        assert node.source_spec == binding.materialize(data)
+        expected = data.isel(x=slice(0, 2))
+        xr.testing.assert_identical(node.source_spec.apply(data), expected)
+        history = node.displayed_provenance_spec
+        assert history is not None
+        result = _exec_generated_code(history.display_code(), {"data": data})
+        xr.testing.assert_identical(result["derived"], expected)
 
-    class _FakeTreeView:
-        def __init__(self) -> None:
-            self.refreshed: list[str] = []
+        with pytest.raises(TypeError, match="provenance_spec must be"):
+            node.set_source_binding(full_data(), provenance_spec={"kind": "full_data"})
+        with pytest.raises(TypeError, match="provenance_spec must be"):
+            node.set_detached_provenance({"kind": "script"}, replay_source_data=None)
 
-        def refresh(self, uid: str) -> None:
-            self.refreshed.append(uid)
+        spec = script(
+            ScriptCodeOperation(label="Use output", code="result = data + 1"),
+            start_label="Start from data",
+            active_name="result",
+        )
+        node.set_detached_provenance(spec, replay_source_data=None)
+        assert node.provenance_spec == spec
+        _, step = node.derivation_display_rows
+        assert step.entry.code is not None
+        result = _exec_generated_code(step.entry.code, {"data": data})
+        xr.testing.assert_identical(result["result"], data + 1)
+        assert not node.has_source_binding
+        with pytest.raises(RuntimeError, match="not bound"):
+            node._materialized_source_spec(data)
+        assert node._resolved_output_payload() is None
+        assert not node._update_from_parent_source()
+        assert not node.handle_parent_source_replaced(data)
 
+
+def test_managed_imagetool_defers_output_without_a_window(manager_context) -> None:
     class _OutputTool(_PersistentTool):
-        def __init__(self, data: xr.DataArray) -> None:
-            super().__init__(data)
-            self.output_data: xr.DataArray | None = None
-            self.output_provenance: ToolProvenanceSpec | None = None
+        output_data: xr.DataArray | None = None
 
         def output_imagetool_data(
             self, output_id: str | enum.Enum
@@ -7859,256 +8003,60 @@ def test_managed_imagetool_node_detached_update_branches(qtbot) -> None:
             return self.output_data
 
         def output_imagetool_provenance(
-            self,
-            output_id: str | enum.Enum,
-            data: xr.DataArray,
-        ) -> ToolProvenanceSpec | None:
+            self, output_id: str | enum.Enum, data: xr.DataArray
+        ) -> None:
             assert output_id == "out"
             assert data is self.output_data
-            return self.output_provenance
 
-    class _FakeManager(QtWidgets.QWidget):
-        def __init__(self, parent_tool: _OutputTool) -> None:
-            super().__init__()
-            self.tree_view = _FakeTreeView()
-            self.updated: list[str] = []
-            self.marked: list[tuple[str, str]] = []
-            self.unavailable: list[str] = []
-            self.removed: list[str] = []
-            self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
-            self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
-            self.retired_windows: list[QtWidgets.QWidget] = []
-            self.interaction_activity_count = 0
-            self._tool_graph = _ManagerToolGraph()
-            self._provenance_revisions = _ProvenanceRevisionStore()
-            self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
-            self._extensions = types.SimpleNamespace(
-                execution=types.SimpleNamespace(
-                    run_operation=lambda *_args, **_kwargs: pytest.fail(
-                        "built-in provenance must not use extension execution"
-                    ),
-                    capture_replay_sources=lambda: contextlib.nullcontext(
-                        types.SimpleNamespace(
-                            require_current_for_publication=lambda: None,
-                            publish=lambda: None,
-                        )
-                    ),
-                )
-            )
-            self._workspace_controller = types.SimpleNamespace(
-                local_provenance_change=lambda **_kwargs: contextlib.nullcontext(),
-                _configure_tool_code_trust=lambda _tool, **_kwargs: None,
-                _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,
-            )
-            self._lineage_controller = types.SimpleNamespace(
-                _parent_source_data_for_uid=self._parent_source_data_for_uid,
-                _has_recorded_script_input=lambda item: (
-                    item.revision_id is not None
-                    and self._provenance_revisions.has_data(item.revision_id)
-                ),
-                _propagate_source_state_from_uid=(
-                    self._propagate_source_state_from_uid
-                ),
-                _refresh_source_chain_to_uid=self._refresh_source_chain_to_uid,
-                _resume_pending_source_refreshes=(
-                    self._resume_pending_source_refreshes
-                ),
-            )
-            self.parent_node = types.SimpleNamespace(
-                tool_window=parent_tool,
-                provenance_spec=None,
-                displayed_provenance_spec=None,
-                current_source_data=lambda: parent_tool.tool_data,
-            )
-
-        def _update_info(self, *, uid: str) -> None:
-            self.updated.append(uid)
-
-        def _parent_node(self, _node: _ManagedWindowNode) -> object:
-            return self.parent_node
-
-        def _parent_source_data_for_uid(self, uid: str) -> xr.DataArray:
-            assert uid == "child"
-            return typing.cast("_OutputTool", self.parent_node.tool_window).tool_data
-
-        def _propagate_source_state_from_uid(self, uid: str, state: str) -> None:
-            self.marked.append((uid, state))
-            node = self._tool_graph.nodes.get(uid)
-            if node is not None:
-                node._set_source_state(state)
-            if state == "unavailable":
-                self.unavailable.append(uid)
-
-        def _resume_pending_source_refreshes(self, uid: str) -> None:
-            self.updated.append(f"resumed:{uid}")
-
-        def _refresh_source_chain_to_uid(self, uid: str) -> bool:
-            self.updated.append(f"refresh:{uid}")
-            return True
-
-        def _remove_childtool(self, uid: str) -> None:
-            self.removed.append(uid)
-            self._tool_graph.nodes.pop(uid, None)
-
-        def _install_workspace_save_shortcut(self, _widget: QtWidgets.QWidget) -> None:
-            return
-
-        def _register_interaction_window(
-            self, widget: QtWidgets.QWidget | None
-        ) -> None:
-            self.registered_interaction_windows.append(widget)
-
-        def _unregister_interaction_window(
-            self, widget: QtWidgets.QWidget | None
-        ) -> None:
-            self.unregistered_interaction_windows.append(widget)
-
-        def _retain_window_until_destroyed(self, widget: QtWidgets.QWidget) -> None:
-            self.retired_windows.append(widget)
-
-        def _release_retired_window(self, widget: QtWidgets.QWidget) -> None:
-            with contextlib.suppress(ValueError):
-                self.retired_windows.remove(widget)
-
-        def _note_interaction_activity(self) -> None:
-            self.interaction_activity_count += 1
-
-        def _queue_idle_work(
-            self,
-            _key: typing.Hashable,
-            callback: typing.Callable[[], None],
-            *,
-            require_idle: bool = True,
-        ) -> None:
-            _ = require_idle
-            callback()
-
-        def _mark_node_state_dirty(self, _uid: str) -> None:
-            return
-
-        def _mark_tool_info_dirty(self, uid: str) -> None:
-            self._mark_node_state_dirty(uid)
-
-        def _schedule_details_refresh(self, uid: str) -> None:
-            self._update_info(uid=uid)
-
-        def _mark_node_data_dirty(self, _uid: str) -> None:
-            return
-
-        def _refresh_dependency_dependents(self, _uid: str) -> None:
-            return
-
-    parent_tool = _OutputTool(parent_data)
-    qtbot.addWidget(parent_tool)
-    parent_tool.set_script_inputs(
-        (ScriptInput(name="data"),),
-        primary_input="data",
-    )
-    manager = _FakeManager(parent_tool)
-    qtbot.addWidget(manager)
-    node = _ManagedWindowNode(
-        manager,
-        "child",
-        "parent",
-        None,
-        window_kind="imagetool",
-    )
-    manager._tool_graph.nodes["child"] = node
-    with pytest.raises(RuntimeError, match="not bound"):
-        node._materialized_source_spec(parent_data)
-
-    source_binding = ImageToolSelectionSourceBinding(
-        selection_mode="isel",
-        selection_indexers={"x": slice(0, 2)},
-    )
-    bound_node = _ManagedWindowNode(
-        manager,
-        "bound",
-        "parent",
-        None,
-        window_kind="imagetool",
-        source_binding=source_binding,
-    )
-    manager._tool_graph.nodes["bound"] = bound_node
-    assert bound_node._source_binding is None
-    assert bound_node._source_spec == source_binding.materialize(parent_data)
-
-    with pytest.raises(TypeError, match="provenance_spec must be"):
-        node.set_source_binding(
-            full_data(),
-            provenance_spec=typing.cast("object", {"kind": "full_data"}),
+    data = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        index = manager.add_imagetool(ImageTool(data), show=False)
+        tool = _OutputTool(data)
+        tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        parent_uid = manager.add_childtool(
+            tool, script_inputs={"data": index}, show=False
         )
-    with pytest.raises(TypeError, match="provenance_spec must be"):
-        node.set_detached_provenance(
-            typing.cast("object", {"kind": "script"}),
-            replay_source_data=None,
+        node = _ManagedWindowNode(
+            manager, "child", parent_uid, None, window_kind="imagetool", output_id="out"
         )
+        manager._register_child_node(node)
+        node.show()
+        assert node.window is None
+        assert node._resolved_output_payload() is None
+        tool.output_data = data + 1
+        payload = node._resolved_output_payload()
+        assert payload is not None
+        xr.testing.assert_identical(payload[0], data + 1)
 
-    display_spec = script(
-        ScriptCodeOperation(label="Use output", code="result = data + 1"),
-        start_label="Start from data",
-        active_name="result",
-    )
-    node.set_detached_provenance(display_spec, replay_source_data=None)
-    assert node._provenance_spec == display_spec
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="stale")
+        assert not node._update_from_parent_source()
+        assert node.source_state == "stale"
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="fresh")
+        tool.output_data = None
+        assert not node._update_from_parent_source()
+        assert node.source_state == "unavailable"
 
-    assert node._resolved_output_payload() is None
-    node.set_output_binding("out", state="fresh")
-    manager.parent_node.tool_window = None
-    assert node._resolved_output_payload() is None
-    manager.parent_node.tool_window = parent_tool
-    assert node._resolved_output_payload() is None
+        tool.output_data = data + 2
+        node.set_output_binding("out", auto_update=True)
+        assert not node._update_from_parent_source()
+        assert node.source_state == "unavailable"
 
-    parent_tool.output_data = xr.DataArray(np.arange(4.0) + 1.0, dims=("x",))
-    payload = node._resolved_output_payload()
-    assert payload is not None
-    xr.testing.assert_identical(payload[0], parent_tool.output_data)
+        for auto_update in (False, True):
+            node.set_output_binding("out", auto_update=auto_update)
+            assert not node.handle_parent_source_replaced(data)
+            assert node.source_state == "stale"
+            assert node.window is None
 
-    node.window = None
-    node.set_detached_provenance(display_spec, replay_source_data=None)
-    assert node.derivation_lines == ["Start from data", "Use output"]
-    node._handle_tool_data_changed()
-    node.show()
+        visible = manager.add_imagetool_child(
+            ImageTool(data), parent_uid, output_id="out", source_auto_update=True
+        )
+        output = manager._child_node(visible)
+        tool.output_data = None
+        assert not output.handle_parent_source_replaced(data)
+        assert output.source_state == "unavailable"
 
-    node.set_output_binding("out", state="fresh")
-    parent_tool.set_script_inputs(
-        parent_tool.script_inputs,
-        primary_input="data",
-        state="stale",
-    )
-    assert not node._update_from_parent_source()
-    assert node.source_state == "stale"
-    assert manager.marked[-1] == ("child", "stale")
-
-    parent_tool.set_script_inputs(
-        parent_tool.script_inputs,
-        primary_input="data",
-        state="fresh",
-    )
-    parent_tool.output_data = None
-    assert not node._update_from_parent_source()
-    assert node.source_state == "unavailable"
-
-    node.set_detached_provenance(None, replay_source_data=None)
-    assert not node._update_from_parent_source()
-
-    parent_tool.output_data = xr.DataArray(np.arange(4.0) + 2.0, dims=("x",))
-    node.set_output_binding("out", auto_update=True, state="fresh")
-    assert not node._update_from_parent_source()
-    assert manager.unavailable[-1] == "child"
-
-    node.set_output_binding("out", auto_update=False, state="fresh")
-    assert not node.handle_parent_source_replaced(parent_data)
-    assert node.source_state == "stale"
-
-    node.set_output_binding("out", auto_update=True, state="fresh")
-    parent_tool.output_data = None
-    assert not node.handle_parent_source_replaced(parent_data)
-    assert node.source_state == "stale"
-
-    node.set_detached_provenance(None, replay_source_data=None)
-    assert not node.handle_parent_source_replaced(parent_data)
+        manager._child_node(parent_uid).window = None
+        assert node._resolved_output_payload() is None
 
 
 def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) -> None:
@@ -8121,12 +8069,18 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
     class _FakeManager(QtWidgets.QWidget):
         def __init__(self) -> None:
             super().__init__()
+            self._workspace_state = _ManagerWorkspaceState()
             self.tree_view = _FakeTreeView()
+            self._operations = _ManagedOperations(self)
+            self._provenance_revisions = self._operations.revisions
             self._tool_graph = _ManagerToolGraph()
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
+            self._dependency_tracker = _ManagerDependencyTracker(
+                self._tool_graph, operation_graph=lambda: self._operations.graph
+            )
             self._workspace_controller = types.SimpleNamespace(
-                _configure_tool_code_trust=lambda _tool, **_kwargs: None,
+                _prepare_tool_code_trust=lambda _tool, **_kwargs: lambda: None,
+                _install_workspace_save_shortcut=lambda _tool, **_kwargs: None,
                 _configure_imagetool_code_trust=lambda _tool, **_kwargs: None,
             )
             self._figure_workflows = types.SimpleNamespace(
@@ -8138,7 +8092,6 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
             self.registered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.unregistered_interaction_windows: list[QtWidgets.QWidget | None] = []
             self.retired_windows: list[QtWidgets.QWidget] = []
-            self.interaction_activity_count = 0
 
         def _update_info(self, *, uid: str) -> None:
             self.updated.append(uid)
@@ -8183,9 +8136,6 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
             self, widget: QtWidgets.QWidget | None
         ) -> None:
             self.unregistered_interaction_windows.append(widget)
-
-        def _note_interaction_activity(self) -> None:
-            self.interaction_activity_count += 1
 
         def _queue_idle_work(
             self,
@@ -8274,9 +8224,9 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
     assert not model.hasChildren(nonzero_column_index)
     assert model.mimeTypes() == [_MIME, _FIGURE_SOURCE_MIME, "text/plain"]
     with pytest.raises(KeyError):
-        model._childtool_uid(0, "missing-parent")
+        model._childtool_uids("missing-parent")
 
-    assert model._childtool(model.createIndex(0, 0, "child"), "parent") is child_node
+    assert model._childtool_uids("parent")[0] == "child"
     assert not model._row_index("orphan").isValid()
     assert model.data(child_index, QtCore.Qt.ItemDataRole.DisplayRole) == ""
     assert model.data(child_index, _TOOL_TYPE_ROLE) == "persistent-dummy"
@@ -8302,167 +8252,64 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
     assert _ImageToolWrapperItemModel._decode_mime(QtCore.QMimeData()) is None
 
 
-def test_tool_window_launch_paths_keep_declared_outputs_and_unbound_windows_separate(
-    qtbot, monkeypatch
-) -> None:
-
-    class _DummyState(pydantic.BaseModel):
-        value: int = 0
-
-    class _DummyTool(erlab.interactive.utils.ToolWindow[_DummyState]):
-        StateModel = _DummyState
-        tool_name = "dummy"
-        COPY_PROVENANCE: typing.ClassVar = (
-            erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                start_label="Start from current dummy input data",
-                label_method="_result_output_label",
-                expression_method="_result_output_expression",
-                assign="result",
-            )
-        )
-
-        class Output(enum.StrEnum):
-            RESULT = "dummy.result"
-
+def test_tool_window_reuses_only_declared_standalone_outputs(qtbot) -> None:
+    class _Tool(_PersistentTool):
         IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
-            Output.RESULT: erlab.interactive.utils.ToolImageOutputDefinition(
-                data_method="_result_output_data",
+            "tool.result": erlab.interactive.utils.ToolImageOutputDefinition(
+                data_method="_result",
                 provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                    start_label="Start from current dummy input data",
-                    label_method="_result_output_label",
-                    expression_method="_result_output_expression",
+                    start_label="Start with data",
+                    label_method="_label",
+                    expression_method="_expression",
                     assign="result",
                 ),
             )
         }
 
-        def __init__(self, data: xr.DataArray) -> None:
-            super().__init__()
-            self._data = data
+        def _result(self):
+            return self.tool_data + 1
 
-        @property
-        def tool_status(self) -> _DummyState:
-            return _DummyState()
+        def _label(self, **kwargs):
+            return "Increment"
 
-        @tool_status.setter
-        def tool_status(self, status: _DummyState) -> None:
-            del status
+        def _expression(self, **kwargs):
+            return "data + 1"
 
-        @property
-        def tool_data(self) -> xr.DataArray:
-            return self._data
-
-        def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-            self._data = inputs["data"]
-
-        def _result_output_data(self) -> xr.DataArray:
-            return self._data + 1
-
-        def _result_output_label(
-            self,
-            *,
-            primary_input: str | None = None,
-            data: xr.DataArray | None = None,
-        ) -> str:
-            return "Compute dummy output"
-
-        def _result_output_expression(
-            self,
-            *,
-            primary_input: str | None = None,
-            data: xr.DataArray | None = None,
-        ) -> str:
-            del data
-            return f"{primary_input or 'data'} + 1"
-
-    tool = _DummyTool(xr.DataArray(np.arange(4.0), dims=("x",), name="data"))
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"), name="data")
+    tool = _Tool(data)
     qtbot.addWidget(tool)
+    live = tool._launch_output_imagetool(output_id="tool.result")
+    qtbot.addWidget(live)
+    xr.testing.assert_identical(live.slicer_area._data, data + 1)
+    assert live.provenance_spec == tool.output_imagetool_provenance(
+        "tool.result", data + 1
+    )
 
-    calls: list[dict[str, object]] = []
-
-    def _open_stub(
-        data: xr.DataArray,
-        *,
-        output_id: str | None,
-        provenance_spec: object,
-        prompt_on_reuse: bool,
-    ) -> None:
-        calls.append(
-            {
-                "data": data.copy(deep=True),
-                "output_id": output_id,
-                "provenance_spec": provenance_spec,
-                "prompt_on_reuse": prompt_on_reuse,
-            }
-        )
-
-    monkeypatch.setattr(tool, "_open_output_imagetool", _open_stub)
-
-    live_data = tool.output_imagetool_data(_DummyTool.Output.RESULT)
-    assert live_data is not None
-    tool._launch_output_imagetool(live_data, output_id=_DummyTool.Output.RESULT)
-
-    detached_data = tool.tool_data * 2
     detached_spec = script(
-        ScriptCodeOperation(
-            label="Compute detached dummy output",
-            code="result = data * 2",
-        ),
-        start_label="Start from current dummy input data",
+        ScriptCodeOperation(label="Double", code="result = data * 2"),
+        start_label="Start with data",
         active_name="result",
     )
-    tool._launch_detached_output_imagetool(
-        detached_data,
-        provenance_spec=detached_spec,
+    detached = tool._launch_detached_output_imagetool(
+        data * 2, provenance_spec=detached_spec
     )
-
-    assert len(calls) == 2
-    xr.testing.assert_identical(
-        typing.cast("xr.DataArray", calls[0]["data"]),
-        live_data,
+    qtbot.addWidget(detached)
+    tool.update_inputs({"data": data + 2})
+    assert (
+        tool._launch_output_imagetool(tool._result(), output_id="tool.result") is live
     )
-    assert calls[0]["output_id"] == _DummyTool.Output.RESULT.value
-    assert calls[0]["prompt_on_reuse"] is True
-    assert calls[0]["provenance_spec"] is not None
-
-    xr.testing.assert_identical(
-        typing.cast("xr.DataArray", calls[1]["data"]),
-        detached_data,
-    )
-    assert calls[1]["output_id"] is None
-    assert calls[1]["prompt_on_reuse"] is False
-    assert calls[1]["provenance_spec"] is detached_spec
+    xr.testing.assert_identical(live.slicer_area._data, data + 3)
+    xr.testing.assert_identical(detached.slicer_area._data, data * 2)
+    assert detached.provenance_spec == detached_spec
+    second = tool._launch_detached_output_imagetool(data)
+    qtbot.addWidget(second)
+    assert second is not detached
+    assert second.provenance_spec is None
 
 
 def test_tool_window_managed_detached_output_preserves_provenance(
     qtbot, manager_context
 ) -> None:
-    class _DummyState(pydantic.BaseModel):
-        value: int = 0
-
-    class _DummyTool(erlab.interactive.utils.ToolWindow[_DummyState]):
-        StateModel = _DummyState
-        tool_name = "dummy"
-
-        def __init__(self, data: xr.DataArray) -> None:
-            super().__init__()
-            self._data = data
-
-        @property
-        def tool_status(self) -> _DummyState:
-            return _DummyState()
-
-        @tool_status.setter
-        def tool_status(self, status: _DummyState) -> None:
-            del status
-
-        @property
-        def tool_data(self) -> xr.DataArray:
-            return self._data
-
-        def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-            self._data = inputs["data"]
-
     root_data = xr.DataArray(np.arange(4.0).reshape(2, 2), dims=("x", "y"))
     output_data = xr.DataArray(np.arange(3.0), dims=("x",), name="detached")
     detached_spec = script(
@@ -8481,7 +8328,7 @@ def test_tool_window_managed_detached_output_preserves_provenance(
         erlab.interactive.itool(root_data, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
-        tool = _DummyTool(root_data)
+        tool = _PersistentTool(root_data)
         tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
         child_uid = manager.add_childtool(
             tool,
@@ -8505,49 +8352,6 @@ def test_tool_window_managed_detached_output_preserves_provenance(
         xr.testing.assert_identical(
             manager.get_imagetool(1).slicer_area._data, output_data
         )
-
-
-def test_tool_window_unbound_launches_open_distinct_windows(qtbot) -> None:
-    class _DummyState(pydantic.BaseModel):
-        value: int = 0
-
-    class _DummyTool(erlab.interactive.utils.ToolWindow[_DummyState]):
-        StateModel = _DummyState
-        tool_name = "dummy"
-
-        def __init__(self, data: xr.DataArray) -> None:
-            super().__init__()
-            self._data = data
-
-        @property
-        def tool_status(self) -> _DummyState:
-            return _DummyState()
-
-        @tool_status.setter
-        def tool_status(self, status: _DummyState) -> None:
-            del status
-
-        @property
-        def tool_data(self) -> xr.DataArray:
-            return self._data
-
-        def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-            self._data = inputs["data"]
-
-    tool = _DummyTool(xr.DataArray(np.arange(4.0), dims=("x",), name="data"))
-    qtbot.addWidget(tool)
-
-    first = tool._launch_detached_output_imagetool(tool.tool_data)
-    second = tool._launch_detached_output_imagetool(tool.tool_data + 10)
-
-    assert isinstance(first, erlab.interactive.imagetool.ImageTool)
-    assert isinstance(second, erlab.interactive.imagetool.ImageTool)
-    assert first is not second
-    xr.testing.assert_identical(first.slicer_area._data, tool.tool_data)
-    xr.testing.assert_identical(second.slicer_area._data, tool.tool_data + 10)
-
-    first.close()
-    second.close()
 
 
 class _StateOnlyWindow(

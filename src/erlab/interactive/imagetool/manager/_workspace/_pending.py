@@ -23,18 +23,18 @@ import erlab.interactive.imagetool.manager._workspace._arrays as workspace_array
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool import _serialization
-from erlab.interactive.imagetool._colorlevels import resolve_image_levels
-from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._graph import DisplayFilter
+from erlab._provenance._model import (
     ScriptInputDataRole,
     mark_promoted_1d_source,
     parse_tool_provenance_operation,
 )
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_operation_requires_code_trust,
-)
+from erlab._provenance._operations import TransposeOperation
+from erlab._provenance._trust import provenance_operation_requires_code_trust
+from erlab.interactive import _persistence_constants
+from erlab.interactive.imagetool import _serialization
+from erlab.interactive.imagetool._colorlevels import resolve_image_levels
+from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._widgets import _curve_preview_data
 from erlab.interactive.imagetool.manager._wrapper import (
@@ -42,15 +42,17 @@ from erlab.interactive.imagetool.manager._wrapper import (
     _ManagedWindowNode,
 )
 from erlab.interactive.imagetool.viewer_state import _ColorMapSettings
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     import os
     import pathlib
-    from collections.abc import Hashable, Mapping, Sequence
+    from collections.abc import Callable, Hashable, Mapping, Sequence
 
     import h5py
     import xarray as xr
 
+    from erlab._provenance._model import ToolProvenanceOperation
     from erlab.interactive.imagetool.manager._workspace._controller import (
         _WorkspaceController,
     )
@@ -223,11 +225,85 @@ class _PendingWorkspacePayloads:
         return data.transpose(*ordered_dims, transpose_coords=True)
 
     @staticmethod
-    def _apply_pending_workspace_filter(
-        data: xr.DataArray, filter_payload: object
-    ) -> xr.DataArray:
+    def _saved_display_filter(raw_state: object) -> tuple[object, object]:
+        if isinstance(raw_state, bytes):
+            with contextlib.suppress(UnicodeDecodeError):
+                raw_state = raw_state.decode()
+        if isinstance(raw_state, str):
+            try:
+                state = json.loads(raw_state)
+            except Exception:
+                logger.debug("Ignoring invalid pending ImageTool state", exc_info=True)
+            else:
+                if isinstance(state, collections.abc.Mapping):
+                    return (
+                        state.get("filter_operation"),
+                        state.get("filter_input_dims"),
+                    )
+        return None, None
+
+    def _pending_coordinate_check(
+        self, check: Callable[[xr.DataArray], str | None]
+    ) -> Callable[[_ManagedWindowNode], str | None]:
+        errors: dict[tuple[object, ...], str | None] = {}
+        objects = _persistence_constants.WORKSPACE_OBJECTS_GROUP + "/"
+
+        @functools.cache
+        def has_filter(state: str | bytes | None) -> bool:
+            return self._saved_display_filter(state)[0] is not None
+
+        def inspect(node: _ManagedWindowNode) -> str | None:
+            payload = node.pending_workspace_memory_payload
+            if payload is None:
+                raise ValueError("Node has no pending ImageTool workspace payload")
+            graph = self._manager._operations.graph
+            if (key_id := graph.filtered_checkpoint_id(node.uid)) is not None:
+                return check(graph.data(key_id))
+            attrs = node.pending_workspace_payload_attrs
+            key = None
+            if attrs is not None and payload[1].startswith(objects):
+                state = attrs.get("itool_state")
+                state = state if isinstance(state, (str, bytes)) else None
+                if not has_filter(state):
+                    key = (payload, str(attrs.get("erlab_version", "0.0.0")), state)
+                    if key in errors:
+                        return errors[key]
+            # Unfiltered coordinates ignore the display name. A saved filter can
+            # inspect it or other inputs. Legacy files can store filters on disk.
+            with workspace_arrays.open_workspace_dataset(*payload, chunks={}) as ds:
+                data = self._workspace_imagetool_source_data(
+                    node, ds, attrs=attrs, data_role="displayed"
+                )
+                error = check(data)
+            if key is not None:
+                errors[key] = error
+            return error
+
+        return inspect
+
+    def recorded_display_filter(
+        self, node: _ManagedWindowNode
+    ) -> DisplayFilter | ToolProvenanceOperation | None:
+        """Read the accepted filter without opening its ImageTool."""
+        graph = self._manager._operations.graph
+        if node.uid in graph:
+            return graph.display_filter(node.uid)
+        attrs = node.pending_workspace_payload_attrs
+        if attrs is None:
+            opened = self._loader._workspace_imagetool_reference_dataset(
+                node, owner_node=node
+            )
+            attrs = workspace_format._restore_workspace_serialized_attrs(opened.attrs)
+        return self._parse_saved_filter(
+            *self._saved_display_filter(attrs.get("itool_state"))
+        )
+
+    @staticmethod
+    def _parse_saved_filter(
+        filter_payload: object, input_dims: object
+    ) -> DisplayFilter | ToolProvenanceOperation | None:
         if filter_payload is None:
-            return data
+            return None
         if not isinstance(filter_payload, dict):
             raise TypeError("Invalid pending filter operation")
         operation = parse_tool_provenance_operation(filter_payload)
@@ -236,8 +312,24 @@ class _PendingWorkspacePayloads:
                 "Operations that can execute stored Python cannot be used as display "
                 "filters"
             )
+        if input_dims is not None and (
+            dims := TransposeOperation.model_validate({"dims": input_dims}).dims
+        ):
+            return DisplayFilter(operation, dims)
+        return operation
+
+    @classmethod
+    def _apply_pending_workspace_filter(
+        cls,
+        data: xr.DataArray,
+        filter_payload: object,
+        input_dims: object = None,
+    ) -> xr.DataArray:
+        filter_ = cls._parse_saved_filter(filter_payload, input_dims)
+        if filter_ is None:
+            return data
         source_shape = tuple(data.sizes[dim] for dim in data.dims)
-        filtered = operation.apply(data)
+        filtered = filter_.apply(data)
         if filtered.ndim != data.ndim or set(filtered.dims) != set(data.dims):
             raise ValueError("Pending filter changed data dimensions")
         expected_shape = tuple(data.sizes[dim] for dim in filtered.dims)
@@ -296,35 +388,43 @@ class _PendingWorkspacePayloads:
     ) -> xr.DataArray:
         """Restore script-input data without requiring a live manager node."""
         ds = workspace_format._restore_workspace_dataset_attrs(opened.copy(deep=False))
-        ds = _serialization.restore_private_coords(
-            ds, _persistence_constants.ITOOL_DATA_NAME
+        ds = _netcdf.restore_private_coords(ds, _persistence_constants.ITOOL_DATA_NAME)
+        return cls._restored_imagetool_source_data(
+            ds,
+            attrs=attrs,
+            data_role=data_role,
+            name=name,
+            source_input_ndim=source_input_ndim,
         )
+
+    @classmethod
+    def _restored_imagetool_source_data(
+        cls,
+        ds: xr.Dataset,
+        *,
+        attrs: Mapping[typing.Any, typing.Any] | None,
+        data_role: ScriptInputDataRole,
+        name: str | None,
+        source_input_ndim: int | None = None,
+    ) -> xr.DataArray:
         if _persistence_constants.ITOOL_DATA_NAME not in ds:
             raise ValueError("Pending workspace payload has no ImageTool data")
-        data = ds[_persistence_constants.ITOOL_DATA_NAME].rename(name)
         if attrs is None:
             attrs = ds.attrs
+        if (
+            data_role == "displayed"
+            and (layout := attrs.get("itool_filter_chunks")) is not None
+        ):
+            ds = _serialization.restore_calculation_chunks(ds, layout)
+        data = ds[_persistence_constants.ITOOL_DATA_NAME].rename(name)
         data = _serialization.restore_legacy_nonuniform_data(
             data, str(attrs.get("erlab_version", "0.0.0"))
         )
         data = cls._pending_workspace_data_with_saved_dim_order(data, attrs)
         if data_role == "displayed":
-            raw_state = attrs.get("itool_state")
-            if isinstance(raw_state, bytes):
-                with contextlib.suppress(UnicodeDecodeError):
-                    raw_state = raw_state.decode()
-            if isinstance(raw_state, str):
-                try:
-                    state = json.loads(raw_state)
-                except Exception:
-                    logger.debug(
-                        "Ignoring invalid pending ImageTool state", exc_info=True
-                    )
-                else:
-                    if isinstance(state, collections.abc.Mapping):
-                        data = cls._apply_pending_workspace_filter(
-                            data, state.get("filter_operation")
-                        )
+            data = cls._apply_pending_workspace_filter(
+                data, *cls._saved_display_filter(attrs.get("itool_state"))
+            )
         if source_input_ndim == 1:
             data = mark_promoted_1d_source(data)
         return data.copy(deep=False)
@@ -365,7 +465,7 @@ class _PendingWorkspacePayloads:
                 workspace_path, payload_path, load_data=False
             )
             try:
-                ds = _serialization.restore_private_coords(
+                ds = _netcdf.restore_private_coords(
                     ds, _persistence_constants.ITOOL_DATA_NAME
                 )
                 if _persistence_constants.ITOOL_DATA_NAME not in ds:
@@ -885,10 +985,6 @@ class _PendingWorkspacePayloads:
                 payload_attrs=ds.attrs,
             )
             self._manager._register_child_node(node)
-            if node.output_id is not None and parent_node.tool_window is not None:
-                parent_node.tool_window._register_output_imagetool_target(
-                    node.output_id, node.uid
-                )
             self._manager.tree_view.childtool_added(node.uid, parent_target)
             self._controller._mark_node_added(node.uid)
             self._loader._record_workspace_loaded_node_target(
@@ -985,13 +1081,14 @@ class _PendingWorkspacePayloads:
                 if pending_attrs is not None:
                     ds.attrs = dict(pending_attrs)
                 ds.attrs["itool_name"] = "" if name is None else name
-                ds = self._loader._dataset_without_missing_workspace_colormap(
-                    ds, payload_path
-                )
+                ds = self._loader._prepare_workspace_imagetool_state(ds, payload_path)
                 with self._controller._workspace_load_context():
                     if node.imagetool is None:
                         tool = ImageTool.from_dataset(
                             ds,
+                            _filter_checkpoint=self._manager._operations.filter_checkpoint(
+                                node.uid
+                            ),
                             _in_manager=True,
                             _defer_state_refresh=True,
                             _defer_secondary_plots=True,
@@ -1037,13 +1134,15 @@ class _PendingWorkspacePayloads:
         workspace_path, payload_path = pending
         reference_datasets: dict[tuple[pathlib.Path, str], xr.Dataset] = {}
         try:
-            ds = self._loader._read_workspace_tool_payload_dataset(
-                workspace_path, payload_path
-            )
-            pending_attrs = node.pending_workspace_payload_attrs
-            if pending_attrs is not None:
-                ds = ds.copy(deep=False)
-                ds.attrs = dict(pending_attrs)
+            ds = self._controller.saving.pending_calculation_dataset(node)
+            if ds is None:
+                ds = self._loader._read_workspace_tool_payload_dataset(
+                    workspace_path, payload_path
+                )
+                pending_attrs = node.pending_workspace_payload_attrs
+                if pending_attrs is not None:
+                    ds = ds.copy(deep=False)
+                    ds.attrs = dict(pending_attrs)
             ds = self._loader._workspace_tool_dataset_with_canonical_inputs(
                 ds,
                 parent_target=node.parent_uid,
@@ -1064,41 +1163,44 @@ class _PendingWorkspacePayloads:
             with self._controller._workspace_load_context():
                 entry_locator = functools.partial(
                     self._controller._locate_tool_code_trust_entries,
-                    location_getter=lambda: (
-                        self._controller.saving._workspace_node_path_for_node(node)
-                    ),
+                    uid=node.uid,
                 )
+                graph = self._manager._operations.graph
+                routine_source = self._manager._extensions.execution.routine_source
                 tool: erlab.interactive.utils.ToolWindow = (
                     erlab.interactive.utils.ToolWindow.from_dataset(
                         ds,
+                        _graph_inputs=graph.owns_inputs(node.uid),
+                        _graph_calculation=graph.tool_application(node.uid),
                         _source_parent_data=source_parent_data,
                         _tool_data_reference_resolver=tool_data_reference_resolver,
+                        _routine_source=routine_source,
                         _materialize_tool_data_references=True,
                         _defer_restore_work=True,
                         _code_trust=self._manager._workspace_state.code_trust,
                         _code_trust_entry_locator=entry_locator,
                     )
                 )
+                tool._check_manager_attachment(figure=node.parent_uid is None)
                 tool._set_source_auto_update(node.source_auto_update)
                 tool._set_source_state(node.source_state)
+                node.window = tool
                 if node.parent_uid is None:
-                    self._loader._require_workspace_root_tool_is_figure(tool)
-                    node.window = tool
                     if not tool._tool_display_name:
                         tool._tool_display_name = node.name
                     self._manager._configure_figure_tool(node, tool)
                     self._manager._figure_collection.sync(select_uid=None)
                 else:
                     parent = self._manager._node_for_target(node.parent_uid)
-                    node.window = tool
                     if not tool._tool_display_name:
                         tool._tool_display_name = parent.name
                     self._manager._tool_graph.add_child_reference(
                         parent.uid, node.uid, tool
                     )
-                node._set_workspace_tool_data_references(
-                    type(tool)._saved_tool_data_references(ds)
-                )
+                references = type(tool)._saved_tool_data_references(ds)
+                node._set_workspace_tool_data_references(references)
+                self._manager._operations.attach_tool(node)
+                self._manager._operations.graph.rebind_tool_report(node.uid, ds)
                 node._adopt_workspace_reference_datasets(reference_datasets)
                 reference_datasets = {}
                 node.clear_pending_workspace_payload()
@@ -1144,6 +1246,18 @@ class _PendingWorkspacePayloads:
             and linked_node.pending_workspace_memory_payload is not None
             for linked_node in self._manager._tool_graph.nodes.values()
         )
+
+    def _materialize_linked_windows(self, source: ImageSlicerArea) -> None:
+        """Bring the linked sources into the graph before an axis change."""
+        node = self._manager.node_from_slicer_area(source)
+        if node is None or node.workspace_link_key is None:
+            return
+        for peer in tuple(self._manager._tool_graph.nodes.values()):
+            if (
+                peer.workspace_link_key == node.workspace_link_key
+                and peer.pending_workspace_memory_payload is not None
+            ):
+                self._manager.get_imagetool(peer.uid)
 
     def _sync_pending_workspace_linked_slicers(
         self,
@@ -1258,7 +1372,7 @@ class _PendingWorkspacePayloads:
                     workspace_path, payload_path, load_data=False
                 )
                 try:
-                    ds = _serialization.restore_private_coords(
+                    ds = _netcdf.restore_private_coords(
                         ds, _persistence_constants.ITOOL_DATA_NAME
                     )
                     if _persistence_constants.ITOOL_DATA_NAME not in ds:
@@ -1343,7 +1457,7 @@ class _PendingWorkspacePayloads:
                     workspace_path, payload_path, load_data=False
                 )
                 try:
-                    ds = _serialization.restore_private_coords(
+                    ds = _netcdf.restore_private_coords(
                         ds, _persistence_constants.ITOOL_DATA_NAME
                     )
                     if _persistence_constants.ITOOL_DATA_NAME not in ds:
@@ -1682,7 +1796,7 @@ class _PendingWorkspacePayloads:
 
     @staticmethod
     def _validate_pending_workspace_tool_dataset(
-        ds: xr.Dataset, *, parent_target: int | str | None
+        ds: xr.Dataset, *, parent_target: int | str | None, graph_inputs: bool
     ) -> None:
         tool_cls = erlab.interactive.utils.ToolWindow._saved_tool_class_from_dataset(ds)
         if not tool_cls.can_save_and_load():
@@ -1690,7 +1804,7 @@ class _PendingWorkspacePayloads:
         tool_state = ds.attrs.get("tool_state")
         if not isinstance(tool_state, str):
             raise TypeError("Saved tool dataset is missing a valid tool state")
-        tool_cls.StateModel.model_validate_json(tool_state)
+        tool_cls._parse_tool_state(tool_state, graph_inputs=graph_inputs)
         tool_cls._saved_tool_data_references(ds)
         if parent_target is None and tool_cls.manager_collection != "figures":
             raise ValueError("Workspace tool node has no parent")

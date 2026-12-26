@@ -78,7 +78,6 @@ class _ManagerInteractionGate(QtCore.QObject):
         self._work_timer.setSingleShot(True)
         self._work_timer.setInterval(0)
         self._work_timer.timeout.connect(self._run_pending_work)
-        self._batch_budget_ms = _IDLE_BATCH_BUDGET_MS
         self._queued_since_flush = 0
         self._replaced_since_flush = 0
         app = QtWidgets.QApplication.instance()
@@ -94,18 +93,8 @@ class _ManagerInteractionGate(QtCore.QObject):
             or self._quiet_timer.isActive()
         )
 
-    @property
-    def pending_keys(self) -> tuple[Hashable, ...]:
-        return tuple(self._pending_work)
-
     def has_work(self, key: Hashable) -> bool:
         return key in self._pending_work
-
-    def set_quiet_interval(self, msec: int) -> None:
-        self._quiet_timer.setInterval(msec)
-
-    def set_batch_budget(self, msec: int) -> None:
-        self._batch_budget_ms = max(1, int(msec))
 
     def register_window(self, widget: QtWidgets.QWidget | None) -> None:
         if widget is not None and erlab.interactive.utils.qt_is_valid(widget):
@@ -290,7 +279,7 @@ class _ManagerInteractionGate(QtCore.QObject):
             return
         start_time = time.perf_counter() if _manager_perf_timing_enabled() else 0.0
         flushed = 0
-        deadline = time.monotonic() + self._batch_budget_ms / 1000.0
+        deadline = time.monotonic() + _IDLE_BATCH_BUDGET_MS / 1000.0
         batch_generation = self._queue_generation
         batch_size = len(self._pending_work)
         for _index in range(batch_size):

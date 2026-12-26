@@ -10,14 +10,15 @@ from collections.abc import Mapping
 
 import pydantic
 
+from erlab._provenance._model import (
+    ScriptInput,
+    ScriptInputDataRole,
+    rebase_script_input_node_uids,
+)
 from erlab.interactive._figurecomposer._defaults import (
     _default_figsize,
     _default_figure_dpi,
     _default_layout,
-)
-from erlab.interactive.imagetool._provenance._model import (
-    ScriptInput,
-    ScriptInputDataRole,
 )
 
 if typing.TYPE_CHECKING:
@@ -260,11 +261,7 @@ class FigureSourceState(pydantic.BaseModel):
     def _normalize_source_defaults(cls, value: typing.Any) -> typing.Any:
         if not isinstance(value, Mapping):
             return value
-        if "fit_selection" in value:
-            value = dict(value)
-            value.setdefault("provider_selection", value.pop("fit_selection"))
-            value.setdefault("provider_id", "fit")
-        elif value.get("kind") == "fit" and "provider_id" not in value:
+        if value.get("kind") == "fit" and "provider_id" not in value:
             value = dict(value)
             value["provider_id"] = "fit"
         if value.get("kind", "array") == "array" and value.get("node_uid") is not None:
@@ -1114,3 +1111,38 @@ class FigureRecipeState(pydantic.BaseModel):
     primary_source: str = "data"
 
     model_config = pydantic.ConfigDict(extra="forbid")
+
+    def _source_node_uids(self) -> frozenset[str]:
+        return frozenset(
+            source.node_uid for source in self.sources if source.node_uid is not None
+        )
+
+    def _rebase_sources(self, uid_map: Mapping[str, str]) -> FigureRecipeState:
+        """Keep the source links and their recorded inputs on the same branch."""
+        changed = False
+        sources: list[FigureSourceState] = []
+        for source in self.sources:
+            updates: dict[str, typing.Any] = {}
+            if source.node_uid is not None:
+                new_uid = uid_map.get(source.node_uid, source.node_uid)
+                if new_uid != source.node_uid:
+                    updates["node_uid"] = new_uid
+            if source.provenance_spec is not None:
+                try:
+                    rebased = rebase_script_input_node_uids(
+                        source.provenance_spec, uid_map
+                    )
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    provenance_spec = rebased.model_dump(mode="json")
+                    if provenance_spec != source.provenance_spec:
+                        updates["provenance_spec"] = provenance_spec
+            if updates:
+                changed = True
+                sources.append(source.model_copy(update=updates))
+            else:
+                sources.append(source)
+        if not changed:
+            return self
+        return self.model_copy(update={"sources": tuple(sources)})

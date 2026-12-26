@@ -1,3 +1,4 @@
+import functools
 import json
 import threading
 
@@ -7,9 +8,9 @@ import xarray as xr
 from qtpy import QtCore, QtWidgets
 
 import erlab
+from erlab._provenance._operations import DenoiseOperation
 from erlab.interactive._dntool import DenoiseTool, _denoise_coordinator
 from erlab.interactive.colors import BetterColorBarItem
-from erlab.interactive.imagetool._provenance._operations import DenoiseOperation
 
 
 def test_dntool_controls_and_processing_status(qtbot):
@@ -77,6 +78,7 @@ def test_dntool_provider_execution_code_replay_and_persistence(
     data = xr.DataArray(np.ones((4, 5)), dims=("eV", "beta"))
     calls = []
 
+    @functools.wraps(erlab.analysis.image.ml.denoise)
     def denoise(data, **kwargs):
         calls.append(kwargs)
         scale = {"cpu": 2, "auto": 3, "coreml": 4, "cuda": 5}[
@@ -134,16 +136,19 @@ def test_dntool_provider_execution_code_replay_and_persistence(
     assert len(calls) == 4
 
 
-def test_dntool_legacy_provider_defaults_to_auto(qtbot, monkeypatch):
-    data = xr.DataArray(np.ones((4, 5)), dims=("eV", "beta"))
+@pytest.mark.parametrize("attrs", [{}, {"denoising_provider": "cuda"}])
+def test_dntool_v329_provider_defaults_to_auto(qtbot, monkeypatch, attrs):
+    data = xr.DataArray(np.ones((4, 5)), dims=("eV", "beta"), attrs=attrs)
     calls = []
 
+    @functools.wraps(erlab.analysis.image.ml.denoise)
     def denoise(data, **kwargs):
-        calls.append(kwargs)
-        return data * 2
+        calls.append(kwargs.get("provider", "auto"))
+        # Version 3.29 copied arbitrary input attributes to the result.
+        return (data * 2).assign_attrs(data.attrs)
 
     monkeypatch.setattr(erlab.analysis.image.ml, "denoise", denoise)
-    tool = DenoiseTool(data)
+    tool = DenoiseTool(data, data_name="data")
     qtbot.addWidget(tool)
     tool.denoise()
     qtbot.waitUntil(tool.open_btn.isEnabled)
@@ -159,73 +164,18 @@ def test_dntool_legacy_provider_defaults_to_auto(qtbot, monkeypatch):
     assert restored.provider_combo.currentData() == "auto"
     assert restored._result_provenance()[0].provider == "auto"
     xr.testing.assert_identical(restored.result, tool.result)
-    assert len(calls) == 1
-    restored.denoise()
-    qtbot.waitUntil(lambda: len(calls) == 2 and not restored._busy)
-    assert (
-        calls[0].get("provider", "auto") == calls[1].get("provider", "auto") == "auto"
-    )
+    assert calls == ["auto"]
 
-
-@pytest.mark.parametrize(
-    ("recorded_provider", "explicit_provider", "expected_provider"),
-    [
-        ("auto", None, "auto"),
-        ("cpu", None, "cpu"),
-        ("coreml", None, "coreml"),
-        ("cuda", None, "cuda"),
-        ("auto", "cpu", "cpu"),
-        ("unknown", None, "auto"),
-        (None, None, "auto"),
-    ],
-)
-def test_dntool_legacy_completed_provider_restores_from_result(
-    qtbot, monkeypatch, recorded_provider, explicit_provider, expected_provider
-):
-    data = xr.DataArray(np.ones((4, 5)), dims=("eV", "beta"))
-    calls = []
-
-    def denoise(data, **kwargs):
-        provider = kwargs.get("provider", "auto")
-        calls.append(provider)
-        result = data * {"cpu": 2, "auto": 3, "coreml": 4, "cuda": 5}[provider]
-        if recorded_provider is not None:
-            result.attrs["denoising_provider"] = recorded_provider
-        return result
-
-    monkeypatch.setattr(erlab.analysis.image.ml, "denoise", denoise)
-    tool = DenoiseTool(data, data_name="data")
-    qtbot.addWidget(tool)
-    tool.provider_combo.setCurrentIndex(tool.provider_combo.findData(expected_provider))
-    tool.denoise()
-    qtbot.waitUntil(tool.open_btn.isEnabled)
-    saved = tool.to_dataset()
-    status = json.loads(saved.attrs["tool_state"])
-    status["parameters"].pop("provider")
-    if explicit_provider is None:
-        status["applied"].pop("provider")
-    else:
-        status["applied"]["provider"] = explicit_provider
-    saved.attrs["tool_state"] = json.dumps(status)
-
-    restored = erlab.interactive.utils.ToolWindow.from_dataset(saved)
-    qtbot.addWidget(restored)
-    assert restored.parameters.provider == "auto"
-    assert restored._result_provenance()[0].provider == expected_provider
-    xr.testing.assert_identical(restored.result, tool.result)
-    assert calls == [expected_provider]
     namespace = {"era": erlab.analysis, "data": data}
     exec(restored.copy_code(), namespace, namespace)  # noqa: S102
     xr.testing.assert_identical(namespace["result"], restored.result)
-    assert calls[-1] == expected_provider
-
     resaved = erlab.interactive.utils.ToolWindow.from_dataset(restored.to_dataset())
     qtbot.addWidget(resaved)
-    assert resaved._result_provenance()[0].provider == expected_provider
+    assert resaved._result_provenance()[0].provider == "auto"
+    assert calls == ["auto", "auto"]
     restored.denoise()
     qtbot.waitUntil(lambda: len(calls) == 3 and not restored._busy)
     assert calls[-1] == "auto"
-    assert restored._result_provenance()[0].provider == "auto"
 
 
 @pytest.mark.parametrize("restore_saved", [False, True], ids=["live", "restored"])
@@ -551,6 +501,9 @@ def test_dntool_saved_result_does_not_require_original_model(
     qtbot.addWidget(tool)
     tool._model_path = str(model_file)
     tool.size_check.setChecked(False)
+    assert tool._initial_calculation() == ()
+    with pytest.raises(ValueError, match="Denoise the data first"):
+        tool.open_itool()
     tool.denoise()
     qtbot.waitUntil(tool.open_btn.isEnabled)
     expected = tool.result.copy(deep=True)
@@ -571,6 +524,16 @@ def test_dntool_saved_result_does_not_require_original_model(
     assert restored._result_provenance() == tool._result_provenance()
     assert restored.open_btn.isEnabled()
     assert restored.copy_btn.isEnabled()
+
+    # Edits to the controls and the model file do not change the saved output.
+    restored.size_check.setChecked(True)
+    assert restored._result_provenance() == (calls[0],)
+    xr.testing.assert_identical(restored.result, expected)
+    restored.open_itool()
+    output = restored._output_imagetool_target(restored.Output.RESULT)
+    qtbot.addWidget(output)
+    xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("restore_saved", [False, True], ids=["live", "restored"])
@@ -672,11 +635,11 @@ def test_dntool_applied_undo_recomputes_in_worker_without_changing_history(
         assert calls[-1][1] != gui_thread
         assert not tool.run_btn.isEnabled()
         assert tool.redoable
-        assert tool._result_output_data() is None
-        assert not tool.open_btn.isEnabled()
-        assert not tool.copy_btn.isEnabled()
-        with pytest.raises(ValueError, match="Denoise the data first"):
-            _ = tool.result
+        # Undo has requested a result but the previous run is still in use.
+        xr.testing.assert_identical(tool.result, data + 12)
+        assert tool._result_provenance()[0].resize[0] == 12
+        assert tool.open_btn.isEnabled()
+        assert tool.copy_btn.isEnabled()
         processed = []
         QtCore.QTimer.singleShot(0, lambda: processed.append(threading.get_ident()))
         qtbot.waitUntil(lambda: bool(processed))
@@ -697,8 +660,8 @@ def test_dntool_applied_undo_recomputes_in_worker_without_changing_history(
         qtbot.waitUntil(lambda: bool(errors))
         assert errors[0][1] == gui_thread
         assert "unavailable" in errors[0][0][-1]
-        assert tool._result_output_data() is None
-        assert tool._result_provenance() == ()
+        xr.testing.assert_identical(tool.result, data + 12)
+        assert tool._result_provenance()[0].resize[0] == 12
 
     tool.redo()
     qtbot.waitUntil(lambda: not tool._busy)
@@ -754,7 +717,7 @@ def test_dntool_redo_discards_pending_undo_result(qtbot, monkeypatch):
 
 
 @pytest.mark.parametrize("defer_restore", [False, True])
-def test_dntool_legacy_saved_result_is_recomputed(qtbot, monkeypatch, defer_restore):
+def test_dntool_missing_result_is_recomputed(qtbot, monkeypatch, defer_restore):
     data = xr.DataArray(np.arange(20.0).reshape(4, 5), dims=("eV", "beta"))
     calls = []
 
@@ -767,10 +730,10 @@ def test_dntool_legacy_saved_result_is_recomputed(qtbot, monkeypatch, defer_rest
     qtbot.addWidget(tool)
     tool.denoise()
     qtbot.waitUntil(tool.open_btn.isEnabled)
-    legacy = tool.to_dataset().drop_vars("denoised")
+    incomplete = tool.to_dataset().drop_vars("denoised")
 
     restored = erlab.interactive.utils.ToolWindow.from_dataset(
-        legacy, _defer_restore_work=defer_restore
+        incomplete, _defer_restore_work=defer_restore
     )
     qtbot.addWidget(restored)
     assert isinstance(restored, DenoiseTool)
@@ -1004,6 +967,32 @@ def test_dntool_input_update_discards_superseded_completion(qtbot, monkeypatch):
     qtbot.waitUntil(lambda: task not in coordinator._tasks)
     xr.testing.assert_identical(tool.tool_data, latest)
     xr.testing.assert_identical(tool.result, latest * 2)
+
+
+def test_dntool_aborted_input_transaction_discards_late_result(qtbot, monkeypatch):
+    from erlab._provenance._model import ScriptInput
+
+    data = xr.DataArray(np.arange(20.0).reshape(4, 5), dims=("eV", "beta"))
+    tool = DenoiseTool(data)
+    qtbot.addWidget(tool)
+    original = ScriptInput(name="data", revision_id="initial")
+    tool.set_script_inputs((original,), primary_input="data")
+    monkeypatch.setattr(DenoiseOperation, "apply", lambda _op, array: array * 2)
+    tool.denoise()
+    qtbot.waitUntil(tool.open_btn.isEnabled)
+
+    updated = data + 10
+    pending = ScriptInput(name="data", revision_id="new")
+    # The callback is queued. Discard the transaction before Qt delivers it.
+    assert not tool._apply_inputs({"data": updated}, (pending,))
+    assert tool._source_refresh_deferred
+    tool.abort_source_refresh()
+    qtbot.waitUntil(lambda: not tool._busy)
+
+    assert tool.run_btn.isEnabled()
+    assert tool.script_inputs == (original,)
+    xr.testing.assert_identical(tool.tool_data, data)
+    xr.testing.assert_identical(tool.result, data * 2)
 
 
 def test_dntool_failed_input_update_preserves_current_input_and_result(

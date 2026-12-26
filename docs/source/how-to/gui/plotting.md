@@ -9,17 +9,16 @@ figure examples, use the {ref}`plotting gallery <how-to-plotting>`.
 
 1. Open the source data in ImageTool Manager.
 2. Right-click the required ImageTool rows and choose {guilabel}`Add to Figure…`.
-3. Set {guilabel}`Action` to {guilabel}`New Figure` and create the figure.
+3. If another figure is open, set {guilabel}`Action` to {guilabel}`New Figure`.
 4. In Figure Composer, arrange the axes in {guilabel}`Layout` and add or edit the
    plotting operations in {guilabel}`Recipe`.
-5. Check the rendered figure after each recipe change.
 
 (how-to-gui-export-figure)=
 
 ### Exporting the figure
 
 Set the output DPI, transparency, bounding box, and padding in the {guilabel}`Export`
-tab. Export the figure and inspect the saved file at its final display size.
+tab. Choose {guilabel}`Export` to save the rendered figure.
 
 (how-to-gui-preserve-figure-recipe)=
 
@@ -43,13 +42,9 @@ custom Matplotlib stylesheet.
    ImageTool rows. You can also drag rows from the Manager into Figure Composer.
 3. Configure the axes in {guilabel}`Layout`.
 4. Add recipe steps and assign each data-dependent step to the required source.
-5. Check the rendered figure after you add or replace a source.
 
 Selecting an ftool row adds its completed fit as a source. Add a {guilabel}`Fit plot`
 step, or use {guilabel}`Add Fit to Figure` in ftool. See {ref}`how-to-gui-plot-fit`.
-
-Use this procedure when you must define the layout or plotting recipe before all source
-data is available. Save the Manager workspace to preserve the figure and its sources.
 
 (how-to-gui-reuse-figure-recipe)=
 
@@ -77,15 +72,11 @@ available.
 
 ## Installing a custom stylesheet
 
-1. Open the shared Settings window.
-2. Select {guilabel}`Figure Composer`.
-3. In {guilabel}`Stylesheets`, choose {guilabel}`Open Folder`.
-4. Copy the `*.mplstyle` file into that folder.
-5. Choose {guilabel}`Reload`.
-6. Select the stylesheet name without the `.mplstyle` suffix, then choose
+1. In Settings, select {guilabel}`Figure Composer`. Under
+   {guilabel}`Stylesheets`, choose {guilabel}`Open Folder`.
+2. Copy the `.mplstyle` file into that folder and choose {guilabel}`Reload`.
+3. Select the style name without the `.mplstyle` suffix and choose
    {guilabel}`Add`.
-7. Open or refresh a figure. Check its fonts, line widths, dimensions, and export
-   settings.
 
 If the style is not available, confirm that the file is in the folder opened by
 Settings and that Matplotlib can parse it. See {ref}`figure-composer-styles` for style

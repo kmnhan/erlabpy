@@ -6,7 +6,6 @@ import contextlib
 import copy
 import dataclasses
 import functools
-import hashlib
 import json
 import logging
 import pathlib
@@ -17,6 +16,7 @@ import traceback
 import typing
 import warnings
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import CancelledError
 
 import numpy as np
 import pydantic
@@ -24,16 +24,31 @@ import pyqtgraph as pg
 import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
-import erlab.analysis.fit._serialization as fit_serialization
 import erlab.interactive.utils
-from erlab.interactive._code_trust import execution_capability_allows
-from erlab.interactive._fit_code_trust import (
+from erlab._provenance import _fit as recorded_fit
+from erlab._provenance._checkpoint import checkpoint_data
+from erlab._provenance._fit import (
+    _broadcast_weights,
+    _validate_uncertainty_input,
+    _validate_uncertainty_values,
+    _validate_weights_input,
+    _validate_weights_values,
+)
+from erlab._provenance._fit_code_trust import (
     lmfit_expression_model_code_entries,
     lmfit_model_code_entry,
     lmfit_model_safe_parameter_expressions,
     lmfit_parameter_expression_entries,
-    lmfit_result_code_entry,
 )
+from erlab._provenance._operations._rows import (
+    CompletedFits,
+    FitRowsOperation,
+    FittedCurve,
+)
+from erlab._provenance._settings import ExecutionSettings
+from erlab.analysis.fit import _serialization as fit_serialization
+from erlab.analysis.fit._parameter import _broadcast_uncertainty
+from erlab.interactive._code_trust import execution_capability_allows
 from erlab.interactive._widgets import _Separator
 
 if typing.TYPE_CHECKING:
@@ -42,12 +57,12 @@ if typing.TYPE_CHECKING:
     import lmfit
     import varname
 
+    from erlab._provenance._model import ScriptInput, ToolProvenanceSpec
     from erlab.interactive._figurecomposer._fit_sources import (
         FigureFitParameterSourceSnapshot,
         FigureFitSourceSnapshot,
     )
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 else:
@@ -123,8 +138,8 @@ class _ImportFitSetupDialog(QtWidgets.QDialog):
         self.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
         self._target = target
         self._pending_setup_cache: tuple[str, object, _FitSetup] | None = None
-        manager, uid = target._managed_output_imagetool_parent()
-        self._manager: ImageToolManager | None = manager if uid is not None else None
+        node = target._managed_node
+        self._manager: ImageToolManager | None = None if node is None else node.manager
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetFixedSize)
         self._form = QtWidgets.QFormLayout()
@@ -216,9 +231,7 @@ class _ImportFitSetupDialog(QtWidgets.QDialog):
         controller = manager._workspace_controller
         entries = controller._locate_tool_code_trust_entries(
             setup.code_entries(),
-            location_getter=lambda: controller.saving._workspace_node_path_for_node(
-                node
-            ),
+            uid=node.uid,
         )
         return controller.issue_code_execution_capability(entries) is not None
 
@@ -349,117 +362,32 @@ def _library_lmfit_model_classes() -> tuple[type[lmfit.Model], ...]:
     return tuple(classes)
 
 
-def _validate_uncertainty_input(
-    data: xr.DataArray, uncertainty: xr.DataArray | None
-) -> xr.DataArray | None:
-    """Validate an absolute standard-uncertainty input against fit data."""
-    if uncertainty is None:
-        return None
-    if not isinstance(uncertainty, xr.DataArray):
-        raise TypeError("`uncertainty` must be an xarray.DataArray")
-    if not np.issubdtype(uncertainty.dtype, np.number) or np.issubdtype(
-        uncertainty.dtype, np.complexfloating
-    ):
-        raise TypeError("`uncertainty` must contain real numeric values")
-    extra_dims = set(uncertainty.dims).difference(data.dims)
-    if extra_dims:
-        raise ValueError(
-            "`uncertainty` dimensions must be a subset of the data dimensions; "
-            f"unexpected dimensions: {sorted(map(str, extra_dims))}"
-        )
-    try:
-        aligned_data, aligned_uncertainty = xr.align(
-            data, uncertainty, join="exact", copy=False
-        )
-        broadcast_uncertainty = aligned_uncertainty.broadcast_like(
-            aligned_data
-        ).transpose(*aligned_data.dims)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(
-            "`uncertainty` must align exactly and broadcast to the shape of `data`"
-        ) from exc
-    _validate_uncertainty_values(aligned_data, broadcast_uncertainty)
-    return uncertainty
-
-
-def _validate_uncertainty_values(
-    data: xr.DataArray, uncertainty: xr.DataArray
-) -> np.ndarray:
-    """Validate uncertainty values that correspond to finite fit data."""
-    data_values = np.asarray(data.values)
-    uncertainty_values = np.asarray(uncertainty.values)
-    invalid = ~np.isfinite(uncertainty_values) | (uncertainty_values <= 0)
-    if np.any(invalid & np.isfinite(data_values)):
-        raise ValueError(
-            "`uncertainty` must be finite and strictly positive wherever `data` "
-            "is finite"
-        )
-    return uncertainty_values
-
-
-def _broadcast_uncertainty(
-    data: xr.DataArray, uncertainty: xr.DataArray
-) -> xr.DataArray:
-    """Return uncertainty aligned and broadcast in data dimension order."""
-    _, aligned = xr.align(data, uncertainty, join="exact", copy=False)
-    return aligned.broadcast_like(data).transpose(*data.dims)
-
-
-def _validate_weights_input(
-    data: xr.DataArray, weights: xr.DataArray | None
-) -> xr.DataArray | None:
-    """Validate direct fit weights against fit data."""
-    if weights is None:
-        return None
-    if not isinstance(weights, xr.DataArray):
-        raise TypeError("`weights` must be an xarray.DataArray")
-    if not np.issubdtype(weights.dtype, np.number) or np.issubdtype(
-        weights.dtype, np.complexfloating
-    ):
-        raise TypeError("`weights` must contain real numeric values")
-    extra_dims = set(weights.dims).difference(data.dims)
-    if extra_dims:
-        raise ValueError(
-            "`weights` dimensions must be a subset of the data dimensions; "
-            f"unexpected dimensions: {sorted(map(str, extra_dims))}"
-        )
-    try:
-        aligned_data, aligned_weights = xr.align(
-            data, weights, join="exact", copy=False
-        )
-        broadcast_weights = aligned_weights.broadcast_like(aligned_data).transpose(
-            *aligned_data.dims
-        )
-    except (ValueError, TypeError) as exc:
-        raise ValueError(
-            "`weights` must align exactly and broadcast to the shape of `data`"
-        ) from exc
-    _validate_weights_values(aligned_data, broadcast_weights)
-    return weights
-
-
-def _validate_weights_values(data: xr.DataArray, weights: xr.DataArray) -> np.ndarray:
-    """Validate weights that correspond to finite fit data."""
-    data_values = np.asarray(data.values)
-    weight_values = np.asarray(weights.values)
-    invalid = ~np.isfinite(weight_values) | (weight_values < 0)
-    if np.any(invalid & np.isfinite(data_values)):
-        raise ValueError(
-            "`weights` must be finite and nonnegative wherever `data` is finite"
-        )
-    return weight_values
-
-
-def _broadcast_weights(data: xr.DataArray, weights: xr.DataArray) -> xr.DataArray:
-    """Return weights aligned and broadcast in data dimension order."""
-    _, aligned = xr.align(data, weights, join="exact", copy=False)
-    return aligned.broadcast_like(data).transpose(*data.dims)
-
-
 def _uncertainty_from_weights(weights: xr.DataArray) -> xr.DataArray:
     """Return display uncertainty derived from direct fit weights."""
     with np.errstate(divide="ignore", invalid="ignore"):
         return 1.0 / weights
+
+
+def _capture_weighting(
+    data: xr.DataArray,
+    *,
+    uncertainty: xr.DataArray | None = None,
+    weights: xr.DataArray | None = None,
+) -> tuple[xr.DataArray | None, xr.DataArray | None]:
+    """Keep the weights or absolute uncertainty actually used to fit the scan."""
+    if weights is not None:
+        if uncertainty is not None:
+            raise ValueError("Only one of `uncertainty` and direct weights can be set")
+        if isinstance(weights, xr.DataArray):
+            weights = checkpoint_data(weights)
+        _validate_weights_input(data, weights)
+        return weights, _uncertainty_from_weights(weights)
+    if uncertainty is None:
+        return None, None
+    if isinstance(uncertainty, xr.DataArray):
+        uncertainty = checkpoint_data(uncertainty)
+    _validate_uncertainty_input(data, uncertainty)
+    return None, uncertainty
 
 
 def _load_lmfit_for_ftool_restore(
@@ -1030,6 +958,7 @@ class _FitWorkerOutcome(typing.NamedTuple):
     kind: typing.Literal["not_finished", "success", "timed_out", "error", "cancelled"]
     result: xr.Dataset | None = None
     error: str | None = None
+    curve: FittedCurve | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1040,35 +969,26 @@ class _FitJob:
     target_index: int | None
     fit_range: tuple[float, float] | None = None
     figure_metadata: xr.Dataset | None = None
+    standalone_inputs: tuple[ScriptInput, ...] | None = None
 
 
 class _FitWorker(threading.Thread):
     def __init__(
         self,
-        fit_data: xr.DataArray,
-        coord_name: Hashable,
-        model: lmfit.Model,
-        params: lmfit.Parameters,
+        operation: FitRowsOperation,
+        inputs: Mapping[str, xr.DataArray],
+        authorization: object | None,
         *,
-        weights: xr.DataArray | None = None,
-        scale_covar: bool = True,
-        max_nfev: int,
-        method: str,
-        timeout: float,
         completion_callback: Callable[[object], None] | None = None,
     ) -> None:
         # The application registry owns every worker through completion. A
         # non-daemon thread prevents Python from finalizing a live fit payload.
         super().__init__(name="ERLab fit worker", daemon=False)
-        self._fit_data = fit_data
-        self._coord_name = coord_name
-        self._model = model
-        self._params = params.copy()
-        self._weights = weights
-        self._scale_covar = scale_covar
-        self._max_nfev = max_nfev
-        self._method = method
-        self._timeout = timeout
+        from erlab._provenance._checkpoint import protected_data
+
+        self._operation: FitRowsOperation | None = operation
+        self._inputs = {key: protected_data(data) for key, data in inputs.items()}
+        self._authorization = authorization
         self._completion_callback = completion_callback
         self._cancel = threading.Event()
         self._outcome = _FitWorkerOutcome("not_finished")
@@ -1089,63 +1009,28 @@ class _FitWorker(threading.Thread):
 
     def _run_fit(self) -> None:
         self._outcome = _FitWorkerOutcome("not_finished")
-        t0 = time.perf_counter()
-        timed_out = False
-        cancelled = False
-
-        def _callback(*args, **kwargs) -> bool | None:
-            nonlocal timed_out, cancelled
-
-            if self._cancel.is_set():
-                cancelled = True
-                return True
-            if self._timeout > 0 and (time.perf_counter() - t0) >= self._timeout:
-                timed_out = True
-                return True
-            return None
-
+        if self._operation is None:
+            raise RuntimeError("The fit worker has been released")
         try:
-            result_ds = self._fit_data.xlm.modelfit(
-                self._coord_name,
-                model=self._model,
-                params=self._params,
-                weights=self._weights,
-                scale_covar=self._scale_covar,
-                max_nfev=self._max_nfev if self._max_nfev > 0 else None,
-                method=self._method,
-                iter_cb=_callback,
+            curve = FittedCurve(
+                self._operation, self._inputs, self._cancel.is_set, self._authorization
             )
-            # Resolve lazy fit outputs while the worker is alive so callbacks do not
-            # outlive the thread object.
-            result_ds = result_ds.load()
+        except CancelledError:
+            self._outcome = _FitWorkerOutcome("cancelled")
+        except TimeoutError:
+            self._outcome = _FitWorkerOutcome("timed_out")
         except Exception:
-            if timed_out:
-                outcome = _FitWorkerOutcome("timed_out")
-            elif cancelled or self._cancel.is_set():
-                outcome = _FitWorkerOutcome("cancelled")
-            else:
-                outcome = _FitWorkerOutcome("error", error=traceback.format_exc())
-            self._outcome = outcome
-            return
-
-        if cancelled:
-            outcome = _FitWorkerOutcome("cancelled")
-        elif timed_out:
-            outcome = _FitWorkerOutcome("timed_out")
-        elif self._cancel.is_set():
-            outcome = _FitWorkerOutcome("cancelled")
+            self._outcome = _FitWorkerOutcome("error", error=traceback.format_exc())
         else:
-            outcome = _FitWorkerOutcome("success", result=result_ds)
-        self._outcome = outcome
+            self._outcome = _FitWorkerOutcome("success", result=curve.view, curve=curve)
 
     def release_payload(self) -> None:
         """Release submitted and returned objects on the GUI thread."""
         if self.is_alive():
             raise RuntimeError("Cannot release the payload of a running fit worker.")
-        self._fit_data = None  # type: ignore[assignment]
-        self._model = None
-        self._params = None
-        self._weights = None
+        self._operation = None
+        self._inputs = {}
+        self._authorization = None
         self._completion_callback = None
         self._outcome = _FitWorkerOutcome("not_finished")
 
@@ -1358,15 +1243,14 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             assign="result",
         )
     )
-    _PERSISTED_FIT_RESULT_VAR: typing.ClassVar[str] = "__ftool_fit_result__"
+    _PERSISTED_FIT_RESULT_VAR: typing.ClassVar[str] = recorded_fit.FIT_CURVE
     _PERSISTED_FIT_RESULT_DIM: typing.ClassVar[str] = "__ftool_fit_result_bytes__"
     _PERSISTED_FIT_CURRENT_ATTR: typing.ClassVar[str] = "__ftool_fit_is_current__"
+    _GRAPH_STATE_FIELDS: typing.ClassVar[tuple[str, ...]] = ("refit_on_source_update",)
     _CODE_TRUST_DOMAIN = "erlab.fit1d-file"
     _CODE_TRUST_POLICY_VERSION = 3
     _MODEL_CODE_TRUST_FEATURE = "erlab.fit.serialized-model"
     _PARAMETER_CODE_TRUST_FEATURE = "erlab.fit.parameter-expression"
-    _FIT_RESULT_CODE_TRUST_FEATURE = "erlab.fit.serialized-result"
-    _FIT_RESULT_CODE_TRUST_LOCATION = "fit-result"
     _direct_weights: xr.DataArray | None
     _direct_weights_name: str
 
@@ -1462,15 +1346,23 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._data
+        return self._data_view(self._data)
 
     @property
     def uncertainty(self) -> xr.DataArray | None:
         """Absolute standard uncertainty used for weighted fitting."""
-        return self._uncertainty
+        return None if self._uncertainty is None else self._data_view(self._uncertainty)
+
+    @property
+    def _weighting_input_name(self) -> str:
+        """Use the graph slot in managed code and the caller's expression elsewhere."""
+        direct = self._direct_weights_for_persistence() is not None
+        if self._input_owner is not None:
+            return "weights" if direct else "uncertainty"
+        return self._direct_weights_name if direct else self._uncertainty_name
 
     def _uncertainty_is_script_input(self) -> bool:
-        return any(item.name == self._uncertainty_name for item in self.script_inputs)
+        return self._weighting_input_name in self._persistence_input_item_keys()
 
     def current_provenance_spec(
         self, *, flush_deferred_restore: bool = True
@@ -1482,18 +1374,16 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         )
 
     def _set_uncertainty(self, uncertainty: xr.DataArray | None) -> None:
-        self._direct_weights = None
-        self._uncertainty = _validate_uncertainty_input(self._data, uncertainty)
+        self._direct_weights, self._uncertainty = _capture_weighting(
+            self._data, uncertainty=uncertainty
+        )
         self._fit_configuration_changed()
 
     def _set_direct_weights(
         self, weights: xr.DataArray | None, *, weights_name: str | None = None
     ) -> None:
-        self._direct_weights = _validate_weights_input(self._data, weights)
-        self._uncertainty = (
-            None
-            if self._direct_weights is None
-            else _uncertainty_from_weights(self._direct_weights)
+        self._direct_weights, self._uncertainty = _capture_weighting(
+            self._data, weights=weights
         )
         if weights_name is not None:
             self._direct_weights_name = weights_name
@@ -1696,7 +1586,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             ),
             (
                 "Refit after update",
-                self._bool_text(self.refit_on_source_update_check.isChecked()),
+                self._bool_text(self._can_recalculate()),
             ),
         ]
 
@@ -1739,14 +1629,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if data.ndim != 1:
             raise ValueError("`data` must be a 1D DataArray")
 
-        self._data: xr.DataArray = data
-        if uncertainty is not None and direct_weights is not None:
-            raise ValueError("Only one of `uncertainty` and direct weights can be set")
-        self._direct_weights = _validate_weights_input(data, direct_weights)
-        self._uncertainty = (
-            _validate_uncertainty_input(data, uncertainty)
-            if self._direct_weights is None
-            else _uncertainty_from_weights(self._direct_weights)
+        self._data = checkpoint_data(data)
+        self._direct_weights, self._uncertainty = _capture_weighting(
+            self._data, uncertainty=uncertainty, weights=direct_weights
         )
         self._coord_name: Hashable = data.dims[0]
         self._user_model: lmfit.Model | None = model
@@ -1793,15 +1678,14 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._fit_scale_covar: bool | None = None
         self._fit_start_time: float | None = None
         self._fit_running_multi: bool = False
+        self._standalone_fits: dict[int, FittedCurve] = {}
         self._fit_cancel_requested: bool = False
         self._fit_worker_callbacks: dict[_FitWorker, _FitWorkerCallbacks] = {}
         self._peak_lines: list[_PeakPositionLine] = []
         self._fit_multi_total: int | None = None
         self._fit_multi_step: int = 0
-        self._fit_multi_fit_data: xr.DataArray | None = None
-        self._fit_multi_weights: xr.DataArray | None = None
         self._fit_multi_params: lmfit.Parameters | None = None
-        self._fit_multi_revision: int | None = None
+        self._fit_multi_job: _FitJob | None = None
         self._fit_multi_generation: int | None = None
         self._fit_multi_last_live_refresh: float = 0.0
         self._fit_multi_live_refresh_pending: bool = False
@@ -1951,7 +1835,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._cancel_fit_for_state_change()
             self._clear_model_curves()
             return
-        self._restore_pending_fit_result()
+        if self._PERSISTED_FIT_RESULT_VAR not in self._deferred_restore_work:
+            self._restore_pending_fit_result()
         self._update_fit_curve()
 
     def _fit_finished_connection_key(
@@ -2337,7 +2222,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             ]
         )
         self.method_combo.setCurrentText("least_squares")
-        self.refit_on_source_update_check = QtWidgets.QCheckBox("Refit after update")
+        self.refit_on_source_update_check = self._make_refit_control()
         self.refit_on_source_update_check.setToolTip(
             "If checked, rerun the fit after this tool updates from ImageTool."
         )
@@ -3126,7 +3011,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             domain=self._fit_domain(),
             normalize_mean=self.normalize_check.isChecked(),
             show_components=self.components_check.isChecked(),
-            refit_on_source_update=self.refit_on_source_update_check.isChecked(),
+            refit_on_source_update=self._can_recalculate(),
             scale_covar=self.scale_covar_check.isChecked(),
             normalize_residuals=self.normalize_residuals_check.isChecked(),
             uncertainty_name=self._uncertainty_name,
@@ -3418,7 +3303,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                     status.figure_fit_restored_indices
                 )
             self.components_check.setChecked(status.show_components)
-            self.refit_on_source_update_check.setChecked(status.refit_on_source_update)
+            self._set_refit_on_update(status.refit_on_source_update)
             self.timeout_spin.setValue(status.timeout)
             self.nfev_spin.setValue(status.max_nfev)
             self.method_combo.setCurrentText(status.method)
@@ -3512,9 +3397,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
                 self._serialized_model_state = restored_model_state
                 self.components_check.setChecked(status.show_components)
-                self.refit_on_source_update_check.setChecked(
-                    status.refit_on_source_update
-                )
+                self._set_refit_on_update(status.refit_on_source_update)
                 self._scale_covar_default = status.scale_covar
                 self._normalize_residuals_default = status.normalize_residuals
                 self._uncertainty_name = status.uncertainty_name
@@ -3815,6 +3698,17 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             return values
         return values * abs(norm)
 
+    def _evaluate_model(self, function: Callable[..., typing.Any], *args, **kwargs):
+        if self._fit_code_entries:
+            from erlab.extensions._routine import run_stored_python
+
+            return run_stored_python(
+                ExecutionSettings.capture(),
+                functools.partial(function, **kwargs),
+                *args,
+            )
+        return function(*args, **kwargs)
+
     def _guess_params(self) -> None:
         if not self._current_fit_execution_allowed(focus_on_block=True):
             return
@@ -3827,7 +3721,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                 x_vals = fit_data.coords[self._coord_name]
             else:
                 x_vals = np.arange(fit_data.size, dtype=float)
-            params = self._model.guess(fit_data, **{self._independent_var(): x_vals})
+            params = self._evaluate_model(
+                self._model.guess, fit_data, **{self._independent_var(): x_vals}
+            )
         except Exception:  # pragma: no cover - GUI feedback
             self._show_error("Guess failed", "Failed to estimate initial parameters.")
             return
@@ -3865,7 +3761,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if "y" in self._model.independent_vars:
             indep_var_kwargs["y"] = self._normalized_data_values()
         values = np.asarray(
-            self._model.eval(params=self._params, **indep_var_kwargs),
+            self._evaluate_model(
+                self._model.eval, params=self._params, **indep_var_kwargs
+            ),
             dtype=float,
         )
         if values.shape != xvals.shape:
@@ -4172,8 +4070,10 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._remove_component_legend(self.component_curves.keys())
             return
         try:
-            comps = self._model.eval_components(
-                params=self._params, **{self._independent_var(): xvals}
+            comps = self._evaluate_model(
+                self._model.eval_components,
+                params=self._params,
+                **{self._independent_var(): xvals},
             )
         except Exception:  # pragma: no cover - GUI feedback
             return
@@ -4318,31 +4218,6 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             if widget.isVisible():
                 widget.repaint()
 
-    def _fit_progress_paint_widgets(self) -> tuple[QtWidgets.QWidget, ...]:
-        widgets: list[QtWidgets.QWidget] = []
-        for candidate in (
-            self.elapsed_value,
-            self.nfev_out_value,
-            self.redchi_value,
-            self.rsq_value,
-            self.aic_value,
-            self.bic_value,
-            self.fit_multi_button,
-        ):
-            widget: object = candidate
-            if (
-                isinstance(widget, QtWidgets.QWidget)
-                and erlab.interactive.utils.qt_is_valid(widget)
-                and not any(widget is existing for existing in widgets)
-            ):
-                widgets.append(widget)
-        return tuple(widgets)
-
-    def _request_fit_progress_paint(self) -> None:
-        for widget in self._fit_progress_paint_widgets():
-            if widget.isVisible():
-                widget.repaint()
-
     def _fit_multi_sequence_active(self) -> bool:
         return self._fit_multi_total is not None
 
@@ -4437,28 +4312,28 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         pass
 
     def _set_fit_ds(self, result_ds: xr.Dataset, t0: float) -> lmfit.Parameters:
-        self._invalidate_fit_result_payload()
-        self._last_result_ds = result_ds.copy()
-        selection = self.figure_fit_selection()
-        self._figure_fit_restored_indices.discard(
-            0 if selection is None else selection["index"]
-        )
-        result = self._last_result_ds.modelfit_results.compute().item()
-        self._replace_current_params(result.params.copy())
-        self._capture_figure_fit_metadata(self._last_result_ds)
-        self.param_model.set_params(
-            self._params, self._params_from_coord, emit_changed=False
-        )
-        self._update_fit_curve()
-        self._refresh_slider_from_model()
-        elapsed = time.perf_counter() - t0
-        self._set_fit_stats(result, elapsed=elapsed)
-        self._sync_fit_result_state()
-        self._cache_fit_result_payload()
-        self._mark_fit_fresh()
+        with self._standalone_calculation():
+            self._invalidate_fit_result_payload()
+            self._last_result_ds = result_ds.copy()
+            selection = self.figure_fit_selection()
+            self._figure_fit_restored_indices.discard(
+                0 if selection is None else selection["index"]
+            )
+            result = self._last_result_ds.modelfit_results.compute().item()
+            self._replace_current_params(result.params.copy())
+            self._capture_figure_fit_metadata(self._last_result_ds)
+            self.param_model.set_params(
+                self._params, self._params_from_coord, emit_changed=False
+            )
+            self._update_fit_curve()
+            self._refresh_slider_from_model()
+            elapsed = time.perf_counter() - t0
+            self._set_fit_stats(result, elapsed=elapsed, emit_info=False)
+            self._sync_fit_result_state(notify=False)
+            if self._serialized_fit_result_blob is None:
+                self._cache_fit_result_payload()
+            self._mark_fit_fresh(emit_info=False)
         self.sigFitFinished.emit(self._params.copy())
-        if self._source_refresh_deferred:
-            self.finalize_source_refresh()
 
         viewport = self.param_view.viewport()
         if viewport:  # pragma: no branch
@@ -4542,13 +4417,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._cache_fit_result_payload()
         self._set_fit_stats(restore.result)
 
-    @classmethod
-    def _fit_result_code_trust_entry(cls, blob: np.ndarray):
-        return lmfit_result_code_entry(
-            np.asarray(blob, dtype=np.uint8).tobytes(),
-            feature=cls._FIT_RESULT_CODE_TRUST_FEATURE,
-            location=cls._FIT_RESULT_CODE_TRUST_LOCATION,
-        )
+    _fit_result_code_trust_entry = staticmethod(recorded_fit.fit_code_entry)
 
     def _code_trust_payload_entries(self):
         blob = self._fit_result_blob_for_persistence()
@@ -4575,9 +4444,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._pending_persisted_fit_is_current = None
         result = self._fit_result_dataset_for_persistence()
         self._serialized_fit_result_blob = (
-            None
-            if result is None
-            else erlab.interactive.utils._serialize_fit_dataset_blob(result)
+            None if result is None else fit_serialization.serialize_dataset(result)
         )
 
     def _invalidate_fit_result_payload(self) -> None:
@@ -4587,48 +4454,80 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._discard_restore_work(key=self._PERSISTED_FIT_RESULT_VAR)
 
     def _fit_result_blob_for_persistence(self) -> np.ndarray | None:
+        report = self._recorded_report()
+        return None if report is None else report[self._PERSISTED_FIT_RESULT_VAR].values
+
+    def _initial_calculation(self):
+        if self._fit_running() or self._fit_running_multi:
+            raise ValueError("Cannot register the tool while a fit is running")
+        from erlab._provenance._graph import ImportedResult
+
+        self._flush_restore_work()
+        if (completed := self._completed_fits()) is not None:
+            return completed
+        if self._last_result_ds is None:
+            return ()
+        return ImportedResult(
+            self._last_result_ds.modelfit_best_fit, self._calculation_report()
+        )
+
+    def _calculation_report(self) -> xr.Dataset | None:
         if self._serialized_fit_result_blob is None:
-            if self._fit_result_dataset_for_persistence() is None:
-                return None
             self._cache_fit_result_payload()
-        if self._serialized_fit_result_blob is None:  # pragma: no cover
+        blob = self._serialized_fit_result_blob
+        if blob is None:
             return None
-        return np.array(self._serialized_fit_result_blob, copy=True)
+        if self._calculation_node is None:
+            blob = blob.copy()
+        return xr.Dataset(
+            {self._PERSISTED_FIT_RESULT_VAR: (self._PERSISTED_FIT_RESULT_DIM, blob)}
+        )
 
     def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
-        blob = self._fit_result_blob_for_persistence()
-        if blob is None:
+        ds = super()._append_persistence_payload(ds)
+        if self._PERSISTED_FIT_RESULT_VAR not in ds:
             return ds
-        ds = ds.copy()
-        ds[self._PERSISTED_FIT_RESULT_VAR] = xr.DataArray(
-            blob,
-            dims=(self._PERSISTED_FIT_RESULT_DIM,),
-        )
-        ds.attrs[self._PERSISTED_FIT_CURRENT_ATTR] = bool(
-            self._pending_persisted_fit_is_current
-            if self._pending_persisted_fit_is_current is not None
-            else self._fit_is_current
-        )
+        pending = self._pending_input_transaction
+        if pending is not None and pending.previous is not None:
+            current = pending.previous.current
+        elif self._pending_persisted_fit_is_current is not None:
+            current = self._pending_persisted_fit_is_current
+        else:
+            current = self._fit_is_current
+        ds.attrs[self._PERSISTED_FIT_CURRENT_ATTR] = bool(current)
         return ds
+
+    def _calculation_inputs(self) -> Mapping[str, xr.DataArray]:
+        # Weights supplied to ftool need a fixed operand even when only the
+        # measured spectrum has a window in the Manager.
+        if (weights := self._direct_weights_for_persistence()) is not None:
+            return {"data": self.tool_data, "weights": weights}
+        if (uncertainty := self.uncertainty) is not None:
+            return {"data": self.tool_data, "uncertainty": uncertainty}
+        return {"data": self.tool_data}
 
     def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
         items = dict(super()._persistence_data_items())
         direct_weights = self._direct_weights_for_persistence()
         if direct_weights is not None:
-            items[_PERSISTED_WEIGHTS_VAR] = direct_weights
-        elif self.uncertainty is not None:
-            uncertainty_key = _PERSISTED_UNCERTAINTY_VAR
-            if any(item.name == "uncertainty" for item in self.script_inputs):
-                uncertainty_key = "uncertainty"
-            items[uncertainty_key] = self.uncertainty
+            key = self._persistence_input_item_keys().get(
+                "weights", _PERSISTED_WEIGHTS_VAR
+            )
+            items[key] = direct_weights
+        elif (uncertainty := self.uncertainty) is not None:
+            key = self._persistence_input_item_keys().get(
+                "uncertainty", _PERSISTED_UNCERTAINTY_VAR
+            )
+            items[key] = uncertainty
         return items
 
     def _restore_persistence_data_items(
         self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
     ) -> None:
         del ds
-        if _PERSISTED_WEIGHTS_VAR in data_items:
-            self._set_direct_weights(data_items[_PERSISTED_WEIGHTS_VAR])
+        weights = data_items.get("weights", data_items.get(_PERSISTED_WEIGHTS_VAR))
+        if weights is not None:
+            self._set_direct_weights(weights)
         else:
             self._set_uncertainty(
                 data_items.get(
@@ -4658,6 +4557,23 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             return
         self._restore_persisted_fit_result_blob(blob, fit_is_current=fit_is_current)
 
+    @staticmethod
+    def _read_fit_blob(blob, *, isolated):
+        from erlab.extensions._routine import run_stored_python
+
+        # lmfit evaluates the model again while decoding a saved result.
+        return _load_lmfit_for_ftool_restore(
+            lambda: (
+                run_stored_python(
+                    ExecutionSettings.capture(),
+                    fit_serialization.deserialize_dataset,
+                    blob,
+                )
+                if isolated
+                else fit_serialization.deserialize_dataset(blob)
+            )
+        )
+
     def _restore_persisted_fit_result_blob(
         self, blob: np.ndarray, *, fit_is_current: bool
     ) -> None:
@@ -4666,13 +4582,19 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         entry = self._fit_result_code_trust_entry(blob)
         if entry is not None and not self._authorize_code_execution((entry,)):
             return
-        result_ds = _load_lmfit_for_ftool_restore(
-            lambda: erlab.interactive.utils._deserialize_fit_dataset_blob(blob)
-        )
-        normalized_blob = erlab.interactive.utils._normalize_fit_dataset_blob(blob)
+        result_ds = self._read_fit_blob(blob, isolated=entry is not None)
+        normalized_blob = fit_serialization.normalize_dataset(blob)
         normalized_entry = self._fit_result_code_trust_entry(normalized_blob)
 
         def apply_restored_result() -> None:
+            attached = self._calculation_node
+            if attached is not None and not np.array_equal(normalized_blob, blob):
+                attached.graph.reencode_tool_report(
+                    attached.uid,
+                    self._PERSISTED_FIT_RESULT_VAR,
+                    blob.tobytes(),
+                    xr.DataArray(normalized_blob, dims=self._PERSISTED_FIT_RESULT_DIM),
+                )
             self._serialized_fit_result_blob = normalized_blob
             self._pending_persisted_fit_is_current = None
             self._apply_restored_fit_result(result_ds, fit_is_current=fit_is_current)
@@ -4711,16 +4633,26 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._flush_restore_work(skip=(self._PERSISTED_FIT_RESULT_VAR,))
 
     def _fit_running(self) -> bool:
-        # Consider any live thread object as running to avoid startup/teardown races.
+        if self._input_owner is not None:
+            return self._source_refresh_deferred
+        # The thread is registered before it starts and released after delivery.
         return self._fit_thread is not None
 
     def _fit_job(self) -> _FitJob:
         """Return the immutable identity for a new worker."""
-        return _FitJob(self._fit_config_revision, None)
+        self._require_standalone()
+        return _FitJob(
+            self._fit_config_revision,
+            None,
+            standalone_inputs=self.active_script_inputs,
+        )
 
     def _fit_job_is_current(self, job: _FitJob) -> bool:
-        """Return whether an outcome still belongs to the active configuration."""
-        return job.revision == self._fit_config_revision
+        return (
+            self._calculation_node is None
+            and job.revision == self._fit_config_revision
+            and job.standalone_inputs == self.active_script_inputs
+        )
 
     def _fit_timed_out(self, start_time: float) -> None:
         elapsed = time.perf_counter() - start_time
@@ -4732,7 +4664,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._set_elapsed_status(elapsed, timed_out=True)
         self._mark_fit_stale()
         if self._source_refresh_deferred:
-            self.finalize_source_refresh()
+            self.abort_source_refresh()
 
     def _fit_errored(self, detailed_text: str | None = None) -> None:
         self._show_error(
@@ -4741,7 +4673,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._set_fit_stats(None)
         self._mark_fit_stale()
         if self._source_refresh_deferred:
-            self.finalize_source_refresh()
+            self.abort_source_refresh()
 
     def _fit_start_errored(self, *, multi: bool) -> None:
         self._fit_thread = None
@@ -4755,10 +4687,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
     def _start_fit_worker(
         self,
-        fit_data: xr.DataArray,
         params: lmfit.Parameters,
         *,
-        weights: xr.DataArray | None = None,
         multi: bool,
         step: int = 0,
         total: int = 0,
@@ -4773,23 +4703,29 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             return False
 
         try:
+            job = self._fit_multi_job or self._fit_job()
             figure_metadata = xr.Dataset()
             self._capture_figure_fit_metadata(figure_metadata)
-            job = dataclasses.replace(self._fit_job(), figure_metadata=figure_metadata)
+            job = dataclasses.replace(job, figure_metadata=figure_metadata)
             scale_covar = self._fit_scale_covar
             if scale_covar is None:
                 scale_covar = self.scale_covar_check.isChecked()
                 self._fit_scale_covar = scale_covar
+            inputs = self._calculation_inputs()
+            index = job.target_index or 0
+            row = self._fit_row(index, params, (), 1).model_copy(
+                update={"scale_covar": scale_covar}
+            )
+            axis = next(
+                (dim for dim in inputs["data"].dims if dim != self._coord_name), None
+            )
+            operation = FitRowsOperation(
+                row_dim=axis, rows=(row,), weighting=self._fit_weighting()
+            )
             thread = _FitWorker(
-                fit_data,
-                self._coord_name,
-                self._model,
-                params,
-                weights=weights,
-                scale_covar=scale_covar,
-                max_nfev=self.nfev_spin.value(),
-                method=self.method_combo.currentText(),
-                timeout=self.timeout_spin.value(),
+                operation,
+                operation.curve_inputs(inputs, index),
+                self._fit_execution_capability,
                 completion_callback=self._fit_worker_registry.sigWorkerFinished.emit,
             )
         except Exception:
@@ -4841,6 +4777,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if outcome.kind == "success":
             if outcome.result is None:
                 raise RuntimeError("Fit worker returned no result.")
+            if outcome.curve is not None:
+                self._standalone_fits[callbacks.job.target_index or 0] = outcome.curve
             result_ds = self._fit_result_for_job(outcome.result, callbacks.job)
             return functools.partial(callbacks.on_success, result_ds)
         if outcome.kind == "timed_out":
@@ -4872,6 +4810,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._fit_cancel_requested = False
             try:
                 outcome = thread._outcome
+                if cancel_requested and self._calculation_node is not None:
+                    self._fit_cancelled()
+                    return
                 action = self._fit_worker_completion_action(thread)
                 action()
                 if cancel_requested and (
@@ -4898,9 +4839,76 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         else:
             self._set_fit_running(False, multi=self._fit_running_multi)
         if self._source_refresh_deferred:
-            self.finalize_source_refresh()
+            self.abort_source_refresh()
+
+    def _fit_weighting(self):
+        if self._direct_weights is not None:
+            return "weights"
+        return "uncertainty" if self._uncertainty is not None else None
+
+    def _fit_row(self, index, params, seeds, iterations):
+        from erlab._provenance._operations import (
+            FitRow,
+            ModelFitOperation,
+            _ModelFitParameterSpec,
+        )
+
+        parameters = {}
+        model = fit_serialization._builtin_name(self._model)
+        if model in ModelFitOperation.supported_models:
+            kwargs = fit_serialization.builtin_model_kwargs(model, self._model.func)
+        else:
+            model = self._serialized_model_state
+            kwargs = {}
+        for name, param in params.items():
+            if param.expr is not None:
+                if self._param_expr_is_from_hint(name, self._model):
+                    continue
+                parameters[name] = _ModelFitParameterSpec(expr=param.expr)
+                continue
+            parameters[name] = _ModelFitParameterSpec(
+                value=param.value,
+                minimum=param.min if np.isfinite(param.min) else None,
+                maximum=param.max if np.isfinite(param.max) else None,
+                vary=param.vary,
+            )
+        row = FitRow(
+            fit_dim=self._coord_name,
+            model=model,
+            model_kwargs=kwargs or {},
+            parameters=parameters,
+            method=self.method_combo.currentText(),
+            max_nfev=self.nfev_spin.value() or None,
+            normalize=self.normalize_check.isChecked(),
+            scale_covar=self.scale_covar_check.isChecked(),
+            iterations=iterations,
+            index=index,
+            seeds=seeds,
+            domain=self._fit_domain(),
+            timeout=self.timeout_spin.value(),
+        )
+        if row.code_entries("operation"):
+            row = row.model_copy(
+                update={"execution_options": ExecutionSettings.capture().as_dict()}
+            )
+        return row
+
+    def _submit_fit(self, count):
+        if (owner := self._input_owner) is None:
+            raise ValueError("No managed fit")
+        owner.graph.apply_tool(
+            owner.uid,
+            FitRowsOperation(
+                rows=(self._fit_row(0, self._params, (), count),),
+                weighting=self._fit_weighting(),
+            ),
+        )
 
     def _run_fit(self) -> bool:
+        if self._input_owner is not None:
+            self._submit_fit(1)
+            return True
+
         def _on_success(result_ds: xr.Dataset) -> None:
             if self._fit_start_time is None:
                 return
@@ -4917,26 +4925,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._fit_errored(message)
             self._set_fit_running(False, multi=False)
 
-        try:
-            fit_data = self._fit_data()
-            weights = self._fit_weights()
-        except Exception:
-            self._fit_start_errored(multi=False)
-            return False
-
-        if weights is None:
-            return self._start_fit_worker(
-                fit_data,
-                self._params,
-                multi=False,
-                on_success=_on_success,
-                on_timeout=_on_timeout,
-                on_error=_on_error,
-            )
         return self._start_fit_worker(
-            fit_data,
             self._params,
-            weights=weights,
             multi=False,
             on_success=_on_success,
             on_timeout=_on_timeout,
@@ -4944,24 +4934,17 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         )
 
     def _run_fit_multiple(self, count: int) -> None:
+        if self._input_owner is not None:
+            self._submit_fit(count)
+            return
         if self._fit_running():
             self._show_warning("Fit running", "A fit is already running.")
             return
 
-        try:
-            fit_data = self._fit_data()
-            weights = self._fit_weights()
-        except Exception:
-            self._fit_start_errored(multi=True)
-            self._finish_multi_fit()
-            return
-
         self._fit_multi_total = count
         self._fit_multi_step = 0
-        self._fit_multi_fit_data = fit_data
-        self._fit_multi_weights = weights
         self._fit_multi_params = self._params
-        self._fit_multi_revision = self._fit_config_revision
+        self._fit_multi_job = self._fit_job()
         self._fit_sequence_generation += 1
         generation = self._fit_sequence_generation
         self._fit_multi_generation = generation
@@ -4975,18 +4958,15 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     def _start_next_multi_fit(self, generation: int) -> None:
         if generation != self._fit_multi_generation:
             return
-        if self._fit_multi_revision != self._fit_config_revision:
+        job = self._fit_multi_job
+        if job is None or not self._fit_job_is_current(job):
             self._finish_multi_fit()
             return
         if self._fit_cancel_requested:
             self._fit_cancel_requested = False
             self._finish_multi_fit()
             return
-        if (
-            self._fit_multi_total is None
-            or self._fit_multi_fit_data is None
-            or self._fit_multi_params is None
-        ):
+        if self._fit_multi_total is None or self._fit_multi_params is None:
             return
         if self._fit_multi_step >= self._fit_multi_total:
             self._finish_multi_fit()
@@ -4997,10 +4977,11 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         def _on_success(result_ds: xr.Dataset) -> None:
             if self._fit_start_time is None:
                 return
+            last = self._fit_multi_step >= (self._fit_multi_total or 0)
             self._fit_multi_params = self._store_multi_fit_result(
                 result_ds, self._fit_start_time
             )
-            if self._fit_multi_step >= (self._fit_multi_total or 0):
+            if last:
                 self._finish_multi_fit()
             else:
                 self._defer_next_fit_step(
@@ -5017,29 +4998,15 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             self._fit_errored(message)
             self._finish_multi_fit()
 
-        if self._fit_multi_weights is None:
-            started = self._start_fit_worker(
-                self._fit_multi_fit_data,
-                self._fit_multi_params,
-                multi=True,
-                step=self._fit_multi_step,
-                total=self._fit_multi_total,
-                on_success=_on_success,
-                on_timeout=_on_timeout,
-                on_error=_on_error,
-            )
-        else:
-            started = self._start_fit_worker(
-                self._fit_multi_fit_data,
-                self._fit_multi_params,
-                weights=self._fit_multi_weights,
-                multi=True,
-                step=self._fit_multi_step,
-                total=self._fit_multi_total,
-                on_success=_on_success,
-                on_timeout=_on_timeout,
-                on_error=_on_error,
-            )
+        started = self._start_fit_worker(
+            self._fit_multi_params,
+            multi=True,
+            step=self._fit_multi_step,
+            total=self._fit_multi_total,
+            on_success=_on_success,
+            on_timeout=_on_timeout,
+            on_error=_on_error,
+        )
         if not started:
             self._finish_multi_fit()
 
@@ -5053,10 +5020,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
                 self._fit_running_multi = False
                 self._fit_multi_total = None
                 self._fit_multi_step = 0
-                self._fit_multi_fit_data = None
-                self._fit_multi_weights = None
                 self._fit_multi_params = None
-                self._fit_multi_revision = None
+                self._fit_multi_job = None
                 self._fit_multi_generation = None
                 self._fit_multi_live_refresh_pending = False
                 self._fit_multi_refresh_pending = False
@@ -5068,6 +5033,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             )
         finally:
             self._finish_fit_multi_history()
+
+    def _show_graph_progress(self, active: bool) -> None:
+        self._set_fit_running(active, multi=False, emit_info=False)
 
     def _set_fit_running(
         self,
@@ -5190,43 +5158,26 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
 
         return data_name
 
-    def _copy_uncertainty_name(self, data_name: str, model_name: str) -> str:
-        """Return a generated uncertainty name that does not shadow an input."""
-        uncertainty_name = str(self._uncertainty_name)
+    def _copy_weighting_name(self, data_name: str, model_name: str) -> str:
+        """Return a generated name that does not shadow an input."""
         reserved = set(
             re.findall(
                 r"\b[A-Za-z_]\w*\b",
-                f"{data_name} {model_name} {uncertainty_name}",
+                f"{data_name} {model_name} {self._weighting_input_name}",
             )
         )
-
-        generated_name = "fit_uncertainty"
+        base = (
+            "fit_weights"
+            if self._direct_weights_for_persistence() is not None
+            else "fit_uncertainty"
+        )
+        generated_name = base
         suffix = 2
         while any(
             name == generated_name or name.startswith(f"{generated_name}_")
             for name in reserved
         ):
-            generated_name = f"fit_uncertainty_{suffix}"
-            suffix += 1
-        return generated_name
-
-    def _copy_weights_name(self, data_name: str, model_name: str) -> str:
-        """Return a generated weights name that does not shadow an input."""
-        weights_name = str(self._direct_weights_name)
-        reserved = set(
-            re.findall(
-                r"\b[A-Za-z_]\w*\b",
-                f"{data_name} {model_name} {weights_name}",
-            )
-        )
-
-        generated_name = "fit_weights"
-        suffix = 2
-        while any(
-            name == generated_name or name.startswith(f"{generated_name}_")
-            for name in reserved
-        ):
-            generated_name = f"fit_weights_{suffix}"
+            generated_name = f"{base}_{suffix}"
             suffix += 1
         return generated_name
 
@@ -5239,11 +5190,11 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     ) -> str | None:
         if self._uncertainty is None or self._direct_weights is not None:
             return None
-        uncertainty_name = self._copy_uncertainty_name(data_name, model_name)
+        uncertainty_name = self._copy_weighting_name(data_name, model_name)
         if lines is not None:
             lines.append(
                 f"{uncertainty_name} = "
-                f"({self._uncertainty_name}).broadcast_like({data_name})"
+                f"({self._weighting_input_name}).broadcast_like({data_name})"
             )
         uncertainty_name = self._copy_fit_source_name(uncertainty_name, lines=lines)
         if self._fit_normalization_factor() is not None:
@@ -5265,9 +5216,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
     ) -> str | None:
         if self._direct_weights is None:
             return None
-        weights_name = self._copy_weights_name(data_name, model_name)
+        weights_name = self._copy_weighting_name(data_name, model_name)
         if lines is not None:
-            lines.append(f"{weights_name} = {self._direct_weights_name}")
+            lines.append(f"{weights_name} = {self._weighting_input_name}")
         if self._coord_name in self._direct_weights.dims:
             weights_name = self._copy_fit_source_name(weights_name, lines=lines)
         if self._fit_normalization_factor() is not None:
@@ -5387,12 +5338,14 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         )
 
     def _figure_fit_provenance(self) -> ToolProvenanceSpec | None:
-        return self._resolve_script_provenance(
-            Fit1DTool.COPY_PROVENANCE, flush_deferred_restore=False
+        return self._build_script_provenance(
+            Fit1DTool.COPY_PROVENANCE,
+            data=None,
+            primary_input=self.primary_input,
         )
 
     def _capture_figure_fit_metadata(self, result_ds: xr.Dataset) -> None:
-        """Record fit provenance and configuration at completion."""
+        """Keep the submitted options with the fit sent to a figure."""
         if result_ds.attrs.get("__figure_fit_captured__"):
             return
         result_ds.attrs["__figure_fit_captured__"] = 1
@@ -5433,24 +5386,13 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         result_ds = self._unpack_figure_fit_metadata(
             typing.cast("xr.Dataset", self._last_result_ds)
         )
-        raw_provenance = result_ds.attrs.get("__figure_fit_provenance__")
         return FigureFitParameterSourceSnapshot.from_dataset(
-            result_ds,
-            provenance_spec=None
-            if raw_provenance is None
-            else json.loads(raw_provenance),
+            result_ds, provenance_spec=self._figure_fit_recipe(result_ds)
         )
 
     def _figure_fit_configuration(self) -> str:
         weighting = self._figure_fit_weighting_data()
-        weighting_token = None
-        if weighting is not None:
-            values = np.asarray(weighting.values)
-            weighting_token = (
-                str(values.dtype),
-                values.shape,
-                hashlib.sha256(values.tobytes()).hexdigest(),
-            )
+        weighting_token = recorded_fit.weighting_token(weighting)
         return json.dumps(
             {
                 "model": self._serialized_model_state,
@@ -5482,7 +5424,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
             _source_alias_candidate,
         )
 
-        candidate = self._primary_input or self._data_name
+        candidate = self.primary_input or self._data_name
         name = _source_alias_candidate(self._data.rename(candidate))
         return f"{name or 'spectrum'}_fit"
 
@@ -5528,7 +5470,7 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         if captured is not None:
             current = self._figure_fit_configuration()
             if check_configuration:
-                if captured != current:
+                if json.loads(captured) != json.loads(current):
                     return False
             else:
                 recorded_configuration = json.loads(captured)
@@ -5575,21 +5517,76 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         result_ds.attrs.update(metadata)
         return result_ds
 
-    @staticmethod
+    def _figure_fit_recipe(self, result_ds: xr.Dataset) -> dict[str, typing.Any] | None:
+        """Bind the fitted row to this branch only when exporting a figure."""
+        from erlab._provenance._model import parse_tool_provenance_spec
+
+        raw = result_ds.attrs.get("__figure_fit_provenance__")
+        if raw is None:
+            return None
+        payload = json.loads(raw)
+        if inputs := self.script_inputs:
+            spec = parse_tool_provenance_spec(payload)
+            if spec is not None and spec.kind == "script":
+                return spec.with_replay_inputs(inputs).model_dump(mode="json")
+        return payload
+
     def _figure_fit_snapshot_from_dataset(
+        self,
         result_ds: xr.Dataset,
+        index: int = 0,
     ) -> FigureFitSourceSnapshot:
         from erlab.interactive._figurecomposer._fit_sources import (
             FigureFitSourceSnapshot,
         )
 
-        result_ds = Fit1DTool._unpack_figure_fit_metadata(result_ds)
+        if (node := self._input_owner) is None:
+            result_ds = Fit1DTool._unpack_figure_fit_metadata(result_ds)
+            return FigureFitSourceSnapshot.from_dataset(
+                result_ds, provenance_spec=self._figure_fit_recipe(result_ds)
+            )
+        from erlab._provenance._document import tool_input_descriptions
+        from erlab._provenance._graph import tool_operands
+        from erlab._provenance._model import script
+        from erlab._provenance._operations import FitRowsOperation, ScriptCodeOperation
 
-        raw_provenance = result_ds.attrs.get("__figure_fit_provenance__")
-        provenance = None if raw_provenance is None else json.loads(raw_provenance)
+        graph = node.graph
+        revision = graph.current_revision(node.uid)
+        applied = graph.tool_application(node.uid)
+        report = graph.tool_report(node.uid)
+        if (
+            report is None
+            or applied is None
+            or not isinstance(applied.operation, FitRowsOperation)
+        ):
+            raise ValueError("A recorded fit is required")
+        operands = graph.tracked_inputs(node.uid)
+        blob = report[self._PERSISTED_FIT_RESULT_VAR].values
+        entry = self._fit_result_code_trust_entry(blob)
+        if entry is not None and not self._authorize_code_execution((entry,)):
+            raise PermissionError("Approval is required to read the recorded fit")
+        accepted = self._read_fit_blob(blob, isolated=entry is not None)
+        accepted = applied.operation.figure_curve(accepted, index)
+        if graph.current_revision(node.uid) != revision:
+            raise ValueError("The fit changed during export")
+        # Only Figure Composer's export format needs a text version of the row.
+        inputs, primary = tool_input_descriptions(operands)
+        slots = tool_operands(operands, applied.operation.input_slots())
+        code = applied.operation.figure_code(
+            index, {k: v.name for k, v in slots.items()}
+        )
+        spec = script(
+            ScriptCodeOperation(
+                label="Fit a curve", code=code, uses_implicit_framework_imports=True
+            ),
+            start_label="Fit a curve",
+            script_inputs=inputs,
+            primary_input=primary,
+            active_name="result",
+        )
         return FigureFitSourceSnapshot.from_dataset(
-            result_ds,
-            provenance_spec=provenance,
+            self._unpack_figure_fit_metadata(accepted),
+            provenance_spec=spec.model_dump(mode="json"),
         )
 
     @QtCore.Slot()
@@ -5597,9 +5594,8 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._flush_restore_work()
         if not self.has_figure_fit_source():
             return
-        manager, parent_uid = self._managed_output_imagetool_parent()
-        if manager is not None and parent_uid is not None:
-            manager._figure_workflows.add_fit_to_figure(self)
+        if (node := self._managed_node) is not None:
+            node.manager._figure_workflows.add_fit_to_figure(self)
             return
         from erlab.interactive._figurecomposer import (
             FigureComposerTool,
@@ -6179,67 +6175,230 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         data = erlab.interactive.utils.parse_data(inputs["data"])
         if data.ndim != 1:
             raise ValueError("`data` must be a 1D DataArray")
-        validated = {"data": data}
+        return self._validate_weighting(data, inputs)
+
+    def _validate_weighting(
+        self, data: xr.DataArray, inputs: Mapping[str, xr.DataArray]
+    ) -> Mapping[str, xr.DataArray]:
+        if "weights" in inputs and "uncertainty" in inputs:
+            raise ValueError("Choose either weights or uncertainty")
         if "uncertainty" in inputs:
-            uncertainty = inputs["uncertainty"]
-            _validate_uncertainty_input(data, uncertainty)
-            validated["uncertainty"] = uncertainty
-        elif self._direct_weights is not None:
-            _validate_weights_input(data, self._direct_weights)
+            _validate_uncertainty_input(data, inputs["uncertainty"])
+            return {"data": data, "uncertainty": inputs["uncertainty"]}
+        if "weights" in inputs:
+            _validate_weights_input(data, inputs["weights"])
+            return {"data": data, "weights": inputs["weights"]}
+        if (weights := self._direct_weights_for_persistence()) is not None:
+            _validate_weights_input(data, weights)
         else:
-            _validate_uncertainty_input(data, self._uncertainty)
-        return validated
+            _validate_uncertainty_input(data, self.uncertainty)
+        return {"data": data}
 
     def _cancel_background_work(self, *, timeout_ms: int) -> bool:
         if self._fit_thread is not None:
             self._fit_configuration_changed()
         return self._cancel_fit(wait=True, timeout_ms=timeout_ms)
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
-        if self._fit_running():
-            self._cancel_fit_for_state_change()
-        had_fit = self._last_result_ds is not None
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self._data = inputs["data"]
+        if "weights" in inputs:
+            self._direct_weights = inputs["weights"]
+            self._uncertainty = _uncertainty_from_weights(self._direct_weights)
+        elif "uncertainty" in inputs:
+            self._uncertainty = inputs["uncertainty"]
+
+    def _restore_before_fit_change(self, status, geom):
+        prior = self._data, self._uncertainty, self._direct_weights
+        result, blob, fresh = (
+            self._last_result_ds,
+            self._serialized_fit_result_blob,
+            self._fit_is_current,
+        )
+
+        def restore() -> None:
+            self._install_fit_data(status, geom, *prior)
+            self._serialized_fit_result_blob = blob
+            if result is not None:
+                self._apply_restored_fit_result(result, fit_is_current=fresh)
+
+        return restore
+
+    @classmethod
+    def _refitted_parameters(cls, state, result, displayed=()):
+        """Move controls that still show the previous fit. Preserve edited rows."""
+        if result is None or result.fit is None:
+            return
+        rows = state.state2d
+        indices = [0] if rows is None else result.fit[recorded_fit.ROW_INDEX].values
+        for index, before, after in zip(
+            indices,
+            result.previous_params,
+            result.fit.modelfit_results.values.flat,
+            strict=True,
+        ):
+            if before is None:
+                continue
+            current = rows is None or index == rows.current_idx
+            controls = state.params if current else rows.params_full[index]
+            # Compare values, constraints and bounds, ignoring estimated errors.
+            if controls is not None:
+                values = [p[:7] for p in controls]
+                if values != [p[:7] for p in cls._serialize_params(before)]:
+                    if index >= len(displayed) or (prior := displayed[index]) is None:
+                        continue
+                    old = prior.modelfit_results.item().params
+                    if values != [p[:7] for p in cls._serialize_params(old)]:
+                        continue
+            yield int(index), after.params
+
+    @classmethod
+    def _refitted_status(cls, state, updates):
+        rows = state.state2d
+        for index, fitted in updates:
+            params = cls._serialize_params(fitted)
+            if rows is None or index == rows.current_idx:
+                state.params = params
+            if rows is not None:
+                rows.params_full[index] = params
+        return state
+
+    @classmethod
+    def _updated_calculation_attrs(cls, attrs, calculation) -> None:
+        super()._updated_calculation_attrs(attrs, calculation)
+        status = cls.StateModel.model_validate_json(attrs["tool_state"])
+        attrs["tool_state"] = cls._tool_state_json(
+            cls._refitted_status(
+                status, cls._refitted_parameters(status, calculation.result)
+            ),
+            set(cls._GRAPH_STATE_FIELDS),
+        )
+
+    def _use_graph_inputs(self, *, restored: bool) -> None:
+        super()._use_graph_inputs(restored=restored)
+        self._standalone_fits.clear()
+
+    def _completed_fits(self) -> CompletedFits | None:
+        curves = []
+        for index, ds in enumerate(self._displayed_fits()):
+            if ds is not None:
+                curve = self._standalone_fits.get(index)
+                if curve is None or not curve.matches(ds):
+                    return None
+                curves.append(curve)
+        return CompletedFits(tuple(curves)) if curves else None
+
+    def _displayed_fits(self):
+        return (self._last_result_ds,)
+
+    def _install_fit_parameters(self, updates) -> None:
+        for _, fitted in updates:
+            self._replace_current_params(fitted.copy())
+            self.param_model.set_params(
+                self._params, self._params_from_coord, emit_changed=False
+            )
+            self._refresh_slider_from_model()
+
+    def _prepare_graph_view(self, calculation):
+        result = calculation.result
         status = self._saved_tool_status()
-        old_geom = self.saveGeometry()
+        updates = tuple(
+            self._refitted_parameters(status, result, self._displayed_fits())
+        )
+        if calculation.inputs_changed:
+            status = self._refitted_status(status.model_copy(deep=True), updates)
+            geom = self.saveGeometry()
+        inputs = calculation.inputs
+        blob = (
+            None
+            if result is None
+            else calculation.report[self._PERSISTED_FIT_RESULT_VAR].values
+        )
+
+        def draw():
+            if calculation.inputs_changed:
+                self._install_fit_data(
+                    status,
+                    geom,
+                    inputs["data"],
+                    inputs.get("uncertainty"),
+                    inputs.get("weights"),
+                )
+            elif result is not None:
+                self._install_fit_parameters(updates)
+            if result is None:
+                self._clear_previous_fit()
+            else:
+                self._serialized_fit_result_blob = blob
+                self._apply_restored_fit_result(result.fit, fit_is_current=False)
+                if self._last_result_ds is not None and self._figure_fit_params_match(
+                    self._last_result_ds, self._params
+                ):
+                    self._mark_fit_fresh()
+                if self._last_result_ds is not None:
+                    params = self._extract_fit_result(
+                        self._last_result_ds
+                    ).params.copy()
+                    return functools.partial(self.sigFitFinished.emit, params)
+            return None
+
+        return draw
+
+    def _install_fit_data(self, status, old_geom, data, uncertainty, weights) -> None:
         old_cw = self.centralWidget()
         if old_cw is not None:
             old_cw.setParent(None)
             old_cw.deleteLater()
-
         self._invalidate_fit_result_payload()
-        explicit_uncertainty = inputs.get("uncertainty")
-        direct_weights = (
-            None if explicit_uncertainty is not None else self._direct_weights
-        )
         self._reset_fit_state(
-            inputs["data"],
+            data,
             self._model,
             self._params.copy(),
-            uncertainty=(
-                explicit_uncertainty
-                if explicit_uncertainty is not None
-                else self._uncertainty
-                if direct_weights is None
-                else None
-            ),
-            direct_weights=direct_weights,
+            uncertainty=uncertainty if weights is None else None,
+            direct_weights=weights,
             data_name=self._data_name,
             model_name=self._model_name,
         )
         self._build_ui()
         with self._history_suppressed():
             self.tool_status = status
-        self._set_fit_stats(None)
-        self._update_fit_curve()
         self._write_history = True
         self._reset_history_stack()
-        self._mark_fit_stale()
         self.restoreGeometry(old_geom)
+
+    def _clear_previous_fit(self) -> None:
+        self._invalidate_fit_result_payload()
+        self._last_result_ds = None
+        self._set_fit_stats(None)
+        self._update_fit_curve()
+        self._mark_fit_stale()
+
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+        if self._fit_running():
+            self._cancel_fit_for_state_change()
+        refit = self._last_result_ds is not None and self._can_recalculate()
+        status = self._saved_tool_status()
+        old_geom = self.saveGeometry()
+        if self._source_refreshing:
+            self._retain_before_input_change(
+                status,
+                self._restore_before_fit_change(status, old_geom),
+                current=self._fit_is_current,
+            )
+        self._install_fit_data(
+            status,
+            old_geom,
+            inputs["data"],
+            inputs.get("uncertainty", self._uncertainty),
+            None
+            if "uncertainty" in inputs
+            else inputs.get("weights", self._direct_weights),
+        )
+        self._clear_previous_fit()
         self._notify_data_changed()
 
-        if had_fit and self.refit_on_source_update_check.isChecked():
+        if refit:
             if not self._run_fit():
-                return True
+                return not self._source_refreshing
             if self._source_refreshing:
                 self._defer_source_refresh()
             return False
@@ -6305,6 +6464,9 @@ class Fit1DTool(erlab.interactive.utils.ToolWindow):
         self._fit_cancelled()
 
     def _cancel_fit(self, *, wait: bool = False, timeout_ms: int | None = 5000) -> bool:
+        if self._input_owner is not None and self._source_refresh_deferred:
+            self.abort_source_refresh()
+            return True
         thread = self._fit_thread
         if thread is None:
             self._fit_cancel_requested = True

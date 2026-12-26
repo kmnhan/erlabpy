@@ -14,15 +14,14 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
-from erlab.interactive.imagetool._provenance._operations import ConcatOperation
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
+from erlab._provenance import Follow
+from erlab._provenance._operations import ConcatOperation
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     import xarray
 
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
 from erlab.interactive.imagetool.manager._spreadsheet_metadata import (
@@ -95,13 +94,18 @@ _BATCH_OPERATION_CATEGORIES: tuple[tuple[str, tuple[_BatchDialogType, ...]], ...
             imagetool_dialogs.RotationDialog,
             imagetool_dialogs.AggregateDialog,
             imagetool_dialogs.InterpolationDialog,
+            imagetool_dialogs._UniformInterpolationDialog,
             imagetool_dialogs.SortByDialog,
             imagetool_dialogs.LeadingEdgeDialog,
             imagetool_dialogs.DivideByCoordDialog,
             imagetool_dialogs.CoarsenDialog,
             imagetool_dialogs.ThinDialog,
+            imagetool_dialogs.SqueezeDialog,
             imagetool_dialogs.SymmetrizeDialog,
             imagetool_dialogs.SymmetrizeNfoldDialog,
+            imagetool_dialogs._ImageDerivativeDialog,
+            imagetool_dialogs._DenoiseDialog,
+            imagetool_dialogs._RemoveMeshDialog,
         ),
     ),
     (
@@ -109,6 +113,7 @@ _BATCH_OPERATION_CATEGORIES: tuple[tuple[str, tuple[_BatchDialogType, ...]], ...
         (
             imagetool_dialogs.NormalizeDialog,
             imagetool_dialogs.GaussianFilterDialog,
+            imagetool_dialogs._BoxcarFilterDialog,
         ),
     ),
 )
@@ -120,15 +125,6 @@ def _dialog_batch_available(dialog_cls: _BatchDialogType) -> bool:
         operation_types = dialog_cls.operation_types
     return bool(operation_types) and all(
         operation_type.batch_available for operation_type in operation_types
-    )
-
-
-def _batch_operation_dialog_classes() -> tuple[_BatchDialogType, ...]:
-    return tuple(
-        dialog_cls
-        for _category, dialog_classes in _BATCH_OPERATION_CATEGORIES
-        for dialog_cls in dialog_classes
-        if _dialog_batch_available(dialog_cls)
     )
 
 
@@ -390,31 +386,26 @@ class _ConcatDialog(QtWidgets.QDialog):
         self._dim_line.setText("concat_dim")
         option_layout.addRow("dim", self._dim_line)
 
-        self._coords_combo = QtWidgets.QComboBox()
-        self._coords_combo.addItems(["minimal", "different", "all"])
-        self._coords_combo.setCurrentText("minimal")
-        option_layout.addRow("coords", self._coords_combo)
-
-        self._compat_combo = QtWidgets.QComboBox()
-        self._compat_combo.addItems(
-            ["identical", "equals", "broadcast_equals", "no_conflicts", "override"]
-        )
-        self._compat_combo.setCurrentText("override")
-        option_layout.addRow("compat", self._compat_combo)
-
-        self._join_combo = QtWidgets.QComboBox()
-        self._join_combo.addItems(
-            ["outer", "inner", "left", "right", "exact", "override"]
-        )
-        self._join_combo.setCurrentText("outer")
-        option_layout.addRow("join", self._join_combo)
-
-        self._combine_attrs_combo = QtWidgets.QComboBox()
-        self._combine_attrs_combo.addItems(
-            ["drop", "identical", "no_conflicts", "drop_conflicts", "override"]
-        )
-        self._combine_attrs_combo.setCurrentText("override")
-        option_layout.addRow("combine_attrs", self._combine_attrs_combo)
+        self._concat_options: dict[str, QtWidgets.QComboBox] = {}
+        for name, default, choices in (
+            ("coords", "minimal", ["minimal", "different", "all"]),
+            (
+                "compat",
+                "override",
+                ["identical", "equals", "broadcast_equals", "no_conflicts", "override"],
+            ),
+            ("join", "outer", ["outer", "inner", "left", "right", "exact", "override"]),
+            (
+                "combine_attrs",
+                "override",
+                ["drop", "identical", "no_conflicts", "drop_conflicts", "override"],
+            ),
+        ):
+            combo = QtWidgets.QComboBox()
+            combo.addItems(choices)
+            combo.setCurrentText(default)
+            option_layout.addRow(name, combo)
+            self._concat_options[name] = combo
 
         link = "https://docs.xarray.dev/en/stable/generated/xarray.concat.html"
         docs_label = QtWidgets.QLabel(
@@ -497,13 +488,11 @@ class _ConcatDialog(QtWidgets.QDialog):
         return typing.cast("int | str | None", value)
 
     def concat_kwargs(self) -> dict[str, typing.Any]:
-        return {
-            "dim": self._dim_line.text(),
-            "coords": self._coords_combo.currentText(),
-            "compat": self._compat_combo.currentText(),
-            "join": self._join_combo.currentText(),
-            "combine_attrs": self._combine_attrs_combo.currentText(),
-        }
+        kwargs = {"dim": self._dim_line.text()}
+        for name, combo in self._concat_options.items():
+            if combo.currentIndex() >= 0:
+                kwargs[name] = combo.currentText()
+        return kwargs
 
     def _remove_source_targets(
         self,
@@ -543,106 +532,39 @@ class _ConcatDialog(QtWidgets.QDialog):
         if manager is not None:  # pragma: no branch
             try:
                 selected = list(self._selected_targets)
-                to_concat = [
-                    manager.get_imagetool(idx)
-                    .slicer_area.persistence_data_and_state()[0]
-                    .copy(deep=False)
-                    for idx in selected
-                ]
                 operation = ConcatOperation(
                     input_count=len(selected), **self.concat_kwargs()
                 )
-                slots = operation.input_slots()
-                result_data = operation.apply_with_inputs(
-                    to_concat[0], dict(zip(slots, to_concat[1:], strict=True))
+                slots = ("data", *operation.input_slots())
+                replacement = self.replacement_target()
+                manager._operations.submit(
+                    operation,
+                    {
+                        slot: Follow(manager._node_for_target(target).uid, "source")
+                        for slot, target in zip(slots, selected, strict=True)
+                    },
+                    placement="detach" if replacement is None else "replace",
+                    destination=(
+                        None
+                        if replacement is None
+                        else manager._node_for_target(replacement).uid
+                    ),
+                    output_name="derived",
                 )
-                input_names = tuple(
-                    manager._script_input_name_for_node(
-                        manager._node_for_target(target)
-                    )
-                    for target in selected
-                )
-                replacement_target = self.replacement_target()
-                replacement_node = (
-                    None
-                    if replacement_target is None
-                    else manager._node_for_target(replacement_target)
-                )
-
-                def provenance() -> ToolProvenanceSpec:
-                    return manager._multi_input_operation_provenance(
-                        selected,
-                        operation=operation,
-                        active_name="derived",
-                        start_label="Concatenate selected ImageTools",
-                        detached_input_uid=(
-                            None if replacement_node is None else replacement_node.uid
-                        ),
-                        data_role="source",
-                        input_names=input_names,
-                        primary_input=input_names[0],
-                        input_bindings=dict(zip(slots, input_names[1:], strict=True)),
-                    )
-
-                if replacement_node is None:
-                    created_index = (
-                        manager._lineage_controller._show_multi_input_result(
-                            result_data,
-                            selected,
-                            provenance=provenance,
-                        )
-                    )
-                else:
-                    controller = manager._workspace_controller
-                    source_uids = tuple(
-                        manager._node_for_target(target).uid for target in selected
-                    )
-                    with controller.local_provenance_change(
-                        edited_entries=lambda: (
-                            controller._locate_imagetool_code_trust_entries(
-                                provenance_code_trust_entries(
-                                    replacement_node.provenance_spec,
-                                    location_prefix="runtime",
-                                    include_inputs=False,
-                                ),
-                                node_getter=lambda: replacement_node,
-                            )
-                        ),
-                        source_owners={replacement_node.uid: source_uids},
-                    ):
-                        replacement_node.replace_with_detached_data(
-                            result_data,
-                            provenance(),
-                            propagate_descendants=True,
-                            preserve_filter=False,
-                            replay_source_data=to_concat[
-                                selected.index(
-                                    typing.cast("int | str", replacement_target)
-                                )
-                            ],
-                        )
-                    manager.tree_view.refresh(replacement_node.uid)
-                    manager._sigDataReplaced.emit()
-                    created_index = replacement_target
             except Exception:
                 erlab.interactive.utils.MessageDialog.critical(
                     self,
-                    "Error",
-                    "An error occurred while concatenating data.",
+                    "Concatenate Selected Tools",
+                    "Could not concatenate the selected data.",
+                    informative_text=(
+                        "The source tools were kept. Check the input dimensions and "
+                        "concatenation options, then try again."
+                    ),
                 )
             else:
-                if created_index is None:
-                    erlab.interactive.utils.MessageDialog.critical(
-                        self,
-                        "Error",
-                        "An error occurred while concatenating data.",
-                    )
-                else:
-                    self._remove_source_targets(
-                        manager,
-                        selected,
-                        preserved_target=replacement_target,
-                    )
+                self._remove_source_targets(
+                    manager, selected, preserved_target=replacement
+                )
         super().accept()
 
 
@@ -2050,24 +1972,6 @@ class _ChooseFromDataTreeDialog(QtWidgets.QDialog):
                         self._tree_widget.addTopLevelItem(item)
             self._tree_widget.expandAll()
 
-    def imagetool_selected(self, index: int) -> bool:
-        """Return whether the ImageTool at the given index is selected."""
-        out = False
-        item = self._tree_widget.topLevelItem(index)
-        if item is not None:  # pragma: no branch
-            out = item.checkState(0) != QtCore.Qt.CheckState.Unchecked
-        return out
-
-    def childtool_selected(self, parent_index: int, child_index: int) -> bool:
-        """Return whether the child tool at the given indices is selected."""
-        out = False
-        parent_item = self._tree_widget.topLevelItem(parent_index)
-        if parent_item is not None:  # pragma: no branch
-            child_item = parent_item.child(child_index)
-            if child_item is not None:  # pragma: no branch
-                out = child_item.checkState(0) == QtCore.Qt.CheckState.Checked
-        return out
-
     @QtCore.Slot(QtWidgets.QTreeWidgetItem, int)
     def _on_item_changed(self, item: QtWidgets.QTreeWidgetItem, column: int) -> None:
         if column != 0:
@@ -2349,32 +2253,6 @@ class _ChooseFromWorkspaceManifestDialog(QtWidgets.QDialog):
             if item is not None:
                 _collect(item)
         return selected
-
-    def item_for_path(self, path: str) -> QtWidgets.QTreeWidgetItem | None:
-        root = self._tree_widget.invisibleRootItem()
-        if root is None:
-            return None
-
-        def _find(item: QtWidgets.QTreeWidgetItem) -> QtWidgets.QTreeWidgetItem | None:
-            if item.data(0, QtCore.Qt.ItemDataRole.UserRole) == path:
-                return item
-            for i in range(item.childCount()):
-                child = item.child(i)
-                if child is None:
-                    continue
-                found = _find(child)
-                if found is not None:
-                    return found
-            return None
-
-        for i in range(root.childCount()):
-            item = root.child(i)
-            if item is None:
-                continue
-            found = _find(item)
-            if found is not None:
-                return found
-        return None
 
     @QtCore.Slot(QtWidgets.QTreeWidgetItem, int)
     def _on_item_changed(self, item: QtWidgets.QTreeWidgetItem, column: int) -> None:

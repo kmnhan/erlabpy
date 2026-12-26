@@ -10,7 +10,7 @@ opened from the menu bar:
 
 - Windows/Linux:
 
-  {menuselection}`File --> Settings…`
+  {menuselection}`File --> Settings`
 
 Changes are saved immediately. The bottom of the window reports the save status, and
 {guilabel}`Revert Changes` restores all user and workspace changes made since the

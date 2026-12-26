@@ -46,19 +46,21 @@ Build a standalone application when you need a Linux bundle or platform-specific
    cd erlabpy
    ```
 
-2. Install the dependencies. This requires `uv`:
+2. Install the dependencies with {ref}`uv <installing-uv>`. On macOS, first run
+   `brew install libomp`.
 
    ```bash
-   uv sync --all-extras --group pyinstaller --group pyqt6
+   uv sync --no-editable --all-extras --group pyqt6 --group pyinstaller
    ```
 
 3. Build the application:
 
    ```bash
-   uv run pyinstaller manager.spec
+   uv run --no-editable pyinstaller manager.spec
    ```
 
-4. Find the application in `dist/ImageTool Manager`.
+4. Find the application in `dist/ImageTool Manager`, or in
+   `dist/ImageTool Manager.app` on macOS.
 
 For Windows, you can install the
 [64-bit edition of Inno Setup 7](https://jrsoftware.org/isdl.php), add it to the system

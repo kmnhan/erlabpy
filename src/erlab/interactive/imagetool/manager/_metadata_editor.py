@@ -15,8 +15,8 @@ import pydantic
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab.interactive._figurecomposer._ui._panel_controls import _step_toolbar_button
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Application, HistoryChange
+from erlab._provenance._model import (
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     _ProvenanceStepRef,
@@ -25,9 +25,13 @@ from erlab.interactive.imagetool._provenance._model import (
     iter_operation_refs,
     require_live_source_spec,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AssignAttrsOperation,
     AssignScalarCoordOperation,
+)
+from erlab.interactive._figurecomposer._ui._panel_controls import _step_toolbar_button
+from erlab.interactive.imagetool.manager._provenance_edit._controller import (
+    _ValidatedProvenanceEdit,
 )
 
 if typing.TYPE_CHECKING:
@@ -36,12 +40,10 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._provenance_edit._controller import (
-        _ValidatedProvenanceEdit,
-    )
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
 
+_AssignmentRef: typing.TypeAlias = _ProvenanceStepRef | str
 MetadataFieldKind = typing.Literal["coordinate", "attribute"]
 MetadataOrigin = typing.Literal["source", "assigned", "missing"]
 MetadataValueType = typing.Literal["String", "Int", "Float", "Bool", "Python literal"]
@@ -192,7 +194,7 @@ class MetadataCell:
     field: MetadataField
     present: bool
     value: typing.Any = None
-    assignment_ref: _ProvenanceStepRef | None = None
+    assignment_ref: _AssignmentRef | None = None
     assignment: ToolProvenanceOperation | None = None
     editable: bool = True
 
@@ -210,19 +212,6 @@ class MetadataCellEdit:
     field: MetadataField
     value: typing.Any = None
     revert: bool = False
-
-
-@dataclasses.dataclass(frozen=True)
-class _MetadataTargetEdit:
-    target: int | str
-    node: _ManagedWindowNode
-    scope: typing.Literal["display", "source"]
-    kind: typing.Literal["none", "direct", "validated"]
-    data: xr.DataArray | None = None
-    spec: ToolProvenanceSpec | None = None
-    replay_source_data: xr.DataArray | None = None
-    validated: _ValidatedProvenanceEdit | None = None
-    metadata_operations: tuple[ToolProvenanceOperation, ...] = ()
 
 
 def _field_value(data: xr.DataArray, field: MetadataField) -> typing.Any:
@@ -352,12 +341,10 @@ class _MetadataTableModel(QtCore.QAbstractTableModel):
                 if self.metadata_by_target is None
                 else self.metadata_by_target[target]
             )
+            node = self.controller.manager._node_for_target(target)
+            _, _, operations = self.controller.assignment_history(node)
             matches = self.controller.matching_assignments(
-                self.controller.spec_and_scope(
-                    self.controller.manager._node_for_target(target)
-                )[0],
-                data,
-                self.fields,
+                operations, data, self.fields
             )
             for field in self.fields:
                 value = _field_value(data, field)
@@ -1853,28 +1840,43 @@ class _MetadataEditorController(QtCore.QObject):
         dialog = MetadataEditorDialog(self.manager, self, targets)
         dialog.exec()
 
-    @staticmethod
-    def spec_and_scope(
-        node: _ManagedWindowNode,
-    ) -> tuple[ToolProvenanceSpec | None, typing.Literal["display", "source"]]:
-        source_spec = node.displayed_source_spec
-        if source_spec is not None:
-            return source_spec, "source"
-        return node.displayed_provenance_spec, "display"
+    def assignment_history(
+        self, node: _ManagedWindowNode
+    ) -> tuple[
+        str | ToolProvenanceSpec | None,
+        typing.Literal["display", "source"],
+        tuple[tuple[_AssignmentRef, ToolProvenanceOperation], ...],
+    ]:
+        """Offer only the steps that this window can edit independently."""
+        operations = self.manager._operations
+        graph = operations.graph
+        if operations.current_history(node) is not None and graph.has_producer(
+            source := graph.source_revision(node.uid)
+        ):
+            steps = []
+            for key in graph.reorderable_steps(node.uid):
+                producer = graph.revision(key).producer
+                if isinstance(producer, Application):
+                    steps.append((key, producer.operation))
+            return source, "source", tuple(steps)
+        # An accepted filter has its own revision. Assignments on a watched
+        # scan or a script input belong to the unfiltered source.
+        if (spec := node.source_spec) is not None:
+            return spec, "source", tuple(iter_operation_refs(spec))
+        spec = node.provenance_spec
+        return spec, "display", tuple(iter_operation_refs(spec))
 
     @staticmethod
     def matching_assignments(
-        spec: ToolProvenanceSpec | None,
+        operations: Sequence[tuple[_AssignmentRef, ToolProvenanceOperation]],
         data: xr.DataArray,
         fields: Sequence[MetadataField],
-    ) -> dict[MetadataField, tuple[_ProvenanceStepRef, ToolProvenanceOperation]]:
-        if spec is None:
-            return {}
+    ) -> dict[MetadataField, tuple[_AssignmentRef, ToolProvenanceOperation]]:
         unmatched = set(fields)
         matches: dict[
-            MetadataField, tuple[_ProvenanceStepRef, ToolProvenanceOperation]
+            MetadataField, tuple[_AssignmentRef, ToolProvenanceOperation]
         ] = {}
-        for ref, operation in reversed(tuple(iter_operation_refs(spec))):
+        for ref, operation in reversed(operations):
             for field in tuple(unmatched):
                 operation_value = _operation_value(operation, field)
                 if operation_value is _MISSING:
@@ -1909,15 +1911,16 @@ class _MetadataEditorController(QtCore.QObject):
         self,
         target: int | str,
         edits: Sequence[MetadataCellEdit],
-    ) -> _MetadataTargetEdit:
+    ) -> HistoryChange | _ValidatedProvenanceEdit | None:
         node = self.manager._node_for_target(target)
+        operations = self.manager._operations
+        operations.observe_source(node, capture_delayed=True)
         current = node.current_public_data()
-        spec, scope = self.spec_and_scope(node)
+        spec, scope, operation_refs = self.assignment_history(node)
         matches = self.matching_assignments(
-            spec, current, tuple(edit.field for edit in edits)
+            operation_refs, current, tuple(edit.field for edit in edits)
         )
-        replacements: dict[_ProvenanceStepRef, ToolProvenanceOperation | None] = {}
-        changed_refs: set[_ProvenanceStepRef] = set()
+        replacements: dict[_AssignmentRef, ToolProvenanceOperation | None] = {}
         patch_operations: list[ToolProvenanceOperation] = []
         added_coords: list[ToolProvenanceOperation] = []
         added_attrs: dict[Hashable, typing.Any] = {}
@@ -1943,10 +1946,13 @@ class _MetadataEditorController(QtCore.QObject):
                 else:
                     replacement = None
                 replacements[ref] = replacement
-                changed_refs.add(ref)
                 removed_assignment = True
                 continue
 
+            if match is not None and _values_equal(
+                _field_value(current, edit.field), edit.value
+            ):
+                continue
             operation = edit.field.operation(edit.value)
             operation.apply(current)
             if match is not None:
@@ -1965,19 +1971,34 @@ class _MetadataEditorController(QtCore.QObject):
                         update={"group": replacement.group}
                     )
                 replacements[ref] = replacement
-                changed_refs.add(ref)
                 patch_operations.append(operation)
             elif edit.field.kind == "attribute":
                 added_attrs[edit.field.name] = edit.value
             else:
                 added_coords.append(operation)
 
+        added_operations = [*added_coords]
+        if added_attrs:
+            added_operations.append(AssignAttrsOperation(attrs=added_attrs))
+        if not replacements and not added_operations:
+            return None
+        if isinstance(spec, str):
+            return HistoryChange(
+                node.uid,
+                spec,
+                "amend",
+                replacements=typing.cast(
+                    "dict[str, ToolProvenanceOperation | None]", replacements
+                ),
+                append=tuple(added_operations),
+            )
+
         candidate = spec
         if replacements:
             if candidate is None:
                 raise RuntimeError("Matching metadata assignments are unavailable.")
             for ref in sorted(
-                replacements,
+                typing.cast("Iterable[_ProvenanceStepRef]", replacements),
                 key=lambda item: typing.cast("int", item.operation_index),
                 reverse=True,
             ):
@@ -1986,22 +2007,19 @@ class _MetadataEditorController(QtCore.QObject):
                     ref, () if replacement is None else (replacement,)
                 )
 
-        added_operations = [*added_coords]
-        if added_attrs:
-            added_operations.append(AssignAttrsOperation(attrs=added_attrs))
         if added_operations:
             candidate = self._append_operations(candidate, added_operations)
 
         if candidate == spec:
-            return _MetadataTargetEdit(target, node, scope, "none")
+            return None
         if candidate is None:
             raise RuntimeError("The edited metadata has no provenance.")
 
-        operation_refs = tuple(iter_operation_refs(spec)) if spec is not None else ()
-        positions = {ref: i for i, (ref, _operation) in enumerate(operation_refs)}
         terminal_edit = not removed_assignment
-        if changed_refs:
-            first_changed = min(positions[ref] for ref in changed_refs)
+        if replacements:
+            first_changed = next(
+                i for i, (key, _) in enumerate(operation_refs) if key in replacements
+            )
             terminal_edit = terminal_edit and all(
                 isinstance(operation, AssignScalarCoordOperation | AssignAttrsOperation)
                 for _ref, operation in operation_refs[first_changed:]
@@ -2010,9 +2028,7 @@ class _MetadataEditorController(QtCore.QObject):
         terminal_edit = terminal_edit and not slicer_area.has_active_filter
         replay_source_data = node.resolved_replay_source_data()
         if candidate.kind in {"full_data", "public_data", "selection"}:
-            if replay_source_data is None and (
-                spec is None or not tuple(iter_operation_refs(spec))
-            ):
+            if replay_source_data is None and not operation_refs:
                 replay_source_data = current
             elif replay_source_data is None:
                 terminal_edit = False
@@ -2021,96 +2037,69 @@ class _MetadataEditorController(QtCore.QObject):
             processed = full_data(*patch_operations, *added_operations).apply(current)
             processed = processed.rename(current.name)
             erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(processed)
-            return _MetadataTargetEdit(
-                target,
-                node,
-                scope,
-                "direct",
+            return _ValidatedProvenanceEdit(
+                node=node,
+                scope=scope,
                 data=processed,
                 spec=candidate,
+                filter_operation=None,
                 replay_source_data=replay_source_data,
                 metadata_operations=(*patch_operations, *added_operations),
             )
 
-        validated = self.manager._provenance_edit_controller._validated_edit(
+        view = operations.graph.display_filter(node.uid)
+        return self.manager._provenance_edit_controller._validated_edit(
             node,
             scope,
             candidate,
             where="validating the edited metadata",
-        )
-        return _MetadataTargetEdit(
-            target, node, scope, "validated", validated=validated
+            filter_operation=None if view is None else view.operation,
         )
 
     def apply_edits(
         self,
         edits_by_target: Mapping[int | str, Sequence[MetadataCellEdit]],
     ) -> bool:
-        plans: list[_MetadataTargetEdit] = []
-        for target, edits in edits_by_target.items():
-            try:
-                plans.append(self._plan_target_edit(target, edits))
-            except Exception as exc:
-                erlab.interactive.utils.MessageDialog.critical(
-                    self.manager,
-                    "Metadata Edit Failed",
-                    "The metadata changes could not be applied.",
-                    str(exc),
-                )
-                return False
-
-        data_changed = False
+        editor = self.manager._provenance_edit_controller
+        execution = self.manager._extensions.execution
         try:
-            for plan in plans:
-                if plan.kind == "direct":
-                    data = typing.cast("xr.DataArray", plan.data)
-                    spec = typing.cast("ToolProvenanceSpec", plan.spec)
-                    if plan.scope == "source":
-                        self.manager._provenance_edit_controller._replace_node_data(
-                            plan.node,
-                            plan.scope,
-                            data,
-                            spec,
-                            None,
-                            metadata_operations=plan.metadata_operations,
-                        )
-                    else:
-                        plan.node.replace_with_detached_data(
-                            data,
-                            spec,
-                            replay_source_data=plan.replay_source_data,
-                            metadata_operations=plan.metadata_operations,
-                        )
-                    self.manager._update_info(uid=plan.node.uid)
-                    data_changed = True
-                elif plan.kind == "validated":
-                    validated = typing.cast("_ValidatedProvenanceEdit", plan.validated)
-                    self.manager._provenance_edit_controller._apply_validated_edit(
-                        validated
-                    )
-                    data_changed = True
+            with (
+                execution.capture_replay_sources() as publication,
+                contextlib.ExitStack() as approval,
+            ):
+                changes = []
+                plans = []
+                for target, edits in edits_by_target.items():
+                    plan = self._plan_target_edit(target, edits)
+                    if isinstance(plan, HistoryChange):
+                        changes.append(plan)
+                    elif plan is not None:
+                        plans.append(plan)
+                if not changes and not plans:
+                    return True
+                approval.enter_context(
+                    self.manager._workspace_controller.local_provenance_change()
+                )
+                editor._publish_history(changes, plans, publication, approval)
         except Exception as exc:
             erlab.interactive.utils.MessageDialog.critical(
                 self.manager,
                 "Metadata Edit Failed",
-                "An error occurred while applying the metadata changes.",
+                "The metadata changes could not be applied.",
                 str(exc),
             )
             return False
-        if data_changed:
-            self.manager._sigDataReplaced.emit()
+        self.manager._sigDataReplaced.emit()
         return True
 
-    def _preserved_assignments(
+    def preserved_assignments(
         self, target: int | str
     ) -> tuple[ToolProvenanceOperation, ...]:
         node = self.manager._node_for_target(target)
         current = node.current_public_data()
-        spec, _scope = self.spec_and_scope(node)
-        if spec is None:
-            return ()
+        _, _, operation_refs = self.assignment_history(node)
         fields: list[MetadataField] = []
-        for _ref, operation in iter_operation_refs(spec):
+        for _ref, operation in operation_refs:
             if isinstance(operation, AssignScalarCoordOperation) and isinstance(
                 operation.coord_name, str
             ):
@@ -2123,12 +2112,12 @@ class _MetadataEditorController(QtCore.QObject):
                         field = MetadataField(kind="attribute", name=name)
                         if field not in fields:
                             fields.append(field)
-        matches = self.matching_assignments(spec, current, fields)
-        by_ref: dict[_ProvenanceStepRef, list[MetadataField]] = {}
+        matches = self.matching_assignments(operation_refs, current, fields)
+        by_ref: dict[_AssignmentRef, list[MetadataField]] = {}
         for field, (ref, _operation) in matches.items():
             by_ref.setdefault(ref, []).append(field)
         operations: list[ToolProvenanceOperation] = []
-        for ref, operation in iter_operation_refs(spec):
+        for ref, operation in operation_refs:
             matched = by_ref.get(ref)
             if not matched:
                 continue
@@ -2142,49 +2131,3 @@ class _MetadataEditorController(QtCore.QObject):
             else:
                 operations.append(operation)
         return tuple(operations)
-
-    def prepare_replacement(
-        self,
-        target: int | str,
-        source_data: xr.DataArray,
-        *,
-        source_input_dtype: np.dtype[typing.Any] | str | None = None,
-    ) -> tuple[xr.DataArray, ToolProvenanceSpec | None] | None:
-        operations = self._preserved_assignments(target)
-        if not operations:
-            return None
-        local_spec = full_data(*operations)
-        processed = local_spec.apply(source_data).rename(source_data.name)
-        erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(processed)
-        node = self.manager._node_for_target(target)
-        watched_input = getattr(node, "_watched_input_provenance_spec", None)
-        base_spec = (
-            watched_input(source_input_dtype=source_input_dtype)
-            if callable(watched_input)
-            else None
-        )
-        provenance = (
-            compose_full_provenance(base_spec, local_spec)
-            if base_spec is not None
-            else local_spec
-        )
-        return processed, provenance
-
-    def commit_replacement(
-        self,
-        target: int | str,
-        source_data: xr.DataArray,
-        processed: xr.DataArray,
-        provenance: ToolProvenanceSpec | None,
-    ) -> None:
-        node = self.manager._node_for_target(target)
-        if node.has_source_binding:
-            self.manager.get_imagetool(target).slicer_area.replace_source_data(
-                processed
-            )
-            return
-        node.replace_with_detached_data(
-            processed,
-            provenance,
-            replay_source_data=source_data,
-        )

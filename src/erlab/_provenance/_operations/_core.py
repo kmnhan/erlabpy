@@ -1,0 +1,521 @@
+"""Script-backed and model-fitting provenance operations."""
+
+from __future__ import annotations
+
+import typing
+from dataclasses import dataclass
+
+import numpy as np
+import pydantic
+
+import erlab
+from erlab._provenance._calls import Call, CallOperation, InputRef
+from erlab._provenance._code import _provenance_value_code
+from erlab._provenance._model import (
+    DerivationEntry,
+    NullableProvenanceHashable,
+    ProvenanceHashable,
+    ProvenanceMapping,
+    ToolProvenanceOperation,
+)
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Hashable, Iterator, Mapping
+
+    import xarray as xr
+
+
+class ScriptCodeOperation(ToolProvenanceOperation):
+    op: typing.Literal["script_code"] = "script_code"
+    label: str
+    code: str | None
+    copyable: bool = True
+    visible: bool = True
+    # This is a code-generation hint. Serialized values do not establish origin or
+    # trust.
+    uses_implicit_framework_imports: bool = pydantic.Field(
+        default=False,
+        exclude_if=lambda value: not value,
+    )
+
+    live_applicable: typing.ClassVar[bool] = False
+
+    def apply(self, data: xr.DataArray) -> xr.DataArray:
+        raise TypeError(
+            "script_code operations do not support live updates from ImageTool data"
+        )
+
+    def derivation_entry(self) -> DerivationEntry:
+        return DerivationEntry(self.label, self.code, self.copyable)
+
+
+_MODEL_FIT_MODEL_NAMES = (
+    "FermiEdgeModel",
+    "MultiPeakModel",
+    "PolynomialModel",
+    "StepEdgeModel",
+    "SymmetrizedGapModel",
+    "TLLModel",
+)
+
+
+class _ModelFitParameterSpec(pydantic.BaseModel):
+    """Serializable scalar or one-dimensional parameter initialization."""
+
+    value: float | tuple[float, ...] | None = None
+    minimum: float | tuple[float, ...] | None = None
+    maximum: float | tuple[float, ...] | None = None
+    vary: bool = True
+    expr: str | None = None
+
+    model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
+
+    @pydantic.model_validator(mode="after")
+    def _validate_parameter(self) -> typing.Self:
+        if self.expr is not None:
+            if not self.expr.strip():
+                raise ValueError("model-fit parameter expressions must not be empty")
+            if any(
+                value is not None for value in (self.value, self.minimum, self.maximum)
+            ):
+                raise ValueError("expression parameters cannot define values or bounds")
+            if not self.vary:
+                raise ValueError("expression parameters cannot define vary=False")
+            return self
+        if self.value is None:
+            raise ValueError("model-fit parameters must define a value or expression")
+
+        sequence_lengths: set[int] = set()
+        for field_name in ("value", "minimum", "maximum"):
+            field_value = getattr(self, field_name)
+            if isinstance(field_value, tuple):
+                if not field_value:
+                    raise ValueError(
+                        f"model-fit parameter {field_name} arrays must not be empty"
+                    )
+                sequence_lengths.add(len(field_value))
+            if field_value is not None and any(
+                np.isnan(item)
+                for item in (
+                    field_value if isinstance(field_value, tuple) else (field_value,)
+                )
+            ):
+                raise ValueError(
+                    f"model-fit parameter {field_name} must not contain NaN"
+                )
+            if (
+                field_name == "value"
+                and field_value is not None
+                and any(
+                    not np.isfinite(item)
+                    for item in (
+                        field_value
+                        if isinstance(field_value, tuple)
+                        else (field_value,)
+                    )
+                )
+            ):
+                raise ValueError("model-fit parameter values must be finite")
+        if len(sequence_lengths) > 1:
+            raise ValueError("model-fit parameter arrays must have equal lengths")
+        return self
+
+    @property
+    def has_array_value(self) -> bool:
+        return any(
+            isinstance(value, tuple)
+            for value in (self.value, self.minimum, self.maximum)
+        )
+
+    def argument(self) -> typing.Any:
+        """Return the xarray-lmfit parameter or its bounds and constraints."""
+        if self.expr is not None:
+            return {"expr": self.expr}
+        if self.minimum is None and self.maximum is None and self.vary:
+            return self.value
+        fields: dict[str, typing.Any] = {"value": self.value}
+        if self.minimum is not None:
+            fields["min"] = self.minimum
+        if self.maximum is not None:
+            fields["max"] = self.maximum
+        if not self.vary:
+            fields["vary"] = False
+        return fields
+
+
+def _model_fit_value_code(
+    value: float | tuple[float, ...],
+    *,
+    input_name: str,
+    broadcast_dim: Hashable | None,
+) -> str:
+    if not isinstance(value, tuple):
+        return _provenance_value_code(value)
+    if broadcast_dim is None:  # pragma: no cover - operation validation guard.
+        raise ValueError("array-valued parameters require a broadcast dimension")
+    broadcast_dim_code = _provenance_value_code(broadcast_dim)
+    values_code = _provenance_value_code(list(value))
+    return "\n".join(
+        (
+            "xr.DataArray(",
+            f"    {values_code},",
+            f"    coords={{{broadcast_dim_code}: "
+            f"{input_name}.get_index({broadcast_dim_code})}},",
+            f"    dims=({broadcast_dim_code},),",
+            ")",
+        )
+    )
+
+
+def _model_fit_parameter_entry_code(
+    parameter: _ModelFitParameterSpec,
+    *,
+    input_name: str,
+    broadcast_dim: Hashable | None,
+) -> list[str]:
+    def render(value):
+        return _model_fit_value_code(
+            value, input_name=input_name, broadcast_dim=broadcast_dim
+        )
+
+    argument = parameter.argument()
+    if not isinstance(argument, dict):
+        return render(argument).splitlines()
+    if "expr" in argument:
+        return [repr(argument)]
+    lines = ["{"]
+    for name, field in argument.items():
+        value = render(field)
+        value_lines = value.splitlines()
+        if len(value_lines) == 1:
+            lines.append(f"    {name!r}: {value},")
+            continue
+        lines.append(f"    {name!r}: {value_lines[0]}")
+        lines.extend(f"    {line}" for line in value_lines[1:-1])
+        lines.append(f"    {value_lines[-1]},")
+    lines.append("}")
+    return lines
+
+
+def _model_fit_parameters_code(
+    parameters: Mapping[str, _ModelFitParameterSpec],
+    *,
+    input_name: str,
+    broadcast_dim: Hashable | None,
+) -> str:
+    """Return readable xarray-lmfit parameter mapping code."""
+    lines = ["{"]
+    for name, parameter in parameters.items():
+        entry_lines = _model_fit_parameter_entry_code(
+            parameter,
+            input_name=input_name,
+            broadcast_dim=broadcast_dim,
+        )
+        if len(entry_lines) == 1:
+            lines.append(f"    {name!r}: {entry_lines[0]},")
+            continue
+        lines.append(f"    {name!r}: {entry_lines[0]}")
+        lines.extend(f"    {line}" for line in entry_lines[1:-1])
+        lines.append(f"    {entry_lines[-1]},")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+class _FitOperation(CallOperation):
+    """Check stored fit code at execution, including direct graph evaluation."""
+
+    def _require_approval(self, authorization: object | None, message: str) -> None:
+        from erlab._code_trust import execution_capability_allows
+        from erlab._provenance._trust import provenance_operation_code_trust_entries
+
+        entries = provenance_operation_code_trust_entries(self)
+        if not execution_capability_allows(authorization, entries):
+            raise PermissionError(message)
+
+    def invocation(self, *, authorization: object | None = None) -> Call:
+        raise NotImplementedError
+
+    def apply(
+        self, data: xr.DataArray, *, authorization: object | None = None
+    ) -> xr.DataArray:
+        return self.apply_with_inputs(data, {}, authorization=authorization)
+
+    def apply_with_inputs(
+        self,
+        data: xr.DataArray,
+        inputs: Mapping[str, xr.DataArray],
+        *,
+        authorization: object | None = None,
+    ) -> xr.DataArray:
+        return self.evaluate({**inputs, "data": data}, authorization=authorization)
+
+    def evaluate(
+        self,
+        operands: Mapping[str, xr.DataArray],
+        *,
+        authorization: object | None = None,
+    ) -> xr.DataArray:
+        from erlab._provenance._settings import ExecutionSettings
+        from erlab._provenance._trust import provenance_operation_requires_code_trust
+
+        # Construct the call in the worker too. Decoding an lmfit result
+        # evaluates its model before the correction itself starts.
+        if authorization is not None and provenance_operation_requires_code_trust(self):
+            from erlab.extensions._routine import run_stored_python
+
+            # A lazy fit evaluates its constraints only when its chunks run.
+            return run_stored_python(
+                ExecutionSettings.capture(), self._evaluate_fit, operands, authorization
+            )
+        return self._evaluate_fit(operands, authorization)
+
+    def _evaluate_fit(
+        self, operands: Mapping[str, xr.DataArray], authorization: object | None
+    ) -> xr.DataArray:
+        return self.invocation(authorization=authorization).evaluate(operands)
+
+
+class FitParameterSelectionOperation(CallOperation):
+    """Select a named output from an accepted set of fit results."""
+
+    op: typing.Literal["fit_parameter_selection"] = "fit_parameter_selection"
+    parameter: str = pydantic.Field(min_length=1)
+    output: typing.Literal["value", "stderr", "value_valid_stderr"] = "value"
+
+    selection: tuple[ProvenanceHashable, int, int] | None = None
+
+    @classmethod
+    def tool_edit_type(cls) -> type[FitRangeEdit]:
+        return FitRangeEdit
+
+    def invocation(self) -> Call:
+        data = InputRef("data")
+        if self.selection is not None:
+            row, lo, hi = self.selection
+            data = InputRef(
+                "data", (Call.indexed_method("isel", {row: slice(lo, hi)}),)
+            )
+        return Call.function(
+            erlab.analysis.fit.select_parameter,
+            args=(data, self.parameter),
+            kwargs={} if self.output == "value" else {"output": self.output},
+        )
+
+    def evaluate(self, operands: Mapping[str, xr.DataArray]) -> xr.DataArray:
+        result = super().evaluate(operands)
+        if self.selection is not None:
+            # The full table has the union of the fitted parameter names. Keep
+            # an unfitted range blank, but reject a parameter that is available
+            # only in rows outside the range. Errors can be missing for valid fits.
+            axis, lo, hi = self.selection
+            selected = operands["data"].isel({axis: slice(lo, hi)})
+            values = selected.isel({selected.dims[-1]: 0})
+            column = values.sel({values.dims[-1]: self.parameter})
+            if bool(column.isnull().all()) and bool(values.notnull().any()):
+                raise ValueError(
+                    f"The selected fits have no parameter {self.parameter!r}"
+                )
+        return result
+
+    def preferred_replay_output_name(self) -> str:
+        return "parameter_stderr" if self.output == "stderr" else "parameter_values"
+
+    def _recorded_output_name(self) -> str:
+        return self.preferred_replay_output_name()
+
+    def derivation_label(self) -> str:
+        label = {
+            "value": "values",
+            "stderr": "standard errors",
+            "value_valid_stderr": "values with valid standard errors",
+        }[self.output]
+        return f"Select {self.parameter!r} parameter {label}"
+
+
+@dataclass(frozen=True)
+class FitRangeEdit:
+    """Change the plotted row range without invalidating any fitted curve."""
+
+    selection: tuple[ProvenanceHashable, int, int] | None
+
+    def history(
+        self,
+        before: tuple[ToolProvenanceOperation, ...],
+        after: tuple[ToolProvenanceOperation, ...],
+    ) -> Iterator[tuple[str, FitRangeEdit, FitRangeEdit]]:
+        previous = typing.cast("FitParameterSelectionOperation", before[0]).selection
+        if previous != self.selection:
+            yield "range", FitRangeEdit(previous), self
+
+    def apply(
+        self, group: tuple[ToolProvenanceOperation, ...]
+    ) -> tuple[FitParameterSelectionOperation]:
+        if len(group) != 1 or not isinstance(group[0], FitParameterSelectionOperation):
+            raise ValueError("Expected a fitted parameter view")
+        return (group[0].model_copy(update={"selection": self.selection}),)
+
+
+class ModelFitOperation(_FitOperation):
+    """Fit a supported model and return the parameter table or a single output."""
+
+    supported_models: typing.ClassVar[frozenset[str]] = frozenset(
+        _MODEL_FIT_MODEL_NAMES
+    )
+
+    op: typing.Literal["model_fit"] = "model_fit"
+    fit_dim: ProvenanceHashable
+    model: str
+    model_kwargs: ProvenanceMapping = pydantic.Field(default_factory=dict)
+    parameters: dict[str, _ModelFitParameterSpec]
+    method: str
+    max_nfev: int | None = pydantic.Field(default=None, gt=0)
+    parameter: str | None
+    output: typing.Literal["value", "stderr", "value_valid_stderr"] = "value"
+    broadcast_dim: NullableProvenanceHashable = None
+    normalize: bool = False
+    weighting: typing.Literal["none", "uncertainty"] = "none"
+    scale_covar: bool = True
+    uncertainty_sel: ProvenanceMapping = pydantic.Field(default_factory=dict)
+    uncertainty_isel: ProvenanceMapping = pydantic.Field(default_factory=dict)
+
+    @pydantic.model_validator(mode="after")
+    def _validate_model_fit(self) -> typing.Self:
+        if self.model not in self.supported_models:
+            raise ValueError(f"Unsupported model-fit model {self.model!r}")
+        if isinstance(self.fit_dim, str) and not self.fit_dim:
+            raise ValueError("model-fit dimension must not be empty")
+        if self.broadcast_dim == self.fit_dim:
+            raise ValueError("model-fit and broadcast dimensions must differ")
+        if not self.method.strip():
+            raise ValueError("model-fit method must not be empty")
+        if self.parameter == "":
+            raise ValueError("model-fit output parameter must not be empty")
+        if self.parameter is None and self.output != "value":
+            raise ValueError("A specific fit output requires a parameter name")
+        if not self.parameters:
+            raise ValueError("model-fit parameters must not be empty")
+        if any(not name for name in self.parameters):
+            raise ValueError("model-fit parameter names must not be empty")
+        if any(not isinstance(key, str) for key in self.model_kwargs):
+            raise TypeError("model-fit constructor kwargs must use string keys")
+        if (
+            any(parameter.has_array_value for parameter in self.parameters.values())
+            and self.broadcast_dim is None
+        ):
+            raise ValueError(
+                "array-valued model-fit parameters require a broadcast dimension"
+            )
+        if self.weighting == "none" and (self.uncertainty_sel or self.uncertainty_isel):
+            raise ValueError(
+                "Unweighted model fits cannot define uncertainty selections"
+            )
+        return self
+
+    def input_slots(self) -> tuple[str, ...]:
+        return ("uncertainty",) if self.weighting == "uncertainty" else ()
+
+    def apply_with_inputs(
+        self,
+        data: xr.DataArray,
+        inputs: Mapping[str, xr.DataArray],
+        *,
+        authorization: object | None = None,
+    ) -> xr.DataArray:
+        if self.weighting == "uncertainty" and "uncertainty" not in inputs:
+            raise ValueError("Weighted model fits require a bound uncertainty input")
+        return super().apply_with_inputs(data, inputs, authorization=authorization)
+
+    def _model_call(self) -> Call:
+        return Call.function(
+            getattr(erlab.analysis.fit.models, self.model),
+            kwargs=typing.cast("dict[str, typing.Any]", self.model_kwargs),
+        )
+
+    def _model(self):
+        # The trust inventory compares expressions to the installed defaults.
+        return self._model_call().evaluate({})
+
+    @property
+    def output_name(self) -> str:
+        if self.parameter is None:
+            return "fit_parameters"
+        suffix = "stderr" if self.output == "stderr" else "values"
+        return f"{self.parameter}_{suffix}"
+
+    def preferred_replay_output_name(self) -> str:
+        if self.parameter is None:
+            return "fit_parameters"
+        return "parameter_stderr" if self.output == "stderr" else "parameter_values"
+
+    def preferred_replay_input_name(self) -> str:
+        return "fit_data"
+
+    def _fit_call(self) -> Call:
+        kwargs: dict[str, typing.Any] = {
+            "model": self._model_call(),
+            "params": {name: spec.argument() for name, spec in self.parameters.items()},
+            "parameter": self.parameter,
+            "method": self.method,
+        }
+        if self.output != "value":
+            kwargs["output"] = self.output
+        if any(spec.has_array_value for spec in self.parameters.values()):
+            kwargs["broadcast_dim"] = self.broadcast_dim
+        if self.normalize:
+            kwargs["normalize"] = True
+        if self.weighting == "uncertainty":
+            selections = tuple(
+                Call.indexed_method(method, indexers)
+                for method, indexers in (
+                    ("sel", self.uncertainty_sel),
+                    ("isel", self.uncertainty_isel),
+                )
+                if indexers
+            )
+            kwargs["uncertainty"] = InputRef("uncertainty", selections)
+        if not self.scale_covar or self.weighting == "uncertainty":
+            kwargs["scale_covar"] = self.scale_covar
+        if self.max_nfev is not None:
+            kwargs["max_nfev"] = self.max_nfev
+        return Call.function(
+            erlab.analysis.fit.fit_parameter,
+            args=(InputRef("data"), self.fit_dim),
+            kwargs=kwargs,
+        )
+
+    def invocation(self, *, authorization: object | None = None) -> Call:
+        if any(spec.expr is not None for spec in self.parameters.values()):
+            self._require_approval(
+                authorization, "Model-fit parameter expressions are not authorized"
+            )
+        return self._fit_call()
+
+    def expression_code(
+        self, input_name: str, *, source_name: str | None = None
+    ) -> str:
+        return self.expression_code_with_inputs(input_name, {})
+
+    def expression_code_with_inputs(
+        self,
+        input_name: str,
+        inputs: Mapping[str, str],
+        *,
+        source_name: str | None = None,
+    ) -> str:
+        if self.weighting == "uncertainty" and "uncertainty" not in inputs:
+            raise NotImplementedError
+        # Expressions remain strings. Export never builds the model or runs a fit.
+        return self._fit_call().expression(
+            {**inputs, "data": input_name}, multiline=True
+        )
+
+    def derivation_label(self) -> str:
+        if self.parameter is None:
+            return f"Fit {self.model} and collect parameter values and standard errors"
+        if self.output == "stderr":
+            output = "standard errors"
+        elif self.output == "value_valid_stderr":
+            output = "values with valid standard errors"
+        else:
+            output = "values"
+        return f"Fit {self.model} and extract {self.parameter!r} parameter {output}"

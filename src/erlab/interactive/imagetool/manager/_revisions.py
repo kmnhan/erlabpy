@@ -3,72 +3,129 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import typing
 import uuid
-from contextlib import contextmanager
+import weakref
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 
 import xarray as xr
 
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Application, EarlierStep, FileLoad, Follow
+from erlab._provenance._checkpoint import (
+    FileVersion,
+    _copy_checkpoint_metadata,
+    _with_checkpoint_chunks,
+    checkpoint_data,
+    has_deferred_variables,
+    same_input,
+)
+from erlab._provenance._document import RecordedHistory
+from erlab._provenance._files import _describe_file_load
+from erlab._provenance._graph import CheckpointInputs, is_unary_group
+from erlab._provenance._model import (
+    FileLoadSource,
     ReplayStep,
     ScriptInput,
     ToolProvenanceSpec,
     _normalize_legacy_script_input,
+    operation_group_range,
     parse_tool_provenance_spec,
+    script_input_dependency_refs,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     AssignAttrsOperation,
     AssignScalarCoordOperation,
     ScriptCodeOperation,
 )
-from erlab.interactive.imagetool._provenance._trust import (
+from erlab._provenance._trust import (
+    provenance_requires_code_trust,
     remap_script_input_provenance,
     script_replay_source_input_names,
 )
+from erlab.interactive.imagetool.manager._revision_history import (
+    _InputLabel,
+    _InputLabels,
+    describe_applications,
+)
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import (
+        Callable,
+        Collection,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceOperation
-
-
-def _copy_checkpoint_metadata(data: xr.DataArray) -> xr.DataArray:
-    copied = data.copy(deep=False)
-    for variable in (
-        copied.variable,
-        *(coord.variable for coord in copied.coords.values()),
-    ):
-        variable.attrs = copy.deepcopy(variable.attrs)
-        variable.encoding = copy.deepcopy(variable.encoding)
-    return copied
+    from erlab._provenance import ProvenanceGraph
+    from erlab._provenance._model import ToolProvenanceOperation
 
 
 @dataclass(frozen=True)
 class _RevisionCheckpointSource:
     file_path: str
     group_path: str
-    reader: Callable[[str, str], xr.DataArray]
+    reader: Callable[[str, str, bool], xr.DataArray]
     ownership: object | None = None
+    is_revision_group: bool = True
+    # Released checkpoints have no calculation layout. A hard link or
+    # Save As preserves the original physical object, including this omission.
+    legacy_layout: bool = False
 
-    def read_data(self) -> xr.DataArray:
-        return self.reader(self.file_path, self.group_path)
+    def read_data(self, *, load_data: bool = False) -> xr.DataArray:
+        return self.reader(self.file_path, self.group_path, load_data)
 
 
 @dataclass(frozen=True)
 class _RevisionCheckpoint:
     source: _RevisionCheckpointSource | None = None
+    # A migrated checkpoint can reuse this exact immutable ImageTool payload
+    # if the save also keeps it. The captured data remain the fallback.
+    matching_payload: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
 class _ProvenanceRevision:
     revision_id: str
+    # Only independently authored programs or unconverted checkpoints carry a spec.
     provenance_spec: ToolProvenanceSpec | None
     primary_revision_id: str | None = None
     source_owner_uid: str | None = None
     checkpoint: _RevisionCheckpoint | None = None
     primary_checkpoint_required: bool = True
+    output_alias: str | None = None
+    input_labels: _InputLabels = ()
+    # Only a recaptured script outside the graph needs to name its original owner.
+    program_id: str | None = None
+
+    def without_history(self) -> _ProvenanceRevision:
+        """Only the graph names the inputs of a recovered calculation."""
+        if (
+            self.provenance_spec is None
+            and self.primary_revision_id is None
+            and self.primary_checkpoint_required
+        ):
+            return self
+        return replace(
+            self,
+            provenance_spec=None,
+            program_id=None,
+            primary_revision_id=None,
+            primary_checkpoint_required=True,
+        )
+
+    def snapshot(self) -> _ProvenanceRevision:
+        """Isolate the mutable arguments in a script owned by this checkpoint."""
+        if self.provenance_spec is None:
+            return self
+        return replace(self, provenance_spec=copy.deepcopy(self.provenance_spec))
+
+    def input_ids(self) -> frozenset[str]:
+        return _spec_revision_ids(self.provenance_spec)
 
     @property
     def checkpoint_object_id(self) -> str:
@@ -88,16 +145,21 @@ class _BoundProvenanceRevision:
 
 
 def _spec_revision_ids(spec: ToolProvenanceSpec | None) -> frozenset[str]:
-    return (
-        frozenset() if spec is None else _script_input_revision_ids(spec.replay_inputs)
-    )
+    if spec is None or spec._recording is not None:
+        return frozenset()
+    ids = _script_input_revision_ids(spec.replay_inputs)
+    if spec.recorded_inputs is not None:
+        return ids.difference(spec.recorded_inputs.roots)
+    return ids
 
 
 def _remap_provenance_revision_ids(
     spec: ToolProvenanceSpec, revision_ids: Mapping[str, str]
 ) -> ToolProvenanceSpec:
     """Retarget captured inputs without changing their recipes or live bindings."""
-    if not revision_ids:
+    if not revision_ids or not any(
+        key in revision_ids for key in _spec_revision_ids(spec)
+    ):
         return spec
     inputs = tuple(
         remap_script_input_provenance(
@@ -126,6 +188,8 @@ def _same_bound_provenance(
         if spec is None:
             return None
         payload = spec.model_dump(mode="json")
+        if payload["kind"] == "recorded":
+            return payload
         input_payloads = payload["script_inputs"]
         if spec.root_input is not None:
             input_payloads = [payload["root_input"], *input_payloads]
@@ -157,6 +221,11 @@ def requires_legacy_replay_source(spec: ToolProvenanceSpec | None) -> bool:
     return bool(script_replay_source_input_names(spec))
 
 
+def _has_inline_inputs(spec: Mapping[str, typing.Any]) -> bool:
+    """Read the child links without parsing a file's loader arguments."""
+    return bool(spec.get("script_inputs") or spec.get("root_input"))
+
+
 def _script_input_revision_ids(inputs: Iterable[ScriptInput]) -> frozenset[str]:
     ids: set[str] = set()
     pending = list(inputs)
@@ -166,20 +235,101 @@ def _script_input_revision_ids(inputs: Iterable[ScriptInput]) -> frozenset[str]:
             ids.add(item.revision_id)
         if item.resolved_revision_id is not None:
             ids.add(item.resolved_revision_id)
+        nested = item.provenance_spec
+        if (
+            not nested
+            or nested.get("kind") == "recorded"
+            or not _has_inline_inputs(nested)
+        ):
+            continue
         provenance = item.parsed_provenance_spec()
         if provenance is not None:
             pending.extend(provenance.replay_inputs)
     return frozenset(ids)
 
 
+def _transform_output_alias(spec: ToolProvenanceSpec | None) -> str | None:
+    """Capture the name of a transform recorded outside the graph."""
+    if spec is None or spec.active_name is None or not spec.steps:
+        return None
+    # A layout edit can append a transpose to an existing named result.
+    operation = spec.steps[-1].operation
+    if operation.group is not None:
+        # A released calculation can end in a complete group after a named step.
+        operations = spec.operations
+        group = operation_group_range(operations, len(operations) - 1)
+        if group is None or not is_unary_group(operations[group[0] :]):
+            return None
+    default = operation._recorded_output_name()
+    if default == spec.active_name:
+        return None
+    return spec.active_name
+
+
+def _script_inputs_by_slot(spec: ToolProvenanceSpec) -> dict[str, ScriptInput]:
+    """Match the named inputs of one released calculation to its arguments."""
+    if not spec.steps or spec.replay_primary_input is None:
+        return {}
+    names = {"data": spec.replay_primary_input, **spec.steps[0].input_bindings}
+    items = {item.name: item for item in spec.replay_inputs}
+    slots = ("data", *spec.steps[0].operation.input_slots())
+    if (
+        set(slots) != names.keys()
+        or len(items) != len(slots)
+        or set(names.values()) != items.keys()
+    ):
+        return {}
+    return {slot: items[names[slot]] for slot in slots}
+
+
+def _imported_input_labels(spec: ToolProvenanceSpec | None) -> _InputLabels:
+    """Read named slots once when a released script supplies the calculation."""
+    if spec is None or not spec.steps or not spec.replay_inputs:
+        return ()
+    if len(spec.steps) > 1 and not is_unary_group(spec.operations):
+        return ()
+    labels = []
+    for slot, item in _script_inputs_by_slot(spec).items():
+        label = _InputLabel(item.name, item.label, item.node_snapshot_token)
+        if label != (slot, slot, None):
+            labels.append((slot, label))
+    return tuple(labels)
+
+
 class _ProvenanceRevisionStore:
     def __init__(self) -> None:
         self._records: dict[str, _ProvenanceRevision] = {}
+        self.generation = 0
         self._data: dict[str, xr.DataArray] = {}
+        self._graph_owned: set[str] = set()
+        self._graph: weakref.ReferenceType[ProvenanceGraph] | None = None
         self._retained_roots: dict[object, set[str]] = {}
 
     def __contains__(self, revision_id: object) -> bool:
         return revision_id in self._records
+
+    def _set_record(self, record: _ProvenanceRevision) -> None:
+        """Track record changes independently of reads that populate the data cache."""
+        self._records[record.revision_id] = record
+        self.generation += 1
+
+    def bind_graph(self, graph: ProvenanceGraph) -> None:
+        # A pending save or a release callback can outlive the Manager.
+        self._graph = weakref.ref(graph)
+
+    @property
+    def graph(self) -> ProvenanceGraph | None:
+        return self._graph() if self._graph is not None else None
+
+    def use_graph_history(self, key: str) -> None:
+        """Release the original description when the graph accepts an application."""
+        record = self._records.get(key)
+        if record is None:
+            return
+        self._graph_owned.add(key)
+        graph = self.graph
+        if graph is not None and graph.has_producer(key):
+            self._set_record(record.without_history())
 
     def add(
         self,
@@ -190,9 +340,24 @@ class _ProvenanceRevisionStore:
         source_owner_uid: str | None = None,
         revision_id: str | None = None,
         source: _RevisionCheckpointSource | None = None,
+        matching_payload: tuple[str, str] | None = None,
         primary_checkpoint_required: bool = True,
+        backing: FileVersion | None = None,
+        graph_owned: bool = False,
+        output_alias: str | None = None,
+        input_labels: _InputLabels = (),
+        program_id: str | None = None,
     ) -> str:
-        revision_id = uuid.uuid4().hex if revision_id is None else revision_id
+        parsed_spec = parse_tool_provenance_spec(spec)
+        parsed_spec = self.normalize_provenance(parsed_spec)
+        if revision_id is None:
+            # A new checkpoint and a later import must agree on its metadata.
+            # Graph applications and restored records already supply their names.
+            revision_id = uuid.uuid4().hex
+            if output_alias is None:
+                output_alias = _transform_output_alias(parsed_spec)
+            if not input_labels:
+                input_labels = _imported_input_labels(parsed_spec)
         if (
             not revision_id
             or "/" in revision_id
@@ -206,15 +371,13 @@ class _ProvenanceRevisionStore:
             raise ValueError("Supply revision data or a checkpoint source, not both")
         if data is not None and not isinstance(data, xr.DataArray):
             raise TypeError("Revision data must be a DataArray")
-        parsed_spec = parse_tool_provenance_spec(spec)
-        parsed_spec = self.normalize_provenance(parsed_spec)
         owned_spec = None if parsed_spec is None else parsed_spec.model_copy(deep=True)
-        checkpoint = None if source is None else _RevisionCheckpoint(source)
+        checkpoint = None
         protected = None
         if data is not None:
-            # A deep copy alone preserves graphs that can read mutable external data.
-            protected = data.copy(deep=True).load()
-            checkpoint = _RevisionCheckpoint()
+            protected = checkpoint_data(data, backing=backing)
+        if data is not None or source is not None:
+            checkpoint = _RevisionCheckpoint(source, matching_payload)
         record = _ProvenanceRevision(
             revision_id=revision_id,
             provenance_spec=owned_spec,
@@ -222,11 +385,161 @@ class _ProvenanceRevisionStore:
             source_owner_uid=source_owner_uid,
             checkpoint=checkpoint,
             primary_checkpoint_required=primary_checkpoint_required,
+            output_alias=output_alias,
+            input_labels=input_labels,
+            program_id=program_id,
         )
-        self._records[revision_id] = record
+        self._set_record(record)
         if protected is not None:
             self._data[revision_id] = protected
+        if graph_owned:
+            self._graph_owned.add(revision_id)
         return revision_id
+
+    def owner(self, revision_id: str) -> str | None:
+        return self._records[revision_id].source_owner_uid
+
+    def program_owner(self, revision_id: str) -> str:
+        """Identify the script independently of the array it last produced."""
+        graph = self.graph
+        if graph is not None and graph.has_revision(revision_id):
+            return graph.producer_id(revision_id)
+        return self._records[revision_id].program_id or revision_id
+
+    def is_graph_owned(self, revision_id: str) -> bool:
+        return revision_id in self._graph_owned
+
+    def checkpoint_for_owner(
+        self,
+        revision_id: str,
+        *,
+        owner: str,
+        provenance_spec: ToolProvenanceSpec | None = None,
+    ) -> str:
+        """Keep the original owner's revision and share its values with other owners."""
+        record = self._records[revision_id]
+        if record.checkpoint is None:
+            raise ValueError("Cannot share a revision without a checkpoint")
+        if provenance_spec is not None:
+            # Imported copies can bind the same calculation to different scans.
+            record = replace(
+                record, provenance_spec=provenance_spec.model_copy(deep=True)
+            )
+        elif record.source_owner_uid == owner:
+            return revision_id
+        key = uuid.uuid4().hex
+        self._set_record(
+            replace(record, revision_id=key, source_owner_uid=owner, program_id=None)
+        )
+        if revision_id in self._data:
+            self._data[key] = self._data[revision_id]
+        return key
+
+    def checkpoint_inputs(self, key: str) -> CheckpointInputs:
+        """Retain the recorded operands and the checkpoint needed for Revert."""
+        record = self._records.get(key)
+        if record is None:
+            return CheckpointInputs()
+        inputs = record.input_ids()
+        if (
+            record.primary_checkpoint_required
+            and record.primary_revision_id is not None
+        ):
+            inputs = inputs.union((record.primary_revision_id,))
+        spec = record.provenance_spec
+        if spec is None or (not spec.replay_inputs and spec.file_load_source is None):
+            return CheckpointInputs(inputs)
+        return CheckpointInputs(
+            inputs,
+            tuple(
+                (ref.name, Follow(ref.node_uid, ref.data_role), ref.revision_id)
+                for ref in script_input_dependency_refs(
+                    spec,
+                    input_provenance_resolver=self.input_producer,
+                )
+            )
+            + tuple(
+                (item.name, EarlierStep(key), key)
+                for item in spec.replay_inputs
+                if item.node_uid is None
+                and item.follow_source
+                and (key := item.producer_revision_id) is not None
+            ),
+            # A pin and a live operand can name the same revision. The set
+            # of retained arrays cannot distinguish these two slots.
+            has_unbound_inputs=any(
+                not item.follow_source
+                or (item.node_uid is None and item.producer_revision_id is None)
+                for item in spec.replay_inputs
+            ),
+        )
+
+    def retain_inputs(self, owner: object, roots: Collection[str]) -> None:
+        """Let the graph retain the native values read by this binding."""
+        graph = self.graph
+        if graph is None:
+            return
+        graph.retain_inputs(owner, roots)
+        for key in roots:
+            if (
+                key in self._records
+                and not self.has_data(key)
+                and graph.has_revision(key)
+            ):
+                self.attach_checkpoint(key, graph.checkpoint_snapshot(key))
+
+    def release_graph_result(self, revision_id: str) -> None:
+        if revision_id in self._graph_owned:
+            self.discard_unpublished(revision_id)
+
+    def release_checkpoint(self, revision_id: str) -> None:
+        """Release replayable values when the last reader stops using them."""
+        if self.has_data(revision_id):
+            self._set_record(replace(self._records[revision_id], checkpoint=None))
+            self._data.pop(revision_id, None)
+
+    def discard_unpublished(self, revision_id: str) -> None:
+        """Release a candidate after its installation was cancelled or failed."""
+        self.generation += 1
+        self._graph_owned.discard(revision_id)
+        self._records.pop(revision_id, None)
+        self._data.pop(revision_id, None)
+
+    def adopt_result(
+        self,
+        revision_id: str,
+        protected: xr.DataArray,
+        spec: ToolProvenanceSpec | None,
+        owner: str,
+        *,
+        output_alias: str | None = None,
+        input_labels: _InputLabels = (),
+    ) -> None:
+        """Share graph-owned data with legacy readers under the same revision ID."""
+        # As on import, keep reviewed inline producers at their window location.
+        if (
+            spec is not None
+            and any(item.source_spec is not None for item in spec.replay_inputs)
+            and provenance_requires_code_trust(spec)
+        ):
+            spec = None
+        self.add(
+            spec=spec,
+            revision_id=revision_id,
+            source_owner_uid=owner,
+            graph_owned=True,
+            output_alias=output_alias,
+            input_labels=input_labels,
+        )
+        self.attach_checkpoint(revision_id, protected)
+
+    def attach_checkpoint(self, revision_id: str, protected: xr.DataArray) -> None:
+        if self.has_data(revision_id):
+            return
+        self._set_record(
+            replace(self._records[revision_id], checkpoint=_RevisionCheckpoint())
+        )
+        self._data[revision_id] = protected
 
     def add_metadata_edit(
         self,
@@ -255,10 +568,7 @@ class _ProvenanceRevisionStore:
             primary_revision_id=source_revision_id,
             source_owner_uid=source_owner_uid,
         )
-        self._records[revision_id] = replace(
-            self._records[revision_id], checkpoint=_RevisionCheckpoint()
-        )
-        self._data[revision_id] = protected
+        self.attach_checkpoint(revision_id, protected)
         return revision_id
 
     @property
@@ -275,15 +585,24 @@ class _ProvenanceRevisionStore:
         roots = set(revision_ids)
         self._retained_roots[token] = roots
         try:
-            yield roots
+            with ExitStack() as readers:
+                graph = self.graph
+                if graph is not None:
+                    for key in roots:
+                        if graph.has_revision(key):
+                            readers.enter_context(graph.retain(key, checkpoint=True))
+                yield roots
         finally:
             del self._retained_roots[token]
 
     def get(self, revision_id: str) -> _ProvenanceRevision | None:
+        """Return stored checkpoint metadata without describing a graph operation."""
         record = self._records.get(revision_id)
-        if record is None:
-            return None
-        return replace(record, provenance_spec=copy.deepcopy(record.provenance_spec))
+        return None if record is None else record.snapshot()
+
+    def fork_sources(self, keys: Iterable[str]) -> dict[str, _ProvenanceRevision]:
+        """Get the metadata to copy. Virtual steps exist only in the graph."""
+        return {key: self._records[key] for key in keys if key in self._records}
 
     @contextmanager
     def normalize_provenance_revisions(
@@ -291,25 +610,32 @@ class _ProvenanceRevisionStore:
         remap: Callable[[ToolProvenanceSpec], ToolProvenanceSpec],
         *,
         roots: Iterable[str],
+        source_owner_uids: Mapping[str, str] | None = None,
+        fork_revisions: Mapping[str, _ProvenanceRevision] | None = None,
+        graph_revisions: Collection[str] = (),
     ) -> Iterator[Mapping[str, str]]:
         """Publish normalized revisions and their dependents under new identities."""
-        records = {
-            record.revision_id: self._records[record.revision_id]
-            for record in self.reachable(roots)
-        }
+        # Imported graph entries are bound only after this remap. Their
+        # recorded inputs cannot depend on a window's current revision cache.
+        forks = fork_revisions or {}
+        keys = self._reachable_ids(itertools.chain(roots, graph_revisions), forks=forks)
+        records = {key: forks.get(key, self._records[key]) for key in keys}
         normalized = {
-            revision_id: (
-                None
-                if record.provenance_spec is None
-                else remap(record.provenance_spec)
-            )
-            for revision_id, record in records.items()
+            key: None
+            if record.provenance_spec is None
+            else remap(record.provenance_spec)
+            for key, record in records.items()
         }
         changed = {
-            revision_id
-            for revision_id, spec in normalized.items()
-            if spec != records[revision_id].provenance_spec
+            key
+            for key, record in records.items()
+            if key in forks or record.provenance_spec != normalized[key]
         }
+        if source_owner_uids:
+            for key in keys.intersection(graph_revisions):
+                owner = records[key].source_owner_uid
+                if owner is not None and source_owner_uids.get(owner, owner) != owner:
+                    changed.add(key)
         dependents: dict[str, set[str]] = {}
         for revision_id, record in records.items():
             dependencies = set(_spec_revision_ids(normalized[revision_id]))
@@ -326,11 +652,19 @@ class _ProvenanceRevisionStore:
         revision_ids = {revision_id: uuid.uuid4().hex for revision_id in changed}
         staged = self.stage()
         for previous_id, revision_id in revision_ids.items():
-            previous = self._records[previous_id]
+            previous = records[previous_id]
             spec = normalized[previous_id]
             staged._records[revision_id] = replace(
                 previous,
                 revision_id=revision_id,
+                program_id=None,
+                source_owner_uid=(
+                    previous.source_owner_uid
+                    if source_owner_uids is None or previous.source_owner_uid is None
+                    else source_owner_uids.get(
+                        previous.source_owner_uid, previous.source_owner_uid
+                    )
+                ),
                 provenance_spec=(
                     None
                     if spec is None
@@ -371,18 +705,433 @@ class _ProvenanceRevisionStore:
         """Normalize a released input and its nested fallback."""
         item = _normalize_legacy_script_input(item)
         normalized = self.normalize_provenance(item.parsed_provenance_spec())
-        return item.model_copy(
-            update={
-                "provenance_spec": (
-                    None if normalized is None else normalized.model_dump(mode="json")
-                ),
-            },
-            deep=True,
+        payload = None if normalized is None else normalized.model_dump(mode="json")
+        # Preserve the field order of an already current input. Rewriting each
+        # nested file description would invalidate its owner's code inspection.
+        if payload == item.provenance_spec:
+            return item.model_copy(deep=True)
+        return item.model_copy(update={"provenance_spec": payload}, deep=True)
+
+    def has_native_producer(self, revision_id: str) -> bool:
+        graph = self.graph
+        return graph is not None and graph.has_producer(revision_id)
+
+    def has_provenance(self, revision_id: str) -> bool:
+        if self.has_native_producer(revision_id):
+            return True
+        record = self._records.get(revision_id)
+        return record is not None and record.provenance_spec is not None
+
+    def copy_provenance(self, revision_id: str) -> ToolProvenanceSpec | None:
+        """Give a public reader an isolated description of the accepted calculation."""
+        graph = self.graph
+        if graph is not None and graph.has_producer(revision_id):
+            return self.recorded_spec(revision_id)
+        record = self._records.get(revision_id)
+        return None if record is None else copy.deepcopy(record.provenance_spec)
+
+    def input_ids(self, revision_id: str) -> frozenset[str]:
+        graph = self.graph
+        if graph is not None and (inputs := graph.history_inputs(revision_id)):
+            return frozenset(key for _, key in inputs)
+        return self._records[revision_id].input_ids()
+
+    def has_input_producer(self, item: ScriptInput) -> bool:
+        return item.provenance_spec is not None or (
+            item.revision_id is not None and self.has_provenance(item.revision_id)
         )
+
+    def input_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None:
+        """Read an authored program. Native inputs use the graph directly."""
+        key = item.producer_revision_id
+        if key is None:
+            return item.parsed_provenance_spec()
+        if self.has_native_producer(key):
+            return None
+        record = self.get(key)
+        if record is None or record.provenance_spec is None:
+            return None
+        return record.provenance_spec.to_replay_spec()
+
+    def walk_history(
+        self,
+        source: str | ToolProvenanceSpec | Iterable[ScriptInput] | None,
+        *,
+        primary_only: bool = False,
+        skip_producer: Callable[[ScriptInput], bool] | None = None,
+    ) -> Iterator[
+        tuple[str | None, ScriptInput | ToolProvenanceSpec | Application | FileLoad]
+    ]:
+        """Visit each step with its Manager revision, if it has one.
+
+        Inline and portable steps belong to their containing document. Live
+        inputs can replace a script input, but never a recorded operand.
+        """
+        if source is None:
+            return
+        graph = self.graph
+        visited: set[tuple[int, str, bool]] = set()
+        live = skip_producer is not None
+        pending: list[
+            tuple[str | ToolProvenanceSpec | ScriptInput, RecordedHistory | None, bool]
+        ] = []
+        if isinstance(source, str | ToolProvenanceSpec):
+            pending.append((source, None, live))
+        else:
+            pending.extend((edge, None, live) for edge in reversed(tuple(source)))
+
+        while pending:
+            item, history, live = pending.pop()
+            if isinstance(item, ScriptInput):
+                yield None, item
+                if live and skip_producer is not None and skip_producer(item):
+                    continue
+                if key := item.producer_revision_id:
+                    pending.append((key, history, live))
+                elif nested := item.parsed_provenance_spec():
+                    pending.append((nested, history, live))
+                continue
+
+            revision = None
+            if isinstance(item, str):
+                if history is not None and item not in history.revisions:
+                    history = None
+                identity = id(history), item, live
+                if identity in visited:
+                    continue
+                visited.add(identity)
+                if history is not None:
+                    producer = history.revision(item).producer
+                    owner = history.scripts.get(item)
+                else:
+                    revision = item
+                    producer = (
+                        graph.revision(item).producer
+                        if graph is not None and graph.has_producer(item)
+                        else None
+                    )
+                    record = self._records.get(item)
+                    owner = None if record is None else record.provenance_spec
+                if producer is not None:
+                    yield revision, producer
+                    if isinstance(producer, Application):
+                        parents = (
+                            producer.inputs[:1] if primary_only else producer.inputs
+                        )
+                        pending.extend(
+                            (key, history, False) for _, key in reversed(parents)
+                        )
+                    continue
+                if owner is None:
+                    continue
+                item = owner
+
+            if recording := item._recording:
+                pending.extend(
+                    (key, recording, False) for key in reversed(recording.roots)
+                )
+                continue
+            yield revision, item
+            inputs = item.replay_inputs
+            for edge in reversed(inputs):
+                if (
+                    primary_only
+                    and len(inputs) > 1
+                    and edge.name != item.replay_primary_input
+                ):
+                    continue
+                pending.append((edge, item.recorded_inputs or history, live))
+
+    def script_inputs(
+        self, inputs: Iterable[ScriptInput], *, inline_only: bool = False
+    ) -> Iterator[ScriptInput]:
+        """Visit script bindings up to the next native calculation."""
+
+        def stop(item: ScriptInput) -> bool:
+            if (spec := item.provenance_spec) is not None:
+                return spec.get("kind") != "recorded" and not _has_inline_inputs(spec)
+            key = item.producer_revision_id
+            return key is not None and (inline_only or self.has_native_producer(key))
+
+        for _, step in self.walk_history(inputs, skip_producer=stop):
+            if isinstance(step, ScriptInput):
+                yield step
+
+    def history(
+        self,
+        source: str | ToolProvenanceSpec | Iterable[ScriptInput] | None,
+        *,
+        primary_only: bool = False,
+    ) -> Iterator[ToolProvenanceOperation | FileLoad | FileLoadSource]:
+        """Read each recorded operation once, including the inputs to Python."""
+        for _, step in self.walk_history(source, primary_only=primary_only):
+            if isinstance(step, ScriptInput):
+                if relative := step.parsed_source_spec():
+                    yield from relative.operations
+            elif isinstance(step, ToolProvenanceSpec):
+                if step.file_load_source is not None:
+                    yield step.file_load_source
+                yield from step.operations
+            elif isinstance(step, Application):
+                yield step.operation
+            else:
+                yield step
+
+    def file_paths(
+        self,
+        source: str | ToolProvenanceSpec | Iterable[ScriptInput] | None,
+        *,
+        primary_only: bool = False,
+        skip_producer: Callable[[ScriptInput], bool] | None = None,
+    ) -> Iterator[str]:
+        for _, step in self.walk_history(
+            source, primary_only=primary_only, skip_producer=skip_producer
+        ):
+            if isinstance(step, FileLoad):
+                yield step.source.path
+            elif (
+                isinstance(step, ToolProvenanceSpec)
+                and step.file_load_source is not None
+            ):
+                yield step.file_load_source.path
+
+    def set_input_labels(self, key: str, labels: _InputLabels, *, owner: str) -> None:
+        """Name the external operands of a calculation imported from a release."""
+        if key in self._records:
+            self._set_record(replace(self._records[key], input_labels=labels))
+        elif labels:
+            self.add(
+                revision_id=key,
+                source_owner_uid=owner,
+                graph_owned=True,
+                input_labels=labels,
+            )
+
+    def input_labels(self, key: str) -> _InputLabels:
+        """Look up the recorded presentation without copying a description."""
+        record = self._records.get(key)
+        return () if record is None else record.input_labels
+
+    def output_name(self, key: str) -> str:
+        """Preserve the name of the source when displaying a filtered view."""
+        graph = self.graph
+        while graph is not None and graph.has_display_filter(key):
+            key = graph.history_inputs(key)[0][1]
+        record = self._records.get(key)
+        if record is not None and record.output_alias is not None:
+            return record.output_alias
+        if graph is not None and (name := graph.history_output_name(key)):
+            return name
+        if record is not None and (spec := record.provenance_spec) is not None:
+            return spec.active_name or "derived"
+        return "derived"
+
+    def recorded_spec(self, key: str) -> ToolProvenanceSpec | None:
+        """Materialize one recorded block only when a public reader needs it."""
+        graph = self.graph
+        if graph is None:
+            return None
+        if (load := graph.recorded_load(key)) is not None:
+            return _describe_file_load(load)
+        if (block := graph.history_block(key)) is None:
+            return None
+        steps, _ = block
+        return describe_applications(
+            steps,
+            self.output_name(key),
+            self.input_labels(key),
+        )
+
+    def input_history(self, item: ScriptInput) -> ToolProvenanceSpec | None:
+        """Expose one block with its input labels to the public step editor."""
+        if (key := item.producer_revision_id) is not None and self.has_native_producer(
+            key
+        ):
+            return item.resolved_provenance_spec(lambda _: self.recorded_spec(key))
+        return item.resolved_provenance_spec(self.input_producer)
+
+    def recorded_history(self, roots: Mapping[str, str]) -> RecordedHistory:
+        graph = self.graph
+        if graph is None:
+            raise ValueError("The operation graph is unavailable")
+
+        def script(key: str) -> ToolProvenanceSpec | None:
+            record = self._records.get(key)
+            source = None if record is None else record.provenance_spec
+            if (
+                source is None
+                or source.kind not in {"file", "script"}
+                or source._recording is not None
+            ):
+                return None
+            return self._expand_scripts(source)
+
+        history = RecordedHistory.from_graph(graph, roots, script=script)
+        for key in history.revisions:
+            labels = self.input_labels(key)
+            if labels:
+                history.input_names[key] = {
+                    slot: label.name for slot, label in labels if label.name != slot
+                }
+        return history
+
+    def _expand_scripts(
+        self, spec: ToolProvenanceSpec, roots: dict[str, str] | None = None
+    ) -> ToolProvenanceSpec:
+        """Keep authored fallback code and refer to native calculations by ID."""
+
+        def expand(
+            current: ToolProvenanceSpec, path: frozenset[str], recorded: Collection[str]
+        ) -> ToolProvenanceSpec:
+            if current._recording is not None:
+                return current
+            if current.recorded_inputs is not None:
+                recorded = current.recorded_inputs.roots
+            inputs = []
+            for item in current.replay_inputs:
+                revision = item.producer_revision_id
+                if revision is not None and revision in path:
+                    raise ValueError("Cycle in recorded input provenance")
+                if revision is not None and (
+                    revision in recorded or self.has_native_producer(revision)
+                ):
+                    if roots is not None and revision not in recorded:
+                        roots[revision] = self.output_name(revision)
+                    inputs.append(item)
+                    continue
+                producer = self.input_producer(item)
+                if producer is not None:
+                    producer = expand(
+                        producer,
+                        path if revision is None else path | {revision},
+                        recorded,
+                    )
+                inputs.append(
+                    item.model_copy(
+                        update={
+                            "provenance_spec": None
+                            if producer is None
+                            else producer.model_dump(mode="json"),
+                        }
+                    )
+                )
+            return current.with_replay_inputs(inputs) if inputs else current
+
+        return expand(spec, frozenset(), ())
+
+    def portable_spec(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+        """Export scripts with a single table of all referenced native results."""
+        roots: dict[str, str] = {}
+        portable = self._expand_scripts(spec, roots)
+        if not roots:
+            return portable
+        return self.recorded_history(roots).bind_inputs(portable)
 
     def has_data(self, revision_id: str) -> bool:
         record = self._records.get(revision_id)
         return record is not None and record.checkpoint is not None
+
+    def capture_rebuilt_input(
+        self,
+        staged: _ProvenanceRevisionStore,
+        data: xr.DataArray,
+        item: ScriptInput,
+        previous: str | None,
+        *,
+        source_owner_uid: str | None = None,
+    ) -> str:
+        """Stage only changed inputs. The previous ID is never a new parent."""
+        producer = staged.input_producer(item)
+        # A new checkpoint must evaluate the input anyway. Compare and store
+        # the same read, even for a measurement that changes on each read.
+        values = data.compute() if has_deferred_variables(data) else data
+        existing = self._matching_input_checkpoint(
+            previous, values, producer, parent=item.revision_id, layout=data
+        )
+        if existing is not None:
+            return existing
+        key = staged.add(
+            values,
+            producer,
+            primary_revision_id=item.revision_id,
+            source_owner_uid=source_owner_uid,
+            program_id=(
+                self.program_owner(previous)
+                if previous is not None
+                and producer is not None
+                and producer.kind == "script"
+                and self.has_provenance(previous)
+                else None
+            ),
+        )
+        if values is not data:
+            staged._data[key] = _with_checkpoint_chunks(data, staged._data[key])
+        return key
+
+    def _matching_input_checkpoint(
+        self,
+        previous: str | None,
+        data: xr.DataArray,
+        spec: ToolProvenanceSpec | None,
+        *,
+        parent: str | None,
+        layout: xr.DataArray,
+    ) -> str | None:
+        """Reuse only the same captured input or the same step of its selection."""
+        if previous is None or (parent is not None and parent not in self._records):
+            return None
+        record = self._records.get(previous)
+        # A selection records its final checkpoint. Find the step immediately
+        # after the accepted parent without searching unrelated revisions.
+        seen: set[str] = set()
+        while record is not None and record.primary_revision_id != parent:
+            if (
+                parent is None
+                or record.primary_revision_id is None
+                or record.revision_id in seen
+            ):
+                return None
+            seen.add(record.revision_id)
+            record = self._records.get(record.primary_revision_id)
+        if (
+            record is None
+            or record.checkpoint is None
+            or self.is_graph_owned(record.revision_id)
+            or self.has_native_producer(record.revision_id)
+            or (record.provenance_spec is None) != (spec is None)
+        ):
+            return None
+        # Workspace metadata sorts keys. Preserve values and their JSON types.
+        if (
+            spec is not None
+            and record.provenance_spec is not None
+            and json.dumps(
+                record.provenance_spec.model_dump(mode="json"), sort_keys=True
+            )
+            != json.dumps(spec.model_dump(mode="json"), sort_keys=True)
+        ):
+            return None
+        captured = self._data.get(record.revision_id)
+        try:
+            if captured is None:
+                source = record.checkpoint.source
+                if source is None or not source.is_revision_group:
+                    return None
+                # Read one old input at replay time without retaining every
+                # scan from a reopened workspace in the data cache.
+                captured = source.read_data(load_data=True)
+            if same_input(captured, data, layout=layout):
+                return record.revision_id
+        except (KeyError, OSError, RuntimeError, ValueError):
+            # An unavailable old checkpoint cannot veto a fresh measurement.
+            return None
+        return None
+
+    def can_resolve(self, revision_id: str) -> bool:
+        graph = self.graph
+        return self.has_data(revision_id) or (
+            graph is not None and graph.can_resolve(revision_id)
+        )
 
     def _captured_data(self, revision_id: str) -> xr.DataArray:
         record = self._records[revision_id]
@@ -390,11 +1139,17 @@ class _ProvenanceRevisionStore:
             raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
         if revision_id not in self._data:
             source = typing.cast("_RevisionCheckpointSource", record.checkpoint.source)
-            data = source.read_data()
+            # Released checkpoints have no recorded chunk layout. Do not pass
+            # the storage chunks to numerical operations as calculation chunks.
+            data = source.read_data(load_data=source.legacy_layout)
             self._data[revision_id] = data.copy(deep=True)
         return self._data[revision_id]
 
     def resolve_data(self, revision_id: str) -> xr.DataArray:
+        if not self.has_data(revision_id):
+            graph = self.graph
+            if graph is not None and graph.has_revision(revision_id):
+                return graph.data(revision_id)
         return self._captured_data(revision_id).copy(deep=True)
 
     def _checkpoint_data_for_save(self, revision_id: str) -> xr.DataArray:
@@ -403,16 +1158,22 @@ class _ProvenanceRevisionStore:
         The returned wrapper owns a reference to the captured arrays, so removing
         or rebinding the revision cannot invalidate a pending save. The save path
         must only read array values. Mutable replay consumers use ``resolve_data``.
-        File-backed checkpoints are copied from their saved group instead.
+        Saved revision groups can be copied directly. A legacy ImageTool group
+        needs conversion to the revision format on the first save.
         """
-        record = self._records[revision_id]
-        if record.checkpoint is None:
+        checkpoint = self._records[revision_id].checkpoint
+        if checkpoint is None:
             raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
-        if record.checkpoint.source is not None:
+        if checkpoint.source is not None and checkpoint.source.is_revision_group:
             raise ValueError("File-backed checkpoints must use their saved group")
-        return _copy_checkpoint_metadata(self._data[revision_id])
+        return _copy_checkpoint_metadata(self._captured_data(revision_id))
 
-    def reachable(self, revision_ids: Iterable[str]) -> tuple[_ProvenanceRevision, ...]:
+    def _reachable_ids(
+        self,
+        revision_ids: Iterable[str],
+        *,
+        forks: Mapping[str, _ProvenanceRevision] | None = None,
+    ) -> set[str]:
         pending = list(revision_ids)
         visited: set[str] = set()
         while pending:
@@ -425,17 +1186,29 @@ class _ProvenanceRevisionStore:
                 # Their missing checkpoints cannot block retention of known data.
                 continue
             visited.add(revision_id)
+            if forks and revision_id in forks:
+                # A previous import may have moved a released description
+                # into the graph. Follow the incoming file's own inputs.
+                record = forks[revision_id]
+                pending.extend(record.input_ids())
+            else:
+                pending.extend(self.input_ids(revision_id))
             if record.primary_revision_id is not None:
                 pending.append(record.primary_revision_id)
-            pending.extend(_spec_revision_ids(record.provenance_spec))
+        return visited
+
+    def _reachable_records(
+        self, revision_ids: Iterable[str]
+    ) -> dict[str, _ProvenanceRevision]:
+        """Borrow records in signed order for immediate, read-only serialization."""
+        return {
+            key: self._records[key] for key in sorted(self._reachable_ids(revision_ids))
+        }
+
+    def reachable(self, revision_ids: Iterable[str]) -> tuple[_ProvenanceRevision, ...]:
         return tuple(
-            replace(
-                self._records[revision_id],
-                provenance_spec=copy.deepcopy(
-                    self._records[revision_id].provenance_spec
-                ),
-            )
-            for revision_id in sorted(visited)
+            record.snapshot()
+            for record in self._reachable_records(revision_ids).values()
         )
 
     def copy(self) -> _ProvenanceRevisionStore:
@@ -453,6 +1226,8 @@ class _ProvenanceRevisionStore:
             raise ValueError(
                 f"Provenance revisions already exist: {', '.join(sorted(conflicts))}"
             )
+        if staged._records:
+            self.generation += 1
         self._records.update(staged._records)
         self._data.update(staged._data)
 
@@ -466,16 +1241,14 @@ class _ProvenanceRevisionStore:
         record = self._records[revision_id]
         if record.checkpoint is None and not restore:
             raise ValueError("Cannot bind a revision without a data checkpoint")
-        self._records[revision_id] = replace(
-            record,
-            checkpoint=_RevisionCheckpoint(source),
-        )
+        self._set_record(replace(record, checkpoint=_RevisionCheckpoint(source)))
         self._data.pop(revision_id, None)
 
     def discard_unreachable(self, revision_ids: Iterable[str]) -> None:
         roots = set(revision_ids) | self.retained_roots
-        retained = {record.revision_id for record in self.reachable(roots)}
+        retained = self._reachable_ids(roots)
         checkpoints = self.checkpoint_revision_ids(roots)
+        self.generation += 1
         self._records = {
             key: record if key in checkpoints else replace(record, checkpoint=None)
             for key, record in self._records.items()
@@ -484,6 +1257,8 @@ class _ProvenanceRevisionStore:
         self._data = {
             key: data for key, data in self._data.items() if key in checkpoints
         }
+
+        self._graph_owned.intersection_update(self._records)
 
     def checkpoint_revision_ids(self, revision_ids: Iterable[str]) -> frozenset[str]:
         """Retain exact replay inputs and operation states, not superseded refreshes.
@@ -494,9 +1269,7 @@ class _ProvenanceRevisionStore:
         Temporary retention protects the complete history for rollback and import.
         """
         pending = [(revision_id, True) for revision_id in revision_ids]
-        pending.extend(
-            (record.revision_id, True) for record in self.reachable(self.retained_roots)
-        )
+        pending.extend((key, True) for key in self._reachable_ids(self.retained_roots))
         visited: set[tuple[str, bool]] = set()
         checkpoints: set[str] = set()
         while pending:
@@ -509,10 +1282,7 @@ class _ProvenanceRevisionStore:
                 continue
             if required:
                 checkpoints.add(revision_id)
-                pending.extend(
-                    (dependency, True)
-                    for dependency in _spec_revision_ids(record.provenance_spec)
-                )
+                pending.extend((dependency, True) for dependency in record.input_ids())
             if record.primary_revision_id is not None:
                 pending.append(
                     (record.primary_revision_id, record.primary_checkpoint_required)
@@ -525,8 +1295,8 @@ class _ProvenanceRevisionStore:
         *,
         replay_source_revision_id: str | None = None,
     ) -> ToolProvenanceSpec | None:
-        if spec is None:
-            return None
+        if spec is None or spec._recording is not None:
+            return spec
         inputs = []
         for item in spec.replay_inputs:
             normalized = self.normalize_input(item)

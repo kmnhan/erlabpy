@@ -1,37 +1,38 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import html
 import logging
 import pathlib
-import tempfile
 import traceback
 import typing
 import uuid
 
-import numpy as np
-import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.slicer
-from erlab.interactive._file_loaders import builtin_file_loader_for_id
-from erlab.interactive.imagetool import _kspace_conversion
-from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Follow, _kspace_memory
+from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._graph import (
+    BatchCalculationError,
+    DisplayFilter,
+    notify_after_commit,
+)
+from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
-    compose_display_provenance,
     compose_full_provenance,
+    full_data,
 )
-from erlab.interactive.imagetool._provenance._operations import (
-    AssignCoord1DOperation,
-    AssignScalarCoordOperation,
-    ImageToolSelectionSourceBinding,
-)
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
+from erlab._provenance._trust import provenance_code_trust_entries
+from erlab.interactive._file_loaders import builtin_file_loader_for_id
+from erlab.interactive.imagetool import _kspace_ui
+from erlab.interactive.imagetool._colorlevels import image_display_dtype
+from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._dependency import _combine_source_states
 from erlab.interactive.imagetool.manager._dialogs import (
     _BatchOperationDialog,
@@ -41,6 +42,7 @@ from erlab.interactive.imagetool.manager._dialogs import (
     _StoreDialog,
     _WeightedFtoolDialog,
 )
+from erlab.interactive.imagetool.manager._operation_graph import OperationTarget
 from erlab.interactive.imagetool.manager._widgets import _WATCHED_VAR_COLORS
 from erlab.interactive.imagetool.manager._window_layout import (
     _WindowLayoutDialog,
@@ -56,12 +58,23 @@ from erlab.interactive.imagetool.manager._wrapper import (
 
 if typing.TYPE_CHECKING:
     import datetime
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
+    import xarray as xr
+
+    from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
+    from erlab.interactive.imagetool.viewer_state import _PreparedInputData
 
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Replacement:
+    data: xr.DataArray
+    provenance: ToolProvenanceSpec | None = None
+    replay_source: xr.DataArray | None = None
 
 
 class _DuplicateMaterializationError(RuntimeError):
@@ -290,11 +303,17 @@ class _ActionsController:
         msg_box = QtWidgets.QMessageBox(self._manager)
         msg_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
         msg_box.setText("Promote selected ImageTool to a top-level window?")
-        msg_box.setInformativeText(
-            "This will detach the ImageTool from its parent. Live update linkage and "
-            "automatic updates from the parent will be removed, but existing "
-            "provenance and derivation metadata will be retained as detached history."
-        )
+        if self._manager._operations.graph.has_recipe(uid):
+            msg_box.setInformativeText(
+                "The ImageTool will keep its inputs and automatic update setting."
+            )
+        else:
+            msg_box.setInformativeText(
+                "This will detach the ImageTool from its parent. Live update linkage "
+                "and automatic updates from the parent will be removed, but existing "
+                "provenance and derivation metadata will be retained as detached "
+                "history."
+            )
         msg_box.setStandardButtons(
             QtWidgets.QMessageBox.StandardButton.Yes
             | QtWidgets.QMessageBox.StandardButton.Cancel
@@ -341,22 +360,16 @@ class _ActionsController:
         childtools = dict(node._childtools)
         created_time = node.created_time
         recent_geometry = node._recent_geometry
-        persistence = node.persistence_view()
-        provenance_spec = persistence.provenance_spec
+        provenance_spec = node.persistence_provenance_spec
         snapshot_token = node.snapshot_token
         source_snapshot_token = node.source_snapshot_token
         current_revision_id = node.current_revision_id
-        workspace_sources = {
-            path: access.retain() for path, access in node._workspace_sources.items()
-        }
+        workspace_sources = node._workspace_sources
         note = node.note
 
-        self._manager.tree_view.childtool_removed(uid)
-        # The promoted wrapper keeps the same UID. Do not expose the short gap
-        # between unregistering the child and registering the root to dependents.
-        self._manager._unregister_node(uid, refresh_dependents=False)
-
         with self._manager._workspace_load_context():
+            self._manager.tree_view.childtool_removed(uid)
+            self._manager._unregister_node_view(uid)
             new_index = self._manager.add_imagetool(
                 promoted_window,
                 show=False,
@@ -370,7 +383,12 @@ class _ActionsController:
             )
         wrapper = self._manager._tool_graph.root_wrappers[new_index]
         wrapper._workspace_sources = workspace_sources
-        wrapper.restore_current_revision_id(current_revision_id)
+        node._workspace_sources = {}
+        operations = self._manager._operations
+        if uid in operations.graph:
+            operations.promote(wrapper)
+        else:
+            wrapper.restore_current_revision_id(current_revision_id)
         wrapper._recent_geometry = recent_geometry
         self._manager._tool_graph.replace_child_references(
             wrapper.uid, childtool_indices, childtools
@@ -382,15 +400,14 @@ class _ActionsController:
         promoted_index = self._manager.tree_view._model._row_index(new_index)
         if was_expanded:
             self._manager.tree_view.expand(promoted_index)
-        self._manager.tree_view.deselect_all()
         selection_model = typing.cast(
             "QtCore.QItemSelectionModel", self._manager.tree_view.selectionModel()
         )
-        selection_model.select(
-            QtCore.QItemSelection(promoted_index, promoted_index),
-            QtCore.QItemSelectionModel.SelectionFlag.Select,
+        selection_model.setCurrentIndex(
+            promoted_index,
+            QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QtCore.QItemSelectionModel.SelectionFlag.Rows,
         )
-        self._manager.tree_view.setCurrentIndex(promoted_index)
         self._manager.tree_view.scrollTo(promoted_index)
         self._manager.tree_view.refresh(new_index)
         self._manager._refresh_dependency_dependents(uid)
@@ -622,8 +639,10 @@ class _ActionsController:
     def _validate_batch_operations(
         self,
         dialog: typing.Any,
-        operations: Iterable[ToolProvenanceOperation],
+        operations: Sequence[ToolProvenanceOperation],
     ) -> None:
+        if not operations:
+            raise ValueError("The dialog did not produce an operation.")
         declared_types = dialog.batch_operation_types
         if declared_types is None:
             declared_types = dialog.operation_types
@@ -639,29 +658,6 @@ class _ActionsController:
                     f"{type(operation).__name__} is not available for batch use."
                 )
 
-    def _validate_batch_target_operations(
-        self,
-        dialog: typing.Any,
-        operations: Iterable[ToolProvenanceOperation],
-        data: xr.DataArray,
-    ) -> None:
-        replacement_types = tuple(dialog.batch_coordinate_replacement_types)
-        for operation in operations:
-            if not isinstance(
-                operation,
-                (
-                    AssignScalarCoordOperation,
-                    AssignCoord1DOperation,
-                ),
-            ):
-                continue
-            if replacement_types and isinstance(operation, replacement_types):
-                continue
-            if operation.coord_name in data.dims or operation.coord_name in data.coords:
-                raise ValueError(
-                    f"Coordinate or dimension {operation.coord_name!r} already exists."
-                )
-
     def _show_batch_error(
         self,
         text: str,
@@ -669,10 +665,8 @@ class _ActionsController:
         target: int | str | None = None,
         error: BaseException | None = None,
     ) -> None:
-        if isinstance(error, _kspace_conversion.KspaceConversionMemoryError):
-            details = _kspace_conversion.kspace_conversion_memory_dialog_details(
-                error.estimate
-            )
+        if isinstance(error, _kspace_memory.KspaceConversionMemoryError):
+            details = _kspace_ui.kspace_conversion_memory_dialog_details(error.estimate)
             if target is not None:
                 details = (
                     f"Target: {html.escape(self._target_display_text(target))}<br>"
@@ -680,12 +674,10 @@ class _ActionsController:
                 )
             erlab.interactive.utils.MessageDialog.critical(
                 self._manager,
-                _kspace_conversion.kspace_conversion_memory_dialog_title(),
-                _kspace_conversion.kspace_conversion_memory_dialog_text(),
+                _kspace_ui.kspace_conversion_memory_dialog_title(),
+                _kspace_ui.kspace_conversion_memory_dialog_text(),
                 informative_text=(
-                    _kspace_conversion.kspace_conversion_memory_dialog_info(
-                        error.estimate
-                    )
+                    _kspace_ui.kspace_conversion_memory_dialog_info(error.estimate)
                 ),
                 detailed_text=details,
                 buttons=QtWidgets.QDialogButtonBox.StandardButton.Ok,
@@ -718,121 +710,38 @@ class _ActionsController:
     ) -> bool:
         try:
             targets = self._selected_batch_targets()
-            operations = dialog.source_operations()
+            output_name = dialog.graph_output_name
         except Exception as exc:
             self._show_batch_error("Batch operation could not be started.", error=exc)
             return False
-        if not operations:
-            self._show_batch_error(
-                "Batch operation could not be started.",
-                error=ValueError("The dialog did not produce an operation."),
-            )
-            return False
-        try:
-            self._validate_batch_operations(dialog, operations)
-        except Exception as exc:
-            self._show_batch_error("Batch operation could not be started.", error=exc)
+        if not output_name:
+            self._show_batch_error("The transform has no result name.")
             return False
 
-        preflight_plan: list[tuple[typing.Any, ...]] = []
+        # A scan can need its own setup steps, even with the same controls.
+        plan = []
+        areas = []
         for target in targets:
             try:
                 node = self._manager._node_for_target(target)
-                slicer_area = self._manager.get_imagetool(target).slicer_area
-                source_data = slicer_area.displayed_data
-                input_name = source_data.name
-                source_spec = dialog.source_spec_for_data(source_data)
-                self._validate_batch_operations(dialog, source_spec.operations)
-                self._validate_batch_target_operations(
-                    dialog,
-                    source_spec.operations,
-                    source_data,
-                )
-                if hasattr(dialog, "preflight_data"):
-                    dialog.preflight_data(source_data)
-                preflight_plan.append(
-                    (
-                        target,
-                        node,
-                        slicer_area,
-                        input_name,
-                        source_data,
-                        source_spec,
-                    )
-                )
-            except Exception as exc:
-                self._show_batch_error(
-                    "Batch operation failed before changing data.",
-                    target=target,
-                    error=exc,
-                )
-                return False
-
-        plan: list[tuple[typing.Any, ...]] = []
-        for (
-            target,
-            node,
-            slicer_area,
-            input_name,
-            source_data,
-            source_spec,
-        ) in preflight_plan:
-            try:
-                processed = self._manager._apply_provenance(
-                    source_spec,
-                    source_data,
-                    reason="apply this batch operation",
-                ).rename(input_name)
-                erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
-                    processed
-                )
-
-                parent_provenance = node.displayed_provenance_spec
-                if parent_provenance is None:
-                    parent_provenance = slicer_area.displayed_provenance_spec()
-                nested_provenance = compose_full_provenance(
-                    parent_provenance,
-                    source_spec,
-                )
-                detached_provenance = dialog._detached_provenance_spec(
-                    parent_provenance,
-                    source_spec,
-                )
-
-                replace_kind = ""
-                replace_provenance = None
-                replay_source_data = node.resolved_replay_source_data()
-                if launch_mode == "replace":
-                    displayed_source = node.displayed_source_spec
-                    if displayed_source is not None:
-                        replace_kind = "source"
-                        replace_provenance = dialog._compose_transform_provenance(
-                            displayed_source,
-                            source_spec,
-                        )
-                    elif node.displayed_provenance_spec is not None:
-                        replace_kind = "detached"
-                        replace_provenance = dialog._compose_transform_provenance(
-                            node.displayed_provenance_spec,
-                            source_spec,
-                        )
-                    else:
-                        replace_kind = "detached"
-                        replace_provenance = detached_provenance
+                area = self._manager.get_imagetool(target).slicer_area
+                data = area.displayed_data
+                spec = dialog.source_spec_for_data(data)
+                self._validate_batch_operations(dialog, spec.operations)
+                for operation in spec.operations:
+                    operation.validate_batch_input(data)
+                dialog.preflight_data(data)
                 plan.append(
-                    (
-                        target,
-                        node,
-                        slicer_area,
-                        processed,
-                        source_spec,
-                        nested_provenance,
-                        detached_provenance,
-                        replace_kind,
-                        replace_provenance,
-                        replay_source_data,
+                    OperationTarget(
+                        spec.operations,
+                        {"data": Follow(node.uid, "displayed")},
+                        None if launch_mode == "detach" else node.uid,
+                        dialog._itool_kwargs(area)
+                        if launch_mode != "replace"
+                        else None,
                     )
                 )
+                areas.append(area)
             except Exception as exc:
                 self._show_batch_error(
                     "Batch operation failed before changing data.",
@@ -842,73 +751,20 @@ class _ActionsController:
                 return False
 
         try:
-            for (
-                target,
-                node,
-                slicer_area,
-                processed,
-                source_spec,
-                nested_provenance,
-                detached_provenance,
-                replace_kind,
-                replace_provenance,
-                replay_source_data,
-            ) in plan:
-                if launch_mode == "replace":
-                    node.revision_id_for_role("source")
-                    if replace_provenance is not None:
-                        if replace_kind == "source":
-                            node.set_source_binding(
-                                replace_provenance,
-                                auto_update=node.source_auto_update,
-                                state=node.source_state,
-                            )
-                        else:
-                            node.set_detached_provenance(
-                                node.normalize_detached_transform_provenance(
-                                    replace_provenance
-                                ),
-                                replay_source_data=replay_source_data,
-                            )
-                    slicer_area.replace_source_data(processed, emit_edited=True)
-                    node.revision_id_for_role("source")
-                    continue
-
-                itool_kw = dialog._itool_kwargs(processed, slicer_area)
-                tool = typing.cast(
-                    "ImageTool | None",
-                    erlab.interactive.itool(manager=False, **itool_kw),
+            with (
+                self._manager._workspace_controller.local_provenance_change(),
+                self._manager._workspace_ui_refresh_context(),
+            ):
+                self._manager._operations.submit_many(
+                    plan, placement=launch_mode, output_name=output_name
                 )
-                if tool is None:
-                    self._show_batch_error(
-                        "An error occurred while applying batch data.",
-                        error=RuntimeError("Could not create the ImageTool window."),
-                    )
-                    return False
-
-                if launch_mode == "nest":
-                    tool.set_provenance_spec(nested_provenance)
-                    self._manager.add_imagetool_child(
-                        tool,
-                        target,
-                        source_spec=source_spec,
-                    )
-                else:
-                    detached_provenance = node.normalize_detached_transform_provenance(
-                        detached_provenance
-                    )
-                    tool.set_provenance_spec(detached_provenance)
-                    self._manager.add_imagetool(
-                        tool,
-                        activate=True,
-                        provenance_spec=detached_provenance,
-                        replay_source_data=replay_source_data,
-                    )
-            if launch_mode == "replace":
-                self._manager._sigDataReplaced.emit()
+                if launch_mode == "replace":
+                    for area in areas:
+                        notify_after_commit(area.sigDataEdited.emit)
+                    notify_after_commit(self._manager._sigDataReplaced.emit)
         except Exception as exc:
             self._show_batch_error(
-                "An error occurred while applying batch data.",
+                "Could not apply the transform. Check the inputs and settings.",
                 error=exc,
             )
             return False
@@ -927,108 +783,24 @@ class _ActionsController:
         error_text = "Batch filter failed before changing data."
         target: int | str | None = None
         try:
-            with tempfile.TemporaryDirectory(prefix="erlab-filter-") as directory:
-                plan: list[
-                    tuple[
-                        int | str,
-                        xr.DataArray | None,
-                        pathlib.Path | None,
-                        dict[str, typing.Any],
-                        str,
-                    ]
-                ] = []
-                for index, target in enumerate(targets):
-                    slicer_area = self._manager.get_imagetool(target).slicer_area
-                    source_token = self._manager._node_for_target(
-                        target
-                    ).source_snapshot_token
-                    if operation is None:
-                        plan.append((target, None, None, {}, source_token))
-                        continue
-                    filtered = slicer_area._filter_operation_result_for_data(
-                        slicer_area._data,
-                        operation,
-                        tuple(slicer_area.data.dims),
-                    )
-                    if filtered.chunks is not None:
-                        plan.append((target, filtered, None, {}, source_token))
-                        del filtered
-                        continue
-
-                    path = pathlib.Path(directory) / f"{index}.npy"
-                    np.save(path, filtered.data, allow_pickle=False)
-                    metadata: dict[str, typing.Any] = {
-                        "dims": filtered.dims,
-                        "coords": {
-                            name: coord.variable
-                            for name, coord in filtered.coords.items()
-                        },
-                        "name": filtered.name,
-                        "attrs": filtered.attrs,
-                        "encoding": dict(filtered.encoding),
-                    }
-                    plan.append((target, None, path, metadata, source_token))
-                    del filtered
-                    # Validate the staged header and file size without reading all
-                    # values. Close the mapping before cleanup, including on Windows.
-                    staged_values = np.load(path, mmap_mode="r", allow_pickle=False)
-                    staged_values._mmap.close()
-                    del staged_values
-
-                error_text = "An error occurred while applying batch filter."
-                for target, filtered, path, metadata, source_token in plan:
-                    slicer_area = self._manager.get_imagetool(target).slicer_area
-                    if (
-                        operation is not None
-                        and self._manager._node_for_target(target).source_snapshot_token
-                        != source_token
-                    ):
-                        # An earlier parent publication can refresh a selected
-                        # child. Its staged result belongs to a different source.
-                        filtered = slicer_area._filter_operation_result_for_data(
-                            slicer_area._data,
-                            operation,
-                            tuple(slicer_area.data.dims),
-                        )
-                    elif path is not None:
-                        filtered = xr.DataArray(
-                            np.load(path, allow_pickle=False),
-                            dims=metadata["dims"],
-                            coords=metadata["coords"],
-                            name=metadata["name"],
-                            attrs=metadata["attrs"],
-                        )
-                        filtered.encoding = metadata["encoding"]
-                    emit_edited = (
-                        operation is not None
-                        or slicer_area._accepted_filter_provenance_operation is not None
-                        or slicer_area._applied_func is not None
-                        or slicer_area.has_active_filter
-                    )
-
-                    def _apply_filter(
-                        *,
-                        area: ImageSlicerArea = slicer_area,
-                        op: ToolProvenanceOperation | None = operation,
-                        result: xr.DataArray | None = filtered,
-                        edited: bool = emit_edited,
-                    ) -> None:
-                        if op is None:
-                            area.apply_filter_operation(None, emit_edited=edited)
-                            return
-                        area._apply_filter_result(
-                            typing.cast("xr.DataArray", result),
-                            area._filter_func_from_operation(op),
-                            operation=op,
-                            accept=True,
-                            emit_edited=edited,
-                        )
-
-                    slicer_area.record_history_mutation(None, _apply_filter)
+            plan = {}
+            for target in targets:
+                self._manager.get_imagetool(target)
+                node = self._manager._node_for_target(target)
+                view = (
+                    None
+                    if operation is None
+                    else DisplayFilter(operation, node.slicer_area._data.dims)
+                )
+                plan[node.uid] = view
+            error_text = "An error occurred while applying batch filter."
+            self._manager._operations.submit_filters(plan)
         except Exception as exc:
             self._show_batch_error(
                 error_text,
-                target=target,
+                target=exc.entry_id
+                if isinstance(exc, BatchCalculationError)
+                else target,
                 error=exc,
             )
             return False
@@ -1057,6 +829,7 @@ class _ActionsController:
             raise _DuplicateMaterializationError(
                 f"Could not materialize {node.display_text!r} for duplication"
             )
+        self._manager._operations.observe_source(node, capture_delayed=True)
         for child_uid in tuple(node._childtool_indices):
             self._materialize_duplicate_subtree(child_uid)
 
@@ -1092,10 +865,7 @@ class _ActionsController:
                         target,
                         uid_map=uid_map,
                     )
-                    self._manager._lineage_controller._rebase_node_dependency_refs(
-                        uid_map.values(),
-                        uid_map,
-                    )
+                    self._manager._operations.duplicate_branch(uid_map)
                 self._finish_duplicated_subtree(duplicated)
             except Exception:
                 try:
@@ -1119,21 +889,32 @@ class _ActionsController:
         new_target: int | str | None = None
         try:
             if node.is_imagetool:
-                persistence = node.persistence_view()
+                graph = self._manager._operations.graph
+                provenance_spec = node.persistence_provenance_spec
                 duplicated_window = self._manager.get_imagetool(target).duplicate(
-                    _in_manager=True
+                    _in_manager=True,
+                    _filter_checkpoint=self._manager._operations.filter_checkpoint(
+                        node.uid
+                    ),
+                    auto_compute=node.uid not in graph,
                 )
                 if isinstance(node, _ImageToolWrapper):
                     new_target = self._manager.add_imagetool(
                         duplicated_window,
                         show=False,
                         source_input_ndim=node.source_input_ndim,
-                        provenance_spec=node.provenance_spec,
-                        source_spec=persistence.source_spec,
-                        source_binding=persistence.source_binding,
-                        source_auto_update=persistence.source_auto_update,
-                        source_state=persistence.source_state,
-                        replay_source_data=node.resolved_replay_source_data(),
+                        provenance_spec=node.provenance_spec
+                        if node.watched
+                        else provenance_spec,
+                        source_spec=node.source_spec,
+                        source_binding=node.source_binding,
+                        source_auto_update=node.source_auto_update,
+                        source_state=node.source_state,
+                        replay_source_data=(
+                            node.resolved_replay_source_data()
+                            if node.watched or provenance_spec is not None
+                            else None
+                        ),
                         snapshot_token=node.snapshot_token,
                         source_snapshot_token=node.source_snapshot_token,
                         note=node.note,
@@ -1148,13 +929,15 @@ class _ActionsController:
                         duplicated_window,
                         parent_target,
                         show=False,
-                        provenance_spec=persistence.provenance_spec,
-                        source_spec=persistence.source_spec,
-                        source_binding=persistence.source_binding,
-                        source_auto_update=persistence.source_auto_update,
-                        source_state=persistence.source_state,
-                        output_id=persistence.output_id,
-                        replay_source_data=persistence.replay_source_data,
+                        provenance_spec=provenance_spec,
+                        source_spec=node.source_spec,
+                        source_binding=node.source_binding,
+                        source_auto_update=node.source_auto_update,
+                        source_state=node.source_state,
+                        output_id=node.legacy_output_id,
+                        replay_source_data=(
+                            None if provenance_spec is None else node.replay_source_data
+                        ),
                         snapshot_token=node.snapshot_token,
                         source_snapshot_token=node.source_snapshot_token,
                         note=node.note,
@@ -1181,9 +964,18 @@ class _ActionsController:
                         if parent_override is not None
                         else self._manager._parent_node(node).uid
                     )
+                    # Duplicate the editor state only. The branch copy below
+                    # rebinds the inputs and results together in the graph.
+                    with (
+                        tool._save_tool_data_reference_context(())
+                        if tool._input_owner is not None
+                        else contextlib.nullcontext()
+                    ):
+                        duplicate = tool.duplicate()
                     new_target = self._register_childtool(
-                        tool.duplicate(),
+                        duplicate,
                         parent_target,
+                        input_nodes=None,
                         show=False,
                         snapshot_token=node.snapshot_token,
                         source_snapshot_token=node.source_snapshot_token,
@@ -1198,7 +990,7 @@ class _ActionsController:
             self._manager._workspace_controller._sync_node_workspace_sources(
                 duplicated_node
             )
-            duplicated_node.restore_current_revision_id(node.current_revision_id)
+            duplicated_node.copy_revision_bindings(node)
             uid_map[node.uid] = duplicated_node.uid
             for child_uid in tuple(node._childtool_indices):
                 self._duplicate_subtree(
@@ -1364,6 +1156,38 @@ class _ActionsController:
             ),
         )
 
+    def _prepare_replacement(
+        self, target: int | str, source: xr.DataArray, *, watched: bool = False
+    ) -> _Replacement:
+        """Use one frame for the displayed values and the input to metadata edits."""
+        operations = self._manager._metadata_editor.preserved_assignments(target)
+        if not operations and not watched:
+            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(source)
+            return _Replacement(source)
+
+        # A live child keeps its parent binding and needs no detached replay input.
+        node = self._manager._node_for_target(target)
+        if watched or not node.has_source_binding:
+            source = source.compute()
+        display = source.astype(image_display_dtype(source.dtype), copy=False)
+        if not operations:
+            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(display)
+            return _Replacement(display)
+
+        if not node.has_source_binding:
+            display = protected_data(display)
+        spec = full_data(*operations)
+        processed = spec.apply(display).rename(display.name)
+        erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(processed)
+        if isinstance(node, _ImageToolWrapper):
+            base = node._watched_input_provenance_spec(source_input_dtype=source.dtype)
+            if base is not None:
+                # The watched variable's script includes the display cast.
+                return _Replacement(
+                    processed, compose_full_provenance(base, spec), source
+                )
+        return _Replacement(processed, spec, display)
+
     def _data_replace(
         self, data_list: list[xr.DataArray], indices: list[int | str]
     ) -> None:
@@ -1375,14 +1199,7 @@ class _ActionsController:
         if prepared_data is None:
             return
 
-        plans: list[
-            tuple[
-                bool,
-                int | str,
-                xr.DataArray,
-                tuple[xr.DataArray, ToolProvenanceSpec | None] | None,
-            ]
-        ] = []
+        plans: list[tuple[int | str, _PreparedInputData, _Replacement | None]] = []
         planned_next_idx = self._manager.next_idx
         for prepared, idx in zip(prepared_data, indices, strict=True):
             darr = prepared.data
@@ -1392,30 +1209,28 @@ class _ActionsController:
             add_new = isinstance(idx, int) and idx == planned_next_idx
             if add_new:
                 erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(darr)
-                plans.append((True, idx, darr, None))
+                plans.append((idx, prepared, None))
                 planned_next_idx += 1
                 continue
-            replacement = self._manager._metadata_editor.prepare_replacement(
-                idx, darr, source_input_dtype=prepared.source_dtype
-            )
-            if replacement is None:
-                erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(darr)
-            plans.append((False, idx, darr, replacement))
+            plans.append((idx, prepared, self._prepare_replacement(idx, darr)))
 
         data_changed = False
-        for add_new, idx, darr, replacement in plans:
-            if add_new:
+        for idx, prepared, replacement in plans:
+            if replacement is None:
                 # If not yet created, add new tool.
                 if idx != self._manager.next_idx:
                     break
-                if self._manager._data_ingress.receive_data([darr], {}) != [True]:
+                if self._manager._data_ingress.receive_data([prepared.data], {}) != [
+                    True
+                ]:
                     break
-            elif replacement is None:
-                self._manager.get_imagetool(idx).slicer_area.replace_source_data(darr)
             else:
-                processed, provenance = replacement
-                self._manager._metadata_editor.commit_replacement(
-                    idx, darr, processed, provenance
+                self._manager._node_for_target(idx).replace_external_data(
+                    replacement.data,
+                    replacement.provenance,
+                    replay_source=replacement.replay_source,
+                    source_ndim=prepared.source_ndim,
+                    source_dtype=prepared.source_dtype,
                 )
             data_changed = True
         if data_changed:
@@ -1496,90 +1311,71 @@ class _ActionsController:
                     "connected": True,
                 },
             )
-        else:
-            # Update data in the existing tool
-            wrapper = self._manager._tool_graph.root_wrappers[idx]
-            current_name = wrapper.name
-            wrapper.set_watched_binding(
-                varname,
-                uid,
-                workspace_link_id=typing.cast(
-                    "str | None",
-                    watched_metadata.get("workspace_link_id")
-                    or wrapper._watched_workspace_link_id,
-                ),
-                source_label=typing.cast(
-                    "str | None",
-                    watched_metadata.get("source_label")
-                    or wrapper._watched_source_label,
-                ),
-                source_uid=typing.cast(
-                    "str | None",
-                    watched_metadata.get("source_uid") or wrapper._watched_source_uid,
-                ),
-                connected=True,
+            return
+
+        wrapper = self._manager._tool_graph.root_wrappers[idx]
+        try:
+            prepared_data = (
+                erlab.interactive.imagetool.viewer_state._prepare_input_data(
+                    darr, self._manager, allow_dialog=False
+                )
             )
-            try:
-                prepared_data = (
-                    erlab.interactive.imagetool.viewer_state._prepare_input_data(
-                        darr,
-                        self._manager,
-                        allow_dialog=False,
-                    )
-                )
-            except ValueError:
-                logger.exception(
-                    "Could not open watched variable update in ImageTool",
-                    extra={"suppress_ui_alert": True},
-                )
-                erlab.interactive.utils.MessageDialog.critical(
-                    self._manager,
-                    "Watched Data Update Failed",
-                    f"Could not open watched variable {varname!r} in ImageTool.",
-                    "The previous data remains visible.",
-                )
-                return
             if prepared_data is None:  # pragma: no cover - no dialog is shown here
                 return
             prepared = prepared_data[0]
-            replacement_name = _normalize_dataarray_name(current_name)
-            replacement_data = prepared.data.rename(replacement_name)
-            try:
-                replacement = self._manager._metadata_editor.prepare_replacement(
-                    idx,
-                    replacement_data,
-                    source_input_dtype=prepared.source_dtype,
+            replacement = self._prepare_replacement(
+                idx,
+                prepared.data.rename(_normalize_dataarray_name(wrapper.name)),
+                watched=True,
+            )
+
+            def commit_watch() -> None:
+                wrapper.set_watched_binding(
+                    varname,
+                    uid,
+                    workspace_link_id=typing.cast(
+                        "str | None",
+                        watched_metadata.get("workspace_link_id")
+                        or wrapper._watched_workspace_link_id,
+                    ),
+                    source_label=typing.cast(
+                        "str | None",
+                        watched_metadata.get("source_label")
+                        or wrapper._watched_source_label,
+                    ),
+                    source_uid=typing.cast(
+                        "str | None",
+                        watched_metadata.get("source_uid")
+                        or wrapper._watched_source_uid,
+                    ),
                 )
-            except Exception as exc:
-                logger.exception(
-                    "Could not preserve metadata assignments on watched variable "
-                    "update",
-                    extra={"suppress_ui_alert": True},
-                )
-                erlab.interactive.utils.MessageDialog.critical(
-                    self._manager,
-                    "Watched Data Update Failed",
-                    f"Could not update watched variable {varname!r} in ImageTool.",
-                    str(exc),
-                )
-                return
-            wrapper.set_source_input_ndim(prepared.source_ndim)
-            wrapper.set_source_input_dtype(prepared.source_dtype)
-            if replacement is None:
-                # A notebook-side update replaces the watched variable itself, so
-                # prior ImageTool operations no longer describe the displayed array.
-                wrapper.replace_with_detached_data(
-                    replacement_data,
-                    None,
-                    replay_source_data=None,
-                )
-            else:
-                # Rebuild provenance from the updated watched source and only the
-                # metadata assignments that still apply to it.
-                processed, provenance = replacement
-                self._manager._metadata_editor.commit_replacement(
-                    idx, replacement_data, processed, provenance
-                )
+                wrapper.set_source_input_ndim(prepared.source_ndim)
+                wrapper.set_source_input_dtype(prepared.source_dtype)
+
+            wrapper.replace_with_detached_data(
+                replacement.data,
+                replacement.provenance,
+                replay_source_data=replacement.replay_source,
+                preserve_filter=True,
+                on_commit=commit_watch,
+                materialize=False,
+            )
+        except Exception as exc:
+            # The notebook variable can no longer reproduce this checkpoint.
+            wrapper._watched_connected = False
+            self._manager.tree_view.refresh(wrapper.uid)
+            logger.exception(
+                "Could not update watched variable %r",
+                varname,
+                extra={"suppress_ui_alert": True},
+            )
+            erlab.interactive.utils.MessageDialog.critical(
+                self._manager,
+                "Watched Data Update Failed",
+                f"Could not update watched variable {varname!r} in ImageTool.",
+                f"{exc}\nThe previous data remains visible. Check the dimensions, "
+                "metadata and display filter, then update the variable again.",
+            )
 
     def _data_unwatch(self, uid: str) -> None:
         idx = self._manager._find_watched_idx(uid)
@@ -1824,23 +1620,20 @@ class _ActionsController:
         show
             Whether to show the tool window after adding it, by default `True`.
         """
-        if tool.manager_collection == "figures":
-            raise ValueError("Figure tools must be registered with add_figuretool()")
-
+        tool._check_manager_attachment(figure=False)
         input_targets = dict(script_inputs)
         if not input_targets:
             raise ValueError("script_inputs must not be empty")
 
         tool_inputs = tool.script_inputs
-        declared_inputs = {item.name: item for item in tool_inputs}
-        if not declared_inputs or set(declared_inputs) != set(input_targets):
+        input_names = tuple(item.name for item in tool_inputs)
+        if set(input_names) != set(input_targets):
             raise ValueError(
                 "script_inputs must match the ToolWindow input declarations"
             )
         primary_input = tool.primary_input
         if primary_input is None:
             raise ValueError("Child ToolWindows must define a primary input")
-        input_names = tuple(item.name for item in tool_inputs)
         input_nodes = {
             name: self._manager._node_for_target(input_targets[name])
             for name in input_names
@@ -1849,31 +1642,34 @@ class _ActionsController:
         parent_node = self._manager._node_for_target(parent_target)
         if all(parent_node is not input_node for input_node in input_nodes.values()):
             raise ValueError("parent must select one of the named input targets")
-        bound_inputs: list[ScriptInput] = []
-        for name in input_names:
-            declaration = declared_inputs[name]
-            bound_input = self._manager._lineage_controller._script_input_for_node(
-                input_nodes[name],
-                name=name,
-                source_spec=declaration.parsed_source_spec(),
-                data_role=declaration.data_role,
+        if not tool._uses_graph():
+            bound_inputs = tuple(
+                self._manager._lineage_controller._script_input_for_node(
+                    input_nodes[item.name],
+                    name=item.name,
+                    source_spec=item.parsed_source_spec(),
+                    data_role=item.data_role,
+                    detached_input_uid=(
+                        None if item.follow_source else input_nodes[item.name].uid
+                    ),
+                )
+                for item in tool_inputs
             )
-            bound_inputs.append(bound_input)
-        source_state = _combine_source_states(
-            (
-                tool.source_state,
-                *(node.source_state for node in input_nodes.values()),
+            tool.set_script_inputs(
+                bound_inputs,
+                primary_input=primary_input,
+                auto_update=tool.source_auto_update,
+                state=_combine_source_states(
+                    (
+                        tool.source_state,
+                        *(node.source_state for node in input_nodes.values()),
+                    )
+                ),
             )
-        )
-        tool.set_script_inputs(
-            tuple(bound_inputs),
-            primary_input=primary_input,
-            auto_update=tool.source_auto_update,
-            state=source_state,
-        )
         return self._register_childtool(
             tool,
             parent_target,
+            input_nodes=input_nodes,
             show=show,
             uid=uid,
             snapshot_token=snapshot_token,
@@ -1887,6 +1683,7 @@ class _ActionsController:
         tool: erlab.interactive.utils.ToolWindow,
         parent: int | str,
         *,
+        input_nodes: Mapping[str, _ManagedWindowNode] | None,
         show: bool,
         uid: str | None = None,
         snapshot_token: str | None = None,
@@ -1894,25 +1691,47 @@ class _ActionsController:
         created_time: datetime.datetime | str | bytes | None = None,
         note: str | bytes | None = None,
     ) -> str:
-        """Register a ToolWindow whose canonical inputs are already bound."""
-        if not tool.script_inputs or tool.primary_input is None:
+        """Register a new tool or restore one from a workspace or a copy."""
+        # Only a newly added tool receives live targets here. Loading and
+        # copying bind the recorded operands after remapping all window IDs.
+        if input_nodes is None:
+            tool._check_manager_attachment(figure=False)
+        if not tool._uses_graph() and (
+            not tool.script_inputs or tool.primary_input is None
+        ):
             raise ValueError("Child ToolWindows must define script inputs")
         parent_node = self._manager._node_for_target(parent)
-        node = _ManagedWindowNode(
-            self._manager,
-            self._manager._next_node_uid(uid),
-            parent_node.uid,
-            tool,
-            snapshot_token=snapshot_token,
-            source_snapshot_token=source_snapshot_token,
-            created_time=created_time,
-            note=note,
-        )
-        if not tool._tool_display_name:
-            tool._tool_display_name = parent_node.name
-        self._manager._register_child_node(node)
-        self._manager.tree_view.childtool_added(node.uid, parent)
-        self._manager._mark_node_added(node.uid)
+        node_uid = self._manager._next_node_uid(uid)
+        with contextlib.ExitStack() as rollback:
+            # Reject a conflicting selection before installing shortcuts or
+            # giving the editor access to the workspace's approval decisions.
+            operands = None
+            if input_nodes is not None and tool._uses_graph():
+                operands = self._manager._operations.prepare_tool_inputs(
+                    node_uid, tool, input_nodes, rollback
+                )
+            node = _ManagedWindowNode(
+                self._manager,
+                node_uid,
+                parent_node.uid,
+                tool,
+                defer_tool_binding=operands is not None,
+                snapshot_token=snapshot_token,
+                source_snapshot_token=source_snapshot_token,
+                created_time=created_time,
+                note=note,
+            )
+            if not tool._tool_display_name:
+                tool._tool_display_name = parent_node.name
+            if operands is None:
+                self._manager._register_child_node(node)
+            else:
+                rollback.callback(node.deleteLater)
+                self._manager._operations.attach_tool(node, operands)
+            rollback.pop_all()
+        if operands is None:
+            self._manager.tree_view.childtool_added(node.uid, parent)
+            self._manager._mark_node_added(node.uid)
         if self._manager._is_figure_node(node):
             self._manager._figure_collection.sync(select_uid=node.uid if show else None)
         if show:
@@ -1938,6 +1757,7 @@ class _ActionsController:
         source_snapshot_token: str | None = None,
         created_time: datetime.datetime | str | bytes | None = None,
         note: str | bytes | None = None,
+        _defer_view: bool = False,
     ) -> str:
         imported = (
             provenance_spec is None
@@ -1965,10 +1785,8 @@ class _ActionsController:
             elif source_spec is not None:
                 source_binding = None
             if provenance_spec is None and source_spec is not None:
-                provenance_spec = compose_display_provenance(
-                    parent_node.displayed_provenance_spec,
-                    source_spec,
-                    parent_data=parent_node.current_source_data(),
+                provenance_spec = parent_node.derive_provenance(
+                    source_spec, parent_node.current_source_data()
                 )
             if provenance_spec is not None:
                 tool.set_provenance_spec(provenance_spec)
@@ -1990,13 +1808,10 @@ class _ActionsController:
                 note=note,
             )
             self._manager._register_child_node(node)
-            if output_id is not None and parent_node.tool_window is not None:
-                parent_node.tool_window._register_output_imagetool_target(
-                    output_id, node.uid
-                )
-            self._manager.tree_view.childtool_added(node.uid, parent)
+            if _defer_view:
+                return node.uid
+            self._manager._insert_imagetool_row(node.uid)
             self._manager._mark_node_added(node.uid)
-            self._manager._update_actions()
             if show:
                 node.show()
             if activate and node.window is not None:

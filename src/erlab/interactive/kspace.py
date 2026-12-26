@@ -19,9 +19,11 @@ __all__ = ["ktool"]
 
 import dataclasses
 import enum
+import functools
 import hashlib
 import importlib.resources
 import typing
+from concurrent.futures import CancelledError
 
 import numpy as np
 import numpy.typing as npt
@@ -30,13 +32,15 @@ import pyqtgraph as pg
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance import _kspace_conversion, _kspace_memory
+from erlab._provenance._checkpoint import protected_data
 from erlab.constants import AxesConfiguration
 from erlab.interactive._momentum_overlays._editor import MomentumOverlayEditor
 from erlab.interactive._momentum_overlays._state import (
     MomentumOverlayState,
     PocketState,
 )
-from erlab.interactive.imagetool import _kspace_conversion
+from erlab.interactive.imagetool import _kspace_ui
 from erlab.interactive.imagetool._dialog_widgets import (
     KspaceInputCoordinatesControl,
     prompt_kspace_input_coordinates,
@@ -49,8 +53,9 @@ if typing.TYPE_CHECKING:
     import varname
     import xarray as xr
 
+    from erlab._provenance._model import ToolProvenanceOperation
+    from erlab._provenance._operations import KspaceConvertOperation
     from erlab.interactive._options.schema import AppOptions
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceOperation
 else:
     import lazy_loader as _lazy
 
@@ -111,7 +116,7 @@ class KspaceToolGUI(erlab.interactive.utils.ToolWindow):
         self.open_btn.setObjectName("ktoolOpenInImageToolButton")
         self.label_5.setObjectName("ktoolEnergyCenterLabel")
         self.label_6.setObjectName("ktoolEnergyBinsLabel")
-        self.jacobian_check.setToolTip(_kspace_conversion.JACOBIAN_CORRECTION_TOOLTIP)
+        self.jacobian_check.setToolTip(_kspace_ui.JACOBIAN_CORRECTION_TOOLTIP)
 
         self._parameters_scroll = _KspaceTabScrollArea()
         self._visualization_scroll = _KspaceTabScrollArea()
@@ -353,7 +358,7 @@ class KspaceToolGUI(erlab.interactive.utils.ToolWindow):
         self._write_state_if_ready()
 
     def _write_state_if_ready(self, *_args: typing.Any) -> None:
-        if hasattr(self, "data"):
+        if hasattr(self, "_data"):
             self._write_state()
 
     def _record_state_change(self) -> None:
@@ -392,20 +397,14 @@ class KspaceTool(KspaceToolGUI):
 
     IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
         Output.CONVERTED: erlab.interactive.utils.ToolImageOutputDefinition(
-            data_method="_converted_output_data",
-            provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                start_label="Start from current ktool input data",
-                operations_method="_copy_operations",
-                active_name_method="_copy_assign_target",
-                seed_code_method="_copy_seed_code",
-            ),
+            data_method="_converted_output",
+            provenance=COPY_PROVENANCE,
         )
     }
     _sigTriggerUpdate = QtCore.Signal()
     _UPDATE_LIMIT_HZ = 10.0
     _OUTPUT_MEMORY_ESTIMATE_DELAY_MS = 250
-    _MANAGER_NOTIFY_DELAY_MS = 250
-    data: xr.DataArray
+    _data: xr.DataArray
     _source_input_data: xr.DataArray
     _input_coordinates_widget: KspaceInputCoordinatesControl
     _source_configuration: int
@@ -421,16 +420,16 @@ class KspaceTool(KspaceToolGUI):
     _bz_cache_key: typing.Any
     _bz_cache_value: typing.Any
     _preview_memory_estimate_key_value: tuple[typing.Any, ...] | None
-    _preview_memory_estimate: _kspace_conversion.KspaceConversionEstimate | None
+    _preview_memory_estimate: _kspace_memory.KspaceConversionEstimate | None
     _output_memory_estimate_key_value: tuple[typing.Any, ...] | None
-    _output_memory_estimate: _kspace_conversion.KspaceConversionEstimate | None
+    _output_memory_estimate: _kspace_memory.KspaceConversionEstimate | None
     _pending_output_memory_preview_unavailable: bool
 
     @property
     def preview_imageitem(self) -> pg.ImageItem:
         return self.images[1]
 
-    class StateModel(pydantic.BaseModel):
+    class StateModel(erlab.interactive.utils._OutputEditState):
         data_name: str
         center: float
         width: int
@@ -449,6 +448,9 @@ class KspaceTool(KspaceToolGUI):
             ),
         )
         source_inner_potential: float | None = None
+        source_angle_scales: dict[str, float | None] = pydantic.Field(
+            default_factory=dict
+        )
         angle_scales: dict[str, float] = pydantic.Field(default_factory=dict)
         bounds_enabled: bool
         bounds: dict[str, float]
@@ -496,7 +498,7 @@ class KspaceTool(KspaceToolGUI):
 
         offsets = self.offset_dict.copy()
         offsets["φ"] = self._work_function
-        if self.data.kspace._has_hv:
+        if self._data.kspace._has_hv:
             offsets["V₀"] = self._inner_potential
 
         info += format_html_table(
@@ -538,15 +540,15 @@ class KspaceTool(KspaceToolGUI):
 
     @staticmethod
     def _configuration_text(configuration: AxesConfiguration | int) -> str:
-        return _kspace_conversion.configuration_text(configuration)
+        return _kspace_ui.configuration_text(configuration)
 
     @property
     def current_configuration(self) -> AxesConfiguration:
         if not hasattr(self, "configuration_combo"):
-            return self.data.kspace.configuration
+            return self._data.kspace.configuration
         value = self.configuration_combo.currentData()
         if value is None:
-            return self.data.kspace.configuration
+            return self._data.kspace.configuration
         return AxesConfiguration(int(value))
 
     def _populate_configuration_combo(self) -> None:
@@ -556,7 +558,7 @@ class KspaceTool(KspaceToolGUI):
                 self._configuration_text(configuration),
                 int(configuration),
             )
-        self._set_configuration_combo(self.data.kspace.configuration)
+        self._set_configuration_combo(self._data.kspace.configuration)
         self.configuration_combo.currentIndexChanged.connect(
             self._handle_configuration_changed
         )
@@ -569,40 +571,33 @@ class KspaceTool(KspaceToolGUI):
             self.configuration_combo.setCurrentIndex(index)
 
     def _sync_aspect_lock(self) -> None:
-        lock_aspect = self.data.kspace._has_beta and not self.data.kspace._has_hv
+        lock_aspect = self._data.kspace._has_beta and not self._data.kspace._has_hv
         for plot_item in self.plotitems:
             plot_item.vb.setAspectLocked(lock=lock_aspect, ratio=1)
 
     @QtCore.Slot(int)
     def _handle_configuration_changed(self, _index: int = -1) -> None:
         configuration = self.current_configuration
-        if int(configuration) == int(self.data.kspace.configuration):
+        if int(configuration) == int(self._data.kspace.configuration):
             return
-        previous_data = self.data
+        previous = self._copy_operations()
+        previous_data = self._data
         previous_values = self._input_coordinates_widget.values
         previous_edited_names = self._input_coordinates_widget.edited_names
-        self.data = self.data.kspace.as_configuration(configuration)
-        input_coordinates = _kspace_conversion.kspace_input_coordinate_values(self.data)
-        source_coordinates = _kspace_conversion.kspace_input_coordinate_values(
-            self._source_data_for_current_configuration()
+        change = _kspace_ui.remap_input_coordinates(
+            self.configuration_combo,
+            previous_data,
+            self._source_data_for_current_configuration(),
+            previous_edited_names,
         )
-        edited_names = {
-            name
-            for name, value in input_coordinates.items()
-            if name in previous_edited_names
-            or (
-                value is not None
-                and (
-                    (source_value := source_coordinates[name]) is None
-                    or not np.isclose(value, source_value)
-                )
-            )
-        }
+        if change is None:
+            return
+        self._data, input_coordinates, edited_names = change
         if not self._rebuild_input_coordinates(
             values=input_coordinates,
             edited_names=edited_names,
         ):
-            self.data = previous_data
+            self._data = previous_data
             self._set_configuration_combo(previous_data.kspace.configuration)
             self._input_coordinates_widget.set_data(
                 self._source_data_for_current_configuration(),
@@ -616,9 +611,8 @@ class KspaceTool(KspaceToolGUI):
         with self._history_suppressed():
             self._rebuild_kspace_controls()
             self._sync_aspect_lock()
+        self._commit_conversion(previous=previous)
         self.update()
-        self._write_state()
-        self._notify_data_changed()
 
     @property
     def tool_status(self) -> StateModel:
@@ -631,7 +625,7 @@ class KspaceTool(KspaceToolGUI):
                 **{
                     k: round(spin.value(), spin.decimals())
                     for k, spin in self._offset_spins.items()
-                    if k not in self.data.kspace._valid_offset_keys
+                    if k not in self._data.kspace._valid_offset_keys
                 },
             },
             input_coordinates=self.input_coordinates,
@@ -651,6 +645,10 @@ class KspaceTool(KspaceToolGUI):
                 self._source_input_data.attrs.get("sample_workfunction"),
             ),
             source_inner_potential=self._source_input_data.attrs.get("inner_potential"),
+            source_angle_scales={
+                key: self._source_input_data.attrs.get(key)
+                for key in ("alpha_scale", "beta_scale")
+            },
             angle_scales={
                 k: round(spin.value(), spin.decimals())
                 for k, spin in self._angle_scale_spins.items()
@@ -683,12 +681,12 @@ class KspaceTool(KspaceToolGUI):
         self._argnames["data"] = status.data_name
         self._restore_source_input_state(status)
         configuration = int(
-            self.data.kspace.configuration
+            self._data.kspace.configuration
             if status.configuration is None
             else status.configuration
         )
-        if int(self.data.kspace.configuration) != configuration:
-            self.data = self.data.kspace.as_configuration(configuration)
+        if int(self._data.kspace.configuration) != configuration:
+            self._data = self._data.kspace.as_configuration(configuration)
             self._set_configuration_combo(configuration)
             self._rebuild_input_coordinates(
                 values=status.input_coordinates,
@@ -824,13 +822,16 @@ class KspaceTool(KspaceToolGUI):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self.data
+        # A standalone viewer previews the live angle scan before conversion.
+        return self._data if self._input_owner is None else self._data_view(self._data)
+
+    data = tool_data
 
     def _restore_source_input_state(self, status: StateModel) -> None:
         if status.source_configuration is None:
             return
 
-        source_data = self.data.copy(deep=False)
+        source_data = self._data.copy(deep=False)
         if int(source_data.kspace.configuration) != status.source_configuration:
             source_data = source_data.kspace.as_configuration(
                 status.source_configuration
@@ -859,6 +860,12 @@ class KspaceTool(KspaceToolGUI):
                 )
         if status.source_inner_potential is not None:
             source_data.attrs["inner_potential"] = status.source_inner_potential
+
+        for key, value in status.source_angle_scales.items():
+            if value is None:
+                source_data.attrs.pop(key, None)
+            else:
+                source_data.attrs[key] = value
 
         if status.source_configuration_missing:
             source_data.attrs.pop("configuration", None)
@@ -968,6 +975,8 @@ class KspaceTool(KspaceToolGUI):
             data_name, "data", func=KspaceTool.__init__, fallback="data"
         )
 
+        # Own the values once. Only the preview's metadata follows the controls.
+        data = data.copy(deep=True)
         source_configuration = _kspace_conversion.kspace_configuration(data)
         self._source_configuration_missing = source_configuration is None
         if source_configuration is None:
@@ -984,7 +993,7 @@ class KspaceTool(KspaceToolGUI):
         else:
             configured_data = data
         self._source_configuration = int(source_configuration)
-        self._source_input_data = data.copy(deep=False)
+        self._source_input_data = data
         if _input_coordinates is None:
             input_coordinates = _kspace_conversion.kspace_input_coordinate_values(
                 configured_data
@@ -998,10 +1007,10 @@ class KspaceTool(KspaceToolGUI):
                 "dict[str, float]",
                 input_coordinates,
             )
-        self.data = _kspace_conversion.assign_kspace_input_coordinates(
+        self._data = _kspace_conversion.assign_kspace_input_coordinates(
             configured_data,
             _input_coordinates,
-        ).copy(deep=True)
+        )
         self._input_coordinates_widget = KspaceInputCoordinatesControl(
             configured_data,
             object_name_prefix="ktoolInput",
@@ -1023,12 +1032,6 @@ class KspaceTool(KspaceToolGUI):
             rateLimit=self._UPDATE_LIMIT_HZ,
             slot=self._flush_debounced_update,
         )
-        self._manager_notify_timer = QtCore.QTimer(self)
-        self._manager_notify_timer.setSingleShot(True)
-        self._manager_notify_timer.setInterval(self._MANAGER_NOTIFY_DELAY_MS)
-        self._manager_notify_timer.timeout.connect(
-            self._flush_debounced_manager_notification
-        )
         self._output_memory_estimate_timer = QtCore.QTimer(self)
         self._output_memory_estimate_timer.setSingleShot(True)
         self._output_memory_estimate_timer.setInterval(
@@ -1040,16 +1043,16 @@ class KspaceTool(KspaceToolGUI):
         self._energy_controls_connected: bool = False
 
         if (
-            self.data.kspace._has_eV
-            and self.data.eV.size > 1
+            self._data.kspace._has_eV
+            and self._data.eV.size > 1
             and not self._shows_full_energy_cut()
         ):
             self._update_energy_controls()
-            self.width_spin.setRange(1, len(self.data.eV))
+            self.width_spin.setRange(1, len(self._data.eV))
             self._ensure_energy_control_connections()
         else:
-            if "eV" in self.data.coords and self.data["eV"].size == 1:
-                fixed_energy = float(self.data.eV)
+            if "eV" in self._data.coords and self._data["eV"].size == 1:
+                fixed_energy = float(self._data.eV)
                 # Although spinbox will be disabled, setting range and value for
                 # displaying the fixed energy value.
                 self.center_spin.setRange(fixed_energy - 0.1, fixed_energy + 0.1)
@@ -1057,9 +1060,15 @@ class KspaceTool(KspaceToolGUI):
 
             self.energy_group.setDisabled(True)
 
-        self.bounds_supergroup.toggled.connect(self.queue_update)
-        self.resolution_supergroup.toggled.connect(self.queue_update)
-        self.jacobian_check.toggled.connect(self.queue_update)
+        self.bounds_supergroup.toggled.connect(
+            functools.partial(self._conversion_changed, "bounds")
+        )
+        self.resolution_supergroup.toggled.connect(
+            functools.partial(self._conversion_changed, "resolution")
+        )
+        self.jacobian_check.toggled.connect(
+            functools.partial(self._conversion_changed, "jacobian")
+        )
         self.preview_symmetry_group.toggled.connect(self.queue_update)
         self.preview_symmetry_fold_spin.valueChanged.connect(self.queue_update)
 
@@ -1100,9 +1109,11 @@ class KspaceTool(KspaceToolGUI):
                 source_data,
                 self._source_configuration,
             )
-        if int(source_data.kspace.configuration) == int(self.data.kspace.configuration):
+        if int(source_data.kspace.configuration) == int(
+            self._data.kspace.configuration
+        ):
             return source_data
-        return source_data.kspace.as_configuration(self.data.kspace.configuration)
+        return source_data.kspace.as_configuration(self._data.kspace.configuration)
 
     def _rebuild_input_coordinates(
         self,
@@ -1119,23 +1130,29 @@ class KspaceTool(KspaceToolGUI):
             with QtCore.QSignalBlocker(self._input_coordinates_widget):
                 if not self._input_coordinates_widget.edit_coordinates():
                     return False
-        self.data = _kspace_conversion.assign_kspace_input_coordinates(
-            self.data,
+        self._data = _kspace_conversion.assign_kspace_input_coordinates(
+            self._data,
             self.input_coordinates,
         )
         return True
 
     @QtCore.Slot()
     def _input_coordinates_changed(self) -> None:
-        self.data = _kspace_conversion.assign_kspace_input_coordinates(
-            self.data,
+        old = _kspace_conversion.kspace_input_coordinate_values(self._data)
+        changed = {
+            f"coord:{key}"
+            for key, value in self.input_coordinates.items()
+            if old.get(key) != value
+        }
+        self._data = _kspace_conversion.assign_kspace_input_coordinates(
+            self._data,
             self.input_coordinates,
         )
         self._invalidate_preview_memory_estimate()
         if hasattr(self, "_normal_emission_spins"):
-            self._update_offsets_from_normal_emission()
+            self._sync_normal_emission_offsets()
+        self._commit_conversion(*changed)
         self.queue_update()
-        self._write_state()
 
     @staticmethod
     def _clear_layout(layout: QtWidgets.QLayout) -> None:
@@ -1161,14 +1178,14 @@ class KspaceTool(KspaceToolGUI):
         self._offset_spins = {}
         self._normal_emission_offset_values = {}
         self._normal_emission_offset_labels = {}
-        for k in self.data.kspace._valid_offset_keys:
-            value = self.data.kspace.offsets[k]
+        for k in self._data.kspace._valid_offset_keys:
+            value = self._data.kspace.offsets[k]
             if (
                 k != "delta"
-                and k in self.data.coords
-                and f"{k}_offset" not in self.data.attrs
+                and k in self._data.coords
+                and f"{k}_offset" not in self._data.attrs
             ):
-                value = float(self.data[k].mean())
+                value = float(self._data[k].mean())
 
             if k == "delta":
                 spin = QtWidgets.QDoubleSpinBox()
@@ -1177,7 +1194,9 @@ class KspaceTool(KspaceToolGUI):
                 spin.setSingleStep(0.05)
                 spin.setDecimals(3)
                 spin.setValue(value)
-                spin.valueChanged.connect(self.queue_update)
+                spin.valueChanged.connect(
+                    functools.partial(self._conversion_changed, "delta")
+                )
                 spin.setSuffix(self._OFFSET_UNITS[k])
                 self._offset_spins[k] = spin
                 self.offsets_group.layout().addRow(self._OFFSET_LABELS[k], spin)
@@ -1199,7 +1218,7 @@ class KspaceTool(KspaceToolGUI):
                 self.offsets_group.layout().addRow(self._OFFSET_LABELS[k], value_label)
                 self._set_normal_emission_offsets({k: value})
 
-        if self.data.kspace._has_hv:
+        if self._data.kspace._has_hv:
             self._offset_spins["V0"] = QtWidgets.QDoubleSpinBox()
             self._offset_spins["V0"].setRange(0, 100)
             self._offset_spins["V0"].setSingleStep(1)
@@ -1207,9 +1226,11 @@ class KspaceTool(KspaceToolGUI):
             self._offset_spins["V0"].setSuffix(self._OFFSET_UNITS["V0"])
             self._offset_spins["V0"].setToolTip("Inner potential of the sample.")
             self._offset_spins["V0"].setValue(
-                _kspace_conversion.kspace_inner_potential(self.data)
+                _kspace_conversion.kspace_inner_potential(self._data)
             )
-            self._offset_spins["V0"].valueChanged.connect(self.queue_update)
+            self._offset_spins["V0"].valueChanged.connect(
+                functools.partial(self._conversion_changed, "kspace_inner_potential")
+            )
             self.offsets_group.layout().addRow(
                 self._OFFSET_LABELS["V0"], self._offset_spins["V0"]
             )
@@ -1224,17 +1245,19 @@ class KspaceTool(KspaceToolGUI):
         self._offset_spins["wf"].setSuffix(self._OFFSET_UNITS["wf"])
         self._offset_spins["wf"].setToolTip("Analyzer work function in eV.")
         self._offset_spins["wf"].setValue(
-            _kspace_conversion.kspace_work_function(self.data)
+            _kspace_conversion.kspace_work_function(self._data)
         )
         self._offset_spins["wf"].valueChanged.connect(self._update_energy_controls)
-        self._offset_spins["wf"].valueChanged.connect(self.queue_update)
+        self._offset_spins["wf"].valueChanged.connect(
+            functools.partial(self._conversion_changed, "kspace_work_function")
+        )
         self.offsets_group.layout().addRow(
             self._OFFSET_LABELS["wf"], self._offset_spins["wf"]
         )
 
         self._angle_scale_spins = {}
         for axis in ("alpha", "beta"):
-            if axis not in self.data.coords:  # pragma: no cover
+            if axis not in self._data.coords:  # pragma: no cover
                 # Kept defensive for externally supplied tool data; supported ktool
                 # inputs currently require both angle coordinates during conversion.
                 continue
@@ -1243,8 +1266,10 @@ class KspaceTool(KspaceToolGUI):
             spin.setRange(0.01, 10.0)
             spin.setSingleStep(0.01)
             spin.setDecimals(3)
-            spin.setValue(self.data.kspace.angle_scales[axis])
-            spin.valueChanged.connect(self._handle_angle_scale_changed)
+            spin.setValue(self._data.kspace.angle_scales[axis])
+            spin.valueChanged.connect(
+                functools.partial(self._handle_angle_scale_changed, axis)
+            )
             self._angle_scale_spins[axis] = spin
             axis_label = self._NORMAL_EMISSION_LABELS.get(axis, axis)
             self.offsets_group.layout().addRow(f"{axis_label} scale", spin)
@@ -1274,25 +1299,27 @@ class KspaceTool(KspaceToolGUI):
             spin.setSuffix("°")
             spin.setKeyboardTracking(False)
             spin.setToolTip("Angle corresponding to sample normal emission.")
-            spin.valueChanged.connect(self._update_offsets_from_normal_emission)
+            spin.valueChanged.connect(
+                functools.partial(self._update_offsets_from_normal_emission, axis)
+            )
             self._normal_emission_spins[axis] = spin
             self.normal_emission_group.layout().addRow(label, spin)
 
         self._sync_normal_emission_spins()
         if initial_normal_emission is not None:
-            self.data.kspace.set_normal(
+            self._data.kspace.set_normal(
                 initial_normal_emission[0],
                 initial_normal_emission[1],
                 delta=initial_delta,
             )
             with QtCore.QSignalBlocker(self._offset_spins["delta"]):
-                self._offset_spins["delta"].setValue(self.data.kspace.offsets["delta"])
-            self._set_normal_emission_offsets(self.data.kspace.offsets)
+                self._offset_spins["delta"].setValue(self._data.kspace.offsets["delta"])
+            self._set_normal_emission_offsets(self._data.kspace.offsets)
             self._sync_normal_emission_spins()
 
         self._bound_spins = {}
         self._resolution_spins = {}
-        for k in self.data.kspace.momentum_axes:
+        for k in self._data.kspace.momentum_axes:
             for j in range(2):
                 name = f"{k}{j}"
                 self._bound_spins[name] = QtWidgets.QDoubleSpinBox()
@@ -1302,7 +1329,11 @@ class KspaceTool(KspaceToolGUI):
                     self._bound_spins[name].setRange(-10, 10)
                 self._bound_spins[name].setSingleStep(0.01)
                 self._bound_spins[name].setDecimals(4)
-                self._bound_spins[name].valueChanged.connect(self.queue_update)
+                self._bound_spins[name].valueChanged.connect(
+                    functools.partial(
+                        self._conversion_changed, "bounds", axis=k, limit=j
+                    )
+                )
                 self._bound_spins[name].setSuffix(" Å⁻¹")
                 self.bounds_group.layout().addRow(name, self._bound_spins[name])
 
@@ -1310,7 +1341,9 @@ class KspaceTool(KspaceToolGUI):
             self._resolution_spins[k].setRange(0.0001, 10)
             self._resolution_spins[k].setSingleStep(0.001)
             self._resolution_spins[k].setDecimals(5)
-            self._resolution_spins[k].valueChanged.connect(self.queue_update)
+            self._resolution_spins[k].valueChanged.connect(
+                functools.partial(self._conversion_changed, "resolution", axis=k)
+            )
             self._resolution_spins[k].setSuffix(" Å⁻¹")
             self.resolution_group.layout().addRow(k, self._resolution_spins[k])
 
@@ -1331,12 +1364,47 @@ class KspaceTool(KspaceToolGUI):
         )
         self.resolution_group.layout().addRow(self._memory_estimate_label)
         if not self._should_defer_restore_work:
-            self.calculate_bounds()
-            self.calculate_resolution()
+            self.calculate_bounds(commit=False)
+            self.calculate_resolution(commit=False)
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+    def _initial_calculation(self):
+        from erlab._provenance._model import _SourceViewOperation
+
+        return (_SourceViewOperation(source_kind="full_data"),)
+
+    def _prepare_graph_view(self, calculation):
+        replacement = self._prepare_scan(calculation.inputs["data"])
+        if replacement is None:
+            raise CancelledError("Momentum conversion was cancelled")
+        data, source, status = replacement
+        return functools.partial(
+            self._install_scan, protected_data(data), source, status
+        )
+
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self._source_input_data = inputs["data"]
+        # Keep edited calibration values and detach the caller's coordinate metadata.
+        self._data = protected_data(
+            self._data.copy(deep=False, data=self._source_input_data.data)
+        )
+
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+        if not self._replace_scan(inputs["data"]):
+            return False
+        self._notify_data_changed()
+        return True
+
+    def _replace_scan(self, data: xr.DataArray) -> bool:
+        replacement = self._prepare_scan(data)
+        if replacement is None:
+            return False
+        self._install_scan(*replacement)
+        return True
+
+    def _prepare_scan(
+        self, parsed_new_data: xr.DataArray
+    ) -> tuple[xr.DataArray, xr.DataArray, StateModel] | None:
         status = self.tool_status
-        parsed_new_data = inputs["data"]
         if not parsed_new_data.kspace._interactive_compatible:
             raise ValueError(
                 "Updated data is not compatible with the interactive tool."
@@ -1351,7 +1419,7 @@ class KspaceTool(KspaceToolGUI):
                 parent=self,
             )
             if source_result is None:
-                return False
+                return None
             source_configuration, source_values, source_edited_names = source_result
             control_data = _kspace_conversion.assign_kspace_input_coordinates(
                 _kspace_conversion.assign_kspace_configuration(
@@ -1377,7 +1445,7 @@ class KspaceTool(KspaceToolGUI):
             parent=self,
         )
         if resolved_input_coordinates is None:
-            return False
+            return None
         _, input_coordinates, edited_names = resolved_input_coordinates
         edited_names = frozenset((*source_edited_names, *edited_names)) & set(
             input_coordinates
@@ -1399,6 +1467,10 @@ class KspaceTool(KspaceToolGUI):
                     parsed_new_data.attrs.get("sample_workfunction"),
                 ),
                 "source_inner_potential": parsed_new_data.attrs.get("inner_potential"),
+                "source_angle_scales": {
+                    key: parsed_new_data.attrs.get(key)
+                    for key in ("alpha_scale", "beta_scale")
+                },
             },
         )
         new_data = self._validate_data_input(
@@ -1408,42 +1480,45 @@ class KspaceTool(KspaceToolGUI):
             )
         )
 
-        self._source_input_data = parsed_new_data.copy(deep=False)
-        self.data = new_data.copy(deep=True)
-        self._source_configuration = int(source_configuration)
-        self._source_configuration_missing = source_configuration_missing
+        return new_data.copy(deep=self._input_owner is None), parsed_new_data, status
+
+    def _install_scan(
+        self, data: xr.DataArray, source: xr.DataArray, status: StateModel
+    ) -> None:
+        self._data = data
+        self._source_input_data = source.copy(deep=False, data=self._data.data)
+        self._source_configuration = typing.cast("int", status.source_configuration)
+        self._source_configuration_missing = status.source_configuration_missing
         self._bz_cache_key = None
         self._bz_cache_value = None
         self._invalidate_preview_memory_estimate()
-        self._set_configuration_combo(self.data.kspace.configuration)
+        self._set_configuration_combo(self._data.kspace.configuration)
         self._rebuild_input_coordinates(
-            values=input_coordinates,
-            edited_names=edited_names,
+            values=status.input_coordinates,
+            edited_names=frozenset(status.input_coordinate_edited_names),
         )
         with self._history_suppressed():
             self._rebuild_kspace_controls()
 
         if (
-            self.data.kspace._has_eV
-            and self.data.eV.size > 1
+            self._data.kspace._has_eV
+            and self._data.eV.size > 1
             and not self._shows_full_energy_cut()
         ):
             self.energy_group.setDisabled(False)
             self._update_energy_controls()
-            self.width_spin.setRange(1, len(self.data.eV))
+            self.width_spin.setRange(1, len(self._data.eV))
             self._ensure_energy_control_connections()
         else:
-            if "eV" in self.data.coords and self.data["eV"].size == 1:
-                fixed_energy = float(self.data.eV)
+            if "eV" in self._data.coords and self._data["eV"].size == 1:
+                fixed_energy = float(self._data.eV)
                 self.center_spin.setRange(fixed_energy - 0.1, fixed_energy + 0.1)
                 self.center_spin.setValue(fixed_energy)
             self.energy_group.setDisabled(True)
 
         with self._history_suppressed():
             self.tool_status = status
-        self._notify_data_changed()
         self._reset_history_stack()
-        return True
 
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]
@@ -1452,9 +1527,9 @@ class KspaceTool(KspaceToolGUI):
 
     def _validate_data_input(self, new_data: xr.DataArray) -> xr.DataArray:
         data = erlab.interactive.utils.parse_data(new_data)
-        current_offset_keys = tuple(self.data.kspace._valid_offset_keys)
-        current_momentum_axes = tuple(self.data.kspace.momentum_axes)
-        current_has_hv = self.data.kspace._has_hv
+        current_offset_keys = tuple(self._data.kspace._valid_offset_keys)
+        current_momentum_axes = tuple(self._data.kspace.momentum_axes)
+        current_has_hv = self._data.kspace._has_hv
 
         if not data.kspace._interactive_compatible:
             raise ValueError(
@@ -1479,22 +1554,22 @@ class KspaceTool(KspaceToolGUI):
         if hasattr(self, "_offset_spins") and "wf" in self._offset_spins:
             work_function = self._work_function
         else:
-            work_function = _kspace_conversion.kspace_work_function(self.data)
+            work_function = _kspace_conversion.kspace_work_function(self._data)
 
-        if self.data.kspace._is_energy_kinetic:
-            if self.data.kspace._has_hv:
+        if self._data.kspace._is_energy_kinetic:
+            if self._data.kspace._has_hv:
                 raise ValueError(
                     "Energy axis of photon energy dependent data must be in "
                     "binding energy."
                 )
             return np.asarray(
-                self.data.eV.values - float(self.data.hv.values) + work_function
+                self._data.eV.values - float(self._data.hv.values) + work_function
             )
-        return np.asarray(self.data.eV.values)
+        return np.asarray(self._data.eV.values)
 
     @QtCore.Slot()
     def _update_energy_controls(self) -> None:
-        if not self.data.kspace._has_eV or self.data.eV.size <= 1:
+        if not self._data.kspace._has_eV or self._data.eV.size <= 1:
             return
 
         energy_axis = self._binding_energy()
@@ -1509,8 +1584,8 @@ class KspaceTool(KspaceToolGUI):
         self.center_spin.blockSignals(False)
 
     @QtCore.Slot()
-    def calculate_bounds(self) -> None:
-        data = self._assign_params(self.data.copy(deep=False))
+    def calculate_bounds(self, *, commit: bool = True) -> None:
+        data = self._assign_params(self._data.copy(deep=False))
         self._validate_kinetic_energy(
             data, context="estimating momentum bounds in ktool"
         )
@@ -1521,11 +1596,14 @@ class KspaceTool(KspaceToolGUI):
                 self._bound_spins[name].blockSignals(True)
                 self._bound_spins[name].setValue(bounds[k][j])
                 self._bound_spins[name].blockSignals(False)
-        self.update()
+        if commit:
+            if self.bounds_supergroup.isChecked():
+                self._commit_conversion("bounds")
+            self.update()
 
     @QtCore.Slot()
-    def calculate_resolution(self) -> None:
-        data = self._assign_params(self.data.copy(deep=False))
+    def calculate_resolution(self, *, commit: bool = True) -> None:
+        data = self._assign_params(self._data.copy(deep=False))
         self._validate_kinetic_energy(
             data, context="estimating momentum resolution in ktool"
         )
@@ -1536,26 +1614,55 @@ class KspaceTool(KspaceToolGUI):
                         k, from_numpoints=self.res_npts_check.isChecked()
                     )
                 )
-        self.update()
+        if commit:
+            if self.resolution_supergroup.isChecked():
+                self._commit_conversion("resolution")
+            self.update()
 
     @QtCore.Slot()
     def queue_update(self) -> None:
         self._sigTriggerUpdate.emit()
+        self._write_state()
 
     @QtCore.Slot(object)
     def _flush_debounced_update(self, _args: object) -> None:
         self.update()
 
-    def _queue_debounced_manager_notification(self) -> None:
-        self._manager_notify_timer.start()
+    def _conversion_changed(
+        self,
+        field: str,
+        _value: float | bool,
+        *,
+        axis: str | None = None,
+        limit: int | None = None,
+    ) -> None:
+        if (
+            axis is None
+            or (
+                self.bounds_supergroup
+                if field == "bounds"
+                else self.resolution_supergroup
+            ).isChecked()
+        ):
+            self._commit_conversion(field, axis=axis, limit=limit)
+        self.queue_update()
 
-    @QtCore.Slot()
-    def _flush_debounced_manager_notification(self) -> None:
-        self._notify_data_changed()
-
-    def _notify_ktool_state_changed(self) -> None:
-        self.sigStateChanged.emit()
-        self._queue_debounced_manager_notification()
+    def _commit_conversion(
+        self,
+        *fields: str,
+        previous: tuple[ToolProvenanceOperation, ...] = (),
+        axis: str | None = None,
+        limit: int | None = None,
+    ) -> None:
+        edit = _kspace_conversion.KspaceConversionEdit.capture(
+            self._copy_operations(),
+            fields=fields,
+            previous=previous,
+            axis=axis,
+            limit=limit,
+        )
+        if edit.changes:
+            self._notify_output_settings_changed(self.Output.CONVERTED, edit)
 
     @property
     def _work_function(self) -> float:
@@ -1589,7 +1696,7 @@ class KspaceTool(KspaceToolGUI):
         return tuple((axis, mapping[axis]) for axis in axes if axis in mapping)
 
     def _preview_slice_token(self) -> tuple[typing.Any, ...] | None:
-        if not self.data.kspace._has_eV:
+        if not self._data.kspace._has_eV:
             return None
         if self._shows_full_energy_cut():
             return ("full",)
@@ -1605,12 +1712,12 @@ class KspaceTool(KspaceToolGUI):
         bounds: dict[str, tuple[float, float]] | None,
         resolution: dict[str, float] | None,
     ) -> tuple[typing.Any, ...]:
-        momentum_axes = tuple(self.data.kspace.momentum_axes)
+        momentum_axes = tuple(self._data.kspace.momentum_axes)
         return (
-            id(self.data),
-            id(self.data.data),
-            tuple(str(dim) for dim in self.data.dims),
-            tuple(int(self.data.sizes[dim]) for dim in self.data.dims),
+            id(self._data),
+            id(self._data.data),
+            tuple(str(dim) for dim in self._data.dims),
+            tuple(int(self._data.sizes[dim]) for dim in self._data.dims),
             self._preview_slice_token(),
             tuple(
                 (axis, round(spin.value(), spin.decimals()))
@@ -1621,7 +1728,7 @@ class KspaceTool(KspaceToolGUI):
             int(self.current_configuration),
             tuple((key, self.offset_dict[key]) for key in sorted(self.offset_dict)),
             self._work_function,
-            self._inner_potential if self.data.kspace._has_hv else None,
+            self._inner_potential if self._data.kspace._has_hv else None,
             self.bounds_supergroup.isChecked(),
             self._mapping_token(bounds, momentum_axes),
             self.resolution_supergroup.isChecked(),
@@ -1634,12 +1741,12 @@ class KspaceTool(KspaceToolGUI):
         bounds: dict[str, tuple[float, float]] | None,
         resolution: dict[str, float] | None,
     ) -> tuple[typing.Any, ...]:
-        momentum_axes = tuple(self.data.kspace.momentum_axes)
+        momentum_axes = tuple(self._data.kspace.momentum_axes)
         return (
-            id(self.data),
-            id(self.data.data),
-            tuple(str(dim) for dim in self.data.dims),
-            tuple(int(self.data.sizes[dim]) for dim in self.data.dims),
+            id(self._data),
+            id(self._data.data),
+            tuple(str(dim) for dim in self._data.dims),
+            tuple(int(self._data.sizes[dim]) for dim in self._data.dims),
             tuple(
                 (axis, round(spin.value(), spin.decimals()))
                 for axis, spin in self._angle_scale_spins.items()
@@ -1647,7 +1754,7 @@ class KspaceTool(KspaceToolGUI):
             int(self.current_configuration),
             tuple((key, self.offset_dict[key]) for key in sorted(self.offset_dict)),
             self._work_function,
-            self._inner_potential if self.data.kspace._has_hv else None,
+            self._inner_potential if self._data.kspace._has_hv else None,
             self.bounds_supergroup.isChecked(),
             self._mapping_token(bounds, momentum_axes),
             self.resolution_supergroup.isChecked(),
@@ -1658,7 +1765,7 @@ class KspaceTool(KspaceToolGUI):
     def _preview_conversion_estimate(
         self,
         data: xr.DataArray,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
+    ) -> _kspace_memory.KspaceConversionEstimate:
         bounds = self.bounds
         resolution = self.resolution
         key = self._preview_memory_estimate_key(data, bounds, resolution)
@@ -1667,12 +1774,12 @@ class KspaceTool(KspaceToolGUI):
             if estimate is not None:
                 estimate = dataclasses.replace(
                     estimate,
-                    memory=_kspace_conversion.system_memory_budget(),
+                    memory=_kspace_memory.system_memory_budget(),
                 )
                 self._preview_memory_estimate = estimate
                 return estimate
 
-        estimate = _kspace_conversion.estimate_kspace_conversion(
+        estimate = _kspace_memory.estimate_kspace_conversion(
             data,
             bounds=bounds,
             resolution=resolution,
@@ -1684,7 +1791,7 @@ class KspaceTool(KspaceToolGUI):
 
     def _output_conversion_estimate(
         self,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
+    ) -> _kspace_memory.KspaceConversionEstimate:
         bounds = self.bounds
         resolution = self.resolution
         key = self._output_memory_estimate_key(bounds, resolution)
@@ -1693,21 +1800,17 @@ class KspaceTool(KspaceToolGUI):
             if estimate is not None:
                 estimate = dataclasses.replace(
                     estimate,
-                    memory=_kspace_conversion.system_memory_budget(),
+                    memory=_kspace_memory.system_memory_budget(),
                 )
                 self._output_memory_estimate = estimate
                 return estimate
 
-        data = self._assign_params(self.data.copy(deep=False))
-        self._validate_kinetic_energy(
+        data, conversion = self._prepare_output_conversion()
+        estimate = _kspace_memory.estimate_kspace_conversion(
             data,
-            context="estimating converted ktool output",
-        )
-        estimate = _kspace_conversion.estimate_kspace_conversion(
-            data,
-            bounds=bounds,
-            resolution=resolution,
-            jacobian=self.jacobian_check.isChecked(),
+            bounds=conversion.bounds,
+            resolution=conversion.resolution,
+            jacobian=conversion.jacobian,
         )
         self._output_memory_estimate_key_value = key
         self._output_memory_estimate = estimate
@@ -1715,14 +1818,14 @@ class KspaceTool(KspaceToolGUI):
 
     def _set_memory_estimate(
         self,
-        estimate: _kspace_conversion.KspaceConversionEstimate,
+        estimate: _kspace_memory.KspaceConversionEstimate,
         *,
         preview: bool = False,
     ) -> None:
         if not hasattr(self, "_memory_estimate_label"):
             return
         self._memory_estimate_label.setText(
-            _kspace_conversion.kspace_conversion_estimate_text(
+            _kspace_ui.kspace_conversion_estimate_text(
                 estimate,
                 preview=preview,
             )
@@ -1776,83 +1879,53 @@ class KspaceTool(KspaceToolGUI):
             preview_unavailable=preview_unavailable,
         )
 
-    def _conversion_estimate(
-        self,
-        data: xr.DataArray,
-        *,
-        preview: bool = False,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
-        estimate = _kspace_conversion.estimate_kspace_conversion(
-            data,
-            bounds=self.bounds,
-            resolution=self.resolution,
-            jacobian=self.jacobian_check.isChecked(),
-        )
-        self._set_memory_estimate(estimate, preview=preview)
-        return estimate
-
-    def _validate_conversion_memory(
-        self,
-        data: xr.DataArray,
-        *,
-        preview: bool = False,
-    ) -> _kspace_conversion.KspaceConversionEstimate:
-        estimate = self._conversion_estimate(data, preview=preview)
-        if not estimate.is_safe:
-            raise _kspace_conversion.KspaceConversionMemoryError(estimate)
-        return estimate
-
-    def _show_conversion_memory_error(
-        self,
-        error: _kspace_conversion.KspaceConversionMemoryError,
-    ) -> None:
+    def _show_output_error(self, error: Exception) -> None:
+        if not isinstance(error, _kspace_memory.KspaceConversionMemoryError):
+            super()._show_output_error(error)
+            return
+        estimate = error.estimate
         erlab.interactive.utils.MessageDialog.critical(
             self,
-            _kspace_conversion.kspace_conversion_memory_dialog_title(),
-            _kspace_conversion.kspace_conversion_memory_dialog_text(),
-            informative_text=_kspace_conversion.kspace_conversion_memory_dialog_info(
-                error.estimate
-            ),
-            detailed_text=_kspace_conversion.kspace_conversion_memory_dialog_details(
-                error.estimate
-            ),
+            _kspace_ui.kspace_conversion_memory_dialog_title(),
+            _kspace_ui.kspace_conversion_memory_dialog_text(),
+            informative_text=_kspace_ui.kspace_conversion_memory_dialog_info(estimate),
+            detailed_text=_kspace_ui.kspace_conversion_memory_dialog_details(estimate),
             buttons=QtWidgets.QDialogButtonBox.StandardButton.Ok,
         )
 
-    def _prepared_output_data(self) -> xr.DataArray:
-        data = self._assign_params(self.data.copy(deep=False))
+    def _calculation_inputs(self) -> Mapping[str, xr.DataArray]:
+        return {"data": self._source_input_data}
+
+    def _graph_output_name(self, output_id: str) -> str:
+        self._image_output_definition(output_id)
+        return self._copy_assign_target(self.primary_input)
+
+    def _graph_output_operations(
+        self, output_id: str
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        self._image_output_definition(output_id)
+        return self._copy_operations()
+
+    def _prepare_output_conversion(self) -> tuple[xr.DataArray, KspaceConvertOperation]:
+        data = self._source_input_data
+        *setup, conversion = self._copy_operations()
+        for operation in setup:
+            data = operation.apply(data)
         self._validate_kinetic_energy(data, context="opening converted data from ktool")
-        return data
+        return data, typing.cast("KspaceConvertOperation", conversion)
 
     def _converted_output(self) -> xr.DataArray:
-        data = self._prepared_output_data()
-        self._validate_conversion_memory(data)
-        return data.kspace.convert(
-            bounds=self.bounds,
-            resolution=self.resolution,
-            jacobian=self.jacobian_check.isChecked(),
-        )
+        data, conversion = self._prepare_output_conversion()
+        return conversion.apply(data)
 
     @QtCore.Slot()
     def show_converted(self) -> None:
         try:
-            data = self._prepared_output_data()
-            self._validate_conversion_memory(data)
-        except _kspace_conversion.KspaceConversionMemoryError as exc:
-            self._show_conversion_memory_error(exc)
+            with erlab.interactive.utils.wait_dialog(self, "Converting..."):
+                tool = self._launch_output_imagetool(output_id=self.Output.CONVERTED)
+        except _kspace_memory.KspaceConversionMemoryError as exc:
+            self._show_output_error(exc)
             return
-
-        with erlab.interactive.utils.wait_dialog(self, "Converting..."):
-            data_kconv = data.kspace.convert(
-                bounds=self.bounds,
-                resolution=self.resolution,
-                jacobian=self.jacobian_check.isChecked(),
-            )
-
-        tool = self._launch_output_imagetool(
-            data_kconv,
-            output_id=self.Output.CONVERTED,
-        )
         if tool is not None:
             self._itool = tool
 
@@ -1883,14 +1956,16 @@ class KspaceTool(KspaceToolGUI):
         alpha_normal, beta_normal = self._current_normal_emission_angles()
         return _kspace_conversion.kspace_conversion_operations(
             self._source_input_data,
-            target_configuration=self.data.kspace.configuration,
+            target_configuration=self._data.kspace.configuration,
             source_configuration=self._source_configuration,
             work_function=self._work_function,
-            inner_potential=self._inner_potential if self.data.kspace._has_hv else None,
+            inner_potential=self._inner_potential
+            if self._data.kspace._has_hv
+            else None,
             normal_emission=(alpha_normal, beta_normal),
             delta=self.offset_dict["delta"],
-            alpha_scale=self.data.kspace.alpha_scale,
-            beta_scale=self.data.kspace.beta_scale,
+            alpha_scale=self._data.kspace.alpha_scale,
+            beta_scale=self._data.kspace.beta_scale,
             bounds=self.bounds,
             resolution=self.resolution,
             force_scalars=False,
@@ -1912,9 +1987,6 @@ class KspaceTool(KspaceToolGUI):
         )
         return f"{input_data_name}_kconv"
 
-    def _converted_output_data(self) -> xr.DataArray:
-        return self._converted_output()
-
     @property
     def bounds(self) -> dict[str, tuple[float, float]] | None:
         if self.bounds_supergroup.isChecked():
@@ -1923,7 +1995,7 @@ class KspaceTool(KspaceToolGUI):
                     float(np.round(self._bound_spins[f"{k}0"].value(), 5)),
                     float(np.round(self._bound_spins[f"{k}1"].value(), 5)),
                 )
-                for k in self.data.kspace.momentum_axes
+                for k in self._data.kspace.momentum_axes
             }
         return None
 
@@ -1932,7 +2004,7 @@ class KspaceTool(KspaceToolGUI):
         if self.resolution_supergroup.isChecked():
             return {
                 k: float(np.round(self._resolution_spins[k].value(), 5))
-                for k in self.data.kspace.momentum_axes
+                for k in self._data.kspace.momentum_axes
             }
         return None
 
@@ -1940,7 +2012,7 @@ class KspaceTool(KspaceToolGUI):
     def offset_dict(self) -> dict[str, float]:
         offsets = dict(self._normal_emission_offset_values)
         offsets["delta"] = float(np.round(self._offset_spins["delta"].value(), 5))
-        return {k: offsets[k] for k in self.data.kspace._valid_offset_keys}
+        return {k: offsets[k] for k in self._data.kspace._valid_offset_keys}
 
     @property
     def angle_scale_dict(self) -> dict[str, float]:
@@ -1951,7 +2023,7 @@ class KspaceTool(KspaceToolGUI):
 
     def _current_normal_emission_angles(self) -> tuple[float, float]:
         return _kspace_conversion.normal_emission_angles(
-            self.data,
+            self._data,
             self.offset_dict,
         )
 
@@ -1959,9 +2031,9 @@ class KspaceTool(KspaceToolGUI):
         for axis, scale in self.angle_scale_dict.items():
             attr_key = f"{axis}_scale"
             if scale == 1.0:
-                self.data.attrs.pop(attr_key, None)
+                self._data.attrs.pop(attr_key, None)
             else:
-                self.data.kspace.angle_scales[axis] = scale
+                self._data.kspace.angle_scales[axis] = scale
         self._sync_angle_scale_visibility()
 
     def _sync_angle_scale_visibility(self) -> None:
@@ -1994,11 +2066,11 @@ class KspaceTool(KspaceToolGUI):
                 f"{rounded:.3f}{self._OFFSET_UNITS[key]}"
             )
 
-    @QtCore.Slot(float)
-    def _handle_angle_scale_changed(self, _value: float) -> None:
+    def _handle_angle_scale_changed(self, axis: str, _value: float) -> None:
         self._sync_angle_scales()
         self._sync_normal_emission_spins()
         self._invalidate_preview_memory_estimate()
+        self._commit_conversion(f"{axis}_scale")
         self.queue_update()
 
     @QtCore.Slot()
@@ -2011,9 +2083,13 @@ class KspaceTool(KspaceToolGUI):
             spin.setValue(value)
             spin.blockSignals(False)
 
-    @QtCore.Slot()
-    def _update_offsets_from_normal_emission(self) -> None:
-        data = self._assign_params(self.data.copy(deep=False))
+    def _update_offsets_from_normal_emission(self, axis: str, _value: float) -> None:
+        self._sync_normal_emission_offsets()
+        self._commit_conversion(axis)
+        self.queue_update()
+
+    def _sync_normal_emission_offsets(self) -> None:
+        data = self._assign_params(self._data.copy(deep=False))
         data.kspace.set_normal(
             self._normal_emission_spins["alpha"].value(),
             self._normal_emission_spins["beta"].value(),
@@ -2022,15 +2098,14 @@ class KspaceTool(KspaceToolGUI):
         self._set_normal_emission_offsets(data.kspace.offsets)
 
         self._sync_normal_emission_spins()
-        self.queue_update()
 
     def _shows_full_energy_cut(self) -> bool:
-        return self.data.ndim == 2 and set(self.data.dims) == {"alpha", "eV"}
+        return self._data.ndim == 2 and set(self._data.dims) == {"alpha", "eV"}
 
     def _angle_data(self) -> xr.DataArray:
-        if self.data.kspace._has_eV:
+        if self._data.kspace._has_eV:
             binding_energy = self._binding_energy()
-            data_binding = self.data.copy(deep=False).assign_coords(eV=binding_energy)
+            data_binding = self._data.copy(deep=False).assign_coords(eV=binding_energy)
             if self._shows_full_energy_cut():
                 return data_binding
 
@@ -2050,14 +2125,16 @@ class KspaceTool(KspaceToolGUI):
                 .mean("eV", skipna=True, keep_attrs=True)
                 .assign_coords(eV=center)
             )
-        return self.data.copy(deep=False)
+        return self._data.copy(deep=False)
 
     def _assign_params(self, data: xr.DataArray) -> xr.DataArray:
         return _kspace_conversion.apply_kspace_parameters(
             data,
-            source_data=self.data,
+            source_data=self._data,
             work_function=self._work_function,
-            inner_potential=self._inner_potential if self.data.kspace._has_hv else None,
+            inner_potential=self._inner_potential
+            if self._data.kspace._has_hv
+            else None,
             offsets=self.offset_dict,
         )
 
@@ -2071,7 +2148,7 @@ class KspaceTool(KspaceToolGUI):
     def _preview_supports_bz(self, preview_data: xr.DataArray) -> bool:
         if preview_data.ndim != 2:
             return False
-        if self.data.kspace._has_hv:
+        if self._data.kspace._has_hv:
             return "kz" in preview_data.dims and (
                 "kx" in preview_data.dims or "ky" in preview_data.dims
             )
@@ -2112,7 +2189,7 @@ class KspaceTool(KspaceToolGUI):
     def _preview_kspace_data(self, data_ang: xr.DataArray) -> xr.DataArray:
         estimate = self._preview_conversion_estimate(data_ang)
         if not estimate.is_safe:
-            raise _kspace_conversion.KspaceConversionMemoryError(estimate)
+            raise _kspace_memory.KspaceConversionMemoryError(estimate)
         return data_ang.kspace.convert(
             bounds=self.bounds,
             resolution=self.resolution,
@@ -2138,7 +2215,7 @@ class KspaceTool(KspaceToolGUI):
         self._set_bz_available(False)
         self.overlays.set_available(False)
         self.update_bz()
-        self._notify_ktool_state_changed()
+        self.sigInfoChanged.emit()
 
     @QtCore.Slot()
     def update(self) -> None:
@@ -2150,7 +2227,7 @@ class KspaceTool(KspaceToolGUI):
     def _update_now(self) -> None:
         try:
             ang, k = self.get_data()
-        except _kspace_conversion.KspaceConversionMemoryError:
+        except _kspace_memory.KspaceConversionMemoryError:
             ang = self._preview_angle_data()
             self._clear_kspace_preview_for_memory_refusal(ang)
             self._queue_output_memory_estimate(preview_unavailable=True)
@@ -2168,7 +2245,7 @@ class KspaceTool(KspaceToolGUI):
         self.images[0].setDataArray(ang.T)
         self.images[1].setDataArray(k_preview)
         self._update_overlays(ang, available=preview_symmetry_available)
-        self._notify_ktool_state_changed()
+        self.sigInfoChanged.emit()
         self._queue_output_memory_estimate()
         self.update_bz()
         self._write_state()
@@ -2234,7 +2311,7 @@ class KspaceTool(KspaceToolGUI):
             tuple(converted_slice.dims),
         )
 
-        if self.data.kspace._has_hv:
+        if self._data.kspace._has_hv:
             kp_dim = next(d for d in converted_slice.dims if d != "kz")
             other = "kx" if kp_dim == "ky" else "ky"
             return (
@@ -2313,7 +2390,7 @@ class KspaceTool(KspaceToolGUI):
 
         rot: float = self.rot_spin.value()
 
-        if self.data.kspace._has_hv:
+        if self._data.kspace._has_hv:
             bvec = erlab.lattice._rotate_bvec_about_kz(bvec, rot)
             kp_dim = next(d for d in converted_slice.dims if d != "kz")
             other = "kx" if kp_dim == "ky" else "ky"

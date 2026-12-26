@@ -34,22 +34,23 @@ The `%meshtool` magic (see {ref}`interactive-misc-magics`) provides a quick way 
 
 This tool accepts any DataArray with `eV` and `alpha` dimensions. When additional dimensions are present, the data will be averaged over those dimensions to detect the mesh pattern. `meshtool` then applies the detected mesh parameters to the full input DataArray.
 
-- The first checkbox enables/disables undoing of software edge correction for straight analyzer slits that some analyzers apply automatically (currently only tested with Scienta DA30L).
+If the analyzer software has already straightened the Fermi edge, it
+may have distorted the mesh. {guilabel}`Undo edge correction` compensates
+for this before detection. This option has only been tested on a Scienta
+DA30L.
 
-- In the next section, you must specify the location of the first order mesh peaks in the FFT of the data.
+1. Choose {guilabel}`Find` under {guilabel}`Auto locate peaks`.
+2. Position the two yellow markers on first-order mesh peaks along
+   two different directions in the Fourier transform.
+3. Choose {guilabel}`Go!` to run {func}`erlab.analysis.mesh.remove_mesh`
+   on the full array.
 
-  - Drag the two yellow targets on the FFT plot over the two first order mesh peaks by dragging them with the mouse.
-  - Alternatively, an automatic search can be performed by clicking {guilabel}`Find` under {guilabel}`Auto locate peaks`.
+The corrected scan keeps all dimensions. The extracted mesh has only
+`alpha` and `eV`. Mesh removal is experimental. If a dispersing band
+appears in the extracted mesh or new fringes appear in the corrected
+image, recheck the peak positions and mask widths.
 
-- In the final section, several parameters for mesh removal are provided. For more information on these parameters, see the documentation for {func}`erlab.analysis.mesh.remove_mesh`. You may have to experiment with these parameters to achieve optimal results for your dataset.
-
-- Once you are satisfied with the parameters, click {guilabel}`Go!` to perform mesh removal.
-
-If you open the corrected data in ImageTool from a `meshtool` that was opened from an
-ImageTool in the manager, the new ImageTool window is kept as a child row under
-`meshtool` in the manager tree. The manager side panel can then show the data in the
-ImageTool that opened `meshtool` and the code for repeating the mesh-removal steps.
-
-:::{note}
-Mesh removal is currently experimental and may not work well for all datasets, and may introduce unwanted artifacts. Please use with caution and verify the results carefully.
-:::
+Both outputs and their copied code keep the last completed calculation
+until you select {guilabel}`Go!` again. In the Manager, use
+{guilabel}`Refresh` or enable {guilabel}`Auto` to update an open output.
+A workspace or standalone tool file saves both results.

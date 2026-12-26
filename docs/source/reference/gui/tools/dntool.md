@@ -24,5 +24,15 @@ accelerator is unavailable, use **CPU** or **Automatic**. CoreML can take longer
 first run while it prepares the model. The provider choice is saved with the tool and
 included in copied code and result history.
 
+For a full scan, {menuselection}`Edit --> Denoise…` in ImageTool processes
+one plane at a time. Keep {guilabel}`Restore original grid` selected to
+retain the input coordinates. With Dask, each chunk must span the full
+energy axis and the selected angle axis.
+
+The output and copied code use the last completed run. After changing
+a setting, choose {guilabel}`Run denoise` again. In the Manager, refresh
+the output or enable {guilabel}`Auto`.
+
 Saved tools include the last completed result, so reopening does not run the model
-again. A custom model file is required only when you run denoise or refresh the input.
+again. To repeat the calculation or run the copied code with a custom model,
+keep the file at its recorded path.
