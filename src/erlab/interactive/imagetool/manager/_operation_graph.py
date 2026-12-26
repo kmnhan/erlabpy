@@ -202,14 +202,6 @@ class _InputReview:
         self.previous = self.manager._workspace_state.code_trust
         self.decision = trust
 
-    def publish(self) -> None:
-        self.owners.clear()
-        if (
-            self.decision is not None
-            and self.previous is self.manager._workspace_state.code_trust
-        ):
-            self.manager._workspace_controller._set_workspace_code_trust(self.decision)
-
     def locate(self, entry: CodeTrustEntry) -> CodeTrustEntry:
         from erlab.interactive.imagetool.manager._workspace._trust import node_location
 
@@ -633,7 +625,7 @@ class _ManagedOperations(QtCore.QObject):
         if item.follow_source and item.node_uid is not None:
             parent = self.manager._tool_graph.nodes.get(item.node_uid)
             if parent is not None and item.node_uid not in self.graph:
-                self._observe_source(parent, rollback)
+                self.observe(parent, rollback)
             if self.graph.has_source(item.node_uid):
                 return Follow(item.node_uid, item.data_role)
             record = self.revisions.get(key)
@@ -647,12 +639,22 @@ class _ManagedOperations(QtCore.QObject):
                 return EarlierStep(key, PendingRecipe(load))
         return Pin(key)
 
-    def displayed_operand(self, node: _ManagedWindowNode) -> xr.DataArray:
-        """Open a full scan from the same checkpoint used for input validation."""
-        self.observe(node)
-        return protected_data(
-            self.graph.checkpoint_snapshot(self.graph.current_revision(node.uid))
-        )
+    @contextmanager
+    def displayed_operand(
+        self, node: _ManagedWindowNode, token: str
+    ) -> Iterator[xr.DataArray]:
+        """Use one frame for the editor constructor and its graph inputs."""
+        if (
+            self.manager._tool_graph.nodes.get(node.uid) is not node
+            or node.snapshot_token != token
+        ):
+            raise ValueError("The scan changed while opening the tool. Try again.")
+        with self.prepare_inputs() as rollback:
+            self.observe(node, rollback)
+            yield protected_data(
+                self.graph.checkpoint_snapshot(self.graph.current_revision(node.uid))
+            )
+            rollback.pop_all()
 
     def prepare_tool_inputs(
         self,
@@ -679,7 +681,7 @@ class _ManagedOperations(QtCore.QObject):
             if input_nodes is not None and item is not None:
                 parent = input_nodes[name]
                 if parent.uid not in self.graph:
-                    self._observe_source(parent, rollback)
+                    self.observe(parent, rollback)
                 key = (
                     self.graph.source_revision(parent.uid)
                     if item.data_role == "source"
@@ -914,14 +916,14 @@ class _ManagedOperations(QtCore.QObject):
         )
         for key in self.graph.unbound_inputs(ref.node_uid for ref in refs):
             if (parent := self.manager._tool_graph.nodes.get(key)) is not None:
-                self._observe_source(parent, rollback)
+                self.observe(parent, rollback)
 
     def observe(
         self,
         node: _ManagedWindowNode,
+        rollback: ExitStack | None = None,
         *,
         displayed_data: xr.DataArray | None = None,
-        observation: ExitStack | None = None,
     ) -> None:
         """Bind a legacy displayed value once to its captured revision."""
         uid = node.uid
@@ -930,6 +932,55 @@ class _ManagedOperations(QtCore.QObject):
         if (tool := node.tool_window) is not None and tool._uses_graph():
             # Only attachment and accepted runs can supply an editor revision.
             return
+        if uid in self.graph:
+            self._adopt_observed(node, displayed_data, None)
+            return
+
+        token = node.snapshot_token
+        previous = node.snapshot_revision_bindings()
+        observation = ExitStack()
+        observation.callback(self.graph.restore_inputs_on_failure(node))
+
+        def restore() -> None:
+            if node.snapshot_token == token and not self.graph.has_followers(node.uid):
+                node.restore_revision_bindings(previous)
+                # Each observation owns its own rollback. Earlier inputs
+                # can still belong to a command that already committed.
+                self._tokens.pop(node.uid, None)
+                if node.uid in self.graph:
+                    self.graph.remove_entry(node.uid)
+                observation.close()
+
+        review = self._input_review
+        workspace = self.manager._workspace_controller
+        recorded = node.persistence_provenance_spec is not None
+        with ExitStack() as pending:
+            (pending if rollback is None else rollback).callback(restore)
+            # A console read accepts the input itself. A command accepts
+            # its inputs only together with the proposed result.
+            if recorded and review is not None and not review.required:
+                review.required = review.stack.enter_context(
+                    workspace.local_provenance_change(publish_trust=review.reviewed)
+                )
+            with (
+                workspace.local_provenance_change()
+                if recorded and review is None
+                else nullcontext()
+            ):
+                self._adopt_observed(node, displayed_data, observation)
+            if review is not None and review.required and uid in self.graph:
+                key = self.graph.source_revision(uid)
+                if not self.graph.has_producer(key):
+                    review.owners[key] = uid
+            pending.pop_all()
+
+    def _adopt_observed(
+        self,
+        node: _ManagedWindowNode,
+        displayed_data: xr.DataArray | None,
+        observation: ExitStack | None,
+    ) -> None:
+        uid = node.uid
         source_key, source_data, display = self._checkpoint_values(
             node, displayed_data, observation
         )
@@ -1088,9 +1139,7 @@ class _ManagedOperations(QtCore.QObject):
                 if observed is None:
                     # Leave this boundary visible to the file preflight.
                     return None
-                self._observe_source(
-                    self.manager._node_for_target(binding.entry_id), observed
-                )
+                self.observe(self.manager._node_for_target(binding.entry_id), observed)
 
         validate_sources: Callable[[], None] | None = None
 
@@ -1328,51 +1377,29 @@ class _ManagedOperations(QtCore.QObject):
     @contextmanager
     def prepare_inputs(self) -> Iterator[ExitStack]:
         """Keep the first observation in the same review as the proposed result."""
-        previous = self._input_review
-        review = _InputReview(self.manager)
+        if self._input_review is not None:
+            # The constructor already captured the editor's operand.
+            with ExitStack() as rollback:
+                yield rollback
+            return
+        review = self._input_review = _InputReview(self.manager)
         try:
-            self._input_review = review
             with review.stack, ExitStack() as rollback:
                 yield rollback
         finally:
-            self._input_review = previous
+            self._input_review = None
 
-    def _observe_source(self, node: _ManagedWindowNode, rollback: ExitStack) -> None:
-        if node.uid in self.graph:
-            self.observe(node)
-            return
-        token = node.snapshot_token
-        previous = node.snapshot_revision_bindings()
-        observation = ExitStack()
-        observation.callback(self.graph.restore_inputs_on_failure(node))
-
-        def restore() -> None:
-            if node.snapshot_token == token and not self.graph.has_followers(node.uid):
-                node.restore_revision_bindings(previous)
-                # Each observation owns its own rollback. Earlier inputs
-                # can still belong to a command that already committed.
-                self._tokens.pop(node.uid, None)
-                if node.uid in self.graph:
-                    self.graph.remove_entry(node.uid)
-                observation.close()
-
-        rollback.callback(restore)
-        review = self._input_review
+    def _publish_input_review(self, review: _InputReview) -> None:
+        # A listener can queue a command before prepare_inputs returns.
+        # Its inputs need a new review, even if they run the same code.
+        self._input_review = None
         if (
-            review is not None
-            and not review.required
-            and node.persistence_provenance_spec is not None
+            review.decision is not None
+            and review.previous is self.manager._workspace_state.code_trust
         ):
-            review.required = review.stack.enter_context(
-                self.manager._workspace_controller.local_provenance_change(
-                    publish_trust=review.reviewed
-                )
+            self.manager._workspace_controller._set_workspace_code_trust(
+                review.decision
             )
-        self.observe(node, observation=observation)
-        if review is not None and review.required and node.uid in self.graph:
-            key = self.graph.source_revision(node.uid)
-            if not self.graph.has_producer(key):
-                review.owners[key] = node.uid
 
     def _uses_legacy_refresh(self, node: _ManagedWindowNode) -> bool:
         if self.graph.has_recipe(node.uid):
@@ -1506,7 +1533,7 @@ class _ManagedOperations(QtCore.QObject):
                 node = self.manager._node_for_target(uid)
                 if view is None and not node.slicer_area.has_active_filter:
                     continue
-                self._observe_source(node, rollback)
+                self.observe(node, rollback)
                 renders.enter_context(
                     self.graph.retain(self.graph.current_revision(uid))
                 )
@@ -1521,7 +1548,7 @@ class _ManagedOperations(QtCore.QObject):
             )
             rollback.pop_all()
             if approval is not None:
-                approval.publish()
+                self._publish_input_review(approval)
             for uid, key in keys.items():
                 if changes[uid] is not None:
                     self._retain_host_revision(key, uid)
@@ -1631,7 +1658,7 @@ class _ManagedOperations(QtCore.QObject):
         uid = existing or self.manager._next_node_uid()
         with self.prepare_inputs() as rollback:
             if existing is not None:
-                self._observe_source(self.manager._node_for_target(existing), rollback)
+                self.observe(self.manager._node_for_target(existing), rollback)
             self._placements[uid] = _Placement(
                 parent if existing is None else None,
                 {} if existing is None else None,
@@ -1680,7 +1707,7 @@ class _ManagedOperations(QtCore.QObject):
             for source in sources:
                 node = self.manager._tool_graph.nodes.get(source)
                 if node is not None and source not in self.graph:
-                    self._observe_source(node, rollback)
+                    self.observe(node, rollback)
             self._placements[uid] = _Placement(
                 None,
                 (window_options or {}) if destination is None else None,
@@ -1864,9 +1891,7 @@ class _ManagedOperations(QtCore.QObject):
         try:
             with self.prepare_inputs() as rollback, ExitStack() as selected_inputs:
                 for source in sources:
-                    self._observe_source(
-                        self.manager._node_for_target(source), rollback
-                    )
+                    self.observe(self.manager._node_for_target(source), rollback)
                 for uid, (parent, selected) in selections.items():
                     recipes[uid] = selected_inputs.enter_context(
                         self.graph.bind_selection(uid, recipes[uid], parent, selected)
@@ -2048,7 +2073,7 @@ class _ManagedOperations(QtCore.QObject):
                 if approval.decision is not None
                 else nullcontext()
             ):
-                approval.publish()
+                self._publish_input_review(approval)
                 for update in updates:
                     uid = update.entry_id
                     if uid in added:
@@ -2658,7 +2683,7 @@ class _ManagedOperations(QtCore.QObject):
             with self.prepare_inputs() as observations:
                 for target in (uid, *additional):
                     if target not in self.graph:
-                        self._observe_source(
+                        self.observe(
                             self.manager._node_for_target(target), observations
                         )
                 if reload:

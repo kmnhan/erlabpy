@@ -8451,24 +8451,30 @@ def test_graph_update_through_a_legacy_script(
         xr.testing.assert_equal(output.slicer_area.displayed_data, (data + 20) * 2 + 4)
 
 
-@pytest.mark.parametrize("approved_first", [True, False])
-def test_first_refresh_cannot_share_approval_between_identical_scripts(
-    manager_context, approved_first
-):
+def _partly_reviewed_pair(manager, scan):
     from erlab.interactive._code_trust import untrusted_document_trust
-    from erlab.interactive.imagetool.manager._console import ToolsNamespace
     from erlab.interactive.imagetool.manager._workspace._trust import (
         current_workspace_code_trust_manifest,
     )
 
+    manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+    paused = _double_first_scan(manager, scan)
+    manager._workspace_controller._set_workspace_code_trust(
+        untrusted_document_trust(current_workspace_code_trust_manifest(manager))
+    )
+    approved = _double_first_scan(manager, scan)
+    return paused, approved
+
+
+@pytest.mark.parametrize("approved_first", [True, False])
+def test_first_refresh_cannot_share_approval_between_identical_scripts(
+    manager_context, approved_first
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     with manager_context() as manager:
-        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
-        paused = _double_first_scan(manager, scan)
-        manager._workspace_controller._set_workspace_code_trust(
-            untrusted_document_trust(current_workspace_code_trust_manifest(manager))
-        )
-        approved = _double_first_scan(manager, scan)
+        paused, approved = _partly_reviewed_pair(manager, scan)
         tools = ToolsNamespace(manager)
         order = (approved, paused) if approved_first else (paused, approved)
         for scale in (3, 5):
@@ -8478,6 +8484,44 @@ def test_first_refresh_cannot_share_approval_between_identical_scripts(
                 assert manager._operations.update(uid) == (index == approved)
             xr.testing.assert_identical(tools[approved].data, scan * scale * 2)
             xr.testing.assert_identical(tools[paused].data, scan * 2)
+
+
+def test_queued_replace_reviews_its_own_input(manager_context, monkeypatch):
+    from erlab._provenance._operations import ThinOperation
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        paused, approved = _partly_reviewed_pair(manager, scan)
+        workspace = manager._workspace_controller
+        operations = manager._operations
+        decisions = []
+
+        def thin(index):
+            operations.append_operations(
+                manager._node_for_target(index).uid,
+                (ThinOperation(mode="global", factor=2),),
+                input_role="displayed",
+            )
+
+        def observe():
+            entries = current_workspace_code_trust_manifest(manager).entries
+            decisions.append(
+                sorted(
+                    workspace.issue_code_execution_capability((entry,)) is not None
+                    for entry in entries
+                )
+            )
+            if len(decisions) == 1:
+                operations.graph.dispatch(lambda: thin(approved))
+
+        monkeypatch.setattr(workspace, "_notify_code_trust_changed", observe)
+        thin(paused)
+        assert decisions == [[False, True], [False, True]]
+        for index in (paused, approved):
+            assert operations.graph.has_recipe(manager._node_for_target(index).uid)
 
 
 def test_replaced_script_auto_refresh_cannot_authorize_a_paused_copy(

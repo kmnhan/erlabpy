@@ -6219,12 +6219,13 @@ Reindex only changes the row. For released workspaces, Open verifies
 the saved locations before assigning approval to the loaded windows.
 Partial approval still lasts only for the session.
 
-A recorded program can enter the graph when the user first creates
-an editor, applies a filter, replaces the data or requests Refresh.
-During that command, replay checks the program at its original window.
-The Manager publishes the new approval only when the graph accepts
-the result. The graph can release a plain array after its last reader
-closes. An open calculation keeps its own revision and its inputs.
+A recorded program can enter the graph when a user reads a console
+variable or first uses an input for an editor, a filter, Replace or
+Refresh. During that command, replay checks the program at its
+original window. The Manager publishes the new approval only when
+the graph accepts the read or the command. The graph can release a
+plain array after its last reader closes. An open calculation keeps
+its own revision and its inputs.
 
 #### Regression checks
 
@@ -6251,6 +6252,17 @@ the open calculation's revision. The checks now verify its next
 Refresh and the code inventory. With two identical scripts, only
 the approved script runs, in either order.
 
+The first console read also used to publish two owners before the
+graph accepted the input. A rejected review now leaves the program
+in its window. A retry publishes one owner with its revision. If a
+listener queues another Replace, that command reviews its own inputs.
+Each notification identifies one owner for each program.
+
+Momentum conversion uses the coordinates shown in the prompt. Cancel
+does not read a delayed scan. On acceptance, the editor and graph
+share one read. If the scan changes during the prompt, the command
+stops. A rejected editor closes without publishing a revision.
+
 I also repeated Reload ten times for each of six combinations of
 Replace and window closure, reopening twice in each case. Each run kept
 the same number of revisions and checkpoints (three to five) and two
@@ -6266,14 +6278,14 @@ and 0.74, 2.32 and 8.05 MB on the PR. These small arrays isolate the
 cost of unrelated inputs.
 
 Each cell gives the median in milliseconds on main (`1c6baf62e`),
-before this section (`7bc295abc`) and after the data update changes
-(`ad0b7005d`), in that order.
+before this section (`7bc295abc`) and after the changes in this
+section, in that order.
 
 | Unrelated inputs | Replace source data | Watched variable | DerivativeTool Refresh | Visibility save |
 | ---: | ---: | ---: | ---: | ---: |
-| 64 | 2.13 / 10.92 / 1.38 | 210.62 / 20.74 / 2.68 | 219.34 / 13.05 / 2.76 | 278.36 / 3.16 / 3.22 |
-| 384 | 2.09 / 24.98 / 1.40 | 869.96 / 48.40 / 2.70 | 861.99 / 26.72 / 2.65 | 1059.42 / 3.24 / 3.20 |
-| 1,536 | 2.19 / 77.90 / 1.44 | 3181.58 / 150.01 / 3.10 | 3127.75 / 80.18 / 2.75 | 4113.78 / 3.18 / 3.16 |
+| 64 | 2.13 / 10.92 / 1.40 | 210.62 / 20.74 / 2.64 | 219.34 / 13.05 / 2.66 | 278.36 / 3.15 / 3.16 |
+| 384 | 2.09 / 24.98 / 1.48 | 869.96 / 48.40 / 2.63 | 861.99 / 26.72 / 3.00 | 1059.42 / 3.15 / 3.19 |
+| 1,536 | 2.19 / 77.90 / 1.42 | 3181.58 / 150.01 / 3.30 | 3127.75 / 80.18 / 2.78 | 4113.78 / 3.15 / 3.19 |
 
 I measured ten updates after one warmup. Source replacement and the
 watched update include pending Manager work. I timed manual Refresh
@@ -6288,12 +6300,12 @@ and timed the native save through its completion callback. After four
 warmups I measured 20 saves on main and 160 per PR build, reversing
 the build order for the second run. Neither PR build captured the graph
 or inspected the code. At 1,536 inputs the 95th percentile went from
-3.68 to 3.58 ms.
+3.69 to 3.61 ms.
 
 The [graph benchmark](../../scripts/benchmarks/provenance/graph.py)
 visited five inputs and ran four calculations for both 1,000 and
 10,000 entries. Across four runs per build the median Refresh time
-went from 0.505 to 0.512 ms and from 0.495 to 0.495 ms, respectively.
+went from 0.507 to 0.504 ms and from 0.502 to 0.499 ms, respectively.
 
 ## Review priorities
 

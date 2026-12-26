@@ -47,7 +47,7 @@ from erlab.interactive.imagetool._dialog_widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     import matplotlib
     import varname
@@ -2467,6 +2467,7 @@ def ktool(
     options_model: AppOptions | None = None,
     execute: bool | None = None,
     _initial_delta_from_guideline: bool = False,
+    _managed_input: Callable[[], xr.DataArray] | None = None,
 ) -> KspaceTool | None:
     """Interactive momentum conversion tool.
 
@@ -2524,6 +2525,10 @@ def ktool(
         if resolved_input_coordinates is None:
             return None
         configuration, input_coordinates, edited_names = resolved_input_coordinates
+        if _managed_input is not None:
+            # The coordinate prompt needs only metadata. Capture the scan once
+            # the user has accepted it and let the Manager show the editor.
+            data = _managed_input()
         if (
             _initial_delta_from_guideline
             and initial_delta is not None
@@ -2546,8 +2551,9 @@ def ktool(
             _input_coordinate_edited_names=edited_names,
             _configuration=configuration,
         )
-        win.show()
-        win.raise_()
-        win.activateWindow()
+        if _managed_input is None:
+            win.show()
+            win.raise_()
+            win.activateWindow()
 
     return win

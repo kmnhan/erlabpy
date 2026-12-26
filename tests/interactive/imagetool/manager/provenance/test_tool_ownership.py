@@ -4528,6 +4528,94 @@ def test_auto_failure_is_reported_once_and_retries_on_change(
     xr.testing.assert_identical(manager.get_childtool(editor).tool_data, scan * 3)
 
 
+def test_kspace_prompt_rejects_a_changed_scan(manager_context, anglemap, monkeypatch):
+    import erlab.interactive.kspace as kspace
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(anglemap, manager=False, execute=False), show=False
+        )
+        area = manager.get_imagetool(index).slicer_area
+        prompt = kspace.prompt_kspace_input_coordinates
+
+        def replace_during_prompt(*args, **kwargs):
+            selection = prompt(*args, **kwargs)
+            ToolsNamespace(manager)[index].replace(anglemap + 1)
+            return selection
+
+        monkeypatch.setattr(
+            kspace, "prompt_kspace_input_coordinates", replace_during_prompt
+        )
+        with pytest.raises(ValueError, match="scan changed"):
+            area.open_in_ktool()
+        assert not manager._node_for_target(index)._childtool_indices
+        xr.testing.assert_identical(area.displayed_data, anglemap + 1)
+
+
+@pytest.mark.parametrize("action", ["cancel", "reject", "open"])
+@pytest.mark.parametrize("source", ["signed", "delayed"])
+def test_kspace_open_captures_a_single_accepted_input(
+    manager_context, anglemap, tmp_path, monkeypatch, qtbot, action, source
+):
+    import erlab.interactive.kspace as kspace
+
+    with manager_context() as manager:
+        scan = anglemap.rename("scan")
+        reads = []
+        if source == "signed":
+            index = _signed_script_input(manager, scan, tmp_path / "program.itws")
+        else:
+            data = _delayed_scan(scan, reads=reads)
+            index = manager.add_imagetool(
+                itool(data, manager=False, execute=False, auto_compute=False),
+                show=False,
+            )
+        area = manager.get_imagetool(index).slicer_area
+        node = manager._node_for_target(index)
+        graph = manager._operations.graph
+        manager._flush_idle_work(force=True)
+        entries = graph.entry_ids
+        revisions = graph.revision_ids
+        stored = manager._provenance_revisions.revision_ids
+        trust = manager._workspace_state.code_trust
+        reads.clear()
+        if action == "cancel":
+            monkeypatch.setattr(
+                kspace, "prompt_kspace_input_coordinates", lambda *a, **kw: None
+            )
+            area.open_in_ktool()
+        elif action == "reject":
+            opened = []
+            attach = area.add_tool_window
+
+            def observe(tool):
+                assert not tool.isVisible()
+                opened.append(tool)
+                attach(tool)
+
+            monkeypatch.setattr(area, "add_tool_window", observe)
+            with _reject_installation(graph, monkeypatch):
+                area.open_in_ktool()
+            (rejected,) = opened
+            qtbot.wait_until(
+                lambda: not erlab.interactive.utils.qt_is_valid(rejected), timeout=1500
+            )
+        else:
+            area.open_in_ktool()
+            (editor,) = node._childtool_indices
+            qtbot.wait_until(manager.get_childtool(editor).isVisible)
+            xr.testing.assert_identical(_value(graph, editor), scan)
+        if source == "delayed":
+            assert len(reads) == (0 if action == "cancel" else 1)
+        if action != "open":
+            assert not node._childtool_indices
+            assert graph.entry_ids == entries
+            assert graph.revision_ids == revisions
+            assert manager._provenance_revisions.revision_ids == stored
+            assert manager._workspace_state.code_trust == trust
+
+
 @pytest.mark.parametrize("source", ["memory", "reopened", "derived"])
 def test_kspace_editor_shares_chunked_scan(manager_context, anglemap, tmp_path, source):
     import gc
@@ -6155,7 +6243,7 @@ def test_program_keeps_its_revision_when_an_output_closes_or_fails(
         xr.testing.assert_identical(node.current_public_data(), scan + 19)
 
 
-@pytest.mark.parametrize("action", ["replace", "filter", "refresh"])
+@pytest.mark.parametrize("action", ["replace", "filter", "refresh", "console"])
 def test_first_use_of_signed_input_waits_for_publication(
     manager_context, monkeypatch, tmp_path, action
 ):
@@ -6176,11 +6264,15 @@ def test_first_use_of_signed_input_waits_for_publication(
         manager._flush_idle_work(force=True)
         trust = manager._workspace_state.code_trust
         workspace = manager._workspace_controller
+        revisions = manager._provenance_revisions.revision_ids
         published = []
         failures = []
 
         def apply():
-            if action == "filter":
+            if action == "console":
+                result = ToolsNamespace(manager)[index] + 1
+                xr.testing.assert_identical(result.data, scan + 1)
+            elif action == "filter":
                 window.slicer_area.apply_filter_operation(
                     BoxcarFilterOperation(size={"x": 3})
                 )
@@ -6203,7 +6295,9 @@ def test_first_use_of_signed_input_waits_for_publication(
 
         monkeypatch.setattr(workspace, "_notify_code_trust_changed", record_publication)
         with monkeypatch.context() as patch:
-            if action == "filter":
+            if action == "console":
+                patch.setattr(workspace, "_commit_provenance_change", reject)
+            elif action == "filter":
                 patch.setattr(window.slicer_area, "_stage_display_filter", reject)
             else:
                 patch.setattr(operations, "_check_routines", reject)
@@ -6216,11 +6310,13 @@ def test_first_use_of_signed_input_waits_for_publication(
                 with pytest.raises(ValueError, match="Rejected first calculation"):
                     apply()
         assert uid not in operations.graph
+        assert manager._provenance_revisions.revision_ids == revisions
         assert not published
         assert manager._workspace_state.code_trust == trust
         assert apply()
         assert published == [operations.graph.current_revision(uid)]
         manifest = current_workspace_code_trust_manifest(manager)
+        assert manager._workspace_state.code_trust.manifest == manifest
         assert len(manifest.entries) == 1
         assert workspace.issue_code_execution_capability(manifest.entries) is not None
 

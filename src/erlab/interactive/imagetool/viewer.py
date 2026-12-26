@@ -4970,32 +4970,42 @@ class ImageSlicerArea(QtWidgets.QWidget):
         )
         manager = self._manager_instance if self._in_manager else None
 
-        target = None if manager is None else manager.target_from_slicer_area(self)
-        scan = (
-            manager._operations.displayed_operand(manager._node_for_target(target))
-            if manager is not None and target is not None
-            else self.displayed_data
-        )
-        tool = erlab.interactive.ktool(
-            scan,
-            cmap=cmap,
-            gamma=gamma,
-            # There is no caller variable to infer from a menu action.
-            data_name=self.watched_data_name or "data",
-            initial_normal_emission=initial_normal_emission,
-            initial_delta=initial_delta,
-            _initial_delta_from_guideline=initial_delta is not None,
-            options_model=(
-                manager.effective_interactive_options
-                if manager is not None
-                else self._options_model
-            ),
-            execute=False,
-        )
-        if tool is None:
-            return
-        self._declare_full_data_tool_input(tool)
-        self.add_tool_window(tool)
+        with contextlib.ExitStack() as opening:
+            capture = None
+            if (
+                manager is not None
+                and (node := manager.node_from_slicer_area(self)) is not None
+            ):
+                capture = functools.partial(
+                    opening.enter_context,
+                    manager._operations.displayed_operand(node, node.snapshot_token),
+                )
+            tool = erlab.interactive.ktool(
+                self.displayed_data,
+                cmap=cmap,
+                gamma=gamma,
+                # There is no caller variable to infer from a menu action.
+                data_name=self.watched_data_name or "data",
+                initial_normal_emission=initial_normal_emission,
+                initial_delta=initial_delta,
+                _initial_delta_from_guideline=initial_delta is not None,
+                _managed_input=capture,
+                options_model=(
+                    manager.effective_interactive_options
+                    if manager is not None
+                    else self._options_model
+                ),
+                execute=False,
+            )
+            if tool is None:
+                return
+            try:
+                self._declare_full_data_tool_input(tool)
+                self.add_tool_window(tool)
+            except Exception:
+                if capture is not None and not tool._is_in_manager():
+                    tool.deleteLater()
+                raise
 
     @QtCore.Slot()
     def open_in_meshtool(self) -> None:
