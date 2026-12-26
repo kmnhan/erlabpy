@@ -198,14 +198,15 @@ class _Calculations:
         return self.indices[key]
 
 
-def script_input_revisions(
+def _script_sources(
     spec: ToolProvenanceSpec, *, primary_only: bool = False
-) -> Iterator[str]:
-    """Find raw revision references not supplied by an inline producer."""
+) -> Iterator[str | None]:
+    """Visit raw inputs through nested programs. None marks a notebook input."""
     pending = [spec]
     while pending:
         current = pending.pop()
-        if current._recording is not None:
+        if current._recording is not None or not current.replay_inputs:
+            yield None
             continue
         inputs = current.replay_inputs
         for item in inputs:
@@ -223,6 +224,17 @@ def script_input_revisions(
                     yield key
             elif nested := item.parsed_provenance_spec():
                 pending.append(nested)
+            else:
+                yield None
+
+
+def script_input_revisions(
+    spec: ToolProvenanceSpec, *, primary_only: bool = False
+) -> Iterator[str]:
+    """Find raw revision references not supplied by an inline producer."""
+    for key in _script_sources(spec, primary_only=primary_only):
+        if key is not None:
+            yield key
 
 
 def detached_script(
@@ -402,6 +414,13 @@ class RecordedHistory(_Record):
             self.revision,
             primary_only=primary_only,
             checkpoint_inputs=inputs,
+        )
+
+    def has_recorded_script_inputs(self, key: str) -> bool:
+        """Check that every input of a script comes from this history."""
+        program = self.scripts.get(key)
+        return program is not None and all(
+            source in self.revisions for source in _script_sources(program)
         )
 
     def source_names(self, lineage: tuple[DataRevision, ...]) -> dict[str, str]:

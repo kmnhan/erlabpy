@@ -31,6 +31,7 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
     _normalize_legacy_script_input,
+    has_file_load_source,
     operation_group_range,
     parse_tool_provenance_spec,
     script_input_dependency_refs,
@@ -449,29 +450,30 @@ class _ProvenanceRevisionStore:
         spec = record.provenance_spec
         if spec is None or (not spec.replay_inputs and spec.file_load_source is None):
             return CheckpointInputs(inputs)
+        links: list[tuple[str, Follow | EarlierStep, str | None]] = [
+            (ref.name, Follow(ref.node_uid, ref.data_role), ref.revision_id)
+            for ref in script_input_dependency_refs(
+                spec, input_provenance_resolver=self.input_producer
+            )
+        ]
+        # A pin and a live operand can name the same revision. The set
+        # of retained arrays cannot distinguish these two slots.
+        fixed = False
+        for item in spec.replay_inputs:
+            if not item.follow_source:
+                fixed = True
+            elif item.node_uid is None:
+                # A script can read its own file, inline or by revision.
+                if has_file_load_source(self.input_producer(item)):
+                    continue
+                if (parent := item.producer_revision_id) is not None:
+                    links.append((item.name, EarlierStep(parent), parent))
+                else:
+                    fixed = True
         return CheckpointInputs(
             inputs,
-            tuple(
-                (ref.name, Follow(ref.node_uid, ref.data_role), ref.revision_id)
-                for ref in script_input_dependency_refs(
-                    spec,
-                    input_provenance_resolver=self.input_producer,
-                )
-            )
-            + tuple(
-                (item.name, EarlierStep(key), key)
-                for item in spec.replay_inputs
-                if item.node_uid is None
-                and item.follow_source
-                and (key := item.producer_revision_id) is not None
-            ),
-            # A pin and a live operand can name the same revision. The set
-            # of retained arrays cannot distinguish these two slots.
-            has_unbound_inputs=any(
-                not item.follow_source
-                or (item.node_uid is None and item.producer_revision_id is None)
-                for item in spec.replay_inputs
-            ),
+            tuple(links),
+            has_unbound_inputs=fixed,
             # A file and its selected variables share a single replay plan.
             # Only a calculation with inputs needs a separate graph binding.
             read=self._captured_data

@@ -8781,6 +8781,12 @@ def test_reload_after_replace_uses_one_scan_through_closed_program(
         )
         manager.reload_selected()
         xr.testing.assert_identical(tools[index].data, updated * 3 + 1)
+        # Both calculations start at the same recorded file. Copy Full Code
+        # must reconstruct the sum without asking for an intermediate array.
+        replay = _replay_node_history(node, {})
+        xr.testing.assert_identical(
+            replay[manager._operations.output_name(node.uid)], tools[index].data
+        )
 
 
 def test_closed_script_with_a_fixed_operand_keeps_its_result(

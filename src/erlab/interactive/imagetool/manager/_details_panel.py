@@ -1901,17 +1901,7 @@ class _DetailsPanelController:
                             watched_sources[revision.revision_id] = watched
                             reserved.add(watched[0])
                             continue
-                        # A script with recorded inputs belongs to this calculation.
-                        # A seed alone cannot establish a live notebook binding.
-                        program = history.scripts.get(revision.revision_id)
-                        if (
-                            program is not None
-                            and program.replay_inputs
-                            and all(
-                                item.producer_revision_id in history.revisions
-                                for item in program.replay_inputs
-                            )
-                        ):
+                        if history.has_recorded_script_inputs(revision.revision_id):
                             continue
                     checkpoint_name = self._recorded_input_name(revision, reserved)
                     if checkpoint_name is None:

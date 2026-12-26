@@ -741,8 +741,9 @@ def test_closed_source_reloads_keep_source_recipe_depth_and_transform_once(
 
 
 @pytest.mark.parametrize("approved", [False, True])
+@pytest.mark.parametrize("file_input", ["inline", "revision"])
 def test_selected_input_revert_preserves_exact_raw_revision_code_approval(
-    qtbot, monkeypatch, tmp_path, manager_context, approved
+    qtbot, monkeypatch, tmp_path, manager_context, approved, file_input
 ) -> None:
     from erlab._provenance._trust import provenance_code_trust_entries
     from erlab.interactive._code_trust import untrusted_document_trust
@@ -757,17 +758,21 @@ def test_selected_input_revert_preserves_exact_raw_revision_code_approval(
         IselOperation(kwargs={"x": slice(1, 3)}),
         IselOperation(kwargs={"y": slice(1, 5)}),
     )
-    raw_provenance = script(
-        ScriptCodeOperation(label="Add offset", code="derived = data + 7"),
-        start_label="Prepare raw input",
-        active_name="derived",
-        primary_input="data",
-        script_inputs=(
-            ScriptInput(name="data", provenance_spec=_manager_replay_file_spec(path)),
-        ),
-    )
     expected = (data + 7).isel(x=slice(1, 3))
     with manager_context() as manager:
+        source = _manager_replay_file_spec(path)
+        if file_input == "revision":
+            key = manager._provenance_revisions.add(data, source)
+            scan = ScriptInput(name="data", revision_id=key)
+        else:
+            scan = ScriptInput(name="data", provenance_spec=source)
+        raw_provenance = script(
+            ScriptCodeOperation(label="Add offset", code="derived = data + 7"),
+            start_label="Prepare raw input",
+            active_name="derived",
+            primary_input="data",
+            script_inputs=(scan,),
+        )
         raw = manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data + 7, _in_manager=True),
             provenance_spec=raw_provenance,
