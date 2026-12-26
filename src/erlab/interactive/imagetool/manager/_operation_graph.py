@@ -922,15 +922,19 @@ class _ManagedOperations(QtCore.QObject):
             )
 
     def _window_checkpoint_inputs(
-        self, node: _ManagedWindowNode, bindings: tuple[Binding, ...], *, reload: bool
-    ) -> tuple[Binding, ...] | None:
+        self,
+        node: _ManagedWindowNode,
+        bindings: tuple[tuple[str | None, Binding], ...],
+        *,
+        reload: bool,
+    ) -> tuple[tuple[str | None, Binding], ...] | None:
         """Find the inputs of a window that has no native calculation."""
         from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
 
         if not node.is_imagetool or node.output_id is not None:
             return None
         if node.has_source_binding:
-            return (Follow(self.manager._parent_node(node).uid),)
+            return ((None, Follow(self.manager._parent_node(node).uid)),)
         spec = node.provenance_spec
         if spec is None:
             return None
@@ -950,7 +954,9 @@ class _ManagedOperations(QtCore.QObject):
         self, program: CheckpointProgram, resources: ExitStack | None
     ) -> CheckpointStep | None:
         """Include legacy ImageTool calculations in the requesting graph update."""
-        bindings = tuple(selected for _, selected in program.inputs)
+        bindings: tuple[tuple[str | None, Binding], ...] = tuple(
+            (name, selected) for name, _, selected in program.inputs
+        )
         if program.entry_id is None:
             node = None
         else:
@@ -969,7 +975,7 @@ class _ManagedOperations(QtCore.QObject):
         observed = (
             resources.enter_context(ExitStack()) if resources is not None else None
         )
-        for binding in bindings:
+        for _, binding in bindings:
             if isinstance(binding, Follow) and not self.graph.has_source(
                 binding.entry_id
             ):

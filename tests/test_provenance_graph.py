@@ -632,7 +632,7 @@ def test_checkpoint_callback_cannot_mutate_a_stored_operand(graph, monkeypatch):
     source = graph.add_source("scan", xr.DataArray(1, attrs={"notes": []}))
     previous = graph.add_source("external", xr.DataArray(2))
     monkeypatch.setattr(
-        graph, "_plan_checkpoint", lambda *_: CheckpointStep((scan,), reject)
+        graph, "_plan_checkpoint", lambda *_: CheckpointStep(((None, scan),), reject)
     )
     graph.set_checkpoint_stale("external", stale=True)
     with pytest.raises(ValueError, match="Rejected checkpoint"):
@@ -3969,7 +3969,7 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
                 raise ValueError("failed checkpoint")
             return data * 3
 
-        return CheckpointStep((input_window,), evaluate)
+        return CheckpointStep(((None, input_window),), evaluate)
 
     class FinalScale(Scale):
         def apply(self, data):
@@ -8255,7 +8255,7 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
             staged.append((revision_id, revision))
             return 3 * data
 
-        return CheckpointStep((source,), evaluate)
+        return CheckpointStep(((None, source),), evaluate)
 
     def choose(updates, targets):
         assert targets == ("consumer",)

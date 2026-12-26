@@ -4307,6 +4307,9 @@ def test_selected_script_results_dedupe_nested_file_reload(
         updated.to_netcdf(source_path, engine="h5netcdf")
         manager.tree_view.selectionModel().clearSelection()
         select_tools(manager, derived_targets)
+        monkeypatch.setattr(
+            manager._operations, "_update_failed", lambda exc: pytest.fail(str(exc))
+        )
         manager.reload_selected()
 
         assert reads == [source_path]

@@ -1918,7 +1918,7 @@ class _LineageController:
         program: CheckpointProgram,
     ) -> LiveInputResolver:
         # Nested programs can reuse the same local input name.
-        planned = dict(program.inputs)
+        planned = {source: selected for _, source, selected in program.inputs}
         store = self._manager._provenance_revisions
 
         def resolve(item: ScriptInput) -> ResolvedReplayInput | None:

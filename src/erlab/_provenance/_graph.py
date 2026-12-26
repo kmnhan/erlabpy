@@ -255,7 +255,7 @@ class CheckpointProgram(typing.NamedTuple):
     revision_id: str
     producer_id: str
     reload: bool
-    inputs: tuple[tuple[Binding, Binding], ...]
+    inputs: tuple[tuple[str, Binding, Binding], ...]
 
 
 @dataclass(eq=False, slots=True, weakref_slot=True)
@@ -559,7 +559,8 @@ class CheckpointStep:
     graph installer may change a window or publish that metadata.
     """
 
-    inputs: tuple[Binding, ...]
+    # A linked slice uses its parent directly, without a script variable.
+    inputs: tuple[tuple[str | None, Binding], ...]
     evaluate: Callable[
         [
             str,
@@ -627,8 +628,10 @@ _Action: typing.TypeAlias = (
 def _step_inputs(step: _Action) -> tuple[Binding, ...]:
     if isinstance(step, Binding):
         return (step,)
-    if isinstance(step, CheckpointStep | _ToolStep):
+    if isinstance(step, _ToolStep):
         return step.inputs
+    if isinstance(step, CheckpointStep):
+        return tuple(source for _, source in step.inputs)
     if isinstance(step, Recipe):
         return tuple(source for _, source in step._captured.inputs)
     if isinstance(step, Application):
@@ -6050,8 +6053,12 @@ class ProvenanceGraph:
             stored.producer_id,
             reload,
             tuple(
-                (source, self._reload_binding(source, closed) if reload else source)
-                for _, source, _ in stored.links or ()
+                (
+                    name,
+                    source,
+                    self._reload_binding(source, closed) if reload else source,
+                )
+                for name, source, _ in stored.links or ()
             ),
         )
         return self._plan_checkpoint(program, resources)
@@ -6481,7 +6488,7 @@ class ProvenanceGraph:
         """Stage the same program against the graph's selected input revisions."""
         key = uuid.uuid4().hex
         inputs = {}
-        for source in step.inputs:
+        for _, source in step.inputs:
             revision, value = result.values[source]
             inputs[source] = revision, readonly_data(value)
         authorize = functools.partial(self._approval, approvals=result.approvals)
@@ -6496,7 +6503,9 @@ class ProvenanceGraph:
         if previous.links is not None:
             result.previous[key] = previous.record.revision_id
             links = []
-            for (name, _, _), source in zip(previous.links, step.inputs, strict=True):
+            for name, source in step.inputs:
+                if name is None:
+                    continue
                 used, value = inputs[source]
                 if isinstance(source, EarlierStep):
                     # The program now owns the newly loaded file branch.
