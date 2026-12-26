@@ -874,8 +874,10 @@ class _Evaluation:
             if key in existing:
                 # An editor without a preview can still hold its previous input.
                 continue
-            # New origins must not share a future evaluation with the original branch.
-            stored.producer_id = stored.record.revision_id
+            # Give native calculations independent evaluations. Stored scripts
+            # already run per branch and retain their reviewed code owner.
+            if stored.links is None:
+                stored.producer_id = stored.record.revision_id
             if stored.links:
                 links = []
                 for name, source, used in stored.links:

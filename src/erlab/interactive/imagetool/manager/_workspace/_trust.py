@@ -504,10 +504,16 @@ def owned_provenance_code_trust_entries(
         if uid is not None:
             authored.setdefault(uid, set()).add(entry.execution_identity())
     approved: dict[str, set[bytes]] = {}
+    approved_programs: dict[str, set[bytes]] = {}
     for entry in (*previous_entries, *execution_entries):
-        uid = owner(entry.location, node_paths)
-        if uid is None:
-            continue
+        match entry.location.split("/", 3):
+            case ["revisions", program_id, "provenance", _]:
+                owners, key = approved_programs, program_id
+            case _:
+                uid = owner(entry.location, node_paths)
+                if uid is None:
+                    continue
+                owners, key = approved, uid
         if (
             previous_trust.reason == CodeTrustReason.SIGNATURE
             and entry.document_identity() not in previous_trust.document_identities
@@ -517,7 +523,7 @@ def owned_provenance_code_trust_entries(
             previous_trust, (entry,)
         )
         if capability is not None:
-            approved.setdefault(uid, set()).add(entry.execution_identity())
+            owners.setdefault(key, set()).add(entry.execution_identity())
 
     def allowed_identities(uid: str) -> set[bytes]:
         identities: set[bytes] = set()
@@ -539,9 +545,13 @@ def owned_provenance_code_trust_entries(
         match entry.location.split("/", 3):
             case ["operation-graph", *_]:
                 continue
-            case ["revisions", revision_id, "provenance", _]:
-                if revision_id not in previous_revision_ids:
-                    new_revisions.setdefault(revision_id, []).append(entry)
+            case ["revisions", program_id, "provenance", _]:
+                # Storing an inline input by reference can renumber replay nodes.
+                # Carry approval only within the same recorded program.
+                if entry.execution_identity() in approved_programs.get(program_id, ()):
+                    entries.append(entry)
+                elif program_id not in previous_revision_ids:
+                    new_revisions.setdefault(program_id, []).append(entry)
                 continue
         uid = owner(entry.location, current_paths)
         if uid is not None and entry.execution_identity() in allowed_identities(uid):

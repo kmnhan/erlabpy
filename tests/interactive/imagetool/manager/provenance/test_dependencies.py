@@ -8801,6 +8801,60 @@ def test_script_reloads_a_closed_file_independently(
         xr.testing.assert_identical(tools[2].data, scan * 3)
 
 
+@pytest.mark.parametrize("replace", [False, True], ids=["script", "replaced"])
+def test_reload_in_new_window_preserves_review_without_approving_an_import(
+    manager_context, qtbot, tmp_path, monkeypatch, unsigned_console_workspace, replace
+):
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        tools, scan, changed, _ = _open_mixed_sum(manager, qtbot, monkeypatch, path)
+        index = show_legacy_script_result(
+            manager,
+            scan * 4,
+            (1,),
+            operation_label="Double again",
+            operation_code="derived = data_1 * 2",
+        )
+        if replace:
+            tools[index].replace(tools[index] + 1)
+        workspace = manager._workspace_controller
+        reviewed = current_workspace_code_trust_manifest(manager)
+        assert workspace.loading._load_workspace_file(
+            unsigned_console_workspace,
+            replace=False,
+            associate=False,
+            mark_dirty=True,
+            select=False,
+        )
+        paused = tuple(
+            entry
+            for entry in current_workspace_code_trust_manifest(manager).entries
+            if entry not in reviewed.entries
+        )
+        assert paused
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda _: "new",
+        )
+        fork = manager.ntools
+        manager.tree_view.clearSelection()
+        select_tools(manager, [index])
+        manager.reload_selected()
+        uid = manager._node_for_target(fork).uid
+        updated = changed * 5
+        updated.to_netcdf(path, engine="h5netcdf")
+        assert manager._operations.update(uid, reload=True)
+        expected = updated * 4 + 1 if replace else updated * 4
+        xr.testing.assert_identical(tools[fork].data, expected)
+        xr.testing.assert_identical(tools[0].data, scan)
+        assert workspace.issue_code_execution_capability(paused) is None
+
+
 @pytest.mark.parametrize(
     ("index", "replace", "factor"),
     [(1, False, 2), (1, True, 2), (2, False, 3), (4, False, 8), (3, True, 4)],

@@ -2049,6 +2049,11 @@ class _ManagedOperations(QtCore.QObject):
                             workspace.local_provenance_change(
                                 edited_entries=edits,
                                 execution_entries=edits,
+                                source_owners={
+                                    update.entry_id: (update.forked_from,)
+                                    for update in updates
+                                    if update.forked_from is not None
+                                },
                                 publish_trust=reviewed,
                             )
                         )
