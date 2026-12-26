@@ -3692,9 +3692,12 @@ def test_current_workspace_manifest_includes_distinct_pending_itool_provenance(
 
         current = current_workspace_code_trust_manifest(manager)
 
-    manifest = _workspace_manifest_from_attrs(attrs)
-    manifest["nodes"][0]["uid"] = node.uid
-    loaded = workspace_code_trust_manifest(manifest)
+        manifest = _workspace_manifest_from_attrs(attrs)
+        manifest["nodes"][0]["uid"] = node.uid
+        loaded = _loaded_workspace_trust(
+            manager, tmp_path / "pending.itws", manifest
+        ).manifest
+    assert loaded is not None
     assert current.entries == loaded.entries
     assert [entry.code for entry in current.entries] == ["derived = data + 1"]
 
@@ -4172,7 +4175,7 @@ def test_saved_legacy_concat_becomes_structured_without_code_approval(
         assert manager.code_trust_banner.isHidden()
         updated = first + 5
         manager.get_imagetool(0).slicer_area.replace_source_data(updated)
-        assert manager._lineage_controller._reload_script_derived_target(2)
+        assert manager._lineage_controller._reload_target(2)
         expected = xr.concat([updated, second], **kwargs)
         xr.testing.assert_identical(node.current_source_data(), expected)
         manager._workspace_controller.saving._save_workspace_document(workspace)
@@ -5005,10 +5008,10 @@ def test_checkpoint_revert_retains_partial_approval_at_its_owner(
         assert external.slicer_area._stored_code_authorizer(external_entries) is None
         source.slicer_area.replace_source_data(data + 10)
         for index, target in enumerate(targets, start=3):
-            assert manager._lineage_controller._reload_script_derived_target(index)
+            assert manager._lineage_controller._reload_target(index)
             xr.testing.assert_identical(target.current_source_data(), data + 13)
         assert external.slicer_area._stored_code_authorizer(external_entries) is None
-        assert not manager._lineage_controller._reload_script_derived_target(2)
+        assert not manager._lineage_controller._reload_target(2)
         xr.testing.assert_identical(external.current_source_data(), data + 3)
 
 
@@ -5108,7 +5111,7 @@ def test_mixed_checkpoint_revert_preserves_code_ownership(
             assert document_trust_has_trusted_lineage(
                 manager._workspace_state.code_trust
             )
-            assert manager._lineage_controller._reload_script_derived_target(6)
+            assert manager._lineage_controller._reload_target(6)
             xr.testing.assert_identical(captured.current_source_data(), data + 11)
             return
 
@@ -5144,7 +5147,7 @@ def test_mixed_checkpoint_revert_preserves_code_ownership(
             captured.provenance_spec, location_prefix="runtime"
         )
         assert captured.slicer_area._stored_code_authorizer(captured_entries) is None
-        assert not manager._lineage_controller._reload_script_derived_target(6)
+        assert not manager._lineage_controller._reload_target(6)
         xr.testing.assert_identical(captured.current_source_data(), data + 1)
 
 

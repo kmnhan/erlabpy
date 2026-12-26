@@ -1,4 +1,3 @@
-import contextlib
 import json
 import pathlib
 import sys
@@ -21,7 +20,7 @@ import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._mainwindow as manager_mainwindow
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.utils
-from erlab._provenance import Application, ProvenanceGraph, _kspace_conversion
+from erlab._provenance import Application, _kspace_conversion
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -4101,7 +4100,7 @@ def test_manager_reload_script_inputs_normalizes_derived_1d_stack_dim(
         assert manager._tool_graph.root_wrappers[1].snapshot_token != before_token
 
 
-def test_manager_reload_script_derived_target_reports_runtime_error(
+def test_manager_reload_script_reports_runtime_error(
     accept_dialog, manager_context
 ) -> None:
     data = xr.DataArray(np.arange(9.0).reshape(3, 3), dims=("x", "y"))
@@ -4120,7 +4119,7 @@ def test_manager_reload_script_derived_target_reports_runtime_error(
         original = node.snapshot_token
 
         def reload_result():
-            assert not manager._lineage_controller._reload_script_derived_target(target)
+            assert not manager._lineage_controller._reload_target(target)
 
         def check_error(dialog):
             assert "derived" in dialog.text()
@@ -4132,104 +4131,42 @@ def test_manager_reload_script_derived_target_reports_runtime_error(
         assert node.snapshot_token == original
 
 
-def test_manager_reload_script_derived_target_honors_trust_cancel(
-    monkeypatch: pytest.MonkeyPatch,
+def test_reload_unapproved_script_keeps_the_original_result(
+    manager_context, monkeypatch
 ) -> None:
-    spec = script(
-        ScriptCodeOperation(label="Copy", code="derived = data"),
-        start_label="Run script",
-        active_name="derived",
-    )
-    node = types.SimpleNamespace(
-        uid="node",
-        imagetool=object(),
-        is_imagetool=True,
-        has_source_binding=False,
-        provenance_spec=spec,
+    from erlab.interactive._code_trust import untrusted_document_trust
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
     )
 
-    def rebuild(*_args, **_kwargs):
-        raise manager_widgets._TrustedProvenanceReplayCancelled
-
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-        _dependency_tracker=types.SimpleNamespace(),
-        _workspace_controller=types.SimpleNamespace(
-            local_provenance_change=lambda **_kwargs: contextlib.nullcontext()
-        ),
-        _node_for_target=lambda _target: node,
-        _extensions=types.SimpleNamespace(
-            execution=types.SimpleNamespace(
-                capture_replay_sources=lambda: contextlib.nullcontext(object())
-            )
-        ),
-    )
-    controller = manager_lineage._LineageController(typing.cast("typing.Any", manager))
-    monkeypatch.setattr(controller, "_rebuild_script_provenance", rebuild)
-
-    assert not controller._reload_script_derived_target("node")
-
-
-def test_manager_reload_script_derived_target_rejects_non_imagetool_result(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    spec = script(
-        ScriptCodeOperation(label="Copy", code="derived = data"),
-        start_label="Run script",
-        active_name="derived",
-    )
-    node = types.SimpleNamespace(
-        uid="node",
-        imagetool=object(),
-        is_imagetool=True,
-        has_source_binding=False,
-        display_text="Scan",
-        provenance_spec=spec,
-        data_for_role=lambda _role: xr.DataArray([1.0], dims=("x",)),
-    )
-    result = types.SimpleNamespace(
-        data=xr.DataArray(np.ones((2, 2)), dims=("x", "y")),
-        provenance_spec=spec,
-    )
-    dialogs: list[str] = []
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-        _dependency_tracker=types.SimpleNamespace(),
-        _workspace_controller=types.SimpleNamespace(
-            local_provenance_change=lambda **_kwargs: contextlib.nullcontext()
-        ),
-        _node_for_target=lambda _target: node,
-        _extensions=types.SimpleNamespace(
-            execution=types.SimpleNamespace(
-                capture_replay_sources=lambda: contextlib.nullcontext(object())
-            )
-        ),
-    )
-    controller = manager_lineage._LineageController(typing.cast("typing.Any", manager))
-    monkeypatch.setattr(
-        controller,
-        "_rebuild_script_provenance",
-        lambda *_args, **_kwargs: result,
-    )
-    monkeypatch.setattr(
-        controller,
-        "_reload_incompatibility_details",
-        lambda *_args: "incompatible",
-    )
-    monkeypatch.setattr(
-        controller,
-        "_prompt_incompatible_reload_commit",
-        lambda _details: "new",
-    )
-    monkeypatch.setattr(erlab.interactive, "itool", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(
-        erlab.interactive.utils.MessageDialog,
-        "critical",
-        lambda _parent, _title, text, **_kwargs: dialogs.append(text),
-    )
-
-    assert not controller._reload_script_derived_target("node")
-    assert dialogs == ["An error occurred while opening reloaded data."]
+    data = xr.DataArray(np.arange(9.0).reshape(3, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        source = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        target = show_legacy_script_result(
+            manager,
+            data * 2,
+            (source,),
+            operation_label="Double",
+            operation_code="derived = data_0 * 2",
+        )
+        manager.get_imagetool(source).slicer_area.replace_source_data(data + 1)
+        manager._flush_idle_work(force=True)
+        node = manager._node_for_target(target)
+        token = node.snapshot_token
+        inventory = current_workspace_code_trust_manifest(manager)
+        workspace = manager._workspace_controller
+        workspace._set_workspace_code_trust(untrusted_document_trust(inventory))
+        monkeypatch.setattr(
+            erlab.interactive.utils.MessageDialog,
+            "critical",
+            lambda *args, **kwargs: pytest.fail("A blocked reload reported an error"),
+        )
+        assert not manager._lineage_controller._reload_target(target)
+        assert node.snapshot_token == token
+        xr.testing.assert_identical(node.current_source_data(), data * 2)
+        assert current_workspace_code_trust_manifest(manager) == inventory
 
 
 def test_manager_reload_script_inputs_use_physical_nonuniform_dims(
@@ -4765,7 +4702,7 @@ def test_manager_reload_script_inputs_reuses_shared_recorded_file_prefix(
             "_prompt_incompatible_reload_commit",
             lambda _details: "replace",
         )
-        assert manager._lineage_controller._reload_script_derived_target(2)
+        assert manager._lineage_controller._reload_target(2)
 
         xr.testing.assert_identical(
             manager.get_imagetool(2).slicer_area.data,
@@ -5192,8 +5129,8 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             )
             patch.setattr(
                 manager._lineage_controller,
-                "_reload_script_derived_target",
-                lambda target, **_kwargs: reload_targets.append(target),
+                "_reload_target",
+                lambda target: reload_targets.append(target),
             )
             FakeMessageBox.clicked_index = 0
             manager._lineage_controller._show_dependency_reload_dialog(0)

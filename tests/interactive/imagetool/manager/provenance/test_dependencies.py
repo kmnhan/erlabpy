@@ -2280,7 +2280,7 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
 
         source._set_source_auto_update(False)
         if manual_reload:
-            assert not manager._lineage_controller._reload_target_with_continuations(
+            assert not manager._lineage_controller._reload_target(
                 source_uid,
                 (target_uid,),
             )
@@ -8655,6 +8655,50 @@ def _open_mixed_sum(manager, qtbot, monkeypatch, path):
 
     monkeypatch.setattr(graph, "_read_file", read)
     return tools, scan, changed, reads
+
+
+@pytest.mark.parametrize("command", ["imagetool", "manager"])
+@pytest.mark.parametrize("history", ["original", "reverted", "closed"])
+def test_reload_recorded_result_reads_the_current_file(
+    manager_context, qtbot, tmp_path, monkeypatch, command, history
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        index = _double_first_scan(manager, scan)
+        if history == "closed":
+            manager.remove_imagetool(0)
+        elif history == "reverted":
+            tools = ToolsNamespace(manager)
+            tools[index].replace(tools[index] + 1)
+            node = manager._node_for_target(index)
+            manager._set_metadata_node(node)
+            editor = manager._provenance_edit_controller
+            monkeypatch.setattr(editor, "_confirm_revert", lambda: True)
+            editor.revert_row(node.derivation_display_rows[-2])
+        manager._flush_idle_work(force=True)
+        for turn in (1, 2):
+            if turn == 2:
+                _reopen_history(manager, index, tmp_path / "recorded.itws")
+            area = manager.get_imagetool(index).slicer_area
+            expected = scan + turn * 10
+            updated = tmp_path / "updated.h5"
+            expected.to_netcdf(updated, engine="h5netcdf")
+            updated.replace(path)
+            if command == "imagetool":
+                assert area.reloadable
+                area.reload()
+            else:
+                manager.tree_view.clearSelection()
+                select_tools(manager, [index])
+                manager.reload_selected()
+            xr.testing.assert_identical(area.displayed_data, expected * 2)
+            if history != "closed":
+                xr.testing.assert_identical(
+                    manager.get_imagetool(0).slicer_area.displayed_data, expected
+                )
 
 
 @pytest.mark.parametrize("recorded_sum", [False, True], ids=["native", "recorded"])

@@ -246,9 +246,7 @@ def test_reopened_results_share_unchanged_chunked_scan(
         assert controller.loading._load_workspace_file(
             workspace, replace=True, associate=True, mark_dirty=False, select=False
         )
-        assert manager._lineage_controller._reload_script_derived_target(
-            0, reload_files=True
-        )
+        assert manager._lineage_controller._reload_target(0)
         controller.saving._save_workspace_document(workspace)
         for index in (0, 1):
             (item,) = manager._node_for_target(index).provenance_spec.replay_inputs

@@ -3242,7 +3242,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             manager is None
             or provenance_spec is None
             or provenance_spec.kind != "script"
-            or not provenance_spec.script_inputs
+            or not provenance_spec.replay_inputs
         ):
             return None
         return manager
@@ -3256,7 +3256,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         target = manager.target_from_slicer_area(self)
         if isinstance(target, int):
             uid = manager._node_for_target(target).uid
-            return (manager, uid) if manager._operations.graph.has_recipe(uid) else None
+            return (
+                (manager, uid) if manager._operations.graph.owns_inputs(uid) else None
+            )
         if not isinstance(target, str):
             return None
         if manager._reload_target_for_child(target) is None:

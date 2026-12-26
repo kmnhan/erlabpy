@@ -532,7 +532,7 @@ def test_revert_selected_input_uses_saved_raw_prefix_and_reloads_current_file(
             xr.testing.assert_identical(
                 node.slicer_area._data, expected.transpose(*selected.dims)
             )
-            assert manager._lineage_controller._reload_script_derived_target(node.index)
+            assert manager._lineage_controller._reload_target(node.index)
             xr.testing.assert_identical(
                 node.slicer_area._data, prepare(data + 200).isel(x=slice(1, 3))
             )
@@ -588,7 +588,7 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
         node = manager._node_for_target(target)
         for offset in (100, 200):
             (data + offset).to_netcdf(path, engine="h5netcdf", mode="w")
-            assert manager._lineage_controller._reload_script_derived_target(target)
+            assert manager._lineage_controller._reload_target(target)
             xr.testing.assert_identical(
                 node.slicer_area._data,
                 source_spec.apply(data + offset).assign_attrs(later=True),
@@ -624,7 +624,7 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
                 current.model_copy(update={"script_inputs": (source,)})
             )
             (data + 250).to_netcdf(path, engine="h5netcdf", mode="w")
-            assert manager._lineage_controller._reload_script_derived_target(target)
+            assert manager._lineage_controller._reload_target(target)
             xr.testing.assert_identical(
                 node.slicer_area._data,
                 source_spec.apply(data + 200).assign_attrs(later=True),
@@ -670,9 +670,7 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
         # The next reload must respect both direct pins and pins in a
         # saved input, regardless of how the workspace represented them.
         (data + 400).to_netcdf(path, engine="h5netcdf", mode="w")
-        assert manager._lineage_controller._reload_target_with_continuations(
-            node.index, ()
-        )
+        assert manager._lineage_controller._reload_target(node.index, ())
         xr.testing.assert_identical(
             node.slicer_area._data,
             (data + (400 if pin_at is None else 200)).isel(x=slice(1, 3)),
@@ -732,7 +730,7 @@ def test_closed_source_reloads_keep_source_recipe_depth_and_transform_once(
         depth = None
         for offset in (100, 200, 300):
             (data + offset).to_netcdf(path, engine="h5netcdf", mode="w")
-            assert manager._lineage_controller._reload_script_derived_target(target)
+            assert manager._lineage_controller._reload_target(target)
             xr.testing.assert_identical(
                 node.slicer_area._data,
                 source_spec.apply(data + offset).assign_attrs(result=True),
@@ -855,10 +853,7 @@ def test_selected_input_revert_preserves_exact_raw_revision_code_approval(
             external_node.slicer_area._stored_code_authorizer(external_entries) is None
         )
         (data + 100).to_netcdf(path, engine="h5netcdf", mode="w")
-        assert (
-            manager._lineage_controller._reload_script_derived_target(target)
-            is approved
-        )
+        assert manager._lineage_controller._reload_target(target) is approved
         xr.testing.assert_identical(
             node.slicer_area._data,
             (data + 107).isel(x=slice(1, 3)) if approved else expected,
@@ -1167,7 +1162,7 @@ def test_exact_selected_checkpoint_revert_keeps_pin_without_replaying_fit(
         }
         (data + 100).to_netcdf(path, engine="h5netcdf", mode="w")
         for node in nodes:
-            assert manager._lineage_controller._reload_script_derived_target(node.index)
+            assert manager._lineage_controller._reload_target(node.index)
             xr.testing.assert_identical(node.slicer_area._data, selected)
 
 
@@ -2153,8 +2148,9 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         assert not manager._metadata_delete_step_action.isEnabled()
 
 
-def test_reload_output_failure_precedes_node_and_capture_adoption(
-    qtbot, manager_context
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_reload_reads_a_deferred_result_once_before_publication(
+    monkeypatch, manager_context, unavailable
 ) -> None:
     import dask.array as da
     from dask import delayed
@@ -2163,33 +2159,66 @@ def test_reload_output_failure_precedes_node_and_capture_adoption(
 
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
 
-    @delayed
-    def fail():
-        raise OSError("output source unavailable")
+    values = data.values + 2
+    reads = 0
 
-    output = data.copy(data=da.from_delayed(fail(), shape=(2, 3), dtype=float))
+    @delayed
+    def read():
+        nonlocal reads
+        reads += 1
+        if unavailable:
+            raise OSError("output source unavailable")
+        return values
+
+    output = data.copy(data=da.from_delayed(read(), shape=data.shape, dtype=float))
+    output = output.chunk({"y": 2})
     with manager_context() as manager:
+        store = manager._provenance_revisions
+        raw = store.add(data)
+        spec = script(
+            start_label="Recorded input",
+            primary_input="raw",
+            active_name="raw",
+            script_inputs=(
+                ScriptInput(name="raw", revision_id=raw, follow_source=False),
+            ),
+        )
         index = manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(data), show=False
+            erlab.interactive.imagetool.ImageTool(data),
+            provenance_spec=spec,
+            show=False,
         )
         node = manager._node_for_target(index)
         original_spec = node.provenance_spec
         original_snapshot = node.snapshot_token
-        store = manager._provenance_revisions
-        revisions = store.stage()
-        revisions.add(data)
-        result = _ProvenanceReplayResult(output, full_data(), revisions)
+        staged = store.stage()
+        staged.add(data)
+        result = _ProvenanceReplayResult(output, spec, staged)
+        monkeypatch.setattr(
+            manager._lineage_controller, "_evaluate_checkpoint", lambda *args: result
+        )
         initial = store.revision_ids
-        with pytest.raises(OSError, match="output source unavailable"):
-            manager._lineage_controller._replace_script_reload_target(node, result)
-        assert store.revision_ids == initial
-        assert node.provenance_spec == original_spec
-        assert node.snapshot_token == original_snapshot
-        xr.testing.assert_identical(node.current_source_data(), data)
-        assert isinstance(output.data, da.Array)
+        failures = []
+        monkeypatch.setattr(manager._operations, "_update_failed", failures.append)
+        updated = manager._lineage_controller._reload_target(index)
+        if unavailable:
+            assert not updated
+            (failure,) = failures
+            assert isinstance(failure, OSError)
+            assert store.revision_ids == initial
+            assert node.provenance_spec == original_spec
+            assert node.snapshot_token == original_snapshot
+            xr.testing.assert_identical(node.current_source_data(), data)
+        else:
+            assert updated
+            values[:] = -1
+            current = node.current_source_data()
+            assert current.chunks == output.chunks
+            xr.testing.assert_identical(current.compute(), data + 2)
+        assert reads == 1
 
 
-@pytest.mark.parametrize("choice", ["cancel", "new", "replace"])
+@pytest.mark.parametrize("choice", ["cancel", "new", "replace", "failed_new"])
 def test_reloaded_fallback_captures_exist_before_publication(
     qtbot, monkeypatch, manager_context, choice: str
 ) -> None:
@@ -2224,10 +2253,20 @@ def test_reloaded_fallback_captures_exist_before_publication(
             show=False,
         )
         node = manager._node_for_target(index)
+        failures = []
+        if choice == "failed_new":
+            register = manager._register_root_wrapper
+
+            def reject(wrapper):
+                register(wrapper)
+                raise OSError("Could not open result")
+
+            monkeypatch.setattr(manager, "_register_root_wrapper", reject)
+            monkeypatch.setattr(manager._operations, "_update_failed", failures.append)
         monkeypatch.setattr(
             manager._lineage_controller,
             "_prompt_incompatible_reload_commit",
-            lambda _details: choice,
+            lambda _details: "new" if choice == "failed_new" else choice,
         )
         observed: list[str] = []
 
@@ -2244,13 +2283,17 @@ def test_reloaded_fallback_captures_exist_before_publication(
 
         manager._sigReloadLinkers.connect(check_published_inputs)
         initial = store.revision_ids
-        assert manager._lineage_controller._reload_script_derived_target(index) is (
-            choice != "cancel"
-        )
-        if choice == "cancel":
+        accepted = manager._lineage_controller._reload_target(index)
+        if choice in {"cancel", "failed_new"}:
+            assert not accepted
+            if choice == "failed_new":
+                (failure,) = failures
+                assert isinstance(failure, OSError)
+            assert manager.ntools == 1
             assert store.revision_ids == initial
             xr.testing.assert_identical(node.current_source_data(), current)
         else:
+            assert accepted
             target = manager._node_for_target(1) if choice == "new" else node
             captured = target.provenance_spec.script_inputs[0].revision_id
             assert captured is not None

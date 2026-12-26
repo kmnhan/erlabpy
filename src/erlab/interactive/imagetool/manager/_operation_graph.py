@@ -30,7 +30,12 @@ from erlab._provenance import (
     ProvenanceGraph,
     Recipe,
 )
-from erlab._provenance._checkpoint import FileReads, protected_data, same_input
+from erlab._provenance._checkpoint import (
+    FileReads,
+    checkpoint_data,
+    protected_data,
+    same_input,
+)
 from erlab._provenance._document import detached_script
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
@@ -1079,6 +1084,9 @@ class _ManagedOperations(QtCore.QObject):
                     result = lineage._evaluate_checkpoint(
                         node, program, inputs, files, authorize
                     )
+                    # A stored program publishes a checkpoint. Resolve its
+                    # deferred reads before accepting the program or its inputs.
+                    data = checkpoint_data(result.data)
                 validate_sources = capture.require_current_for_publication
             except _TrustedProvenanceReplayCancelled as exc:
                 raise CancelledError(
@@ -1113,12 +1121,12 @@ class _ManagedOperations(QtCore.QObject):
                         source_owner_uid=owner,
                         graph_owned=True,
                     )
-                    self.revisions.attach_checkpoint(key, protected_data(result.data))
+                    self.revisions.attach_checkpoint(key, data)
                 return recorded
 
             self._pending_checkpoints[key] = install
             resources.callback(self._pending_checkpoints.pop, key)
-            return result.data
+            return data
 
         return CheckpointStep(bindings, evaluate, check_current)
 
@@ -1285,6 +1293,7 @@ class _ManagedOperations(QtCore.QObject):
         token = node.snapshot_token
         previous = node.snapshot_revision_bindings()
         observation = ExitStack()
+        observation.callback(self.graph.restore_inputs_on_failure(node))
 
         def restore() -> None:
             if node.snapshot_token == token and not self.graph.has_followers(node.uid):

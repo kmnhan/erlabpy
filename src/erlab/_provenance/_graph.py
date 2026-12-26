@@ -2759,6 +2759,8 @@ class ProvenanceGraph:
             if rollback is not None:
                 # A retained traceback can hold the proposed readers alive.
                 # Remove only IDs first exposed by this observation.
+                for owner in update.readers:
+                    rollback.callback(self.restore_inputs_on_failure(owner))
                 for key in update.revisions:
                     if key not in self._revisions:
                         rollback.callback(self._revisions.pop, key, None)
@@ -6058,13 +6060,11 @@ class ProvenanceGraph:
         return historical
 
     def _closed_file_branch(
-        self, binding: Follow, known: Collection[str] = ()
+        self, root: str, known: Collection[str] = ()
     ) -> dict[str, tuple[str, ...]] | None:
         """Find the recorded steps of a branch that leads only to closed files."""
-        if binding.entry_id not in self._closed:
-            return None
         branch: dict[str, tuple[str, ...]] = {}
-        pending = [self._bound_revision(binding)]
+        pending = [root]
         while pending:
             key = pending.pop()
             if key in branch or key in known:
@@ -6101,12 +6101,26 @@ class ProvenanceGraph:
 
     def can_reload_closed(self, binding: Follow) -> bool:
         """Check whether Reload can rebuild this closed input from files."""
-        return self._closed_file_branch(binding) is not None
+        return (
+            binding.entry_id in self._closed
+            and self._closed_file_branch(self._bound_revision(binding)) is not None
+        )
 
-    def _reload_binding(self, binding: Binding, closed: dict[str, Binding]) -> Binding:
-        if not isinstance(binding, Follow):
+    def _reload_binding(
+        self, binding: Binding, closed: dict[str, Binding], applied: str | None = None
+    ) -> Binding:
+        if not isinstance(binding, Follow) or binding.entry_id in self._entries:
             return binding
-        branch = self._closed_file_branch(binding, closed)
+        # A window can close before its first follower enters the graph.
+        # In that case the program still identifies the scan it actually used.
+        root = (
+            self._bound_revision(binding)
+            if binding.entry_id in self._closed
+            else applied
+        )
+        if root is None:
+            return binding
+        branch = self._closed_file_branch(root, closed)
         if branch is None:
             return binding
 
@@ -6127,7 +6141,7 @@ class ProvenanceGraph:
                 code_owner=applied.code_owner,
             )
             closed[key] = EarlierStep(key, PendingRecipe(recorded))
-        return closed[self._bound_revision(binding)]
+        return closed[root]
 
     def _checkpoint_step(
         self,
@@ -6152,7 +6166,7 @@ class ProvenanceGraph:
                 return source
             if uid is None and key in closed and used is not None:
                 return closed[used]
-            return self._reload_binding(source, closed)
+            return self._reload_binding(source, closed, used)
 
         program = CheckpointProgram(
             uid,
@@ -6606,14 +6620,20 @@ class ProvenanceGraph:
         if previous.links is not None:
             stored.has_unbound_inputs = previous.has_unbound_inputs
             result.previous[key] = previous.record.revision_id
-            # A released script can use a recorded fallback for an absent
-            # window. The fallback supplies a value, not a new binding.
+            # Keep an absent window's fallback unless this reload has
+            # replaced it with the new revision of its recorded file.
+            reloaded = {
+                source.revision_id
+                for _, source in step.inputs
+                if isinstance(source, EarlierStep)
+            }
             links = [
                 link
                 for link in previous.links
                 if isinstance(binding, Follow)
                 and isinstance(link[1], Follow)
                 and not self.has_source(link[1].entry_id)
+                and link[2] not in reloaded
             ]
             for name, source in step.inputs:
                 if name is None:

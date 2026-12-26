@@ -23,7 +23,6 @@ from erlab._provenance._model import (
     ScriptInputDataRole,
     ScriptInputDependencyRef,
     ToolProvenanceSpec,
-    failure_message,
     has_file_load_source,
     rebase_script_input_node_uids,
     rebase_script_inputs_node_uids,
@@ -38,7 +37,6 @@ from erlab._provenance._replay import (
 from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import execution_capability_allows
-from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool._provenance._execution import (
     _memoized_live_input_resolver,
     _script_replay_validation,
@@ -272,7 +270,7 @@ class _LineageController:
         msg_box.setDefaultButton(typing.cast("QtWidgets.QPushButton", reload_button))
         msg_box.exec()
         if msg_box.clickedButton() is reload_button:
-            self._reload_target_with_continuations(target, ())
+            self._reload_target(target)
 
     def _file_load_source_unavailable_reason(
         self,
@@ -958,7 +956,7 @@ class _LineageController:
     ) -> _InputResolutionPlan | typing.Literal["deferred", "failed"]:
         if plan.unavailable_reason is not None:
             return "failed"
-        deferred = False
+        deferred: set[str] = set()
         target_uid = plan.target_uid
         if target_uid is None:
             return "failed"
@@ -968,6 +966,16 @@ class _LineageController:
             if node is None:
                 return "failed"
             if kind != "refresh" and uid in reloaded_uids:
+                continue
+            # The input actions are in dependency order. A deferred tool
+            # still displays its previous result until it signals completion.
+            if deferred and (
+                waiting := deferred.intersection(tracker.source_uids(uid))
+            ):
+                for source in waiting:
+                    tracker.queue_source_refresh(source, uid)
+                tracker.queue_source_refresh(uid, target_uid)
+                deferred.add(uid)
                 continue
             if (
                 kind == "apply"
@@ -980,18 +988,7 @@ class _LineageController:
                 reloaded_uids.add(uid)
                 continue
             if kind == "reload":
-                if self._manager._operations.graph.owns_inputs(uid):
-                    self._manager._operations.update(
-                        uid, reload=True, reloaded_uids=reloaded_uids
-                    )
-                elif self._node_can_reload_script_inputs(node):
-                    self._reload_script_derived_target(
-                        uid,
-                        continuation_uids=() if target_uid == uid else (target_uid,),
-                        reloaded_uids=reloaded_uids,
-                    )
-                elif node.reload_source_data():
-                    reloaded_uids.add(uid)
+                self._reload_target(uid, reloaded_uids=reloaded_uids)
                 updated = uid in reloaded_uids
             elif kind == "refresh":
                 updated = self._refresh_source_chain_to_uid(uid)
@@ -1016,13 +1013,13 @@ class _LineageController:
                     blocker = boundary
             if blocker is None:
                 if tracker.source_refresh_queued(uid, target_uid):
-                    deferred = True
+                    deferred.add(uid)
                     continue
                 return "failed"
             if blocker.uid != uid:
                 tracker.queue_source_refresh(blocker.uid, uid)
             tracker.queue_source_refresh(uid, target_uid)
-            deferred = True
+            deferred.add(uid)
         if deferred:
             return "deferred"
         plan = self._input_resolution_plan(
@@ -1263,16 +1260,19 @@ class _LineageController:
             revisions=revisions,
         )
 
+    @staticmethod
+    def _has_script_inputs(node: _ManagedWindowNode) -> bool:
+        if not node.is_imagetool:
+            return False
+        spec = node.provenance_spec
+        return spec is not None and spec.kind == "script" and bool(spec.replay_inputs)
+
     def _node_can_reload_script_inputs(
         self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> bool:
-        spec = node.provenance_spec
         return (
-            node.is_imagetool
+            self._has_script_inputs(node)
             and self._manager._extensions.unavailable_reason_for_node(node.uid) is None
-            and spec is not None
-            and spec.kind == "script"
-            and bool(spec.replay_inputs)
             and self._node_reload_unavailable_reason(node) is None
         )
 
@@ -1372,7 +1372,7 @@ class _LineageController:
             self._manager._node_for_target(target)
         ):
             return False
-        return not execute or self._reload_script_derived_target(target)
+        return not execute or self._reload_target(target)
 
     def _provenance_source_uids(self, nodes: Iterable[_ManagedWindowNode]) -> set[str]:
         """Find source windows, including closed windows in a recorded input."""
@@ -1721,17 +1721,10 @@ class _LineageController:
         reload_target = self._reload_target_for_child(uid)
         if reload_target is None:
             return False
-        return self._reload_target_with_continuations(
+        return self._reload_target(
             reload_target,
             () if reload_target == uid else (uid,),
         )
-
-    def _script_uses_graph(self, node: _ManagedWindowNode) -> bool:
-        """Stage named inputs together, including the first update of a saved script."""
-        if not node.is_imagetool or node.has_source_binding:
-            return False
-        spec = node.provenance_spec
-        return spec is not None and spec.kind == "script" and bool(spec.replay_inputs)
 
     def _stageable_selection(self, uid: str, roots: Collection[str]) -> bool:
         """Keep a selected chain of older slices in the source transaction."""
@@ -1746,22 +1739,23 @@ class _LineageController:
             node = self._manager._parent_node(node)
         return True
 
-    def _reload_target_with_continuations(
+    def _reload_target(
         self,
         target: int | str,
-        target_uids: Sequence[str],
+        target_uids: Sequence[str] = (),
         *,
         reloaded_uids: set[str] | None = None,
         additional: Sequence[str] = (),
         also_open: Sequence[str] = (),
     ) -> bool:
+        """Reload the selected sources together, then resume dependent tools."""
         node = self._manager._node_for_target(target)
         reloaded_uids = set() if reloaded_uids is None else reloaded_uids
         if node.uid in reloaded_uids:
             reloaded = True
         elif self._manager._operations.graph.owns_inputs(
             node.uid
-        ) or self._script_uses_graph(node):
+        ) or self._has_script_inputs(node):
             roots = {node.uid, *additional}
             selections = [
                 uid for uid in target_uids if self._stageable_selection(uid, roots)
@@ -1780,13 +1774,6 @@ class _LineageController:
                 continuation_uids=target_uids,
                 force_live_reload=True,
                 reloaded_uids=reloaded_uids,
-            )
-        elif self._node_can_reload_script_inputs(node):
-            reloaded = self._reload_script_derived_target(
-                target,
-                continuation_uids=target_uids,
-                reloaded_uids=reloaded_uids,
-                reload_files=True,
             )
         else:
             reloaded = node.reload_source_data()
@@ -2017,7 +2004,7 @@ class _LineageController:
                 and self.dependency_status_for_uid(uid) == "current"
             ):
                 return True
-            return self._reload_script_derived_target(uid)
+            return self._manager._operations.update(uid)
         try:
             node = self._manager._child_node(uid)
         except KeyError:
@@ -2328,7 +2315,7 @@ class _LineageController:
             uid
             for uid in selected
             if not graph.owns_inputs(uid)
-            and self._script_uses_graph(self._manager._node_for_target(uid))
+            and self._has_script_inputs(self._manager._node_for_target(uid))
         }
         try:
             groups = graph.plan_reloads(selected, scripts=scripts)
@@ -2354,7 +2341,7 @@ class _LineageController:
                 for key in group.entries
                 for child in child_targets.get(selected[key], ())
             ]
-            self._reload_target_with_continuations(
+            self._reload_target(
                 selected[uid],
                 children,
                 reloaded_uids=reloaded_uids,
@@ -2462,135 +2449,6 @@ class _LineageController:
         if clicked is cancel_button:
             return "cancel"
         return "cancel"
-
-    def _replace_script_reload_target(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        result: _ProvenanceReplayResult,
-    ) -> None:
-        node.replace_with_detached_data(
-            result.data,
-            result.provenance_spec,
-            propagate_descendants=True,
-            preserve_filter=True,
-            replay_source_data=node.replay_source_data,
-            primary_checkpoint_required=False,
-            on_commit=functools.partial(
-                result.commit_revisions, self._manager._provenance_revisions
-            ),
-        )
-        self._manager.tree_view.refresh(node.uid)
-        self._resume_pending_source_refreshes(node.uid)
-
-    def _reload_script_derived_target(
-        self,
-        target: int | str,
-        *,
-        continuation_uids: Sequence[str] = (),
-        reloaded_uids: set[str] | None = None,
-        reload_files: bool = False,
-    ) -> bool:
-        node = self._manager._node_for_target(target)
-        if node.imagetool is None and not node.materialize_pending_workspace_payload():
-            return False
-        spec = node.provenance_spec
-        if spec is None:
-            return False
-        if self._script_uses_graph(node) and (
-            reload_files
-            or node.source_state != "fresh"
-            or self.dependency_status_for_uid(node.uid) == "changed"
-        ):
-            updated = self._manager._operations.update(
-                node.uid, reload=reload_files, reloaded_uids=reloaded_uids
-            )
-            if updated and reloaded_uids is not None:
-                reloaded_uids.add(node.uid)
-            return updated
-        reloaded_uids = set() if reloaded_uids is None else reloaded_uids
-        plan = self._input_resolution_plan(
-            spec.replay_inputs,
-            target_node_uid=node.uid,
-            reload_files=reload_files,
-        )
-        plan = self._execute_input_resolution_plan(
-            plan,
-            reloaded_uids=reloaded_uids,
-        )
-        if isinstance(plan, str):
-            if plan == "deferred":
-                for continuation_uid in continuation_uids:
-                    self._manager._dependency_tracker.queue_source_refresh(
-                        node.uid,
-                        continuation_uid,
-                    )
-            return False
-        created_uids: list[str] = []
-        with (
-            self._manager._workspace_controller.local_provenance_change(
-                source_owners=lambda: dict.fromkeys(created_uids, (node.uid,))
-            ),
-            self._manager._extensions.execution.capture_replay_sources() as publication,
-        ):
-            try:
-                result = self._rebuild_script_provenance(
-                    spec,
-                    target_node_uid=node.uid,
-                )
-            except _TrustedProvenanceReplayCancelled:
-                return False
-            except Exception as exc:
-                erlab.interactive.utils.MessageDialog.critical(
-                    self._manager,
-                    "Could Not Reload Data",
-                    failure_message(exc),
-                )
-                return False
-
-            choice = self._choose_reload_commit({node.uid: result.data})
-            match choice:
-                case "replace":
-                    publication.require_current_for_publication()
-                    self._replace_script_reload_target(node, result)
-                    self._manager._status_bar.showMessage(
-                        "Reloaded data from inputs", 5000
-                    )
-                    publication.publish()
-                    reloaded_uids.add(node.uid)
-                    return True
-                case "new":
-                    tool = erlab.interactive.itool(
-                        result.data, manager=False, execute=False
-                    )
-                    if not isinstance(tool, ImageTool):
-                        erlab.interactive.utils.MessageDialog.critical(
-                            self._manager,
-                            "Error",
-                            "An error occurred while opening reloaded data.",
-                            detailed_text="",
-                        )
-                        return False
-                    publication.require_current_for_publication()
-                    created = self._manager.add_imagetool(
-                        tool,
-                        show=True,
-                        activate=True,
-                        provenance_spec=result.provenance_spec,
-                        _on_commit=functools.partial(
-                            result.commit_revisions,
-                            self._manager._provenance_revisions,
-                        ),
-                    )
-                    created_uid = self._manager._node_for_target(created).uid
-                    created_uids.append(created_uid)
-                    self._manager._status_bar.showMessage(
-                        "Opened reloaded data as a new tool", 5000
-                    )
-                    publication.publish()
-                    reloaded_uids.add(created_uid)
-                    return True
-                case _:
-                    return False
 
     def remove_selected(self) -> None:
         """Discard selected ImageTool windows."""

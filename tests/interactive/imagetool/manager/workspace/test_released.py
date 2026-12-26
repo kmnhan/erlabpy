@@ -770,9 +770,7 @@ def test_released_workspace_reloads_only_the_imported_scan(
         manager.get_imagetool(scan.index).slicer_area.replace_source_data(
             scan.current_source_data() + 100
         )
-        assert manager._lineage_controller._reload_target_with_continuations(
-            result.index, ()
-        )
+        assert manager._lineage_controller._reload_target(result.index, ())
         xr.testing.assert_identical(result.current_source_data(), unchanged + 100)
         xr.testing.assert_identical(original.current_source_data(), unchanged)
         assert result.provenance_spec.replay_inputs[1] == grid

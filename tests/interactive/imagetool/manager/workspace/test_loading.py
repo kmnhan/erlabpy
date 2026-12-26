@@ -7099,7 +7099,7 @@ def test_workspace_import_keeps_closed_sources_detached(
         assert closed.node_uid != source_uid
         assert closed.node_uid not in manager._tool_graph.nodes
         assert nested.script_inputs[0].node_uid == closed.node_uid
-        assert manager._lineage_controller._reload_script_derived_target(1)
+        assert manager._lineage_controller._reload_target(1)
         xr.testing.assert_identical(derived.current_source_data(), data + 1)
         xr.testing.assert_identical(
             manager._node_for_target(unrelated_index).current_source_data(), data + 100
@@ -7115,5 +7115,5 @@ def test_workspace_import_keeps_closed_sources_detached(
             unrelated, replace=False, associate=False, mark_dirty=True, select=False
         )
         assert source_uid not in manager._tool_graph.nodes
-        assert manager._lineage_controller._reload_script_derived_target(1)
+        assert manager._lineage_controller._reload_target(1)
         xr.testing.assert_identical(derived.current_source_data(), data + 1)
