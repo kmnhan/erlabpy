@@ -4731,11 +4731,13 @@ def test_gold_correction_owns_the_sample_binding(
         check()
         filename = tmp_path / "edge.h5"
         tool.to_file(filename)
-        for copy in (
+        # pytest-qt holds weak references. Save also delivers queued restore events.
+        copies = (
             GoldTool.from_dataset(tool.to_dataset()),
             GoldTool.from_file(filename),
             tool.duplicate(),
-        ):
+        )
+        for copy in copies:
             qtbot.addWidget(copy)
             copy._flush_restore_work()
             xr.testing.assert_allclose(copy.data_corr, sample * 3 if follow else sample)
