@@ -206,21 +206,28 @@ def test_resolve_captured_input_applies_source_spec(checkpoint_role: str) -> Non
     assert controller._resolve_live_script_input_for_reload(missing) is None
 
 
-def test_duplicate_after_replace_follows_the_copied_parent(manager_context):
+@pytest.mark.parametrize("refresh_first", [False, True])
+def test_duplicate_after_replace_follows_the_copied_parent(
+    manager_context, unsigned_console_workspace, refresh_first
+):
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     with manager_context() as manager:
         parent = manager.add_imagetool(
             itool(data, manager=False, execute=False), show=False
         )
         child = manager.add_imagetool_child(
-            itool(data + 1, manager=False, execute=False),
+            itool(data * 2, manager=False, execute=False),
             parent,
             show=False,
             provenance_spec=legacy_script_provenance(
                 manager,
                 (parent,),
-                operation_label="Add one",
-                operation_code="derived = data_0 + 1",
+                operation_label="Double",
+                operation_code="derived = data_0 * 2",
             ),
         )
         manager._operations.submit(
@@ -230,6 +237,19 @@ def test_duplicate_after_replace_follows_the_copied_parent(manager_context):
             destination=child,
             output_name="transposed",
         )
+        if refresh_first:
+            manager._node_for_target(parent).slicer_area.replace_source_data(data + 1)
+            assert manager._operations.update(child)
+        # The imported copy of the same expression has never been reviewed.
+        workspace = manager._workspace_controller
+        assert workspace.loading._load_workspace_file(
+            unsigned_console_workspace,
+            replace=False,
+            associate=False,
+            mark_dirty=True,
+            select=False,
+        )
+        before = current_workspace_code_trust_manifest(manager)
         duplicate = manager._node_for_target(manager.duplicate_imagetool(parent))
         copied = manager._child_node(duplicate._childtool_indices[0])
         manager._node_for_target(parent).slicer_area.replace_source_data(data + 100)
@@ -237,13 +257,15 @@ def test_duplicate_after_replace_follows_the_copied_parent(manager_context):
 
         graph = manager._operations.graph
         assert manager._operations.update(copied.uid)
-        xr.testing.assert_identical(copied.current_source_data(), (data + 11).T)
+        xr.testing.assert_identical(copied.current_source_data(), ((data + 10) * 2).T)
         assert graph.followed_entries(copied.uid) == {duplicate.uid}
         assert graph.is_stale(child)
         assert manager._operations.update(child)
         xr.testing.assert_identical(
-            manager._child_node(child).current_source_data(), (data + 101).T
+            manager._child_node(child).current_source_data(), ((data + 100) * 2).T
         )
+        assert current_workspace_code_trust_manifest(manager) == before
+        assert workspace.issue_code_execution_capability(before.entries) is None
 
 
 def test_duplicated_subtree_history_keeps_duplicated_source(

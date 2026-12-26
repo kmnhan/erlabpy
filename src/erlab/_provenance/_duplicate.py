@@ -165,7 +165,12 @@ class EntryBranch:
             copies[stored] = revisions[key] = replace(
                 stored,
                 record=replace(record, revision_id=key, producer=producer),
-                producer_id=ids.get(stored.producer_id, stored.producer_id),
+                # Rebinding inputs in a local copy preserves the script's code owner.
+                producer_id=(
+                    stored.producer_id
+                    if stored.links is not None
+                    else ids.get(stored.producer_id, stored.producer_id)
+                ),
                 recipe=None if stored.recipe is None else rebind(stored.recipe),
                 checkpoint=None
                 if stored.checkpoint is None
