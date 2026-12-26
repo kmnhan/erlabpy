@@ -947,7 +947,7 @@ class _ManagedOperations(QtCore.QObject):
         return () if reload and spec.file_load_source is not None else None
 
     def _plan_checkpoint(
-        self, program: CheckpointProgram, reload: bool, resources: ExitStack | None
+        self, program: CheckpointProgram, resources: ExitStack | None
     ) -> CheckpointStep | None:
         """Include legacy ImageTool calculations in the requesting graph update."""
         bindings = tuple(selected for _, selected in program.inputs)
@@ -957,7 +957,9 @@ class _ManagedOperations(QtCore.QObject):
             node = self.manager._tool_graph.nodes.get(program.entry_id)
             if node is None:
                 raise ValueError("An input window closed. Try the update again.")
-            selected = self._window_checkpoint_inputs(node, bindings, reload=reload)
+            selected = self._window_checkpoint_inputs(
+                node, bindings, reload=program.reload
+            )
             if selected is None:
                 return None
             bindings = selected

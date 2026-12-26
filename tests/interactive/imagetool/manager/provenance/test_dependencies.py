@@ -8682,6 +8682,64 @@ def test_replace_preserves_a_file_input_without_a_source_window(
             scan = modified
 
 
+@pytest.mark.parametrize("saved", [True, False], ids=["saved-scan", "path-only"])
+def test_refresh_combines_a_live_input_with_the_recorded_scan(
+    manager_context, tmp_path, saved
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from tests.interactive.imagetool.manager.helpers import legacy_script_inputs
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        manager.add_imagetool(itool(scan * 4, manager=False, execute=False), show=False)
+        producer = _manager_replay_file_spec(path)
+        file_input = (
+            ScriptInput(
+                name="scan",
+                revision_id=manager._provenance_revisions.add(scan, producer),
+            )
+            if saved
+            else ScriptInput(name="scan", provenance_spec=producer)
+        )
+        (live,) = legacy_script_inputs(manager, (0,))
+        spec = script(
+            ScriptCodeOperation(label="Sum", code="derived = data_0 + scan"),
+            start_label="Sum",
+            active_name="derived",
+            script_inputs=(live, file_input),
+        )
+        manager.add_imagetool(
+            itool(scan * 5, manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        tools[1].replace(tools[1] + 1)
+        uid = manager._node_for_target(1).uid
+        for reopened in (False, True):
+            if reopened:
+                _reopen_history(manager, 1, tmp_path / "sum.itws")
+            live_scan = scan * 6
+            tools[0].replace(live_scan)
+            changed = scan * 3
+            changed.to_netcdf(path, engine="h5netcdf")
+            graph = manager._operations.graph
+            if saved or reopened:
+                graph.refresh(uid)
+                xr.testing.assert_identical(tools[1].data, live_scan + scan + 1)
+            else:
+                before = graph.current_revision(uid)
+                with pytest.raises(ValueError, match="Reload"):
+                    graph.refresh(uid)
+                assert graph.current_revision(uid) == before
+                xr.testing.assert_identical(tools[1].data, scan * 5 + 1)
+            graph.reload(uid)
+            xr.testing.assert_identical(tools[1].data, live_scan + changed + 1)
+            scan = changed
+
+
 @pytest.mark.parametrize("replace", [False, True], ids=["script", "replaced"])
 def test_script_reloads_a_closed_file_independently(
     manager_context, qtbot, tmp_path, monkeypatch, replace

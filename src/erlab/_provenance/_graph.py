@@ -251,6 +251,7 @@ class CheckpointProgram(typing.NamedTuple):
     entry_id: str | None
     revision_id: str
     producer_id: str
+    reload: bool
     inputs: tuple[tuple[Binding, Binding], ...]
 
 
@@ -1540,7 +1541,7 @@ class ProvenanceGraph:
         authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None] | None = None,
         routine_source: RoutineSource | None = None,
         plan_checkpoint: Callable[
-            [CheckpointProgram, bool, ExitStack | None], CheckpointStep | None
+            [CheckpointProgram, ExitStack | None], CheckpointStep | None
         ]
         | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
@@ -6053,12 +6054,13 @@ class ProvenanceGraph:
             uid,
             key,
             stored.producer_id,
+            reload,
             tuple(
                 (source, self._reload_binding(source, closed) if reload else source)
                 for _, source, _ in stored.links or ()
             ),
         )
-        return self._plan_checkpoint(program, reload, resources)
+        return self._plan_checkpoint(program, resources)
 
     def _plan_input(
         self,

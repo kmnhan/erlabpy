@@ -27,6 +27,7 @@ from erlab._provenance._model import (
     has_file_load_source,
     rebase_script_input_node_uids,
     rebase_script_inputs_node_uids,
+    script_input_dependency_refs,
     to_replay_provenance_spec,
 )
 from erlab._provenance._replay import (
@@ -1907,17 +1908,18 @@ class _LineageController:
             program_id=program_id,
             files=files,
             authorize=authorize,
-            staged_resolver=self._checkpoint_resolver(uid, inputs, program.inputs),
+            staged_resolver=self._checkpoint_resolver(uid, inputs, program),
         )
 
     def _checkpoint_resolver(
         self,
         target_uid: str | None,
         inputs: Mapping[Binding, tuple[str, xr.DataArray]],
-        bindings: tuple[tuple[Binding, Binding], ...],
+        program: CheckpointProgram,
     ) -> LiveInputResolver:
         # Nested programs can reuse the same local input name.
-        planned = dict(bindings)
+        planned = dict(program.inputs)
+        store = self._manager._provenance_revisions
 
         def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
             source: Binding | None = None
@@ -1929,9 +1931,27 @@ class _LineageController:
                     if recorded in inputs:
                         source = recorded
             if source is None:
-                return self._resolve_live_script_input_for_reload(
-                    item, target_node_uid=target_uid
+                # Refresh can reuse a saved scan, but must still run a nested
+                # calculation with live inputs from this update.
+                producer = (
+                    store.input_producer(item)
+                    if item.follow_source and not program.reload
+                    else None
                 )
+                resolved = self._resolve_live_script_input_for_reload(
+                    item,
+                    target_node_uid=target_uid,
+                    prefer_recorded_revision=not program.reload
+                    and not script_input_dependency_refs(
+                        producer, input_provenance_resolver=store.input_producer
+                    ),
+                )
+                if resolved is None and has_file_load_source(producer):
+                    raise ValueError(
+                        f"No saved scan for {item.name!r}. "
+                        "Use Reload Data to read the file."
+                    )
+                return resolved
             binding = planned.get(source, source)
             uid = binding.entry_id if isinstance(binding, Follow) else None
             owner = self._manager._tool_graph.nodes.get(uid or "")
