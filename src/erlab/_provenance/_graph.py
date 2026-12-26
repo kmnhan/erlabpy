@@ -217,7 +217,7 @@ class _CheckpointReader:
 
 
 _Payload: typing.TypeAlias = xr.DataArray | Callable[[], xr.DataArray]
-CheckpointLinks: typing.TypeAlias = tuple[tuple[str, Follow, str | None], ...]
+CheckpointLinks: typing.TypeAlias = tuple[tuple[str, Binding, str | None], ...]
 
 
 class CheckpointInputs(typing.NamedTuple):
@@ -225,6 +225,26 @@ class CheckpointInputs(typing.NamedTuple):
 
     revisions: Collection[str] = ()
     links: CheckpointLinks = ()
+
+    def bindings(self, revisions: Mapping[str, _StoredRevision]) -> CheckpointLinks:
+        """Keep anonymous producers only when the graph can replay them."""
+        return tuple(
+            (name, source, key)
+            for name, source, key in self.links
+            if isinstance(source, Follow)
+            or (
+                source.revision_id in revisions
+                and revisions[source.revision_id].recipe is not None
+            )
+        )
+
+
+class CheckpointProgram(typing.NamedTuple):
+    """The recorded script and the exact inputs chosen by the graph."""
+
+    revision_id: str
+    producer_id: str
+    inputs: tuple[tuple[Binding, Binding], ...]
 
 
 @dataclass(eq=False, slots=True, weakref_slot=True)
@@ -518,11 +538,11 @@ class CheckpointStep:
     graph installer may change a window or publish that metadata.
     """
 
-    inputs: tuple[Follow, ...]
+    inputs: tuple[Binding, ...]
     evaluate: Callable[
         [
             str,
-            Mapping[Follow, tuple[str, xr.DataArray]],
+            Mapping[Binding, tuple[str, xr.DataArray]],
             FileReads,
             Callable[[tuple[CodeTrustEntry, ...]], object | None],
         ],
@@ -1064,12 +1084,14 @@ class _EntryResult:
         while pending:
             stored = pending.pop()
             producer = stored.record.producer
-            if not isinstance(producer, Application):
+            if isinstance(producer, Application):
+                parents = (key for _, key in producer.inputs)
+            elif stored.links:
+                parents = (key for _, _, key in stored.links if key is not None)
+            else:
                 continue
             inputs = [
-                key
-                for _, key in producer.inputs
-                if key in revisions and key not in published
+                key for key in parents if key in revisions and key not in published
             ]
             order.add(stored.record.revision_id, *inputs)
             pending.extend(revisions[key] for key in inputs if key not in seen)
@@ -1224,8 +1246,11 @@ class _Publication:
             and stored not in self.graph._readers
         ):
             operands = self.graph._checkpoint_inputs(stored.record.revision_id)
-            if stored.record.revision_id not in self.graph._revisions:
-                stored.links = operands.links
+            if (
+                not stored.links
+                and stored.record.revision_id not in self.graph._revisions
+            ):
+                stored.links = operands.bindings(self.graph._revisions)
             if inputs := self.graph._reader_inputs(operands.revisions, self):
                 self.readers[stored] = inputs
 
@@ -1491,7 +1516,7 @@ class ProvenanceGraph:
         authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None] | None = None,
         routine_source: RoutineSource | None = None,
         plan_checkpoint: Callable[
-            [str | EarlierStep, bool, ExitStack | None], CheckpointStep | None
+            [str | CheckpointProgram, bool, ExitStack | None], CheckpointStep | None
         ]
         | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
@@ -1661,8 +1686,11 @@ class ProvenanceGraph:
     def source_revision(self, entry_id: str) -> str:
         return self._entries[entry_id].source_revision_id
 
-    def checkpoint_links(self, revision_id: str) -> CheckpointLinks:
-        return self._revisions[revision_id].links
+    def checkpoint_sources(self, entry_id: str) -> Iterator[str]:
+        """Yield the live windows required to retain an existing calculation."""
+        for _, source, _ in self._revisions[self.source_revision(entry_id)].links:
+            if isinstance(source, Follow):
+                yield source.entry_id
 
     def producer_id(self, revision_id: str) -> str:
         return self._revisions[revision_id].producer_id
@@ -2696,14 +2724,13 @@ class ProvenanceGraph:
     ) -> Pin | EarlierStep:
         """Bind a past value while preserving what its next refresh will use."""
         source = self._previous_step(entry.source_revision_id, entry.recipe)
-        if (
-            isinstance(source, Pin)
-            and self._checkpoint_sources is not None
-            and any(self._checkpoint_sources(entry.entry_id))
-        ):
-            raise ValueError(
-                "Replace would disconnect this source. Open the result in a new window."
-            )
+        if entry.recipe is None and self._checkpoint_sources is not None:
+            required = set(self._checkpoint_sources(entry.entry_id))
+            if required.difference(self.checkpoint_sources(entry.entry_id)):
+                raise ValueError(
+                    "Replace would disconnect this source. "
+                    "Open the result in a new window."
+                )
         if role == "displayed":
             for key, view in self._display_steps(entry):
                 inputs = (("data", source),)
@@ -4941,7 +4968,8 @@ class ProvenanceGraph:
             stored = staged.get(node) or self._revisions[node]
             recipe = stored.recipe
             if any(
-                self._bound_revision(source) != used for _, source, used in stored.links
+                isinstance(source, Follow) and self._bound_revision(source) != used
+                for _, source, used in stored.links
             ):
                 return True
             if binding.pending is not None:
@@ -5812,6 +5840,9 @@ class ProvenanceGraph:
             # Bind the visible windows first so the script retains that value.
             for key in result.previous:
                 if (stored := result.revisions.get(key)) is not None and stored.links:
+                    for _, source, used in stored.links:
+                        if isinstance(source, EarlierStep) and used in result.revisions:
+                            update._visible(used, result.values[source][1])
                     update.retain_checkpoint(stored)
             if install_peers is not None:
                 installed.append(views.enter_context(install_peers))
@@ -5975,6 +6006,7 @@ class ProvenanceGraph:
         mode: _Mode,
         reloaded_uids: Collection[str],
         resources: ExitStack | None,
+        closed: dict[str, Binding],
     ) -> _Action:
         if isinstance(binding, Follow):
             if binding.view_id is not None:
@@ -6002,7 +6034,21 @@ class ProvenanceGraph:
                 if earlier is not None:
                     return earlier
                 if self._plan_checkpoint is not None:
-                    step = self._plan_checkpoint(binding, mode == "reload", resources)
+                    stored = self._revisions[binding.revision_id]
+                    program = CheckpointProgram(
+                        binding.revision_id,
+                        stored.producer_id,
+                        tuple(
+                            (
+                                source,
+                                self._reload_binding(source, closed)
+                                if mode == "reload"
+                                else source,
+                            )
+                            for _, source, _ in stored.links
+                        ),
+                    )
+                    step = self._plan_checkpoint(program, mode == "reload", resources)
                     if step is not None:
                         return step
                 raise ValueError("The recorded calculation is no longer available.")
@@ -6100,7 +6146,11 @@ class ProvenanceGraph:
                 requested[binding]
                 if binding in requested
                 else self._plan_input(
-                    binding, mode=mode, reloaded_uids=reloaded_uids, resources=resources
+                    binding,
+                    mode=mode,
+                    reloaded_uids=reloaded_uids,
+                    resources=resources,
+                    closed=closed,
                 )
             )
             if (
@@ -6307,57 +6357,7 @@ class ProvenanceGraph:
                 yield from self._evaluate_tool(uid, step, result)
                 continue
             elif isinstance(step, CheckpointStep):
-                key = uuid.uuid4().hex
-                inputs = {}
-                for source in step.inputs:
-                    revision, value = result.values[source]
-                    inputs[source] = revision, readonly_data(value)
-                authorize = functools.partial(
-                    self._approval, approvals=result.approvals
-                )
-                data = protected_data(
-                    step.evaluate(key, inputs, result.files, authorize)
-                )
-                if isinstance(binding, EarlierStep):
-                    previous = result.sources[binding.revision_id]
-                    links = tuple(
-                        (name, source, inputs[source][0])
-                        for name, source, _ in previous.links
-                    )
-                    result.revisions[key] = _StoredRevision(
-                        DataRevision(key, None, True),
-                        previous.producer_id,
-                        None,
-                        data,
-                        (),
-                        links=links,
-                    )
-                    result.previous[key] = binding.revision_id
-                    result.values[binding] = key, data
-                    continue
-                uid = typing.cast("Follow", binding).entry_id
-                previous = self._revisions[self.source_revision(uid)]
-                stored = _StoredRevision(
-                    DataRevision(key, None, True), previous.producer_id, None, data, ()
-                )
-                result.revisions[key] = stored
-                raw = shown = key, data
-                view = self._revisions[self.current_revision(uid)].display_filter
-                if view is not None:
-                    steps = self._record_display(
-                        stored, Pin(key), uuid.uuid4().hex, view, data.dims
-                    )
-                    for item in steps:
-                        result.revisions[item.record.revision_id] = item
-                    shown = (
-                        steps[-1].record.revision_id,
-                        self._apply_display_steps(steps, data),
-                    )
-                result.values[binding] = shown
-                result.entries[uid] = _EntryResult(
-                    raw,
-                    shown,
-                )
+                self._evaluate_checkpoint(result, binding, step)
                 continue
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
@@ -6430,6 +6430,54 @@ class ProvenanceGraph:
                 )
             backing = recorded_file
         return checkpoint_data(array, backing=backing), backing
+
+    def _evaluate_checkpoint(
+        self, result: _Evaluation, binding: Binding, step: CheckpointStep
+    ) -> None:
+        """Stage the same program against the graph's selected input revisions."""
+        key = uuid.uuid4().hex
+        inputs = {}
+        for source in step.inputs:
+            revision, value = result.values[source]
+            inputs[source] = revision, readonly_data(value)
+        authorize = functools.partial(self._approval, approvals=result.approvals)
+        data = protected_data(step.evaluate(key, inputs, result.files, authorize))
+        if isinstance(binding, Follow):
+            previous = self._revisions[self.source_revision(binding.entry_id)]
+        else:
+            previous = result.sources[binding.revision_id]
+        stored = result.revisions[key] = _StoredRevision(
+            DataRevision(key, None, True), previous.producer_id, None, data, ()
+        )
+        if isinstance(binding, EarlierStep):
+            links = []
+            for (name, _, _), source in zip(previous.links, step.inputs, strict=True):
+                used, value = inputs[source]
+                if isinstance(source, EarlierStep):
+                    # The program now owns the newly loaded file branch.
+                    source = EarlierStep(used)
+                    result.values[source] = used, value
+                links.append((name, source, used))
+            stored.links = tuple(links)
+            result.previous[key] = binding.revision_id
+            result.values[binding] = key, data
+            return
+
+        uid = typing.cast("Follow", binding).entry_id
+        raw = shown = key, data
+        view = self._revisions[self.current_revision(uid)].display_filter
+        if view is not None:
+            steps = self._record_display(
+                stored, Pin(key), uuid.uuid4().hex, view, data.dims
+            )
+            for item in steps:
+                result.revisions[item.record.revision_id] = item
+            shown = (
+                steps[-1].record.revision_id,
+                self._apply_display_steps(steps, data),
+            )
+        result.values[binding] = shown
+        result.entries[uid] = _EntryResult(raw, shown)
 
     def _evaluate_step(
         self,

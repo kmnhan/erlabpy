@@ -205,6 +205,46 @@ def test_resolve_captured_input_applies_source_spec(checkpoint_role: str) -> Non
     assert controller._resolve_live_script_input_for_reload(missing) is None
 
 
+def test_duplicate_after_replace_follows_the_copied_parent(manager_context):
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        parent = manager.add_imagetool(
+            itool(data, manager=False, execute=False), show=False
+        )
+        child = manager.add_imagetool_child(
+            itool(data + 1, manager=False, execute=False),
+            parent,
+            show=False,
+            provenance_spec=legacy_script_provenance(
+                manager,
+                (parent,),
+                operation_label="Add one",
+                operation_code="derived = data_0 + 1",
+            ),
+        )
+        manager._operations.submit(
+            TransposeOperation(),
+            {"data": Follow(child)},
+            placement="replace",
+            destination=child,
+            output_name="transposed",
+        )
+        duplicate = manager._node_for_target(manager.duplicate_imagetool(parent))
+        copied = manager._child_node(duplicate._childtool_indices[0])
+        manager._node_for_target(parent).slicer_area.replace_source_data(data + 100)
+        duplicate.slicer_area.replace_source_data(data + 10)
+
+        graph = manager._operations.graph
+        assert manager._operations.update(copied.uid)
+        xr.testing.assert_identical(copied.current_source_data(), (data + 11).T)
+        assert graph.followed_entries(copied.uid) == {duplicate.uid}
+        assert graph.is_stale(child)
+        assert manager._operations.update(child)
+        xr.testing.assert_identical(
+            manager._child_node(child).current_source_data(), (data + 101).T
+        )
+
+
 def test_duplicated_subtree_history_keeps_duplicated_source(
     qtbot, monkeypatch, manager_context
 ) -> None:
@@ -8215,6 +8255,16 @@ def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
         )
 
 
+def _double_first_scan(manager, scan):
+    return show_legacy_script_result(
+        manager,
+        scan * 2,
+        (0,),
+        operation_label="Double",
+        operation_code="derived = data_0 * 2",
+    )
+
+
 @pytest.mark.parametrize("command", ["refresh", "reload"])
 def test_graph_update_through_a_legacy_script(
     manager_context, qtbot, command, tmp_path, monkeypatch
@@ -8227,13 +8277,7 @@ def test_graph_update_through_a_legacy_script(
     data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     with manager_context() as manager:
         manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
-        script_index = show_legacy_script_result(
-            manager,
-            data * 2,
-            (0,),
-            operation_label="Double",
-            operation_code="derived = data_0 * 2",
-        )
+        script_index = _double_first_scan(manager, data)
         controller = manager._workspace_controller
         older = tmp_path / "recorded_code.itws"
         _save_legacy_generation(manager, older)
@@ -8305,13 +8349,7 @@ def test_replaced_script_auto_refresh_cannot_authorize_a_paused_copy(
         tools = ToolsNamespace(manager)
 
         def add_result():
-            index = show_legacy_script_result(
-                manager,
-                scan * 2,
-                (0,),
-                operation_label="Double",
-                operation_code="derived = data_0 * 2",
-            )
+            index = _double_first_scan(manager, scan)
             tools[index].replace(tools[index] + 1)
             return manager._node_for_target(index)
 
@@ -8323,9 +8361,8 @@ def test_replaced_script_auto_refresh_cannot_authorize_a_paused_copy(
         graph = manager._operations.graph
         graph.set_auto(reviewed.uid, enabled=True)
         tools[0].replace(scan + 10)
-        qtbot.wait_until(
-            lambda: reviewed.current_public_data().identical((scan + 10) * 2 + 1)
-        )
+        expected = (scan + 10) * 2 + 1
+        qtbot.wait_until(lambda: reviewed.current_public_data().identical(expected))
         with pytest.raises(CancelledError):
             graph.refresh(paused.uid)
         xr.testing.assert_identical(paused.current_public_data(), scan * 2 + 1)
@@ -8359,13 +8396,7 @@ def test_rejected_replay_of_replaced_script_keeps_history(
     data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     with manager_context() as manager:
         manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
-        index = show_legacy_script_result(
-            manager,
-            data * 2,
-            (0,),
-            operation_label="Double",
-            operation_code="derived = data_0 * 2",
-        )
+        index = _double_first_scan(manager, data)
         tools = ToolsNamespace(manager)
         tools[index].replace(tools[index] + 1)
         tools[0].replace(data + 10)
@@ -8387,7 +8418,12 @@ def test_rejected_replay_of_replaced_script_keeps_history(
 
         with monkeypatch.context() as patch:
             patch.setattr(result.slicer_area, "replace_source_data", reject)
-            with pytest.raises(ValueError if failure == "install" else CancelledError):
+            rejection = (
+                pytest.raises(ValueError, match="failed installation")
+                if failure == "install"
+                else pytest.raises(CancelledError)
+            )
+            with rejection:
                 graph.refresh(result.uid)
 
         assert _mixed_update_state(manager, (source, result)) == before
@@ -8470,13 +8506,7 @@ def _open_mixed_sum(manager, qtbot, monkeypatch, path):
     )
     with qtbot.waitSignal(handler.sigFinished):
         handler.start()
-    script_index = show_legacy_script_result(
-        manager,
-        scan * 2,
-        (0,),
-        operation_label="Double",
-        operation_code="derived = data_0 * 2",
-    )
+    script_index = _double_first_scan(manager, scan)
     tools = ToolsNamespace(manager)
     tools.itool(tools[script_index] + tools[0], manager=True, execute=False)
     changed = (scan + 10).assign_coords(x=scan.x + 0.5)
@@ -8494,6 +8524,113 @@ def _open_mixed_sum(manager, qtbot, monkeypatch, path):
 
     monkeypatch.setattr(graph, "_read_file", read)
     return tools, scan, changed, reads
+
+
+@pytest.mark.parametrize("inline", [True, False], ids=["inline", "by-revision"])
+def test_replaced_script_keeps_nested_inputs_and_approval(
+    manager_context, qtbot, monkeypatch, tmp_path, inline
+):
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        tools, scan, changed, _ = _open_mixed_sum(manager, qtbot, monkeypatch, path)
+        reference = manager.add_imagetool(
+            itool(scan + 40, manager=False, execute=False), show=False
+        )
+        # The inner and outer programs use the same variable for different scans.
+        offset = legacy_script_provenance(
+            manager,
+            (reference,),
+            operation_label="Reference",
+            operation_code="derived = data_0 + 1",
+            input_names=("data_0",),
+        )
+        if inline:
+            operand = ScriptInput(
+                name="offset", provenance_spec=offset.model_dump(mode="json")
+            )
+        else:
+            key = manager._provenance_revisions.add(scan + 41, offset)
+            operand = ScriptInput(name="offset", revision_id=key)
+        spec = script(
+            ScriptCodeOperation(
+                label="Subtract", code="derived = data_0 - offset.mean()"
+            ),
+            start_label="Difference",
+            active_name="derived",
+            script_inputs=(
+                manager._lineage_controller._script_input_for_node(
+                    manager._node_for_target(0), name="data_0"
+                ),
+                operand,
+            ),
+        )
+        result = manager.add_imagetool(
+            itool(scan - (scan + 41).mean(), manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        tools[result].replace(tools[result] + 1)
+        uid = manager._node_for_target(result).uid
+        manager.remove_imagetool(0)
+        manager._flush_idle_work(force=True)
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda _: "replace",
+        )
+        graph = manager._operations.graph
+        assert manager._operations.update(uid, reload=True)
+        xr.testing.assert_identical(
+            tools[result].data, changed - (scan + 41).mean() + 1
+        )
+
+        _reopen_history(manager, result, tmp_path / "nested.itws")
+        graph = manager._operations.graph
+        approved = current_workspace_code_trust_manifest(manager)
+        tools[reference].replace(scan + 50)
+        graph.refresh(uid)
+        xr.testing.assert_identical(
+            tools[result].data, changed - (scan + 51).mean() + 1
+        )
+        assert current_workspace_code_trust_manifest(manager) == approved
+        _reopen_history(manager, result, tmp_path / "refreshed.itws")
+        assert current_workspace_code_trust_manifest(manager) == approved
+        manager._operations.graph.reload(uid)
+
+
+def test_replaced_script_reloads_a_closed_file_independently(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        tools, scan, changed, reads = _open_mixed_sum(manager, qtbot, monkeypatch, path)
+        tools[1].replace(tools[1] + 1)
+        uid = manager._node_for_target(1).uid
+        manager.remove_imagetool(0)
+        manager._flush_idle_work(force=True)
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda _: "replace",
+        )
+        graph = manager._operations.graph
+        assert manager._operations.update(uid, reload=True)
+        assert reads == [str(path)]
+        assert not graph.followed_entries(uid)
+        xr.testing.assert_identical(tools[1].data, changed * 2 + 1)
+        xr.testing.assert_identical(tools[2].data, scan * 3)
+
+        _reopen_history(manager, 1, tmp_path / "closed.itws")
+        graph = manager._operations.graph
+        updated = changed * 5
+        updated.to_netcdf(path, engine="h5netcdf")
+        xr.testing.assert_identical(graph.data(graph.refresh(uid)), changed * 2 + 1)
+        xr.testing.assert_identical(graph.data(graph.reload(uid)), updated * 2 + 1)
+        xr.testing.assert_identical(tools[2].data, scan * 3)
 
 
 @pytest.mark.parametrize("choice", ["cancel", "new"])

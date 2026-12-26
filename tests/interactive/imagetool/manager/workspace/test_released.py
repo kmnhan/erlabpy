@@ -8,7 +8,7 @@ import pytest
 import xarray as xr
 
 import erlab
-from erlab._provenance._operations import BoxcarFilterOperation
+from erlab._provenance._operations import BoxcarFilterOperation, ThinOperation
 from erlab.interactive import _persistence_constants
 from erlab.interactive._mesh import MeshTool
 from erlab.interactive.imagetool.manager._revisions import _RevisionCheckpointSource
@@ -20,6 +20,7 @@ from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     select_child_tool,
     select_tools,
+    set_transform_launch_mode,
 )
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_manifest,
@@ -43,15 +44,46 @@ def _reject_read(*args, **kwargs):
     pytest.fail("Reading a checkpoint during workspace recovery")
 
 
+def _thin_console_result(qtbot, manager, tools, action):
+    from erlab._provenance._model import script
+    from erlab.interactive.imagetool.dialogs import ThinDialog
+
+    result = manager._node_for_target(1)
+    if action == "console":
+        tools[1].replace(tools[1].thin(eV=2))
+    elif action == "paste":
+        manager._provenance_edit_controller._paste_steps_into_node(
+            result,
+            script(
+                ThinOperation(mode="per_dim", factors={"eV": 2}), start_label="Scan"
+            ),
+        )
+    else:
+        batch = action == "batch"
+        if batch:
+            scan = tools[0].data
+            manager.add_imagetool(
+                erlab.interactive.itool(scan + 1, manager=False, execute=False)
+            )
+            select_tools(manager, [1, 2])
+        dialog = ThinDialog(
+            result.slicer_area, batch_manager=manager if batch else None
+        )
+        qtbot.addWidget(dialog)
+        dialog.dim_checks["eV"].setChecked(True)
+        set_transform_launch_mode(dialog, "replace")
+        dialog.accept()
+        assert dialog.result() == dialog.DialogCode.Accepted
+        if batch:
+            xr.testing.assert_identical(tools[2].data, (scan + 1).thin(eV=2))
+
+
 @pytest.mark.parametrize("origin", ["v3.30.1", "native"])
 @pytest.mark.parametrize("action", ["dialog", "batch", "console", "paste"])
 def test_replace_console_result_keeps_live_input(
     qtbot, manager_context, tmp_path, origin, action
 ):
-    from erlab._provenance._model import script
-    from erlab._provenance._operations import ThinOperation
     from erlab.interactive._code_trust import approve_document_trust
-    from erlab.interactive.imagetool.dialogs import ThinDialog
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
     from erlab.interactive.imagetool.manager._workspace._trust import (
         current_workspace_code_trust_manifest,
@@ -86,34 +118,7 @@ def test_replace_console_result_keeps_live_input(
         result = manager._node_for_target(1)
         uid = result.uid
         xr.testing.assert_identical(result.current_public_data(), scan * 2)
-        if action == "console":
-            tools[1].replace(tools[1].thin(eV=2))
-        elif action == "paste":
-            manager._provenance_edit_controller._paste_steps_into_node(
-                result,
-                script(
-                    ThinOperation(mode="per_dim", factors={"eV": 2}), start_label="Scan"
-                ),
-            )
-        else:
-            batch = action == "batch"
-            if batch:
-                manager.add_imagetool(
-                    erlab.interactive.itool(scan + 1, manager=False, execute=False)
-                )
-                select_tools(manager, [1, 2])
-            dialog = ThinDialog(
-                result.slicer_area, batch_manager=manager if batch else None
-            )
-            qtbot.addWidget(dialog)
-            dialog.dim_checks["eV"].setChecked(True)
-            dialog.launch_mode_combo.setCurrentIndex(
-                dialog.launch_mode_combo.findData("replace")
-            )
-            dialog.accept()
-            assert dialog.result() == dialog.DialogCode.Accepted
-            if batch:
-                xr.testing.assert_identical(tools[2].data, (scan + 1).thin(eV=2))
+        _thin_console_result(qtbot, manager, tools, action)
 
         expected = (scan * 2).thin(eV=2)
         reviewed = current_workspace_code_trust_manifest(manager)

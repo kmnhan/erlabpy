@@ -193,6 +193,30 @@ def test_only_latest_of_two_delayed_reads_follows_on_refresh(graph):
     assert graph.data(graph.refresh("total")).item() == 5
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_replace_rejects_unrecorded_live_inputs(partial):
+    from erlab._provenance._graph import CheckpointInputs
+
+    def inputs(key):
+        if key == "previous" and partial:
+            return CheckpointInputs((scan,), (("data", Follow("scan"), scan),))
+        return CheckpointInputs()
+
+    graph = ProvenanceGraph(
+        checkpoint_sources=lambda uid: ("scan", "offset") if uid == "result" else (),
+        checkpoint_inputs=inputs,
+    )
+    scan = graph.add_source("scan", xr.DataArray(1))
+    graph.add_source("offset", xr.DataArray(2))
+    graph.adopt_checkpoint("result", "previous", xr.DataArray(3))
+    before = graph.revision_ids
+    with pytest.raises(ValueError, match="disconnect"):
+        graph.replace("result", Recipe.bind(Scale(2), Follow("result")))
+    assert graph.revision_ids == before
+    assert graph.current_revision("result") == "previous"
+    assert graph.data("previous").item() == 3
+
+
 def test_published_replacement_owns_earlier_display_and_keeps_live_inputs(graph):
     graph.add_source("scan", xr.DataArray(1))
     graph.add_source("offset", xr.DataArray(4))

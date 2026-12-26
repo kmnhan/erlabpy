@@ -384,32 +384,35 @@ def test_native_recipe_restores_without_granting_fit_expression_approval():
     xr.testing.assert_identical(restored.data(key), source.rename("result"))
 
 
-def test_signed_calculation_rejects_a_different_parameter_expression():
+@pytest.mark.parametrize("approved_elsewhere", [False, True])
+def test_signed_calculation_rejects_a_different_parameter_expression(
+    manager_context, approved_elsewhere
+):
     from concurrent.futures import CancelledError
 
     from erlab._provenance import Follow, ProvenanceGraph, Recipe
     from erlab._provenance._document import GraphDocument
 
-    trust = new_document_trust()
+    with manager_context() as manager:
+        graph = ProvenanceGraph(authorize=manager._operations._authorize)
+        scan = xr.DataArray([1.0, 3.0, 5.0], coords={"x": [0, 1, 2]})
+        graph.add_source("scan", scan)
+        key = graph.derive("fit", Recipe.bind(_model_fit_operation(), Follow("scan")))
+        expected = graph.data(key)
+        changed = _model_fit_operation()
+        changed.parameters["c1"] = _ModelFitParameterSpec(expr="3 * c0")
+        if approved_elsewhere:
+            graph.derive("other", Recipe.bind(changed, Follow("scan")))
+        manifest = _graph_manifest(GraphDocument.capture(graph).model_dump(mode="json"))
+        save_document_trust(new_document_trust(), manifest)
+        trust = load_document_trust(manifest)
+        assert trust.reason == CodeTrustReason.SIGNATURE
+        manager._workspace_controller._set_workspace_code_trust(trust)
 
-    def authorize(entries):
-        return issue_complete_execution_capability(trust, entries)[1]
-
-    graph = ProvenanceGraph(authorize=authorize)
-    scan = xr.DataArray([1.0, 3.0, 5.0], coords={"x": [0, 1, 2]})
-    graph.add_source("scan", scan)
-    key = graph.derive("fit", Recipe.bind(_model_fit_operation(), Follow("scan")))
-    expected = graph.data(key)
-    manifest = _graph_manifest(GraphDocument.capture(graph).model_dump(mode="json"))
-    save_document_trust(trust, manifest)
-    trust = load_document_trust(manifest)
-    assert trust.reason == CodeTrustReason.SIGNATURE
-    changed = _model_fit_operation()
-    changed.parameters["c1"] = _ModelFitParameterSpec(expr="3 * c0")
-    with pytest.raises(CancelledError):
-        graph.edit_application("fit", key, changed)
-    assert graph.current_revision("fit") == key
-    xr.testing.assert_identical(graph.data(graph.refresh("fit")), expected)
+        with pytest.raises(CancelledError):
+            graph.edit_application("fit", key, changed)
+        assert graph.current_revision("fit") == key
+        xr.testing.assert_identical(graph.data(graph.refresh("fit")), expected)
 
 
 def test_saved_native_fit_inspection_tracks_the_recipe(monkeypatch):

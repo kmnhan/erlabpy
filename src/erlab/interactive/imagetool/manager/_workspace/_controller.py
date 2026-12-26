@@ -470,6 +470,7 @@ class _WorkspaceController:
         *,
         focus_on_block: bool = False,
         allow_partial: bool = False,
+        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
     ) -> object | None:
         """Issue a capability for one exact workspace execution inventory.
 
@@ -477,6 +478,22 @@ class _WorkspaceController:
         its execution boundary. All other callers require the complete inventory.
         """
         resolved_entries = tuple(entries() if callable(entries) else entries)
+        trust = self._manager._workspace_state.code_trust
+        # These locations identify a specific calculation. A signature on
+        # another fit must not authorize an edit, even with identical code.
+        if trust.reason == CodeTrustReason.SIGNATURE and any(
+            entry.location.startswith(("operation-graph/", "revisions/"))
+            and entry.document_identity() not in trust.document_identities
+            and entry not in reviewed_entries
+            for entry in resolved_entries
+        ):
+            # Reject the proposal without revoking approval of the current data.
+            return None
+        if reviewed_entries:
+            _, capability = issue_local_edit_capability(
+                trust, resolved_entries, edited_entries=reviewed_entries
+            )
+            return capability
         if self._local_edit_capability is not None and (
             execution_capability_allows(
                 self._local_edit_capability,
@@ -499,10 +516,7 @@ class _WorkspaceController:
             if allow_partial
             else issue_complete_execution_capability
         )
-        trust, capability = issuer(
-            self._manager._workspace_state.code_trust,
-            resolved_entries,
-        )
+        trust, capability = issuer(trust, resolved_entries)
         self._set_workspace_code_trust(trust)
         if capability is None and focus_on_block:
             self._manager.code_trust_banner.setFocus()

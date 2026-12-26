@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 
 import xarray as xr
 
-from erlab._provenance import Application, FileLoad, Follow
+from erlab._provenance import Application, EarlierStep, FileLoad, Follow
 from erlab._provenance._checkpoint import (
     FileVersion,
     _copy_checkpoint_metadata,
@@ -99,6 +99,8 @@ class _ProvenanceRevision:
     primary_checkpoint_required: bool = True
     output_alias: str | None = None
     input_labels: _InputLabels = ()
+    # Only a recaptured script outside the graph needs to name its original owner.
+    program_id: str | None = None
 
     def without_history(self) -> _ProvenanceRevision:
         """Only the graph names the inputs of a recovered calculation."""
@@ -111,6 +113,7 @@ class _ProvenanceRevision:
         return replace(
             self,
             provenance_spec=None,
+            program_id=None,
             primary_revision_id=None,
             primary_checkpoint_required=True,
         )
@@ -338,6 +341,7 @@ class _ProvenanceRevisionStore:
         graph_owned: bool = False,
         output_alias: str | None = None,
         input_labels: _InputLabels = (),
+        program_id: str | None = None,
     ) -> str:
         parsed_spec = parse_tool_provenance_spec(spec)
         parsed_spec = self.normalize_provenance(parsed_spec)
@@ -378,6 +382,7 @@ class _ProvenanceRevisionStore:
             primary_checkpoint_required=primary_checkpoint_required,
             output_alias=output_alias,
             input_labels=input_labels,
+            program_id=program_id,
         )
         self._set_record(record)
         if protected is not None:
@@ -388,6 +393,13 @@ class _ProvenanceRevisionStore:
 
     def owner(self, revision_id: str) -> str | None:
         return self._records[revision_id].source_owner_uid
+
+    def program_owner(self, revision_id: str) -> str:
+        """Identify the script independently of the array it last produced."""
+        graph = self.graph
+        if graph is not None and graph.has_revision(revision_id):
+            return graph.producer_id(revision_id)
+        return self._records[revision_id].program_id or revision_id
 
     def is_graph_owned(self, revision_id: str) -> bool:
         return revision_id in self._graph_owned
@@ -411,7 +423,9 @@ class _ProvenanceRevisionStore:
         elif record.source_owner_uid == owner:
             return revision_id
         key = uuid.uuid4().hex
-        self._set_record(replace(record, revision_id=key, source_owner_uid=owner))
+        self._set_record(
+            replace(record, revision_id=key, source_owner_uid=owner, program_id=None)
+        )
         if revision_id in self._data:
             self._data[key] = self._data[revision_id]
         return key
@@ -438,6 +452,13 @@ class _ProvenanceRevisionStore:
                     spec,
                     input_provenance_resolver=self.input_producer,
                 )
+            )
+            + tuple(
+                (item.name, EarlierStep(key), key)
+                for item in spec.replay_inputs
+                if item.node_uid is None
+                and item.follow_source
+                and (key := item.producer_revision_id) is not None
             ),
         )
 
@@ -624,6 +645,7 @@ class _ProvenanceRevisionStore:
             staged._records[revision_id] = replace(
                 previous,
                 revision_id=revision_id,
+                program_id=None,
                 source_owner_uid=(
                     previous.source_owner_uid
                     if source_owner_uids is None or previous.source_owner_uid is None
@@ -1013,6 +1035,14 @@ class _ProvenanceRevisionStore:
             producer,
             primary_revision_id=item.revision_id,
             source_owner_uid=source_owner_uid,
+            program_id=(
+                self.program_owner(previous)
+                if previous is not None
+                and producer is not None
+                and producer.kind == "script"
+                and self.has_provenance(previous)
+                else None
+            ),
         )
         if values is not data:
             staged._data[key] = _with_checkpoint_chunks(data, staged._data[key])
@@ -1048,11 +1078,14 @@ class _ProvenanceRevisionStore:
             or record.checkpoint is None
             or self.is_graph_owned(record.revision_id)
             or self.has_native_producer(record.revision_id)
-            or spec is None
-            or record.provenance_spec is None
-            # Workspace metadata sorts mapping keys. Preserve the values and
-            # their JSON types without treating keyword order as an edit.
-            or json.dumps(
+            or (record.provenance_spec is None) != (spec is None)
+        ):
+            return None
+        # Workspace metadata sorts keys. Preserve values and their JSON types.
+        if (
+            spec is not None
+            and record.provenance_spec is not None
+            and json.dumps(
                 record.provenance_spec.model_dump(mode="json"), sort_keys=True
             )
             != json.dumps(spec.model_dump(mode="json"), sort_keys=True)

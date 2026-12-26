@@ -58,6 +58,11 @@ class EntryBranch:
         changed: set[str] = set()
         for stored in self.records:
             producer = stored.record.producer
+            if any(
+                isinstance(source, Follow) and source.entry_id in self.entry_ids
+                for _, source, _ in stored.links
+            ):
+                changed.add(stored.record.revision_id)
             if isinstance(producer, Application) and any(
                 origin.entry_id in self.entry_ids for origin in producer.origins
             ):
@@ -166,6 +171,14 @@ class EntryBranch:
                 if stored.checkpoint is None
                 else copy_payload(stored.checkpoint),
                 parents=tuple(copies[p] for p in stored.parents),
+                links=tuple(
+                    (
+                        name,
+                        binding(source),
+                        ids.get(used, used) if used is not None else None,
+                    )
+                    for name, source, used in stored.links
+                ),
             )
 
         update = _Publication(graph, revisions)
@@ -207,6 +220,9 @@ class EntryBranch:
             )
             if graph.is_stale(original.entry_id):
                 update.stale.add(uid)
+        for stored in revisions.values():
+            if stored.links:
+                update.retain_checkpoint(stored)
         update.commit()
         graph._queue_auto(
             self.entry_ids[entry.entry_id]

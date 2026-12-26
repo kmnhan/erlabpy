@@ -43,6 +43,7 @@ from erlab._provenance._files import (
 from erlab._provenance._graph import (
     BatchCalculationError,
     CapturedCheckpoint,
+    CheckpointProgram,
     CheckpointStep,
     Installation,
     notify_after_commit,
@@ -242,17 +243,8 @@ class _ManagedOperations(QtCore.QObject):
         )
 
     def _authorize(self, entries: tuple[CodeTrustEntry, ...]) -> object | None:
-        trust = self.manager._workspace_state.code_trust
-        if reviewed := self._reviewed_entries():
-            from erlab.interactive._code_trust import issue_local_edit_capability
-
-            # The newly reviewed fit is not part of the workspace until commit.
-            _, capability = issue_local_edit_capability(
-                trust, entries, edited_entries=reviewed
-            )
-            return capability
         return self.manager._workspace_controller.issue_code_execution_capability(
-            entries, focus_on_block=True
+            entries, focus_on_block=True, reviewed_entries=self._reviewed_entries()
         )
 
     def _source_state_changed(self, uid: str) -> None:
@@ -902,42 +894,24 @@ class _ManagedOperations(QtCore.QObject):
                 failure_message(exc),
             )
 
-    def _plan_checkpoint(
-        self, target: str | EarlierStep, reload: bool, resources: ExitStack | None
-    ) -> CheckpointStep | None:
-        """Include legacy ImageTool calculations in the requesting graph update."""
+    def _window_checkpoint_inputs(
+        self, node: _ManagedWindowNode, *, reload: bool
+    ) -> tuple[Follow, ...] | None:
+        """Find the live inputs of a window that has no native calculation."""
         from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
 
-        if isinstance(target, EarlierStep):
-            key = target.revision_id
-            program = self.revisions.get(key)
-            if program is None or program.provenance_spec is None:
-                raise ValueError("The recorded calculation is no longer available.")
-            uid = program.source_owner_uid
-            spec = program.provenance_spec
-            node = None
-        else:
-            uid = target
-            node = self.manager._tool_graph.nodes.get(uid)
-            if node is None:
-                raise ValueError("An input window closed. Try the update again.")
-            if not node.is_imagetool or node.output_id is not None:
-                return None
-            spec = node.provenance_spec
-        if isinstance(target, EarlierStep):
-            bindings = tuple(
-                dict.fromkeys(
-                    source
-                    for _, source, _ in self.graph.checkpoint_links(target.revision_id)
-                )
-            )
-        elif node is not None and node.has_source_binding:
-            bindings = (Follow(self.manager._parent_node(node).uid),)
-        elif spec is not None and spec.kind == "script" and spec.replay_inputs:
+        if not node.is_imagetool or node.output_id is not None:
+            return None
+        if node.has_source_binding:
+            return (Follow(self.manager._parent_node(node).uid),)
+        spec = node.provenance_spec
+        if spec is None:
+            return None
+        if spec.kind == "script" and spec.replay_inputs:
             bindings = tuple(
                 dict.fromkeys(
                     Follow(ref.node_uid, ref.data_role)
-                    for ref in self.manager._dependency_tracker.refs_for_uid(target)
+                    for ref in self.manager._dependency_tracker.refs_for_uid(node.uid)
                     if ref.node_uid in self.manager._tool_graph.nodes
                 )
             )
@@ -949,17 +923,35 @@ class _ManagedOperations(QtCore.QObject):
             ):
                 # Only the notebook supplies a new scan.
                 return None
-        elif reload and spec is not None and spec.file_load_source is not None:
-            bindings = ()
+            return bindings
+        return () if reload and spec.file_load_source is not None else None
+
+    def _plan_checkpoint(
+        self, target: str | CheckpointProgram, reload: bool, resources: ExitStack | None
+    ) -> CheckpointStep | None:
+        """Include legacy ImageTool calculations in the requesting graph update."""
+        if isinstance(target, CheckpointProgram):
+            node = None
+            source = target
+            bindings = tuple(selected for _, selected in target.inputs)
         else:
-            return None
+            node = self.manager._tool_graph.nodes.get(target)
+            if node is None:
+                raise ValueError("An input window closed. Try the update again.")
+            source = node
+            bindings = self._window_checkpoint_inputs(node, reload=reload)
+            if bindings is None:
+                return None
+            parent, revision = node.parent_uid, node.provenance_revision
 
         # Older workspaces can name an input that no graph result has used yet.
         observed = (
             resources.enter_context(ExitStack()) if resources is not None else None
         )
         for binding in bindings:
-            if not self.graph.has_source(binding.entry_id):
+            if isinstance(binding, Follow) and not self.graph.has_source(
+                binding.entry_id
+            ):
                 if observed is None:
                     # Leave this boundary visible to the file preflight.
                     return None
@@ -967,8 +959,6 @@ class _ManagedOperations(QtCore.QObject):
                     self.manager._node_for_target(binding.entry_id), observed
                 )
 
-        if node is not None:
-            parent, revision = node.parent_uid, node.provenance_revision
         validate_sources: Callable[[], None] | None = None
 
         def check_current() -> None:
@@ -985,7 +975,7 @@ class _ManagedOperations(QtCore.QObject):
 
         def evaluate(
             key: str,
-            inputs: Mapping[Follow, tuple[str, xr.DataArray]],
+            inputs: Mapping[Binding, tuple[str, xr.DataArray]],
             files: FileReads,
             authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None],
         ) -> xr.DataArray:
@@ -997,21 +987,9 @@ class _ManagedOperations(QtCore.QObject):
             execution = self.manager._extensions.execution
             try:
                 with execution.capture_replay_sources() as capture:
-                    if node is not None:
-                        result = lineage._evaluate_checkpoint(
-                            node, inputs, files, authorize
-                        )
-                    elif isinstance(target, EarlierStep) and spec is not None:
-                        result = lineage._rebuild_script_provenance(
-                            spec,
-                            target_node_uid=uid,
-                            program_id=self.graph.producer_id(target.revision_id),
-                            authorize=authorize,
-                            staged_resolver=lineage._checkpoint_resolver(uid, inputs),
-                            files=files,
-                        )
-                    else:
-                        raise ValueError("Missing recorded calculation")
+                    result = lineage._evaluate_checkpoint(
+                        source, inputs, files, authorize
+                    )
                 validate_sources = capture.require_current_for_publication
             except _TrustedProvenanceReplayCancelled as exc:
                 raise CancelledError(
@@ -1030,7 +1008,7 @@ class _ManagedOperations(QtCore.QObject):
                 publication.enter_context(
                     execution.capture_replay_sources(capture)
                 ).publish()
-                if isinstance(target, EarlierStep):
+                if node is None:
                     recorded = lineage._checkpoint_provenance(
                         None, result.provenance_spec
                     )
@@ -1042,7 +1020,7 @@ class _ManagedOperations(QtCore.QObject):
                     )
                     self.revisions.attach_checkpoint(key, protected_data(result.data))
                     return recorded
-                if node is not None and owner != uid:
+                if owner != node.uid:
                     # An independently opened script must not follow the old
                     # windows or assume that their pending revisions were installed.
                     return self._fork_script(
@@ -1057,13 +1035,9 @@ class _ManagedOperations(QtCore.QObject):
         return CheckpointStep(bindings, evaluate, check_current)
 
     def _observe_previous_inputs(self, uid: str, rollback: ExitStack) -> None:
-        if self.graph.has_recipe(uid):
-            return
-        for _, source, _ in self.graph.checkpoint_links(
-            self.graph.source_revision(uid)
-        ):
-            if not self.graph.has_source(source.entry_id):
-                node = self.manager._tool_graph.nodes.get(source.entry_id)
+        for source in self.graph.checkpoint_sources(uid):
+            if not self.graph.has_source(source):
+                node = self.manager._tool_graph.nodes.get(source)
                 if node is None:
                     raise ValueError(
                         "Replace would disconnect a missing source. "
@@ -1074,7 +1048,7 @@ class _ManagedOperations(QtCore.QObject):
     def _fork_script(
         self,
         spec: ToolProvenanceSpec,
-        inputs: Mapping[Follow, tuple[str, xr.DataArray]],
+        inputs: Mapping[Binding, tuple[str, xr.DataArray]],
         owner: str,
         undo: ExitStack,
     ) -> ToolProvenanceSpec:

@@ -16,8 +16,9 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.slicer
-from erlab._provenance import Follow
+from erlab._provenance import EarlierStep, Follow
 from erlab._provenance._checkpoint import FileReads, editable_data
+from erlab._provenance._graph import CheckpointProgram
 from erlab._provenance._model import (
     ScriptInput,
     ScriptInputDataRole,
@@ -71,6 +72,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance._document import GraphDocument
+    from erlab._provenance._records import Binding
     from erlab.interactive.imagetool._provenance._execution import ExecutionAuthorizer
     from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -1847,13 +1849,13 @@ class _LineageController:
 
     def _evaluate_checkpoint(
         self,
-        node: _ManagedWindowNode,
-        inputs: Mapping[Follow, tuple[str, xr.DataArray]],
+        node: _ManagedWindowNode | CheckpointProgram,
+        inputs: Mapping[Binding, tuple[str, xr.DataArray]],
         files: FileReads,
         authorize: ExecutionAuthorizer,
     ) -> _ProvenanceReplayResult:
         """Replay an older ImageTool against the graph's proposed input revisions."""
-        if node.has_source_binding:
+        if not isinstance(node, CheckpointProgram) and node.has_source_binding:
             parent = self._manager._parent_node(node)
             _, raw = inputs[Follow(parent.uid)]
             data = parent._finalize_script_input_data(editable_data(raw))
@@ -1878,7 +1880,19 @@ class _LineageController:
             # Compose the history only once the parent has its new revision.
             return _ProvenanceReplayResult(resolved, source)
 
-        spec = node.provenance_spec
+        if isinstance(node, CheckpointProgram):
+            record = self._manager._provenance_revisions.get(node.revision_id)
+            if record is None:
+                raise ValueError("The recorded calculation is no longer available.")
+            uid = record.source_owner_uid
+            spec = record.provenance_spec
+            program_id = node.producer_id
+            bindings = node.inputs
+        else:
+            uid = node.uid
+            spec = node.provenance_spec
+            program_id = None
+            bindings = ()
         if spec is None:
             raise ValueError("The recorded calculation is no longer available.")
         if spec.kind == "file":
@@ -1893,25 +1907,38 @@ class _LineageController:
 
         return self._rebuild_script_provenance(
             spec,
-            target_node_uid=node.uid,
+            target_node_uid=uid,
+            program_id=program_id,
             files=files,
             authorize=authorize,
-            staged_resolver=self._checkpoint_resolver(node.uid, inputs),
+            staged_resolver=self._checkpoint_resolver(uid, inputs, bindings),
         )
 
     def _checkpoint_resolver(
         self,
         target_uid: str | None,
-        inputs: Mapping[Follow, tuple[str, xr.DataArray]],
+        inputs: Mapping[Binding, tuple[str, xr.DataArray]],
+        bindings: tuple[tuple[Binding, Binding], ...] = (),
     ) -> LiveInputResolver:
+        # Nested programs can reuse the same local input name.
+        planned = dict(bindings)
+
         def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
-            uid = item.node_uid
-            if uid is None or not item.follow_source:
+            source: Binding | None = None
+            if item.follow_source:
+                if item.node_uid is not None:
+                    source = Follow(item.node_uid, item.data_role)
+                elif item.producer_revision_id is not None:
+                    recorded = EarlierStep(item.producer_revision_id)
+                    if recorded in planned:
+                        source = recorded
+            if source is None:
                 return self._resolve_live_script_input_for_reload(
                     item, target_node_uid=target_uid
                 )
-            owner = self._manager._tool_graph.nodes.get(uid)
-            binding = Follow(uid, item.data_role)
+            binding = planned.get(source, source)
+            uid = binding.entry_id if isinstance(binding, Follow) else None
+            owner = self._manager._tool_graph.nodes.get(uid or "")
             if binding not in inputs:
                 if owner is None:
                     return None
@@ -1929,6 +1956,7 @@ class _LineageController:
                 item.model_copy(
                     update={
                         # Nested producers retain this binding in their checkpoint.
+                        "node_uid": uid,
                         "node_snapshot_token": token,
                         "revision_id": key,
                         "resolved_revision_id": None,

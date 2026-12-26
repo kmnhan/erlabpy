@@ -259,6 +259,8 @@ def _revision_identity(record: _ProvenanceRevision) -> dict[str, typing.Any]:
         entry["primary_revision_id"] = record.primary_revision_id
     if record.provenance_spec is not None:
         entry["provenance_spec"] = record.provenance_spec.model_dump(mode="json")
+    if record.program_id is not None:
+        entry["program_id"] = record.program_id
     if not record.primary_checkpoint_required:
         entry["primary_checkpoint_required"] = False
     if record.output_alias is not None:
@@ -586,6 +588,15 @@ def _read_revision_records(
         if source_owner_uid is not None and not isinstance(source_owner_uid, str):
             raise TypeError("Workspace revision source owner must be a node UID")
         spec = store.normalize_provenance(parse_history(entry.get("provenance_spec")))
+        program_id = entry.get("program_id")
+        if program_id is not None and (
+            not isinstance(program_id, str)
+            or not program_id
+            or "/" in program_id
+            or spec is None
+            or spec.kind != "script"
+        ):
+            raise ValueError("Invalid workspace script owner")
         output_alias = _validate_active_name(entry.get("output_alias"))
         if legacy and output_alias is None:
             output_alias = _transform_output_alias(spec)
@@ -614,6 +625,7 @@ def _read_revision_records(
             spec,
             primary_revision_id=primary,
             source_owner_uid=source_owner_uid,
+            program_id=program_id,
             checkpoint=None if source is None else _RevisionCheckpoint(source),
             primary_checkpoint_required=primary_checkpoint_required,
             output_alias=output_alias,
@@ -675,6 +687,7 @@ def restore_revision_store(
             revision_id=revision_id,
             primary_revision_id=record.primary_revision_id,
             source_owner_uid=record.source_owner_uid,
+            program_id=record.program_id,
             source=source,
             primary_checkpoint_required=record.primary_checkpoint_required,
             output_alias=record.output_alias,

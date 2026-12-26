@@ -290,19 +290,13 @@ def locate_replay_code_entries(
     requested = {entry.execution_identity() for entry in entries}
     if not requested:
         return ()
-    programs: dict[str, ToolProvenanceSpec] = {}
+    programs = []
     calculations = []
     for revision, step in store.walk_history(spec, skip_producer=skip_producer):
         if revision is None:
             continue
         if isinstance(step, ToolProvenanceSpec):
-            graph = store.graph
-            owner = (
-                graph.producer_id(revision)
-                if graph is not None and graph.has_revision(revision)
-                else revision
-            )
-            programs[owner] = step
+            programs.append((store.program_owner(revision), step))
         elif isinstance(step, Application) and step.code_owner is not None:
             calculations.append((step.code_owner, step.operation))
 
@@ -310,9 +304,7 @@ def locate_replay_code_entries(
         entry
         for entry in (
             *provenance_code_trust_entries(spec, location_prefix=location_prefix),
-            *_history_code_trust_entries(
-                _CodeInventory(), programs.items(), calculations
-            ),
+            *_history_code_trust_entries(_CodeInventory(), programs, calculations),
         )
         if entry.execution_identity() in requested
     )
@@ -327,7 +319,7 @@ def _saved_revision_specs(
         revision_id = entry.get("revision_id")
         if not isinstance(revision_id, str) or not revision_id:
             raise ValueError("Workspace provenance revision has no ID")
-        yield revision_id, entry.get("provenance_spec")
+        yield entry.get("program_id", revision_id), entry.get("provenance_spec")
 
 
 def _history_code_trust_entries(
@@ -343,11 +335,12 @@ def _history_code_trust_entries(
     for revision_id, spec in revisions:
         if spec is None:
             continue
-        if document is not None and revision_id in document.revisions:
-            owner = document.revisions[revision_id].producer_id
-            owned.append((_revision_location(owner), spec))
-        else:
+        if document is None:
             yield from inventory.inspect(spec, _revision_location(revision_id))
+        else:
+            revision = document.revisions.get(revision_id)
+            owner = revision_id if revision is None else revision.producer_id
+            owned.append((_revision_location(owner), spec))
     # A stale window can still retain another revision of the same program.
     # Sign each owner's code once, in a stable order, without merging copies.
     seen: set[bytes] = set()
@@ -473,7 +466,10 @@ def current_workspace_code_trust_manifest(
     entries.extend(
         _history_code_trust_entries(
             inventory,
-            ((record.revision_id, record.provenance_spec) for record in records),
+            (
+                (record.program_id or record.revision_id, record.provenance_spec)
+                for record in records
+            ),
             document.code_operations(),
             document,
         )
