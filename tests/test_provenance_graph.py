@@ -1296,12 +1296,23 @@ def test_status_and_provenance_queries_preserve_lazy_data(graph) -> None:
     assert calls == [True]
 
 
+def _record_planned_inputs(graph, monkeypatch):
+    visits = []
+    plan_input = graph._plan_input
+
+    def visit(binding, **options):
+        visits.append(binding)
+        return plan_input(binding, **options)
+
+    monkeypatch.setattr(graph, "_plan_input", visit)
+    return visits
+
+
 def test_chain_and_diamond_visit_only_affected_entries(graph, monkeypatch) -> None:
     from collections import Counter
 
     from erlab._provenance import Pin
 
-    visits = []
     calls = []
 
     class CountScale(Scale):
@@ -1325,13 +1336,7 @@ def test_chain_and_diamond_visit_only_affected_entries(graph, monkeypatch) -> No
     graph.derive("independent", Recipe.bind(CountScale(7), Follow("other")))
     graph.derive("pinned", Recipe.bind(CountScale(7), Pin(other)))
     calls.clear()
-    plan_input = graph._plan_input
-
-    def visit(binding, *, mode, reloaded_uids):
-        visits.append(binding)
-        return plan_input(binding, mode=mode, reloaded_uids=reloaded_uids)
-
-    monkeypatch.setattr(graph, "_plan_input", visit)
+    visits = _record_planned_inputs(graph, monkeypatch)
     followers_read = []
 
     class CountFollowers(dict):
@@ -6015,14 +6020,7 @@ def test_unrelated_workspace_rows_do_not_add_refresh_work(graph, size, monkeypat
     graph.derive("child", Recipe.bind(Scale(2), Follow("source")))
     for n in range(size - 2):
         graph.add_source(f"row{n}", arr)
-    visits = []
-    plan_input = graph._plan_input
-
-    def visit(binding, *, mode, reloaded_uids):
-        visits.append(binding)
-        return plan_input(binding, mode=mode, reloaded_uids=reloaded_uids)
-
-    monkeypatch.setattr(graph, "_plan_input", visit)
+    visits = _record_planned_inputs(graph, monkeypatch)
     revision = graph.refresh("child")
     assert visits == [Follow("source"), Pin(source)]
     xr.testing.assert_identical(graph.data(revision), xr.DataArray(2))

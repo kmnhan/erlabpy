@@ -866,6 +866,7 @@ class _EditedCalculation:
 
     recorded: Recipe | FileLoad
     next: Recipe | FileLoad
+    original_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3686,7 +3687,9 @@ class ProvenanceGraph:
                 or not isinstance(applied, Application)
                 or len(applied.inputs) != 1
                 or applied.is_source_view
-                or stored.display_layout is not None
+                # A consumed filter is a unary step. Axis changes around
+                # a filter must stay together.
+                or stored.display_layout == "transposed"
             ):
                 break
             steps.append(key)
@@ -3777,6 +3780,7 @@ class ProvenanceGraph:
                     origins=following.origins if not edits else (),
                     code_owner=recorded._captured.code_owner,
                 ),
+                original_id=key,
             )
             used = future = target
         return edits
@@ -5850,8 +5854,9 @@ class ProvenanceGraph:
                 else result.values[edited][0]
             )
             stored = result.revisions[key]
-            result.previous[key] = edited.revision_id
-            stored.display_layout = self._revisions[edited.revision_id].display_layout
+            original = edit.original_id or edited.revision_id
+            result.previous[key] = original
+            stored.display_layout = self._revisions[original].display_layout
             rebuilt.add(key)
             if isinstance(edit.next, FileLoad):
                 stored.recipe = edit.next

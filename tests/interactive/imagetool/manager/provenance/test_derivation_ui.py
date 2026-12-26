@@ -2402,6 +2402,8 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
+    from erlab._provenance import HistoryChange
+
     source = xr.DataArray(
         np.arange(12.0).reshape(3, 4) + 1.0,
         dims=("x", "y"),
@@ -2418,9 +2420,8 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         root = manager._tool_graph.root_wrappers[0]
 
-        tool.slicer_area.apply_filter_operation(
-            NormalizeOperation(dims=("x",), mode="area")
-        )
+        normalize = NormalizeOperation(dims=("x",), mode="area")
+        tool.slicer_area.apply_filter_operation(normalize)
         assert root.provenance_spec is None
         assert root.displayed_provenance_spec is not None
 
@@ -2447,24 +2448,27 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
         )
 
         assert root.replay_source_data is None
-        assert root.provenance_spec is not None
-        seed_id = root.provenance_spec.replay_inputs[0].revision_id
-        assert seed_id is not None
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(seed_id), source
-        )
-        assert root.provenance_spec is not None
-        xr.testing.assert_identical(
-            manager._provenance_edit_controller._replay_candidate_result(
-                root,
-                "display",
-                root.provenance_spec,
-            ).data,
-            tool.slicer_area._data,
-        )
+        graph = manager._operations.graph
+        raw, filtered, edited = graph.recorded_lineage(graph.current_revision(root.uid))
+        xr.testing.assert_identical(graph.data(raw.revision_id), source)
+        assert filtered.producer.operation == normalize
+        assert edited.producer.inputs == (("data", filtered.revision_id),)
+        expected = normalize.apply(source).assign_attrs(pasted=True)
+        xr.testing.assert_identical(tool.slicer_area._data, expected)
+        xr.testing.assert_identical(graph.data(graph.refresh(root.uid)), expected)
 
         manager._update_info(uid=root.uid)
         assert manager._provenance_edit_controller.can_reorder_steps() == (True, "")
+        first, second = graph.reorderable_steps(root.uid)
+        graph.change_history(
+            (HistoryChange(root.uid, second, "reorder", order=(second, first)),)
+        )
+        raw, edited, filtered = graph.recorded_lineage(graph.current_revision(root.uid))
+        assert not graph.has_display_filter(edited.revision_id)
+        assert graph.has_display_filter(filtered.revision_id)
+        expected = normalize.apply(source.assign_attrs(pasted=True))
+        xr.testing.assert_identical(tool.slicer_area._data, expected)
+        xr.testing.assert_identical(graph.data(graph.refresh(root.uid)), expected)
 
 
 def test_manager_provenance_reorder_session_rejects_each_stale_input(
