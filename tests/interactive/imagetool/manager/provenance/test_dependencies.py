@@ -302,7 +302,6 @@ def test_duplicated_subtree_history_keeps_duplicated_source(
             )
         )
         final_spec = plus_one(derived)
-        historical_id = final_spec.script_inputs[0].revision_id
         manager.add_imagetool_child(
             window(data + 2), derived.uid, show=False, provenance_spec=final_spec
         )
@@ -311,8 +310,21 @@ def test_duplicated_subtree_history_keeps_duplicated_source(
         )
         copied_derived = manager._child_node(duplicate._childtool_indices[0])
         target = manager._child_node(copied_derived._childtool_indices[0])
+        historical_id = target.provenance_spec.replay_inputs[0].revision_id
+        assert historical_id not in (None, final_spec.script_inputs[0].revision_id)
+        # The first calculation on a copy must keep its unchanged inputs current.
+        result = manager._operations.submit(
+            TransposeOperation(),
+            {"data": Follow(target.uid)},
+            placement="detach",
+            output_name="transposed",
+        )
+        for uid in (copied_derived.uid, target.uid, result):
+            assert manager.dependency_status_for_uid(uid) == "current"
         original.slicer_area.replace_source_data(data + 100)
+        assert manager.dependency_status_for_uid(result) == "current"
         duplicate.slicer_area.replace_source_data(data + 10)
+        assert manager.dependency_status_for_uid(result) == "changed"
         select_child_tool(manager, target.uid)
         manager._update_info()
         row = next(

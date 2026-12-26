@@ -1484,7 +1484,7 @@ class _LineageController:
             except KeyError:
                 continue
             nodes.append(node)
-            compact = {
+            compact_roots.update(
                 item.producer_revision_id
                 for item in store.script_inputs(
                     node.dependency_inputs,
@@ -1492,10 +1492,8 @@ class _LineageController:
                 )
                 if item.producer_revision_id is not None
                 and store.has_input_producer(item)
-            }
-            if compact:
-                compact_roots.update(compact)
-                compact_roots.update(node.active_revision_ids())
+            )
+            compact_roots.update(node.active_revision_ids())
 
         if not compact_roots and not graph_revisions:
             self._rebase_owned_node_uids(nodes, uid_map)

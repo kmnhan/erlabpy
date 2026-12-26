@@ -2221,6 +2221,13 @@ class _ManagedWindowNode(QtCore.QObject):
     def current_revision_id(self, revision_id: str | None) -> None:
         self.restore_current_revision_id(revision_id)
 
+    def copy_revision_bindings(self, original: _ManagedWindowNode) -> None:
+        """Keep the captured source and display when duplicating a window."""
+        self.restore_current_revision_id(original.current_revision_id)
+        displayed = original._revision_ids_by_role.get("displayed")
+        if displayed is not None and displayed[0] == self.snapshot_token:
+            self.bind_displayed_revision(displayed[1])
+
     def restore_current_revision_id(self, revision_id: str | None) -> None:
         """Bind a saved checkpoint without reading its data or running its recipe."""
         installing = self.manager._operations.installing(self.uid)

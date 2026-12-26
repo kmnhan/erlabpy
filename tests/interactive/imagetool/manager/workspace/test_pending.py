@@ -94,6 +94,9 @@ def test_workspace_dependency_rebase_updates_tool_data_references() -> None:
         tool_window = None
         pending_workspace_payload_kind = "tool"
 
+        def active_revision_ids(self):
+            return iter(())
+
         def __init__(self) -> None:
             self.attrs = {
                 **erlab.interactive.utils.ToolWindow._saved_script_input_attrs(
@@ -137,6 +140,9 @@ def test_workspace_dependency_rebase_updates_tool_data_references() -> None:
 
     class _LiveNode:
         pending_workspace_payload_kind = None
+
+        def active_revision_ids(self):
+            return iter(())
 
         def __init__(self) -> None:
             self.tool_window = _LiveTool()

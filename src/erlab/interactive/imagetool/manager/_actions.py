@@ -990,7 +990,7 @@ class _ActionsController:
             self._manager._workspace_controller._sync_node_workspace_sources(
                 duplicated_node
             )
-            duplicated_node.restore_current_revision_id(node.current_revision_id)
+            duplicated_node.copy_revision_bindings(node)
             uid_map[node.uid] = duplicated_node.uid
             for child_uid in tuple(node._childtool_indices):
                 self._duplicate_subtree(
