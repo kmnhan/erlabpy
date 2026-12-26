@@ -6025,6 +6025,118 @@ Enforce two rules in the graph and the workspace code inventory.
    inputs. Keep graph capture, code scans and array reads out of display
    saves. Record the evidence and any limits here and in the PR.
 
+#### Applied inputs and approval
+
+The graph keeps the inputs used for the displayed value separate from
+the bindings for its next update. The graph records the named inputs of a
+stored Python calculation when it first accepts the calculation. Replace
+keeps the calculation as an earlier step. The graph selects its inputs
+the same way before and after Replace. The Manager supplies the data and
+sends approved Python to the existing worker.
+
+Refresh follows live windows and uses the saved values of fixed inputs.
+Reload can read a file again after its window closes. Duplicate copies
+both source and displayed revisions. Calculations in the copy follow the
+copied windows. If the graph cannot preserve a live input, it rejects
+Replace before the window changes.
+
+The graph assigns a stable owner to each calculation that can contain
+a fit. Tool selections, execution and the saved inventory use that owner.
+The inventory also retains the owner of a Python step across revisions.
+Changing the executable content invalidates the old approval. Import
+assigns a new owner even when an identical calculation is already open.
+The graph checks approval again before it publishes the results.
+
+This removes the section 72 restriction on identical fits. Refresh
+can run the approved fit while a separate copy stays paused. A local
+approval in a partly reviewed workspace lasts for the session. Save
+can sign the workspace only when all its code has approval. The
+execution policy and the section 60 display table are unchanged.
+
+#### Regression checks
+
+The release test starts with a console calculation saved by v3.30.1.
+After a change to the input, Refresh kept the old maximum of 376 for
+dialog, batch and console Replace. Paste produced the correct values
+through a separate path. All four now follow the same source as the
+native calculation. Refresh gives 1,128. After Save and reopen, the test
+changes the source again and checks the values and the input revision.
+
+A separate check changed the input to four linked Python calculations
+in signed v3.30.1 workspaces. Refresh now updates the last result from
+177 to 529. The tests also cover a fixed array, a missing file, a failed
+replay, a change in storage order, an edited expression, withdrawal of
+approval during publication and an unsigned copy of reviewed code.
+
+At `08509be27`, 5,598 tests passed under each Qt binding. On macOS,
+pytest skipped five Linux and Windows file tests per binding. After the
+Import optimization, 1,506 affected tests passed under each binding.
+Ruff, mypy, the partition check and
+[CI](https://github.com/kmnhan/erlabpy/actions/runs/51947375870) passed.
+
+#### Display saves and Refresh
+
+I compared `e2632b8a3` with `40fc5e361` on macOS and Python 3.14.
+I changed the visibility of one ImageTool and timed the Save request
+through completion. The builds alternated in blocks of four saves.
+I reversed the order in the second run. The table gives the median
+and 95th percentile in milliseconds. The first four cases used
+64 ImageTools in synthetic workspaces saved by `main` (`1c6baf62e`).
+
+| Workspace | Saves per build | Before | Section 73 |
+| --- | ---: | ---: | ---: |
+| Signed, 64 inputs | 288 | 3.58 / 4.34 | 3.57 / 4.36 |
+| Signed, 384 inputs | 288 | 3.58 / 4.31 | 3.57 / 4.26 |
+| Signed, 1,536 inputs | 288 | 3.36 / 4.17 | 3.35 / 4.13 |
+| Partly reviewed, 1,536 inputs | 144 | 3.29 / 4.02 | 3.32 / 4.00 |
+| 32 editors with fit expressions | 144 | 3.29 / 4.06 | 3.25 / 4.16 |
+| 1.03 GB development copy | 288 | 3.79 / 4.49 | 3.80 / 4.50 |
+
+The first save includes migration. At 1,536 inputs it took 344–347 ms
+before and 342–346 ms after the change. A separate check blocked graph
+capture, code scans and array reads during visibility saves. Each save
+published one display table.
+
+In the partly reviewed workspace, only one of 64 identical Python
+programs could run. Reopening cleared its session approval. With 32
+editors, the inventory now includes 32 fit entries. It previously
+included 48.
+
+The 1.03 GB file used an earlier development layout. I prepared temporary
+copies with the current display table and checkpoint metadata. Reversing
+the metadata changes reproduced both original manifests. All 17 code
+entries stayed paused. The timings exclude this conversion. Neither
+build reads this development layout directly.
+
+Sparse Refresh visited five inputs and ran four calculations. With 1,000
+entries the median went from 0.505 to 0.513 ms. With 10,000 entries it
+was 0.506 ms on both builds. Each value is the median of six runs.
+
+#### Open and Import
+
+The first Import profile showed repeated parsing of unrelated file
+inputs. Import now checks the recorded revision IDs before it rewrites a
+calculation. With 1,536 inputs this reduced the calls to
+`parse_tool_provenance_spec` from 42,181 to 30,013.
+
+I replaced one result in each signed workspace and saved the file.
+I then opened or imported it into an empty Manager. I reversed both
+the order of the workspace sizes and the launch order of the two
+processes. The table gives the median of 16 runs per case, in seconds.
+
+| Inputs | Open before | Open after | Import before | Import after |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.692 | 0.685 | 0.801 | 0.842 |
+| 384 | 1.381 | 1.409 | 1.629 | 1.655 |
+| 1,536 | 3.949 | 3.949 | 4.376 | 4.390 |
+
+Import now assigns separate owners to incoming calculations. With 64
+inputs, restoring dependencies took 3.8 ms before and 13.4 ms after
+under the profiler. The total Import difference varied. In a second set
+of 16 pairs with garbage collection times recorded, the medians were
+0.815 s before and 0.803 s after. The extra work occurs on Import.
+A visibility save does not reassign owners.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
