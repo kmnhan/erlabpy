@@ -7911,13 +7911,23 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
             (recorded,) = manager._operations.history_spec(pinned).replay_inputs
             assert recorded.parsed_source_spec() == selection(rows)
             assert recorded.resolved_revision_id == selected_id
-            # A manual legacy reload can retain extra checkpoints. All
-            # previously signed input locations must still be accounted for.
+            # Reload admits the pinned program to the graph. The transposed
+            # copy keeps its own approval at the original window.
             after = current_workspace_code_trust_manifest(manager).entries
-            assert all(entry in after for entry in before)
-            assert all(entry.code in {old.code for old in before} for entry in after)
+            assert len(before) == len(after) == 2
+            (retained,) = [entry for entry in before if entry in after]
+            assert retained.location.startswith(f"nodes/{transposed.uid}/")
+            (moved,) = [entry for entry in after if entry != retained]
+            owner = graph.producer_id(graph.source_revision(pinned.uid))
+            assert moved.location.startswith(f"revisions/{owner}/")
+            assert moved.execution_identity() == next(
+                entry.execution_identity() for entry in before if entry != retained
+            )
             replay = _replay_node_history(pinned, {"data": scan})
             xr.testing.assert_identical(replay["selected"], saved)
+            _reopen_history(manager, pinned.index, tmp_path / "updated.itws")
+            assert current_workspace_code_trust_manifest(manager).entries == after
+            assert controller.issue_code_execution_capability(after) is not None
 
 
 def _named_interpolation(manager, scan, grid, *, source_spec=None):
@@ -8699,6 +8709,38 @@ def test_reload_recorded_result_reads_the_current_file(
                 xr.testing.assert_identical(
                     manager.get_imagetool(0).slicer_area.displayed_data, expected
                 )
+
+
+@pytest.mark.parametrize("close_scan", [False, True])
+def test_reload_a_closed_program_before_the_first_update(
+    manager_context, qtbot, tmp_path, close_scan
+):
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        _double_first_scan(manager, scan)
+        index = show_legacy_script_result(
+            manager,
+            scan * 3,
+            (1, 0),
+            operation_label="Sum",
+            operation_code="derived = data_1 + data_0",
+        )
+        manager.remove_imagetool(1)
+        if close_scan:
+            manager.remove_imagetool(0)
+        manager._flush_idle_work(force=True)
+        for delta in (10, 20):
+            if delta == 20:
+                _reopen_history(manager, index, tmp_path / "closed.itws")
+            updated = scan + delta
+            updated.to_netcdf(path, engine="h5netcdf")
+            # A closed result with a live parent stays fixed. The other
+            # operand reads the file in both cases.
+            area = manager.get_imagetool(index).slicer_area
+            area.reload()
+            doubled = (updated if close_scan else scan) * 2
+            xr.testing.assert_identical(area.displayed_data, doubled + updated)
 
 
 @pytest.mark.parametrize("recorded_sum", [False, True], ids=["native", "recorded"])

@@ -231,6 +231,8 @@ class CheckpointInputs(typing.NamedTuple):
     # None is an array. A program can read its own files with no graph bindings.
     links: CheckpointLinks | None = None
     has_unbound_inputs: bool = False
+    read: Callable[[str], xr.DataArray] | None = None
+    program_id: str | None = None
 
     def bind(
         self, stored: _StoredRevision, revisions: Mapping[str, _StoredRevision]
@@ -1279,19 +1281,47 @@ class _Publication:
 
     def retain_checkpoint(self, stored: _StoredRevision) -> None:
         """Keep a script's inputs even when the script no longer has a window."""
+        describe = self.graph._checkpoint_inputs
         if (
-            self.graph._checkpoint_inputs is not None
-            and stored.record.producer is None
-            and stored not in self.graph._readers
+            describe is None
+            or stored.record.producer is not None
+            or stored in self.graph._readers
         ):
-            operands = self.graph._checkpoint_inputs(stored.record.revision_id)
+            return
+        pending = [(stored, describe(stored.record.revision_id))]
+        while pending:
+            current, operands = pending.pop()
             if (
-                stored.links is None
-                and stored.record.revision_id not in self.graph._revisions
+                current.links is None
+                and current.record.revision_id not in self.graph._revisions
             ):
-                operands.bind(stored, self.graph._revisions)
+                operands.bind(current, self.graph._revisions)
+                # An intermediate window can close before its first reader
+                # enters the graph. Keep its program without reading its array.
+                for _, source, key in operands.links or ():
+                    if (
+                        not isinstance(source, Follow)
+                        or key is None
+                        or key in self.revisions
+                        or key in self.graph._revisions
+                        or self.graph.has_source(source.entry_id)
+                    ):
+                        continue
+                    saved = describe(key)
+                    if saved.read is None or saved.links is None:
+                        continue
+                    payload = _CheckpointReader(key, saved.read)
+                    earlier = self.revisions[key] = _StoredRevision(
+                        DataRevision(key, None, True),
+                        saved.program_id or key,
+                        None,
+                        payload,
+                        (),
+                    )
+                    self._visible(key, payload)
+                    pending.append((earlier, saved))
             if inputs := self.graph._reader_inputs(operands.revisions, self):
-                self.readers[stored] = inputs
+                self.readers[current] = inputs
 
     def bind(
         self,
@@ -6080,7 +6110,7 @@ class ProvenanceGraph:
             if isinstance(producer, Application) and isinstance(recipe, Recipe):
                 bindings = tuple(source for _, source in recipe._captured.inputs)
                 parents = tuple(node for _, node in producer.inputs)
-            elif stored.links and not stored.has_unbound_inputs:
+            elif stored.links is not None and not stored.has_unbound_inputs:
                 bindings = tuple(source for _, source, _ in stored.links)
                 parents = tuple(node for _, _, node in stored.links if node is not None)
                 if len(parents) != len(bindings):
@@ -6107,7 +6137,10 @@ class ProvenanceGraph:
         )
 
     def _reload_binding(
-        self, binding: Binding, closed: dict[str, Binding], applied: str | None = None
+        self,
+        binding: Binding,
+        closed: dict[str, Binding],
+        applied_revision: str | None = None,
     ) -> Binding:
         if not isinstance(binding, Follow) or binding.entry_id in self._entries:
             return binding
@@ -6116,12 +6149,16 @@ class ProvenanceGraph:
         root = (
             self._bound_revision(binding)
             if binding.entry_id in self._closed
-            else applied
+            else applied_revision
         )
         if root is None:
             return binding
         branch = self._closed_file_branch(root, closed)
         if branch is None:
+            # Without a closed entry, use the exact value held by the reader.
+            # Keep the Follow link for a later Reload after other inputs close.
+            if binding.entry_id not in self._closed and root in self._revisions:
+                return Pin(root)
             return binding
 
         # A duplicate can own the same revision and still follow a changed
@@ -6630,13 +6667,12 @@ class ProvenanceGraph:
             links = [
                 link
                 for link in previous.links
-                if isinstance(binding, Follow)
-                and isinstance(link[1], Follow)
+                if isinstance(link[1], Follow)
                 and not self.has_source(link[1].entry_id)
                 and link[2] not in reloaded
             ]
             for name, source in step.inputs:
-                if name is None:
+                if name is None or isinstance(source, Pin):
                     continue
                 used, value = inputs[source]
                 if isinstance(source, EarlierStep):

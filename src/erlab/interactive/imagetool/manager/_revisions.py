@@ -472,6 +472,12 @@ class _ProvenanceRevisionStore:
                 or (item.node_uid is None and item.producer_revision_id is None)
                 for item in spec.replay_inputs
             ),
+            # A file and its selected variables share a single replay plan.
+            # Only a calculation with inputs needs a separate graph binding.
+            read=self._captured_data
+            if spec.replay_inputs and record.checkpoint is not None
+            else None,
+            program_id=record.program_id,
         )
 
     def retain_inputs(self, owner: object, roots: Collection[str]) -> None:

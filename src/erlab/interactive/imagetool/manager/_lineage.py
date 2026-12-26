@@ -16,7 +16,7 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.slicer
-from erlab._provenance import EarlierStep, Follow
+from erlab._provenance import EarlierStep, Follow, Pin
 from erlab._provenance._checkpoint import FileReads, editable_data
 from erlab._provenance._model import (
     ScriptInput,
@@ -1952,7 +1952,7 @@ class _LineageController:
                 item.model_copy(
                     update={
                         # Nested producers retain this binding in their checkpoint.
-                        "node_uid": uid,
+                        "node_uid": item.node_uid if isinstance(binding, Pin) else uid,
                         "node_snapshot_token": token,
                         "revision_id": key,
                         "resolved_revision_id": None,
