@@ -353,6 +353,32 @@ def test_duplicated_subtree_history_keeps_duplicated_source(
         xr.testing.assert_identical(target.current_source_data(), data + 11)
 
 
+def test_import_skips_loader_metadata_when_rebinding_inputs(monkeypatch, tmp_path):
+    from erlab.interactive.imagetool.manager._revisions import (
+        _remap_provenance_revision_ids,
+    )
+
+    scan = ScriptInput(
+        name="scan",
+        revision_id="saved",
+        provenance_spec=_manager_replay_file_spec(tmp_path / "scan.h5"),
+    )
+    spec = script(
+        ScriptCodeOperation(label="Double", code="result = scan * 2"),
+        start_label="Scan",
+        active_name="result",
+        script_inputs=(scan,),
+    )
+    store = _ProvenanceRevisionStore()
+
+    def unexpected_read(self):
+        pytest.fail("Rebinding an unrelated calculation parsed the file loader")
+
+    monkeypatch.setattr(ScriptInput, "parsed_provenance_spec", unexpected_read)
+    assert tuple(store.script_inputs(spec.replay_inputs)) == (scan,)
+    assert _remap_provenance_revision_ids(spec, {"other": "copy"}) is spec
+
+
 @pytest.mark.parametrize("transfer", ["duplicate", "import"])
 def test_transfer_rebases_a_shared_revision_once(manager_context, tmp_path, transfer):
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))

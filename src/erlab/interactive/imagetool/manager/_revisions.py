@@ -157,7 +157,9 @@ def _remap_provenance_revision_ids(
     spec: ToolProvenanceSpec, revision_ids: Mapping[str, str]
 ) -> ToolProvenanceSpec:
     """Retarget captured inputs without changing their recipes or live bindings."""
-    if not revision_ids:
+    if not revision_ids or not any(
+        key in revision_ids for key in _spec_revision_ids(spec)
+    ):
         return spec
     inputs = tuple(
         remap_script_input_provenance(
@@ -219,6 +221,11 @@ def requires_legacy_replay_source(spec: ToolProvenanceSpec | None) -> bool:
     return bool(script_replay_source_input_names(spec))
 
 
+def _has_inline_inputs(spec: Mapping[str, typing.Any]) -> bool:
+    """Read the child links without parsing a file's loader arguments."""
+    return bool(spec.get("script_inputs") or spec.get("root_input"))
+
+
 def _script_input_revision_ids(inputs: Iterable[ScriptInput]) -> frozenset[str]:
     ids: set[str] = set()
     pending = list(inputs)
@@ -229,12 +236,10 @@ def _script_input_revision_ids(inputs: Iterable[ScriptInput]) -> frozenset[str]:
         if item.resolved_revision_id is not None:
             ids.add(item.resolved_revision_id)
         nested = item.provenance_spec
-        # File inputs usually have no child edges. Their loader metadata is
-        # irrelevant to reachability, and parsing it can dominate a long scan.
         if (
             not nested
             or nested.get("kind") == "recorded"
-            or (not nested.get("script_inputs") and not nested.get("root_input"))
+            or not _has_inline_inputs(nested)
         ):
             continue
         provenance = item.parsed_provenance_spec()
@@ -836,6 +841,8 @@ class _ProvenanceRevisionStore:
         """Visit script bindings up to the next native calculation."""
 
         def stop(item: ScriptInput) -> bool:
+            if (spec := item.provenance_spec) is not None:
+                return spec.get("kind") != "recorded" and not _has_inline_inputs(spec)
             key = item.producer_revision_id
             return key is not None and (inline_only or self.has_native_producer(key))
 
