@@ -601,7 +601,7 @@ def test_checkpoint_callback_cannot_mutate_a_stored_operand(graph, monkeypatch):
 
     scan = Follow("scan")
 
-    def reject(key, inputs, files):
+    def reject(key, inputs, files, authorize):
         inputs[scan][1].attrs["notes"].append("edited")
         raise ValueError("Rejected checkpoint")
 
@@ -3869,7 +3869,7 @@ def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles():
         assert uid == "window"
         assert not reload
 
-        def evaluate(revision_id, inputs, files):
+        def evaluate(revision_id, inputs, files, authorize):
             reads.append(revision_id)
             assert not inputs
             return xr.DataArray(4)
@@ -3934,7 +3934,7 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
         assert uid == "legacy"
         assert not reload
 
-        def evaluate(revision_id, inputs, files):
+        def evaluate(revision_id, inputs, files, authorize):
             stack.callback(released.append, revision_id)
             key, data = inputs[input_window]
             assert key != graph.current_revision("doubled")
@@ -8224,7 +8224,7 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
         assert uid == "legacy"
         assert reload
 
-        def evaluate(revision_id, inputs, files):
+        def evaluate(revision_id, inputs, files, authorize):
             revision, data = inputs[source]
             staged.append((revision_id, revision))
             return 3 * data

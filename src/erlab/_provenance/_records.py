@@ -12,6 +12,7 @@ import xarray as xr
 
 from erlab._provenance._checkpoint import editable_data, readonly_data
 from erlab._provenance._settings import ExecutionSettings
+from erlab._provenance._trust import can_store_fit_code
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -194,18 +195,12 @@ class _RecipeData:
         )
 
 
-def can_store_fit_code(operation: ToolProvenanceOperation) -> bool:
-    return getattr(operation, "op", None) in {
-        "fit_rows",
-        "model_fit",
-        "correct_with_edge",
-    }
-
-
-def code_owner_id(operation: ToolProvenanceOperation) -> str | None:
+def code_owner_id(
+    operation: ToolProvenanceOperation, owner: str | None = None
+) -> str | None:
     """Allocate an owner only for calculations that can contain executable fits."""
     if can_store_fit_code(operation):
-        return uuid.uuid4().hex
+        return owner or uuid.uuid4().hex
     return None
 
 
@@ -246,7 +241,7 @@ class Recipe:
                     recorded_operation(operation),
                     inputs,
                     _input_origins(inputs, origins),
-                    code_owner or code_owner_id(operation),
+                    code_owner_id(operation, code_owner),
                 )
             ),
         )
@@ -434,8 +429,9 @@ class Application:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "operation", recorded_operation(self.operation))
-        if self.code_owner is None:
-            object.__setattr__(self, "code_owner", code_owner_id(self.operation))
+        object.__setattr__(
+            self, "code_owner", code_owner_id(self.operation, self.code_owner)
+        )
         _check_slots(self.operation, tuple(slot for slot, _ in self.inputs))
         for _, node in self.inputs:
             check_id(node)

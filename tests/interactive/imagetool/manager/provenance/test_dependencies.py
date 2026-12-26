@@ -3644,27 +3644,35 @@ def test_managed_input_auto_refresh_uses_fresh_live_script_source(
         assert manager.dependency_status_for_uid(child_uid) == "current"
 
 
-def test_chunk_preserves_legacy_script_inputs(manager_context):
+@pytest.mark.parametrize("fixed", [True, False])
+def test_chunk_preserves_legacy_script_inputs(manager_context, tmp_path, fixed):
     original = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"))
     other = xr.ones_like(original)
     with manager_context() as manager:
         for data in (original, other):
             manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        reference = manager._node_for_target(1)
         target = show_legacy_script_result(
             manager,
             original + other,
             (0, 1),
             operation_label="Add inputs",
             operation_code="derived = data_0 + data_1",
+            detached_input_uid=reference.uid if fixed else None,
         )
         node = manager._node_for_target(target)
-        inputs = node.provenance_spec.replay_inputs
         node.slicer_area._set_chunks({"x": 2})
-        assert node.provenance_spec.replay_inputs == inputs
-        assert node.provenance_spec.operations[-1].op == "chunk"
+        graph = manager._operations.graph
+        reference.slicer_area.replace_source_data(other * 10)
+        manager._flush_idle_work(force=True)
+        assert graph.is_stale(node.uid) is not fixed
+        manager.remove_imagetool(1)
+        node = _reopen_history(manager, target, tmp_path / "chunks.itws")
         manager.get_imagetool(0).slicer_area.replace_source_data(original * 2)
         assert node.reload_source_data()
-        expected = (original * 2 + other).chunk({"x": 2})
+        # A fixed operand keeps the original value. A followed window
+        # supplies its last value even if it closed before the first refresh.
+        expected = (original * 2 + (other if fixed else other * 10)).chunk({"x": 2})
         actual = node.slicer_area.displayed_data
         assert actual.chunks == expected.chunks
         xr.testing.assert_identical(actual, expected)
@@ -8268,10 +8276,59 @@ def test_graph_update_through_a_legacy_script(
         # must still keep its input when the next update starts downstream.
         tools[script_index].replace(tools[script_index] + 1)
         assert graph.followed_entries(legacy.uid) == {manager._node_for_target(0).uid}
+        approved = current_workspace_code_trust_manifest(manager)
+        assert len(approved.entries) == 1
         tools[0].replace(data + 20)
+        assert manager._operations.update(legacy.uid)
+        # Two revisions of one program are reachable until the last window updates.
+        assert graph.is_stale(output.uid)
+        assert current_workspace_code_trust_manifest(manager) == approved
         assert manager._operations.update(output.uid)
         xr.testing.assert_equal(legacy.slicer_area.displayed_data, (data + 20) * 2 + 1)
         xr.testing.assert_equal(output.slicer_area.displayed_data, (data + 20) * 2 + 4)
+
+
+def test_replaced_script_auto_refresh_cannot_authorize_a_paused_copy(
+    manager_context, qtbot
+):
+    from concurrent.futures import CancelledError
+
+    from erlab.interactive._code_trust import untrusted_document_trust
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+
+        def add_result():
+            index = show_legacy_script_result(
+                manager,
+                scan * 2,
+                (0,),
+                operation_label="Double",
+                operation_code="derived = data_0 * 2",
+            )
+            tools[index].replace(tools[index] + 1)
+            return manager._node_for_target(index)
+
+        paused = add_result()
+        manager._workspace_controller._set_workspace_code_trust(
+            untrusted_document_trust(current_workspace_code_trust_manifest(manager))
+        )
+        reviewed = add_result()
+        graph = manager._operations.graph
+        graph.set_auto(reviewed.uid, enabled=True)
+        tools[0].replace(scan + 10)
+        qtbot.wait_until(
+            lambda: reviewed.current_public_data().identical((scan + 10) * 2 + 1)
+        )
+        with pytest.raises(CancelledError):
+            graph.refresh(paused.uid)
+        xr.testing.assert_identical(paused.current_public_data(), scan * 2 + 1)
 
 
 def _mixed_update_state(manager, nodes):
@@ -8285,6 +8342,63 @@ def _mixed_update_state(manager, nodes):
         )
         for node in nodes
     )
+
+
+@pytest.mark.parametrize("failure", ["install", "withdraw"])
+def test_rejected_replay_of_replaced_script_keeps_history(
+    manager_context, monkeypatch, failure
+):
+    from concurrent.futures import CancelledError
+
+    from erlab.interactive._code_trust import untrusted_document_trust
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
+
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        index = show_legacy_script_result(
+            manager,
+            data * 2,
+            (0,),
+            operation_label="Double",
+            operation_code="derived = data_0 * 2",
+        )
+        tools = ToolsNamespace(manager)
+        tools[index].replace(tools[index] + 1)
+        tools[0].replace(data + 10)
+        manager._flush_idle_work(force=True)
+        source, result = (manager._node_for_target(i) for i in (0, index))
+        graph = manager._operations.graph
+        workspace = manager._workspace_controller
+        trust = manager._workspace_state.code_trust
+        inventory = current_workspace_code_trust_manifest(manager)
+        before = _mixed_update_state(manager, (source, result))
+        revisions = manager._provenance_revisions.revision_ids
+        install = result.slicer_area.replace_source_data
+
+        def reject(*args, **kwargs):
+            install(*args, **kwargs)
+            if failure == "install":
+                raise ValueError("failed installation")
+            workspace._set_workspace_code_trust(untrusted_document_trust(inventory))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(result.slicer_area, "replace_source_data", reject)
+            with pytest.raises(ValueError if failure == "install" else CancelledError):
+                graph.refresh(result.uid)
+
+        assert _mixed_update_state(manager, (source, result)) == before
+        assert manager._provenance_revisions.revision_ids == revisions
+        assert current_workspace_code_trust_manifest(manager) == inventory
+        xr.testing.assert_identical(result.current_public_data(), data * 2 + 1)
+        if failure == "withdraw":
+            assert workspace.issue_code_execution_capability(inventory.entries) is None
+            workspace._set_workspace_code_trust(trust)
+        graph.refresh(result.uid)
+        xr.testing.assert_identical(result.current_public_data(), (data + 10) * 2 + 1)
 
 
 def test_reload_rejects_mixed_versions_of_one_dataset(

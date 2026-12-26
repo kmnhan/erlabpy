@@ -150,6 +150,7 @@ def show_legacy_script_result(
     operation_label: str,
     operation_code: str,
     data_role: ScriptInputDataRole = "displayed",
+    detached_input_uid: str | None = None,
 ) -> int:
     """Open a legacy result with its script and source ownership recorded together."""
     tool = erlab.interactive.itool(data, manager=False, execute=False)
@@ -179,6 +180,7 @@ def show_legacy_script_result(
                 operation_label=operation_label,
                 operation_code=operation_code,
                 data_role=data_role,
+                detached_input_uid=detached_input_uid,
             ),
         )
     return created

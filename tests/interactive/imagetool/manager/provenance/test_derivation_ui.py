@@ -4725,14 +4725,22 @@ def test_reviewing_edge_file_does_not_approve_a_paused_copy(
         )
         _correct_with_reviewed_fit(qtbot, source, "nest")
         reviewed = source._childtool_indices[-1]
+        graph = manager._operations.graph
+        inventory = current_workspace_code_trust_manifest(manager)
+        key = graph.source_revision(reviewed)
+        operation = graph.revision(key).producer.operation
+        graph.edit_application(
+            reviewed, key, operation.model_copy(update={"shift_coords": True})
+        )
+        assert current_workspace_code_trust_manifest(manager) == inventory
         source.slicer_area.replace_source_data(scan * 2)
         manager._flush_idle_work(force=True)
         with pytest.raises(CancelledError):
-            manager._operations.graph.refresh(original)
-        manager._operations.graph.refresh(reviewed)
+            graph.refresh(original)
+        graph.refresh(reviewed)
         xr.testing.assert_allclose(
             manager._child_node(reviewed).current_public_data(),
-            erlab.analysis.gold.correct_with_edge(scan * 2, fit, shift_coords=False),
+            erlab.analysis.gold.correct_with_edge(scan * 2, fit, shift_coords=True),
         )
 
 

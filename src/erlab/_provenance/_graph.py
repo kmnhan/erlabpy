@@ -520,7 +520,12 @@ class CheckpointStep:
 
     inputs: tuple[Follow, ...]
     evaluate: Callable[
-        [str, Mapping[Follow, tuple[str, xr.DataArray]], FileReads],
+        [
+            str,
+            Mapping[Follow, tuple[str, xr.DataArray]],
+            FileReads,
+            Callable[[tuple[CodeTrustEntry, ...]], object | None],
+        ],
         xr.DataArray,
     ]
     check_current: Callable[[], None] | None = None
@@ -3872,13 +3877,16 @@ class ProvenanceGraph:
                     raise ValueError("Editing a history step requires an operation")
                 changed = change.changed_inputs
                 slots = ("data", *operation.input_slots())
-                recorded = Recipe(
-                    operation,
+                recorded = Recipe._from_snapshot(
+                    copy.deepcopy(operation),
                     tuple(
                         (slot, changed[slot] if slot in changed else Pin(used[slot]))
                         for slot in slots
                     ),
                     origins=applied.origins,
+                    code_owner=applied.code_owner
+                    if type(operation) is type(applied.operation)
+                    else None,
                 )
                 pending = Recipe._from_snapshot(
                     recorded._captured.operation,
@@ -5754,9 +5762,6 @@ class ProvenanceGraph:
                 installed.append(views.enter_context(installation))
                 check_current()
             update = _Publication(self, result.revisions)
-            for key in result.previous:
-                if (stored := result.revisions.get(key)) is not None and stored.links:
-                    update.retain_checkpoint(stored)
             for target, value in result.entries.items():
                 if value.calculation is not None:
                     for item in value.calculation.entry.tracked_inputs:
@@ -5803,6 +5808,11 @@ class ProvenanceGraph:
                     )
                 update.bind(entry, source_data, data, sources.get(target))
 
+            # An earlier script can read a new value from this same publication.
+            # Bind the visible windows first so the script retains that value.
+            for key in result.previous:
+                if (stored := result.revisions.get(key)) is not None and stored.links:
+                    update.retain_checkpoint(stored)
             if install_peers is not None:
                 installed.append(views.enter_context(install_peers))
                 check_current()
@@ -6302,7 +6312,12 @@ class ProvenanceGraph:
                 for source in step.inputs:
                     revision, value = result.values[source]
                     inputs[source] = revision, readonly_data(value)
-                data = protected_data(step.evaluate(key, inputs, result.files))
+                authorize = functools.partial(
+                    self._approval, approvals=result.approvals
+                )
+                data = protected_data(
+                    step.evaluate(key, inputs, result.files, authorize)
+                )
                 if isinstance(binding, EarlierStep):
                     previous = result.sources[binding.revision_id]
                     links = tuple(

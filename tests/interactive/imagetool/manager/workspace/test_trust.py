@@ -335,6 +335,16 @@ def test_native_tool_selection_keeps_one_approval_when_hidden(
             graph.read_operand(operand)
 
 
+def _graph_manifest(saved, *, inspections=None):
+    return workspace_code_trust_manifest(
+        {
+            "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
+            "operation_graph": saved,
+        },
+        inspections=inspections,
+    )
+
+
 def test_native_recipe_restores_without_granting_fit_expression_approval():
     from erlab._provenance import Follow, ProvenanceGraph, Recipe
     from erlab._provenance._document import GraphDocument
@@ -349,12 +359,7 @@ def test_native_recipe_restores_without_granting_fit_expression_approval():
     )
     graph.set_recipe("result", Recipe.bind(_model_fit_operation(), Follow("scan")))
     saved = GraphDocument.capture(graph).model_dump(mode="json")
-    manifest = workspace_code_trust_manifest(
-        {
-            "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
-            "operation_graph": saved,
-        }
-    )
+    manifest = _graph_manifest(saved)
     assert any(
         entry.feature == "erlab.provenance.model-fit-parameter-expression"
         for entry in manifest.entries
@@ -379,6 +384,34 @@ def test_native_recipe_restores_without_granting_fit_expression_approval():
     xr.testing.assert_identical(restored.data(key), source.rename("result"))
 
 
+def test_signed_calculation_rejects_a_different_parameter_expression():
+    from concurrent.futures import CancelledError
+
+    from erlab._provenance import Follow, ProvenanceGraph, Recipe
+    from erlab._provenance._document import GraphDocument
+
+    trust = new_document_trust()
+
+    def authorize(entries):
+        return issue_complete_execution_capability(trust, entries)[1]
+
+    graph = ProvenanceGraph(authorize=authorize)
+    scan = xr.DataArray([1.0, 3.0, 5.0], coords={"x": [0, 1, 2]})
+    graph.add_source("scan", scan)
+    key = graph.derive("fit", Recipe.bind(_model_fit_operation(), Follow("scan")))
+    expected = graph.data(key)
+    manifest = _graph_manifest(GraphDocument.capture(graph).model_dump(mode="json"))
+    save_document_trust(trust, manifest)
+    trust = load_document_trust(manifest)
+    assert trust.reason == CodeTrustReason.SIGNATURE
+    changed = _model_fit_operation()
+    changed.parameters["c1"] = _ModelFitParameterSpec(expr="3 * c0")
+    with pytest.raises(CancelledError):
+        graph.edit_application("fit", key, changed)
+    assert graph.current_revision("fit") == key
+    xr.testing.assert_identical(graph.data(graph.refresh("fit")), expected)
+
+
 def test_saved_native_fit_inspection_tracks_the_recipe(monkeypatch):
     from erlab._provenance import Follow, ProvenanceGraph, Recipe
     from erlab._provenance._document import GraphDocument
@@ -392,11 +425,8 @@ def test_saved_native_fit_inspection_tracks_the_recipe(monkeypatch):
     inspections = {}
 
     def inspect():
-        return workspace_code_trust_manifest(
-            {
-                "schema_version": _persistence_constants.WORKSPACE_SCHEMA_VERSION,
-                "operation_graph": GraphDocument.capture(graph).model_dump(mode="json"),
-            },
+        return _graph_manifest(
+            GraphDocument.capture(graph).model_dump(mode="json"),
             inspections=inspections,
         )
 

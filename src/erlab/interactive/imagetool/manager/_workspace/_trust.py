@@ -337,20 +337,26 @@ def _history_code_trust_entries(
     document: GraphDocument | None = None,
 ) -> Iterator[CodeTrustEntry]:
     """Keep the same signed owners and order on save, review and reopen."""
-    programs = []
+    owned: list[tuple[str, _Program | ToolProvenanceOperation]] = [
+        (code_location(owner), operation) for owner, operation in calculations
+    ]
     for revision_id, spec in revisions:
         if spec is None:
             continue
         if document is not None and revision_id in document.revisions:
-            programs.append((document.revisions[revision_id].producer_id, spec))
+            owner = document.revisions[revision_id].producer_id
+            owned.append((_revision_location(owner), spec))
         else:
             yield from inventory.inspect(spec, _revision_location(revision_id))
-    for owner, program in sorted(programs, key=lambda item: item[0]):
-        yield from inventory.inspect(program, _revision_location(owner))
-    # Calculation indices follow the storage order, which can change on Refresh.
-    # Keep the order of expressions within each call.
-    for owner, operation in sorted(calculations, key=lambda item: item[0]):
-        yield from inventory.inspect(operation, code_location(owner))
+    # A stale window can still retain another revision of the same program.
+    # Sign each owner's code once, in a stable order, without merging copies.
+    seen: set[bytes] = set()
+    for location, program in sorted(owned, key=lambda item: item[0]):
+        for entry in inventory.inspect(program, location):
+            identity = entry.document_identity()
+            if identity not in seen:
+                seen.add(identity)
+                yield entry
 
 
 def workspace_code_trust_manifest(

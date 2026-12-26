@@ -71,6 +71,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance._document import GraphDocument
+    from erlab.interactive.imagetool._provenance._execution import ExecutionAuthorizer
     from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._revisions import (
@@ -1189,6 +1190,7 @@ class _LineageController:
         target_node_uid: str | None = None,
         program_id: str | None = None,
         authorization: object | None = None,
+        authorize: ExecutionAuthorizer | None = None,
         prefer_recorded_revisions: bool = False,
         files: FileReads | None = None,
         staged_resolver: LiveInputResolver | None = None,
@@ -1198,7 +1200,7 @@ class _LineageController:
             prefer_recorded_revisions=prefer_recorded_revisions,
         )
 
-        def authorize(entries):
+        def authorize_program(entries):
             if authorization is None:
                 located_entries = entries
                 if target_node_uid is not None or program_id is not None:
@@ -1227,9 +1229,12 @@ class _LineageController:
                         location_prefix=location,
                         skip_producer=lambda item: resolve_live(item) is not None,
                     )
-                capability = self._authorize_provenance_execution(
-                    located_entries,
-                    reason="reload this result",
+                capability = (
+                    self._authorize_provenance_execution(
+                        located_entries, reason="reload this result"
+                    )
+                    if authorize is None
+                    else authorize(located_entries)
                 )
                 if not execution_capability_allows(capability, entries):
                     raise _TrustedProvenanceReplayCancelled
@@ -1243,7 +1248,7 @@ class _LineageController:
             live_input_resolver=resolve_live,
             routine_source=self._manager._extensions.execution.routine_source,
             extension_loader_executor=self._manager._extensions.replay_loader,
-            authorize=authorize,
+            authorize=authorize_program,
             files=files,
             _capture_input_revision=functools.partial(
                 self._manager._provenance_revisions.capture_rebuilt_input,
@@ -1845,6 +1850,7 @@ class _LineageController:
         node: _ManagedWindowNode,
         inputs: Mapping[Follow, tuple[str, xr.DataArray]],
         files: FileReads,
+        authorize: ExecutionAuthorizer,
     ) -> _ProvenanceReplayResult:
         """Replay an older ImageTool against the graph's proposed input revisions."""
         if node.has_source_binding:
@@ -1858,8 +1864,16 @@ class _LineageController:
                 raise ValueError(
                     "Update this tool output before refreshing its dependents."
                 )
-            resolved = self._apply_provenance(
-                source, data, reason="refresh this ImageTool from its parent"
+            path = self._manager._workspace_controller.saving._workspace_node_path(
+                node.uid
+            )
+            entries = provenance_code_trust_entries(
+                source, location_prefix=f"{path}/source/provenance"
+            )
+            resolved = source.apply(
+                data,
+                routine_source=self._manager._extensions.execution.routine_source,
+                authorization=authorize(entries),
             )
             # Compose the history only once the parent has its new revision.
             return _ProvenanceReplayResult(resolved, source)
@@ -1873,9 +1887,7 @@ class _LineageController:
                 files=files,
                 routine_source=self._manager._extensions.execution.routine_source,
                 extension_loader_executor=self._manager._extensions.replay_loader,
-                authorize=self._provenance_execution_authorizer(
-                    reason="reload this file"
-                ),
+                authorize=authorize,
             )
             return _ProvenanceReplayResult(data, spec)
 
@@ -1883,6 +1895,7 @@ class _LineageController:
             spec,
             target_node_uid=node.uid,
             files=files,
+            authorize=authorize,
             staged_resolver=self._checkpoint_resolver(node.uid, inputs),
         )
 
@@ -1893,28 +1906,30 @@ class _LineageController:
     ) -> LiveInputResolver:
         def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
             uid = item.node_uid
-            if (
-                uid is None
-                or not item.follow_source
-                or uid not in self._manager._tool_graph.nodes
-            ):
+            if uid is None or not item.follow_source:
                 return self._resolve_live_script_input_for_reload(
                     item, target_node_uid=target_uid
                 )
+            owner = self._manager._tool_graph.nodes.get(uid)
             binding = Follow(uid, item.data_role)
             if binding not in inputs:
+                if owner is None:
+                    return None
                 raise ValueError("A named input changed. Try the update again.")
             key, values = inputs[binding]
-            owner = self._manager._node_for_target(uid)
-            raw = owner._finalize_script_input_data(editable_data(values))
+            # A followed window can close after its last change. The graph
+            # still supplies that revision, even if the recorded one is older.
+            raw = editable_data(values)
+            token = None
+            if owner is not None:
+                raw = owner._finalize_script_input_data(raw)
+                token = owner.snapshot_token_for_role(item.data_role)
             return ResolvedReplayInput(
                 raw,
                 item.model_copy(
                     update={
                         # Nested producers retain this binding in their checkpoint.
-                        "node_snapshot_token": owner.snapshot_token_for_role(
-                            item.data_role
-                        ),
+                        "node_snapshot_token": token,
                         "revision_id": key,
                         "resolved_revision_id": None,
                         "provenance_spec": None,

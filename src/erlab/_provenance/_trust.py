@@ -66,31 +66,27 @@ def _opaque_fit_dataset_payload(operation: typing.Any) -> bytes | None:
     ).encode()
 
 
-def provenance_operation_code_trust_entries(
-    operation: typing.Any,
-    *,
-    location_prefix: str = "operation",
-):
-    """Return executable lmfit content stored by one operation."""
-    op = getattr(operation, "op", None)
-    if op == "fit_rows":
-        entries = []
-        for row in operation.rows:
-            base = f"{location_prefix}/rows/{row.index}"
-            entries.extend(row.code_entries(base))
-        return tuple(entries)
-    if op == "correct_with_edge":
-        payload = _opaque_fit_dataset_payload(operation)
-        if payload is None:
-            return ()
-        entry = lmfit_result_code_entry(
-            payload,
-            feature="erlab.provenance.lmfit-result",
-            location=f"{location_prefix}/edge-fit",
-        )
-        return () if entry is None else (entry,)
-    if op != "model_fit":
+def _row_entries(operation, location_prefix):
+    return tuple(
+        entry
+        for row in operation.rows
+        for entry in row.code_entries(f"{location_prefix}/rows/{row.index}")
+    )
+
+
+def _edge_entries(operation, location_prefix):
+    payload = _opaque_fit_dataset_payload(operation)
+    if payload is None:
         return ()
+    entry = lmfit_result_code_entry(
+        payload,
+        feature="erlab.provenance.lmfit-result",
+        location=f"{location_prefix}/edge-fit",
+    )
+    return () if entry is None else (entry,)
+
+
+def _model_entries(operation, location_prefix):
     expressions = _model_fit_parameter_expressions(operation)
     return lmfit_parameter_expression_entries(
         expressions,
@@ -102,6 +98,28 @@ def provenance_operation_code_trust_entries(
             else None
         ),
     )
+
+
+_FIT_INSPECTORS = {
+    "fit_rows": _row_entries,
+    "correct_with_edge": _edge_entries,
+    "model_fit": _model_entries,
+}
+
+
+def can_store_fit_code(operation: ToolProvenanceOperation) -> bool:
+    """Use the same operations for assigning owners and inspecting code."""
+    return getattr(operation, "op", None) in _FIT_INSPECTORS
+
+
+def provenance_operation_code_trust_entries(
+    operation: typing.Any,
+    *,
+    location_prefix: str = "operation",
+):
+    """Return executable lmfit content stored by one operation."""
+    inspect = _FIT_INSPECTORS.get(getattr(operation, "op", ""))
+    return () if inspect is None else inspect(operation, location_prefix)
 
 
 def selection_code_trust_entries(

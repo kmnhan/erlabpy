@@ -987,6 +987,7 @@ class _ManagedOperations(QtCore.QObject):
             key: str,
             inputs: Mapping[Follow, tuple[str, xr.DataArray]],
             files: FileReads,
+            authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None],
         ) -> xr.DataArray:
             nonlocal validate_sources
             if resources is None or observed is None:
@@ -997,12 +998,15 @@ class _ManagedOperations(QtCore.QObject):
             try:
                 with execution.capture_replay_sources() as capture:
                     if node is not None:
-                        result = lineage._evaluate_checkpoint(node, inputs, files)
+                        result = lineage._evaluate_checkpoint(
+                            node, inputs, files, authorize
+                        )
                     elif isinstance(target, EarlierStep) and spec is not None:
                         result = lineage._rebuild_script_provenance(
                             spec,
                             target_node_uid=uid,
                             program_id=self.graph.producer_id(target.revision_id),
+                            authorize=authorize,
                             staged_resolver=lineage._checkpoint_resolver(uid, inputs),
                             files=files,
                         )
@@ -1243,12 +1247,12 @@ class _ManagedOperations(QtCore.QObject):
             return False
         if node.has_source_binding:
             return node.source_state != "fresh" or self.parent_selection(node) is None
-        # A watched variable generates a script for export only. A stored
-        # script or a loader outside the graph still owns its inputs.
+        # A script with named inputs can supply the previous graph step.
+        # A watched variable can also have a script just for export.
         spec = node._provenance_spec
         if spec is None:
             return False
-        return spec.kind == "script" or (
+        return (spec.kind == "script" and not spec.replay_inputs) or (
             spec.kind == "file" and self._legacy_file_load(node) is None
         )
 
@@ -1256,8 +1260,6 @@ class _ManagedOperations(QtCore.QObject):
         self, node: _ManagedWindowNode, operation: ChunkOperation | ComputeOperation
     ) -> None:
         """Change the source layout before reapplying the accepted display filter."""
-        # A checkpoint cannot replace the live binding of a legacy child or
-        # the inputs and authorization of a script that still owns Refresh.
         if self._uses_legacy_refresh(node):
             area = node.slicer_area
             spec = node.provenance_spec

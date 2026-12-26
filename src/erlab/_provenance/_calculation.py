@@ -117,8 +117,13 @@ class Calculation:
     code_owner: str | None = None
 
     def __post_init__(self) -> None:
+        from erlab._provenance._records import code_owner_id
+
         if not self.operations:
             raise ValueError("This run has no native operation")
+        object.__setattr__(
+            self, "code_owner", code_owner_id(self.operations[-1], self.code_owner)
+        )
         if len(self.operations) > 1:
             from erlab._provenance._operations import (
                 BoxcarFilterOperation,
@@ -225,17 +230,12 @@ class Calculation:
     @cached_property
     def code_entries(self) -> tuple[CodeTrustEntry, ...]:
         from erlab._provenance._records import code_location
-        from erlab._provenance._trust import (
-            provenance_operation_code_trust_entries,
-            selection_code_trust_entries,
-        )
+        from erlab._provenance._trust import provenance_operation_code_trust_entries
 
-        if self.code_owner is not None:
-            return provenance_operation_code_trust_entries(
-                self.operations[-1], location_prefix=code_location(self.code_owner)
-            )
-        return selection_code_trust_entries(
-            self.operations, location_prefix="workspace/provenance"
+        if self.code_owner is None:
+            return ()
+        return provenance_operation_code_trust_entries(
+            self.operations[-1], location_prefix=code_location(self.code_owner)
         )
 
     def run(
