@@ -60,7 +60,7 @@ class EntryBranch:
             producer = stored.record.producer
             if any(
                 isinstance(source, Follow) and source.entry_id in self.entry_ids
-                for _, source, _ in stored.links
+                for _, source, _ in stored.links or ()
             ):
                 changed.add(stored.record.revision_id)
             if isinstance(producer, Application) and any(
@@ -171,7 +171,9 @@ class EntryBranch:
                 if stored.checkpoint is None
                 else copy_payload(stored.checkpoint),
                 parents=tuple(copies[p] for p in stored.parents),
-                links=tuple(
+                links=None
+                if stored.links is None
+                else tuple(
                     (
                         name,
                         binding(source),
@@ -221,7 +223,7 @@ class EntryBranch:
             if graph.is_stale(original.entry_id):
                 update.stale.add(uid)
         for stored in revisions.values():
-            if stored.links:
+            if stored.links is not None:
                 update.retain_checkpoint(stored)
         update.commit()
         graph._queue_auto(

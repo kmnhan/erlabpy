@@ -1044,7 +1044,7 @@ class GraphDocument(_Record):
                     operands = graph._checkpoint_inputs(key)
                     # A detached program can read the result of another one.
                     # Resolve both in dependency order, regardless of save order.
-                    if operands.links:
+                    if operands.links is not None:
                         programs[key] = operands
                         dependencies[key].update(
                             source.revision_id

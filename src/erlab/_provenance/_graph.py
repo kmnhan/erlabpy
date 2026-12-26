@@ -225,10 +225,15 @@ class CheckpointInputs(typing.NamedTuple):
     """Recorded values to retain and the named inputs to follow on Refresh."""
 
     revisions: Collection[str] = ()
-    links: CheckpointLinks = ()
+    # None is an array. A program can read its own files with no graph bindings.
+    links: CheckpointLinks | None = None
 
-    def bindings(self, revisions: Mapping[str, _StoredRevision]) -> CheckpointLinks:
+    def bindings(
+        self, revisions: Mapping[str, _StoredRevision]
+    ) -> CheckpointLinks | None:
         """Keep anonymous producers only when the graph can replay them."""
+        if self.links is None:
+            return None
         return tuple(
             (name, source, key)
             for name, source, key in self.links
@@ -270,11 +275,11 @@ class _StoredRevision:
     parts: tuple[xr.Dataset, ...] = ()
     # The stored program supplies these names and applied revisions on admission.
     # They remain available when Replace removes the program's window.
-    links: CheckpointLinks = ()
+    links: CheckpointLinks | None = None
 
     @property
     def replayable(self) -> bool:
-        return self.recipe is not None or bool(self.links)
+        return self.recipe is not None or self.links is not None
 
     def recorded_input(self) -> Pin | EarlierStep:
         """Keep a recorded calculation replayable when it loses its window."""
@@ -1106,7 +1111,7 @@ class _EntryResult:
             producer = stored.record.producer
             if isinstance(producer, Application):
                 parents = (key for _, key in producer.inputs)
-            elif stored.links:
+            elif stored.links is not None:
                 parents = (key for _, _, key in stored.links if key is not None)
             else:
                 continue
@@ -1266,7 +1271,7 @@ class _Publication:
         ):
             operands = self.graph._checkpoint_inputs(stored.record.revision_id)
             if (
-                not stored.links
+                stored.links is None
                 and stored.record.revision_id not in self.graph._revisions
             ):
                 stored.links = operands.bindings(self.graph._revisions)
@@ -1707,7 +1712,7 @@ class ProvenanceGraph:
 
     def checkpoint_bindings(self, entry_id: str) -> Iterator[Binding]:
         """Yield the inputs of a recorded program, including independent file loads."""
-        for _, source, _ in self._revisions[self.source_revision(entry_id)].links:
+        for _, source, _ in self._revisions[self.source_revision(entry_id)].links or ():
             yield source
 
     def producer_id(self, revision_id: str) -> str:
@@ -1960,7 +1965,7 @@ class ProvenanceGraph:
                             None if staged is None else staged.get(binding.revision_id)
                         )
                         stored = stored or self._revisions[binding.revision_id]
-                        for name, source, _ in stored.links:
+                        for name, source, _ in stored.links or ():
                             yield name, source
                     else:
                         earlier.append(parent)
@@ -4993,7 +4998,7 @@ class ProvenanceGraph:
             recipe = stored.recipe
             if any(
                 isinstance(source, Follow) and self._bound_revision(source) != used
-                for _, source, used in stored.links
+                for _, source, used in stored.links or ()
             ):
                 return True
             if binding.pending is not None:
@@ -5865,7 +5870,9 @@ class ProvenanceGraph:
             # An earlier script can read a new value from this same publication.
             # Bind the visible windows first so the script retains that value.
             for key in result.previous:
-                if (stored := result.revisions.get(key)) is not None and stored.links:
+                if (
+                    stored := result.revisions.get(key)
+                ) is not None and stored.links is not None:
                     for _, source, used in stored.links:
                         if isinstance(source, EarlierStep) and used in result.revisions:
                             update._visible(used, result.values[Pin(used)][1])
@@ -6048,7 +6055,7 @@ class ProvenanceGraph:
             stored.producer_id,
             tuple(
                 (source, self._reload_binding(source, closed) if reload else source)
-                for _, source, _ in stored.links
+                for _, source, _ in stored.links or ()
             ),
         )
         return self._plan_checkpoint(program, reload, resources)
@@ -6087,6 +6094,10 @@ class ProvenanceGraph:
                 earlier = self._earlier_recipe(binding)
                 if earlier is not None:
                     return earlier
+                # Refresh uses the last scan. Only Reload needs to run a
+                # program that reads its inputs entirely from files.
+                if mode != "reload" and not self._revisions[binding.revision_id].links:
+                    return Pin(binding.revision_id)
                 step = self._checkpoint_step(binding, mode, resources, closed)
                 if step is not None:
                     return step
@@ -6486,7 +6497,7 @@ class ProvenanceGraph:
         stored = result.revisions[key] = _StoredRevision(
             DataRevision(key, None, True), previous.producer_id, None, data, ()
         )
-        if previous.links:
+        if previous.links is not None:
             result.previous[key] = previous.record.revision_id
             links = []
             for (name, _, _), source in zip(previous.links, step.inputs, strict=True):

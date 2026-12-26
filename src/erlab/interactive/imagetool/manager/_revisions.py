@@ -442,7 +442,7 @@ class _ProvenanceRevisionStore:
         ):
             inputs = inputs.union((record.primary_revision_id,))
         spec = record.provenance_spec
-        if spec is None or not spec.replay_inputs:
+        if spec is None or (not spec.replay_inputs and spec.file_load_source is None):
             return CheckpointInputs(inputs)
         return CheckpointInputs(
             inputs,

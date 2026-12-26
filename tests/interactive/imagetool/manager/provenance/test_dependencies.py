@@ -102,6 +102,7 @@ from tests.interactive.imagetool.manager.helpers import (
 from tests.interactive.imagetool.manager.provenance._common import (
     _authorize_execution,
     _legacy_two_input_spec,
+    _manager_replay_file_spec,
     _reopen_history,
     _set_selection_point,
     _set_selection_range,
@@ -8617,6 +8618,68 @@ def test_replaced_script_keeps_nested_inputs_and_approval(
         _reopen_history(manager, result, tmp_path / "refreshed.itws")
         assert current_workspace_code_trust_manifest(manager) == approved
         manager._operations.graph.reload(uid)
+
+
+@pytest.mark.parametrize("source", ["inline", "by-revision", "seed", "file"])
+def test_replace_preserves_a_file_input_without_a_source_window(
+    manager_context, tmp_path, source
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    path = tmp_path / "raw.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    producer = _manager_replay_file_spec(path)
+    with manager_context() as manager:
+        if source == "file":
+            spec = _manager_replay_file_spec(path, TransposeOperation())
+        elif source == "seed":
+            spec = script(
+                ScriptCodeOperation(label="Transpose", code="derived = derived.T"),
+                start_label=producer.start_label,
+                seed_code=producer.seed_code,
+                active_name="derived",
+                file_load_source=producer.file_load_source,
+            )
+        else:
+            item = (
+                ScriptInput(name="data", provenance_spec=producer)
+                if source == "inline"
+                else ScriptInput(
+                    name="data",
+                    revision_id=manager._provenance_revisions.add(scan, producer),
+                )
+            )
+            spec = script(
+                ScriptCodeOperation(label="Transpose", code="derived = data.T"),
+                start_label="Scan",
+                active_name="derived",
+                primary_input="data",
+                script_inputs=(item,),
+            )
+        manager.add_imagetool(
+            itool(scan.T, manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        tools = ToolsNamespace(manager)
+        tools[0].replace(tools[0] + 1)
+        uid = manager._node_for_target(0).uid
+        for reopened in (False, True):
+            if reopened:
+                _reopen_history(manager, 0, tmp_path / "replaced.itws")
+            modified = scan * 3
+            modified.to_netcdf(path, engine="h5netcdf")
+            graph = manager._operations.graph
+            xr.testing.assert_allclose(graph.data(graph.refresh(uid)), scan.T + 1)
+            select_tools(manager, [0])
+            manager.reload_selected()
+            xr.testing.assert_allclose(tools[0].data, modified.T + 1)
+            scan = modified
 
 
 @pytest.mark.parametrize("replace", [False, True], ids=["script", "replaced"])
