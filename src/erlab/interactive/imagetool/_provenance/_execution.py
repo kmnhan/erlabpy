@@ -646,13 +646,15 @@ def _execute_rebuilt_graph(
                 item = item.model_copy(update={"resolved_revision_id": None})
                 if boundary.capture_raw and capture is not None:
                     previous = boundary.original.revision_id
-                    # An inline program belongs to this input. Storing the same
-                    # code on the array would create a new owner on every replay.
-                    checkpoint = (
-                        item.model_copy(update={"provenance_spec": None})
-                        if boundary.original.provenance_spec is not None
-                        else item
-                    )
+                    # Keep file descriptions for checkpoint reuse. An inline
+                    # script already owns its code on the containing input.
+                    checkpoint = item
+                    if (
+                        boundary.original.provenance_spec is not None
+                        and producer is not None
+                        and producer.kind == "script"
+                    ):
+                        checkpoint = item.model_copy(update={"provenance_spec": None})
                     # Inline programs can override the same recorded producer.
                     if previous is None or len(uses) == 1:
                         raw_id = capture(data, checkpoint, previous)

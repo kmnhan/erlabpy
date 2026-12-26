@@ -1930,7 +1930,7 @@ class _LineageController:
                     source = Follow(item.node_uid, item.data_role)
                 elif item.producer_revision_id is not None:
                     recorded = EarlierStep(item.producer_revision_id)
-                    if recorded in planned:
+                    if recorded in inputs:
                         source = recorded
             if source is None:
                 return self._resolve_live_script_input_for_reload(

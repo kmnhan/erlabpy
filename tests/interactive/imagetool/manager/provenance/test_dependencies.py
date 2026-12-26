@@ -8633,6 +8633,48 @@ def test_replaced_script_reloads_a_closed_file_independently(
         xr.testing.assert_identical(tools[2].data, scan * 3)
 
 
+@pytest.mark.parametrize(
+    ("index", "replace"),
+    [(1, False), (1, True), (2, False)],
+    ids=["script", "replaced", "shared-file"],
+)
+def test_reload_in_new_window_retains_the_script_and_its_own_file(
+    manager_context, qtbot, tmp_path, monkeypatch, index, replace
+):
+    def result(data):
+        if index == 2:
+            return data * 3
+        return data * 2 + 1 if replace else data * 2
+
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        tools, scan, changed, reads = _open_mixed_sum(manager, qtbot, monkeypatch, path)
+        if replace:
+            tools[1].replace(tools[1] + 1)
+        source = manager._node_for_target(index)
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda _: "new",
+        )
+        assert manager._operations.update(source.uid, reload=True)
+        assert reads == [str(path)]
+        uid = manager._node_for_target(3).uid
+        expected = result(changed)
+        xr.testing.assert_identical(tools[3].data, expected)
+        assert not manager._operations.graph.followed_entries(uid)
+        _reopen_history(manager, 3, tmp_path / "fork.itws")
+
+        updated = changed * 5
+        updated.to_netcdf(path, engine="h5netcdf")
+        graph = manager._operations.graph
+        xr.testing.assert_identical(graph.data(graph.refresh(uid)), expected)
+        xr.testing.assert_identical(graph.data(graph.reload(uid)), result(updated))
+        xr.testing.assert_identical(tools[0].data, scan)
+        xr.testing.assert_identical(tools[2].data, scan * 3)
+        assert not graph.followed_entries(uid)
+
+
 @pytest.mark.parametrize("choice", ["cancel", "new"])
 def test_graph_reload_shares_file_with_legacy_script(
     manager_context, qtbot, tmp_path, monkeypatch, choice
@@ -8738,18 +8780,15 @@ def test_graph_reload_shares_file_with_legacy_script(
         xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 3)
 
         copied = []
-        inputs = {}
-
-        def checkpoint(key, _reserved):
-            inputs["doubled"] = tools.checkpoint(key)
-            return "doubled"
-
-        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("The new branch can reload its own scan."),
+        )
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
         manager._set_metadata_node(fork)
         manager._metadata_copy_full_action.trigger()
-        xr.testing.assert_equal(inputs["doubled"], changed * 2)
-        replay = _exec_generated_code(copied.pop(), inputs)
+        replay = _exec_generated_code(copied.pop(), {})
         xr.testing.assert_equal(
             replay[manager._operations.output_name(fork.uid)], changed * 3
         )
@@ -8820,7 +8859,8 @@ def test_grouped_reload_stages_shared_script_with_both_results(
             fork = manager._node_for_target(4)
             xr.testing.assert_equal(fork.slicer_area.displayed_data, changed * 2)
             (recorded,) = fork.provenance_spec.replay_inputs
-            assert not recorded.follow_source
+            assert recorded.node_uid is None
+            assert not graph.followed_entries(fork.uid)
             assert recorded.revision_id != graph.current_revision(source.uid)
             xr.testing.assert_equal(store.resolve_data(recorded.revision_id), changed)
 

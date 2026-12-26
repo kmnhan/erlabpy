@@ -270,6 +270,12 @@ class _StoredRevision:
     # They remain available when Replace removes the program's window.
     links: CheckpointLinks = ()
 
+    def recorded_input(self) -> Pin | EarlierStep:
+        """Keep a recorded calculation replayable when it loses its window."""
+        if self.recipe is not None or self.links:
+            return EarlierStep(self.record.revision_id)
+        return Pin(self.record.revision_id)
+
     def display_applications(self) -> tuple[Application, ...]:
         if self.display_layout is None:
             return ()
@@ -852,6 +858,17 @@ class _Evaluation:
                 continue
             # New origins must not share a future evaluation with the original branch.
             stored.producer_id = stored.record.revision_id
+            if stored.links:
+                links = []
+                for name, source, used in stored.links:
+                    if used is None or used not in self.revisions:
+                        continue
+                    owned = self.revisions[used].recorded_input()
+                    if isinstance(owned, EarlierStep):
+                        if isinstance(source, Follow):
+                            self.values[Pin(used)] = self.values[source]
+                        links.append((name, owned, used))
+                stored.links = tuple(links)
             producer = stored.record.producer
             if not isinstance(producer, Application):
                 continue
@@ -867,10 +884,7 @@ class _Evaluation:
                 # Inputs created by this evaluation belong to the new branch.
                 # Pre-existing pins and unrelated live inputs keep their meaning.
                 if used in self.revisions and used not in existing:
-                    parent = self.revisions[used]
-                    binding = (
-                        EarlierStep(used) if parent.recipe is not None else Pin(used)
-                    )
+                    binding = self.revisions[used].recorded_input()
                 inputs.append((slot, binding))
             stored.recipe = recipe._with_inputs(tuple(inputs))
             stored.record = replace(
@@ -1686,11 +1700,10 @@ class ProvenanceGraph:
     def source_revision(self, entry_id: str) -> str:
         return self._entries[entry_id].source_revision_id
 
-    def checkpoint_sources(self, entry_id: str) -> Iterator[str]:
-        """Yield the live windows required to retain an existing calculation."""
+    def checkpoint_bindings(self, entry_id: str) -> Iterator[Binding]:
+        """Yield the inputs of a recorded program, including independent file loads."""
         for _, source, _ in self._revisions[self.source_revision(entry_id)].links:
-            if isinstance(source, Follow):
-                yield source.entry_id
+            yield source
 
     def producer_id(self, revision_id: str) -> str:
         return self._revisions[revision_id].producer_id
@@ -2711,12 +2724,11 @@ class ProvenanceGraph:
     def _previous_step(
         self, revision_id: str, recipe: Recipe | FileLoad | None
     ) -> Pin | EarlierStep:
+        stored = self._revisions[revision_id]
+        if recipe is stored.recipe:
+            return stored.recorded_input()
         if recipe is None:
-            if self._revisions[revision_id].links:
-                return EarlierStep(revision_id)
             return Pin(revision_id)
-        if recipe is self._revisions[revision_id].recipe:
-            return EarlierStep(revision_id)
         return EarlierStep(revision_id, PendingRecipe(recipe))
 
     def _previous_input(
@@ -2726,7 +2738,11 @@ class ProvenanceGraph:
         source = self._previous_step(entry.source_revision_id, entry.recipe)
         if entry.recipe is None and self._checkpoint_sources is not None:
             required = set(self._checkpoint_sources(entry.entry_id))
-            if required.difference(self.checkpoint_sources(entry.entry_id)):
+            if required.difference(
+                source.entry_id
+                for source in self.checkpoint_bindings(entry.entry_id)
+                if isinstance(source, Follow)
+            ):
                 raise ValueError(
                     "Replace would disconnect this source. "
                     "Open the result in a new window."
@@ -5842,7 +5858,7 @@ class ProvenanceGraph:
                 if (stored := result.revisions.get(key)) is not None and stored.links:
                     for _, source, used in stored.links:
                         if isinstance(source, EarlierStep) and used in result.revisions:
-                            update._visible(used, result.values[source][1])
+                            update._visible(used, result.values[Pin(used)][1])
                     update.retain_checkpoint(stored)
             if install_peers is not None:
                 installed.append(views.enter_context(install_peers))
@@ -6449,17 +6465,25 @@ class ProvenanceGraph:
         stored = result.revisions[key] = _StoredRevision(
             DataRevision(key, None, True), previous.producer_id, None, data, ()
         )
-        if isinstance(binding, EarlierStep):
+        if previous.links:
+            result.previous[key] = previous.record.revision_id
             links = []
-            for (name, _, _), source in zip(previous.links, step.inputs, strict=True):
+            sources = (
+                step.inputs
+                if isinstance(binding, EarlierStep)
+                else (source for _, source, _ in previous.links)
+            )
+            for (name, _, _), source in zip(previous.links, sources, strict=True):
+                if source not in inputs:
+                    continue
                 used, value = inputs[source]
                 if isinstance(source, EarlierStep):
                     # The program now owns the newly loaded file branch.
                     source = EarlierStep(used)
-                    result.values[source] = used, value
+                    result.values[Pin(used)] = used, value
                 links.append((name, source, used))
             stored.links = tuple(links)
-            result.previous[key] = binding.revision_id
+        if isinstance(binding, EarlierStep):
             result.values[binding] = key, data
             return
 
