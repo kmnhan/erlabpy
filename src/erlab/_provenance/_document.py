@@ -616,14 +616,27 @@ class _ToolOperand(_Record):
     name: str
     binding: _Bound
     revision_id: _Id
-    selection: typing.Annotated[
-        tuple[_Operation, ...], pydantic.AfterValidator(validate_tool_selection)
-    ] = ()
+    steps: tuple[_Call, ...] = pydantic.Field(
+        default=(), exclude_if=lambda steps: not steps
+    )
     primary: bool = False
     views: tuple[tuple[_Id, str], ...] = ()
     fixed_role: ScriptInputDataRole = "displayed"
     label: str = ""
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
+
+    @property
+    def selection(self) -> tuple[ToolProvenanceOperation, ...]:
+        return tuple(step.operation for step in self.steps)
+
+    @property
+    def code_owners(self) -> tuple[str | None, ...]:
+        return tuple(step.code_owner for step in self.steps)
+
+    @pydantic.model_validator(mode="after")
+    def _check_selection(self) -> typing.Self:
+        validate_tool_selection(self.selection)
+        return self
 
     @classmethod
     def capture(cls, item: ToolInput, binding: _Bound) -> typing.Self:
@@ -631,7 +644,10 @@ class _ToolOperand(_Record):
             name=item.name,
             binding=binding,
             revision_id=item.revision_id,
-            selection=copy.deepcopy(item.selection),
+            steps=tuple(
+                _Call(operation=copy.deepcopy(step), code_owner=owner)
+                for step, owner in zip(item.selection, item.code_owners, strict=True)
+            ),
             primary=item.primary,
             views=item.views,
             fixed_role=item.fixed_role,
@@ -728,6 +744,11 @@ class GraphDocument(_Record):
         for call in self.calculations:
             if isinstance(call, _Call) and call.code_owner is not None:
                 yield call.code_owner, call.operation
+        for entry in self.entries.values():
+            for item in entry.tracked_inputs:
+                for step in item.steps:
+                    if step.code_owner is not None:
+                        yield step.code_owner, step.operation
 
     def filtered_checkpoint_id(self, uid: str) -> str | None:
         """Locate the displayed values that differ from the saved window source."""
@@ -1118,6 +1139,10 @@ class GraphDocument(_Record):
                         item.fixed_role,
                         item.label,
                         item.source_kind,
+                        code_owners=tuple(
+                            None if owner is None else owner_id(owner)
+                            for owner in item.code_owners
+                        ),
                     )
                     for item in saved_entry.tracked_inputs
                 ),

@@ -28,7 +28,9 @@ from erlab._provenance._model import (
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
 
+    from erlab._provenance._document import _ToolOperand
     from erlab._provenance._model import ScriptInput, ToolProvenanceOperation
+    from erlab._provenance._records import ToolInput
     from erlab._provenance._replay import LiveInputResolver, ReplayStore
 
 
@@ -122,15 +124,16 @@ def provenance_operation_code_trust_entries(
     return () if inspect is None else inspect(operation, location_prefix)
 
 
-def selection_code_trust_entries(
-    operations: tuple[ToolProvenanceOperation, ...], *, location_prefix: str
-):
-    """Inspect the selected operations directly without compiling a script."""
+def selection_code_trust_entries(item: ToolInput | _ToolOperand):
+    """Use the same calculation owners before and after a tool has a result."""
+    from erlab._provenance._records import code_location
+
     return tuple(
         entry
-        for index, operation in enumerate(operations)
+        for step, owner in zip(item.selection, item.code_owners, strict=True)
+        if owner is not None
         for entry in provenance_operation_code_trust_entries(
-            operation, location_prefix=f"{location_prefix}/{index}"
+            step, location_prefix=code_location(owner)
         )
     )
 

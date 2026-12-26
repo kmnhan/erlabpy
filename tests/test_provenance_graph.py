@@ -2646,9 +2646,11 @@ def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
     entry = document.entries["editor"]
     (item,) = entry.tracked_inputs
     if change == "selection":
-        item = item.model_copy(
-            update={"selection": (IselOperation(kwargs={"x": slice(None, -1)}),)}
+        (step,) = item.steps
+        altered = step.model_copy(
+            update={"operation": IselOperation(kwargs={"x": slice(None, -1)})}
         )
+        item = item.model_copy(update={"steps": (altered,)})
     elif change == "role":
         item = item.model_copy(update={"binding": ("follow", "scan", "source")})
     else:

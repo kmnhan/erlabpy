@@ -108,7 +108,6 @@ if typing.TYPE_CHECKING:
         CodeTrustManifest,
     )
     from erlab._provenance._calculation import CompletedCalculation
-    from erlab._provenance._document import _ToolOperand
     from erlab._provenance._graph import (
         EvaluatedCalculation,
         ImportedResult,
@@ -6751,9 +6750,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         materialize_data_references = bool(
             kwargs.pop("_materialize_tool_data_references", False)
         )
-        graph_inputs = typing.cast(
-            "Sequence[ToolInput | _ToolOperand]", kwargs.pop("_graph_inputs", ())
-        )
+        graph_inputs = bool(kwargs.pop("_graph_inputs", False))
         application = typing.cast(
             "Application | None", kwargs.pop("_graph_calculation", None)
         )
@@ -6781,7 +6778,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             "type[typing.Self]", cls._saved_tool_class_from_dataset(ds)
         )
         saved_status = cls_obj._parse_tool_state(
-            ds.attrs["tool_state"], graph_inputs=bool(graph_inputs)
+            ds.attrs["tool_state"], graph_inputs=graph_inputs
         )
         saved_code_payload_entries = (
             ()
@@ -7004,11 +7001,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         status: M,
         attrs: Mapping[str, typing.Any],
         *,
-        graph_inputs: Sequence[ToolInput | _ToolOperand] = (),
+        graph_inputs: bool = False,
     ) -> CodeTrustManifest | None:
         """Return executable content from saved state and opaque-payload metadata."""
-        inputs: Sequence[ToolInput | _ToolOperand | ScriptInput] = graph_inputs
-        if not inputs:
+        inputs: tuple[ScriptInput, ...] = ()
+        if not graph_inputs:
             inputs, _primary_input = cls._saved_script_input_metadata(attrs)
         references = cls._saved_tool_data_references_from_metadata(attrs)
         input_entries = tuple(cls._input_code_trust_entries(inputs))
@@ -7034,16 +7031,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
 
     def _current_code_trust_manifest(
-        self, *, inputs: Sequence[ScriptInput | ToolInput] | None = None
+        self, *, inputs: Sequence[ScriptInput] | None = None
     ) -> CodeTrustManifest | None:
         """Return executable content for the current or proposed inputs."""
         if inputs is None:
-            owner = self._input_owner
-            inputs = (
-                self._script_inputs
-                if owner is None
-                else owner.graph.tracked_inputs(owner.uid)
-            )
+            # Native selections belong to the graph even before the first result.
+            inputs = self._script_inputs if self._input_owner is None else ()
         input_entries = tuple(self._input_code_trust_entries(inputs))
         if self._CODE_TRUST_DOMAIN is None:
             if not input_entries:
@@ -7217,18 +7210,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @classmethod
     def _input_code_trust_entries(
         cls,
-        inputs: Sequence[ScriptInput | ToolInput | _ToolOperand],
+        inputs: Sequence[ScriptInput],
     ) -> Iterable[CodeTrustEntry]:
-        from erlab._provenance._model import ScriptInput
-        from erlab._provenance._trust import selection_code_trust_entries
-
         for index, item in enumerate(inputs):
             prefix = f"tool-inputs/{index}:{item.name}"
-            if not isinstance(item, ScriptInput):
-                yield from selection_code_trust_entries(
-                    item.selection, location_prefix=f"{prefix}/source"
-                )
-                continue
             yield from cls._source_spec_code_trust_entries(
                 item.parsed_source_spec(),
                 location_prefix=f"{prefix}/source",

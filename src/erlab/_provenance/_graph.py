@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import itertools
 import logging
 import os
 import pathlib
@@ -2210,11 +2211,13 @@ class ProvenanceGraph:
         binding: Binding,
         *,
         data_role: ScriptInputDataRole = "displayed",
+        code_owner: str | None = None,
     ) -> _StoredRevision:
         check_id(revision_id)
-        recipe = Recipe(
-            operation,
-            (("data", binding),),
+        recipe = Recipe._from_snapshot(
+            copy.deepcopy(operation),
+            (("data", copy.deepcopy(binding)),),
+            code_owner=code_owner,
             origins=(InputOrigin("data", data_role),)
             if data_role != "displayed"
             else (),
@@ -2271,13 +2274,15 @@ class ProvenanceGraph:
         source_id = item.revision_id
         stored = self._stage_raw_input(source_id, None, staged)
         binding: Binding = item.source if item.target else Pin(source_id)
-        for step in (*item.selection, *setup):
+        selection = zip(item.selection, item.code_owners, strict=True)
+        for step, owner in itertools.chain(selection, ((op, None) for op in setup)):
             target = uuid.uuid4().hex
             stored = self._record_unary(
                 stored,
                 target,
                 step,
                 binding,
+                code_owner=owner,
                 data_role=item.role
                 if not isinstance(binding, EarlierStep)
                 else "displayed",
@@ -2347,10 +2352,7 @@ class ProvenanceGraph:
             return data
         from erlab._provenance._trust import selection_code_trust_entries
 
-        entries = selection_code_trust_entries(
-            item.selection, location_prefix="workspace/provenance"
-        )
-        authorization = self._approval(entries, approvals)
+        authorization = self._approval(selection_code_trust_entries(item), approvals)
         selected = apply_live_operations(
             data,
             item.selection,
@@ -2391,8 +2393,11 @@ class ProvenanceGraph:
             steps.reverse()
             count = len(item.selection)
             if len(steps) < count or any(
-                _setting_key(step.operation) != _setting_key(operation)
-                for step, operation in zip(steps[:count], item.selection, strict=True)
+                step.code_owner != owner
+                or _setting_key(step.operation) != _setting_key(operation)
+                for step, operation, owner in zip(
+                    steps[:count], item.selection, item.code_owners, strict=True
+                )
             ):
                 raise ValueError(
                     "The selected input does not match the recorded tool input"

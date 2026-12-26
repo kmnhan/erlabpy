@@ -563,11 +563,10 @@ class DataRevision:
 
 def validate_tool_selection(
     operations: tuple[ToolProvenanceOperation, ...],
-) -> tuple[ToolProvenanceOperation, ...]:
+) -> None:
     """Reject scripts and multi-input operations before a saved tool can open."""
     if any(not op.live_applicable or op.input_slots() for op in operations):
         raise ValueError("A tool input requires a live selection")
-    return operations
 
 
 @dataclass(frozen=True)
@@ -584,6 +583,7 @@ class ToolInput:
     fixed_role: ScriptInputDataRole = "displayed"
     label: str = ""
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
+    code_owners: tuple[str | None, ...] = field(default=(), compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -600,6 +600,16 @@ class ToolInput:
         if self.selection:
             object.__setattr__(
                 self, "selection", tuple(map(recorded_operation, self.selection))
+            )
+        if self.code_owners:
+            for step, owner in zip(self.selection, self.code_owners, strict=True):
+                if can_store_fit_code(step) != (owner is not None):
+                    raise ValueError("Invalid selection code owner")
+                if owner is not None:
+                    check_id(owner)
+        elif self.selection:
+            object.__setattr__(
+                self, "code_owners", tuple(map(code_owner_id, self.selection))
             )
         for view, slot in self.views:
             check_output_id(view)

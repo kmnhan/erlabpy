@@ -1172,7 +1172,7 @@ class _PendingWorkspacePayloads:
                 tool: erlab.interactive.utils.ToolWindow = (
                     erlab.interactive.utils.ToolWindow.from_dataset(
                         ds,
-                        _graph_inputs=graph.tracked_inputs(node.uid),
+                        _graph_inputs=graph.owns_inputs(node.uid),
                         _graph_calculation=graph.tool_application(node.uid),
                         _source_parent_data=source_parent_data,
                         _tool_data_reference_resolver=tool_data_reference_resolver,

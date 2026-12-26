@@ -64,7 +64,10 @@ from erlab._provenance._operations import (
     TransposeOperation,
 )
 from erlab._provenance._records import Binding, PendingRecipe, ToolInput
-from erlab._provenance._trust import provenance_operation_requires_code_trust
+from erlab._provenance._trust import (
+    provenance_operation_requires_code_trust,
+    selection_code_trust_entries,
+)
 from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabel,
     _InputLabels,
@@ -236,16 +239,29 @@ class _ManagedOperations(QtCore.QObject):
             Callable[[ExitStack, EvaluatedEntry, ExitStack], ToolProvenanceSpec | None],
         ] = {}
 
-    def _reviewed_entries(self) -> tuple[CodeTrustEntry, ...]:
-        return tuple(
-            entry
-            for placement in self._placements.values()
-            for entry in placement.reviewed_entries
-        )
+    def _reviewed_entries(
+        self, requested: tuple[CodeTrustEntry, ...] = ()
+    ) -> tuple[CodeTrustEntry, ...]:
+        reviewed: list[CodeTrustEntry] = []
+        for placement in self._placements.values():
+            # The standalone editor owns its code until publication. Check it
+            # before execution and again when transferring the selection.
+            entries = requested or placement.reviewed_entries
+            if placement.editor is not None and entries:
+                tool = placement.editor.tool_window
+                if (
+                    tool is None
+                    or tool._issue_code_execution_capability(entries) is None
+                ):
+                    raise CancelledError("The tool requires approval")
+            reviewed.extend(placement.reviewed_entries)
+        return tuple(reviewed)
 
     def _authorize(self, entries: tuple[CodeTrustEntry, ...]) -> object | None:
         return self.manager._workspace_controller.issue_code_execution_capability(
-            entries, focus_on_block=True, reviewed_entries=self._reviewed_entries()
+            entries,
+            focus_on_block=True,
+            reviewed_entries=self._reviewed_entries(entries),
         )
 
     def _source_state_changed(self, uid: str) -> None:
@@ -493,7 +509,15 @@ class _ManagedOperations(QtCore.QObject):
                 }
                 if tool._calculation_node is None:
                     self._placements[node.uid] = _Placement(
-                        node.parent_uid, None, None, editor=node
+                        node.parent_uid,
+                        None,
+                        None,
+                        editor=node,
+                        reviewed_entries=tuple(
+                            entry
+                            for item in operands
+                            for entry in selection_code_trust_entries(item)
+                        ),
                     )
                 try:
                     steps, source = (

@@ -287,14 +287,8 @@ def test_workspace_code_trust_manifest_uses_metadata_and_not_workspace_id() -> N
     assert first.canonical_bytes() != changed_code.canonical_bytes()
 
 
-def test_native_tool_selection_keeps_one_approval_when_hidden(
-    manager_context, tmp_path
-):
-    from concurrent.futures import CancelledError
-
-    from erlab.interactive._dntool import DenoiseTool
-
-    # Only the selection contains a fit. The tool has no computed result yet.
+@pytest.fixture
+def fitted_tool_input():
     scan = xr.DataArray(
         np.arange(80.0).reshape(4, 4, 5),
         coords={"x": np.arange(4), "alpha": np.arange(4.0), "eV": np.arange(5.0)},
@@ -304,18 +298,85 @@ def test_native_tool_selection_keeps_one_approval_when_hidden(
     entries = provenance_code_trust_entries(spec, location_prefix="fit")
     _, capability = issue_complete_execution_capability(new_document_trust(), entries)
     selected = spec.apply(scan, authorization=capability)
+    item = ScriptInput(name="data", source_spec=spec.model_dump(mode="json"))
+    return scan, selected, item, entries[0]
+
+
+def test_paused_tool_cannot_run_its_selection_during_attachment(
+    manager_context, qtbot, fitted_tool_input, monkeypatch
+):
+    from concurrent.futures import CancelledError
+
+    from erlab.interactive._dntool import DenoiseTool
+
+    scan, selected, item, _ = fitted_tool_input
+    original = DenoiseTool(selected)
+    qtbot.addWidget(original)
+    original.set_script_inputs((item,), primary_input="data")
+    restored = DenoiseTool.from_dataset(original.to_dataset())
+    qtbot.addWidget(restored)
+    assert not document_trust_is_trusted(restored._document_trust)
+
+    def unexpected_fit(*args, **kwargs):
+        pytest.fail("The standalone tool has not been approved")
+
+    with manager_context() as manager:
+        manager.add_imagetool(ImageTool(scan, _in_manager=True), show=False)
+        monkeypatch.setattr(ModelFitOperation, "apply", unexpected_fit)
+        with pytest.raises(CancelledError):
+            manager.add_childtool(restored, script_inputs={"data": 0}, show=False)
+        assert not manager._node_for_target(0)._childtool_indices
+        assert not current_workspace_code_trust_manifest(manager).entries
+        assert document_trust_is_trusted(manager._workspace_state.code_trust)
+
+
+def test_attaching_a_local_selection_keeps_imported_code_paused(
+    manager_context, tmp_path, fitted_tool_input
+):
+    from erlab.interactive._dntool import DenoiseTool
+
+    scan, selected, item, _ = fitted_tool_input
+    with manager_context() as manager:
+        manager.add_imagetool(ImageTool(scan, _in_manager=True), show=False)
+        controller = manager._workspace_controller
+        assert controller.loading._load_workspace_file(
+            _released_workspace(tmp_path, "v3.30.1-console"),
+            replace=False,
+            associate=False,
+            mark_dirty=True,
+            select=False,
+        )
+        external = current_workspace_code_trust_manifest(manager)
+        assert external.entries
+        tool = DenoiseTool(selected)
+        tool.set_script_inputs((item,), primary_input="data")
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        graph = manager._operations.graph
+        (operand,) = graph.tracked_inputs(uid)
+        xr.testing.assert_allclose(graph.read_operand(operand), selected)
+        assert controller.issue_code_execution_capability(external.entries) is None
+
+
+@pytest.mark.parametrize("computed", [False, True], ids=["denoise", "derivative"])
+def test_native_tool_selection_keeps_one_approval_when_hidden(
+    manager_context, tmp_path, fitted_tool_input, computed
+):
+    from concurrent.futures import CancelledError
+
+    from erlab.interactive._dntool import DenoiseTool
+    from erlab.interactive.derivative import DerivativeTool
+
+    scan, selected, item, expected = fitted_tool_input
     path = tmp_path / "fit-input.itws"
     with manager_context() as manager:
         manager.add_imagetool(ImageTool(scan, _in_manager=True), show=False)
-        tool = DenoiseTool(selected)
-        tool.set_script_inputs(
-            (ScriptInput(name="data", source_spec=spec.model_dump(mode="json")),),
-            primary_input="data",
-        )
+        # The derivative already has a result. Denoise has only an input.
+        tool = DerivativeTool(selected) if computed else DenoiseTool(selected)
+        tool.set_script_inputs((item,), primary_input="data")
         uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
         before = current_workspace_code_trust_manifest(manager)
         (expression,) = before.entries
-        assert expression.execution_identity() == entries[0].execution_identity()
+        assert expression.execution_identity() == expected.execution_identity()
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(path)
         manager.remove_all_tools()
@@ -328,8 +389,25 @@ def test_native_tool_selection_keeps_one_approval_when_hidden(
         xr.testing.assert_allclose(manager.get_childtool(uid).tool_data, selected)
         assert current_workspace_code_trust_manifest(manager) == before
 
-        controller._set_workspace_code_trust(untrusted_document_trust())
+        assert controller.loading._load_workspace_file(
+            _released_workspace(tmp_path, "v3.30.1-console"),
+            replace=False,
+            associate=False,
+            mark_dirty=True,
+            select=False,
+        )
         graph = manager._operations.graph
+        (operand,) = graph.tracked_inputs(uid)
+        xr.testing.assert_allclose(graph.read_operand(operand), selected)
+        if computed:
+            manager.get_imagetool(0).slicer_area.replace_source_data(scan * 2)
+            manager._flush_idle_work(force=True)
+            graph.refresh(uid)
+            xr.testing.assert_allclose(
+                manager.get_childtool(uid).tool_data, selected * 2
+            )
+        assert expression in current_workspace_code_trust_manifest(manager).entries
+        controller._set_workspace_code_trust(untrusted_document_trust())
         (operand,) = graph.tracked_inputs(uid)
         with pytest.raises(CancelledError):
             graph.read_operand(operand)

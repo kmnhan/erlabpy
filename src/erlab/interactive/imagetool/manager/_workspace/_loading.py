@@ -1450,14 +1450,14 @@ class _WorkspaceLoader:
                     self._load_report, pending_workspace_tool_payload, variables
                 )
             )
-        graph_inputs = () if entry is None else entry.tracked_inputs
+        graph_inputs = entry is not None and bool(entry.tracked_inputs)
         if not graph_inputs:
             ds = self._workspace_tool_dataset_with_canonical_inputs(
                 ds, parent_target=parent_target
             )
         if pending_workspace_tool_payload is not None:
             self.pending._validate_pending_workspace_tool_dataset(
-                ds, parent_target=parent_target, graph_inputs=bool(graph_inputs)
+                ds, parent_target=parent_target, graph_inputs=graph_inputs
             )
             pending_ds = self._workspace_dataset_with_reserved_uid(ds, reserved_uids)
             target = self.pending._register_pending_workspace_tool(
