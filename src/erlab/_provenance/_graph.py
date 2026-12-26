@@ -220,6 +220,13 @@ _Payload: typing.TypeAlias = xr.DataArray | Callable[[], xr.DataArray]
 CheckpointLinks: typing.TypeAlias = tuple[tuple[str, Follow, str | None], ...]
 
 
+class CheckpointInputs(typing.NamedTuple):
+    """Recorded values to retain and the named inputs to follow on Refresh."""
+
+    revisions: Collection[str] = ()
+    links: CheckpointLinks = ()
+
+
 @dataclass(eq=False, slots=True, weakref_slot=True)
 class _StoredRevision:
     """A record staged in dependency order and sealed at publication."""
@@ -1204,6 +1211,19 @@ class _Publication:
             visible = self.visible[key] = _VisibleRevision(self._stored(key), payload)
         return visible
 
+    def retain_checkpoint(self, stored: _StoredRevision) -> None:
+        """Keep a script's inputs even when the script no longer has a window."""
+        if (
+            self.graph._checkpoint_inputs is not None
+            and stored.record.producer is None
+            and stored not in self.graph._readers
+        ):
+            operands = self.graph._checkpoint_inputs(stored.record.revision_id)
+            if stored.record.revision_id not in self.graph._revisions:
+                stored.links = operands.links
+            if inputs := self.graph._reader_inputs(operands.revisions, self):
+                self.readers[stored] = inputs
+
     def bind(
         self,
         entry: ImageToolEntry,
@@ -1234,16 +1254,7 @@ class _Publication:
         elif entry.report_variables or entry.tool_invalidation or not entry.recalculate:
             raise ValueError("Missing tool inputs for a calculation")
         source = self._visible(entry.source_revision_id, source_data)
-        if (
-            source.stored.record.producer is None
-            and self.graph._checkpoint_inputs is not None
-            and source.stored not in self.graph._readers
-        ):
-            # A window can close while a recorded script still supplies a
-            # calculation. The checkpoint then owns its own input values.
-            keys = self.graph._checkpoint_inputs(entry.source_revision_id)
-            if inputs := self.graph._reader_inputs(keys, self):
-                self.readers[source.stored] = inputs
+        self.retain_checkpoint(source.stored)
         displayed = self._visible(entry.revision_id, displayed_data)
         roots: tuple[_VisibleRevision | _StoredRevision, ...] = (source, displayed)
         if entry.recipe is not None and entry.recipe is not source.stored.recipe:
@@ -1478,9 +1489,8 @@ class ProvenanceGraph:
             [str | EarlierStep, bool, ExitStack | None], CheckpointStep | None
         ]
         | None = None,
-        checkpoint_links: Callable[[str], CheckpointLinks] | None = None,
         checkpoint_sources: Callable[[str], Iterable[str]] | None = None,
-        checkpoint_inputs: Callable[[str], Iterable[str]] | None = None,
+        checkpoint_inputs: Callable[[str], CheckpointInputs] | None = None,
         source_state_changed: Callable[[str], None] | None = None,
         release_checkpoint: Callable[[str], None] | None = None,
         install: Callable[
@@ -1527,7 +1537,6 @@ class ProvenanceGraph:
         self._routine_source = routine_source
         self._running: dict[str, _ToolRun] = {}
         self._plan_checkpoint = plan_checkpoint
-        self._checkpoint_links = checkpoint_links
         self._checkpoint_sources = checkpoint_sources
         self._checkpoint_inputs = checkpoint_inputs
         self._source_state_changed = source_state_changed
@@ -2065,9 +2074,6 @@ class ProvenanceGraph:
                 checkpoint.file_load,
                 owned,
                 (),
-                links=self._checkpoint_links(revision_id)
-                if self._checkpoint_links is not None and checkpoint.file_load is None
-                else (),
             ),
             owned,
             display=display,
@@ -2125,7 +2131,9 @@ class ProvenanceGraph:
             elif not final and self._checkpoint_inputs is not None:
                 # A saved script can refer to earlier steps without any of
                 # their arrays. Retain those records without evaluating them.
-                parents = tuple(staged[p] for p in self._checkpoint_inputs(current))
+                parents = tuple(
+                    staged[p] for p in self._checkpoint_inputs(current).revisions
+                )
             staged[current] = _StoredRevision(
                 DataRevision(current, producer, final, row.backing),
                 current,
@@ -5220,7 +5228,10 @@ class ProvenanceGraph:
         ):
             _check_cancelled(command.is_cancelled)
             return self.current_revision(uid)
-        with ExitStack() as resources:
+        with ExitStack() as cleanup:
+            # The plan can register more releases after an asynchronous step.
+            # Transfer the stack itself, including callbacks registered later.
+            resources = cleanup.enter_context(ExitStack())
             plan = self._plan(
                 Follow(uid),
                 recipe=None if uid in command.reloaded_uids else recipe,
@@ -5264,7 +5275,7 @@ class ProvenanceGraph:
                     plan,
                     result,
                     self._evaluate_steps(plan, result, command.is_cancelled),
-                    resources.pop_all(),
+                    cleanup.pop_all(),
                 )
             )
 
@@ -5743,6 +5754,9 @@ class ProvenanceGraph:
                 installed.append(views.enter_context(installation))
                 check_current()
             update = _Publication(self, result.revisions)
+            for key in result.previous:
+                if (stored := result.revisions.get(key)) is not None and stored.links:
+                    update.retain_checkpoint(stored)
             for target, value in result.entries.items():
                 if value.calculation is not None:
                     for item in value.calculation.entry.tracked_inputs:
@@ -6307,8 +6321,9 @@ class ProvenanceGraph:
                     result.values[binding] = key, data
                     continue
                 uid = typing.cast("Follow", binding).entry_id
+                previous = self._revisions[self.source_revision(uid)]
                 stored = _StoredRevision(
-                    DataRevision(key, None, True), key, None, data, ()
+                    DataRevision(key, None, True), previous.producer_id, None, data, ()
                 )
                 result.revisions[key] = stored
                 raw = shown = key, data

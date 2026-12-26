@@ -7963,13 +7963,13 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     from contextlib import contextmanager
 
     from erlab._provenance import HistoryChange
-    from erlab._provenance._graph import CapturedCheckpoint
+    from erlab._provenance._graph import CapturedCheckpoint, CheckpointInputs
 
     stale = []
     inputs = {}
     graph = ProvenanceGraph(
         source_state_changed=stale.append,
-        checkpoint_inputs=lambda key: inputs.get(key, ()),
+        checkpoint_inputs=lambda key: CheckpointInputs(inputs.get(key, ())),
     )
     graph.add_source("source", xr.DataArray(2))
     operand = graph.add_source("reference", xr.DataArray(4))

@@ -1003,9 +1003,7 @@ class GraphDocument(_Record):
         if graph._checkpoint_inputs is not None:
             for key, record in records.items():
                 if record.record.producer is None:
-                    if graph._checkpoint_links is not None:
-                        record.links = graph._checkpoint_links(key)
-                    inputs = graph._checkpoint_inputs(key)
+                    inputs, record.links = graph._checkpoint_inputs(key)
                     if record.record.checkpointed:
                         owners[record] = inputs
                     else:

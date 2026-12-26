@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 
 import xarray as xr
 
-from erlab._provenance import Application, FileLoad
+from erlab._provenance import Application, FileLoad, Follow
 from erlab._provenance._checkpoint import (
     FileVersion,
     _copy_checkpoint_metadata,
@@ -24,7 +24,7 @@ from erlab._provenance._checkpoint import (
 )
 from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import is_unary_group
+from erlab._provenance._graph import CheckpointInputs, is_unary_group
 from erlab._provenance._model import (
     FileLoadSource,
     ReplayStep,
@@ -33,6 +33,7 @@ from erlab._provenance._model import (
     _normalize_legacy_script_input,
     operation_group_range,
     parse_tool_provenance_spec,
+    script_input_dependency_refs,
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
@@ -415,18 +416,30 @@ class _ProvenanceRevisionStore:
             self._data[key] = self._data[revision_id]
         return key
 
-    def checkpoint_inputs(self, key: str) -> frozenset[str]:
+    def checkpoint_inputs(self, key: str) -> CheckpointInputs:
         """Retain the recorded operands and the checkpoint needed for Revert."""
         record = self._records.get(key)
         if record is None:
-            return frozenset()
+            return CheckpointInputs()
         inputs = record.input_ids()
         if (
             record.primary_checkpoint_required
             and record.primary_revision_id is not None
         ):
-            return inputs.union((record.primary_revision_id,))
-        return inputs
+            inputs = inputs.union((record.primary_revision_id,))
+        spec = record.provenance_spec
+        if spec is None or not spec.replay_inputs:
+            return CheckpointInputs(inputs)
+        return CheckpointInputs(
+            inputs,
+            tuple(
+                (ref.name, Follow(ref.node_uid, ref.data_role), ref.revision_id)
+                for ref in script_input_dependency_refs(
+                    spec,
+                    input_provenance_resolver=self.input_producer,
+                )
+            ),
+        )
 
     def retain_inputs(self, owner: object, roots: Collection[str]) -> None:
         """Let the graph retain the native values read by this binding."""

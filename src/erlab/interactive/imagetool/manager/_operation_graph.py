@@ -54,7 +54,6 @@ from erlab._provenance._model import (
     FileReplayCall,
     failure_message,
     operation_context,
-    script_input_dependency_refs,
 )
 from erlab._provenance._operations import (
     ChunkOperation,
@@ -212,7 +211,6 @@ class _ManagedOperations(QtCore.QObject):
             install=self._install,
             release_checkpoint=self.revisions.release_checkpoint,
             checkpoint_inputs=self.revisions.checkpoint_inputs,
-            checkpoint_links=self._checkpoint_links,
             schedule_update=self._schedule_update,
             schedule_tool=self._schedule_tool,
             update_failed=self._update_failed,
@@ -904,18 +902,6 @@ class _ManagedOperations(QtCore.QObject):
                 failure_message(exc),
             )
 
-    def _checkpoint_links(self, key: str):
-        record = self.revisions.get(key)
-        if record is None or record.provenance_spec is None:
-            return ()
-        return tuple(
-            (ref.name, Follow(ref.node_uid, ref.data_role), ref.revision_id)
-            for ref in script_input_dependency_refs(
-                record.provenance_spec,
-                input_provenance_resolver=self.revisions.input_producer,
-            )
-        )
-
     def _plan_checkpoint(
         self, target: str | EarlierStep, reload: bool, resources: ExitStack | None
     ) -> CheckpointStep | None:
@@ -969,13 +955,16 @@ class _ManagedOperations(QtCore.QObject):
             return None
 
         # Older workspaces can name an input that no graph result has used yet.
+        observed = (
+            resources.enter_context(ExitStack()) if resources is not None else None
+        )
         for binding in bindings:
             if not self.graph.has_source(binding.entry_id):
-                if resources is None:
+                if observed is None:
                     # Leave this boundary visible to the file preflight.
                     return None
                 self._observe_source(
-                    self.manager._node_for_target(binding.entry_id), resources
+                    self.manager._node_for_target(binding.entry_id), observed
                 )
 
         if node is not None:
@@ -1000,7 +989,7 @@ class _ManagedOperations(QtCore.QObject):
             files: FileReads,
         ) -> xr.DataArray:
             nonlocal validate_sources
-            if resources is None:
+            if resources is None or observed is None:
                 raise RuntimeError("A preview plan cannot install a checkpoint")
             check_current()
             lineage = self.manager._lineage_controller
@@ -1028,6 +1017,8 @@ class _ManagedOperations(QtCore.QObject):
             def install(
                 undo: ExitStack, owner: str, publication: ExitStack
             ) -> ToolProvenanceSpec | None:
+                # Only a rejected publication should undo the new input bindings.
+                undo.enter_context(observed.pop_all())
                 if result.revisions is not None:
                     result.commit_revisions(self.revisions)
                     for revision in result.revisions.revision_ids:

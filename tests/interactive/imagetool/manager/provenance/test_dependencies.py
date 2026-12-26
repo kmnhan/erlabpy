@@ -8212,6 +8212,9 @@ def test_graph_update_through_a_legacy_script(
     manager_context, qtbot, command, tmp_path, monkeypatch
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace._trust import (
+        current_workspace_code_trust_manifest,
+    )
 
     data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     with manager_context() as manager:
@@ -8236,6 +8239,7 @@ def test_graph_update_through_a_legacy_script(
         output = manager._node_for_target(2)
         assert not graph.has_recipe(legacy.uid)
         assert graph.followed_entries(output.uid) == {legacy.uid}
+        approved = current_workspace_code_trust_manifest(manager)
 
         tools[0].replace(data + 10)
         qtbot.wait_until(
@@ -8258,6 +8262,16 @@ def test_graph_update_through_a_legacy_script(
         assert not graph.is_stale(output.uid)
         assert not graph.is_stale(legacy.uid)
         xr.testing.assert_equal(output.slicer_area.displayed_data, (data + 10) * 2 + 3)
+        assert current_workspace_code_trust_manifest(manager) == approved
+
+        # The script was recalculated as an intermediate result. Replace
+        # must still keep its input when the next update starts downstream.
+        tools[script_index].replace(tools[script_index] + 1)
+        assert graph.followed_entries(legacy.uid) == {manager._node_for_target(0).uid}
+        tools[0].replace(data + 20)
+        assert manager._operations.update(output.uid)
+        xr.testing.assert_equal(legacy.slicer_area.displayed_data, (data + 20) * 2 + 1)
+        xr.testing.assert_equal(output.slicer_area.displayed_data, (data + 20) * 2 + 4)
 
 
 def _mixed_update_state(manager, nodes):
