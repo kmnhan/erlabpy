@@ -2035,7 +2035,8 @@ class _ManagedWindowNode(QtCore.QObject):
     def _handle_tool_provenance_spec_promotion(self) -> None:
         self._invalidate_provenance_caches(
             refresh_display=True,
-            invalidate_derivation=self.parent_uid is None or self.source_spec is None,
+            invalidate_derivation=self.source_spec is None
+            or self.image_source_uid is None,
         )
 
     def _invalidate_tool_provenance_spec_cache(
@@ -2048,7 +2049,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self._tool_provenance_spec_cache.clear()
         self._invalidate_provenance_caches(
             refresh_display=refresh_dependency,
-            invalidate_derivation=self.parent_uid is None or self.source_spec is None,
+            invalidate_derivation=self.source_spec is None
+            or self.image_source_uid is None,
         )
 
     def _mark_tool_provenance_changed(
@@ -2496,8 +2498,8 @@ class _ManagedWindowNode(QtCore.QObject):
         """Return the original seed available for replay or detached output."""
         if self._replay_source_data is not None:
             return self._replay_source_data
-        if self.parent_uid is not None and self.source_spec is not None:
-            return self.manager._parent_node(self).resolved_replay_source_data()
+        if self.source_spec is not None and self.image_source_uid is not None:
+            return self.image_source().resolved_replay_source_data()
         if (
             isinstance(self, _ImageToolWrapper)
             and self.watched
@@ -2605,16 +2607,26 @@ class _ManagedWindowNode(QtCore.QObject):
         )
 
     @property
+    def image_source_uid(self) -> str | None:
+        source = self.graph.image_input(self.uid)
+        if source is None or source.entry_id not in self.manager._tool_graph.nodes:
+            return None
+        return source.entry_id
+
+    def image_source(self) -> _ManagedWindowNode:
+        """Resolve the image's live input independently of window placement."""
+        uid = self.image_source_uid
+        if uid is None:
+            raise KeyError(f"ImageTool {self.uid!r} has no live source")
+        return self.manager._node_for_target(uid)
+
+    @property
     def output_binding(self) -> tuple[str, str] | None:
         """Return the editor and result, independent of the window's location."""
-        graph = self.graph
-        if graph.has_recipe(self.uid):
-            binding = graph.primary_tool_input(self.uid)
-            if binding is not None and binding.tool_output_id is not None:
-                return binding.entry_id, binding.tool_output_id
-        elif self.parent_uid is not None and self._output_id is not None:
-            return self.parent_uid, self._output_id
-        return None
+        binding = self.graph.image_input(self.uid)
+        if binding is None or binding.tool_output_id is None:
+            return None
+        return binding.entry_id, binding.tool_output_id
 
     @property
     def output_id(self) -> str | None:
@@ -2660,10 +2672,8 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def require_callback_output(self, parent_uid: str, output_id: str) -> None:
         """Recheck an output binding after a modal prompt has processed events."""
-        if (
-            self.parent_uid != parent_uid
-            or self._output_id != output_id
-            or self.graph.has_recipe(self.uid)
+        if self.output_binding != (parent_uid, output_id) or self.graph.has_recipe(
+            self.uid
         ):
             raise ValueError("The selected window no longer follows this output.")
 
@@ -2741,9 +2751,9 @@ class _ManagedWindowNode(QtCore.QObject):
             or operations.graph.has_recipe(self.uid)
         ):
             rows = history_rows(operations, self.uid, key, source_label_resolver)
-        elif self.parent_uid is not None and source_spec is not None:
+        elif source_spec is not None and self.image_source_uid is not None:
             rows = []
-            parent = self.manager._parent_node(self)
+            parent = self.image_source()
             parent_provenance = operations.history_spec(parent)
             if parent_provenance is not None:
                 rows.extend(
@@ -2801,12 +2811,12 @@ class _ManagedWindowNode(QtCore.QObject):
             filter_revision,
             self.manager._tool_graph.structure_generation,
         )
-        if self.parent_uid is None or self.source_spec is None:
+        if self.source_spec is None or self.image_source_uid is None:
             return generation
 
         generations: list[tuple[int, ...]] = [generation]
         seen_uids = {self.uid}
-        node = self.manager._parent_node(self)
+        node = self.image_source()
         while True:
             if node.uid in seen_uids:
                 raise RuntimeError(
@@ -2821,9 +2831,9 @@ class _ManagedWindowNode(QtCore.QObject):
             generations.append(
                 (node._derivation_display_rows_generation, node_filter_revision)
             )
-            if node.parent_uid is None or node.source_spec is None:
+            if node.source_spec is None or node.image_source_uid is None:
                 break
-            node = node.manager._parent_node(node)
+            node = node.image_source()
         return tuple(
             value for generation in reversed(generations) for value in generation
         )
@@ -3058,7 +3068,7 @@ class _ManagedWindowNode(QtCore.QObject):
     ):
         if self._output_id is None:
             return None
-        parent = self.manager._parent_node(self)
+        parent = self.image_source()
         tool_window = parent.tool_window
         if tool_window is None:
             return None
@@ -3553,9 +3563,6 @@ class _ManagedWindowNode(QtCore.QObject):
             return self.tool_window.tool_data.copy(deep=False)
         raise ValueError("Managed node is not available")
 
-    def parent_source_data(self) -> xr.DataArray:
-        return self.manager._lineage_controller._parent_source_data_for_uid(self.uid)
-
     def eventFilter(
         self, obj: QtCore.QObject | None = None, event: QtCore.QEvent | None = None
     ) -> bool:
@@ -3795,7 +3802,9 @@ class _ManagedWindowNode(QtCore.QObject):
             if not self._source_auto_update:
                 self._set_source_state("stale")
                 return False
-            if self.parent_uid is not None and graph.has_calculation(self.parent_uid):
+            if (source := self.image_source_uid) is not None and graph.has_calculation(
+                source
+            ):
                 return self._update_from_parent_source()
         if self.imagetool is None:
             self._set_source_state("stale")
@@ -3809,7 +3818,7 @@ class _ManagedWindowNode(QtCore.QObject):
         manager = self.manager
         try:
             if self._output_id is not None:
-                parent = manager._parent_node(self)
+                parent = self.image_source()
                 if not parent.materialize_pending_workspace_payload():
                     self._set_source_state("unavailable")
                     return False
@@ -3835,7 +3844,7 @@ class _ManagedWindowNode(QtCore.QObject):
                     if not self.has_source_binding:
                         return False
                     if not automatic:
-                        parent_data = self.parent_source_data()
+                        parent_data = self.image_source().current_source_data()
                     if parent_data is None:
                         self._set_source_state("unavailable")
                         return False
@@ -3845,7 +3854,7 @@ class _ManagedWindowNode(QtCore.QObject):
                         parent_data,
                         reason="refresh this ImageTool from its parent",
                     )
-                    provenance_spec = manager._parent_node(self).derive_provenance(
+                    provenance_spec = self.image_source().derive_provenance(
                         source_spec, parent_data
                     )
                 if automatic and not self._source_auto_update:
@@ -3878,12 +3887,12 @@ class _ManagedWindowNode(QtCore.QObject):
         if (
             state == "fresh"
             or self._output_id is None
-            or self.parent_uid is None
+            or (source := self.image_source_uid) is None
             or self.graph.has_recipe(self.uid)
             or self.pending_workspace_payload is not None
         ):
             return state
-        parent = self.manager._tool_graph.nodes.get(self.parent_uid)
+        parent = self.manager._tool_graph.nodes.get(source)
         if parent is None or parent.pending_workspace_payload is not None:
             return state
         tool = parent.tool_window

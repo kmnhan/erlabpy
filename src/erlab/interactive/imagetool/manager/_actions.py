@@ -336,9 +336,9 @@ class _ActionsController:
                 "Could not read this ImageTool's saved data from the workspace file."
             )
         replay_source_expected = (
-            node.parent_uid is not None
-            and node.source_spec is not None
-            and self._manager._parent_node(node).has_replay_source
+            node.source_spec is not None
+            and node.image_source_uid is not None
+            and node.image_source().has_replay_source
         )
         replay_source_data = node.resolved_replay_source_data()
         if replay_source_expected and replay_source_data is None:

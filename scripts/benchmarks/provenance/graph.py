@@ -18,17 +18,17 @@ from erlab._provenance._model import ScriptInput, script_inputs_dependency_refs
 
 def index(size):
     """Register independent source and result pairs without reading any arrays."""
-    pairs = [
-        (
-            f"r{i}",
-            (ScriptInput(name="data", node_uid=f"s{i}", node_snapshot_token=f"v{i}"),),
+    windows = []
+    for i in range(size // 2):
+        source = f"s{i}"
+        inputs = (
+            ScriptInput(name="data", node_uid=source, node_snapshot_token=f"v{i}"),
         )
-        for i in range(size // 2)
-    ]
+        windows.extend(((source, ()), (f"r{i}", inputs)))
 
     def build():
         graph = ProvenanceGraph(snapshot_token=lambda uid, role: f"v{uid[1:]}")
-        for uid, inputs in pairs:
+        for uid, inputs in windows:
             graph.declare_inputs(uid, script_inputs_dependency_refs(inputs))
         return graph
 

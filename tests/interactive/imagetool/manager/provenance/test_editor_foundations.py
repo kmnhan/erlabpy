@@ -109,8 +109,11 @@ class _LineageKeyNode:
     ) -> None:
         self.manager = manager
         self.uid = uid
-        self.parent_uid = parent_uid
+        self.image_source_uid = parent_uid
         self._derivation_display_rows_generation = generation
+
+    def image_source(self) -> typing.Self:
+        return self.manager._tool_graph.nodes[self.image_source_uid]
 
     @property
     def _derivation_display_rows_lineage_generation(self) -> tuple[int, ...]:
@@ -1555,7 +1558,7 @@ def test_manager_selection_provenance_edit_restores_from_high_dimensional_source
     manager._tool_graph = types.SimpleNamespace(nodes={"node": node})
     manager._selected_imagetool_targets = lambda: ()
     manager._node_for_target = lambda target: manager._tool_graph.nodes[target]
-    manager._parent_node = lambda _node: pytest.fail("parent data should be detached")
+    node.image_source = lambda: pytest.fail("parent data should be detached")
     manager._extensions = types.SimpleNamespace(
         replay_loader=lambda *_args, **_kwargs: pytest.fail(
             "built-in provenance must not use extension loader execution"
@@ -1674,14 +1677,8 @@ def test_manager_source_bound_derivation_rows_are_metadata_only(
 def test_manager_derivation_cache_key_supports_deep_lineages() -> None:
     nodes: dict[str, _LineageKeyNode] = {}
 
-    def parent_node(node: _LineageKeyNode) -> _LineageKeyNode:
-        if node.parent_uid is None:
-            raise RuntimeError("root node has no parent")
-        return nodes[node.parent_uid]
-
     manager = types.SimpleNamespace(
-        _parent_node=parent_node,
-        _tool_graph=types.SimpleNamespace(structure_generation=0),
+        _tool_graph=types.SimpleNamespace(nodes=nodes, structure_generation=0)
     )
     parent_uid: str | None = None
     for generation in range(1_200):
@@ -1701,14 +1698,8 @@ def test_manager_derivation_cache_key_supports_deep_lineages() -> None:
 def test_manager_derivation_cache_key_rejects_lineage_cycles() -> None:
     nodes: dict[str, _LineageKeyNode] = {}
 
-    def parent_node(node: _LineageKeyNode) -> _LineageKeyNode:
-        if node.parent_uid is None:
-            raise RuntimeError("root node has no parent")
-        return nodes[node.parent_uid]
-
     manager = types.SimpleNamespace(
-        _parent_node=parent_node,
-        _tool_graph=types.SimpleNamespace(structure_generation=0),
+        _tool_graph=types.SimpleNamespace(nodes=nodes, structure_generation=0)
     )
     nodes["first"] = _LineageKeyNode(manager, "first", "second", 0)
     nodes["second"] = _LineageKeyNode(manager, "second", "first", 0)

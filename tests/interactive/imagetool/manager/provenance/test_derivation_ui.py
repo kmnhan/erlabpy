@@ -1728,7 +1728,7 @@ def test_manager_multi_provenance_expansion_keeps_deferred_nodes_passive(
             self.is_imagetool = True
             self.imagetool = None
             self.pending_workspace_memory_payload = object()
-            self.parent_uid = None
+            self.image_source_uid = None
             self.source_spec = None
             self.displayed_source_spec = None
             self.has_replay_source = True

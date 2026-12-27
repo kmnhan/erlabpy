@@ -113,16 +113,21 @@ def execute_replay_graph(
             values.pop(node.key, None)
 
     for node_index, node in enumerate(graph.nodes):
-        if cache is not None and node.cacheable and node.key in cache:
-            record_value(node, cache[node.key].copy(deep=False))
-            continue
-
         # A recorded file can also supply the first block of stored Python.
         backing = node.payload.get("backing")
+        node_cache = cache
         if backing is not None:
             reads.record(backing)
         elif (source := node.payload.get("load_source")) is not None:
             reads.watch(source.path)
+            # The compiled key includes the loader, arguments and selection.
+            # Reuse only the common read, never the operations on the scan.
+            if node.kind == "file_load" and cache is None:
+                node_cache = reads.shared_scans.get(source.path)
+
+        if node_cache is not None and node.cacheable and node.key in node_cache:
+            record_value(node, node_cache[node.key].copy(deep=False))
+            continue
 
         if node.kind == "file_load":
             with operation_context("Load file"):
@@ -181,8 +186,8 @@ def execute_replay_graph(
         else:
             raise ReplayGraphError(f"Unknown replay graph node kind {node.kind!r}")
 
-        if cache is not None and node.cacheable:
-            cache[node.key] = data.copy(deep=False)
+        if node_cache is not None and node.cacheable:
+            node_cache[node.key] = data.copy(deep=False)
         record_value(node, data)
         del data
 

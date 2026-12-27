@@ -4082,7 +4082,7 @@ def test_manager_multi_provenance_session_capture_validates_targets() -> None:
 
     parent = types.SimpleNamespace(snapshot_token=uuid.uuid4().hex)
     parent_snapshot = parent.snapshot_token
-    child.parent_uid = "parent"
+    child.image_source_uid = "parent"
     child_controller = _fake_edit_controller(
         parent=parent,
         nodes={"child": child},
@@ -4169,7 +4169,7 @@ def test_manager_multi_provenance_source_session_stale_guards() -> None:
         spec,
         uid="child",
         source_display_spec=spec,
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(
         parent=parent,
@@ -4184,9 +4184,9 @@ def test_manager_multi_provenance_source_session_stale_guards() -> None:
     assert controller._row_sessions_current(sessions)
     controller._manager._metadata_node_uid = "child"
 
-    child.parent_uid = None
+    child.image_source_uid = None
     assert controller._row_sessions_current(sessions)
-    child.parent_uid = "parent"
+    child.image_source_uid = "parent"
 
     parent.snapshot_token = uuid.uuid4().hex
     assert controller._row_sessions_current(sessions)
@@ -5864,7 +5864,7 @@ def test_manager_provenance_slice_selection_rows_remain_editable(
             full_data(),
             source_spec=spec,
             source_display_spec=spec,
-            parent_uid="parent",
+            image_source_uid="parent",
         )
     )
     row = spec.display_rows(scope="source")[1]
@@ -5946,7 +5946,7 @@ def test_manager_provenance_validation_rejects_highdim_reorder_result(
         imagetool=None,
         displayed_provenance_spec=original,
         displayed_source_spec=None,
-        parent_uid=None,
+        image_source_uid=None,
         resolved_replay_source_data=lambda: source,
     )
     controller = _fake_edit_controller(node)
@@ -6057,7 +6057,7 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
     )
     node = _fake_edit_node(
         full_data(),
-        parent_uid="parent",
+        image_source_uid="parent",
         source_display_spec=selection(),
     )
     node._replace_imagetool_data = Mock()
@@ -6100,7 +6100,7 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
 
 def test_code_free_edit_does_not_read_parent_for_approval() -> None:
     node = _fake_edit_node(
-        full_data(), parent_uid="hidden", source_display_spec=full_data()
+        full_data(), image_source_uid="hidden", source_display_spec=full_data()
     )
     controller = _fake_edit_controller(node)
     candidate = selection(IselOperation(kwargs={"x": 1}))

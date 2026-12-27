@@ -476,10 +476,16 @@ class _ManagedOperations(QtCore.QObject):
     def _window_inputs(
         self, node: _ManagedWindowNode
     ) -> tuple[DeclaredInput | EarlierStep, ...]:
+        # Read only the incoming selection. The graph still holds the previous
+        # output until this change commits, including when a window detaches.
         if (
             node.is_imagetool
-            and node.has_source_binding
             and node.parent_uid is not None
+            and (
+                node.source_spec is not None
+                or node.source_binding is not None
+                or node.legacy_output_id is not None
+            )
         ):
             return (
                 DeclaredInput(Follow(node.parent_uid, output_id=node.legacy_output_id)),
@@ -1109,6 +1115,7 @@ class _ManagedOperations(QtCore.QObject):
     def _window_checkpoint_inputs(
         self,
         node: _ManagedWindowNode,
+        spec: ToolProvenanceSpec | None,
         bindings: tuple[tuple[str | None, Binding], ...],
         *,
         reload: bool,
@@ -1121,7 +1128,6 @@ class _ManagedOperations(QtCore.QObject):
         if node.has_source_binding:
             (parent,) = self.graph.declared_inputs(node.uid)
             return ((None, parent.source),)
-        spec = node.provenance_spec
         if spec is None:
             return None
         if spec.kind == "script" and spec.replay_inputs:
@@ -1149,17 +1155,25 @@ class _ManagedOperations(QtCore.QObject):
         )
         if program.entry_id is None:
             node = None
+            # Preview inspects the graph links without copying a stored program.
+            spec = None
+            if resources is not None:
+                record = self.revisions.get(program.revision_id)
+                if record is None:
+                    raise ValueError("The recorded calculation is no longer available.")
+                spec = record.provenance_spec
         else:
             node = self.manager._tool_graph.nodes.get(program.entry_id)
             if node is None:
                 raise ValueError("An input window closed. Try the update again.")
+            spec = node.provenance_spec if node.is_imagetool else None
             selected = self._window_checkpoint_inputs(
-                node, bindings, reload=program.reload
+                node, spec, bindings, reload=program.reload
             )
             if selected is None:
                 return None
             bindings = selected
-            parent, revision = node.parent_uid, node.provenance_revision
+            revision = node.provenance_revision
 
         # Older workspaces can name an input that no graph result has used yet.
         observed = (
@@ -1179,7 +1193,6 @@ class _ManagedOperations(QtCore.QObject):
         def check_current() -> None:
             if node is not None and (
                 self.manager._tool_graph.nodes.get(node.uid) is not node
-                or node.parent_uid != parent
                 or node.provenance_revision != revision
             ):
                 raise ValueError(
@@ -1203,7 +1216,7 @@ class _ManagedOperations(QtCore.QObject):
             try:
                 with execution.capture_replay_sources() as capture:
                     result = lineage._evaluate_checkpoint(
-                        node, program, inputs, files, authorize
+                        node, program, spec, inputs, files, authorize
                     )
                     # A stored program publishes a checkpoint. Resolve its
                     # deferred reads before accepting the program or its inputs.
@@ -1249,7 +1262,19 @@ class _ManagedOperations(QtCore.QObject):
             resources.callback(self._pending_checkpoints.pop, key)
             return data
 
-        return CheckpointStep(bindings, evaluate, check_current)
+        file = (
+            spec.file_load_source if spec is not None and spec.kind == "file" else None
+        )
+        return CheckpointStep(
+            bindings,
+            evaluate,
+            check_current,
+            file_path=file.path
+            if file is not None
+            and file.replay_call is not None
+            and file.replay_call.kind != "extension_loader"
+            else None,
+        )
 
     def _fork_script(
         self,
@@ -1677,7 +1702,9 @@ class _ManagedOperations(QtCore.QObject):
         primary = self.graph.tool_output(parent, output_id)
         auto = False
         if existing is not None:
-            if primary == self.graph.primary_tool_input(existing):
+            if self.graph.has_recipe(existing) and primary == self.graph.image_input(
+                existing
+            ):
                 self.graph.reapply(existing)
                 return existing
             # Only a released callback still needs its initial graph binding.
@@ -1788,8 +1815,8 @@ class _ManagedOperations(QtCore.QObject):
         """Keep editor callbacks and operations that need approval with their owner."""
         spec = node.source_spec
         if (
-            node.parent_uid is None
-            or spec is None
+            spec is None
+            or (source := node.image_source_uid) is None
             or any(
                 isinstance(step, ExtensionRoutineOperation)
                 or provenance_operation_requires_code_trust(step)
@@ -1797,7 +1824,7 @@ class _ManagedOperations(QtCore.QObject):
             )
         ):
             return None
-        return node.parent_uid, spec.operations
+        return source, spec.operations
 
     def submit(
         self,

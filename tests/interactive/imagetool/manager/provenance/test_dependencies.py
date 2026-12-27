@@ -7278,6 +7278,7 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
         child_tool.slicer_area.images[0].open_in_dtool()
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
         nested_uid = child_node._childtool_indices[0]
+        nested_before = manager._child_node(nested_uid).current_source_data().copy()
 
         select_child_tool(manager, child_uid)
         monkeypatch.setattr(
@@ -7319,9 +7320,10 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
             == f"{promoted_index}: averaged child (scan)"
         )
         xr.testing.assert_identical(fetch(child_uid), child_before)
+        assert graph.live_sources(nested_uid) == (child_uid,)
         xr.testing.assert_identical(
-            manager._lineage_controller._parent_source_data_for_uid(nested_uid),
-            manager.get_imagetool(promoted_index).slicer_area._data,
+            manager._child_node(nested_uid).current_source_data(),
+            nested_before,
         )
 
         manager._update_info()
@@ -10272,6 +10274,43 @@ def test_console_replacement_keeps_live_dependencies_of_its_previous_revision(
         xr.testing.assert_identical(tools[previous.index].data, expected)
         assert not graph.is_stale(previous.uid)
         assert graph.is_stale(result.uid)
+
+
+def test_tool_refresh_after_rebinding_leaves_its_tree_parent_alone(manager_context):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        for values in (scan, scan + 10):
+            manager.add_imagetool(
+                itool(values, manager=False, execute=False), show=False
+            )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tree_parent = manager._node_for_target(2)
+        tool = _ManagedUnaryTool(scan * 2)
+        uid = manager.add_childtool(tool, script_inputs={"data": 2}, show=False)
+        other = manager._node_for_target(1)
+        controller = manager._lineage_controller
+        tool.set_script_inputs(
+            (
+                controller._script_input_for_node(
+                    other, name="data", data_role="source"
+                ),
+            ),
+            primary_input="data",
+            state="stale",
+        )
+        tools[0].replace(scan + 20)
+        manager._flush_idle_work(force=True)
+        graph = manager._operations.graph
+        assert manager._child_node(uid).parent_uid == tree_parent.uid
+        assert graph.live_sources(uid) == (other.uid,)
+        assert graph.is_stale(tree_parent.uid)
+        assert controller._refresh_source_chain_to_uid(uid)
+        xr.testing.assert_identical(tool.tool_data, scan + 10)
+        assert graph.is_stale(tree_parent.uid)
+        xr.testing.assert_identical(tree_parent.current_public_data(), scan * 2)
 
 
 def test_nesting_does_not_capture_an_unrelated_parent(manager_context):

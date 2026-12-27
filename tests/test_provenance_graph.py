@@ -4584,7 +4584,7 @@ def test_pending_tool_setup_keeps_displayed_group_and_next_input(
     xr.testing.assert_identical(
         graph.data(graph.current_revision("cut")), _converted(scan, edited)
     )
-    assert graph.primary_tool_input("cut") == binding
+    assert graph.image_input("cut") == binding
     xr.testing.assert_identical(
         graph.data(graph.refresh("cut")), _converted(scan + 100, edited)
     )
@@ -6647,7 +6647,7 @@ def test_deleting_tool_step_does_not_transfer_ownership_to_next_step(graph, grou
     later = IselOperation(kwargs={"x": slice(None, 3)})
     graph.replace("cut", Recipe.bind(later, Follow("cut")))
     graph.change_history([HistoryChange("cut", key, "delete")])
-    assert graph.primary_tool_input("cut") is None
+    assert graph.image_input("cut") == Follow("editor")
     assert graph.tool_views("editor") == ()
     graph.update_tool_output(view, _change_conversion(_conversion(_angle_scan())))
     assert not graph.is_stale("cut")
@@ -8253,6 +8253,21 @@ def test_pending_readers_follow_only_their_declared_data_role(graph):
     assert graph.dependency_status("displayed") == "missing"
     assert graph.is_stale("displayed")
     assert not graph.is_stale("source")
+
+
+def test_an_image_binding_is_independent_of_named_tool_inputs(graph):
+    selection = Follow("scan")
+    result = Follow("editor", output_id="fit")
+    graph.declare_inputs("view", (DeclaredInput(selection),))
+    assert graph.image_input("view") == selection
+    graph.declare_inputs("view", (DeclaredInput(result),))
+    assert graph.image_input("view") == result
+    assert graph.followers("scan") == ()
+    assert graph.followers("editor", selector="fit") == ("view",)
+    graph.declare_inputs("view", (DeclaredInput(selection, name="sample"),))
+    assert graph.image_input("view") is None
+    assert graph.live_sources("view") == ("scan",)
+    assert graph.followers("editor") == ()
 
 
 def test_declared_bindings_retain_closed_inputs_only_while_needed(graph):

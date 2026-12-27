@@ -1129,11 +1129,11 @@ class _DetailsPanelController:
                 load_code = current.load_source_code(assign=source_name)
                 if load_code is not None:
                     return source_name, load_code
-            if current.parent_uid is None:
+            if current.image_source_uid is None:
                 return None
             if current.provenance_spec is None:
                 return None
-            current = self._manager._parent_node(current)
+            current = current.image_source()
 
     def _prompt_replay_input_name(
         self, node: _ImageToolWrapper | _ManagedWindowNode
@@ -1969,9 +1969,12 @@ class _DetailsPanelController:
                     ):
                         source_name = input_name
                         break
-                    if current.parent_uid is None or current.provenance_spec is None:
+                    if (
+                        current.image_source_uid is None
+                        or current.provenance_spec is None
+                    ):
                         break
-                    current = self._manager._parent_node(current)
+                    current = current.image_source()
             if source_name is None:
                 load_source = self._manager._load_source_for_replay(node)
                 if load_source is None:

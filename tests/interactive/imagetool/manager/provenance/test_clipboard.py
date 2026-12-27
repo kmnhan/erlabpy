@@ -1201,7 +1201,7 @@ def test_manager_can_delete_row_reports_unavailable_branches(
 
     source_child = _fake_edit_node(
         full_data(QSelAggregationOperation(dims=("x",))),
-        parent_uid="parent",
+        image_source_uid="parent",
         source_spec=full_data(),
     )
     controller = _fake_edit_controller(source_child)
@@ -1275,7 +1275,7 @@ def test_manager_can_delete_row_reports_unavailable_branches(
     live_row = source_live_spec.display_rows(scope="source")[1]
     source_bound = _fake_edit_node(
         full_data(),
-        parent_uid="parent",
+        image_source_uid="parent",
         source_display_spec=source_live_spec,
     )
     controller = _fake_edit_controller(source_bound)

@@ -72,10 +72,13 @@ class FileVersion:
 
 
 class FileReads:
-    """Compare reads in one command without sharing arrays or changing old pins."""
+    """Verify one command's reads and keep any shared scans until it finishes."""
 
     def __init__(self) -> None:
         self._versions: dict[str, FileVersion] = {}
+        # Only repeated recorded loads get storage. A path alone never identifies
+        # an array, since one file can contain several variables.
+        self.shared_scans: dict[str, dict[str, xr.DataArray]] = {}
 
     def watch(self, path: str) -> None:
         """Check local files even when the reader returns an owned array."""

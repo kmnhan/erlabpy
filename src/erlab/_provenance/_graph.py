@@ -14,6 +14,7 @@ import threading
 import typing
 import uuid
 import weakref
+from collections import Counter
 from collections.abc import Callable, KeysView, Mapping
 from concurrent.futures import CancelledError, Future
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -582,6 +583,7 @@ class CheckpointStep:
         xr.DataArray,
     ]
     check_current: Callable[[], None] | None = None
+    file_path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1542,6 +1544,28 @@ class _Publication:
                 graph._revisions.pop(key, None)
             graph._reviewing_history = False
 
+    def publish_inputs(self) -> None:
+        """Install the prepared bindings without touching data or notifying windows."""
+        graph = self.graph
+        for uid, declaration in self.declarations.items():
+            if declaration:
+                graph._declared[uid] = declaration
+            else:
+                graph._declared.pop(uid, None)
+        for source, changes in self.edges.items():
+            followers = graph._followers.setdefault(source, {})
+            for uid, roles in changes.items():
+                if roles is None:
+                    followers.pop(uid, None)
+                else:
+                    followers[uid] = roles
+            # Trim a closed source only after all its new followers are known.
+            if not followers:
+                del graph._followers[source]
+                graph._closed.pop(source, None)
+            elif source in graph._closed:
+                graph._trim_closed_outputs(source)
+
     def commit(self, *observers: Callable[[], None] | None) -> None:
         """Publish prepared references before running any host callbacks."""
         graph = self.graph
@@ -1562,24 +1586,7 @@ class _Publication:
             graph._set_reader_inputs(owner, inputs)
         graph._entries.update(self.entries)
         graph._entry_roots.update(self.roots)
-        for uid, declaration in self.declarations.items():
-            if declaration:
-                graph._declared[uid] = declaration
-            else:
-                graph._declared.pop(uid, None)
-        for source, changes in self.edges.items():
-            followers = graph._followers.setdefault(source, {})
-            for uid, roles in changes.items():
-                if roles is None:
-                    followers.pop(uid, None)
-                else:
-                    followers[uid] = roles
-            # Trim a closed source only after all its new followers are known.
-            if not followers:
-                del graph._followers[source]
-                graph._closed.pop(source, None)
-            elif source in graph._closed:
-                graph._trim_closed_outputs(source)
+        self.publish_inputs()
         graph._stale.difference_update(self.fresh)
         graph._stale.update(self.stale)
         self._reconcile()
@@ -1859,7 +1866,8 @@ class ProvenanceGraph:
         self._write_generation()
         update = _Publication(self)
         update.declare(entry_id, inputs)
-        update.commit()
+        update.publish_inputs()
+        self._generation += 1
 
     def declared_inputs(self, entry_id: str) -> tuple[DeclaredInput, ...]:
         """Read the recorded versions used by a window without a calculation."""
@@ -4554,13 +4562,21 @@ class ProvenanceGraph:
         else:
             self._auto_pending.pop(entry_id, None)
 
-    def primary_tool_input(self, entry_id: str) -> Follow | None:
-        """Return the output that starts this entry's primary sequence."""
+    def image_input(self, entry_id: str) -> Follow | None:
+        """Return the live selection or output that starts an image's operations."""
+        inputs = self._declared.get(entry_id)
+        if inputs:
+            # A named input belongs to a program, even when it has one operand.
+            return (
+                inputs[0].source
+                if len(inputs) == 1 and inputs[0].name is None
+                else None
+            )
         entry = self._entries.get(entry_id)
         recipe = entry.recipe if entry is not None else None
         while isinstance(recipe, Recipe):
             source = recipe._captured.inputs[0][1]
-            if isinstance(source, Follow) and source.tool_output_id is not None:
+            if isinstance(source, Follow):
                 return source
             if not isinstance(source, EarlierStep):
                 break
@@ -6775,6 +6791,17 @@ class ProvenanceGraph:
         is_cancelled: Callable[[], bool] | None,
     ) -> Iterator[_Work]:
         """Pause before a worker, then continue with its staged result."""
+        if plan.mode == "reload":
+            # Closed file selections can share a scan even when their recipes
+            # are separate programs. Keep single-use scans out of the cache.
+            paths = Counter(
+                step.file_path
+                for _, step in plan.steps
+                if isinstance(step, CheckpointStep) and step.file_path is not None
+            )
+            result.files.shared_scans = {
+                path: {} for path, count in paths.items() if count > 1
+            }
         generation = self._generation
         for binding, step in plan.steps:
             _check_cancelled(is_cancelled)

@@ -280,10 +280,13 @@ def _fake_edit_controller(
     if metadata_uid is None:
         metadata_uid = "node" if node is not None else None
 
-    def _parent_node(_node: typing.Any) -> typing.Any:
+    def image_source() -> typing.Any:
         if parent is None:
-            raise RuntimeError("missing parent")
+            raise RuntimeError("missing image source")
         return parent
+
+    for current in graph_nodes.values():
+        current.image_source = image_source
 
     revisions = _ProvenanceRevisionStore()
 
@@ -329,7 +332,6 @@ def _fake_edit_controller(
         _tool_graph=types.SimpleNamespace(nodes=graph_nodes),
         _selected_imagetool_targets=lambda: selected_targets,
         _node_for_target=lambda target: graph_nodes[target],
-        _parent_node=_parent_node,
         _available_file_loaders=erlab.interactive.utils.file_loaders,
         _extensions=types.SimpleNamespace(
             replay_loader=lambda *_args, **_kwargs: pytest.fail(
@@ -371,7 +373,7 @@ def _fake_edit_node(
     display_text: str = "Node",
     source_spec: ToolProvenanceSpec | None = None,
     source_display_spec: ToolProvenanceSpec | None = None,
-    parent_uid: str | None = None,
+    image_source_uid: str | None = None,
     active_filter: ToolProvenanceOperation | None = None,
 ) -> types.SimpleNamespace:
     node = types.SimpleNamespace(
@@ -380,7 +382,8 @@ def _fake_edit_node(
         is_imagetool=True,
         imagetool=object(),
         pending_workspace_memory_payload=None,
-        parent_uid=parent_uid,
+        image_source_uid=image_source_uid,
+        has_source_binding=image_source_uid is not None,
         snapshot_token=f"{uid}-snapshot",
         tool_window=None,
         _derivation_display_rows_cache=None,

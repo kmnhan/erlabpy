@@ -1645,10 +1645,10 @@ class _LineageController:
                 and self._node_reload_unavailable_reason(current) is None
             ):
                 reload_boundary = current
-            if isinstance(current, _ImageToolWrapper):
+            if not current.is_imagetool or not current.has_source_binding:
                 break
             try:
-                current = self._manager._parent_node(current)
+                current = current.image_source()
             except KeyError:
                 break
         return reload_boundary
@@ -1727,7 +1727,7 @@ class _LineageController:
                 or node.output_id is not None
             ):
                 return False
-            node = self._manager._parent_node(node)
+            node = node.image_source()
         return True
 
     def _reload_target(
@@ -1803,13 +1803,14 @@ class _LineageController:
         self,
         node: _ManagedWindowNode | None,
         program: CheckpointProgram,
+        spec: ToolProvenanceSpec | None,
         inputs: Mapping[Binding, tuple[str, xr.DataArray]],
         files: FileReads,
         authorize: ExecutionAuthorizer,
     ) -> _ProvenanceReplayResult:
         """Replay an older ImageTool against the graph's proposed input revisions."""
         if node is not None and node.has_source_binding:
-            parent = self._manager._parent_node(node)
+            parent = node.image_source()
             _, raw = inputs[Follow(parent.uid)]
             data = parent._finalize_script_input_data(editable_data(raw))
             source = node.source_spec
@@ -1835,15 +1836,6 @@ class _LineageController:
             # Compose the history only once the parent has its new revision.
             return _ProvenanceReplayResult(resolved, source)
 
-        if node is None:
-            record = self._manager._provenance_revisions.get(program.revision_id)
-            if record is None:
-                raise ValueError("The recorded calculation is no longer available.")
-            uid = record.source_owner_uid
-            spec = record.provenance_spec
-        else:
-            uid = node.uid
-            spec = node.provenance_spec
         if spec is None:
             raise ValueError("The recorded calculation is no longer available.")
         if spec.kind == "file":
@@ -1856,6 +1848,9 @@ class _LineageController:
             )
             return _ProvenanceReplayResult(data, spec)
 
+        uid = program.entry_id
+        if uid is None:
+            uid = self._manager._provenance_revisions.owner(program.revision_id)
         return self._rebuild_script_provenance(
             spec,
             target_node_uid=uid,
@@ -1949,7 +1944,7 @@ class _LineageController:
     ) -> ToolProvenanceSpec | None:
         """Bind the description to the inputs installed in this command."""
         if node is not None and node.has_source_binding:
-            parent = self._manager._parent_node(node)
+            parent = node.image_source()
             data = parent.current_source_data()
             if node.source_binding is not None:
                 node._materialized_source_spec(data)
@@ -1992,9 +1987,11 @@ class _LineageController:
             return False
 
         refresh_chain = [node]
-        while node.has_source_binding and node.parent_uid is not None:
+        # A tool resolves its named inputs, which can change independently
+        # of where its window sits in the tree.
+        while node.is_imagetool and node.has_source_binding:
             try:
-                parent = self._manager._parent_node(node)
+                parent = node.image_source()
             except KeyError:
                 return False
             if graph.has_recipe(parent.uid):
@@ -2107,11 +2104,6 @@ class _LineageController:
             else:
                 self._refresh_source_chain_to_uid(target_uid)
         return self_refresh
-
-    def _parent_source_data_for_uid(self, uid: str) -> xr.DataArray:
-        node = self._manager._child_node(uid)
-        parent = self._manager._parent_node(node)
-        return parent.current_source_data()
 
     def _propagate_source_state_from_uid(
         self,

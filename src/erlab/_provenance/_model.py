@@ -4565,6 +4565,8 @@ def script_inputs_dependency_refs(
     | None = None,
 ) -> tuple[DeclaredInput | EarlierStep, ...]:
     """Keep the live sources and earlier calculations of a named program."""
+    if not script_inputs:
+        return ()
     from erlab._provenance._records import DeclaredInput, EarlierStep
 
     return tuple(

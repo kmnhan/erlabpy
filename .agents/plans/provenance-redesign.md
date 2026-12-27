@@ -6379,6 +6379,20 @@ the fixed input keeps the original array. Revert uses the recorded scan
 even when the source file has changed or disappeared. Only an explicit
 Reload reads the current file.
 
+The graph identifies the source of a selection and the tool output
+that an image follows. Changing a named input leaves the old window
+in its original row. Refresh uses the new input and leaves the old
+branch alone. Detaching the image removes the last subscription.
+A test with the real Manager checks both changes without opening
+the output window.
+
+One Reload can revisit two selections from the same scan after both
+windows close. The graph marks repeated file paths for that command.
+The recorded loader, arguments and selection determine which reads
+can share a scan. The next Reload reads the file again. Tests use
+two polarizations and distinct NetCDF scaling options to check the
+read count and values.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

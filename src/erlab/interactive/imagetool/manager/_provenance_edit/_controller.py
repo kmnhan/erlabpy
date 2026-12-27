@@ -482,7 +482,7 @@ class _ProvenanceEditController:
                     for key in keys
                 )
             )
-        if node.parent_uid is not None and node.source_spec is not None:
+        if node.source_spec is not None and node.image_source_uid is not None:
             return "source", node.displayed_source_spec
         return "display", node.displayed_provenance_spec
 
@@ -593,10 +593,7 @@ class _ProvenanceEditController:
             )
 
         if scope == "source":
-            if (
-                node.parent_uid is None
-                or node.parent_uid not in self._manager._tool_graph.nodes
-            ):
+            if node.image_source_uid is None:
                 return "The parent ImageTool source is no longer available."
             return None
         if not node.has_replay_source:
@@ -683,7 +680,7 @@ class _ProvenanceEditController:
         sections = self._reorder_sections(node, spec, scope)
         parent_snapshot_token = None
         if scope == "source":
-            parent_snapshot_token = self._manager._parent_node(node).snapshot_token
+            parent_snapshot_token = node.image_source().snapshot_token
         session = _ProvenanceReorderSession(
             node_uid=node.uid,
             scope=scope,
@@ -716,7 +713,7 @@ class _ProvenanceEditController:
         if node.snapshot_token != session.node_snapshot_token:
             return None, "The ImageTool data changed while the dialog was open."
         if session.scope == "source":
-            parent = self._manager._parent_node(node)
+            parent = node.image_source()
             if parent.snapshot_token != session.parent_snapshot_token:
                 return (
                     None,
@@ -1056,7 +1053,7 @@ class _ProvenanceEditController:
         """Keep an existing recipe or take the plain window as a new origin."""
         if self._manager._operations.graph.has_recipe(node.uid):
             return True
-        if node.parent_uid is not None:
+        if node.has_source_binding:
             return self._manager._operations.parent_selection(node) is not None
         spec = node.passive_displayed_provenance_spec
         return (
@@ -1084,7 +1081,7 @@ class _ProvenanceEditController:
                 output_name=output_name,
             )
             return
-        if node.parent_uid is not None and node.displayed_source_spec is not None:
+        if node.image_source_uid is not None and node.displayed_source_spec is not None:
             candidate = node.displayed_source_spec.append_replacement_operations(
                 *operations
             )
@@ -1277,7 +1274,7 @@ class _ProvenanceEditController:
             if self._script_replay_unavailable_reason(node, candidate) is not None:
                 return False, "Deleting this script step would make replay invalid."
         if spec.kind in {"full_data", "public_data", "selection"}:
-            if row.scope == "source" and node.parent_uid is not None:
+            if row.scope == "source" and node.image_source_uid is not None:
                 return True, ""
             return False, "This live row needs a parent source to replay."
         return True, ""
@@ -1533,7 +1530,7 @@ class _ProvenanceEditController:
             reason = self._script_replay_unavailable_reason(node, candidate)
             return reason is None, reason or ""
         if spec.kind in {"full_data", "public_data", "selection"}:
-            if row.scope == "source" and node.parent_uid is not None:
+            if row.scope == "source" and node.image_source_uid is not None:
                 return True, ""
             return False, "This live row needs a parent source to replay."
         return True, ""
@@ -1953,11 +1950,11 @@ class _ProvenanceEditController:
                 )
             parent_snapshot_token = None
             if row.scope == "source":
-                if node.parent_uid is None:
+                if node.image_source_uid is None:
                     raise RuntimeError(
                         f"{node.display_text} does not have a parent ImageTool."
                     )
-                parent_snapshot_token = self._manager._parent_node(node).snapshot_token
+                parent_snapshot_token = node.image_source().snapshot_token
             sessions.append(
                 _ProvenanceRowSession(
                     node=node,
@@ -2016,9 +2013,9 @@ class _ProvenanceEditController:
             if node.snapshot_token != session.node_snapshot_token:
                 return "ImageTool data changed while the dialog was open."
             if session.row.scope == "source":
-                if node.parent_uid is None:
+                if node.image_source_uid is None:
                     return "A parent ImageTool is no longer available."
-                parent = self._manager._parent_node(node)
+                parent = node.image_source()
                 if parent.snapshot_token != session.parent_snapshot_token:
                     return "Parent ImageTool data changed while the dialog was open."
             if (
@@ -2522,8 +2519,8 @@ class _ProvenanceEditController:
     ) -> bool:
         return (
             node is not None
-            and node.parent_uid is not None
             and node.source_spec is not None
+            and node.image_source_uid is not None
             and row.scope == "display"
         )
 
@@ -2836,7 +2833,9 @@ class _ProvenanceEditController:
             if target is not None:
                 return target.node, target.scope, target, reason
             return None, None, None, reason
-        source_bound = node.parent_uid is not None and node.source_spec is not None
+        source_bound = (
+            node.source_spec is not None and node.image_source_uid is not None
+        )
         candidates: tuple[
             tuple[
                 typing.Literal["display", "source"],
@@ -2866,7 +2865,7 @@ class _ProvenanceEditController:
                 "file-load step.",
             )
         if source_bound:
-            parent = self._manager._parent_node(node)
+            parent = node.image_source()
             parent_node, parent_scope, parent_spec, parent_reason = (
                 self._file_load_source_edit_target(parent, path)
             )
@@ -3545,8 +3544,8 @@ class _ProvenanceEditController:
         seed_replay = seed_spec.to_replay_spec()
         external_names = script_replay_source_input_names(seed_replay)
         if external_names:
-            if row.scope == "source" and node.parent_uid is not None:
-                source_node = self._manager._parent_node(node)
+            if row.scope == "source" and node.image_source_uid is not None:
+                source_node = node.image_source()
                 source_inputs = tuple(
                     self._manager._lineage_controller._script_input_for_node(
                         source_node, name=name, data_role="source"
@@ -4122,8 +4121,8 @@ class _ProvenanceEditController:
             for entry in entries
             if entry.document_identity() not in current_identities
         )
-        if edited_entries and scope == "source" and node.parent_uid is not None:
-            parent = self._manager._parent_node(node)
+        if edited_entries and scope == "source" and node.image_source_uid is not None:
+            parent = node.image_source()
             displayed_candidate = parent.derive_provenance(
                 candidate, parent.current_source_data()
             )
@@ -4325,9 +4324,9 @@ class _ProvenanceEditController:
                 installation.callback(store.discard_unpublished, key)
         if edit.scope == "source":
             live_spec = require_live_source_spec(edit.spec)
-            if live_spec is None or node.parent_uid is None:
+            if live_spec is None or node.image_source_uid is None:
                 raise RuntimeError("Source-bound edits need live source provenance")
-            parent = self._manager._parent_node(node)
+            parent = node.image_source()
             parent_data = parent.current_source_data()
             displayed = parent.derive_provenance(live_spec, parent_data)
             node.revision_id_for_role("source", rollback=installation)
@@ -4402,8 +4401,8 @@ class _ProvenanceEditController:
                 peer_node.uid == node.uid
                 or not self._node_editable(peer_node)
                 or (
-                    peer_node.parent_uid is not None
-                    and peer_node.source_spec is not None
+                    peer_node.source_spec is not None
+                    and peer_node.image_source_uid is not None
                 )
             ):
                 continue
@@ -4441,8 +4440,8 @@ class _ProvenanceEditController:
                 self._replay_file_candidate(spec, files=files), spec
             )
         if spec.is_live_source:
-            if scope == "source" and node.parent_uid is not None:
-                parent_data = self._manager._parent_node(node).current_source_data()
+            if scope == "source" and node.image_source_uid is not None:
+                parent_data = node.image_source().current_source_data()
             else:
                 parent_data = node.resolved_replay_source_data()
             if parent_data is None:

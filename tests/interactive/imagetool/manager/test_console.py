@@ -4567,11 +4567,13 @@ def test_manager_reload_script_inputs_uses_recorded_file_for_removed_parent(
         assert all(line.strip() for line in details["Inputs"].splitlines())
         assert "data_1: right.nc" in details["Inputs"]
 
+        updated = data1 + 20
+        updated.to_netcdf(path1)
         manager.reload_selected()
 
         xr.testing.assert_identical(
             manager.get_imagetool(2).slicer_area.data,
-            data0 - data1,
+            data0 - updated,
         )
         rebuilt_spec = manager._tool_graph.root_wrappers[2].provenance_spec
         assert rebuilt_spec is not None
@@ -4579,11 +4581,17 @@ def test_manager_reload_script_inputs_uses_recorded_file_for_removed_parent(
             rebuilt_spec.script_inputs[0].node_uid
             == manager._tool_graph.root_wrappers[0].uid
         )
-        assert rebuilt_spec.script_inputs[1].node_uid is None
-        assert rebuilt_spec.script_inputs[1].parsed_provenance_spec() == file_spec
+        right = rebuilt_spec.script_inputs[1]
+        assert right.node_uid is None
+        assert right.provenance_spec is None
+        load = manager._operations.graph.recorded_load(right.revision_id)
+        assert load is not None
+        assert load.source.path == str(path1)
 
 
+@pytest.mark.parametrize("different_options", [False, True], ids=["shared", "distinct"])
 def test_manager_reload_script_inputs_reuses_shared_recorded_file_prefix(
+    different_options,
     qtbot,
     tmp_path,
     monkeypatch,
@@ -4602,22 +4610,28 @@ def test_manager_reload_script_inputs_reuses_shared_recorded_file_prefix(
         },
     )
     path = tmp_path / "polarization.nc"
+    source.encoding["scale_factor"] = 2.0
     source.to_netcdf(path)
-    file_spec = file_load(
-        start_label="Load both polarizations",
-        seed_code=f"derived = xr.load_dataarray({str(path)!r})",
-        file_load_source=FileLoadSource(
-            path=str(path),
-            loader_label="xarray.load_dataarray",
-            loader_text="xarray.load_dataarray",
-            kwargs_text="",
-            replay_call=FileReplayCall(
-                kind="callable",
-                target="xarray.load_dataarray",
-                selected_index=0,
+
+    def recorded_file(**options):
+        return file_load(
+            start_label="Load both polarizations",
+            seed_code=f"derived = xr.load_dataarray({str(path)!r}, **{options!r})",
+            file_load_source=FileLoadSource(
+                path=str(path),
+                loader_label="xarray.load_dataarray",
+                loader_text="xarray.load_dataarray",
+                kwargs_text="",
+                replay_call=FileReplayCall(
+                    kind="callable",
+                    target="xarray.load_dataarray",
+                    kwargs=options,
+                    selected_index=0,
+                ),
             ),
-        ),
-    )
+        )
+
+    options = {"mask_and_scale": False} if different_options else {}
     shared_stage = full_data(QSelAggregationOperation(dims=("k",)))
     left_stage = selection(
         SelOperation(kwargs={"pol": "LH"}),
@@ -4628,36 +4642,26 @@ def test_manager_reload_script_inputs_reuses_shared_recorded_file_prefix(
         SqueezeOperation(),
     )
     left_data = left_stage.apply(shared_stage.apply(source))
-    right_data = right_stage.apply(shared_stage.apply(source))
+    right_data = right_stage.apply(
+        shared_stage.apply(xr.load_dataarray(path, **options))
+    )
     left_spec = compose_full_provenance(
-        compose_full_provenance(file_spec, shared_stage),
+        compose_full_provenance(recorded_file(), shared_stage),
         left_stage,
     )
     right_spec = compose_full_provenance(
-        compose_full_provenance(file_spec, shared_stage),
+        compose_full_provenance(recorded_file(**options), shared_stage),
         right_stage,
     )
     assert left_spec is not None
     assert right_spec is not None
+    read = _execution._load_file_source_data
     load_count = 0
 
-    def _load_shared_source(
-        _load_source: typing.Any,
-        *,
-        extension_loader_executor: typing.Any = None,
-        backing=None,
-    ) -> xr.DataArray:
+    def count_read(*args, **kwargs):
         nonlocal load_count
-        assert backing is None
-        del extension_loader_executor
         load_count += 1
-        return source
-
-    monkeypatch.setattr(
-        _execution,
-        "_load_file_source_data",
-        _load_shared_source,
-    )
+        return read(*args, **kwargs)
 
     with manager_context() as manager:
         manager.show()
@@ -4693,7 +4697,7 @@ def test_manager_reload_script_inputs_reuses_shared_recorded_file_prefix(
             select=False,
         )
         qtbot.wait_until(lambda: manager.ntools == 3, timeout=5000)
-        load_count = 0
+        monkeypatch.setattr(_execution, "_load_file_source_data", count_read)
 
         manager.remove_imagetool(1)
         manager.remove_imagetool(0)
@@ -4702,13 +4706,16 @@ def test_manager_reload_script_inputs_reuses_shared_recorded_file_prefix(
             "_prompt_incompatible_reload_commit",
             lambda _details: "replace",
         )
-        assert manager._lineage_controller._reload_target(2)
-
-        xr.testing.assert_identical(
-            manager.get_imagetool(2).slicer_area.data,
-            left_data - right_data,
-        )
-        assert load_count == 1
+        for command, factor in enumerate((1, 3), start=1):
+            updated = source * factor
+            updated.encoding["scale_factor"] = 2.0
+            updated.to_netcdf(path)
+            assert manager._lineage_controller._reload_target(2)
+            xr.testing.assert_identical(
+                manager.get_imagetool(2).slicer_area.data,
+                (left_data - right_data) * factor,
+            )
+            assert load_count == command * (2 if different_options else 1)
 
 
 def test_manager_reload_script_inputs_missing_parent_uses_captured_input(

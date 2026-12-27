@@ -97,7 +97,7 @@ def test_manager_provenance_file_load_batch_peer_matching(
     source_bound = _fake_edit_node(
         _manager_replay_file_spec(old_dir / "e.h5"),
         uid="source-bound",
-        parent_uid="parent",
+        image_source_uid="parent",
         source_spec=full_data(),
     )
     no_spec = _fake_edit_node(None, uid="no-spec")
@@ -720,7 +720,7 @@ def test_manager_provenance_edit_file_load_source_falls_back_to_source_spec(
         _manager_replay_file_spec(display_path),
         source_spec=full_data(),
         source_display_spec=source_display_spec,
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(node)
     calls: list[
@@ -760,7 +760,7 @@ def test_manager_provenance_edit_file_load_source_prefers_source_spec(
         _manager_replay_file_spec(source_path),
         source_spec=full_data(),
         source_display_spec=source_display_spec,
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(node)
     calls: list[
@@ -802,7 +802,7 @@ def test_manager_provenance_edit_file_load_source_uses_parent_display_spec(
         uid="child",
         source_spec=full_data(),
         source_display_spec=full_data(),
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(
         node,
@@ -846,7 +846,7 @@ def test_manager_provenance_edit_file_load_source_rejects_source_bound_mismatch(
         _manager_replay_file_spec(tmp_path / "child.h5"),
         source_spec=full_data(),
         source_display_spec=full_data(),
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(
         node,
@@ -975,7 +975,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
     assert not _fake_edit_controller().can_revert_row(row)[0]
 
     node = _fake_edit_node(full_data(IselOperation()))
-    node.parent_uid = "parent"
+    node.image_source_uid = "parent"
     node.source_spec = selection()
     controller = _fake_edit_controller(node)
     assert not controller.can_edit_row(row)[0]
@@ -1007,7 +1007,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
     node = _fake_edit_node(
         parent_context,
         source_spec=selection(),
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(node)
     assert (
@@ -1082,7 +1082,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         replay_ref=replay_ref,
     )
     controller = _fake_edit_controller(
-        _fake_edit_node(script_operation_spec, parent_uid="parent")
+        _fake_edit_node(script_operation_spec, image_source_uid="parent")
     )
     assert not controller.can_edit_row(script_row)[0]
 
@@ -1162,7 +1162,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         _fake_edit_node(
             full_data(),
             source_display_spec=unsupported_spec,
-            parent_uid="parent",
+            image_source_uid="parent",
         )
     )
     assert not controller.can_edit_row(source_row)[0]
@@ -1195,7 +1195,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
                 IselOperation(kwargs={"x": 0}),
                 IselOperation(kwargs={"y": 0}),
             ),
-            parent_uid="parent",
+            image_source_uid="parent",
         )
     )
     assert controller.can_revert_row(earlier_source_row)[0]
@@ -2019,7 +2019,7 @@ def test_manager_provenance_revert_rejects_current_prefixes(
         _fake_edit_node(
             full_data(),
             source_display_spec=source_spec,
-            parent_uid="parent",
+            image_source_uid="parent",
         )
     )
     revertible, reason = controller.can_revert_row(source_latest_row)

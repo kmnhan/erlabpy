@@ -977,7 +977,7 @@ def test_first_refresh_binds_a_released_output(
         workspace.saving._save_workspace_document(path)
         graph = _open(manager, path)
         assert manager._child_node(editor).tool_window is None
-        assert graph.primary_tool_input(output).entry_id == editor
+        assert graph.image_input(output).entry_id == editor
         assert graph.auto_enabled(output) == auto
         xr.testing.assert_allclose(graph.data(graph.current_revision(output)), expected)
 
