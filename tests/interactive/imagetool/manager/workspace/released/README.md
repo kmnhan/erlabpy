@@ -39,6 +39,9 @@ unless specified below. Hide the windows before saving, except for MeshTool.
   a second scan with 100 added. Double the first scan in the console
   and concatenate the original two windows with the default settings.
   Reverse the order of these two actions for **concat-console**.
+- **interpolate-concat**. Use the same two scans and a third scan
+  with `x = np.arange(8.) + 0.5` and the same `y` coordinates. Interpolate
+  the first scan onto the third, then concatenate the first two scans.
 - **denoise**. Run DenoiseTool on `np.arange(30.).reshape(5, 6) ** 2`
   named `spectrum` on `(beta, eV)`. Use the bundled CPU model with one
   thread, resize to 8 energy and 10 angle points, and turn off test time

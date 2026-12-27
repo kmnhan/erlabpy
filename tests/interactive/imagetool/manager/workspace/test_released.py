@@ -286,6 +286,45 @@ def test_update_through_an_unopened_program(
         assert node.source_state == "fresh"
 
 
+def test_released_interpolation_and_concatenate_share_an_unfiltered_scan(
+    manager_context, tmp_path
+):
+    original = _released_workspace(tmp_path, "v3.30.1-interpolate-concat")
+    with manager_context() as manager:
+        graph = _open(manager, original)
+        (aligned,) = manager._node_for_target(0)._childtool_indices
+        concat = manager._node_for_target(3).uid
+        assert graph.has_recipe(aligned)
+        assert graph.has_recipe(concat)
+        assert not graph.is_stale(aligned)
+        assert not graph.is_stale(concat)
+
+        area = manager.get_imagetool(0).slicer_area
+        expected = area.displayed_data.interp_like(
+            manager.get_imagetool(2).slicer_area.displayed_data
+        )
+        area.apply_filter_operation(
+            BoxcarFilterOperation(size={"x": 3}), emit_edited=True
+        )
+        manager._flush_idle_work(force=True)
+        assert graph.is_stale(aligned)
+        assert not graph.is_stale(concat)
+
+        path = tmp_path / "filtered.itws"
+        manager._workspace_controller.saving._save_workspace_document(path)
+        graph = _open(manager, path)
+        assert graph.is_stale(aligned)
+        manager.get_imagetool(0).slicer_area.apply_filter_operation(
+            None, emit_edited=True
+        )
+        manager._flush_idle_work(force=True)
+        assert not graph.is_stale(aligned)
+        assert not graph.is_stale(concat)
+        xr.testing.assert_identical(
+            manager._child_node(aligned).current_public_data(), expected
+        )
+
+
 @pytest.mark.parametrize("console_first", [False, True])
 def test_same_unfiltered_scan_used_by_console_and_concatenate(
     manager_context, tmp_path, console_first

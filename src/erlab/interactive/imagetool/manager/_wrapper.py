@@ -1359,10 +1359,7 @@ class _ManagedWindowNode(QtCore.QObject):
             )
         if record_provenance:
             self._record_data_rename_provenance(data_name)
-        displayed_matches_source = self.snapshot_token == self.source_snapshot_token
         self._advance_snapshot_token(defer_refresh=True)
-        if not displayed_matches_source:
-            self._advance_displayed_snapshot_token(defer_refresh=True)
         self._invalidate_info_text_cache()
         self.imagetool.setWindowTitle(self.label_text)
         self._notify_change(
@@ -2274,9 +2271,9 @@ class _ManagedWindowNode(QtCore.QObject):
             self.restore_revision_bindings(previous)
 
         rollback.callback(restore)
-        self._stage_displayed_snapshot_token()
-        if revision_id == self.current_revision_id:
-            self._snapshot_token = self.source_snapshot_token
+        self._stage_displayed_snapshot_token(
+            filtered=revision_id != self.current_revision_id
+        )
         self.bind_displayed_revision(revision_id)
 
     def bind_displayed_revision(self, revision_id: str) -> None:
@@ -2530,13 +2527,18 @@ class _ManagedWindowNode(QtCore.QObject):
         self._publish_snapshot_token(defer_refresh=defer_refresh)
 
     def _stage_snapshot_token(self) -> None:
-        self._stage_displayed_snapshot_token()
-        self._source_snapshot_token = self._snapshot_token
+        self._source_snapshot_token = uuid.uuid4().hex
+        self._stage_displayed_snapshot_token(
+            filtered=self.recorded_display_filter is not None
+        )
 
-    def _stage_displayed_snapshot_token(self) -> None:
+    def _stage_displayed_snapshot_token(self, *, filtered: bool) -> None:
         self._invalidate_info_text_cache()
         self._invalidate_preview_image_cache()
-        self._snapshot_token = uuid.uuid4().hex
+        # Reset must recover the same public snapshot that readers accepted.
+        self._snapshot_token = (
+            uuid.uuid4().hex if filtered else self.source_snapshot_token
+        )
 
     def _publish_snapshot_token(self, *, defer_refresh: bool) -> None:
         self.manager._operations.changed(self)
@@ -2547,7 +2549,9 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> None:
         if self._suspend_snapshot_token_updates:
             return
-        self._stage_displayed_snapshot_token()
+        self._stage_displayed_snapshot_token(
+            filtered=self.recorded_display_filter is not None
+        )
         self.manager._operations.changed(self, displayed_data=displayed_data)
         self._schedule_snapshot_token_refresh(defer_refresh=defer_refresh)
 
@@ -3730,7 +3734,8 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @QtCore.Slot()
     def _handle_imagetool_displayed_layout_changed(self) -> None:
-        self._advance_displayed_snapshot_token(defer_refresh=True)
+        # The public source and its display both use the new dimension order.
+        self._advance_snapshot_token(defer_refresh=True)
 
     @QtCore.Slot()
     def _handle_imagetool_provenance_changed(self) -> None:

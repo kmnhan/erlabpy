@@ -898,6 +898,9 @@ def test_manager_metadata_script_input_labels_use_current_nodes(
             self.parent_uid = None
             self._childtool_indices = []
 
+        def snapshot_token_for_role(self, data_role):
+            return self.uid
+
         @property
         def is_imagetool(self) -> bool:
             return True

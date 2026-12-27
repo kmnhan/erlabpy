@@ -4681,8 +4681,9 @@ def test_rolling_back_a_first_read_keeps_the_requested_update(manager_context):
 
 
 @pytest.mark.parametrize("role", ["source", "displayed"])
+@pytest.mark.parametrize("replace", [False, True])
 def test_first_unfiltered_capture_keeps_both_roles_on_one_revision(
-    manager_context, role
+    manager_context, role, replace
 ):
     from erlab._provenance._operations import NormalizeOperation
 
@@ -4690,6 +4691,8 @@ def test_first_unfiltered_capture_keeps_both_roles_on_one_revision(
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         node = manager._node_for_target(0)
+        if replace:
+            node.slicer_area.replace_source_data(scan * 2)
         first = node.revision_id_for_role(role)
         assert (
             node.revision_id_for_role("source")
@@ -4774,8 +4777,11 @@ def test_selection_keeps_its_accepted_snapshot(manager_context, requested, actio
             assert manager._child_node(uid).source_state == "stale"
 
 
+@pytest.mark.parametrize("edit", ["none", "transpose", "replace_filtered"])
 @pytest.mark.parametrize("reopen", [False, True])
-def test_reset_display_restores_selection_and_figure(manager_context, tmp_path, reopen):
+def test_reset_display_restores_selection_and_figure(
+    manager_context, tmp_path, edit, reopen
+):
     from erlab._provenance._operations import NormalizeOperation
 
     scan = xr.DataArray(
@@ -4785,6 +4791,16 @@ def test_reset_display_restores_selection_and_figure(manager_context, tmp_path, 
     )
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        area = manager.get_imagetool(0).slicer_area
+        operation = NormalizeOperation(dims=("x",), mode="min")
+        if edit == "transpose":
+            area.transpose_main_image()
+            scan = scan.T
+        elif edit == "replace_filtered":
+            area.apply_filter_operation(operation, emit_edited=True)
+            scan = scan * 2
+            area.replace_source_data(scan)
+            area.apply_filter_operation(None, emit_edited=True)
         cut = scan.isel(y=slice(0, 2))
         child = manager.add_imagetool_child(
             itool(cut, manager=False, execute=False),
@@ -4806,11 +4822,8 @@ def test_reset_display_restores_selection_and_figure(manager_context, tmp_path, 
                     "stale" if changed else "fresh"
                 )
 
-        area = manager.get_imagetool(0).slicer_area
         check(False)
-        area.apply_filter_operation(
-            NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
-        )
+        area.apply_filter_operation(operation, emit_edited=True)
         manager._flush_idle_work(force=True)
         check(True)
         if reopen:

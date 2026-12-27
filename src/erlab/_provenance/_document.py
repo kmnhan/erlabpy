@@ -1267,7 +1267,10 @@ class GraphDocument(_Record):
             if uid in graph._declared:
                 if not staged.has_calculation(uid):
                     continue
+                # Compare a recovered calculation only after all its bindings
+                # and equivalent unfiltered snapshots have been installed.
                 attach.declarations[uid] = None
+                attach.recheck.add(uid)
             attach.index_sources(uid, None, parents)
         graph._unfiltered_views.update(staged._unfiltered_views)
         graph._files.update(staged._files)

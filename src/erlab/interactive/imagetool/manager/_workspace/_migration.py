@@ -291,21 +291,10 @@ def recover_legacy_graph(
             nodes[node.uid] = node
     revisions = _WindowRevisions(nodes, operations.revisions, payloads)
 
-    stale: set[str] = set()
     participants: set[str] = set()
     for uid, parents in _ordered_nodes(nodes):
         node = nodes[uid]
         spec = node.provenance_spec
-        if (
-            node.source_state != "fresh"
-            or parents & stale
-            or (
-                spec is not None
-                and spec.replay_inputs
-                and operations.manager.dependency_status_for_uid(uid) == "changed"
-            )
-        ):
-            stale.add(uid)
         if spec is None or node.source_binding is not None:
             continue
         if any(
@@ -356,8 +345,6 @@ def recover_legacy_graph(
         for operand in inputs.values():
             if operand.follow is not None:
                 participants.add(operand.follow)
-                if revisions.checkpoint(operand.follow) != operand.revision:
-                    stale.add(uid)
         result = revisions.result(uid)
         first = graph.calculation(result, steps, primary, inputs)
         if (
@@ -377,12 +364,7 @@ def recover_legacy_graph(
             continue
         key = revisions.checkpoint(uid)
         graph.checkpoint(key)
-        graph.entry(
-            uid,
-            key,
-            auto=node.source_auto_update,
-            stale=uid in stale,
-        )
+        graph.entry(uid, key, auto=node.source_auto_update)
     operations.restore_document(
         graph.document,
         rows,

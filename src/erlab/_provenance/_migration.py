@@ -192,11 +192,11 @@ class LegacyGraph:
                 first = target
         return first or key
 
-    def entry(self, uid: str, key: str, *, auto: bool, stale: bool) -> None:
+    def entry(self, uid: str, key: str, *, auto: bool) -> None:
         self.document.entries[uid] = _Entry(
             source=key,
             displayed=key,
             recipe=self.document.revisions[key].recipe,
             auto=auto,
-            stale=stale,
+            stale=False,
         )

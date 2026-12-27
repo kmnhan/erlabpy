@@ -6613,8 +6613,13 @@ The workspace graph stores outstanding requests and the input version
 of each live image selection. Named inputs already supply their versions.
 A released workspace can identify the same unfiltered snapshot by two
 IDs. Recovery keeps the original IDs for history and code approval. It
-accepts the match only for the same owner and source snapshot. Changing
-the display still affects only readers of that display.
+accepts the match only for the same owner and source snapshot. The
+graph checks restored calculations after it binds their inputs. The
+workspace importer no longer decides which calculations are stale.
+
+After replacement or a change to the public dimension order, the source
+and its unfiltered display again share one snapshot. A filter gives the
+display its own snapshot. Reset restores the current source snapshot.
 
 A window reads its badge from the graph. A request made while the badge
 already says stale must still enable Save. Duplicate copies the request
@@ -6625,10 +6630,13 @@ attributes supply the old badge only when the workspace has no graph.
 
 At `9e9427d35`, the graph and Manager tests reproduced the missed
 downstream update, the hidden Update Now button and the lost request.
-Three files saved by v3.30.1 exercise a console calculation feeding
-DerivativeTool and both orders of Console and Concatenate. The tests
-check the complete result after filtering, opening and updating. They
-reject checkpoint reads and approval prompts during the status check.
+Four workspaces saved by v3.30.1 exercise a console calculation feeding
+DerivativeTool, both orders of Console and Concatenate, and Interpolate
+followed by Concatenate. The last case used to mark an unchanged result
+stale on Open. The tests check the complete result after filtering,
+opening and updating. They reject checkpoint reads and approval prompts
+during the status check. Selection and figure tests also exercise Reset
+after transposing the image or replacing a filtered scan.
 
 A separate check built 50 graphs with joins, both data roles and
 native results. A model based on the active filters and requests
