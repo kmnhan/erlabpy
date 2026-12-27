@@ -92,13 +92,27 @@ def test_pending_colormap_change_preserves_legacy_missing_fields(qtbot) -> None:
 
 
 @pytest.mark.parametrize(
-    ("invalid_revision", "error_type", "error_message"),
+    ("changes", "error_type", "error_message"),
     [
-        (42, TypeError, "Workspace current revision ID must be a string"),
         (
-            "missing-revision",
+            {"current_revision_id": 42},
+            TypeError,
+            "Workspace current revision ID must be a string",
+        ),
+        (
+            {"current_revision_id": "missing-revision"},
             ValueError,
             "Workspace current provenance revision is missing",
+        ),
+        (
+            {"snapshot_only": "false"},
+            TypeError,
+            "Workspace snapshot flag must be a boolean",
+        ),
+        (
+            {"snapshot_only": True, "current_revision_id": None},
+            ValueError,
+            "Workspace snapshot needs a current revision",
         ),
     ],
 )
@@ -107,7 +121,7 @@ def test_workspace_invalid_current_revision_preserves_previous_document(
     tmp_path,
     test_data,
     manager_context,
-    invalid_revision,
+    changes,
     error_type,
     error_message,
 ) -> None:
@@ -121,7 +135,7 @@ def test_workspace_invalid_current_revision_preserves_previous_document(
         path = tmp_path / "invalid-current-revision.itws"
         manager._workspace_controller.saving._save_workspace_document(path)
         manifest = _current_workspace_manifest(path)
-        manifest["nodes"][0]["current_revision_id"] = invalid_revision
+        manifest["nodes"][0].update(changes)
         _publish_workspace_manifest(path, manifest)
 
         with pytest.raises(

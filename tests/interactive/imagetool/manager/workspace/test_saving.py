@@ -745,18 +745,22 @@ def test_manager_workspace_layout_only_save_updates_root_manifest_only(
         )
 
 
-@pytest.mark.parametrize("replace_external", [False, True])
+@pytest.mark.parametrize("start", ["edit", "read_then_edit", "external"])
 def test_manager_workspace_restores_revision_history_without_recipe_execution(
-    qtbot, tmp_path, test_data, manager_context, monkeypatch, replace_external
+    qtbot, tmp_path, test_data, manager_context, monkeypatch, start
 ) -> None:
     with manager_context() as manager:
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
         root = erlab.interactive.imagetool.ImageTool(test_data, _in_manager=True)
         index = manager.add_imagetool(root, show=False)
         node = manager._node_for_target(index)
-        first = node.revision_id_for_role("source")
+        if start == "read_then_edit":
+            first = manager._lineage_controller._script_input_for_node(node).revision_id
+            assert first is not None
+        else:
+            first = node.revision_id_for_role("source")
         expected_first = manager._provenance_revisions.resolve_data(first)
-        if replace_external:
+        if start == "external":
             node.slicer_area.replace_source_data(test_data + 10)
             assert node.current_revision_id is not None
         else:

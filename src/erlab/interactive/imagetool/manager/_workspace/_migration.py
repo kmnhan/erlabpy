@@ -123,7 +123,7 @@ def _bind_consumer_revisions(
                 continue
             current = parent.current_revision_id
             if current is None:
-                parent.restore_current_revision_id(item.revision_id)
+                parent.restore_current_revision_id(item.revision_id, history=False)
             elif (
                 store.has_data(current)
                 and store.owner(current) == parent.uid

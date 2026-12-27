@@ -6602,7 +6602,9 @@ from registration through removal. A standalone tool keeps its own state.
    query unrelated windows in a calculation with several inputs.
    When the original snapshot returns, check the other inputs before
    clearing the update. Updating a badge must leave an unopened
-   window's title and file history alone.
+   window's title and file history alone. A read can retain its
+   accepted frame. It must not start recording each subsequent
+   acquisition. Check the retained arrays before and after Open.
 
 #### Implementation
 
@@ -6628,6 +6630,13 @@ workspace importer no longer decides which calculations are stale.
 After replacement or a change to the public dimension order, the source
 and its unfiltered display again share one snapshot. A filter gives the
 display its own snapshot. Reset restores the current source snapshot.
+
+Reading a scan keeps the frame the calculation used. It leaves later
+frames alone. A window that starts editing can use the same frame as
+the first step of its history. For a window outside the graph, the
+workspace marks a checkpoint held only for reading with `snapshot_only`.
+Open, Import, Duplicate and Promote keep that distinction. A graph
+entry already supplies its own history.
 
 A window reads its badge from the graph. A request made while the badge
 already says stale must still enable Save. Duplicate copies the request
@@ -6691,6 +6700,17 @@ clear a change to another input.
 The first update of 64 unopened results also built 64 file labels
 for window titles. The Manager now skips this work when the window
 does not exist. The workspace still records the change.
+
+A second trace found that sharing an unfiltered display checkpoint
+could also start a history on the source. Each subsequent frame was
+copied even when no calculation used it. Tests replace the scan
+several times, check the set of retained revisions, read the original
+array and update from the latest frame. They repeat the sequence
+after Save and Open and after Import. A separate test checks that a
+first edit can still recover the frame a calculation read. Six delta
+save checks covered both roles before and after a scan change and
+after the first explicit edit. Reopening preserved the original array,
+the current scan and the expected update state in each case.
 
 ## Review priorities
 

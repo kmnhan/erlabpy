@@ -2425,13 +2425,18 @@ class _WorkspaceLoader:
                     reserved_uids=reserved_uids,
                 )
             revision_id = entry.get("current_revision_id")
+            snapshot_only = entry.get("snapshot_only", False)
+            if not isinstance(snapshot_only, bool):
+                raise TypeError("Workspace snapshot flag must be a boolean")
+            if snapshot_only and revision_id is None:
+                raise ValueError("Workspace snapshot needs a current revision")
             if revision_id is not None:
                 if not isinstance(revision_id, str):
                     raise TypeError("Workspace current revision ID must be a string")
                 if revision_id not in self._manager._provenance_revisions:
                     raise ValueError("Workspace current provenance revision is missing")
                 self._manager._node_for_target(target).restore_current_revision_id(
-                    revision_id
+                    revision_id, history=not snapshot_only
                 )
             for child_path in child_paths[path]:
                 _load_path_or_warn(child_path, target)

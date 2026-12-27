@@ -4690,6 +4690,50 @@ def test_rolling_back_a_first_read_keeps_the_requested_update(manager_context):
 
 
 @pytest.mark.parametrize("role", ["source", "displayed"])
+@pytest.mark.parametrize("workflow", ["direct", "reopen", "import"])
+def test_reading_a_scan_does_not_record_unused_frames(
+    manager_context, tmp_path, workflow, role
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        index = show_legacy_script_result(
+            manager,
+            scan * 2,
+            (0,),
+            data_role=role,
+            operation_label="Double",
+            operation_code="derived = data_0 * 2",
+        )
+        if workflow != "direct":
+            path = tmp_path / "stream.itws"
+            _reopen_history(manager, index, path)
+            if workflow == "import":
+                assert manager._workspace_controller.loading._load_workspace_file(
+                    path, replace=False, associate=False, mark_dirty=False, select=False
+                )
+        source, result = tuple(manager._tool_graph.root_wrappers.values())[-2:]
+        graph = manager._operations.graph
+        (used,) = graph.declared_inputs(result.uid)
+        assert used.source.role == role
+        assert used.source.entry_id == source.uid
+        assert source.revision_id_for_role("displayed") == used.revision_id
+        assert not graph.is_stale(result.uid)
+        registry = manager._provenance_revisions
+        before = registry.revision_ids
+        area = manager.get_imagetool(source.index).slicer_area
+        for step in (1, 2, 3):
+            area.replace_source_data(scan + step)
+            assert graph.is_stale(result.uid)
+            assert registry.revision_ids == before
+        if workflow == "import":
+            assert not graph.is_stale(manager._node_for_target(index).uid)
+        xr.testing.assert_identical(registry.resolve_data(used.revision_id), scan)
+        assert manager._operations.update(result.uid)
+        xr.testing.assert_identical(result.current_public_data(), (scan + 3) * 2)
+
+
+@pytest.mark.parametrize("role", ["source", "displayed"])
 @pytest.mark.parametrize("replace", [False, True])
 def test_first_unfiltered_capture_keeps_both_roles_on_one_revision(
     manager_context, role, replace

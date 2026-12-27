@@ -361,7 +361,6 @@ class _ActionsController:
         provenance_spec = node.persistence_provenance_spec
         snapshot_token = node.snapshot_token
         source_snapshot_token = node.source_snapshot_token
-        current_revision_id = node.current_revision_id
         workspace_sources = node._workspace_sources
         note = node.note
 
@@ -386,7 +385,7 @@ class _ActionsController:
         if uid in operations.graph:
             operations.promote(wrapper)
         else:
-            wrapper.restore_current_revision_id(current_revision_id)
+            wrapper.copy_revision_bindings(node)
         wrapper._recent_geometry = recent_geometry
         self._manager._tool_graph.replace_child_references(
             wrapper.uid, childtool_indices, childtools

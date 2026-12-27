@@ -6150,7 +6150,7 @@ def test_workspace_replacement_owns_interpolation_history_and_pending_auto(
             assert graph.next_inputs(child_uid) == current_inputs
             restored_source = manager._node_for_target(source.uid)
             assert restored_source.revision_id_for_role(
-                "displayed", graph_owned=True
+                "displayed", owner="graph"
             ) == graph.current_revision(source.uid)
             child = manager._node_for_target(child_uid)
             assert child.source_auto_update
@@ -6158,8 +6158,7 @@ def test_workspace_replacement_owns_interpolation_history_and_pending_auto(
             assert not manager.next_inputs_box.isHidden()
             assert child.current_revision_id == child_source
             assert (
-                child.revision_id_for_role("displayed", graph_owned=True)
-                == child_revision
+                child.revision_id_for_role("displayed", owner="graph") == child_revision
             )
             xr.testing.assert_identical(
                 ToolsNamespace(manager).checkpoint(original), raw

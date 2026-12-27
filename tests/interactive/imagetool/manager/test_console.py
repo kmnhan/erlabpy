@@ -5100,7 +5100,7 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             provenance_for_role=lambda _role: file_spec,
             type_badge_text="tool",
             data_for_role=lambda _role: data0,
-            revision_id_for_role=lambda _role: child_revision,
+            revision_id_for_role=lambda _role, *, owner: child_revision,
         )
         script_input = manager._lineage_controller._script_input_for_node(fake_child)
         assert script_input.name.startswith("data__1_child")

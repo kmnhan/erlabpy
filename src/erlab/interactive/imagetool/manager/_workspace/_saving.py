@@ -946,6 +946,8 @@ class _WorkspaceSaver:
                     raise ValueError("Conflicting ImageTool source revision")
             elif node.current_revision_id is not None:
                 entry["current_revision_id"] = node.current_revision_id
+                if not node.tracks_source_history:
+                    entry["snapshot_only"] = True
             if node.is_imagetool:
                 # Distinguishes embedded data from lazy file-backed/dask payloads.
                 entry["data_backing"] = node.persistence_data_backing()[0]

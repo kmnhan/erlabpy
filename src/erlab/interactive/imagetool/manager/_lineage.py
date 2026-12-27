@@ -411,7 +411,7 @@ class _LineageController:
         detached_input_uid: str | None = None,
         data_role: ScriptInputDataRole = "displayed",
     ) -> ScriptInput:
-        revision_id = node.revision_id_for_role(data_role)
+        revision_id = node.revision_id_for_role(data_role, owner="reader")
         store = self._manager._provenance_revisions
         provenance_spec = None
         if not store.has_native_producer(revision_id):

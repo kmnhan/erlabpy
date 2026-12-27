@@ -233,6 +233,14 @@ def test_released_program_follows_scan_before_first_use(
         assert graph.followed_entries(result.uid) == {source.uid}
         assert not manager._provenance_revisions._data
         assert not graph.is_stale(result.uid)
+        # A program reading one frame must leave later frames alone.
+        area = manager.get_imagetool(0).slicer_area
+        scan = area.displayed_data
+        revisions = manager._provenance_revisions
+        before = revisions.revision_ids
+        area.replace_source_data(scan * 2)
+        assert graph.is_stale(result.uid)
+        assert revisions.revision_ids == before
 
 
 @pytest.mark.parametrize("open_editor", [False, True])

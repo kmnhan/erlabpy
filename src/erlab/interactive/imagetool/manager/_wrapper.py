@@ -2216,18 +2216,29 @@ class _ManagedWindowNode(QtCore.QObject):
     def current_revision_id(self, revision_id: str | None) -> None:
         self.restore_current_revision_id(revision_id)
 
+    @property
+    def tracks_source_history(self) -> bool:
+        """Whether an edit chain needs a checkpoint on each source replacement."""
+        return self._legacy_source_history_id is not None
+
     def copy_revision_bindings(self, original: _ManagedWindowNode) -> None:
         """Keep the captured source and display when duplicating a window."""
-        self.restore_current_revision_id(original.current_revision_id)
+        self.restore_current_revision_id(
+            original.current_revision_id, history=original.tracks_source_history
+        )
         displayed = original._revision_ids_by_role.get("displayed")
         if displayed is not None and displayed[0] == self.snapshot_token:
             self.bind_displayed_revision(displayed[1])
 
-    def restore_current_revision_id(self, revision_id: str | None) -> None:
+    def restore_current_revision_id(
+        self, revision_id: str | None, *, history: bool = True
+    ) -> None:
         """Bind a saved checkpoint without reading its data or running its recipe."""
         installing = self.manager._operations.installing(self.uid)
         self._revision_ids_by_role.clear()
-        self._legacy_source_history_id = None if installing else revision_id
+        self._legacy_source_history_id = (
+            revision_id if history and not installing else None
+        )
         if not installing:
             self._sync_input_readers()
         if revision_id is None:
@@ -2326,17 +2337,25 @@ class _ManagedWindowNode(QtCore.QObject):
         data_role: ScriptInputDataRole,
         *,
         primary_checkpoint_required: bool = True,
-        graph_owned: bool = False,
+        owner: typing.Literal["window", "reader", "graph"] = "window",
         output_alias: str | None = None,
         displayed_data: xr.DataArray | None = None,
         rollback: contextlib.ExitStack | None = None,
     ) -> str:
         """Capture an exact input independently of this window's lifetime."""
+        graph_owned = owner == "graph"
         if not graph_owned and self.is_imagetool:
             self.manager._operations.observe_source(self, capture_delayed=True)
+        # A read can supply the starting point of an edit. Only the window
+        # recording its own source history needs the following frames too.
+        record_source = (
+            owner == "window" and data_role == "source" and self.uid not in self.graph
+        )
         token = self.snapshot_token_for_role(data_role)
         cached = self._revision_ids_by_role.get(data_role)
         if cached is not None and cached[0] == token:
+            if record_source:
+                self._legacy_source_history_id = cached[1]
             return cached[1]
         view = self.recorded_display_filter if data_role == "displayed" else None
         if (
@@ -2391,9 +2410,7 @@ class _ManagedWindowNode(QtCore.QObject):
             if delayed and view is not None and self.current_revision_id is None:
                 # A filter may already be active when the window first enters
                 # a calculation. Resolve its source before taking the display.
-                self.revision_id_for_role(
-                    "source", graph_owned=graph_owned, rollback=rollback
-                )
+                self.revision_id_for_role("source", owner=owner, rollback=rollback)
                 displayed_data = None
             data = (
                 self._finalize_script_input_data(displayed_data)
@@ -2434,7 +2451,8 @@ class _ManagedWindowNode(QtCore.QObject):
                 view is None and token == self.source_snapshot_token
             ):
                 self._revision_ids_by_role["source"] = (token, revision_id)
-                self._legacy_source_history_id = None if graph_owned else revision_id
+            if record_source:
+                self._legacy_source_history_id = revision_id
         return revision_id
 
     def provenance_for_role(

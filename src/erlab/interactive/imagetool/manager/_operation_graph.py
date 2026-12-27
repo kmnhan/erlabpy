@@ -947,7 +947,7 @@ class _ManagedOperations(QtCore.QObject):
         view = node.recorded_display_filter
         source = node.revision_id_for_role(
             "displayed" if view is None else "source",
-            graph_owned=True,
+            owner="graph",
             displayed_data=displayed_data,
             rollback=rollback,
         )
