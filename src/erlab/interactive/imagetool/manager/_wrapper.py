@@ -598,7 +598,7 @@ class _ManagedWindowNode(QtCore.QObject):
             with contextlib.suppress(Exception):
                 signal.disconnect(slot)
         old._set_managed_node(None)
-        old._refresh_manager_actions()
+        old._finish_manager_binding()
         if destroyed_callback is not None:
             with contextlib.suppress(Exception):
                 old.destroyed.disconnect(destroyed_callback)
@@ -722,7 +722,7 @@ class _ManagedWindowNode(QtCore.QObject):
             self._claim_tool_window()
             rollback.callback(tool._set_managed_node, None)
             attach_trust()
-            tool._refresh_manager_actions()
+            tool._finish_manager_binding()
             rollback.pop_all()
         self._notify_info_and_type_badge_change(previous_type_badge)
 

@@ -6629,6 +6629,13 @@ already says stale must still enable Save. Duplicate copies the request
 with the branch. Changing the chunk layout leaves it alone. Window
 attributes supply the old badge only when the workspace has no graph.
 
+A standalone ImageTool connects a tool to its source and closes the
+tool with the window. When the Manager accepts that tool, the ImageTool
+disconnects the source signal and releases the window. The callback and
+native paths finish the same ownership change. If registration fails,
+the tool keeps its standalone inputs and the original window can still
+update it.
+
 #### Regression checks
 
 At `9e9427d35`, the graph and Manager tests reproduced the missed
@@ -6645,6 +6652,13 @@ A graph test checks the first publication with the original and a new
 scan. Reading either checkpoint fails the test. Two Manager tests
 exercise the same transition when a file reload starts a deferred tool
 update. A replacement signal without an array must capture a new scan.
+
+With a callback tool and Auto on, replacing the original scan could
+replace the managed result and remove the graph link. With Auto off,
+it could mark the result stale. A native editor stayed on the original
+window's close list. Tests change and close that window, then check
+the full result after changing the managed scan. They also reject a
+native input and interrupt callback registration after connection.
 
 A separate model tracked the accepted input versions, active filters
 and requests on 100 graphs with joins, both data roles and native

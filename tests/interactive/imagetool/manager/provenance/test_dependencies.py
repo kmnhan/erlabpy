@@ -4710,6 +4710,82 @@ def test_first_unfiltered_capture_keeps_both_roles_on_one_revision(
         assert node.revision_id_for_role("displayed") == first
 
 
+@pytest.mark.parametrize("kind", ["manual", "auto", "native"])
+def test_tool_follows_only_the_manager_after_attachment(qtbot, manager_context, kind):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    original = itool(scan.copy(), manager=False, execute=False)
+    qtbot.addWidget(original)
+    tool = DerivativeTool(scan) if kind == "native" else _ManagedUnaryTool(scan)
+    tool.set_script_inputs(
+        (ScriptInput(name="data", data_role="source"),),
+        primary_input="data",
+        auto_update=kind != "manual",
+    )
+    original.slicer_area.add_tool_window(tool)
+
+    with manager_context() as manager:
+        source = itool(scan.copy(), manager=False, execute=False)
+        manager.add_imagetool(source, show=False)
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        original.slicer_area.replace_source_data(scan + 100)
+        manager._flush_idle_work(force=True)
+        assert tool.source_state == "fresh"
+        xr.testing.assert_identical(tool.tool_data, scan)
+        assert tool not in original.slicer_area._associated_tools_list
+        with pytest.raises(ValueError, match="owner"):
+            original.slicer_area.add_tool_window(tool)
+        original.close()
+
+        source.slicer_area.replace_source_data(scan + 1)
+        manager._flush_idle_work(force=True)
+        if kind == "manual":
+            assert tool.source_state == "stale"
+            assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+        assert tool.source_state == "fresh"
+        xr.testing.assert_identical(tool.tool_data, scan + 1)
+        assert manager._operations.graph.followed_entries(uid) == {
+            manager._node_for_target(0).uid
+        }
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_rejected_attachment_keeps_the_standalone_source(
+    qtbot, manager_context, monkeypatch, native
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    original = itool(scan.copy(), manager=False, execute=False)
+    qtbot.addWidget(original)
+    tool = DerivativeTool(scan) if native else _ManagedUnaryTool(scan)
+    tool.set_script_inputs(
+        (ScriptInput(name="data", data_role="source"),),
+        primary_input="data",
+        auto_update=True,
+    )
+    original.slicer_area.add_tool_window(tool)
+    inputs = tool.script_inputs
+    with manager_context() as manager:
+        source = itool(
+            scan + 1 if native else scan.copy(), manager=False, execute=False
+        )
+        manager.add_imagetool(source, show=False)
+        if not native:
+            # Reject the callback after it has been connected to the Manager.
+            def reject():
+                raise ValueError("rejected input")
+
+            monkeypatch.setattr(
+                manager._workspace_controller,
+                "_prepare_tool_code_trust",
+                lambda *args, **kwargs: reject,
+            )
+        with pytest.raises(ValueError, match="input"):
+            manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        assert tool.script_inputs == inputs
+        assert tool in original.slicer_area._associated_tools_list
+        original.slicer_area.replace_source_data(scan + 2)
+        xr.testing.assert_identical(tool.tool_data, scan + 2)
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_pending_request_before_attachment_survives_reopen(
     manager_context, tmp_path, native

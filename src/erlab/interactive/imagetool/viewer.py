@@ -4827,6 +4827,15 @@ class ImageSlicerArea(QtWidgets.QWidget):
             parent ImageTool is in the manager. Use `False` for dialog windows that
             should not be managed by the manager.
         """
+        manager = (
+            self._manager_instance if transfer_to_manager and self._in_manager else None
+        )
+        if isinstance(widget, erlab.interactive.utils.ToolWindow) and (
+            widget._managed_node is not None
+            or (manager is None and widget._detach_from_imagetool is not None)
+        ):
+            raise ValueError("This tool already has an owner")
+
         if update_title:
             old_title = widget.windowTitle().strip()
             new_title = self.parent_title.strip()
@@ -4834,21 +4843,20 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 new_title += f" - {old_title}"
             widget.setWindowTitle(new_title)
 
-        if transfer_to_manager and self._in_manager:
-            manager = self._manager_instance
-            if manager:  # pragma: no branch
-                if isinstance(
-                    widget,
-                    (
-                        erlab.interactive.utils.ToolWindow,
-                        erlab.interactive.imagetool.ImageTool,
-                    ),
-                ):
-                    manager._add_childtool_from_slicerarea(widget, self)
-                else:
-                    manager.add_widget(widget)
-                return
+        if manager is not None:
+            if isinstance(
+                widget,
+                (
+                    erlab.interactive.utils.ToolWindow,
+                    erlab.interactive.imagetool.ImageTool,
+                ),
+            ):
+                manager._add_childtool_from_slicerarea(widget, self)
+            else:
+                manager.add_widget(widget)
+            return
 
+        on_replaced = None
         if (
             isinstance(widget, erlab.interactive.utils.ToolWindow)
             and widget.script_inputs
@@ -4919,7 +4927,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
             widget._set_input_resolver(
                 _resolve_inputs, provenance_context=_source_provenance_context
             )
-            self.sigSourceDataReplaced.connect(widget.handle_input_sources_replaced)
+            on_replaced = widget.handle_input_sources_replaced
+            self.sigSourceDataReplaced.connect(on_replaced)
 
         uid: str = str(uuid.uuid4())
         with self._assoc_tools_lock:
@@ -4927,15 +4936,25 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
         old_close_event = widget.closeEvent
 
+        def detach() -> None:
+            # A successful Manager attachment also ends this window's ownership.
+            with self._assoc_tools_lock:
+                self._associated_tools.pop(uid, None)
+            widget.closeEvent = old_close_event  # type: ignore[method-assign]
+            if isinstance(widget, erlab.interactive.utils.ToolWindow):
+                widget._detach_from_imagetool = None
+                if on_replaced is not None:
+                    self.sigSourceDataReplaced.disconnect(on_replaced)
+                    widget._set_input_resolver(None)
+
+        if isinstance(widget, erlab.interactive.utils.ToolWindow):
+            widget._detach_from_imagetool = detach
+
         def new_close_event(event: QtGui.QCloseEvent) -> None:
             old_close_event(event)
             if event.isAccepted():
-                if isinstance(widget, erlab.interactive.utils.ToolWindow):
-                    widget._set_input_resolver(None)
-                with self._assoc_tools_lock:
-                    if uid in self._associated_tools:
-                        tool = self._associated_tools.pop(uid)
-                        tool.deleteLater()
+                detach()
+                widget.deleteLater()
 
         widget.closeEvent = new_close_event  # type: ignore[assignment]
         erlab.interactive.utils.activate_window(widget)

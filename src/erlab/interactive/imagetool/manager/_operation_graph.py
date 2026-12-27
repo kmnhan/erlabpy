@@ -2232,7 +2232,7 @@ class _ManagedOperations(QtCore.QObject):
                     # Approval can update the fit and emit child control signals.
                     notify_after_commit(attachments[node])
                     notify_after_commit(tool._use_graph_inputs, restored=False)
-                    notify_after_commit(tool._refresh_manager_actions)
+                    notify_after_commit(tool._finish_manager_binding)
                 if draw is not None and tool is not None:
                     with (
                         node._suspend_descendant_propagation(),

@@ -1638,25 +1638,6 @@ class _ActionsController:
         parent_node = self._manager._node_for_target(parent_target)
         if all(parent_node is not input_node for input_node in input_nodes.values()):
             raise ValueError("parent must select one of the named input targets")
-        if not tool._uses_graph():
-            bound_inputs = tuple(
-                self._manager._lineage_controller._script_input_for_node(
-                    input_nodes[item.name],
-                    name=item.name,
-                    source_spec=item.parsed_source_spec(),
-                    data_role=item.data_role,
-                    detached_input_uid=(
-                        None if item.follow_source else input_nodes[item.name].uid
-                    ),
-                )
-                for item in tool_inputs
-            )
-            tool.set_script_inputs(
-                bound_inputs,
-                primary_input=primary_input,
-                auto_update=tool.source_auto_update,
-                state=tool.source_state,
-            )
         return self._register_childtool(
             tool,
             parent_target,
@@ -1693,13 +1674,36 @@ class _ActionsController:
             raise ValueError("Child ToolWindows must define script inputs")
         parent_node = self._manager._node_for_target(parent)
         node_uid = self._manager._next_node_uid(uid)
-        if not tool._uses_graph():
-            self._manager._operations.check_inputs(node_uid, tool.script_inputs)
         with self._manager._operations.prepare_inputs() as rollback:
             # Reject a conflicting selection before installing shortcuts or
             # giving the editor access to the workspace's approval decisions.
             operands = None
-            if input_nodes is not None and tool._uses_graph():
+            if not tool._uses_graph():
+                if input_nodes is not None:
+                    previous = tool._input_state()
+                    bound_inputs = tuple(
+                        self._manager._lineage_controller._script_input_for_node(
+                            input_nodes[item.name],
+                            name=item.name,
+                            source_spec=item.parsed_source_spec(),
+                            data_role=item.data_role,
+                            detached_input_uid=(
+                                None
+                                if item.follow_source
+                                else input_nodes[item.name].uid
+                            ),
+                        )
+                        for item in previous.script_inputs
+                    )
+                    rollback.callback(tool._restore_input_state, previous)
+                    tool.set_script_inputs(
+                        bound_inputs,
+                        primary_input=previous.primary_input,
+                        auto_update=tool.source_auto_update,
+                        state=tool.source_state,
+                    )
+                self._manager._operations.check_inputs(node_uid, tool.script_inputs)
+            elif input_nodes is not None:
                 operands = self._manager._operations.prepare_tool_inputs(
                     node_uid, tool, input_nodes, rollback
                 )

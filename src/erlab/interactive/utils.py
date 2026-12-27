@@ -3797,6 +3797,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         self._source_state: typing.Literal["fresh", "stale", "unavailable"] = "fresh"
         self._source_auto_update: bool = False
         self._node_ref: weakref.ReferenceType[_ManagedWindowNode] | None = None
+        self._detach_from_imagetool: Callable[[], None] | None = None
         self._pending_output_changes: list[ToolOutputChange] = []
         self._standalone_outputs: dict[str, QtWidgets.QWidget] = {}
         self._plot_state_registry = ToolPlotStateRegistry(
@@ -5144,7 +5145,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             self._completed_calculation = None
             self._script_inputs = ()
             self._primary_input = None
-            self._set_input_resolver(None)
             if self._refit_control is not None:
                 with QtCore.QSignalBlocker(self._refit_control):
                     self._refit_control.setChecked(self._can_recalculate())
@@ -5378,8 +5378,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         """Use the attached workspace for all tool actions, including output edits."""
         self._node_ref = None if node is None else weakref.ref(node)
 
-    def _refresh_manager_actions(self) -> None:
-        """Expose actions after their workspace and approval policy are ready."""
+    def _finish_manager_binding(self) -> None:
+        """Finish the ownership change after the workspace accepts the tool."""
         if not qt_is_valid(self):  # pragma: no cover
             # Deleted Qt wrappers are binding-dependent during manager teardown.
             return
@@ -5393,6 +5393,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 menu_action
             ):  # pragma: no branch
                 menu_action.setVisible(available)
+        if available and self._detach_from_imagetool is not None:
+            self._detach_from_imagetool()
 
     @QtCore.Slot()
     def _reveal_in_manager(self) -> None:
@@ -5748,7 +5750,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def handle_input_sources_replaced(self, _source: object = None) -> None:
         """React to replacement of a standalone input producer."""
-        if self._input_resolver is None or not self._script_inputs:
+        if (
+            self._managed_node is not None
+            or self._input_resolver is None
+            or not self._script_inputs
+        ):
             return
         if self._source_refreshing or self._source_refresh_deferred:
             self._source_refresh_rerun_requested = True
