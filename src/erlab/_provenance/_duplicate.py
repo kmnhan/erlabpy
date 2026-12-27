@@ -33,24 +33,46 @@ if typing.TYPE_CHECKING:
 class EntryBranch:
     """The entries being copied and the records reachable from those entries."""
 
-    def __init__(self, graph: ProvenanceGraph, entry_ids: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        graph: ProvenanceGraph,
+        entry_ids: Mapping[str, str],
+        *,
+        readers: Mapping[object, object] | None = None,
+    ) -> None:
         self.graph = graph
         self.entry_ids = entry_ids
         self.entries = [graph._entries[uid] for uid in entry_ids if uid in graph]
+        self.readers = {
+            copy: inputs
+            for reader, copy in (readers or {}).items()
+            if (inputs := graph._readers.get(reader))
+        }
         pending = [
             root.stored if isinstance(root, _VisibleRevision) else root
             for entry in self.entries
             for root in graph._entry_roots[entry.entry_id]
         ]
+        pending.extend(
+            item.stored for inputs in self.readers.values() for item in inputs.values()
+        )
         order: TopologicalSorter[_StoredRevision] = TopologicalSorter()
         seen: set[_StoredRevision] = set()
         while pending:
             stored = pending.pop()
             if stored not in seen:
                 seen.add(stored)
-                order.add(stored, *stored.parents)
-                pending.extend(stored.parents)
+                parents = self._parents(stored)
+                order.add(stored, *parents)
+                pending.extend(parents)
         self.records = tuple(order.static_order())
+
+    def _parents(self, stored: _StoredRevision) -> tuple[_StoredRevision, ...]:
+        """Include earlier calculations held by a program after their windows close."""
+        retained = self.graph._readers.get(stored)
+        if not retained:
+            return stored.parents
+        return (*stored.parents, *(item.stored for item in retained.values()))
 
     @functools.cached_property
     def rebound_revisions(self) -> set[str]:
@@ -83,15 +105,21 @@ class EntryBranch:
                         for _, b in inputs
                         if isinstance(b, EarlierStep) and b.pending is not None
                     )
-            if any(parent.record.revision_id in changed for parent in stored.parents):
+            if any(
+                parent.record.revision_id in changed for parent in self._parents(stored)
+            ):
                 changed.add(stored.record.revision_id)
         return changed
 
     def attach(self, revision_ids: Mapping[str, str]) -> None:
         """Bind copied windows to recorded values without executing any operation."""
-        if not self.entries:
-            return
         graph = self.graph
+        if (
+            not self.entries
+            and not self.readers
+            and graph._declared.keys().isdisjoint(self.entry_ids)
+        ):
+            return
         graph._write_generation()
         ids = dict(revision_ids)
         for key in self.rebound_revisions - ids.keys():
@@ -104,11 +132,17 @@ class EntryBranch:
             recipe = rebind(pending.recipe)
             return pending if recipe is pending.recipe else PendingRecipe(recipe)
 
+        def follow(value: Follow) -> Follow:
+            if value.entry_id not in self.entry_ids:
+                return value
+            return replace(value, entry_id=self.entry_ids[value.entry_id])
+
+        def applied(key: str | None) -> str | None:
+            return None if key is None else ids.get(key, key)
+
         def binding(value: Binding) -> Binding:
             if isinstance(value, Follow):
-                return replace(
-                    value, entry_id=self.entry_ids.get(value.entry_id, value.entry_id)
-                )
+                return follow(value)
             key = ids.get(value.revision_id, value.revision_id)
             if isinstance(value, Pin):
                 return Pin(key)
@@ -142,7 +176,7 @@ class EntryBranch:
         for stored in self.records:
             record = stored.record
             if record.revision_id not in ids:
-                if all(copies[parent] is parent for parent in stored.parents):
+                if all(copies[parent] is parent for parent in self._parents(stored)):
                     copies[stored] = stored
                     continue
                 # A virtual result can depend on a remapped legacy checkpoint.
@@ -179,16 +213,45 @@ class EntryBranch:
                 links=None
                 if stored.links is None
                 else tuple(
-                    (
-                        name,
-                        binding(source),
-                        ids.get(used, used) if used is not None else None,
-                    )
+                    (name, binding(source), applied(used))
                     for name, source, used in stored.links
                 ),
             )
 
         update = _Publication(graph, revisions)
+
+        def copy_inputs(owner: object, inputs: Mapping[str, _VisibleRevision]) -> None:
+            pending = {}
+            for key, value in inputs.items():
+                copied_key = ids.get(key, key)
+                pending[copied_key] = update._visible(
+                    copied_key, copy_payload(value.payload)
+                )
+            update.readers[owner] = pending
+
+        for reader, inputs in self.readers.items():
+            copy_inputs(reader, inputs)
+        for old_record, new_record in copies.items():
+            if old_record is not new_record and (
+                held := graph._readers.get(old_record)
+            ):
+                copy_inputs(new_record, held)
+        for original_uid, uid in self.entry_ids.items():
+            if not (declared := graph.declared_inputs(original_uid)):
+                continue
+            copied = tuple(
+                replace(
+                    item,
+                    source=follow(item.source),
+                    revision_id=applied(item.revision_id),
+                )
+                for item in declared
+            )
+            if original_uid in graph:
+                # bind() installs these with the captured output below.
+                update.declarations[uid] = copied
+            else:
+                update.declare(uid, copied)
         for original in self.entries:
             uid = self.entry_ids[original.entry_id]
             source, shown = original.source_revision_id, original.revision_id
@@ -220,7 +283,9 @@ class EntryBranch:
                 entry,
                 copy_payload(graph._displayed[source].payload),
                 copy_payload(graph._displayed[shown].payload),
-                {
+                None
+                if uid in update.declarations
+                else {
                     self.entry_ids.get(parent, parent): roles
                     for parent, roles in graph._entry_sources(original).items()
                 },

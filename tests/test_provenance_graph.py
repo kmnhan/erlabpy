@@ -8292,6 +8292,35 @@ def test_declared_bindings_retain_closed_inputs_only_while_needed(graph):
     assert not graph.followers("grid")
 
 
+@pytest.mark.parametrize("observed", [False, True])
+def test_duplicate_keeps_pending_inputs_inside_and_outside_the_branch(observed):
+    from erlab._provenance._duplicate import EntryBranch
+
+    graph = ProvenanceGraph()
+    weights = graph.add_source("weights", xr.DataArray(2))
+    graph.declare_inputs(
+        "reader",
+        (
+            DeclaredInput(Follow("scan", "source"), name="data"),
+            DeclaredInput(Follow("weights"), revision_id=weights, name="weights"),
+        ),
+    )
+    if observed:
+        graph.add_source("scan", xr.DataArray(3))
+        graph.add_source("reader", xr.DataArray(5))
+    EntryBranch(graph, {"scan": "second", "reader": "copy"}).attach({})
+    assert graph.live_sources("copy") == ("second", "weights")
+    assert graph.followers("scan") == ("reader",)
+    assert graph.followers("second", selector="source") == ("copy",)
+    assert graph.followers("weights") == ("reader", "copy")
+    graph.remove_entry("reader")
+    graph.remove_entry("weights")
+    assert graph.has_source("weights")
+    graph.remove_entry("copy")
+    assert not graph.has_source("weights")
+    assert not graph.followers("second")
+
+
 def test_declared_input_rejects_a_cycle_through_a_live_recipe(graph):
     graph.declare_inputs("reader", (DeclaredInput(Follow("scan")),))
     graph.add_source("reader", xr.DataArray(3))

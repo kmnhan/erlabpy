@@ -3644,8 +3644,9 @@ def test_managed_input_auto_refresh_uses_fresh_live_script_source(
 
 @pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("workflow", ["original", "duplicate", "duplicate-after-read"])
 def test_hidden_program_uses_an_earlier_calculation_without_its_window(
-    manager_context, tmp_path, fixed, reopen
+    manager_context, tmp_path, fixed, reopen, workflow
 ):
     from erlab._provenance._model import ReplayStep, recipe
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
@@ -3670,25 +3671,40 @@ def test_hidden_program_uses_an_earlier_calculation_without_its_window(
             script_inputs=(item,),
         )
         result = (scan * 2).assign_attrs(output=True)
-        index = manager.add_imagetool(
-            itool(result, manager=False, execute=False),
-            show=False,
-            provenance_spec=program,
-        )
-        manager.remove_imagetool(1)
+        window = itool(result, manager=False, execute=False)
+        if workflow == "original":
+            index = manager.add_imagetool(window, show=False, provenance_spec=program)
+            manager.remove_imagetool(1)
+            source_index = 0
+            output = manager._node_for_target(index).uid
+        else:
+            child = manager.add_imagetool_child(
+                window, 0, show=False, provenance_spec=program
+            )
+            manager.remove_imagetool(1)
+            if workflow == "duplicate-after-read":
+                manager._operations.observe(manager._child_node(child))
+            index = manager.duplicate_imagetool(0)
+            source_index = index
+            (output,) = manager._node_for_target(index)._childtool_indices
         if reopen:
             _reopen_history(manager, index, tmp_path / "earlier.itws")
-        source, output = (manager._node_for_target(i).uid for i in (0, index))
+        source = manager._node_for_target(source_index).uid
         graph = manager._operations.graph
         assert graph.live_sources(output) == (() if fixed else (source,))
         assert graph.followers(source) == (() if fixed else (output,))
-        tools[0].replace(scan + 10)
+        tools[source_index].replace(scan + 10)
         assert graph.dependency_status(output) == (None if fixed else "changed")
         assert manager._operations.update(output)
         expected = result if fixed else ((scan + 10) * 2).assign_attrs(output=True)
         xr.testing.assert_identical(
-            manager._node_for_target(index).current_public_data(), expected
+            manager._node_for_target(output).current_public_data(), expected
         )
+        if workflow != "original":
+            assert graph.dependency_status(child) == (None if fixed else "current")
+            xr.testing.assert_identical(
+                manager._child_node(child).current_public_data(), result
+            )
 
 
 def test_hidden_programs_follow_the_full_chain_before_first_use(

@@ -1275,7 +1275,7 @@ class _Publication:
         self.entries: dict[str, ImageToolEntry] = {}
         self.roots: dict[str, tuple[_VisibleRevision | _StoredRevision, ...]] = {}
         self.visible: dict[str, _VisibleRevision] = {}
-        self.readers: dict[_StoredRevision, dict[str, _VisibleRevision]] = {}
+        self.readers: dict[object, dict[str, _VisibleRevision]] = {}
         self.edges: dict[str, dict[str, set[str] | None]] = {}
         self.declarations: dict[str, tuple[DeclaredInput, ...]] = {}
         self.fresh: set[str] = set()
@@ -1299,6 +1299,7 @@ class _Publication:
         if (
             describe is None
             or stored.record.producer is not None
+            or stored in self.readers
             or stored in self.graph._readers
         ):
             return

@@ -6371,6 +6371,19 @@ over the same edges. A failed first read restores the declaration. The
 Manager supplies the current version of an uncaptured array and handles
 Qt signals. It has no dependency index to rebuild.
 
+Duplicate copies these bindings with the branch. It redirects inputs
+inside the copy and keeps the same external sources. A graph test
+copies a reader before and after its first checkpoint, then closes
+the original reader and the external source. The copy keeps that
+source until it closes.
+
+The branch includes earlier calculations held by a reader, even
+when the calculation no longer has a window. In one test, a program
+uses a doubled scan by revision. Duplicate the scan and program
+after closing the doubled scan. Changing the copy updates only the
+copied program. The test runs before and after the first read and
+after Save and reopen, with both live and fixed inputs.
+
 In the released workspace, both sequences now give 362, with the same
 values at every point, including after Save and reopen. A second test
 keeps a doubled scan by revision, removes its window, changes the scan

@@ -564,7 +564,12 @@ class _ManagedOperations(QtCore.QObject):
 
     def duplicate_branch(self, entry_ids: Mapping[str, str]) -> None:
         """Keep the exact calculation while rebinding inputs inside the copy."""
-        branch = EntryBranch(self.graph, entry_ids)
+        nodes = self.manager._tool_graph.nodes
+        branch = EntryBranch(
+            self.graph,
+            entry_ids,
+            readers={nodes[old]: nodes[new] for old, new in entry_ids.items()},
+        )
         revision_ids = self.manager._lineage_controller._rebase_node_dependency_refs(
             entry_ids.values(),
             entry_ids,
@@ -572,11 +577,8 @@ class _ManagedOperations(QtCore.QObject):
         )
         branch.attach(revision_ids)
         self._register_revisions(revision_ids.values())
-        for uid in entry_ids.values():
-            node = self.manager._node_for_target(uid)
-            if uid in self.graph:
-                self._bind_graph_entry(node)
-            self.register_inputs(node, restoring=True)
+        for entry in branch.entries:
+            self._bind_graph_entry(nodes[entry_ids[entry.entry_id]])
 
     def _legacy_file_load(self, node: _ManagedWindowNode) -> FileLoad | None:
         """Use a plain file record for Reload without claiming a verified version."""
