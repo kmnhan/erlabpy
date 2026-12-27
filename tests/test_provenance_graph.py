@@ -8292,6 +8292,58 @@ def test_declared_bindings_retain_closed_inputs_only_while_needed(graph):
     assert not graph.followers("grid")
 
 
+def test_declared_input_rejects_a_cycle_through_a_live_recipe(graph):
+    graph.declare_inputs("reader", (DeclaredInput(Follow("scan")),))
+    graph.add_source("reader", xr.DataArray(3))
+    graph.derive("result", Recipe.bind(Scale(2), Follow("reader")))
+    with pytest.raises(ValueError, match="cycle"):
+        graph.declare_inputs("reader", (DeclaredInput(Follow("result")),))
+    assert graph.live_sources("reader") == ("scan",)
+    assert graph.followers("scan") == ("reader",)
+    assert not graph.followers("result")
+    assert graph.data(graph.current_revision("result")).item() == 6
+
+
+def test_checkpoint_rejects_cycle_through_a_live_recipe():
+    from erlab._provenance._graph import CheckpointInputs
+
+    def inputs(key, _revisions):
+        if key == "new":
+            return CheckpointInputs((twice,), (("data", Follow("twice"), twice),))
+        return CheckpointInputs()
+
+    graph = ProvenanceGraph(checkpoint_inputs=inputs)
+    before = graph.add_source("scan", xr.DataArray(1))
+    twice = graph.derive("twice", Recipe.bind(Scale(2), Follow("scan")))
+    with pytest.raises(ValueError, match="cycle"):
+        graph.adopt_checkpoint("scan", "new", xr.DataArray(2))
+    assert graph.current_revision("scan") == before
+    assert graph.current_revision("twice") == twice
+    assert graph.followers("scan") == ("twice",)
+    assert not graph.followers("twice")
+
+
+def test_checkpoints_cannot_create_a_cycle_together(graph):
+    from contextlib import nullcontext
+
+    from erlab._provenance._graph import CapturedCheckpoint
+
+    left = graph.add_source("left", xr.DataArray(1))
+    right = graph.add_source("right", xr.DataArray(2))
+    peers = tuple(
+        CapturedCheckpoint(
+            uid, f"{uid}-new", xr.DataArray(3), inputs=(DeclaredInput(Follow(other)),)
+        )
+        for uid, other in (("left", "right"), ("right", "left"))
+    )
+    with pytest.raises(ValueError, match="cycle"):
+        graph.change_history([], install_peers=nullcontext(Installation(peers)))
+    assert graph.current_revision("left") == left
+    assert graph.current_revision("right") == right
+    assert not graph.followers("left")
+    assert not graph.followers("right")
+
+
 def test_live_recipe_rejects_cycle_through_a_host_checkpoint():
     graph = ProvenanceGraph()
     graph.declare_inputs("legacy", (DeclaredInput(Follow("native")),))

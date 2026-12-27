@@ -72,6 +72,7 @@ from erlab._provenance._operations import (
 )
 from erlab._provenance._records import Binding, DeclaredInput, PendingRecipe, ToolInput
 from erlab._provenance._trust import (
+    provenance_code_trust_entries,
     provenance_operation_requires_code_trust,
     selection_code_trust_entries,
 )
@@ -462,6 +463,39 @@ class _ManagedOperations(QtCore.QObject):
     def _snapshot_token(self, uid: str, role: ScriptInputDataRole) -> str | None:
         node = self.manager._tool_graph.nodes.get(uid)
         return None if node is None else node.snapshot_token_for_role(role)
+
+    def prepare_image_inputs(
+        self, uid: str, tool: ImageTool, supplied: ToolProvenanceSpec | None
+    ) -> bool:
+        """Check a new image and report whether its code came from outside."""
+        spec = tool.provenance_spec if supplied is None else supplied
+        if spec is None:
+            return False
+        self.check_inputs(uid, spec.replay_inputs)
+        if supplied is not None:
+            return False
+        self.manager._workspace_controller.adopt_external_code(
+            provenance_code_trust_entries(
+                spec, location_prefix="imported-imagetool/provenance"
+            )
+        )
+        return True
+
+    def check_inputs(self, uid: str, inputs: Sequence[ScriptInput]) -> None:
+        """Reject a cycle before modifying a window or its approved code."""
+        if (
+            not inputs
+            or self.manager._workspace_state.loading_depth
+            or self.installing(uid)
+        ):
+            return
+        bindings = script_inputs_dependency_refs(
+            inputs, input_provenance_resolver=self.revisions.input_producer
+        )
+        self.graph.check_sources(
+            uid,
+            tuple(item.source.entry_id for item in self.graph.resolve_inputs(bindings)),
+        )
 
     def register_inputs(
         self, node: _ManagedWindowNode, *, restoring: bool = False
@@ -1300,6 +1334,8 @@ class _ManagedOperations(QtCore.QObject):
             }
 
         def commit() -> None:
+            if self.manager._operations is not self:
+                raise ValueError("The workspace changed during the file reload.")
             with ExitStack() as rollback, ExitStack() as publication:
                 for key, old in previous.items():
                     rollback.callback(self.revisions.discard_unpublished, key)

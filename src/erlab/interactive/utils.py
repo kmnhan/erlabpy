@@ -5321,6 +5321,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             or normalized != self._script_inputs
             or primary_input != self._primary_input
         )
+        if changed and (node := self._managed_node) is not None:
+            node.manager._operations.check_inputs(node.uid, normalized)
         self._discard_input_transaction()
         self._source_refresh_rerun_requested = False
         with self._coalesce_provenance_changes():

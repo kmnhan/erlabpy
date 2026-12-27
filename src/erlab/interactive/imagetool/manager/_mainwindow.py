@@ -13,7 +13,6 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.slicer
-from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive import _shortcut_sequences
 from erlab.interactive._code_trust._ui import create_code_trust_banner
 from erlab.interactive._dask import DaskMenu
@@ -3248,13 +3247,8 @@ class ImageToolManager(_ImageToolManagerBase):
             Index of the added ImageTool window.
         """
         self._ensure_accepting_windows()
-        if provenance_spec is None and tool.provenance_spec is not None:
-            self._workspace_controller.adopt_external_code(
-                provenance_code_trust_entries(
-                    tool.provenance_spec,
-                    location_prefix="imported-imagetool/provenance",
-                )
-            )
+        node_uid = self._next_node_uid(uid)
+        self._operations.prepare_image_inputs(node_uid, tool, provenance_spec)
         if provenance_spec is not None:
             tool.set_provenance_spec(provenance_spec)
         if index is None or index in self._tool_graph.root_wrappers:
@@ -3264,7 +3258,7 @@ class ImageToolManager(_ImageToolManagerBase):
         wrapper = _ImageToolWrapper(
             self,
             index,
-            self._next_node_uid(uid),
+            node_uid,
             tool,
             watched_var=watched_var,
             watched_workspace_link_id=watched_workspace_link_id,

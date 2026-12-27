@@ -1415,10 +1415,10 @@ class _Publication:
         return sources
 
     def declare(self, uid: str, inputs: tuple[DeclaredInput, ...]) -> None:
+        sources = self._input_sources(inputs)
+        self.graph.check_sources(uid, sources)
         self.declarations[uid] = inputs
-        self.index_sources(
-            uid, self.graph._entries.get(uid), self._input_sources(inputs)
-        )
+        self.index_sources(uid, self.graph._entries.get(uid), sources)
 
     @staticmethod
     def include_targets(
@@ -1444,6 +1444,30 @@ class _Publication:
         for source in previous.keys() | sources.keys():
             if previous.get(source) != sources.get(source):
                 self.edges.setdefault(source, {})[uid] = sources.get(source)
+
+    def check_inputs(self) -> None:
+        """Check inputs revealed by checkpoints before publishing any of them."""
+        if not self.edges:
+            return
+        if len(self.entries) == 1:
+            uid = next(iter(self.entries))
+            self.graph.check_sources(
+                uid,
+                {source for source, readers in self.edges.items() if readers.get(uid)},
+            )
+            return
+        # Test the final bindings together. An edit can remove an old edge
+        # that would otherwise conflict with a new input in the same batch.
+        proposed: dict[str, set[str]] = {}
+        for source, readers in self.edges.items():
+            for uid, roles in readers.items():
+                if uid not in proposed:
+                    proposed[uid] = set(self.graph._live_sources(uid))
+                if roles:
+                    proposed[uid].add(source)
+                else:
+                    proposed[uid].discard(source)
+        self.graph._check_cycles(proposed)
 
     def invalidate(
         self,
@@ -2737,7 +2761,7 @@ class ProvenanceGraph:
         self, update: _Publication, entry: ImageToolEntry, data: _Payload
     ) -> None:
         sources = self._tool_sources(entry.tracked_inputs)
-        self._check_cycle(entry.entry_id, sources)
+        self.check_sources(entry.entry_id, sources)
         update.bind(entry, data, data, sources)
 
     def _bind_tool_views(self, update: _Publication, entry_id: str) -> None:
@@ -2957,6 +2981,7 @@ class ProvenanceGraph:
             if auto:
                 update.auto.add(entry_id)
         if publication is None:
+            update.check_inputs()
             # Capturing an existing source for the first time does not change it.
             if entry_id in self._entries or entry_id in update.stale:
                 update.invalidate((entry_id,))
@@ -4412,7 +4437,7 @@ class ProvenanceGraph:
             {uid: self._sources(recipe) for uid, recipe in recipes.items()}
         )
 
-    def _check_cycles(self, sources: Mapping[str, dict[str, set[str]]]) -> None:
+    def _check_cycles(self, sources: Mapping[str, Collection[str]]) -> None:
         order: TopologicalSorter[str] = TopologicalSorter(sources)
         pending = [parent for parents in sources.values() for parent in parents]
         visited = set(sources)
@@ -5551,16 +5576,17 @@ class ProvenanceGraph:
         if not isinstance(recipe, Recipe | FileLoad):
             raise TypeError("Expected an operation recipe or a file load")
         sources = self._sources(recipe, staged=staged)
-        self._check_cycle(entry_id, sources)
+        self.check_sources(entry_id, sources)
         return sources
 
-    def _check_cycle(self, entry_id: str, sources: dict[str, set[str]]) -> None:
-        if not sources:
-            return
-        if entry_id in sources or not sources.keys().isdisjoint(
-            self._descendants([entry_id])
+    def check_sources(self, entry_id: str, sources: Collection[str]) -> None:
+        """Reject a circular input before a window or calculation can accept it."""
+        if entry_id in sources or (
+            sources
+            and entry_id in self._followers
+            and not self._descendants([entry_id]).isdisjoint(sources)
         ):
-            raise ValueError("Refresh bindings would create a cycle")
+            raise ValueError("The selected inputs would create a dependency cycle.")
 
     def depends_on(self, entry_id: str, source: str) -> bool:
         """Test a proposed input against the current direct and indirect bindings."""
@@ -6278,6 +6304,8 @@ class ProvenanceGraph:
                             "Each installed checkpoint needs a distinct entry"
                         )
                     self._bind_checkpoint(checkpoint, update)
+            if any(view.checkpoints for view in installed):
+                update.check_inputs()
             if installed:
                 source_changes.update(update.entries.keys() - result.entries.keys())
             update.invalidate(source_changes)

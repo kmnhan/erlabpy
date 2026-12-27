@@ -2700,6 +2700,11 @@ class _ManagedWindowNode(QtCore.QObject):
         advance_snapshot: bool = True,
         replay_source_data: xr.DataArray | None = None,
     ) -> None:
+        provenance_spec = parse_tool_provenance_spec(provenance_spec)
+        if provenance_spec is not None:
+            self.manager._operations.check_inputs(
+                self.uid, provenance_spec.replay_inputs
+            )
         previous = self._provenance_spec
         with (
             contextlib.nullcontext()
@@ -2707,7 +2712,7 @@ class _ManagedWindowNode(QtCore.QObject):
             else self.manager._workspace_controller.local_provenance_change()
         ):
             self._provenance_spec = self._normalize_provenance(
-                parse_tool_provenance_spec(provenance_spec), replay_source_data
+                provenance_spec, replay_source_data
             )
             try:
                 if not self.manager._operations.installing(self.uid):
@@ -3351,10 +3356,10 @@ class _ManagedWindowNode(QtCore.QObject):
             provenance_spec = self._normalize_provenance(
                 provenance_spec, replay_source_data, rollback=rollback
             )
-            self.manager._lineage_controller._validate_detached_replacement(
-                self,
-                provenance_spec,
-            )
+            if provenance_spec is not None:
+                self.manager._operations.check_inputs(
+                    self.uid, provenance_spec.replay_inputs
+                )
 
             def commit() -> None:
                 if on_commit is not None:
@@ -3698,7 +3703,7 @@ class _ManagedWindowNode(QtCore.QObject):
         return self.manager._lineage_controller._input_resolution_plan(
             tool.script_inputs,
             target_node_uid=self.uid,
-            force_live_reload=True,
+            mode="reload",
         ).unavailable_reason
 
     @QtCore.Slot()

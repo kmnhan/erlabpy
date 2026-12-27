@@ -1464,7 +1464,7 @@ def test_manager_recorded_input_edit_uses_captured_data_and_open_input_is_indepe
         parent._set_source_state("stale")
         pinned_input = spec.script_inputs[1].model_copy(update={"follow_source": False})
         plan = manager._lineage_controller._input_resolution_plan(
-            (pinned_input,), target_node_uid=node.uid, force_live_reload=True
+            (pinned_input,), target_node_uid=node.uid, mode="reload"
         )
         assert plan.unavailable_reason is None
         assert plan.actions == ()

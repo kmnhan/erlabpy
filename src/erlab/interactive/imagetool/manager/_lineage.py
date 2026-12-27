@@ -665,9 +665,8 @@ class _LineageController:
         *,
         target_node_uid: str | None = None,
         allow_recorded: bool = True,
-        force_live_reload: bool = False,
+        mode: typing.Literal["replay", "recorded", "refresh", "reload"] = "replay",
         reload_node: _ImageToolWrapper | _ManagedWindowNode | None = None,
-        prefer_recorded_revisions: bool = False,
     ) -> _InputResolutionPlan:
         root_inputs = tuple(script_inputs)
         retained: dict[Follow | EarlierStep, Pin | EarlierStep] = {}
@@ -688,7 +687,7 @@ class _LineageController:
             def resolve(item: ScriptInput):
                 if (
                     (item.follow_source and item.node_uid in live_uids)
-                    or self._can_use_checkpoint(item, prefer_recorded_revisions)
+                    or self._can_use_checkpoint(item, mode == "recorded")
                     or (
                         item.follow_source
                         and self._live_script_input_node(
@@ -840,12 +839,12 @@ class _LineageController:
         ) -> str | None:
             if (
                 allow_recorded
-                and not prefer_recorded_revisions
+                and mode in ("refresh", "reload")
                 and target_node_uid is not None
                 and (binding := script_input_binding(script_input)) is not None
                 and (
                     choice := self._manager._operations.graph.retained_input(
-                        binding, reload=force_live_reload
+                        binding, reload=mode == "reload"
                     )
                 )
                 is not None
@@ -860,7 +859,7 @@ class _LineageController:
                     script_input.revision_id
                 )
                 and (
-                    prefer_recorded_revisions
+                    mode == "recorded"
                     or not script_input.follow_source
                     or (
                         not self._manager._provenance_revisions.has_input_producer(
@@ -951,11 +950,11 @@ class _LineageController:
             plan_inputs(
                 root_inputs,
                 target_node_uid,
-                force_live_reload,
+                mode == "reload",
                 frozenset(),
             )
             if reload_node is None
-            else plan_node(reload_node, force_live_reload, frozenset())
+            else plan_node(reload_node, mode == "reload", frozenset())
         )
         return _InputResolutionPlan(
             target_node_uid,
@@ -965,26 +964,6 @@ class _LineageController:
             unavailable_reason,
             retained,
         )
-
-    def _validate_detached_replacement(
-        self,
-        node: _ManagedWindowNode,
-        provenance_spec: ToolProvenanceSpec | None,
-    ) -> None:
-        if provenance_spec is None or provenance_spec.kind != "script":
-            return
-        graph = self._manager._operations.graph
-        inputs = script_input_dependency_refs(
-            provenance_spec,
-            input_provenance_resolver=self._manager._provenance_revisions.input_producer,
-        )
-        if node.uid in graph.source_chain(
-            item.source.entry_id for item in graph.resolve_inputs(inputs)
-        ):
-            raise ValueError(
-                "Cannot replace this ImageTool because its named inputs would create "
-                "a dependency cycle."
-            )
 
     def _execute_input_resolution_plan(
         self,
@@ -1066,6 +1045,7 @@ class _LineageController:
         checked = self._input_resolution_plan(
             plan.script_inputs,
             target_node_uid=target_uid,
+            mode="refresh",
             allow_recorded=allow_recorded,
         )
         if checked.unavailable_reason is not None or checked.actions:
@@ -1106,7 +1086,7 @@ class _LineageController:
         def commit() -> None:
             if publish is not None:
                 publish()
-            store.merge(revisions)
+            self._manager._provenance_revisions.merge(revisions)
 
         return values, refreshed, commit
 
@@ -1156,7 +1136,7 @@ class _LineageController:
                 inputs,
                 target_node_uid=target_uid,
                 allow_recorded=allow_recorded,
-                force_live_reload=force_live_reload,
+                mode="reload" if force_live_reload else "refresh",
             )
             plan = self._execute_input_resolution_plan(
                 plan,
@@ -1217,7 +1197,7 @@ class _LineageController:
         return self._input_resolution_plan(
             (script_input,),
             target_node_uid=target_node_uid,
-            prefer_recorded_revisions=prefer_recorded_revisions,
+            mode="recorded" if prefer_recorded_revisions else "replay",
         ).unavailable_reason
 
     def _rebuild_script_provenance(

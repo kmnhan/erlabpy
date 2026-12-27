@@ -28,7 +28,6 @@ from erlab._provenance._model import (
     compose_full_provenance,
     full_data,
 )
-from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
 from erlab.interactive.imagetool import _kspace_ui
 from erlab.interactive.imagetool._colorlevels import image_display_dtype
@@ -1702,6 +1701,8 @@ class _ActionsController:
             raise ValueError("Child ToolWindows must define script inputs")
         parent_node = self._manager._node_for_target(parent)
         node_uid = self._manager._next_node_uid(uid)
+        if not tool._uses_graph():
+            self._manager._operations.check_inputs(node_uid, tool.script_inputs)
         with self._manager._operations.prepare_inputs() as rollback:
             # Reject a conflicting selection before installing shortcuts or
             # giving the editor access to the workspace's approval decisions.
@@ -1759,21 +1760,13 @@ class _ActionsController:
         note: str | bytes | None = None,
         _defer_view: bool = False,
     ) -> str:
-        imported = (
-            provenance_spec is None
-            and source_spec is None
-            and source_binding is None
-            and output_id is None
-            and tool.provenance_spec is not None
-        )
-        if imported:
-            self._manager._workspace_controller.adopt_external_code(
-                provenance_code_trust_entries(
-                    tool.provenance_spec,
-                    location_prefix="imported-imagetool/provenance",
-                )
-            )
         parent_node = self._manager._node_for_target(parent)
+        node_uid = self._manager._next_node_uid(uid)
+        imported = False
+        if source_spec is None and source_binding is None and output_id is None:
+            imported = self._manager._operations.prepare_image_inputs(
+                node_uid, tool, provenance_spec
+            )
         with self._manager._workspace_controller.local_provenance_change(
             source_owners=lambda: {} if imported else {node.uid: (parent_node.uid,)}
         ):
@@ -1792,7 +1785,7 @@ class _ActionsController:
                 tool.set_provenance_spec(provenance_spec)
             node = _ManagedWindowNode(
                 self._manager,
-                self._manager._next_node_uid(uid),
+                node_uid,
                 parent_node.uid,
                 tool,
                 provenance_spec=provenance_spec,

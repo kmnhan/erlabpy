@@ -1,6 +1,7 @@
 import ast
 import contextlib
 import enum
+import functools
 import json
 import pathlib
 import types
@@ -493,7 +494,7 @@ def test_open_script_input_plan_rejects_invalid_replay() -> None:
     )
 
 
-def test_detached_replacement_accepts_multiple_captured_inputs() -> None:
+def test_input_plan_accepts_multiple_captured_inputs() -> None:
     store = _ProvenanceRevisionStore()
     graph = types.SimpleNamespace(nodes={})
     native = ProvenanceGraph()
@@ -509,13 +510,6 @@ def test_detached_replacement_accepts_multiple_captured_inputs() -> None:
         )
         for name, value in (("data", 1), ("other", 2))
     )
-    spec = script(
-        ScriptCodeOperation(label="Combine inputs", code="result = data + other"),
-        start_label="Combine inputs",
-        active_name="result",
-        script_inputs=inputs,
-    )
-    controller._validate_detached_replacement(types.SimpleNamespace(uid="owner"), spec)
     plan = controller._input_resolution_plan(inputs, target_node_uid="owner")
     assert plan.unavailable_reason is None
     assert not plan.actions
@@ -2692,181 +2686,98 @@ def test_failed_live_input_reload_does_not_detach_to_recorded_fallback(
         xr.testing.assert_identical(downstream.tool_data, original)
 
 
-def test_managed_input_reload_cycle_fails_without_recursion(
-    qtbot,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    data = xr.DataArray([1.0, 2.0], dims="x")
-
-    with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-        root = itool(data, manager=False, execute=False)
-        assert isinstance(root, erlab.interactive.imagetool.ImageTool)
-        manager.add_imagetool(root, show=False)
-
-        first = _ManagedUnaryTool(data)
-        first_uid = manager.add_childtool(
-            first,
-            script_inputs={"data": 0},
-            show=False,
-        )
-        second = _ManagedUnaryTool(data)
-        second_uid = manager.add_childtool(
-            second,
-            script_inputs={"data": 0},
-            show=False,
-        )
-
-        first.set_script_inputs(
-            (
-                first.script_inputs[0].model_copy(
-                    update={
-                        "node_uid": second_uid,
-                        "node_snapshot_token": "stale",
-                        "provenance_spec": None,
-                    }
-                ),
-            ),
-            primary_input="data",
-            state="stale",
-        )
-        second.set_script_inputs(
-            (
-                second.script_inputs[0].model_copy(
-                    update={
-                        "node_uid": first_uid,
-                        "node_snapshot_token": "stale",
-                        "provenance_spec": None,
-                    }
-                ),
-            ),
-            primary_input="data",
-            state="stale",
-        )
-
-        assert not manager._child_node(first_uid).reload_source_data()
-        assert first.source_state == "stale"
-        assert second.source_state == "stale"
-
-
-def test_managed_input_self_cycle_does_not_use_recorded_fallback(
-    qtbot,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+@pytest.mark.parametrize("indirect", [False, True], ids=["self", "through-tool"])
+def test_managed_input_cycle_cannot_replace_a_working_binding(
+    manager_context, tmp_path, indirect
+):
     data = xr.DataArray([1.0, 2.0], dims="x")
     fallback = script(
         start_label="Create fallback data",
         seed_code="data = xr.DataArray([-1.0, -2.0], dims='x')",
         active_name="data",
     )
-
     with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-        root = itool(data, manager=False, execute=False)
-        assert isinstance(root, erlab.interactive.imagetool.ImageTool)
-        manager.add_imagetool(root, show=False)
-
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
         tool = _ManagedUnaryTool(data)
-        uid = manager.add_childtool(
-            tool,
-            script_inputs={"data": 0},
-            show=False,
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        source = manager._node_for_target(0).uid
+        other = manager.add_childtool(
+            _ManagedUnaryTool(data), script_inputs={"data": uid}, show=False
         )
-        tool.set_script_inputs(
-            (
-                tool.script_inputs[0].model_copy(
-                    update={
-                        "node_uid": uid,
-                        "node_snapshot_token": "stale",
-                        "provenance_spec": fallback.model_dump(mode="json"),
-                    }
-                ),
-            ),
-            primary_input="data",
-            state="stale",
+        original = tool.script_inputs
+        circular = original[0].model_copy(
+            update={
+                "node_uid": other if indirect else uid,
+                "provenance_spec": fallback.model_dump(mode="json"),
+            }
         )
-        node = manager._child_node(uid)
-
-        assert "cycle" in (node.reload_unavailable_reason() or "").lower()
-        assert not node.reload_source_data()
+        with pytest.raises(ValueError, match="cycle"):
+            tool.set_script_inputs((circular,), primary_input="data", state="stale")
+        assert tool.script_inputs == original
+        assert tool.source_state == "fresh"
         assert tool.update_calls == 0
-        assert tool.script_inputs[0].node_uid == uid
         xr.testing.assert_identical(tool.tool_data, data)
+        for restored in (False, True):
+            if restored:
+                _reopen_history(manager, 0, tmp_path / "acyclic.itws")
+            graph = manager._operations.graph
+            assert graph.live_sources(uid) == (source,)
+            assert graph.followers(source) == (uid,)
+            assert graph.followers(uid) == (other,)
+            assert not graph.followers(other)
 
 
-def test_script_imagetool_self_cycle_is_not_reported_as_reloadable(
-    qtbot,
-    tmp_path: pathlib.Path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    data = xr.DataArray([1.0, 2.0], dims="x")
-    fallback = script(
-        start_label="Create fallback data",
-        seed_code="data = xr.DataArray([-1.0, -2.0], dims='x')",
-        active_name="data",
-    )
-
+def test_imagetool_rejects_a_circular_input_before_replacing_its_file(
+    manager_context, qtbot, tmp_path
+):
+    path = tmp_path / "source.h5"
     with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-        tool = itool(data, manager=False, execute=False)
-        assert isinstance(tool, erlab.interactive.imagetool.ImageTool)
-        target = manager.add_imagetool(tool, show=False)
-        node = manager._node_for_target(target)
-        node.set_displayed_provenance(
-            script(
-                start_label="Copy input",
-                seed_code="derived = data",
-                active_name="derived",
-                script_inputs=(
-                    ScriptInput(
-                        name="data",
-                        node_uid=node.uid,
-                        provenance_spec=fallback.model_dump(mode="json"),
-                    ),
-                ),
-            )
+        data = _open_scan(manager, qtbot, path)
+        node = manager._node_for_target(0)
+        spec = script(
+            start_label="Copy input",
+            seed_code="derived = data",
+            active_name="derived",
+            script_inputs=(ScriptInput(name="data", node_uid=node.uid),),
         )
-
-        reason = manager._lineage_controller._node_reload_unavailable_reason(node)
-        assert reason is not None
-        assert "cycle" in reason.lower()
-        assert node.slicer_area._reload_unavailable_reason() is not None
-        assert not node.slicer_area.reloadable
-        assert not node.reload_source_data()
+        initial = node.provenance_spec
+        with pytest.raises(ValueError, match="cycle"):
+            node.set_displayed_provenance(spec)
+        assert node.provenance_spec == initial
+        assert not manager._operations.graph.followers(node.uid)
         xr.testing.assert_identical(node.current_public_data(), data)
-
-        updated = data + 10.0
-        source_path = tmp_path / "source.h5"
-        updated.to_netcdf(source_path, engine="h5netcdf")
-        node.slicer_area._file_path = source_path
-        node.slicer_area._load_func = (
-            xr.load_dataarray,
-            {"engine": "h5netcdf"},
-            FileDataSelection(kind="dataarray"),
-        )
-        node.set_displayed_provenance(
-            script(
-                start_label="Copy input",
-                seed_code="derived = data",
-                active_name="derived",
-                script_inputs=(ScriptInput(name="data", node_uid=node.uid),),
-            )
-        )
-
-        assert manager._lineage_controller._node_reload_unavailable_reason(node) is None
-        assert node.slicer_area._reload_unavailable_reason() is None
-        assert node.slicer_area.reloadable
+        (data + 10).to_netcdf(path, engine="h5netcdf")
         assert node.reload_source_data()
-        xr.testing.assert_identical(node.current_public_data(), updated)
+        xr.testing.assert_identical(node.current_public_data(), data + 10)
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["root", "child"])
+def test_new_imagetool_rejects_a_self_reference_before_registration(
+    manager_context, qtbot, child
+):
+    data = xr.DataArray([1.0, 2.0], dims="x")
+    with manager_context() as manager:
+        if child:
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+            add = functools.partial(manager.add_imagetool_child, parent=0)
+        else:
+            add = manager.add_imagetool
+        original = tuple(manager._tool_graph.nodes)
+        spec = script(
+            start_label="Copy input",
+            seed_code="derived = data",
+            active_name="derived",
+            script_inputs=(ScriptInput(name="data", node_uid="copy"),),
+        )
+        tool = itool(data, manager=False, execute=False)
+        qtbot.addWidget(tool)
+        previous = tool.provenance_spec
+        with pytest.raises(ValueError, match="cycle"):
+            add(tool, uid="copy", provenance_spec=spec, show=False)
+        assert tool.provenance_spec == previous
+        assert tuple(manager._tool_graph.nodes) == original
+        assert not manager._operations.graph.followers("copy")
+        assert not manager._operations.graph.has_source("copy")
 
 
 def test_managed_input_state_keeps_unavailable_over_stale(
@@ -10178,9 +10089,7 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
         assert graph.current_revision(other.uid) == previous
         item = lineage._script_input_for_node(node, name="cut")
         assert (
-            lineage._input_resolution_plan(
-                (item,), force_live_reload=True
-            ).unavailable_reason
+            lineage._input_resolution_plan((item,), mode="reload").unavailable_reason
             == problem
         )
         assert lineage._input_resolution_plan((item,)).actions == (("refresh", uid),)

@@ -631,7 +631,7 @@ class _ProvenanceEditController:
         return self._manager._lineage_controller._input_resolution_plan(
             spec.replay_inputs,
             target_node_uid=node.uid,
-            prefer_recorded_revisions=True,
+            mode="recorded",
         ).unavailable_reason
 
     def can_reorder_steps(self) -> tuple[bool, str]:

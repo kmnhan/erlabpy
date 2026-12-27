@@ -6409,6 +6409,16 @@ after Save and reopen for a scan, an arithmetic operation and a
 saved Python program. A weighted fit also checks that Copy Full
 Code uses the primary input of the accepted calculation.
 
+#### Rejected inputs
+
+At `5ce5db4b4`, connect a tool to one of its own results. Save can
+write that cycle, but Open cannot restore it. The graph now checks
+the proposed inputs before the window changes its history or code
+approval. It also checks inputs first supplied by a checkpoint.
+When several windows change together, the check uses their combined
+bindings. Tests reject direct and indirect cycles and reopen the
+workspace with the original inputs.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
