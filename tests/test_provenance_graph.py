@@ -8259,6 +8259,31 @@ def test_pending_readers_follow_only_their_declared_data_role(graph, observed):
     assert not graph.is_stale("source")
 
 
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_first_checkpoint_compares_the_versions_accepted_before_reload(reloaded):
+    from erlab._provenance._graph import CheckpointReader
+
+    def reject_read(key):
+        pytest.fail(f"Checking the input version read {key}")
+
+    snapshots = {"scan": "original", "tool": "sum"}
+    graph = ProvenanceGraph(snapshot_token=lambda uid, role: snapshots[uid])
+    graph.declare_inputs(
+        "tool", (DeclaredInput(Follow("scan", "source"), "first", snapshots["scan"]),)
+    )
+    graph.declare_inputs(
+        "result", (DeclaredInput(Follow("tool"), snapshot_token=snapshots["tool"]),)
+    )
+    # A file reload can supply the first array that the graph sees.
+    key = "second" if reloaded else "first"
+    if reloaded:
+        snapshots["scan"] = "replacement"
+    graph.adopt_checkpoint("scan", key, CheckpointReader(key, reject_read))
+    for uid in ("tool", "result"):
+        assert graph.is_stale(uid) == reloaded
+        assert graph.dependency_status(uid) == ("changed" if reloaded else "current")
+
+
 @pytest.mark.parametrize("read_at", ["never", "before", "during", "after"])
 def test_unopened_program_between_a_scan_and_a_native_result(read_at):
     """The state visible to an observer must include the entire branch."""

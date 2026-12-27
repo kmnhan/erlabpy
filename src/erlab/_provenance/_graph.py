@@ -1654,6 +1654,12 @@ class _Publication:
     def commit(self, *observers: Callable[[], None] | None) -> None:
         """Publish prepared references before running any host callbacks."""
         graph = self.graph
+        # Before the first array is supplied, readers can already follow a
+        # saved version. A reload can supply a different version on first use.
+        if graph._followers:
+            for uid in self.entries:
+                if uid not in graph._entries and uid in graph._followers:
+                    self.recheck.update(graph.followers(uid))
         # New source revisions already visited their followers in invalidate().
         # A reverted recipe or checkpoint can become current without new data.
         for uid in self.fresh:
@@ -1974,7 +1980,7 @@ class ProvenanceGraph:
 
     def source_changed(self, entry_id: str) -> None:
         """Compare the roles of a host snapshot before it needs an array."""
-        if not self.has_followers(entry_id):
+        if entry_id in self._entries or not self.has_followers(entry_id):
             return
         self._write_generation()
         update = _Publication(self)
@@ -3099,7 +3105,7 @@ class ProvenanceGraph:
                 update.auto.add(entry_id)
         if publication is None:
             update.check_inputs()
-            # Capturing an existing source for the first time does not change it.
+            # The first binding compares accepted versions during commit.
             if entry_id in self._entries or entry_id in update.stale:
                 update.invalidate((entry_id,))
             if rollback is not None:

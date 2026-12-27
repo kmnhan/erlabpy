@@ -2555,12 +2555,6 @@ class _ManagedWindowNode(QtCore.QObject):
         self.manager._operations.changed(self, displayed_data=displayed_data)
         self._schedule_snapshot_token_refresh(defer_refresh=defer_refresh)
 
-    def _advance_source_snapshot_token(self, *, defer_refresh: bool = False) -> None:
-        if self._suspend_snapshot_token_updates:
-            return
-        self._source_snapshot_token = uuid.uuid4().hex
-        self._schedule_snapshot_token_refresh(defer_refresh=defer_refresh)
-
     def _schedule_snapshot_token_refresh(self, *, defer_refresh: bool) -> None:
         if defer_refresh:
             self.manager._queue_idle_work(
@@ -3750,17 +3744,16 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @QtCore.Slot()
     def _handle_imagetool_source_data_changed(self) -> None:
-        if self._output_id is not None and not self._suspend_snapshot_token_updates:
+        if self._suspend_snapshot_token_updates:
+            return
+        if self._output_id is not None:
             # An external replacement is independent of the old callback.
             # A managed Refresh installs its data with these updates suspended.
             with self._suspend_snapshot_updates():
                 self.set_detached_provenance(None, replay_source_data=None)
-        self._advance_source_snapshot_token(defer_refresh=True)
-        if (
-            not self._suspend_snapshot_token_updates
-            and self._legacy_source_history_id is not None
-            and self.uid not in self.graph
-        ):
+        # Reload can capture the new scan before the display signal arrives.
+        self._stage_snapshot_token()
+        if self._legacy_source_history_id is not None and self.uid not in self.graph:
             # A managed entry publishes the next input on the displayed-data
             # signal, even if another window retains the previous input.
             self.revision_id_for_role(
@@ -3922,16 +3915,17 @@ class _ManagedWindowNode(QtCore.QObject):
                 return
             self.clear_pending_workspace_payload()
         self.manager._mark_node_data_dirty(self.uid)
-        # ImageSlicerArea has already restored the public layout for this signal.
-        self._advance_displayed_snapshot_token(
-            defer_refresh=True,
-            displayed_data=(
-                parent_data
-                if isinstance(parent_data, xr.DataArray)
-                and self.pending_workspace_payload is None
-                else None
-            ),
-        )
+        if (
+            isinstance(parent_data, xr.DataArray)
+            and self.pending_workspace_payload is None
+        ):
+            # ImageSlicerArea has restored the public layout for this signal.
+            self._advance_displayed_snapshot_token(
+                defer_refresh=True, displayed_data=parent_data
+            )
+        else:
+            # Without an array, capture both roles from the window again.
+            self._advance_snapshot_token(defer_refresh=True)
         if self._suspend_descendant_signal_propagation:
             return
         if (

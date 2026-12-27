@@ -6602,8 +6602,11 @@ from registration through removal. A standalone tool keeps its own state.
 #### Implementation
 
 The graph now follows the same input index before and after a window
-supplies its first array. It compares the accepted versions on the
-affected branch when a scan returns to an earlier revision. A request
+supplies its first array. Reload can supply a new scan before the graph
+ever saw the old array. At first publication the graph compares each
+existing reader's accepted input with the incoming version. Reading the
+same version leaves the reader alone. When a scan returns to an earlier
+revision, the graph checks only the affected branch. A request
 from the tool survives that comparison. The graph publishes all changes
 before notifying observers. Auto retries a waiting calculation when
 the last blocking input becomes current, even if Reset produced no new
@@ -6638,11 +6641,19 @@ opening and updating. They reject checkpoint reads and approval prompts
 during the status check. Selection and figure tests also exercise Reset
 after transposing the image or replacing a filtered scan.
 
-A separate check built 50 graphs with joins, both data roles and
-native results. A model based on the active filters and requests
-matched 200,000 status comparisons and 10,563 notifications. It
-included 6,618 filter changes, 2,392 request changes, 705 first
-reads and 778 rolled back reads.
+A graph test checks the first publication with the original and a new
+scan. Reading either checkpoint fails the test. Two Manager tests
+exercise the same transition when a file reload starts a deferred tool
+update. A replacement signal without an array must capture a new scan.
+
+A separate model tracked the accepted input versions, active filters
+and requests on 100 graphs with joins, both data roles and native
+results. It matched 400,000 status comparisons and 15,554 notifications.
+The sequences included 10,737 filter changes, 3,904 request changes,
+1,013 scan replacements, 1,972 changes of bindings, 1,145 first reads
+and 1,273 rolled back reads. Six additional checks used the released
+interpolation workspace. After Duplicate, full import or partial import,
+Reset on the copy left the original branch unchanged.
 
 ## Review priorities
 
