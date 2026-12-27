@@ -6461,6 +6461,87 @@ the tool output, Reset restores the original status without running
 the callback. An independent request for a new calculation remains
 pending, including after Open.
 
+#### Measurements
+
+On an M1 Pro with Python 3.14.3 and offscreen PyQt6, compare
+`67dec70ff` with `e04b22bf7`. The first number in each pair is
+the previous build. The second is section 75. Run both orders
+in fresh processes and reverse the workspace sizes on the second pass.
+
+The [graph benchmark](../../scripts/benchmarks/provenance/graph.py)
+checks the readers of one scan, follows the result back to the scan
+and checks its status. At 10,000 windows, these three queries together
+took 2.19 / 1.49 µs. Registration took 31.26 / 32.08 ms. Peak allocated
+memory was 3.85 / 3.58 MB and retained memory was 3.56 / 3.58 MB.
+At 1,000 and 10,000 entries, Refresh visited five inputs and ran four
+calculations. An unrelated read would fail the test. Median Refresh
+times over four runs per build were 0.502 / 0.517 ms and 0.498 / 0.507 ms.
+
+**Signed workspaces.** A 4 × 6 scan feeds a DerivativeTool. Another
+64 hidden windows each average 1, 6 or 24 small arrays. The first
+group uses separate recorded file inputs. The second uses live links
+to 1, 6 or 24 windows from a shared set of 24. Time Save from the
+Manager call to the completion callback. Show or hide one window,
+process Qt events and save immediately. Times are medians in milliseconds.
+
+| Inputs | Size (MB) | First save | Open | Visibility save | 95th percentile of visibility saves | DerivativeTool Refresh |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 recorded | 0.85 | 1,087 / 1,088 | 872 / 873 | 2.93 / 2.96 | 3.53 / 3.54 | 2.79 / 2.82 |
+| 384 recorded | 2.53 | 1,516 / 1,502 | 1,546 / 1,558 | 2.97 / 2.95 | 3.42 / 3.39 | 2.76 / 2.79 |
+| 1,536 recorded | 8.21 | 2,905 / 2,965 | 4,130 / 3,980 | 3.01 / 2.97 | 3.62 / 3.51 | 2.87 / 2.78 |
+| 64 live | 0.64 | 1,350 / 1,362 | 929 / 913 | 2.91 / 2.89 | 3.31 / 3.34 | 2.79 / 2.71 |
+| 384 live | 0.88 | 1,364 / 1,366 | 963 / 948 | 3.03 / 2.96 | 3.73 / 3.39 | 2.83 / 2.73 |
+| 1,536 live | 1.58 | 1,521 / 1,468 | 1,063 / 1,043 | 2.93 / 2.93 | 3.39 / 3.31 | 2.77 / 2.73 |
+
+Each row includes two first saves per build. After warmup, each
+build also ran ten opens, 128 visibility saves and 128 refreshes.
+The two first saves give only a rough comparison. With 1,536 recorded
+inputs, replacing the scan and processing the queued updates took
+7.43 / 7.27 ms. A watched variable took 9.00 / 9.01 ms. With 1,536
+live inputs, changing one shared scan and marking all 64 results
+changed took 1.56 / 1.59 ms over 64 updates per build. This excludes
+recalculating the means.
+The refreshed tool data matched the new scan after each run.
+
+**Large workspace.** Both builds rejected the metadata of an older
+development workspace. For this test only, I adapted the metadata of
+both generations on a private copy. Each run used a fresh copy of
+this 1.03 GB file with all saved code unapproved. I tested all 12
+ImageTools in both orders. After each visibility change, I allowed
+300 ms for the plots to settle before timing Save. The 12 arrays,
+327 revision IDs, graph and 17 code entries matched after reopen.
+
+Open took 985 / 983 ms over two runs per build. Seven windows needed
+a full metadata save on the first change in both builds. The first
+save per window took 72.48 / 72.93 ms across 24 changes. All later
+changes used the display path. After the first two changes per window,
+144 saves per build took 14.21 / 13.91 ms at the median and 17.95 /
+17.88 ms at the 95th percentile.
+
+A separate trace on section 75 alternated immediate saves with saves
+after the 300 ms pause. Each case included 12 shows and 12 hides. On
+the same window in the large file, the medians were 4.95 and 13.99 ms.
+The 8.21 MB workspace gave 4.79 and 12.75 ms with the same timing.
+The difference included both preparation and the write. In the large
+file, the median time in `fsync` increased from 0.36 to 1.33 ms.
+All 96 saves used the display path. The pause itself was outside
+the timer. Compare the builds at the same interval between saves.
+
+#### Verification
+
+The graph, Manager, provenance and utility selection passed 7,493
+tests on PySide6 with six platform skips. An earlier PyQt6 run passed
+7,491 tests with six skips and one timeout while waiting for a scan.
+The affected group passed on both bindings. On `e04b22bf7`, 681 graph,
+dependency and workspace cases passed on PyQt6. Ruff, mypy and the
+test partition check passed.
+
+A separate randomized check compared the graph with sets of live
+sources and readers, including each data role and indirect dependencies.
+It covered 3,794 input edits, 152 first reads, 747 copied windows,
+316 removals and 370 changes to update requests. The graph rejected
+all 898 attempted cycles.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
