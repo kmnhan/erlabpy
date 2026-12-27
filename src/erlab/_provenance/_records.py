@@ -14,15 +14,17 @@ from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import can_store_fit_code, code_location, code_owner_id
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
     from erlab._provenance._checkpoint import FileVersion
     from erlab._provenance._model import (
         FileReplayCall,
+        ScriptInput,
         ScriptInputDataRole,
         ToolProvenanceOperation,
+        ToolProvenanceSpec,
     )
 
     RoutineSource: typing.TypeAlias = Callable[
@@ -88,7 +90,6 @@ class DeclaredInput:
     revision_id: str | None = None
     snapshot_token: str | None = None
     name: str | None = None
-    label: str = ""
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,86 @@ class EarlierStep:
 
 
 Binding: typing.TypeAlias = Follow | Pin | EarlierStep
+
+
+def script_input_binding(item: ScriptInput) -> Follow | EarlierStep | None:
+    """Identify the graph operand before resolving a nested program."""
+    if item.follow_source:
+        if item.node_uid:
+            return Follow(item.node_uid, item.data_role)
+        if item.producer_revision_id is not None:
+            return EarlierStep(item.producer_revision_id)
+    return None
+
+
+def iter_script_input_bindings(
+    script_inputs: Sequence[ScriptInput],
+    *,
+    resolved_input: Callable[[ScriptInput], bool] | None = None,
+    input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+    | None = None,
+) -> Iterator[tuple[ScriptInput, Follow | EarlierStep | None]]:
+    """Follow nested scripts to their live, fixed or external operands.
+
+    A script that opens its own file needs no external operand.
+    """
+    visited: set[str] = set()
+    pending = list(reversed(script_inputs))
+    while pending:
+        item = pending.pop()
+        if not item.follow_source:
+            yield item, None
+            continue
+        if resolved_input is not None and resolved_input(item):
+            continue
+        binding = script_input_binding(item)
+        if isinstance(binding, Follow):
+            yield item, binding
+            continue
+        revision = item.producer_revision_id
+        if revision is not None and revision in visited:
+            continue
+        producer = (
+            item.parsed_provenance_spec()
+            if input_provenance_resolver is None
+            else input_provenance_resolver(item)
+        )
+        if producer is None or producer._recording is not None:
+            yield item, binding
+        elif producer.replay_inputs:
+            if revision is not None:
+                visited.add(revision)
+            pending.extend(reversed(producer.replay_inputs))
+        elif producer.file_load_source is None:
+            yield item, binding
+
+
+def script_input_declarations(
+    script_inputs: Sequence[ScriptInput],
+    *,
+    resolved_input: Callable[[ScriptInput], bool] | None = None,
+    input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
+    | None = None,
+) -> tuple[DeclaredInput | EarlierStep, ...]:
+    """Keep the live sources and earlier calculations of a named program."""
+    if not script_inputs:
+        return ()
+    return tuple(
+        source
+        if isinstance(source, EarlierStep)
+        else DeclaredInput(
+            source,
+            revision_id=item.revision_id,
+            snapshot_token=item.node_snapshot_token,
+            name=item.name,
+        )
+        for item, source in iter_script_input_bindings(
+            script_inputs,
+            resolved_input=resolved_input,
+            input_provenance_resolver=input_provenance_resolver,
+        )
+        if source is not None
+    )
 
 
 def _check_slots(operation: ToolProvenanceOperation, names: tuple[str, ...]) -> None:

@@ -5563,7 +5563,9 @@ def test_manager_reload_data_explains_non_replayable_script_provenance(
                 start_label="Run opaque code",
                 active_name="derived",
                 script_inputs=(
-                    manager._lineage_controller._script_input_for_node(wrapper),
+                    manager._lineage_controller._script_input_for_node(
+                        wrapper, detached_input_uid=wrapper.uid
+                    ),
                 ),
             ),
             replay_source_data=None,

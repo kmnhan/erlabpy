@@ -39,8 +39,6 @@ from erlab._provenance._model import (
     full_data,
     parse_tool_provenance_spec,
     script,
-    script_input_dependency_refs,
-    script_inputs_dependency_refs,
     selection,
     stamp_operation_group,
 )
@@ -57,6 +55,7 @@ from erlab._provenance._operations import (
     TransposeOperation,
     UniformInterpolationOperation,
 )
+from erlab._provenance._records import script_input_declarations
 from erlab.interactive import _persistence_constants
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.derivative import DerivativeTool
@@ -4647,12 +4646,12 @@ def test_managed_input_reload_cancellation_preserves_state(
         assert tool.source_state == "stale"
 
 
-@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("workflow", ["live", "reopen", "reopen-with-reader"])
 @pytest.mark.parametrize("fixed", [False, True])
 def test_callback_uses_last_live_revision_after_its_secondary_input_closes(
     manager_context,
     tmp_path,
-    reopen,
+    workflow,
     fixed,
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
@@ -4678,12 +4677,22 @@ def test_callback_uses_last_live_revision_after_its_secondary_input_closes(
         graph = manager._operations.graph
         readers = () if fixed else (uid,)
         assert graph.followers(source, selector="source") == readers
+        if workflow == "reopen-with-reader":
+            derivative = DerivativeTool(tool.tool_data)
+            derivative.set_script_inputs(
+                (ScriptInput(name="data"),), primary_input="data"
+            )
+            result = manager.add_childtool(
+                derivative, script_inputs={"data": uid}, show=False
+            )
+            assert graph.followers(uid) == (result,)
         tools = ToolsNamespace(manager)
         tools[1].replace(weights + 100)
         manager.remove_imagetool(1)
-        if reopen:
+        if workflow != "live":
             _reopen_history(manager, 0, tmp_path / "callback.itws")
             graph = manager._operations.graph
+            assert graph.has_source(source) is not fixed
             assert manager._child_node(uid).materialize_pending_workspace_payload()
             tool = manager._child_node(uid).tool_window
         assert graph.has_source(source) is not fixed
@@ -7829,7 +7838,7 @@ def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatc
     monkeypatch.setattr(revisions, "input_producer", record_read)
     native.declare_inputs(
         "result",
-        script_inputs_dependency_refs(
+        script_input_declarations(
             node.dependency_inputs, input_provenance_resolver=revisions.input_producer
         ),
     )
@@ -10490,7 +10499,7 @@ def test_graph_uses_live_sources_of_each_named_input(binding: str) -> None:
     )
     versions = {}
     graph = ProvenanceGraph(snapshot_token=lambda uid, role: versions.get(uid))
-    graph.declare_inputs("owner", script_input_dependency_refs(spec))
+    graph.declare_inputs("owner", script_input_declarations(spec.replay_inputs))
     expected = {
         "live": ["direct"],
         "revision": [],
@@ -10515,18 +10524,18 @@ def test_script_input_dependency_refs_capture_boundaries() -> None:
         ),
     )
     root = ScriptInput(name="data", provenance_spec=fallback)
-    refs = script_inputs_dependency_refs((root,))
+    refs = script_input_declarations((root,))
     assert [(ref.source.entry_id, ref.source.role) for ref in refs] == [
         ("source", "source")
     ]
-    assert not script_inputs_dependency_refs(
+    assert not script_input_declarations(
         (root.model_copy(update={"revision_id": "retained", "follow_source": False}),)
     )
     direct = root.model_copy(update={"node_uid": "direct", "revision_id": "retained"})
-    assert [
-        ref.source.entry_id for ref in script_inputs_dependency_refs((direct,))
-    ] == ["direct"]
-    assert not script_inputs_dependency_refs(
+    assert [ref.source.entry_id for ref in script_input_declarations((direct,))] == [
+        "direct"
+    ]
+    assert not script_input_declarations(
         (direct.model_copy(update={"follow_source": False}),)
     )
 
@@ -10539,12 +10548,12 @@ def test_dependency_cycle_detection_ignores_immutable_fallback() -> None:
         script_inputs=(ScriptInput(name="owner", node_uid="owner"),),
     )
     source = ScriptInput(name="data", provenance_spec=fallback.model_dump(mode="json"))
-    native.declare_inputs("child", script_inputs_dependency_refs((source,)))
+    native.declare_inputs("child", script_input_declarations((source,)))
     assert native.depends_on("child", "owner")
     fixed = source.model_copy(
         update={"revision_id": "retained", "follow_source": False}
     )
-    native.declare_inputs("child", script_inputs_dependency_refs((fixed,)))
+    native.declare_inputs("child", script_input_declarations((fixed,)))
     assert not native.depends_on("child", "owner")
 
 

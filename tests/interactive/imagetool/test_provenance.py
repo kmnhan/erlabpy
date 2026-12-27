@@ -103,8 +103,6 @@ from erlab._provenance._model import (
     require_live_source_spec,
     restamp_operation_groups,
     script,
-    script_input_dependency_refs,
-    script_inputs_dependency_refs,
     selection,
     stamp_operation_group,
     strip_operation_groups,
@@ -178,6 +176,7 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
+from erlab._provenance._records import script_input_declarations
 from erlab._provenance._replay import (
     ReplayGraph,
     ReplayGraphError,
@@ -8674,15 +8673,17 @@ def test_history_dependency_refs_skip_resolved_input_subtrees() -> None:
             ScriptInput(name="live", node_uid="live-source"),
         ),
     )
-    assert [ref.source.entry_id for ref in script_input_dependency_refs(spec)] == [
+    assert [
+        ref.source.entry_id for ref in script_input_declarations(spec.replay_inputs)
+    ] == [
         "changed-source",
         "closed-source",
         "live-source",
     ]
     assert [
         ref.source.entry_id
-        for ref in script_input_dependency_refs(
-            spec, resolved_input=lambda item: item.revision_id == "saved"
+        for ref in script_input_declarations(
+            spec.replay_inputs, resolved_input=lambda item: item.revision_id == "saved"
         )
     ] == ["live-source"]
 
@@ -8990,24 +8991,16 @@ def test_script_input_dependency_refs_recurse_and_rebase() -> None:
         ),
     )
 
-    assert [
-        ref.source.entry_id for ref in script_inputs_dependency_refs(spec.script_inputs)
-    ] == ["old-left", "old-right", "old-extra"]
+    def declarations(program):
+        return [
+            (ref.name, ref.source.entry_id, ref.snapshot_token, ref.source.role)
+            for ref in script_input_declarations(program.replay_inputs)
+        ]
 
-    refs = script_input_dependency_refs(spec)
-    assert [
-        (
-            ref.name,
-            ref.label,
-            ref.source.entry_id,
-            ref.snapshot_token,
-            ref.source.role,
-        )
-        for ref in refs
-    ] == [
-        ("data_0", "ImageTool 0", "old-left", left_snapshot_id, "source"),
-        ("data_1", "ImageTool 1", "old-right", right_snapshot_id, "displayed"),
-        ("data_2", "ImageTool 2", "old-extra", extra_snapshot_id, "displayed"),
+    assert declarations(spec) == [
+        ("data_0", "old-left", left_snapshot_id, "source"),
+        ("data_1", "old-right", right_snapshot_id, "displayed"),
+        ("data_2", "old-extra", extra_snapshot_id, "displayed"),
     ]
 
     rebased = rebase_script_input_node_uids(
@@ -9024,21 +9017,16 @@ def test_script_input_dependency_refs_recurse_and_rebase() -> None:
     assert typing.cast("str", rebased.operations[-1].derivation_entry().code) == (
         "derived = diff + data_2"
     )
+    assert rebased.script_inputs[1].label == "ImageTool 2"
     assert [
-        (
-            ref.name,
-            ref.label,
-            ref.source.entry_id,
-            ref.snapshot_token,
-            ref.source.role,
-        )
-        for ref in script_input_dependency_refs(rebased)
-    ] == [
-        ("data_0", "ImageTool 0", "new-left", left_snapshot_id, "source"),
-        ("data_1", "ImageTool 1", "new-right", right_snapshot_id, "displayed"),
-        ("data_2", "ImageTool 2", "new-extra", extra_snapshot_id, "displayed"),
+        item.label
+        for item in rebased.script_inputs[0].parsed_provenance_spec().script_inputs
+    ] == ["ImageTool 0", "ImageTool 1"]
+    assert declarations(rebased) == [
+        ("data_0", "new-left", left_snapshot_id, "source"),
+        ("data_1", "new-right", right_snapshot_id, "displayed"),
+        ("data_2", "new-extra", extra_snapshot_id, "displayed"),
     ]
-    assert script_input_dependency_refs(None) == ()
     assert rebase_script_input_node_uids(spec, {}) is spec
     with pytest.raises(TypeError, match="Expected provenance spec"):
         rebase_script_input_node_uids(None, {})

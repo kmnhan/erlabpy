@@ -31,7 +31,6 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
     _normalize_legacy_script_input,
-    iter_script_input_bindings,
     operation_group_range,
     parse_tool_provenance_spec,
 )
@@ -40,6 +39,7 @@ from erlab._provenance._operations import (
     AssignScalarCoordOperation,
     ScriptCodeOperation,
 )
+from erlab._provenance._records import iter_script_input_bindings
 from erlab._provenance._trust import (
     provenance_requires_code_trust,
     remap_script_input_provenance,

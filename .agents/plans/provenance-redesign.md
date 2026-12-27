@@ -6409,6 +6409,13 @@ after Save and reopen for a scan, an arithmetic operation and a
 saved Python program. A weighted fit also checks that Copy Full
 Code uses the primary input of the accepted calculation.
 
+Opening a derivative of the tool's output can save that output as a
+checkpoint. At `8b6f1c8cc`, Open discarded the closed weights before
+it assigned the tool's inputs. The graph now resolves the inputs of
+every window without a calculation before it releases closed data.
+The test checks the saved weights before the tool opens and checks
+the result after two updates.
+
 #### Rejected inputs
 
 At `5ce5db4b4`, connect a tool to one of its own results. Save can

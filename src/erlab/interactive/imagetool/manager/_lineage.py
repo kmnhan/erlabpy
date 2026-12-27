@@ -25,10 +25,9 @@ from erlab._provenance._model import (
     has_file_load_source,
     rebase_script_input_node_uids,
     rebase_script_inputs_node_uids,
-    script_input_binding,
-    script_input_dependency_refs,
     to_replay_provenance_spec,
 )
+from erlab._provenance._records import script_input_binding, script_input_declarations
 from erlab._provenance._replay import (
     LiveInputResolver,
     ReplayGraphError,
@@ -1914,8 +1913,9 @@ class _LineageController:
                     target_node_uid=target_uid,
                     prefer_recorded_revision=not program.reload
                     and not self._manager._operations.graph.resolve_inputs(
-                        script_input_dependency_refs(
-                            producer, input_provenance_resolver=store.input_producer
+                        script_input_declarations(
+                            () if producer is None else producer.replay_inputs,
+                            input_provenance_resolver=store.input_producer,
                         )
                     ),
                 )

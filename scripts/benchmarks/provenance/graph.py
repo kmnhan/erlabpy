@@ -13,7 +13,8 @@ import numpy as np
 import xarray as xr
 
 from erlab._provenance import Follow, ProvenanceGraph, Recipe
-from erlab._provenance._model import ScriptInput, script_inputs_dependency_refs
+from erlab._provenance._model import ScriptInput
+from erlab._provenance._records import script_input_declarations
 
 
 def index(size):
@@ -29,7 +30,7 @@ def index(size):
     def build():
         graph = ProvenanceGraph(snapshot_token=lambda uid, role: f"v{uid[1:]}")
         for uid, inputs in windows:
-            graph.declare_inputs(uid, script_inputs_dependency_refs(inputs))
+            graph.declare_inputs(uid, script_input_declarations(inputs))
         return graph
 
     def lookup(graph):

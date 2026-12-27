@@ -38,7 +38,6 @@ from erlab._provenance._model import (
     require_live_source_spec,
     restamp_operation_groups,
     script,
-    script_input_dependency_refs,
 )
 from erlab._provenance._operations import (
     AffineCoordOperation,
@@ -54,6 +53,7 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     SortByOperation,
 )
+from erlab._provenance._records import script_input_declarations
 from erlab._provenance._replay import ResolvedReplayInput
 from erlab._provenance._trust import (
     provenance_code_trust_entries,
@@ -505,8 +505,8 @@ class _ProvenanceEditController:
             ]
         ] = []
         seen: set[tuple[str, typing.Literal["source", "displayed"]]] = set()
-        inputs = script_input_dependency_refs(
-            spec,
+        inputs = script_input_declarations(
+            spec.replay_inputs,
             resolved_input=self._manager._lineage_controller._has_recorded_script_input,
             input_provenance_resolver=self._manager._provenance_revisions.input_producer,
         )
@@ -2314,8 +2314,8 @@ class _ProvenanceEditController:
         ):
             operations = self._manager._operations
             for edit in edits:
-                bindings = script_input_dependency_refs(
-                    edit.spec,
+                bindings = script_input_declarations(
+                    edit.spec.replay_inputs,
                     input_provenance_resolver=operations.revisions.input_producer,
                 )
                 operations.observe_inputs(

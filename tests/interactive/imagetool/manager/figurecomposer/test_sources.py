@@ -25,13 +25,13 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     parse_tool_provenance_spec,
     public_data,
-    script_input_dependency_refs,
 )
 from erlab._provenance._operations import (
     IselOperation,
     QSelAggregationOperation,
     QSelOperation,
 )
+from erlab._provenance._records import script_input_declarations
 from erlab._provenance._replay import ResolvedReplayInput, compile_replay_graph
 from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants
@@ -3327,7 +3327,7 @@ def test_figure_composer_source_provenance_helper_edges(qtbot) -> None:
     assert live_selected_input.node_uid is None
     live_selected_spec = live_selected_input.parsed_provenance_spec()
     assert live_selected_spec is not None
-    [live_dependency] = script_input_dependency_refs(live_selected_spec)
+    [live_dependency] = script_input_declarations(live_selected_spec.replay_inputs)
     assert live_dependency.source.entry_id == "live-node"
     live_selected_graph = compile_replay_graph(
         live_selected_spec,
@@ -4379,7 +4379,7 @@ def test_figure_composer_provenance_replays_transitive_selected_source_chain(
     selected_spec = script_inputs[0].parsed_provenance_spec()
     assert selected_spec is not None
     assert len(selected_spec.steps) == 2
-    [dependency] = script_input_dependency_refs(selected_spec)
+    [dependency] = script_input_declarations(selected_spec.replay_inputs)
     assert dependency.source.entry_id == "base-node"
 
     resolved_names: list[str] = []

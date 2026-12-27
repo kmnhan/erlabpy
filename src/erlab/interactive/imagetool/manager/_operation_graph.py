@@ -61,7 +61,6 @@ from erlab._provenance._model import (
     FileReplayCall,
     failure_message,
     operation_context,
-    script_inputs_dependency_refs,
 )
 from erlab._provenance._operations import (
     ChunkOperation,
@@ -70,7 +69,13 @@ from erlab._provenance._operations import (
     RenameOperation,
     TransposeOperation,
 )
-from erlab._provenance._records import Binding, DeclaredInput, PendingRecipe, ToolInput
+from erlab._provenance._records import (
+    Binding,
+    DeclaredInput,
+    PendingRecipe,
+    ToolInput,
+    script_input_declarations,
+)
 from erlab._provenance._trust import (
     provenance_code_trust_entries,
     provenance_operation_requires_code_trust,
@@ -425,11 +430,7 @@ class _ManagedOperations(QtCore.QObject):
             ),
             checkpoint=self.revisions._captured_data,
             reports=reports,
-            declarations={
-                node.uid: self._window_inputs(node)
-                for old, node in nodes.items()
-                if old not in document.entries
-            },
+            window_inputs=lambda old: self._window_inputs(nodes[old]),
             readers={
                 node: node.input_revision_ids()
                 for old, node in nodes.items()
@@ -442,7 +443,6 @@ class _ManagedOperations(QtCore.QObject):
         )
         for old in document.entries.keys() & nodes.keys():
             self._bind_graph_entry(nodes[old])
-            self.register_inputs(nodes[old], restoring=True)
 
     def _register_revisions(self, keys: Iterable[str]) -> None:
         for key in keys:
@@ -489,7 +489,7 @@ class _ManagedOperations(QtCore.QObject):
             or self.installing(uid)
         ):
             return
-        bindings = script_inputs_dependency_refs(
+        bindings = script_input_declarations(
             inputs, input_provenance_resolver=self.revisions.input_producer
         )
         self.graph.check_sources(
@@ -527,7 +527,7 @@ class _ManagedOperations(QtCore.QObject):
             return (
                 DeclaredInput(Follow(node.parent_uid, output_id=node.legacy_output_id)),
             )
-        return script_inputs_dependency_refs(
+        return script_input_declarations(
             node.dependency_inputs,
             input_provenance_resolver=self.revisions.input_producer,
         )

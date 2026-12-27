@@ -28,7 +28,6 @@ from erlab._provenance._model import (
     full_data,
     operation_group_range,
     script,
-    script_input_dependency_refs,
     stamp_operation_group,
     strip_operation_groups,
 )
@@ -56,6 +55,7 @@ from erlab._provenance._operations import (
     ThinOperation,
     TransposeOperation,
 )
+from erlab._provenance._records import script_input_declarations
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool._provenance._execution import (
     replay_file_provenance,
@@ -127,9 +127,10 @@ def derivation_panel(qtbot, monkeypatch):
         )
         manager._operations = _ManagedOperations(typing.cast("typing.Any", manager))
         manager._provenance_revisions = manager._operations.revisions
-        manager._operations.graph.declare_inputs(
-            "node", script_input_dependency_refs(spec)
-        )
+        if spec is not None:
+            manager._operations.graph.declare_inputs(
+                "node", script_input_declarations(spec.replay_inputs)
+            )
         controller = manager_details_panel._DetailsPanelController(
             typing.cast("typing.Any", manager)
         )

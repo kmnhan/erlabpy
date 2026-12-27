@@ -913,7 +913,7 @@ class GraphDocument(_Record):
         independent: bool = False,
         reports: Mapping[str, xr.Dataset | Callable[[], xr.Dataset]] | None = None,
         readers: Mapping[object, Iterable[str]] | None = None,
-        declarations: Mapping[str, tuple[DeclaredInput | EarlierStep, ...]]
+        window_inputs: Callable[[str], tuple[DeclaredInput | EarlierStep, ...]]
         | None = None,
     ) -> None:
         """Validate and attach entries without reading data or running a step."""
@@ -1194,10 +1194,17 @@ class GraphDocument(_Record):
         }
         # The same import can supply both an earlier calculation and the
         # window that uses it. Resolve these references before pruning closed data.
-        for uid, bindings in (declarations or {}).items():
-            if inputs := staged.resolve_inputs(bindings):
-                staged._declared[uid] = inputs
-                sources[uid] = _Publication._input_sources(inputs)
+        if window_inputs is not None:
+            for old, uid in open_entries.items():
+                # A checkpoint can hold a tool's output without its calculation.
+                if staged.has_calculation(uid):
+                    continue
+                inputs = graph.declared_inputs(uid) or staged.resolve_inputs(
+                    window_inputs(old)
+                )
+                if inputs:
+                    staged._declared[uid] = inputs
+                    sources[uid] = _Publication._input_sources(inputs)
         graph._check_cycles(sources)
         for uid, row in staged._entries.items():
             if row.tracked_inputs and not row.preview_unavailable:

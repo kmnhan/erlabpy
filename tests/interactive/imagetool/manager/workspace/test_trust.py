@@ -768,6 +768,11 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
         monkeypatch.setattr(
             workspace_trust, "workspace_code_trust_manifest", count_inspection
         )
+
+        def unexpected_inputs(window):
+            pytest.fail(f"Visibility change requested inputs of {window.uid}")
+
+        monkeypatch.setattr(manager._operations, "_window_inputs", unexpected_inputs)
         for change in (node.show, node.hide, node.show, node.hide):
             change()
             qtbot.wait_until(lambda: manager.is_workspace_modified)
