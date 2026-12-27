@@ -3708,7 +3708,7 @@ def test_hidden_program_uses_an_earlier_calculation_without_its_window(
 
 
 def test_hidden_programs_follow_the_full_chain_before_first_use(
-    manager_context, tmp_path
+    manager_context, tmp_path, monkeypatch
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
@@ -3729,7 +3729,16 @@ def test_hidden_programs_follow_the_full_chain_before_first_use(
         source, middle = (manager._node_for_target(i) for i in (0, 1))
         assert graph.depends_on(output.uid, source.uid)
         assert graph.dependency_status(output.uid) == "current"
-        ToolsNamespace(manager)[0].replace(scan + 10)
+        assert middle.window is None
+
+        def reject_title_lookup():
+            pytest.fail("Built a file label for an unopened window")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(middle, "_file_label_paths", reject_title_lookup)
+            ToolsNamespace(manager)[0].replace(scan + 10)
+            manager._flush_idle_work(force=True)
+        assert middle.window is None
         assert graph.is_stale(middle.uid)
         assert graph.is_stale(output.uid)
         assert graph.dependency_status(output.uid) == "changed"

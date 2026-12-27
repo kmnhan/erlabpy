@@ -2099,10 +2099,9 @@ class _WorkspaceController:
         self, uid: str, modified: bool, *, display: bool = False
     ) -> None:
         node = self._manager._tool_graph.nodes.get(uid)
-        if node is None:
+        if node is None or (window := node.window) is None:
             self._node_window_state_applied.pop(uid, None)
             return
-        window = node.window
         if node.tool_window is not None:
             display_name = node.tool_window._tool_display_name
             base_title = (
@@ -2110,11 +2109,7 @@ class _WorkspaceController:
                 if display_name
                 else node.tool_window.tool_name
             )
-        elif (
-            display
-            and window is not None
-            and erlab.interactive.utils.qt_is_valid(window)
-        ):
+        elif display and erlab.interactive.utils.qt_is_valid(window):
             # A window event cannot change the title. Avoid rebuilding the label.
             base_title = _strip_workspace_modified_placeholder(window.windowTitle())
         else:

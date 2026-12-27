@@ -8259,6 +8259,44 @@ def test_pending_readers_follow_only_their_declared_data_role(graph, observed):
     assert not graph.is_stale("source")
 
 
+def test_new_snapshot_checks_only_the_changed_input():
+    tokens = {"scan": "initial", "other": "fixed"}
+    checked = []
+
+    def snapshot(uid, role):
+        checked.append((uid, role))
+        return tokens[uid]
+
+    graph = ProvenanceGraph(snapshot_token=snapshot)
+    for uid in ("left", "right"):
+        graph.declare_inputs(
+            uid,
+            (
+                DeclaredInput(Follow("other"), snapshot_token=tokens["other"]),
+                DeclaredInput(Follow("scan"), snapshot_token=tokens["scan"]),
+            ),
+        )
+    for version in ("second", "third"):
+        checked.clear()
+        tokens["scan"] = version
+        graph.source_changed("scan")
+        assert graph.is_stale("left")
+        assert graph.is_stale("right")
+        assert checked == [("scan", "displayed")]
+
+    # Returning to the original snapshot must still check the other input.
+    tokens["other"] = "new"
+    graph.source_changed("other")
+    tokens["scan"] = "initial"
+    graph.source_changed("scan")
+    assert graph.is_stale("left")
+    assert graph.is_stale("right")
+    tokens["other"] = "fixed"
+    graph.source_changed("other")
+    assert not graph.is_stale("left")
+    assert not graph.is_stale("right")
+
+
 @pytest.mark.parametrize("reloaded", [False, True])
 def test_first_checkpoint_compares_the_versions_accepted_before_reload(reloaded):
     from erlab._provenance._graph import CheckpointReader

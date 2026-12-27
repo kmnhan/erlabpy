@@ -1503,7 +1503,7 @@ class _Publication:
         *,
         display_only: bool = False,
     ) -> None:
-        """Walk current followers. Every changed binding has a staged result."""
+        """Walk the followers of new revisions and host snapshots."""
         pending = [(uid, display_only) for uid in changed]
         while pending:
             source, display = pending.pop()
@@ -1522,6 +1522,11 @@ class _Publication:
                     or any(key in self.graph._revisions for _, key in entry.outputs)
                 )
             )
+            # A host can publish a new snapshot before supplying an array.
+            # Read each changed role once, even when many windows follow it.
+            snapshots: dict[ScriptInputDataRole, str | None] | None = (
+                {} if entry is None and source in changed else None
+            )
             for uid, roles in self.graph._followers.get(source, {}).items():
                 if (
                     not roles
@@ -1529,11 +1534,20 @@ class _Publication:
                     or (display and "displayed" not in roles)
                 ):
                     continue
+                reason = self.graph._stale.get(uid)
+                if snapshots is not None and (
+                    (reason is not None and reason.blocked)
+                    or not self.graph._snapshot_differs(source, uid, snapshots)
+                ):
+                    # A returning snapshot can clear this change. It cannot
+                    # clear an independent change on another input.
+                    self.recheck.add(uid)
+                    continue
                 # A reader can already have followers before its first array
                 # is loaded. Only scheduling a calculation requires an entry.
                 if (reader := self.graph._entries.get(uid)) is not None and reader.auto:
                     self.auto.add(uid)
-                if (reason := self.graph._stale.get(uid)) is not None:
+                if reason is not None:
                     if (
                         reason.request == "unavailable"
                         and not reverted
@@ -1984,8 +1998,29 @@ class ProvenanceGraph:
             return
         self._write_generation()
         update = _Publication(self)
-        update.recheck.update(self.followers(entry_id))
+        update.invalidate((entry_id,))
         update.commit()
+
+    def _snapshot_differs(
+        self,
+        source: str,
+        uid: str,
+        snapshots: dict[ScriptInputDataRole, str | None],
+    ) -> bool:
+        """Check for a known mismatch without querying the other inputs."""
+        reader = self._declared.get(uid)
+        if reader is None or self._snapshot_token is None:
+            return False
+        for item in reader.inputs:
+            if item.source.entry_id != source or item.snapshot_token is None:
+                continue
+            role = item.source.role
+            if role not in snapshots:
+                snapshots[role] = self._snapshot_token(source, role)
+            current = snapshots[role]
+            if current is not None and current != item.snapshot_token:
+                return True
+        return False
 
     def selection_input(self, source: Follow) -> DeclaredInput:
         """Bind an image selection to the array used to produce it."""

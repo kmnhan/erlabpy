@@ -6597,7 +6597,12 @@ from registration through removal. A standalone tool keeps its own state.
    first reads and recovery. Compare with `9e9427d35` on fixed branches
    and workspaces with 64, 384 and 1,536 inputs. A status query must
    not load an array or approve code. A visibility save must still
-   write only the changed window.
+   write only the changed window. When a scan supplies a new snapshot,
+   compare it only with readers of that scan. A new frame must not
+   query unrelated windows in a calculation with several inputs.
+   When the original snapshot returns, check the other inputs before
+   clearing the update. Updating a badge must leave an unopened
+   window's title and file history alone.
 
 #### Implementation
 
@@ -6668,6 +6673,24 @@ The sequences included 10,737 filter changes, 3,904 request changes,
 and 1,273 rolled back reads. Six additional checks used the released
 interpolation workspace. After Duplicate, full import or partial import,
 Reset on the copy left the original branch unchanged.
+
+A second model used windows that had supplied only snapshot tokens.
+It matched 350,000 comparisons and 14,328 notifications on 100 graphs.
+It included cases where a source disappeared, returned to its original
+snapshot or supplied another frame.
+
+With 64 results sharing 24 live scans, replacing one scan at `d40dec362`
+queried the 24 windows for each result. This increased the median time
+from 1.74 to 2.61 ms. The graph now checks the affected role once
+per new frame and follows its readers through the same index used
+for a new revision. A trace of three replacements showed one lookup
+per frame instead of 1,536. A regression test counts the lookups and
+checks that returning one input to its original version does not
+clear a change to another input.
+
+The first update of 64 unopened results also built 64 file labels
+for window titles. The Manager now skips this work when the window
+does not exist. The workspace still records the change.
 
 ## Review priorities
 
