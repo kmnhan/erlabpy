@@ -6527,6 +6527,12 @@ file, the median time in `fsync` increased from 0.36 to 1.33 ms.
 All 96 saves used the display path. The pause itself was outside
 the timer. Compare the builds at the same interval between saves.
 
+The signed workspace test checks the actual window IDs passed to
+the store for each Save. In a separate check, I supplied both windows
+on each visibility change. The earlier test passed because this still
+reused the saved code. The new assertion caught the extra window
+with and without a display filter.
+
 #### Verification
 
 The graph, Manager, provenance and utility selection passed 7,493

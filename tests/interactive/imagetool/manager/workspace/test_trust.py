@@ -772,16 +772,27 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
         def unexpected_inputs(window):
             pytest.fail(f"Visibility change requested inputs of {window.uid}")
 
+        store = controller._workspace_store
+        publish = store.publish_display
+        changes = []
+
+        def publish_display(base, *, windows, **kwargs):
+            changes.append(tuple(windows))
+            return publish(base, windows=windows, **kwargs)
+
+        monkeypatch.setattr(store, "publish_display", publish_display)
         monkeypatch.setattr(manager._operations, "_window_inputs", unexpected_inputs)
         for change in (node.show, node.hide, node.show, node.hide):
             change()
             qtbot.wait_until(lambda: manager.is_workspace_modified)
             assert _request_workspace_save_and_wait(qtbot, manager)
             assert manager._workspace_state.code_trust == trust
+            assert changes == [(node.uid,)]
+            changes.clear()
         assert not inspected_programs
         assert not inspections
         xr.testing.assert_equal(node.data_for_role("displayed"), expected)
-        saved = controller._workspace_store.current_generation().manifest
+        saved = store.current_generation().manifest
         assert workspace_code_trust_manifest(saved) == trust.manifest
 
 
