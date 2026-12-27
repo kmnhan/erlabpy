@@ -1299,7 +1299,6 @@ class _Publication:
         if (
             describe is None
             or stored.record.producer is not None
-            or stored in self.readers
             or stored in self.graph._readers
         ):
             return
@@ -6438,7 +6437,7 @@ class ProvenanceGraph:
     def retained_input(
         self, source: Follow | EarlierStep, *, reload: bool
     ) -> Pin | EarlierStep | None:
-        """Keep a closed operand at its last value until an explicit file reload."""
+        """Use a closed window's last value or run an earlier calculation."""
         if isinstance(source, Follow):
             if source.entry_id not in self._closed:
                 return None
@@ -6447,36 +6446,44 @@ class ProvenanceGraph:
                 return Pin(key)
             return EarlierStep(key)
         key = source.revision_id
-        if self._closed_file_branch(key) is None:
+        stored = self._revisions.get(key)
+        if stored is None or not stored.replayable:
             return None
-        return source if reload else Pin(key)
+        if not reload and self._closed_file_branch(key) is not None:
+            return Pin(key)
+        return source
 
     def read_retained_inputs(
         self,
         operands: Collection[Pin | EarlierStep],
         files: FileReads,
         resources: ExitStack,
+        *,
+        reloaded_uids: set[str] | None,
     ) -> tuple[
         dict[Binding, tuple[str, xr.DataArray]],
         Mapping[str, str],
         Callable[[], None] | None,
     ]:
-        """Read held operands together and stage any requested file reloads."""
+        """Refresh held operands or join an explicit Reload's set of finished scans."""
+        reload = reloaded_uids is not None
         closed: dict[str, Binding] = {}
         selected: dict[Binding, Binding] = {}
         for source in operands:
-            if isinstance(source, Pin):
-                selected[source] = source
-                continue
-            key = source.revision_id
-            branch = self._closed_file_branch(key, closed)
-            if branch is None:
-                raise ValueError("The input no longer has a closed file source.")
-            self._recorded_branch(branch, closed)
-            selected[source] = closed[key]
+            selected[source] = source
+            if reload and isinstance(source, EarlierStep):
+                key = source.revision_id
+                if (branch := self._closed_file_branch(key, closed)) is not None:
+                    self._recorded_branch(branch, closed)
+                    selected[source] = closed[key]
         root, *others = selected.values()
         plan = self._plan(
-            root, mode="reload", additional=others, resources=resources, closed=closed
+            root,
+            mode="reload" if reload else "refresh",
+            reloaded_uids=reloaded_uids or (),
+            additional=others,
+            resources=resources,
+            closed=closed,
         )
         result = self._evaluate(plan, files=files)
 
@@ -6488,6 +6495,8 @@ class ProvenanceGraph:
                 historical=set(),
                 check_current=lambda: self._check_current(plan),
             )
+            if reloaded_uids is not None:
+                reloaded_uids.update(result.entries)
 
         return (
             {key: result.values[value] for key, value in selected.items()},

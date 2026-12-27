@@ -837,8 +837,7 @@ class _LineageController:
             visiting: frozenset[str],
         ) -> str | None:
             if (
-                allow_recorded
-                and mode in ("refresh", "reload")
+                mode in ("refresh", "reload")
                 and target_node_uid is not None
                 and (binding := script_input_binding(script_input)) is not None
                 and (
@@ -849,7 +848,7 @@ class _LineageController:
                 is not None
             ):
                 retained[binding] = choice
-                if isinstance(choice, Pin):
+                if mode == "refresh" or isinstance(choice, Pin):
                     return None
                 return check_files(choice.revision_id, script_input.label)
             if (
@@ -1057,10 +1056,11 @@ class _LineageController:
         uid: str,
         *,
         allow_recorded: bool,
+        reloaded_uids: set[str] | None,
     ) -> tuple[dict[str, xr.DataArray], tuple[ScriptInput, ...], Callable[[], None]]:
         files = FileReads()
         staged, publish = self._manager._operations.read_retained_inputs(
-            uid, plan.retained.values(), files
+            uid, plan.retained.values(), files, reloaded_uids=reloaded_uids
         )
         store = self._manager._provenance_revisions
         revisions = store.stage()
@@ -1148,7 +1148,10 @@ class _LineageController:
                 return fail_refresh()
             try:
                 resolved, refreshed_inputs, commit = self._rebuild_tool_inputs(
-                    plan, target_uid, allow_recorded=allow_recorded
+                    plan,
+                    target_uid,
+                    allow_recorded=allow_recorded,
+                    reloaded_uids=reloaded_uids if force_live_reload else None,
                 )
                 with node._suspend_descendant_propagation():
                     updated = tool._apply_inputs(

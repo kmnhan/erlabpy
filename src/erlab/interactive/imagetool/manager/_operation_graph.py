@@ -1318,14 +1318,19 @@ class _ManagedOperations(QtCore.QObject):
         )
 
     def read_retained_inputs(
-        self, uid: str, operands: Collection[Pin | EarlierStep], files: FileReads
+        self,
+        uid: str,
+        operands: Collection[Pin | EarlierStep],
+        files: FileReads,
+        *,
+        reloaded_uids: set[str] | None,
     ) -> tuple[dict[Binding, tuple[str, xr.DataArray]], Callable[[], None] | None]:
         """Keep the proposed input history private until the tool accepts it."""
         if not operands:
             return {}, None
         with ExitStack() as resources:
             values, previous, publish = self.graph.read_retained_inputs(
-                operands, files, resources
+                operands, files, resources, reloaded_uids=reloaded_uids
             )
             if publish is None:
                 return values, None
@@ -1337,7 +1342,7 @@ class _ManagedOperations(QtCore.QObject):
 
         def commit() -> None:
             if self.manager._operations is not self:
-                raise ValueError("The workspace changed during the file reload.")
+                raise ValueError("The workspace changed during the update.")
             with ExitStack() as rollback, ExitStack() as publication:
                 for key, old in previous.items():
                     rollback.callback(self.revisions.discard_unpublished, key)

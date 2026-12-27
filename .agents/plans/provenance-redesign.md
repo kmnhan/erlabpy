@@ -6429,6 +6429,13 @@ every window without a calculation before it releases closed data.
 The test checks the saved weights before the tool opens and checks
 the result after two updates.
 
+A tool can also read an earlier calculation by revision while the
+scan is still open. Refresh and Auto repeat the calculation with the
+current scan. If a tool uses the scan both directly and through that
+calculation, Reload reads the file once. Both inputs use that version.
+The graph keeps each new scan until it has connected all readers in
+the command, including readers of more than one result.
+
 #### Rejected inputs
 
 At `5ce5db4b4`, connect a tool to one of its own results. Save can

@@ -4662,6 +4662,75 @@ def test_managed_input_reload_cancellation_preserves_state(
         assert tool.source_state == "stale"
 
 
+@pytest.mark.parametrize("auto", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_callback_refreshes_through_an_earlier_calculation(
+    manager_context, tmp_path, auto, reopen
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        revision = manager._node_for_target(1).current_revision_id
+        source = manager._node_for_target(0).uid
+        tool = _ManagedUnaryTool(data * 2)
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        tool.set_script_inputs(
+            (ScriptInput(name="data", data_role="source", revision_id=revision),),
+            primary_input="data",
+            auto_update=auto,
+        )
+        manager.remove_imagetool(1)
+        if reopen:
+            _reopen_history(manager, 0, tmp_path / "earlier.itws")
+            tool = manager.get_childtool(uid)
+        graph = manager._operations.graph
+        for change in (10, 20):
+            assert graph.live_sources(uid) == (source,)
+            tools[0].replace(data + change)
+            manager._flush_idle_work(force=True)
+            if not auto:
+                assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+            xr.testing.assert_identical(tool.tool_data, (data + change) * 2)
+            assert graph.dependency_status(uid) == "current"
+
+
+def test_callback_reloads_a_scan_once_for_direct_and_earlier_inputs(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.h5"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        revision = manager._node_for_target(1).current_revision_id
+        tool = _ManagedSumTool(scan, scan * 2)
+        uid = manager.add_childtool(
+            tool, script_inputs={"data": 0, "weights": 1}, show=False
+        )
+        tool.set_script_inputs(
+            (
+                tool.script_inputs[0],
+                ScriptInput(name="weights", data_role="source", revision_id=revision),
+            ),
+            primary_input="data",
+        )
+        manager.remove_imagetool(1)
+        reads = _track_scan_reads(manager, monkeypatch)
+        for change in (10, 20):
+            reads.clear()
+            (scan + change).to_netcdf(path, engine="h5netcdf")
+            assert manager._lineage_controller._reload_target(uid)
+            assert reads == [str(path)]
+            xr.testing.assert_identical(tool.tool_data, (scan + change) * 3)
+            assert manager._operations.graph.dependency_status(uid) == "current"
+
+
 @pytest.mark.parametrize("workflow", ["live", "reopen", "reopen-with-reader"])
 @pytest.mark.parametrize("fixed", [False, True])
 def test_callback_uses_last_live_revision_after_its_secondary_input_closes(
@@ -8889,7 +8958,10 @@ def _open_mixed_sum(manager, qtbot, monkeypatch, path):
     replacement = path.with_name("changed.h5")
     changed.to_netcdf(replacement, engine="h5netcdf")
     replacement.replace(path)
+    return tools, scan, changed, _track_scan_reads(manager, monkeypatch)
 
+
+def _track_scan_reads(manager, monkeypatch):
     graph = manager._operations.graph
     read_file = graph._read_file
     reads = []
@@ -8899,7 +8971,7 @@ def _open_mixed_sum(manager, qtbot, monkeypatch, path):
         return read_file(source, call)
 
     monkeypatch.setattr(graph, "_read_file", read)
-    return tools, scan, changed, reads
+    return reads
 
 
 @pytest.mark.parametrize("command", ["imagetool", "manager"])
