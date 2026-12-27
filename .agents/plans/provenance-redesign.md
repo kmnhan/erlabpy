@@ -6723,6 +6723,100 @@ replays only the other. Without approval it runs no code and leaves
 both targets unchanged. An unrelated window with the same code
 keeps its original approval state.
 
+With Auto on, live interpolation produced one result for each of
+24 pairs of input changes. A burst of three pairs produced only the
+last result. The checks compared the full arrays with and without
+a filter on both Qt bindings. In 12 save and reopen cycles, a forced
+write failure kept the previous generation current and the changes
+unsaved. Each retry succeeded. No tracked arrays, jobs or revisions
+remained after close.
+
+#### Measurements
+
+The values in each pair are section 75 (`9e9427d35`) and section 76
+(`63c149af4`). Both used Python 3.14.3 and offscreen PyQt6 on the same
+M1 Pro. The runs used both build orders and reversed the order of
+workspace sizes on the return pass.
+
+For a fixed calculation with two paths that join, Refresh visited
+five inputs and ran four operations at both sizes. Reading any
+unrelated checkpoint would fail the check. With 1,000 and 10,000
+entries, Refresh took 0.507 / 0.505 ms and 0.511 / 0.493 ms.
+Registering 10,000 entries took 31.4 / 33.8 ms. Registration now
+checks the accepted input versions. Checking the followers,
+ancestry and input state of one entry took 1.51 / 1.41 µs.
+
+The signed test workspaces use the same 64 averages and DerivativeTool
+as in section 75. The averages use either recorded scans or live
+inputs from a shared set of 24 windows. The times are medians in
+milliseconds, except for the 95th percentile. Visibility measures
+Save through its completion callback after showing or hiding one
+window.
+
+| Inputs | Size (MB) | First save | Open | Visibility save | 95th percentile of visibility saves | DerivativeTool Refresh |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 recorded | 0.85 | 1,053 / 1,041 | 885 / 862 | 3.06 / 2.93 | 3.70 / 3.71 | 2.83 / 2.74 |
+| 384 recorded | 2.53 | 1,546 / 1,506 | 1,554 / 1,508 | 3.08 / 3.05 | 4.00 / 4.14 | 2.94 / 2.75 |
+| 1,536 recorded | 8.21 | 3,038 / 3,039 | 4,155 / 3,935 | 2.97 / 3.01 | 3.37 / 3.87 | 2.78 / 2.83 |
+| 64 live | 0.64 | 1,326 / 1,335 | 936 / 930 | 2.93 / 2.95 | 3.32 / 3.39 | 2.87 / 2.89 |
+| 384 live | 0.88 | 1,330 / 1,316 | 965 / 952 | 3.01 / 2.92 | 3.54 / 3.45 | 2.83 / 2.75 |
+| 1,536 live | 1.58 | 1,459 / 1,403 | 1,064 / 1,045 | 3.05 / 2.88 | 3.70 / 3.38 | 2.79 / 2.77 |
+
+Each row includes two first saves per build, so those times are
+approximate. After warmup each build ran ten opens, 128 visibility
+saves and 128 refreshes per row. Across 768 visibility saves per
+build, the median was 3.01 / 2.97 ms. The 95th percentile was
+3.69 / 3.67 ms. The first change to a scan shared by 64 windows
+took 1.90 / 3.38 ms. Section 76 now notifies all affected readers,
+including unopened windows. Later frames took 1.63 / 1.65 ms over
+192 updates per build. These times include queued work and exclude
+recomputing the means. The test checked the status of all 64 readers
+after every frame.
+
+A separate check alternated the builds on the same input. With 1,536
+live inputs, the first and last scans each supplied 64 results.
+The median time for a frame, including queued work, was
+1.16 / 1.15 ms and 1.15 / 1.19 ms respectively. The profiler
+found 172 checkpoint copies for 172 frames at `0d143d904` and none
+at `63c149af4`. With 512 × 512 arrays in a 19.1 MB workspace, the
+times were 1.20 / 1.22 ms and 1.20 / 1.25 ms. Both builds kept
+27 revisions across 320 frame replacements.
+
+**Large workspace.** I added an embedded 1,200 × 512 × 512 Dask
+array of 32-bit floats to the 1,536 live input case. Both files were
+1.02 GB. First save took 4.91 and 3.68 s on section 75 and 3.79 and
+3.64 s on section 76. Median Open took 1.18 / 1.19 s over six warm
+opens each. For these visibility saves I allowed 160 ms for the
+plots to settle before starting the timer. With 32 timed saves per
+window and build, the small scan took 13.39 / 13.05 ms and the large
+volume took 13.03 / 12.60 ms. After 36 saves per workspace, each
+file grew by about 0.73 MB. All 27 revision IDs, both arrays and
+the status of the 64 live results matched after Open.
+
+On section 76 I also alternated immediate saves with saves after
+the same 160 ms pause. Each case included 12 shows and 12 hides
+after warmup. For the small scan the medians were 4.98 and
+12.56 ms. For the volume they were 4.58 and 10.09 ms. Both timers
+started at Save and stopped at the completion callback. The wait
+itself was outside the measurement.
+
+#### Full test runs
+
+At `63c149af4`, PyQt6 passed 14,683 tests and skipped 15. PySide6
+passed 14,681 and skipped 17 in the 54 CI groups. I compared the
+results with a separate collection. Each of the 14,698 tests had
+exactly one outcome on PySide6. All 73 GitHub checks passed.
+
+Two earlier PySide6 runs on this commit stopped in native code on
+macOS. One worker crashed when adding a cursor in the clipboard test.
+The other crashed when painting a curve during a GoldTool save.
+Both used PySide6 6.12.0, the offscreen platform and four workers.
+The cause is unresolved. All 95 clipboard tests passed together.
+The four clipboard cases passed 16 times each. The affected GoldTool
+case passed 16 times. A single Manager completed 16 cycles of both
+workflows on each build. Closing the tools released every tracked
+window and revision. I made no changes to Qt cleanup for these crashes.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
