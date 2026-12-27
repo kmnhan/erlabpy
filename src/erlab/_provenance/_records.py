@@ -90,6 +90,7 @@ class DeclaredInput:
     revision_id: str | None = None
     snapshot_token: str | None = None
     name: str | None = None
+    requires_live: bool = False
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,7 @@ def iter_script_input_bindings(
 def script_input_declarations(
     script_inputs: Sequence[ScriptInput],
     *,
+    requires_live: bool = False,
     resolved_input: Callable[[ScriptInput], bool] | None = None,
     input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
     | None = None,
@@ -187,6 +189,7 @@ def script_input_declarations(
             revision_id=item.revision_id,
             snapshot_token=item.node_snapshot_token,
             name=item.name,
+            requires_live=requires_live and item.node_snapshot_token is not None,
         )
         for item, source in iter_script_input_bindings(
             script_inputs,
@@ -727,8 +730,6 @@ class ImageToolEntry:
     outputs: tuple[tuple[str, str], ...] = ()
     preview_unavailable: bool = False
     tracked_inputs: tuple[ToolInput, ...] = ()
-    # A requested rerun can remain necessary even if every input reverts.
-    tool_invalidation: typing.Literal["stale", "unavailable"] | None = None
     report_variables: tuple[str, ...] = ()
     # False permits refreshing the editor's inputs but requires an explicit run.
     recalculate: bool = True

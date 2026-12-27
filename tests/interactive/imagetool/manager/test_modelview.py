@@ -2443,7 +2443,6 @@ def test_repeated_stale_propagation_does_not_refresh_unchanged_child(
 
         tool = _InfoRefreshTool(test_data, source_spec=full_data())
         uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
-        root = manager._tool_graph.root_wrappers[0]
         refreshed_uids: list[str | None] = []
         info_changes: list[None] = []
         tool.sigInfoChanged.connect(lambda: info_changes.append(None))
@@ -2453,14 +2452,14 @@ def test_repeated_stale_propagation_does_not_refresh_unchanged_child(
             lambda target_uid=None: refreshed_uids.append(target_uid),
         )
 
-        manager._lineage_controller._propagate_source_state_from_uid(root.uid, "stale")
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="stale")
         assert tool.source_state == "stale"
         assert uid in refreshed_uids
         assert info_changes == [None]
 
         refreshed_uids.clear()
         info_changes.clear()
-        manager._lineage_controller._propagate_source_state_from_uid(root.uid, "stale")
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="stale")
         assert refreshed_uids == []
         assert info_changes == []
 

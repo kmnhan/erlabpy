@@ -401,7 +401,6 @@ class _ManagedWindowNode(QtCore.QObject):
             tuple[pathlib.Path, str], xr.Dataset
         ] = {}
         self._workspace_tool_data_references: dict[str, dict[str, typing.Any]] = {}
-        self._source_state: _ManagedWindowNode._source_state_type = "fresh"
         self._source_auto_update: bool = False
         self._output_id: str | None = None
         self._derivation_display_rows_cache: (
@@ -736,7 +735,6 @@ class _ManagedWindowNode(QtCore.QObject):
             yield tool.sigDataChanged, self._handle_tool_data_changed
         yield tool.sigProvenanceChanged, self._handle_tool_provenance_changed
         yield tool._sigSourceRefreshAborted, self._handle_tool_source_refresh_aborted
-        yield tool._sigInputStateChanged, self._set_source_state
 
     def _prepare_tool_window(
         self, tool: erlab.interactive.utils.ToolWindow, rollback: contextlib.ExitStack
@@ -2277,6 +2275,8 @@ class _ManagedWindowNode(QtCore.QObject):
 
         rollback.callback(restore)
         self._stage_displayed_snapshot_token()
+        if revision_id == self.current_revision_id:
+            self._snapshot_token = self.source_snapshot_token
         self.bind_displayed_revision(revision_id)
 
     def bind_displayed_revision(self, revision_id: str) -> None:
@@ -2433,7 +2433,10 @@ class _ManagedWindowNode(QtCore.QObject):
                     self.manager._provenance_revisions._captured_data(revision_id)
                 )
             self._revision_ids_by_role[data_role] = (token, revision_id)
-            if data_role == "source":
+            if data_role == "source" or (
+                view is None and token == self.source_snapshot_token
+            ):
+                self._revision_ids_by_role["source"] = (token, revision_id)
                 self._legacy_source_history_id = None if graph_owned else revision_id
         return revision_id
 
@@ -2580,12 +2583,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @property
     def source_state(self) -> _source_state_type:
-        graph = self.graph
-        if graph.has_calculation(self.uid):
-            return graph.source_state(self.uid)
-        if self.tool_window is not None:
-            return self.tool_window.source_state
-        return self._source_state
+        return self.graph.source_state(self.uid)
 
     @property
     def source_auto_update(self) -> bool:
@@ -2649,13 +2647,10 @@ class _ManagedWindowNode(QtCore.QObject):
         tool = self.tool_window
         if tool is None or tool._uses_graph():
             raise ValueError("This tool does not accept output data from a callback.")
-        state = tool.source_state if tool.script_inputs else "fresh"
         if existing is not None:
             node = self.manager._node_for_target(existing)
             node.require_callback_output(self.uid, output_id)
-            node._replace_imagetool_data(
-                data, spec, state=state, propagate_descendants=True
-            )
+            node._replace_imagetool_data(data, spec, propagate_descendants=True)
             return existing
         window = erlab.interactive.itool(data, manager=False, execute=False)
         if not isinstance(window, ImageTool):
@@ -2666,7 +2661,6 @@ class _ManagedWindowNode(QtCore.QObject):
             show=True,
             activate=True,
             provenance_spec=spec,
-            source_state=state,
             output_id=output_id,
         )
 
@@ -2886,7 +2880,7 @@ class _ManagedWindowNode(QtCore.QObject):
         source_binding: ImageToolSelectionSourceBinding | None = None,
         provenance_spec: ToolProvenanceSpec | None = None,
         auto_update: bool = False,
-        state: _source_state_type = "fresh",
+        state: _source_state_type | None = "fresh",
     ) -> None:
         """Bind this node to data selected from its parent ImageTool.
 
@@ -2904,7 +2898,8 @@ class _ManagedWindowNode(QtCore.QObject):
         auto_update
             Whether compatible parent changes should refresh this node automatically.
         state
-            Current refresh state for manager status UI.
+            Initial update request. Pass ``None`` for a layout change that
+            preserves the accepted selection and any outstanding request.
         """
         if not self.is_imagetool:
             raise TypeError("Source bindings are only valid for ImageTool nodes")
@@ -2948,7 +2943,8 @@ class _ManagedWindowNode(QtCore.QObject):
             self.set_displayed_provenance(
                 parent.derive_provenance(source_spec, parent_data)
             )
-        self._set_source_state(state if self.has_source_binding else "fresh")
+        if state is not None:
+            self._set_source_state(state if self.has_source_binding else "fresh")
         self.manager._mark_node_state_dirty(self.uid)
 
     def set_output_binding(
@@ -3113,7 +3109,6 @@ class _ManagedWindowNode(QtCore.QObject):
         source_token = self._source_snapshot_token
         binding = self._source_binding
         auto = self._source_auto_update
-        previous_state = self._source_state
         output = self._output_id
         replay_data = self._replay_source_data
 
@@ -3124,7 +3119,7 @@ class _ManagedWindowNode(QtCore.QObject):
             ):
                 restore_view()
                 self._source_binding, self._source_auto_update = binding, auto
-                self._source_state, self._output_id = previous_state, output
+                self._output_id = output
                 self._snapshot_token, self._source_snapshot_token = (
                     snapshot,
                     source_token,
@@ -3249,6 +3244,14 @@ class _ManagedWindowNode(QtCore.QObject):
             self._publish_snapshot_token(
                 defer_refresh=not propagate_descendants or bind_revision_before_refresh
             )
+        if (
+            state == "fresh"
+            and self.has_source_binding
+            and not self.manager._operations.installing(self.uid)
+            and not self.graph.has_calculation(self.uid)
+            and (source := self.graph.image_input(self.uid)) is not None
+        ):
+            self.graph.declare_inputs(self.uid, (self.graph.selection_input(source),))
         self._set_source_state(state)
         self.manager._mark_node_data_dirty(self.uid)
         if propagate_descendants:
@@ -3259,10 +3262,6 @@ class _ManagedWindowNode(QtCore.QObject):
             if state == "fresh":
                 self.manager._lineage_controller._propagate_source_change_from_uid(
                     self.uid
-                )
-            else:
-                self.manager._lineage_controller._propagate_source_state_from_uid(
-                    self.uid, state
                 )
 
     def replace_external_data(
@@ -3461,12 +3460,6 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         if tool_window.source_state == "fresh":
             manager._lineage_controller._propagate_source_change_from_uid(self.uid)
-        else:
-            manager._lineage_controller._propagate_source_state_from_uid(
-                self.uid,
-                tool_window.source_state,
-            )
-        if tool_window.source_state == "fresh":
             manager._lineage_controller._resume_pending_source_refreshes(self.uid)
 
     @QtCore.Slot(bool)
@@ -3487,10 +3480,6 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         if self._suspend_descendant_signal_propagation:
             return
-        manager._lineage_controller._propagate_source_state_from_uid(
-            self.uid,
-            tool_window.source_state,
-        )
         manager._lineage_controller._resume_pending_source_refreshes(
             self.uid,
             require_self_refresh=True,
@@ -3508,31 +3497,31 @@ class _ManagedWindowNode(QtCore.QObject):
         self.manager._mark_node_state_dirty(self.uid)
 
     def _set_source_state(self, state: _source_state_type) -> None:
-        operations = self.manager._operations
-        if not operations.graph.has_recipe(self.uid):
-            tool = self.tool_window
-            if operations.graph.has_calculation(self.uid):
-                graph = operations.graph
-                if (
-                    request := graph.pending_request(self.uid)
-                ) is not None and not graph.request_current(request):
-                    graph.abort_tool(request)
-                if tool is not None:
-                    tool._refresh_source_status_widget()
-            else:
-                if self._source_state == state and (
-                    tool is None or tool.source_state == state
-                ):
-                    return
-                self._source_state = state
-                if tool is not None and tool.source_state != state:
-                    tool._set_source_state(state)
-            # Reflecting a graph notification is not a new tool invalidation.
-            if not operations.installing(
-                self.uid
-            ) and not operations.graph.has_calculation(self.uid):
-                operations.graph.set_checkpoint_stale(self.uid, stale=state != "fresh")
-        self._notify_change(_ManagedNodeChange.ROW)
+        """Report a callback result, failure or explicit request to the graph."""
+        if not self.manager._operations.installing(
+            self.uid
+        ) and not self.graph.has_calculation(self.uid):
+            self.graph.set_checkpoint_stale(
+                self.uid, stale=state != "fresh", unavailable=state == "unavailable"
+            )
+
+    def refresh_source_status(self) -> None:
+        """Refresh the UI without issuing a new request for a calculation."""
+        graph = self.graph
+        if (
+            request := graph.pending_request(self.uid)
+        ) is not None and not graph.request_current(request):
+            graph.abort_tool(request)
+        if self.tool_window is not None:
+            self.tool_window._refresh_source_status_widget()
+            self.tool_window.sigInfoChanged.emit()
+        change = _ManagedNodeChange.ROW
+        if self.source_state == "fresh":
+            # Reset can unblock another input of a callback without changing
+            # this window's data or sending a new snapshot.
+            change |= _ManagedNodeChange.DEPENDENTS
+        self._notify_change(change)
+        self.manager._schedule_details_refresh(self.uid)
         self.manager._mark_node_state_dirty(self.uid)
 
     def current_source_data(self) -> xr.DataArray:
@@ -3805,14 +3794,12 @@ class _ManagedWindowNode(QtCore.QObject):
             return False
         if self._output_id is not None:
             if not self._source_auto_update:
-                self._set_source_state("stale")
                 return False
             if (source := self.image_source_uid) is not None and graph.has_calculation(
                 source
             ):
                 return self._update_from_parent_source()
         if self.imagetool is None:
-            self._set_source_state("stale")
             return False
         return self._refresh_bound_image(parent_data, automatic=True)
 
@@ -3828,9 +3815,6 @@ class _ManagedWindowNode(QtCore.QObject):
                     self._set_source_state("unavailable")
                     return False
                 if parent.source_state != "fresh":
-                    manager._lineage_controller._propagate_source_state_from_uid(
-                        self.uid, parent.source_state
-                    )
                     return False
                 if manager._operations.graph.has_calculation(parent.uid):
                     manager._operations.submit_tool_output(
@@ -3863,7 +3847,6 @@ class _ManagedWindowNode(QtCore.QObject):
                         source_spec, parent_data
                     )
                 if automatic and not self._source_auto_update:
-                    self._set_source_state("stale")
                     return False
                 publication.require_current_for_publication()
                 self._replace_imagetool_data(
@@ -3875,12 +3858,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 )
                 publication.publish()
         except Exception:
-            if automatic:
-                self._set_source_state("unavailable")
-            else:
-                manager._lineage_controller._propagate_source_state_from_uid(
-                    self.uid, "unavailable"
-                )
+            self._set_source_state("unavailable")
             return False
         return True
 
@@ -3957,9 +3935,7 @@ class _ManagedWindowNode(QtCore.QObject):
             and self.pending_workspace_payload is None
         ):
             # A detached node has no source. A deferred window still has one.
-            self.manager._lineage_controller._propagate_source_state_from_uid(
-                self.uid, "unavailable"
-            )
+            self._set_source_state("unavailable")
             return
         self.manager._lineage_controller._propagate_source_change_from_uid(
             self.uid, parent_data if isinstance(parent_data, xr.DataArray) else None

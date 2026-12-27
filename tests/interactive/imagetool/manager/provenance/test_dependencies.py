@@ -4680,11 +4680,273 @@ def test_rolling_back_a_first_read_keeps_the_requested_update(manager_context):
         assert graph.live_sources(uid) == (manager._node_for_target(0).uid,)
 
 
-@pytest.mark.parametrize("source", ["direct", "intermediate", "reopen"])
-@pytest.mark.parametrize("reader", [False, True])
+@pytest.mark.parametrize("role", ["source", "displayed"])
+def test_first_unfiltered_capture_keeps_both_roles_on_one_revision(
+    manager_context, role
+):
+    from erlab._provenance._operations import NormalizeOperation
+
+    scan = xr.DataArray(20 + np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        first = node.revision_id_for_role(role)
+        assert (
+            node.revision_id_for_role("source")
+            == node.revision_id_for_role("displayed")
+            == first
+        )
+
+        area = node.slicer_area
+        area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
+        )
+        assert node.revision_id_for_role("source") == first
+        assert node.revision_id_for_role("displayed") != first
+        area.apply_filter_operation(None, emit_edited=True)
+        assert node.revision_id_for_role("displayed") == first
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_pending_request_before_attachment_survives_reopen(
+    manager_context, tmp_path, native
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = DerivativeTool(scan) if native else _ManagedUnaryTool(scan)
+        tool.set_script_inputs(
+            tool.script_inputs or (ScriptInput(name="data"),),
+            primary_input="data",
+            state="stale",
+        )
+        assert tool.source_state == "stale"
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        assert tool.source_state == "stale"
+        _reopen_history(manager, 0, tmp_path / "request.itws")
+        graph = manager._operations.graph
+        assert graph.is_stale(uid)
+        assert graph.dependency_status(uid) == "current"
+        assert manager.get_childtool(uid).source_state == "stale"
+        assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+        assert not graph.is_stale(uid)
+
+
+@pytest.mark.parametrize("action", ["duplicate", "chunk"])
 @pytest.mark.parametrize("requested", [False, True])
+def test_selection_keeps_its_accepted_snapshot(manager_context, requested, action):
+    from erlab._provenance._operations import ChunkOperation, NormalizeOperation
+
+    scan = xr.DataArray(20 + np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        uid = manager.add_imagetool_child(
+            itool(scan, manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=full_data(),
+            source_auto_update=False,
+            source_state="stale" if requested else "fresh",
+        )
+        area = manager.get_imagetool(0).slicer_area
+        area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
+        )
+        manager._flush_idle_work(force=True)
+        assert manager._child_node(uid).source_state == "stale"
+        if action == "duplicate":
+            duplicate = manager._node_for_target(manager.duplicate_imagetool(0))
+            (target,) = duplicate._childtool_indices
+            area = duplicate.slicer_area
+        else:
+            target = uid
+            manager._operations.change_calculation_layout(
+                manager._child_node(uid), ChunkOperation(chunks={"x": 2})
+            )
+        assert manager.dependency_status_for_uid(target) == "changed"
+        area.apply_filter_operation(None, emit_edited=True)
+        manager._flush_idle_work(force=True)
+        assert manager.dependency_status_for_uid(target) == "current"
+        assert manager._child_node(target).source_state == (
+            "stale" if requested else "fresh"
+        )
+        if action == "duplicate":
+            assert manager._child_node(uid).source_state == "stale"
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_reset_display_restores_selection_and_figure(manager_context, tmp_path, reopen):
+    from erlab._provenance._operations import NormalizeOperation
+
+    scan = xr.DataArray(
+        20 + np.arange(12.0).reshape(3, 4),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        cut = scan.isel(y=slice(0, 2))
+        child = manager.add_imagetool_child(
+            itool(cut, manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=selection(IselOperation(kwargs={"y": slice(0, 2)})),
+            source_auto_update=False,
+        )
+        figure = manager.create_figure_from_targets((0,), show=False)
+        assert figure is not None
+
+        def check(changed):
+            for uid in (child, figure):
+                assert manager._operations.graph.is_stale(uid) is changed
+                assert manager.dependency_status_for_uid(uid) == (
+                    "changed" if changed else "current"
+                )
+                assert manager._child_node(uid).source_state == (
+                    "stale" if changed else "fresh"
+                )
+
+        area = manager.get_imagetool(0).slicer_area
+        check(False)
+        area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
+        )
+        manager._flush_idle_work(force=True)
+        check(True)
+        if reopen:
+            _reopen_history(manager, 0, tmp_path / "filtered.itws")
+            area = manager.get_imagetool(0).slicer_area
+            check(True)
+            assert manager._child_node(figure).tool_window is None
+        area.apply_filter_operation(None, emit_edited=True)
+        manager._flush_idle_work(force=True)
+        check(False)
+        xr.testing.assert_identical(
+            manager.get_imagetool(child).slicer_area.displayed_data, cut
+        )
+        if reopen:
+            assert manager._child_node(figure).tool_window is None
+
+
+def test_auto_resumes_after_reset_of_another_input(manager_context):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(20 + np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        for value in (scan, xr.zeros_like(scan)):
+            manager.add_imagetool(
+                itool(value, manager=False, execute=False), show=False
+            )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tool = _ReloadCountingManagedSumTool(scan * 2)
+        uid = manager.add_childtool(
+            tool, script_inputs={"data": 2, "weights": 1}, show=False
+        )
+        tool.set_script_inputs(
+            tool.script_inputs, primary_input="data", auto_update=True
+        )
+        area = manager.get_imagetool(0).slicer_area
+        area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
+        )
+        tools[1].replace(scan)
+        manager._flush_idle_work(force=True)
+        assert tool.source_state == "stale"
+        assert tool.update_calls == 0
+        area.apply_filter_operation(None, emit_edited=True)
+        manager._flush_idle_work(force=True)
+        assert manager.dependency_status_for_uid(uid) == "current"
+        assert tool.update_calls == 1
+        xr.testing.assert_identical(tool.tool_data, scan * 3)
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_duplicate_filtered_callback_keeps_only_requested_work(
+    manager_context, requested
+):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(20 + np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tool = _ManagedUnaryTool(scan * 2)
+        manager.add_childtool(tool, script_inputs={"data": 1}, show=False)
+        area = manager.get_imagetool(0).slicer_area
+        area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
+        )
+        if requested:
+            tool.set_script_inputs(
+                tool.script_inputs, primary_input="data", state="stale"
+            )
+        duplicate = manager._node_for_target(manager.duplicate_imagetool(1))
+        (uid,) = duplicate._childtool_indices
+        assert manager.dependency_status_for_uid(uid) == "changed"
+        area.apply_filter_operation(None, emit_edited=True)
+        manager._flush_idle_work(force=True)
+        assert manager.dependency_status_for_uid(uid) == "current"
+        assert manager.get_childtool(uid).source_state == (
+            "stale" if requested else "fresh"
+        )
+        assert tool.source_state == ("stale" if requested else "fresh")
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_delta_save_records_a_request_while_an_input_is_stale(
+    qtbot, manager_context, tmp_path, native
+):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _request_workspace_save_and_wait,
+    )
+
+    path = tmp_path / "request.itws"
+    scan = xr.DataArray(20 + np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tool = DerivativeTool(2 * scan) if native else _ManagedUnaryTool(2 * scan)
+        if native:
+            tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        uid = manager.add_childtool(tool, script_inputs={"data": 1}, show=False)
+        _reopen_history(manager, 0, path)
+        tool = manager.get_childtool(uid)
+        area = manager.get_imagetool(0).slicer_area
+        area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
+        )
+        manager._flush_idle_work(force=True)
+        assert tool.source_state == "stale"
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        assert not manager.is_workspace_modified
+
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="stale")
+        manager._flush_idle_work(force=True)
+        assert manager.is_workspace_modified
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        manager.get_imagetool(0).slicer_area.apply_filter_operation(
+            None, emit_edited=True
+        )
+        manager._flush_idle_work(force=True)
+        assert manager.dependency_status_for_uid(uid) == "current"
+        assert manager.get_childtool(uid).source_state == "stale"
+
+
+@pytest.mark.parametrize("source", ["direct", "intermediate", "reopen", "import"])
+@pytest.mark.parametrize("reader", [False, True])
+@pytest.mark.parametrize("request_at", ["never", "before", "during"])
 def test_reset_filter_restores_callback_and_its_readers(
-    manager_context, tmp_path, source, reader, requested
+    manager_context, tmp_path, source, reader, request_at
 ):
     from erlab._provenance._operations import NormalizeOperation
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
@@ -4710,7 +4972,7 @@ def test_reset_filter_restores_callback_and_its_readers(
             result = manager.add_childtool(
                 derivative, script_inputs={"data": uid}, show=False
             )
-        if requested:
+        if request_at == "before":
             tool.set_script_inputs(
                 tool.script_inputs, primary_input="data", state="stale"
             )
@@ -4723,14 +4985,31 @@ def test_reset_filter_restores_callback_and_its_readers(
         assert graph.dependency_status(uid) == "changed"
         if reader:
             assert graph.is_stale(result)
+        if request_at == "during":
+            tool.set_script_inputs(
+                tool.script_inputs, primary_input="data", state="stale"
+            )
         if source == "reopen":
             _reopen_history(manager, 0, tmp_path / "reset.itws")
             area = manager.get_imagetool(0).slicer_area
             graph = manager._operations.graph
+        elif source == "import":
+            path = tmp_path / "import.itws"
+            controller = manager._workspace_controller
+            controller.saving._save_workspace_document(path)
+            assert controller.loading._load_workspace_file(
+                path, replace=False, associate=False, mark_dirty=True, select=False
+            )
+            area = manager.get_imagetool(2).slicer_area
+            (uid,) = manager._node_for_target(3)._childtool_indices
+            if reader:
+                (result,) = manager._child_node(uid)._childtool_indices
+            assert graph.dependency_status(uid) == "changed"
         area.apply_filter_operation(None, emit_edited=True)
         manager._flush_idle_work(force=True)
         assert graph.dependency_status(uid) == "current"
         tool = manager.get_childtool(uid)
+        requested = request_at != "never"
         assert tool.source_state == ("stale" if requested else "fresh")
         assert tool.update_calls == 0
         if reader:
@@ -10161,9 +10440,7 @@ def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_deta
         graph.set_recipe(child, Recipe.bind(rows, Follow(alternate.uid)))
         assert manager._child_node(child).has_source_binding
         assert manager._child_node(legacy).source_state == "stale"
-        manager._lineage_controller._propagate_source_state_from_uid(
-            parent.uid, "unavailable"
-        )
+        graph.set_checkpoint_stale(parent.uid, stale=True, unavailable=True)
         assert manager._child_node(legacy).source_state == "stale"
         manager._flush_idle_work(force=True)
 
@@ -10188,8 +10465,7 @@ def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_deta
         late_child = manager.add_imagetool_child(
             window(scan), child, show=False, source_spec=full_data()
         )
-        assert manager._child_node(late_child).source_state == "fresh"
-        manager._lineage_controller._propagate_source_change_from_uid(parent.uid)
+        assert graph.is_stale(late_child)
         assert manager._child_node(late_child).source_state == "stale"
 
 

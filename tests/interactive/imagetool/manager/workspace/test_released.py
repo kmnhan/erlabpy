@@ -235,6 +235,99 @@ def test_released_program_follows_scan_before_first_use(
         assert not graph.is_stale(result.uid)
 
 
+@pytest.mark.parametrize("open_editor", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_update_through_an_unopened_program(
+    manager_context, tmp_path, monkeypatch, accept_dialog, open_editor, reopen
+):
+    from erlab.interactive.imagetool.manager._workspace import _controller
+
+    def update(dialog):
+        assert dialog.update_button.isVisible()
+        assert dialog.update_button.isEnabled()
+        dialog.update_button.click()
+
+    original = _released_workspace(tmp_path, "v3.30.1-console-derivative")
+    with manager_context() as manager:
+        graph = _open(manager, original)
+        workspace = manager._workspace_controller
+        if reopen:
+            saved = tmp_path / "saved.itws"
+            workspace.saving._save_workspace_document(saved)
+            graph = _open(manager, saved)
+        monkeypatch.setattr(_controller, "confirm_code_trust", _reject_read)
+        program = manager._node_for_target(1)
+        (editor,) = program._childtool_indices
+        node = manager._child_node(editor)
+        (output,) = node._childtool_indices
+        if open_editor:
+            manager.show_childtool(editor)
+        source = manager.get_imagetool(0).slicer_area
+        operation = BoxcarFilterOperation(size={"x": 3})
+        expected = (operation.apply(source.displayed_data) * 2).T
+        source.apply_filter_operation(operation, emit_edited=True)
+        manager._flush_idle_work(force=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(_RevisionCheckpointSource, "read_data", _reject_read)
+            for uid in (program.uid, editor, output):
+                assert graph.is_stale(uid)
+                assert manager.dependency_status_for_uid(uid) == "changed"
+            manager.tree_view.clearSelection()
+            select_child_tool(manager, editor)
+            manager._update_info()
+            if not open_editor:
+                assert node.tool_window is None
+            assert node.source_state == "stale"
+        monkeypatch.setattr(_controller, "confirm_code_trust", lambda *a, **kw: True)
+        workspace.review_and_approve_workspace_code_trust()
+        accept_dialog(manager.source_update_action.trigger, pre_call=update)
+        xr.testing.assert_identical(manager.get_childtool(editor).tool_data, expected)
+        assert not graph.is_stale(editor)
+        assert node.source_state == "fresh"
+
+
+@pytest.mark.parametrize("console_first", [False, True])
+def test_same_unfiltered_scan_used_by_console_and_concatenate(
+    manager_context, tmp_path, console_first
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    case = "console-concat" if console_first else "concat-console"
+    original = _released_workspace(tmp_path, f"v3.30.1-{case}")
+    saved = tmp_path / "saved.itws"
+    with manager_context() as manager:
+
+        def check(status):
+            result = manager._node_for_target(2 if console_first else 3)
+            concat = manager._node_for_target(3 if console_first else 2)
+            assert manager.dependency_status_for_uid(result.uid) == status
+            assert manager.dependency_status_for_uid(concat.uid) == "current"
+
+        for path in (original, saved):
+            _open(manager, path)
+            result = manager._node_for_target(2 if console_first else 3)
+
+            check("current")
+            tools = ToolsNamespace(manager)
+            _ = tools[0] + 1
+            check("current")
+            _ = tools[2 if console_first else 3] + 1
+            check("current")
+            area = manager.get_imagetool(0).slicer_area
+            expected = area.displayed_data * 2
+            area.apply_filter_operation(
+                BoxcarFilterOperation(size={"x": 3}), emit_edited=True
+            )
+            manager._flush_idle_work(force=True)
+            check("changed")
+            area.apply_filter_operation(None, emit_edited=True)
+            manager._flush_idle_work(force=True)
+            check("current")
+            xr.testing.assert_identical(result.current_public_data(), expected)
+            if path == original:
+                manager._workspace_controller.saving._save_workspace_document(saved)
+
+
 @pytest.mark.parametrize("read_first", [False, True])
 def test_replace_after_close_keeps_the_last_input(
     manager_context, unsigned_console_workspace, monkeypatch, read_first, tmp_path
@@ -1015,11 +1108,12 @@ def test_released_mesh_outputs_keep_accepted_values_until_refresh(
                 assert node.parent_uid == editor
                 assert node.output_id == f"meshtool.{result}_output"
                 if path == saved:
-                    # These outputs still rely on the editor callback.
+                    # The editor owns Auto. The graph owns freshness.
+                    assert node.source_state == "stale"
                     attrs = _current_workspace_payload_attrs(
                         path, f"0/childtools/{editor}/childtools/{uid}"
                     )
-                    assert attrs["manager_node_source_state"] == "stale"
+                    assert "manager_node_source_state" not in attrs
                     assert attrs["manager_node_source_auto_update"] is False
                 assert node.provenance_spec.active_name == result
                 assert node.provenance_spec.replay_inputs[0].node_uid == root.uid

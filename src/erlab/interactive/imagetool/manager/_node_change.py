@@ -5,23 +5,6 @@ from __future__ import annotations
 __all__ = ["_ManagedNodeChange"]
 
 import enum
-import typing
-
-if typing.TYPE_CHECKING:
-    from collections.abc import Iterable
-
-_SourceState = typing.Literal["fresh", "stale", "unavailable"]
-
-
-def _combine_source_states(states: Iterable[_SourceState]) -> _SourceState:
-    """Return the most severe state from a set of source states."""
-    aggregate: _SourceState = "fresh"
-    for state in states:
-        if state == "unavailable":
-            return "unavailable"
-        if state == "stale":
-            aggregate = "stale"
-    return aggregate
 
 
 class _ManagedNodeChange(enum.Flag):

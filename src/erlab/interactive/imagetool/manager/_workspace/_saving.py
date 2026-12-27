@@ -687,7 +687,6 @@ class _WorkspaceSaver:
                 source_spec.model_dump(mode="json")
             )
         if kind == "imagetool" and (source_spec is not None or output_id is not None):
-            ds.attrs["manager_node_source_state"] = node.source_state
             ds.attrs["manager_node_source_auto_update"] = bool(node.source_auto_update)
         return ds
 
@@ -750,6 +749,9 @@ class _WorkspaceSaver:
                 node,
                 kind="imagetool",
             )
+            if graph_results is None and node.has_source_binding:
+                # A standalone export has no graph document.
+                ds.attrs["manager_node_source_state"] = node.source_state
         elif (pending_ds := self.pending_calculation_dataset(node)) is not None:
             constructor[f"{path}/tool"] = pending_ds
         else:
@@ -783,6 +785,8 @@ class _WorkspaceSaver:
                 ),
             ):
                 ds = tool.to_dataset()
+                if graph_results is not None:
+                    ds.attrs.pop(_persistence_constants.TOOL_SOURCE_STATE_ATTR, None)
             ds.attrs.pop(
                 _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR,
                 None,
@@ -1449,11 +1453,12 @@ class _WorkspaceSaver:
             attrs[_persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR] = json.dumps(
                 source_spec.model_dump(mode="json")
             )
+        attrs.pop("manager_node_source_state", None)
         if source_spec is None and output_id is None:
-            attrs.pop("manager_node_source_state", None)
             attrs.pop("manager_node_source_auto_update", None)
         else:
-            attrs["manager_node_source_state"] = node.source_state
+            if stored_attrs is not None:
+                attrs["manager_node_source_state"] = node.source_state
             attrs["manager_node_source_auto_update"] = bool(node.source_auto_update)
         return attrs
 
@@ -1512,13 +1517,12 @@ class _WorkspaceSaver:
                 _persistence_constants.TOOL_SOURCE_BINDING_ATTR,
             )
         )
+        attrs.pop(_persistence_constants.TOOL_SOURCE_STATE_ATTR, None)
         if has_saved_inputs:
-            attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] = node.source_state
             attrs[_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR] = bool(
                 node.source_auto_update
             )
         else:
-            attrs.pop(_persistence_constants.TOOL_SOURCE_STATE_ATTR, None)
             attrs.pop(_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR, None)
         attrs.pop(_persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR, None)
         attrs.pop(_persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR, None)

@@ -730,9 +730,6 @@ class _Entry(_Record):
     tracked_inputs: tuple[_ToolOperand, ...] = pydantic.Field(
         default=(), exclude_if=lambda value: not value
     )
-    tool_invalidation: typing.Literal["stale", "unavailable"] | None = pydantic.Field(
-        default=None, exclude_if=lambda value: value is None
-    )
 
 
 class GraphDocument(_Record):
@@ -742,8 +739,16 @@ class GraphDocument(_Record):
     revisions: dict[_Id, _Revision]
     entries: dict[_Id, _Entry]
     closed: dict[_Id, dict[_Id, _Id]]
-    pending_updates: tuple[_Id, ...] = pydantic.Field(
-        default=(), exclude_if=lambda value: not value
+    # Named programs already record the version of each operand. Live image
+    # selections have only their parent and operation in the window payload.
+    selection_versions: dict[_Id, tuple[_Id | None, _Id | None]] = pydantic.Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    unfiltered_views: dict[_Id, dict[_Id, _Id]] = pydantic.Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    pending_updates: dict[_Id, typing.Literal["stale", "unavailable"]] = pydantic.Field(
+        default_factory=dict, exclude_if=lambda value: not value
     )
 
     def check_shared_revisions(self, graph: ProvenanceGraph) -> None:
@@ -890,7 +895,6 @@ class GraphDocument(_Record):
                     outputs=dict(row.outputs),
                     preview_unavailable=row.preview_unavailable,
                     recalculate=row.recalculate,
-                    tool_invalidation=row.tool_invalidation,
                     report_variables=row.report_variables,
                     tracked_inputs=tuple(
                         _ToolOperand.capture(item, binding(item.source))
@@ -903,9 +907,17 @@ class GraphDocument(_Record):
                 uid: {role: ref.record.revision_id for role, ref in roles.items()}
                 for uid, roles in graph._closed.items()
             },
-            pending_updates=tuple(
-                uid for uid, reader in graph._declared.items() if reader.invalidated
-            ),
+            unfiltered_views=graph._unfiltered_views,
+            selection_versions={
+                uid: (reader.inputs[0].revision_id, reader.inputs[0].snapshot_token)
+                for uid, reader in graph._declared.items()
+                if len(reader.inputs) == 1 and reader.inputs[0].name is None
+            },
+            pending_updates={
+                uid: state.request
+                for uid, state in graph._stale.items()
+                if state.request
+            },
         )
 
     def restore(
@@ -1155,7 +1167,6 @@ class GraphDocument(_Record):
                 outputs=outputs,
                 preview_unavailable=saved_entry.preview_unavailable,
                 recalculate=saved_entry.recalculate,
-                tool_invalidation=saved_entry.tool_invalidation,
                 report_variables=saved_entry.report_variables,
                 tracked_inputs=tuple(
                     ToolInput(
@@ -1195,6 +1206,11 @@ class GraphDocument(_Record):
             raise ValueError(
                 f"Workspace is missing graph checkpoints: {sorted(missing)}"
             )
+        for old, views in self.unfiltered_views.items():
+            if old in open_entries or old in self.closed:
+                staged._unfiltered_views[open_entries.get(old) or window(old)] = {
+                    revision(view): revision(source) for view, source in views.items()
+                }
         # Resolve every selector before pruning the outputs of a closed tool.
         sources = {
             uid: staged._entry_sources(entry) for uid, entry in staged._entries.items()
@@ -1203,7 +1219,6 @@ class GraphDocument(_Record):
         # The same import can supply both an earlier calculation and the
         # window that uses it. Resolve these references before pruning closed data.
         if window_inputs is not None:
-            requested = set(self.pending_updates)
             for old, uid in open_entries.items():
                 # A checkpoint can hold a tool's output without its calculation.
                 if staged.has_calculation(uid):
@@ -1211,8 +1226,21 @@ class GraphDocument(_Record):
                 inputs = graph.declared_inputs(uid) or staged.resolve_inputs(
                     window_inputs(old)
                 )
+                if old in self.selection_versions:
+                    if len(inputs) != 1 or inputs[0].name is not None:
+                        raise ValueError(
+                            "A saved image selection needs one live parent"
+                        )
+                    saved_key, token = self.selection_versions[old]
+                    inputs = (
+                        replace(
+                            inputs[0],
+                            revision_id=revision(saved_key) if saved_key else None,
+                            snapshot_token=token,
+                        ),
+                    )
                 if inputs:
-                    reader = _PendingReader(inputs, invalidated=old in requested)
+                    reader = _PendingReader(inputs)
                     attach.declarations[uid] = reader
                     sources[uid] = reader.sources()
         graph._check_cycles(sources)
@@ -1224,23 +1252,24 @@ class GraphDocument(_Record):
             if (
                 row.tracked_inputs
                 and uid not in staged._stale
-                and (
-                    row.tool_invalidation
-                    or staged._tool_inputs_changed(row.tracked_inputs)
-                )
+                and staged._tool_inputs_changed(row.tracked_inputs)
             ):
                 raise ValueError("Tool claims to use the current inputs")
         # A released workspace can already have declared readers. Use the same
         # edge replacement as a live edit, including when a recipe takes over.
         attach.entries = staged._entries
         attach.roots = staged._entry_roots
-        attach.stale = staged._stale
+        attach.stale = set(staged._stale)
+        for old, request in self.pending_updates.items():
+            if old in open_entries:
+                attach.requests[open_entries[old]] = request
         for uid, parents in sources.items():
             if uid in graph._declared:
                 if not staged.has_calculation(uid):
                     continue
                 attach.declarations[uid] = None
             attach.index_sources(uid, None, parents)
+        graph._unfiltered_views.update(staged._unfiltered_views)
         graph._files.update(staged._files)
         graph._revisions.update(staged._revisions)
         graph._displayed.update(staged._displayed)

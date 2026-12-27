@@ -45,6 +45,9 @@ settings policy. The graph runs native operations locally.
 edge corrections and which uses of approved fit objects can run locally.
 [Section 73](#73-inputs-and-approval-across-workflows) keeps the inputs
 of a replaced calculation and the approval of unchanged code.
+[Section 75](#75-dependency-ownership-from-the-first-load) registers
+dependencies before opening a window. [Section 76](#76-freshness-before-first-use)
+defines when a result needs an update, including before its first read.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -6547,6 +6550,91 @@ sources and readers, including each data role and indirect dependencies.
 It covered 3,794 input edits, 152 first reads, 747 copied windows,
 316 removals and 370 changes to update requests. The graph rejected
 all 898 attempted cycles.
+
+### 76. Freshness before first use
+
+At `9e9427d35`, a scan feeds a saved calculation, a tool and a native
+result in sequence. Filter the scan. The graph reports that the first
+two readers need an update and the last result is current. Read the
+saved calculation before filtering and all three need an update.
+The same graph has the same edges in both cases. In the Manager,
+Automatic Updates can hide Update Now until the user opens the editor.
+
+**Rule.** Opening a window or reading a value can supply data for a
+calculation. It must leave the accepted input versions, outstanding
+requests and update decisions unchanged. The graph owns these decisions
+from registration through removal. A standalone tool keeps its own state.
+
+1. **Test the failing sequences first.** Compare each transition with
+   an independent calculation of freshness on small graphs. Vary which
+   windows have been read. Include joins, fixed inputs and changes to
+   the display alone. Use released workspaces to exercise the actual
+   Manager controls. Request a calculation both before and during an
+   input change. Check the result after Reset and after Save and Open.
+2. **Use one propagation rule.** Register the inputs used by each
+   reader and follow the existing reverse index through unopened
+   calculations. Include readers that join an already stale branch.
+   Publish state changes together. Recheck only the affected branch
+   on reversion. Remove the separate recursive status calculation.
+3. **Preserve input identity.** A source and its unfiltered display
+   can have different stored checkpoint IDs for the same snapshot.
+   Recognize this during migration and first capture. Keep the role
+   of each live input, exact historical values and code approval.
+   A filtered display, another window and a new scan stay distinct.
+4. **Separate a request from the input comparison.** A tool can
+   request an update when its inputs already need one. Only accepting
+   the requested result or withdrawing the request clears it. Preserve
+   the request on failure, cancellation, duplication and reopen.
+   A missing source can still have a usable recorded value.
+5. **Remove Manager freshness decisions.** Use graph state for badges,
+   Update Now, Refresh, Auto and saved results. The Manager supplies
+   changes to external inputs, schedules Qt work and shows the outcome.
+   Remove the feedback from status notifications to graph invalidation.
+6. **Verify the boundary.** Compare unopened and opened paths for
+   native results, saved programs, callback tools, selections and
+   figures. Check complete arrays, notifications and available actions
+   under both Qt bindings. Exercise import, duplication, close, failed
+   first reads and recovery. Compare with `9e9427d35` on fixed branches
+   and workspaces with 64, 384 and 1,536 inputs. A status query must
+   not load an array or approve code. A visibility save must still
+   write only the changed window.
+
+#### Implementation
+
+The graph now follows the same input index before and after a window
+supplies its first array. It compares the accepted versions on the
+affected branch when a scan returns to an earlier revision. A request
+from the tool survives that comparison. The graph publishes all changes
+before notifying observers. Auto retries a waiting calculation when
+the last blocking input becomes current, even if Reset produced no new
+data in the intervening window.
+
+The workspace graph stores outstanding requests and the input version
+of each live image selection. Named inputs already supply their versions.
+A released workspace can identify the same unfiltered snapshot by two
+IDs. Recovery keeps the original IDs for history and code approval. It
+accepts the match only for the same owner and source snapshot. Changing
+the display still affects only readers of that display.
+
+A window reads its badge from the graph. A request made while the badge
+already says stale must still enable Save. Duplicate copies the request
+with the branch. Changing the chunk layout leaves it alone. Window
+attributes supply the old badge only when the workspace has no graph.
+
+#### Regression checks
+
+At `9e9427d35`, the graph and Manager tests reproduced the missed
+downstream update, the hidden Update Now button and the lost request.
+Three files saved by v3.30.1 exercise a console calculation feeding
+DerivativeTool and both orders of Console and Concatenate. The tests
+check the complete result after filtering, opening and updating. They
+reject checkpoint reads and approval prompts during the status check.
+
+A separate check built 50 graphs with joins, both data roles and
+native results. A model based on the active filters and requests
+matched 200,000 status comparisons and 10,563 notifications. It
+included 6,618 filter changes, 2,392 request changes, 705 first
+reads and 778 rolled back reads.
 
 ## Review priorities
 

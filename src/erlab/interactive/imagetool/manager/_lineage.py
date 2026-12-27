@@ -45,10 +45,7 @@ from erlab.interactive.imagetool._provenance._execution import (
     rebuild_script_provenance,
     replay_file_provenance,
 )
-from erlab.interactive.imagetool.manager._node_change import (
-    _combine_source_states,
-    _ManagedNodeChange,
-)
+from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._revisions import (
     _remap_provenance_revision_ids,
 )
@@ -349,52 +346,24 @@ class _LineageController:
         tree_uids: list[str] = []
         for dependent_uid in graph.followers(uid):
             dependent = self._manager._tool_graph.nodes.get(dependent_uid)
-            if dependent is not None and dependent.is_imagetool:
-                self._manager._operations.sync_checkpoint_state(dependent)
-            elif (
+            if (
                 dependent is not None
+                and not dependent.is_imagetool
                 and not graph.has_calculation(dependent_uid)
+                and dependent.source_auto_update
                 and dependent.tool_script_inputs
+                and graph.ready_to_update(dependent_uid)
             ):
-                state = self._tool_input_source_state(dependent)
-                status = graph.dependency_status(dependent_uid)
                 tool = dependent.tool_window
-                if state == "unavailable":
-                    self._propagate_source_state_from_uid(
-                        dependent.uid,
-                        "unavailable",
+                if tool is not None and tool._source_refresh_deferred:
+                    graph.queue_source_refresh(
+                        dependent_uid, dependent_uid, automatic=True
                     )
-                elif (
-                    state == "fresh"
-                    and status == "changed"
-                    and dependent.source_auto_update
-                ):
-                    if tool is not None and tool._source_refresh_deferred:
-                        graph.queue_source_refresh(
-                            dependent_uid,
-                            dependent_uid,
-                            automatic=True,
-                        )
-                    elif not dependent.materialize_pending_workspace_payload():
-                        self._propagate_source_state_from_uid(
-                            dependent_uid, "unavailable"
-                        )
-                    elif not graph.has_calculation(dependent_uid):
-                        # Adopting a released calculation already scheduled its
-                        # native Auto run. Only callbacks still need a request.
-                        self._refresh_tool_inputs(
-                            dependent_uid,
-                            allow_recorded=False,
-                        )
-                elif state == "stale" or status == "changed":
-                    self._propagate_source_state_from_uid(dependent_uid, "stale")
-                elif (
-                    status == "current"
-                    and dependent.source_state == "stale"
-                    and not graph.is_stale(dependent_uid)
-                    and (tool is None or not tool._source_refresh_deferred)
-                ):
-                    self._propagate_source_state_from_uid(dependent_uid, "fresh")
+                elif not dependent.materialize_pending_workspace_payload():
+                    dependent._set_source_state("unavailable")
+                elif not graph.has_calculation(dependent_uid):
+                    # A released native editor schedules Auto when it attaches.
+                    self._refresh_tool_inputs(dependent_uid, allow_recorded=False)
             self._manager._schedule_details_refresh(dependent_uid)
             if self._manager._is_figure_uid(dependent_uid):
                 refresh_figures = True
@@ -403,27 +372,6 @@ class _LineageController:
         self._manager.tree_view.refresh_many(tree_uids)
         if refresh_figures:
             self._manager._figure_collection.sync()
-
-    def _tool_input_source_state(
-        self,
-        node: _ManagedWindowNode,
-        *,
-        state_overrides: Mapping[str, _ManagedWindowNode._source_state_type]
-        | None = None,
-    ) -> _ManagedWindowNode._source_state_type:
-        """Return the aggregate availability state of all live ToolWindow inputs.
-
-        Snapshot changes are separate. A fresh input with a changed snapshot can be
-        refreshed automatically, while a stale input cannot.
-        """
-        overrides = {} if state_overrides is None else state_overrides
-        source_states: list[_ManagedWindowNode._source_state_type] = []
-        for uid in self._manager._operations.graph.live_sources(node.uid):
-            source = self._manager._tool_graph.nodes.get(uid)
-            if source is None:
-                return "unavailable"
-            source_states.append(overrides.get(uid, source.source_state))
-        return _combine_source_states(source_states)
 
     def _script_input_name_for_node(
         self, node: _ImageToolWrapper | _ManagedWindowNode
@@ -1176,7 +1124,7 @@ class _LineageController:
                     logger.exception(
                         "Failed to update %s from named Manager inputs", tool.tool_name
                     )
-                self._propagate_source_state_from_uid(node.uid, "unavailable")
+                node._set_source_state("unavailable")
                 return fail_refresh()
 
             node._sync_input_readers()
@@ -1184,7 +1132,6 @@ class _LineageController:
                 self._propagate_source_change_from_uid(target_uid)
                 self._resume_pending_source_refreshes(target_uid)
             elif tool.source_state != "fresh":
-                self._propagate_source_state_from_uid(target_uid, tool.source_state)
                 if tool._source_refresh_deferred:
                     defer_refresh()
                 else:
@@ -2038,8 +1985,6 @@ class _LineageController:
                         target.uid,
                     )
                 return False
-            if node.source_state != "fresh":
-                self._propagate_source_state_from_uid(current_uid, node.source_state)
             graph.pop_source_refreshes(current_uid)
             return False
 
@@ -2116,54 +2061,6 @@ class _LineageController:
                 self._refresh_source_chain_to_uid(target_uid)
         return self_refresh
 
-    def _propagate_source_state_from_uid(
-        self,
-        uid: str,
-        state: _ManagedWindowNode._source_state_type,
-    ) -> None:
-        graph = self._manager._operations.graph
-        if state == "fresh" and graph.is_stale(uid):
-            raise ValueError("A fresh source needs a current calculation")
-        source = self._manager._tool_graph.nodes.get(uid)
-        if source is not None:
-            source._set_source_state(state)
-            if state == "fresh" and source.tool_window is not None:
-                self._resume_pending_source_refreshes(uid)
-        pending = [uid]
-        seen = {uid}
-        propagated_states = {uid: state}
-        while pending:
-            source_uid = pending.pop()
-            for target_uid in graph.followers(source_uid):
-                if target_uid in seen:
-                    continue
-                target = self._manager._tool_graph.nodes.get(target_uid)
-                if target is None or graph.has_calculation(target_uid):
-                    continue
-                if target.is_imagetool and not target.has_source_binding:
-                    # A stale calculation has not advanced its snapshot yet.
-                    self._manager._operations.sync_checkpoint_state(target)
-                    continue
-                seen.add(target_uid)
-                target_state = propagated_states[source_uid]
-                if not target.is_imagetool:
-                    target_state = self._tool_input_source_state(
-                        target,
-                        state_overrides=propagated_states,
-                    )
-                if target_state == "fresh" and (
-                    state != "fresh"
-                    or target.source_state != "stale"
-                    or graph.dependency_status(target_uid) != "current"
-                    or graph.is_stale(target_uid)
-                ):
-                    # A reverted graph edit unblocks only readers of that same
-                    # snapshot. Other inputs can still need an actual refresh.
-                    continue
-                target._set_source_state(target_state)
-                propagated_states[target_uid] = target_state
-                pending.append(target_uid)
-
     def _propagate_source_change_from_uid(
         self,
         uid: str,
@@ -2173,8 +2070,7 @@ class _LineageController:
         output_id: str | None = None,
     ) -> None:
         graph = self._manager._operations.graph
-        if graph.has_calculation(uid) and graph.is_stale(uid):
-            self._propagate_source_state_from_uid(uid, "stale")
+        if graph.source_state(uid) != "fresh":
             return
         parent = self._manager._node_for_target(uid)
         if parent.is_imagetool and uid in updated_uids:
@@ -2187,12 +2083,7 @@ class _LineageController:
             child = self._manager._tool_graph.nodes.get(child_uid)
             if child is None or not child.is_imagetool:
                 continue
-            if graph.has_calculation(child_uid):
-                # A callback can have joined after the first stale notification.
-                if graph.has_followers(child_uid) and graph.is_stale(child_uid):
-                    self._propagate_source_state_from_uid(child_uid, child.source_state)
-                continue
-            if not child.has_source_binding:
+            if graph.has_calculation(child_uid) or not child.has_source_binding:
                 continue
             if (
                 parent_data is None
@@ -2203,7 +2094,7 @@ class _LineageController:
                 try:
                     parent_data = parent.current_source_data()
                 except Exception:
-                    self._propagate_source_state_from_uid(uid, "unavailable")
+                    child._set_source_state("unavailable")
                     return
             previous_state = child.source_state
             updated = child.handle_parent_source_replaced(parent_data)
@@ -2213,8 +2104,6 @@ class _LineageController:
                 self._propagate_source_change_from_uid(
                     child_uid, updated_uids=updated_uids
                 )
-            elif child.source_state != "fresh":
-                self._propagate_source_state_from_uid(child_uid, child.source_state)
 
     def show_selected(self) -> None:
         """Show selected windows."""

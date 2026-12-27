@@ -7914,7 +7914,8 @@ def test_managed_imagetool_defers_output_without_a_window(manager_context) -> No
 
         for auto_update in (False, True):
             node.set_output_binding("out", auto_update=auto_update)
-            assert not node.handle_parent_source_replaced(data)
+            tool._notify_data_changed()
+            manager._flush_idle_work(force=True)
             assert node.source_state == "stale"
             assert node.window is None
 

@@ -1311,7 +1311,11 @@ class _WorkspaceLoader:
                 "source_auto_update": bool(
                     ds.attrs.get("manager_node_source_auto_update", False)
                 ),
-                "source_state": ds.attrs.get("manager_node_source_state", "fresh"),
+                "source_state": (
+                    ds.attrs.get("manager_node_source_state", "fresh")
+                    if self._incoming_graph is None
+                    else "fresh"
+                ),
             }
             window_visible = _workspace_dataset_window_visible(ds, "itool")
             tool_kwargs: dict[str, typing.Any] = {

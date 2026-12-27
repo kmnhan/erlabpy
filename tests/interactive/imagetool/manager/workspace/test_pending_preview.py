@@ -86,7 +86,8 @@ def test_pending_workspace_imagetool_attrs_optional_metadata(
         assert attrs["manager_node_watched_source_uid"] == "source-uid"
         assert attrs["manager_node_watched_connected"] is False
         assert attrs["manager_node_live_source_spec"]
-        assert attrs["manager_node_source_state"] == "stale"
+        assert "manager_node_source_state" not in attrs
+        assert wrapper.source_state == "stale"
         assert attrs["manager_node_source_auto_update"] is True
 
         wrapper.note = ""
@@ -1029,6 +1030,10 @@ def test_pending_toolwindow_metadata_and_preview_helpers(
                 "tool_cls_qualname": b"example.module:Outer.NestedTool",
                 "tool_data_name": b"source_data",
                 "tool_source_state": b"stale",
+                "tool_script_inputs": json.dumps(
+                    [{"name": "data", "node_uid": "scan"}]
+                ),
+                "tool_primary_input": "data",
                 "figure_composer_preview_cache_png": encoded_png,
             },
         )
@@ -1066,6 +1071,11 @@ def test_pending_toolwindow_metadata_and_preview_helpers(
             == "fresh"
         )
 
+        # A stored badge must not override a later graph decision.
+        text = loader.pending._pending_workspace_tool_info_text(node)
+        assert text is not None
+        assert "stale" not in text
+        node._set_source_state("stale")
         text = loader.pending._pending_workspace_tool_info_text(node)
         assert text is not None
         assert "NestedTool" in text

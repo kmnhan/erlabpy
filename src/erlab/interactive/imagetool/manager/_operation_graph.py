@@ -319,14 +319,17 @@ class _ManagedOperations(QtCore.QObject):
         )
 
     def _source_state_changed(self, uid: str) -> None:
-        # Propagating to a callback can itself update a checkpoint.
-        def propagate() -> None:
-            if self.manager._operations is self and self.graph.has_calculation(uid):
-                self.manager._lineage_controller._propagate_source_state_from_uid(
-                    uid, "stale" if self.graph.is_stale(uid) else "fresh"
-                )
+        """Show the graph's decision after the whole publication is visible."""
 
-        self.graph.dispatch(propagate)
+        def notify() -> None:
+            if (
+                self.manager._operations is self
+                and not self.manager._workspace_state.loading_depth
+                and (node := self.manager._tool_graph.nodes.get(uid)) is not None
+            ):
+                node.refresh_source_status()
+
+        self.graph.dispatch(notify)
 
     def propagate_changes(self, uid: str, installed: Collection[str]) -> None:
         """Refresh remaining parent bindings after all observers have returned."""
@@ -524,11 +527,13 @@ class _ManagedOperations(QtCore.QObject):
                 or node.legacy_output_id is not None
             )
         ):
-            return (
-                DeclaredInput(Follow(node.parent_uid, output_id=node.legacy_output_id)),
-            )
+            source = Follow(node.parent_uid, output_id=node.legacy_output_id)
+            if self.graph.image_input(node.uid) == source:
+                return self.graph.declared_inputs(node.uid)
+            return (self.graph.selection_input(source),)
         return script_input_declarations(
             node.dependency_inputs,
+            requires_live=not node.is_imagetool,
             input_provenance_resolver=self.revisions.input_producer,
         )
 
@@ -652,6 +657,7 @@ class _ManagedOperations(QtCore.QObject):
                     steps, source = (
                         (initial, None) if isinstance(initial, tuple) else ((), initial)
                     )
+                    state = tool.source_state if tool._managed_node is None else "fresh"
                     self.graph.register_tool(
                         node.uid,
                         operands,
@@ -660,6 +666,7 @@ class _ManagedOperations(QtCore.QObject):
                         source=source,
                         recalculate=recalculate,
                         auto=auto,
+                        request=state if state != "fresh" else None,
                     )
                 finally:
                     self._placements.pop(node.uid, None)
@@ -1089,22 +1096,11 @@ class _ManagedOperations(QtCore.QObject):
                     display=display,
                     rollback=observation,
                 )
-                self.sync_checkpoint_state(node)
                 if observation is None:
                     rollback.pop_all()
                 else:
                     observation.enter_context(rollback.pop_all())
         self._bind_observed(node, observation)
-
-    def sync_checkpoint_state(self, node: _ManagedWindowNode) -> None:
-        """Block a graph update until an older named input is current."""
-        uid = node.uid
-        if uid not in self.graph or self.graph.has_calculation(uid):
-            return
-        stale = node.source_state != "fresh"
-        if node.is_imagetool and not node.has_source_binding:
-            stale |= self.manager.dependency_status_for_uid(uid) == "changed"
-        self.graph.set_checkpoint_stale(uid, stale=stale)
 
     def _schedule_tool(
         self, request: ToolRequest, calculate: Callable[[], None]
@@ -1580,7 +1576,7 @@ class _ManagedOperations(QtCore.QObject):
                         node.source_spec.append_operations(operation),
                         provenance_spec=extended,
                         auto_update=node.source_auto_update,
-                        state=node.source_state,
+                        state=None,
                     )
                 elif extended is not None:
                     node.set_displayed_provenance(extended)
@@ -1730,6 +1726,7 @@ class _ManagedOperations(QtCore.QObject):
         if uid not in self.graph:
             node.release_inactive_graph_bindings()
             self.observe_source(node)
+            self.graph.source_changed(uid)
             return
         source = self.graph.source_revision(uid)
         # Only a display publication on the same source can keep its recipe.
@@ -2840,8 +2837,6 @@ class _ManagedOperations(QtCore.QObject):
                     if not self._reload(uid, reloaded_uids, additional, also_open):
                         return False
                 else:
-                    # Refresh can run before the deferred source notification.
-                    self.sync_checkpoint_state(self.manager._node_for_target(uid))
                     if self.graph.refresh(uid) is None:
                         return False
         except (CancelledError, _TrustedProvenanceReplayCancelled):

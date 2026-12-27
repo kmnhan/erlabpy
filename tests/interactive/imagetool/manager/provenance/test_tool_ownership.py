@@ -1159,7 +1159,7 @@ def test_admission_uses_only_live_dependencies_for_freshness(manager_context, fo
             tool, script_inputs={"data": derived}, show=False
         )
         assert graph.is_stale(editor) == follow
-        assert graph.entry(editor).tool_invalidation is None
+        assert graph.dependency_status(editor) == ("changed" if follow else None)
 
 
 @pytest.mark.parametrize("name", ["uncertainty", "weights"])

@@ -767,13 +767,31 @@ class MissingFileSource(FileNotFoundError):
         super().__init__(message)
 
 
+_RequestState = typing.Literal["stale", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class _Stale:
+    """Keep a reader's own request when an upstream change is undone."""
+
+    request: _RequestState | None = None
+    blocked: bool = False
+
+    @property
+    def unavailable(self) -> bool:
+        return self.blocked or self.request == "unavailable"
+
+
+_CHANGED = _Stale()
+
+
 @dataclass
 class _Plan:
     root: Binding
     mode: _Mode
     steps: tuple[tuple[Binding, _Action], ...]
     sources: dict[str, _StoredRevision]
-    observed: dict[str, tuple[ImageToolEntry | None, bool]]
+    observed: dict[str, tuple[ImageToolEntry | None, _Stale | None]]
     producer_ids: dict[Binding, str]
     display_sources: dict[str, EarlierStep]
     recorded_files: dict[Binding, FileVersion]
@@ -864,6 +882,7 @@ class _Evaluation:
     """Values shared within one request. Nothing is published during evaluation."""
 
     values: dict[Binding, tuple[str, xr.DataArray]] = field(default_factory=dict)
+    registration: _Publication | None = None
     sources: Mapping[str, _StoredRevision] = field(default_factory=dict)
     revisions: dict[str, _StoredRevision] = field(default_factory=dict)
     # Keep the correspondence only until the host installs the updated history.
@@ -978,10 +997,9 @@ class CapturedCheckpoint:
 
 @dataclass(frozen=True, slots=True)
 class _PendingReader:
-    """A pending reader can request an update independently of input changes."""
+    """Keep a window's accepted input versions before its first calculation."""
 
     inputs: tuple[DeclaredInput, ...]
-    invalidated: bool = False
 
     def sources(self) -> dict[str, set[str]]:
         sources: dict[str, set[str]] = {}
@@ -1295,6 +1313,7 @@ class _Publication:
         self.fresh: set[str] = set()
         self.stale: set[str] = set()
         self.recheck: set[str] = set()
+        self.requests: dict[str, _RequestState | None] = {}
         self.notify: list[str] = []
         self.auto: set[str] = set()
 
@@ -1377,7 +1396,7 @@ class _Publication:
                 and not entry.preview_unavailable
             ):
                 raise ValueError("A tool calculation must retain its complete result")
-        elif entry.report_variables or entry.tool_invalidation or not entry.recalculate:
+        elif entry.report_variables or not entry.recalculate:
             raise ValueError("Missing tool inputs for a calculation")
         source = self._visible(entry.source_revision_id, source_data)
         self.retain_checkpoint(source.stored)
@@ -1446,6 +1465,10 @@ class _Publication:
             previous = {} if reader is None else reader.sources()
         self.include_targets(old, previous)
         self.include_targets(self.entries.get(uid), sources)
+        if not previous:
+            for source, roles in sources.items():
+                self.edges.setdefault(source, {})[uid] = roles
+            return
         for source in previous.keys() | sources.keys():
             if previous.get(source) != sources.get(source):
                 self.edges.setdefault(source, {})[uid] = sources.get(source)
@@ -1506,57 +1529,73 @@ class _Publication:
                     or (display and "displayed" not in roles)
                 ):
                     continue
-                if uid not in self.graph._entries:
-                    # A declared reader has no calculated revision to invalidate.
-                    # Its source versions determine its status until first use.
-                    continue
-                if self.graph._entries[uid].auto:
+                # A reader can already have followers before its first array
+                # is loaded. Only scheduling a calculation requires an entry.
+                if (reader := self.graph._entries.get(uid)) is not None and reader.auto:
                     self.auto.add(uid)
-                if uid in self.graph._stale:
-                    if reverted:
+                if (reason := self.graph._stale.get(uid)) is not None:
+                    if (
+                        reason.request == "unavailable"
+                        and not reverted
+                        and entry is not None
+                        and not entry.preview_unavailable
+                    ):
+                        # A new result allows another attempt. It cannot complete
+                        # the outstanding request on behalf of its reader.
+                        self.requests[uid] = "stale"
+                    elif reverted:
                         self.recheck.add(uid)
+                elif (
+                    entry is not None
+                    and (declared := self.graph._declared.get(uid)) is not None
+                    and any(
+                        item.revision_id is None
+                        and item.snapshot_token is not None
+                        and item.source.output_id is None
+                        for item in declared.inputs
+                    )
+                ):
+                    # A storage layout change can preserve the public snapshot.
+                    self.recheck.add(uid)
                 elif uid not in self.stale:
                     self.stale.add(uid)
                     self.notify.append(uid)
                     pending.append((uid, False))
 
     def _reconcile(self) -> None:
-        """Recheck the affected branch after an input reverts."""
+        """Compare the affected readers after all bindings have been published."""
         graph = self.graph
+        self.recheck.update(self.requests)
         while self.recheck:
             uid = self.recheck.pop()
-            if uid not in graph._stale:
-                continue
-            entry = graph._entries[uid]
-            if entry.tracked_inputs:
-                if entry.tool_invalidation or graph._tool_inputs_changed(
-                    entry.tracked_inputs
-                ):
-                    continue
-            elif (pending := graph._declared.get(uid)) is not None:
-                if (
-                    pending.invalidated
-                    or any(
-                        item.revision_id is None and item.snapshot_token is None
-                        for item in pending.inputs
-                    )
-                    or graph.dependency_status(uid) != "current"
-                ):
-                    continue
-            elif entry.recipe is None:
-                stored = graph._revisions[entry.source_revision_id]
-                if not stored.links or graph._retained_inputs_changed(stored, {}):
-                    continue
-            elif not isinstance(entry.recipe, Recipe) or graph._needs_refresh(
-                entry, entry.recipe, graph._sources(entry.recipe)
-            ):
+            previous = graph._stale.get(uid)
+            request = self.requests.get(uid, previous.request if previous else None)
+            entry = graph._entries.get(uid)
+            blocked = False
+            if (reader := graph._declared.get(uid)) is not None:
+                _, changed, blocked = graph._input_changes(reader)
+            else:
+                changed = entry is not None and graph._calculation_changed(entry)
+            state = _CHANGED if changed else None
+            if request or blocked:
+                state = _Stale(request, blocked)
+            if changed and entry is not None and entry.auto:
                 self.auto.add(uid)
+            if state == previous:
                 continue
-            graph._stale.remove(uid)
-            self.fresh.add(uid)
+            if state is None:
+                del graph._stale[uid]
+                self.fresh.add(uid)
+            else:
+                graph._stale[uid] = state
+            # A new request needs saving even when the same badge stays visible.
             self.notify.append(uid)
-            # A join is reconsidered when its last blocked input becomes current.
-            self.recheck.update(graph.followers(uid))
+            if (
+                state is None
+                or previous is None
+                or state.unavailable != previous.unavailable
+            ):
+                self.recheck.update(graph.followers(uid))
 
     @contextmanager
     def review_history(self) -> Iterator[None]:
@@ -1607,7 +1646,8 @@ class _Publication:
             # Trim a closed source only after all its new followers are known.
             if not followers:
                 del graph._followers[source]
-                graph._closed.pop(source, None)
+                if graph._closed.pop(source, None) is not None:
+                    graph._unfiltered_views.pop(source, None)
             elif source in graph._closed:
                 graph._trim_closed_outputs(source)
 
@@ -1618,9 +1658,10 @@ class _Publication:
         # A reverted recipe or checkpoint can become current without new data.
         for uid in self.fresh:
             if uid in graph._stale and uid not in self.stale:
-                current = graph._entries[uid]
+                current = graph._entries.get(uid)
                 if (
-                    self.entries.get(uid, current).source_revision_id
+                    current is None
+                    or self.entries.get(uid, current).source_revision_id
                     == current.source_revision_id
                 ):
                     self.recheck.update(graph.followers(uid))
@@ -1632,8 +1673,13 @@ class _Publication:
         graph._entries.update(self.entries)
         graph._entry_roots.update(self.roots)
         self.publish_inputs()
-        graph._stale.difference_update(self.fresh)
-        graph._stale.update(self.stale)
+        for uid in self.fresh:
+            graph._stale.pop(uid, None)
+        for uid in self.stale:
+            graph._stale.setdefault(uid, _CHANGED)
+        # A workspace can bind children before their parents. Reconcile only
+        # after all new edges and accepted versions are visible.
+        self.recheck.update(uid for uid, reader in self.declarations.items() if reader)
         self._reconcile()
         for uid in self.fresh:
             graph._auto_pending.pop(uid, None)
@@ -1645,9 +1691,8 @@ class _Publication:
                 if callback is not None:
                     notify_after_commit(callback)
             if graph._source_state_changed is not None:
-                for uid in self.notify:
-                    if uid in graph._entries:
-                        notify_after_commit(graph._source_state_changed, uid)
+                for uid in dict.fromkeys(self.notify):
+                    notify_after_commit(graph._source_state_changed, uid)
         if self.auto:
             graph._queue_auto(self.auto)
 
@@ -1712,6 +1757,9 @@ class ProvenanceGraph:
         )
         self._entries: dict[str, ImageToolEntry] = {}
         self._closed: dict[str, dict[str, _StoredRevision]] = {}
+        # A released workspace could capture an unfiltered array twice.
+        # Keep its signed operands intact. Only freshness compares versions.
+        self._unfiltered_views: dict[str, dict[str, str]] = {}
         self._revisions: weakref.WeakValueDictionary[str, _StoredRevision] = (
             weakref.WeakValueDictionary()
         )
@@ -1731,7 +1779,7 @@ class ProvenanceGraph:
         ] = weakref.WeakKeyDictionary()
         self._reader_version = 0
         self._followers: dict[str, dict[str, set[str]]] = {}
-        self._stale: set[str] = set()
+        self._stale: dict[str, _Stale] = {}
         self._generation = 0
         self._requests: list[Callable[[], object]] | None = None
         self._delivering = False
@@ -1910,9 +1958,39 @@ class ProvenanceGraph:
             return
         self._write_generation()
         update = _Publication(self)
-        update.declare(entry_id, _PendingReader(inputs) if inputs else None)
-        update.publish_inputs()
-        self._generation += 1
+        reader = _PendingReader(inputs) if inputs else None
+        update.declare(entry_id, reader)
+        if reader is not None and entry_id not in self._stale:
+            _, changed, blocked = self._input_changes(reader)
+            if not changed and not blocked:
+                # Only the index changes. No result or status needs publication.
+                update.publish_inputs()
+                self._generation += 1
+                return
+        if reader is None and entry_id in self._stale:
+            update.fresh.add(entry_id)
+            update.notify.append(entry_id)
+        update.commit()
+
+    def source_changed(self, entry_id: str) -> None:
+        """Compare the roles of a host snapshot before it needs an array."""
+        if not self.has_followers(entry_id):
+            return
+        self._write_generation()
+        update = _Publication(self)
+        update.recheck.update(self.followers(entry_id))
+        update.commit()
+
+    def selection_input(self, source: Follow) -> DeclaredInput:
+        """Bind an image selection to the array used to produce it."""
+        if self.has_source(source.entry_id) and source.output_id is None:
+            return DeclaredInput(source, revision_id=self._bound_revision(source))
+        token = (
+            self._snapshot_token(source.entry_id, source.role)
+            if self._snapshot_token
+            else None
+        )
+        return DeclaredInput(source, snapshot_token=token)
 
     def declared_inputs(self, entry_id: str) -> tuple[DeclaredInput, ...]:
         """Read the recorded versions used by a window without a calculation."""
@@ -2066,65 +2144,71 @@ class ProvenanceGraph:
             raise KeyError(revision_id)
         return revision_id not in self._displayed
 
-    def _declared_state(self, entry_id: str) -> tuple[DependencyStatus, bool]:
-        """Check each pending input once, stopping at calculated revisions."""
-        missing = False
-        # A tool can request a new calculation even when its inputs match.
-        changed = False
-        pending = [entry_id]
-        seen = {entry_id}
-        while pending:
-            owner = pending.pop()
-            declaration = self._declared[owner]
-            if owner != entry_id and declaration.invalidated:
+    def _input_changes(self, reader: _PendingReader) -> tuple[bool, bool, bool]:
+        """Check direct operands against their accepted versions and availability."""
+        missing = changed = blocked = False
+        for item in reader.inputs:
+            uid = item.source.entry_id
+            if (state := self._stale.get(uid)) is not None:
                 changed = True
-                break
-            for item in declaration.inputs:
-                uid = item.source.entry_id
-                if item.revision_id is not None and self.has_source(uid):
-                    absent = uid not in self._entries
-                    changed |= self._bound_revision(item.source) != item.revision_id
-                elif self._snapshot_token is not None:
-                    token = self._snapshot_token(uid, item.source.role)
-                    absent = token is None
-                    if not absent and item.snapshot_token is not None:
-                        changed |= token != item.snapshot_token
-                else:
-                    absent = uid not in self._entries and uid not in self._declared
-                if absent:
-                    missing |= owner == entry_id
-                elif uid in self._stale:
-                    changed = True
-                elif not changed and uid in self._declared and uid not in seen:
-                    seen.add(uid)
-                    pending.append(uid)
-            if changed:
-                break
-        if missing:
-            return "missing", changed
-        return ("changed" if changed else "current"), changed
+                blocked |= state.unavailable
+            if item.revision_id is not None and self.has_source(uid):
+                absent = uid not in self._entries
+                changed |= not self._uses_version(item.source, item.revision_id)
+            elif self._snapshot_token is not None:
+                token = self._snapshot_token(uid, item.source.role)
+                absent = token is None
+                if token is not None and item.snapshot_token is not None:
+                    changed |= token != item.snapshot_token
+            else:
+                absent = uid not in self._entries and uid not in self._declared
+            missing |= absent
+            blocked |= absent and item.requires_live
+        return missing, changed, blocked
+
+    def _calculation_changed(self, entry: ImageToolEntry) -> bool:
+        if entry.tracked_inputs:
+            return self._tool_inputs_changed(entry.tracked_inputs)
+        if entry.recipe is None:
+            stored = self._revisions[entry.source_revision_id]
+            return bool(stored.links) and self._retained_inputs_changed(stored, {})
+        return not isinstance(entry.recipe, Recipe) or self._needs_refresh(
+            entry, entry.recipe, self._sources(entry.recipe)
+        )
 
     def dependency_status(self, entry_id: str) -> DependencyStatus | None:
-        """Compare the applied input versions with the live sources."""
-        if entry_id in self._declared:
-            return self._declared_state(entry_id)[0]
+        """Report live input changes separately from a request to recalculate."""
+        if (reader := self._declared.get(entry_id)) is not None:
+            missing, changed, _ = self._input_changes(reader)
+            if missing:
+                return "missing"
+            return "changed" if changed else "current"
         sources = self.live_sources(entry_id)
         if not sources:
             return None
         if any(source not in self._entries for source in sources):
             return "missing"
-        return "changed" if entry_id in self._stale else "current"
+        state = self._stale.get(entry_id)
+        if state is None or (
+            state.request and not self._calculation_changed(self._entries[entry_id])
+        ):
+            return "current"
+        return "changed"
 
     def is_stale(self, entry_id: str) -> bool:
-        if (declaration := self._declared.get(entry_id)) is not None:
-            return (
-                declaration.invalidated
-                or entry_id in self._stale
-                or self._declared_state(entry_id)[1]
-            )
-        if entry_id not in self._entries:
+        if entry_id not in self._entries and entry_id not in self._declared:
             raise KeyError(entry_id)
         return entry_id in self._stale
+
+    def _uses_version(self, source: Follow | Pin, used: str) -> bool:
+        current = self._bound_revision(source)
+        if current == used:
+            return True
+        if isinstance(source, Follow) and (
+            views := self._unfiltered_views.get(source.entry_id)
+        ):
+            return views.get(used, used) == views.get(current, current)
+        return False
 
     def _bound_revision(self, binding: Follow | Pin) -> str:
         """Resolve the selected role, including its last revision in a closed entry."""
@@ -2828,6 +2912,7 @@ class ProvenanceGraph:
         source: ImportedResult | CompletedCalculation | CompletedFits | None = None,
         recalculate: bool = True,
         auto: bool = False,
+        request: _RequestState | None = None,
     ) -> None:
         """Admit an editor with either a raw array or instructions."""
         self._write_generation()
@@ -2835,6 +2920,10 @@ class ProvenanceGraph:
         if steps and Calculation.needs_worker(steps[-1]):
             raise ValueError("Attach the tool before starting a background calculation")
         registration = _Publication(self)
+        if request is None:
+            request = self._stale.get(entry_id, _CHANGED).request
+        if request:
+            registration.requests[entry_id] = request
         for key, raw in captured_inputs.items():
             self._stage_raw_input(key, raw, registration.revisions)
         entry = replace(
@@ -2870,7 +2959,6 @@ class ProvenanceGraph:
                 preview_unavailable=True,
                 report_variables=(),
                 tracked_inputs=tracked_inputs,
-                tool_invalidation=None,
             )
         raw = next((item.revision_id for item in tracked_inputs if item.primary), None)
         if raw is None:
@@ -3000,7 +3088,9 @@ class ProvenanceGraph:
         for item in (*ancestors, stored, shown):
             update.revisions.setdefault(item.record.revision_id, item)
         update.bind(entry, owned, values, sources)
-        update.fresh.add(entry_id)
+        # Reading a saved result accepts no new input and completes no request.
+        if entry_id in self._entries or publication is not None:
+            update.fresh.add(entry_id)
         if stale or (
             stored.links and self._retained_inputs_changed(stored, update.revisions)
         ):
@@ -3275,6 +3365,7 @@ class ProvenanceGraph:
         self._pending_refreshes.clear()
         self._entries.clear()
         self._closed.clear()
+        self._unfiltered_views.clear()
         self._entry_roots.clear()
 
     def release_unused_array(self, entry_id: str) -> bool:
@@ -3302,7 +3393,11 @@ class ProvenanceGraph:
             self.pop_source_refreshes(entry_id)
             self._forget_refreshes({entry_id})
         if entry_id not in self._entries:
-            self.declare_inputs(entry_id, ())
+            update = _Publication(self)
+            update.declare(entry_id, None)
+            update.fresh.add(entry_id)
+            update.recheck.update(self.followers(entry_id))
+            update.commit()
             return
         self._drop_entry(entry_id, closing=True)
 
@@ -3331,7 +3426,7 @@ class ProvenanceGraph:
         update = _Publication(self)
         update.declare(entry_id, restore)
         followers = self._followers.get(entry_id, {})
-        if entry_id in self._stale:
+        if closing or entry_id in self._stale:
             update.recheck.update(self.followers(entry_id))
         if followers and closing:
             self._closed[entry_id] = {
@@ -3341,6 +3436,8 @@ class ProvenanceGraph:
             }
             if entry.outputs:
                 self._trim_closed_outputs(entry_id)
+        if closing and not followers:
+            self._unfiltered_views.pop(entry_id, None)
         self._drop_job(entry_id)
         for key, run in tuple(self._running.items()):
             if entry_id in run.pending.plan.observed:
@@ -3348,7 +3445,8 @@ class ProvenanceGraph:
             else:
                 run.pending.waiting.pop(entry_id, None)
         del self._entries[entry_id], self._entry_roots[entry_id]
-        self._stale.discard(entry_id)
+        if closing:
+            self._stale.pop(entry_id, None)
         self._auto_pending.pop(entry_id, None)
         self._auto_errors.pop(entry_id, None)
         update.commit()
@@ -4392,14 +4490,16 @@ class ProvenanceGraph:
             applied.operation
         ) or _fixed_origins(future.origins) != _fixed_origins(applied.origins):
             return True
-        return applied.inputs != tuple(
-            (
-                slot,
-                binding.revision_id
+        return len(applied.inputs) != len(future.inputs) or any(
+            name != slot
+            or (
+                binding.revision_id != used
                 if isinstance(binding, EarlierStep)
-                else self._bound_revision(binding),
+                else not self._uses_version(binding, used)
             )
-            for slot, binding in future.inputs
+            for (name, used), (slot, binding) in zip(
+                applied.inputs, future.inputs, strict=True
+            )
         )
 
     def _needs_refresh(
@@ -4424,7 +4524,7 @@ class ProvenanceGraph:
         """Restore the exact selected revision and its pending input bindings."""
         stored = self._revisions[target.revision_id]
         plan = self._plan(Pin(target.revision_id))
-        plan.observed[uid] = self._entries[uid], self.is_stale(uid)
+        plan.observed[uid] = self._entries[uid], self._stale.get(uid)
         result = self._evaluate(plan)
         raw = result.values[plan.root]
         result.revisions[raw[0]] = stored
@@ -4561,12 +4661,18 @@ class ProvenanceGraph:
         self, entry_id: str
     ) -> typing.Literal["fresh", "stale", "unavailable"]:
         """Read the state of a calculation without opening its editor."""
-        if (
-            entry_id in self._auto_errors
-            or self._entries[entry_id].tool_invalidation == "unavailable"
-        ):
+        stale = self._stale.get(entry_id)
+        if entry_id in self._auto_errors or (stale is not None and stale.unavailable):
             return "unavailable"
-        return "stale" if entry_id in self._stale else "fresh"
+        return "stale" if stale else "fresh"
+
+    def ready_to_update(self, entry_id: str) -> bool:
+        """Check that all changed inputs have published results."""
+        return (
+            entry_id in self._stale
+            and self.dependency_status(entry_id) == "changed"
+            and self._stale.keys().isdisjoint(self._live_sources(entry_id))
+        )
 
     def auto_enabled(self, entry_id: str) -> bool:
         return self._entries[entry_id].auto
@@ -4576,34 +4682,13 @@ class ProvenanceGraph:
     ) -> None:
         """Record a host invalidation independently of a change to a live input."""
         self._write_generation()
-        if (
-            (reader := self._declared.get(entry_id)) is not None
-            and reader.invalidated != stale
-            and (not stale or self.dependency_status(entry_id) == "current")
-        ):
-            self._declared[entry_id] = replace(reader, invalidated=stale)
-            self._generation += 1
-        entry = self._entries.get(entry_id)
-        if entry is None or entry.recipe is not None:
-            return
-        if entry.tracked_inputs:
-            # Only accepting the next run clears the tool's own invalidation.
-            reason: typing.Literal["stale", "unavailable"] = (
-                "unavailable" if unavailable else "stale"
-            )
-            if not stale or entry.tool_invalidation == reason:
-                return
-        elif stale == (entry_id in self._stale):
+        request: _RequestState | None = (
+            ("unavailable" if unavailable else "stale") if stale else None
+        )
+        if self._stale.get(entry_id, _CHANGED).request == request:
             return
         update = _Publication(self)
-        if stale:
-            if entry.tracked_inputs:
-                update.entries[entry_id] = replace(entry, tool_invalidation=reason)
-            if entry_id not in self._stale:
-                update.stale.add(entry_id)
-                update.invalidate((entry_id,))
-        else:
-            update.fresh.add(entry_id)
+        update.requests[entry_id] = request
         update.commit()
 
     def recalculate_on_update(self, entry_id: str) -> bool:
@@ -4886,8 +4971,13 @@ class ProvenanceGraph:
         effective = tuple(
             change for change in changes if change.entry_id in update.entries
         )
-        if effective:
-            update.commit(None if remember is None else lambda: remember(effective))
+        if isinstance(binding, Follow) and binding.tool_output_id is not None:
+            for uid in self.followers(owner, selector=binding.tool_output_id):
+                if uid in self._declared:
+                    update.requests[uid] = "stale"
+        if effective or update.requests:
+            callback = (lambda: remember(effective)) if remember and effective else None
+            update.commit(callback)
         return effective
 
     def revert_tool_edits(
@@ -5340,7 +5430,7 @@ class ProvenanceGraph:
     def _tool_inputs_changed(self, inputs: tuple[ToolInput, ...]) -> bool:
         return any(
             source.entry_id in self._stale
-            or self._bound_revision(source) != item.revision_id
+            or not self._uses_version(source, item.revision_id)
             or (
                 source.entry_id in self._entries
                 and self._entries[source.entry_id].preview_unavailable
@@ -5417,7 +5507,7 @@ class ProvenanceGraph:
                         or (
                             used is not None
                             and self.has_source(source.entry_id)
-                            and self._bound_revision(source) != used
+                            and not self._uses_version(source, used)
                         )
                     ):
                         return True
@@ -5444,7 +5534,7 @@ class ProvenanceGraph:
                     if source.revision_id != used:
                         return True
                     pending.append(source)
-                elif self._bound_revision(source) != used:
+                elif not self._uses_version(source, used):
                     return True
         return False
 
@@ -5508,7 +5598,7 @@ class ProvenanceGraph:
 
     def auto_blockers(self, entry_id: str) -> frozenset[str]:
         """Return stale sources that Auto must wait for before refreshing this entry."""
-        return frozenset(self.followed_entries(entry_id) & self._stale)
+        return frozenset(self.followed_entries(entry_id) & self._stale.keys())
 
     def _queue_auto(self, candidates: Iterable[str]) -> None:
         for entry_id in candidates:
@@ -5654,7 +5744,7 @@ class ProvenanceGraph:
 
     def _plan_current(self, plan: _Plan) -> bool:
         return all(
-            self._entries.get(target) is observed and (target in self._stale) == stale
+            self._entries.get(target) is observed and self._stale.get(target) == stale
             for target, (observed, stale) in plan.observed.items()
         )
 
@@ -5796,9 +5886,9 @@ class ProvenanceGraph:
                 else:
                     job.pending.waiting[uid] = command
                 return None
-            result = _Evaluation(sources=plan.sources)
+            result = _Evaluation(sources=plan.sources, registration=registration)
             if registration is not None:
-                result.revisions.update(registration.revisions)
+                result.revisions = registration.revisions
             return self._advance(
                 _PreparedUpdate(
                     command,
@@ -6275,7 +6365,7 @@ class ProvenanceGraph:
             if installation is not None:
                 installed.append(views.enter_context(installation))
                 check_current()
-            update = _Publication(self, result.revisions)
+            update = result.registration or _Publication(self, result.revisions)
             for target, value in result.entries.items():
                 if value.calculation is not None:
                     for item in value.calculation.entry.tracked_inputs:
@@ -6315,7 +6405,6 @@ class ProvenanceGraph:
                         old,
                         revision_id=revision_id,
                         tracked_inputs=old.tracked_inputs if effective is None else (),
-                        tool_invalidation=None,
                         source_revision_id=source_id,
                         recipe=effective,
                         auto=enabled,
@@ -6715,7 +6804,7 @@ class ProvenanceGraph:
         producer_ids: dict[Binding, str] = {}
         dependencies: dict[Binding, tuple[Binding, ...]] = {}
         sources: dict[str, _StoredRevision] = {}
-        observed: dict[str, tuple[ImageToolEntry | None, bool]] = {}
+        observed: dict[str, tuple[ImageToolEntry | None, _Stale | None]] = {}
         if recipe is not None:
             # Pending edits can pin inputs that Replace does not evaluate.
             sources.update(
@@ -6742,7 +6831,7 @@ class ProvenanceGraph:
             for item in items:
                 if source := item.dependency:
                     key = source.entry_id
-                    observed[key] = self._entries.get(key), key in self._stale
+                    observed[key] = self._entries.get(key), self._stale.get(key)
             if tuple(item.revision_id for item in items) != tuple(
                 item.revision_id for item in submitted.entry.tracked_inputs
             ):
@@ -6765,7 +6854,7 @@ class ProvenanceGraph:
             if isinstance(binding, Follow):
                 observed[binding.entry_id] = (
                     self._entries.get(binding.entry_id),
-                    binding.entry_id in self._stale,
+                    self._stale.get(binding.entry_id),
                 )
             elif binding.revision_id not in sources:
                 sources[binding.revision_id] = self._revisions[binding.revision_id]

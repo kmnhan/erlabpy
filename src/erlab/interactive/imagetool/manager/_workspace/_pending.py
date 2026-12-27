@@ -530,11 +530,8 @@ class _PendingWorkspacePayloads:
             and data_name != _persistence_constants.NONE_TOOL_DATA_NAME
         ):
             lines.append(f"<p>Data: <code>{html.escape(data_name)}</code></p>")
-        source_state = workspace_format._decode_workspace_attr_text(
-            attrs.get(_persistence_constants.TOOL_SOURCE_STATE_ATTR)
-        )
-        if source_state is not None:
-            lines.append(f"<p>Source: {html.escape(source_state)}</p>")
+        if node.has_source_binding:
+            lines.append(f"<p>Source: {node.source_state}</p>")
         return erlab.interactive.utils._apply_qt_accent_color("".join(lines))
 
     def _pending_workspace_info(
@@ -1786,8 +1783,10 @@ class _PendingWorkspacePayloads:
         node._source_auto_update = bool(
             attrs.get(_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR)
         )
-        source_state = self._loader._workspace_tool_source_state_from_attrs(attrs)
-        node._source_state = source_state if node.tool_script_inputs else "fresh"
+        if self._loader._incoming_graph is None and node.tool_script_inputs:
+            node._set_source_state(
+                self._loader._workspace_tool_source_state_from_attrs(attrs)
+            )
         self._controller._mark_node_added(node.uid)
         self._loader._record_workspace_loaded_node_target(
             ds, node.uid, loaded_targets_by_uid

@@ -3699,7 +3699,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     sigDataChanged = QtCore.Signal()  #: :meta private:
     sigProvenanceChanged = QtCore.Signal()  #: :meta private:
     _sigSourceRefreshAborted = QtCore.Signal(bool)  #: :meta private:
-    _sigInputStateChanged = QtCore.Signal(str)  #: :meta private:
 
     def __init_subclass__(cls, **kwargs: typing.Any) -> None:
         """Put each concrete status setter inside the mutation boundary."""
@@ -5237,7 +5236,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @property
     def source_state(self) -> typing.Literal["fresh", "stale", "unavailable"]:
         """Return whether the bound ImageTool source is fresh, stale, or unavailable."""
-        if (attached := self._input_owner) is not None:
+        if (attached := self._managed_node) is not None:
             return attached.graph.source_state(attached.uid)
         return self._source_state
 
@@ -5331,10 +5330,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             self._source_auto_update = bool(auto_update)
             if changed:
                 self._notify_provenance_changed()
-        previous = self._source_state
         self._set_source_state(state if normalized else "fresh")
-        if self._source_state != previous:
-            self._sigInputStateChanged.emit(self._source_state)
 
     def _set_input_resolver(
         self,
@@ -5545,6 +5541,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if state != "stale":
             self._discard_input_transaction()
             self._source_refresh_rerun_requested = False
+        if (node := self._managed_node) is not None:
+            node._set_source_state(state)
+            return
         self._source_state = state
         self._refresh_source_status_widget()
         self.sigInfoChanged.emit()

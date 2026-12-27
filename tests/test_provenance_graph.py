@@ -8259,23 +8259,167 @@ def test_pending_readers_follow_only_their_declared_data_role(graph, observed):
     assert not graph.is_stale("source")
 
 
+@pytest.mark.parametrize("read_at", ["never", "before", "during", "after"])
+def test_unopened_program_between_a_scan_and_a_native_result(read_at):
+    """The state visible to an observer must include the entire branch."""
+    states = []
+    branch = ("program", "tool", "result")
+
+    def changed(uid):
+        states.append((uid, tuple(graph.is_stale(key) for key in branch)))
+
+    graph = ProvenanceGraph(source_state_changed=changed)
+    scan = graph.add_source("scan", xr.DataArray(3))
+    graph.declare_inputs("program", (DeclaredInput(Follow("scan"), scan),))
+    graph.declare_inputs("tool", (DeclaredInput(Follow("program"), "double"),))
+    graph.add_source("tool", xr.DataArray(6))
+    graph.derive("result", Recipe.bind(Scale(3), Follow("tool")))
+
+    def read(when):
+        if when == read_at:
+            graph.adopt_checkpoint("program", "double", xr.DataArray(6))
+
+    read("before")
+    states.clear()
+    for value, when in [(Scale(2), "during"), (None, "after")]:
+        graph.set_display_operation("scan", value)
+        expected = (value is not None,) * len(branch)
+        assert sorted(states) == [(key, expected) for key in sorted(branch)]
+        states.clear()
+        read(when)
+        assert not states
+        assert tuple(graph.is_stale(key) for key in branch) == expected
+        assert graph.data(graph.current_revision("result")).item() == 18
+
+
+def test_reset_unblocks_auto_for_a_tool_waiting_for_two_inputs():
+    graph = ProvenanceGraph()
+    scan = graph.add_source("scan", xr.DataArray(3))
+    weights = graph.add_source("weights", xr.DataArray(4))
+    graph.declare_inputs("program", (DeclaredInput(Follow("scan"), scan),))
+    graph.adopt_checkpoint("program", "double", xr.DataArray(6))
+    graph.register_tool(
+        "tool",
+        (
+            ToolInput("data", Follow("weights"), weights, primary=True),
+            ToolInput("other", Follow("program"), "double"),
+        ),
+        {},
+        auto=True,
+    )
+    graph.set_display_operation("scan", Scale(2))
+    graph.set_display_operation("weights", Scale(3))
+    assert graph.auto_blockers("tool") == {"program"}
+    assert graph.data(graph.current_revision("tool")).item() == 4
+    graph.set_display_operation("scan", None)
+    assert not graph.is_stale("tool")
+    assert graph.data(graph.current_revision("tool")).item() == 12
+
+
+def test_freshness_at_each_step_of_a_join():
+    """Compare with the original inputs for every order of these four actions."""
+    import itertools
+
+    from erlab._provenance import Pin
+
+    for order in itertools.permutations(("left", "right", "request", "read")):
+        graph = ProvenanceGraph()
+        left = graph.add_source("left", xr.DataArray(3))
+        right = graph.add_source("right", xr.DataArray(4))
+        graph.declare_inputs("a", (DeclaredInput(Follow("left"), left),))
+        graph.declare_inputs("b", (DeclaredInput(Follow("right"), right),))
+        graph.declare_inputs(
+            "sum", (DeclaredInput(Follow("a"), "a1"), DeclaredInput(Follow("b"), "b1"))
+        )
+        graph.add_source("sum", xr.DataArray(7))
+        graph.derive("result", Recipe.bind(Scale(2), Follow("sum")))
+        graph.derive("fixed", Recipe.bind(Scale(2), Pin(left)))
+        graph.declare_inputs("raw", (DeclaredInput(Follow("left", "source"), left),))
+
+        # This model uses only the actions. It has no concept of checkpoints,
+        # subscriptions or the order in which the graph visits readers.
+        active = set()
+        for action in (*order, *(item for item in order if item != "read")):
+            if action == "read":
+                graph.adopt_checkpoint("a", "a1", xr.DataArray(3))
+            else:
+                active.symmetric_difference_update({action})
+                if action == "request":
+                    graph.set_checkpoint_stale("sum", stale=action in active)
+                else:
+                    graph.set_display_operation(
+                        action, Scale(2) if action in active else None
+                    )
+            expected = {
+                "a": "left" in active,
+                "b": "right" in active,
+                "sum": bool(active),
+                "result": bool(active),
+                "fixed": False,
+                "raw": False,
+            }
+            actual = {key: graph.is_stale(key) for key in expected}
+            assert actual == expected, (order, action, active)
+
+
+def test_reader_attached_to_an_already_stale_input(graph):
+    scan = graph.add_source("scan", xr.DataArray(3))
+    graph.declare_inputs("pending", (DeclaredInput(Follow("scan"), scan),))
+    graph.set_display_operation("scan", Scale(2))
+    graph.declare_inputs("reader", (DeclaredInput(Follow("pending"), "p"),))
+    assert graph.is_stale("reader")
+    graph.adopt_checkpoint("pending", "p", xr.DataArray(3))
+    assert graph.is_stale("pending")
+    assert graph.is_stale("reader")
+    graph.set_display_operation("scan", None)
+    assert not graph.is_stale("reader")
+
+
 @pytest.mark.parametrize("observed", [False, True])
-def test_resetting_a_filter_preserves_an_independent_tool_invalidation(graph, observed):
+@pytest.mark.parametrize("request_first", [False, True])
+def test_resetting_a_filter_preserves_an_independent_tool_invalidation(
+    graph, observed, request_first
+):
     from erlab._provenance._duplicate import EntryBranch
 
     key = graph.add_source("scan", xr.DataArray(3))
     graph.declare_inputs("tool", (DeclaredInput(Follow("scan"), key),))
     if observed:
         graph.add_source("tool", xr.DataArray(3))
+    if not request_first:
+        graph.set_display_operation("scan", Scale(2))
     graph.set_checkpoint_stale("tool", stale=True)
     EntryBranch(graph, {"tool": "copy"}).attach({})
-    graph.set_display_operation("scan", Scale(2))
+    if request_first:
+        graph.set_display_operation("scan", Scale(2))
     graph.set_display_operation("scan", None)
     assert graph.dependency_status("tool") == "current"
     assert graph.is_stale("tool")
     graph.set_checkpoint_stale("tool", stale=False)
     assert not graph.is_stale("tool")
     assert graph.is_stale("copy")
+
+
+def test_first_read_of_a_stored_program_preserves_its_update_request():
+    from erlab._provenance._graph import CheckpointInputs
+
+    def inputs(key, _graph_revisions):
+        if key == "double":
+            return CheckpointInputs((scan,), (("data", Follow("scan"), scan),))
+        return CheckpointInputs()
+
+    graph = ProvenanceGraph(checkpoint_inputs=inputs)
+    scan = graph.add_source("scan", xr.DataArray(3))
+    graph.declare_inputs("program", (DeclaredInput(Follow("scan"), scan, name="data"),))
+    graph.set_display_operation("scan", Scale(3))
+    graph.set_checkpoint_stale("program", stale=True)
+    graph.adopt_checkpoint("program", "double", xr.DataArray(6))
+    assert graph.has_calculation("program")
+    graph.set_display_operation("scan", None)
+    assert graph.is_stale("program")
+    assert graph.dependency_status("program") == "current"
+    graph.set_checkpoint_stale("program", stale=False)
+    assert not graph.is_stale("program")
 
 
 def test_an_image_binding_is_independent_of_named_tool_inputs(graph):

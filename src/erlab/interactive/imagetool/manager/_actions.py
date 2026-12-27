@@ -40,7 +40,6 @@ from erlab.interactive.imagetool.manager._dialogs import (
     _StoreDialog,
     _WeightedFtoolDialog,
 )
-from erlab.interactive.imagetool.manager._node_change import _combine_source_states
 from erlab.interactive.imagetool.manager._operation_graph import OperationTarget
 from erlab.interactive.imagetool.manager._widgets import _WATCHED_VAR_COLORS
 from erlab.interactive.imagetool.manager._window_layout import (
@@ -908,7 +907,6 @@ class _ActionsController:
                         source_spec=node.source_spec,
                         source_binding=node.source_binding,
                         source_auto_update=node.source_auto_update,
-                        source_state=node.source_state,
                         replay_source_data=(
                             node.resolved_replay_source_data()
                             if node.watched or provenance_spec is not None
@@ -932,7 +930,6 @@ class _ActionsController:
                         source_spec=node.source_spec,
                         source_binding=node.source_binding,
                         source_auto_update=node.source_auto_update,
-                        source_state=node.source_state,
                         output_id=node.legacy_output_id,
                         replay_source_data=(
                             None if provenance_spec is None else node.replay_source_data
@@ -1658,12 +1655,7 @@ class _ActionsController:
                 bound_inputs,
                 primary_input=primary_input,
                 auto_update=tool.source_auto_update,
-                state=_combine_source_states(
-                    (
-                        tool.source_state,
-                        *(node.source_state for node in input_nodes.values()),
-                    )
-                ),
+                state=tool.source_state,
             )
         return self._register_childtool(
             tool,
@@ -1711,6 +1703,7 @@ class _ActionsController:
                 operands = self._manager._operations.prepare_tool_inputs(
                     node_uid, tool, input_nodes, rollback
                 )
+            state = tool.source_state
             node = _ManagedWindowNode(
                 self._manager,
                 node_uid,
@@ -1726,6 +1719,8 @@ class _ActionsController:
                 tool._tool_display_name = parent_node.name
             if operands is None:
                 self._manager._register_child_node(node)
+                if input_nodes is not None and state != "fresh":
+                    node._set_source_state(state)
             else:
                 rollback.callback(node.deleteLater)
                 self._manager._operations.attach_tool(node, operands)

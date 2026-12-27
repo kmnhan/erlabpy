@@ -2368,7 +2368,6 @@ class _ProvenanceEditController:
                 if node.snapshot_token != installed[node.uid]:
                     continue
                 notify_after_commit(node._publish_snapshot_token, defer_refresh=True)
-                notify_after_commit(node._set_source_state, "fresh")
                 operations.propagate_changes(node.uid, installed.keys())
                 notify_after_commit(self._manager._update_info, uid=node.uid)
 

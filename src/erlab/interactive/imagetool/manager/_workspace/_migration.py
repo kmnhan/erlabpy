@@ -97,6 +97,7 @@ def _ordered_nodes(
 
 
 def _bind_consumer_revisions(
+    graph: LegacyGraph,
     nodes: Mapping[str, _ManagedWindowNode],
     store: _ProvenanceRevisionStore,
 ) -> None:
@@ -107,8 +108,8 @@ def _bind_consumer_revisions(
             if (
                 parent is None
                 or not parent.is_imagetool
-                or parent.current_revision_id is not None
                 or item.revision_id is None
+                or item.revision_id == parent.current_revision_id
                 or not store.has_data(item.revision_id)
                 or item.snapshot_token != parent.source_snapshot_token
             ):
@@ -120,7 +121,17 @@ def _bind_consumer_revisions(
                 or parent.recorded_display_filter is not None
             ):
                 continue
-            parent.restore_current_revision_id(item.revision_id)
+            current = parent.current_revision_id
+            if current is None:
+                parent.restore_current_revision_id(item.revision_id)
+            elif (
+                store.has_data(current)
+                and store.owner(current) == parent.uid
+                and store.owner(item.revision_id) == parent.uid
+            ):
+                graph.document.unfiltered_views.setdefault(parent.uid, {})[
+                    item.revision_id
+                ] = current
 
 
 def _eligible_window(node: _ManagedWindowNode) -> bool:
@@ -254,7 +265,8 @@ def recover_legacy_graph(
 ) -> None:
     """Recover only calculations whose original inputs can be identified."""
     rows = {node.uid: node for node in incoming}
-    _bind_consumer_revisions(rows, operations.revisions)
+    graph = LegacyGraph()
+    _bind_consumer_revisions(graph, rows, operations.revisions)
     nodes = {}
     for node in rows.values():
         if not node.is_imagetool:
@@ -277,7 +289,6 @@ def recover_legacy_graph(
             continue
         if _eligible_window(node):
             nodes[node.uid] = node
-    graph = LegacyGraph()
     revisions = _WindowRevisions(nodes, operations.revisions, payloads)
 
     stale: set[str] = set()
@@ -359,7 +370,7 @@ def recover_legacy_graph(
             )
             operations.revisions.set_input_labels(first, labels, owner=uid)
         participants.add(uid)
-    if not participants:
+    if not participants and not graph.document.unfiltered_views:
         return
     for uid, node in nodes.items():
         if uid not in participants:
@@ -374,7 +385,7 @@ def recover_legacy_graph(
         )
     operations.restore_document(
         graph.document,
-        nodes,
+        rows,
         {},
         {},
         checkpoint_ids=(

@@ -32,6 +32,13 @@ unless specified below. Hide the windows before saving, except for MeshTool.
   `alpha = np.linspace(-1, 1, 9)` and `eV = np.linspace(-0.1, 0.1, 21)`.
   Run `tools.itool(tools[0] * 2, manager=True, execute=False)` in the
   Manager console and save both windows.
+- **console-derivative**. Double `np.arange(120.).reshape(10, 12) + 20`
+  on `(x, y)` with the same console command. Open dtool from the image
+  of the doubled scan and open its result in ImageTool.
+- **console-concat** and **concat-console**. Open the same scan and
+  a second scan with 100 added. Double the first scan in the console
+  and concatenate the original two windows with the default settings.
+  Reverse the order of these two actions for **concat-console**.
 - **denoise**. Run DenoiseTool on `np.arange(30.).reshape(5, 6) ** 2`
   named `spectrum` on `(beta, eV)`. Use the bundled CPU model with one
   thread, resize to 8 energy and 10 angle points, and turn off test time

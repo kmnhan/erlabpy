@@ -2568,7 +2568,6 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             "manager_node_watched_source_uid",
             "manager_node_watched_connected",
             "manager_node_live_source_spec",
-            "manager_node_source_state",
             "manager_node_source_auto_update",
         } <= set(root_payload)
         assert "manager_node_provenance_spec" not in root_payload
@@ -2595,7 +2594,8 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             fname, "0/childtools/child-image/imagetool"
         )
         assert "manager_node_output_id" not in child_payload
-        assert child_payload["manager_node_source_state"] == "stale"
+        assert "manager_node_source_state" not in child_payload
+        assert document.pending_updates["child-image"] == "stale"
         assert child_payload["manager_node_source_auto_update"] is True
         assert child_payload["manager_node_live_source_spec"] == (
             child_source_spec.model_dump(mode="json")
@@ -2607,7 +2607,8 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             f"0/childtools/{child_tool_uid}/childtools/{output_child_uid}/imagetool",
         )
         assert output_payload["manager_node_output_id"] == "workspace-sweep.primary"
-        assert output_payload["manager_node_source_state"] == "stale"
+        assert "manager_node_source_state" not in output_payload
+        assert document.pending_updates[output_child_uid] == "stale"
         assert output_payload["manager_node_source_auto_update"] is True
         assert "manager_node_live_source_spec" not in output_payload
         assert "manager_node_live_source_binding" not in output_payload
@@ -2621,7 +2622,8 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
         assert tool_payload["tool_state"] == child_window.tool_status.model_dump(
             mode="json"
         )
-        assert tool_payload["tool_source_state"] == "unavailable"
+        assert "tool_source_state" not in tool_payload
+        assert document.pending_updates[child_tool_uid] == "unavailable"
         assert tool_payload["tool_source_auto_update"] is True
         assert tool_payload["tool_script_inputs"] == [
             item.model_dump(mode="json") for item in child_window.script_inputs
@@ -3351,6 +3353,11 @@ def test_workspace_migrates_only_fresh_explicit_parent_links(tmp_path, manager_c
         controller = manager._workspace_controller
         manifest = _save_legacy_generation(manager, older)
         assert not manifest["provenance_revisions"]
+        # Released workspaces kept the request in the window attributes.
+        with _edit_current_workspace_payload_attrs(
+            older, f"0/childtools/{stale}"
+        ) as attrs:
+            attrs["manager_node_source_state"] = "stale"
 
         for workspace in (older, saved):
             assert controller.loading._load_workspace_file(
@@ -5790,10 +5797,15 @@ def test_workspace_imported_history_keeps_each_source_binding(
                 data + offset
             )
             target = manager._node_for_target(final_index)
+            # Import gives this copy of the calculation its own binding.
+            assert (
+                target.provenance_spec.script_inputs[0].revision_id
+                == binding.revision_id
+            )
             row = next(
                 row
                 for row in target.derivation_display_rows
-                if row.on_primary_chain and row.revision_id == historical_id
+                if row.on_primary_chain and row.revision_id == binding.revision_id
             )
             targets.append((target, row, source, offset))
         editor = manager._provenance_edit_controller

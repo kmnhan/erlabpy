@@ -1599,7 +1599,7 @@ def test_console_replacements_keep_only_required_arrays(console_source, tmp_path
 
 @pytest.mark.parametrize(
     "callback",
-    ["_propagate_source_state_from_uid", "_propagate_source_change_from_uid"],
+    ["refresh_source_status", "_propagate_source_change_from_uid"],
 )
 def test_console_publication_survives_notification_failure(
     console_source, monkeypatch, callback
@@ -1615,7 +1615,12 @@ def test_console_publication_survives_notification_failure(
         raise RuntimeError("lineage observer failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(manager._lineage_controller, callback, fail)
+        observer = (
+            manager._node_for_target(child)
+            if callback == "refresh_source_status"
+            else manager._lineage_controller
+        )
+        patch.setattr(observer, callback, fail)
         tools[0].replace(tools[0] + 1)
     assert notifications
     key = graph.current_revision(source)

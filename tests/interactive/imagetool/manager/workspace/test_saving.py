@@ -903,7 +903,8 @@ def test_workspace_keeps_live_selection_settings_for_a_graph_checkpoint(
             graph = _current_workspace_manifest(path)["operation_graph"]
             assert graph["entries"][uid]["recipe"] is None
             attrs = _current_workspace_payload_attrs(path, f"0/childtools/{uid}")
-            assert attrs["manager_node_source_state"] == "stale"
+            assert "manager_node_source_state" not in attrs
+            assert graph["pending_updates"][uid] == "stale"
             assert attrs["manager_node_source_auto_update"] is True
             assert controller.loading._load_workspace_file(
                 path, replace=True, associate=True, mark_dirty=False, select=False
@@ -3825,7 +3826,7 @@ def test_pending_workspace_tool_attrs_update_script_inputs() -> None:
     assert attrs[_persistence_constants.TOOL_PRIMARY_INPUT_ATTR] == "data"
     assert _persistence_constants.TOOL_SOURCE_SPEC_ATTR not in attrs
     assert _persistence_constants.TOOL_SOURCE_BINDING_ATTR not in attrs
-    assert attrs[_persistence_constants.TOOL_SOURCE_STATE_ATTR] == "stale"
+    assert _persistence_constants.TOOL_SOURCE_STATE_ATTR not in attrs
     assert attrs[_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR] is True
     assert _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR not in attrs
 

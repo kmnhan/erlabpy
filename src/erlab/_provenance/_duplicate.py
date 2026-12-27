@@ -253,6 +253,8 @@ class EntryBranch:
                 update.declarations[uid] = copied
             else:
                 update.declare(uid, copied)
+                if graph.is_stale(original_uid):
+                    update.stale.add(uid)
         for original in self.entries:
             uid = self.entry_ids[original.entry_id]
             source, shown = original.source_revision_id, original.revision_id
@@ -296,6 +298,14 @@ class EntryBranch:
         for stored in revisions.values():
             if stored.links is not None:
                 update.retain_checkpoint(stored)
+        for old, uid in self.entry_ids.items():
+            if (reason := graph._stale.get(old)) is not None and reason.request:
+                update.requests[uid] = reason.request
+            if views := graph._unfiltered_views.get(old):
+                graph._unfiltered_views[uid] = {
+                    ids.get(view, view): ids.get(key, key)
+                    for view, key in views.items()
+                }
         update.commit()
         graph._queue_auto(
             self.entry_ids[entry.entry_id]

@@ -5066,7 +5066,6 @@ def test_mixed_checkpoint_revert_preserves_code_ownership(
         source = add(data)
         derived = add(data + 1, plus_one(source))
         captured_spec = plus_one(derived)
-        captured_id = captured_spec.script_inputs[0].revision_id
         add(data + 2, captured_spec)
         legacy_spec = captured_spec.model_copy(
             update={
@@ -5087,6 +5086,8 @@ def test_mixed_checkpoint_revert_preserves_code_ownership(
         manager.get_imagetool(4).slicer_area.replace_source_data(data + 10)
         captured = manager._node_for_target(6)
         replayed = manager._node_for_target(7)
+        captured_id = manager._node_for_target(5).current_revision_id
+        assert captured_id is not None
         captured_row = next(
             row
             for row in captured.derivation_display_rows

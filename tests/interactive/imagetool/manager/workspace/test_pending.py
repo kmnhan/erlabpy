@@ -1092,7 +1092,8 @@ def test_manager_pending_memory_output_child_source_change_marks_stale(
             "current_source_data",
             lambda: pytest.fail("The output does not require the full tool input"),
         )
-        manager._lineage_controller._propagate_source_change_from_uid(child_tool_uid)
+        parent_tool._notify_data_changed()
+        manager._flush_idle_work(force=True)
         assert output_node.source_state == "stale"
         assert output_node.pending_workspace_memory_payload is not None
         assert output_node.imagetool is None
