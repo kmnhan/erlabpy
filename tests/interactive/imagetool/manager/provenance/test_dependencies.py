@@ -1856,6 +1856,7 @@ def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
         (("apply", "source"),),
         frozenset(),
         None,
+        {},
     )
 
     assert (
@@ -1882,7 +1883,10 @@ def test_input_resolution_plan_classifies_each_live_fallback_once(
         script_inputs=(live_input,),
     )
     controller = manager_lineage._LineageController(
-        types.SimpleNamespace(_provenance_revisions=_ProvenanceRevisionStore())
+        types.SimpleNamespace(
+            _provenance_revisions=_ProvenanceRevisionStore(),
+            _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
+        )
     )
     calls: dict[str, int] = {}
 
@@ -1898,7 +1902,7 @@ def test_input_resolution_plan_classifies_each_live_fallback_once(
     )
 
     assert plan.unavailable_reason is None
-    assert calls == {"live": 2}
+    assert calls == {"live": 1}
 
 
 def test_pending_script_reload_rejects_missing_recorded_input() -> None:
@@ -4730,6 +4734,117 @@ def test_managed_input_reload_cancellation_preserves_state(
 
         assert not manager._child_node(child_uid).reload_source_data()
         assert tool.source_state == "stale"
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("fixed", [False, True])
+def test_callback_uses_last_live_revision_after_its_secondary_input_closes(
+    manager_context,
+    tmp_path,
+    reopen,
+    fixed,
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    weights = data * 2
+    with manager_context() as manager:
+        for value in (data, weights):
+            manager.add_imagetool(
+                itool(value, manager=False, execute=False), show=False
+            )
+        tool = _ManagedSumTool(data, weights)
+        uid = manager.add_childtool(
+            tool, script_inputs={"data": 0, "weights": 1}, show=False
+        )
+        source = manager._node_for_target(1).uid
+        if fixed:
+            primary, secondary = tool.script_inputs
+            tool.set_script_inputs(
+                (primary, secondary.model_copy(update={"follow_source": False})),
+                primary_input="data",
+            )
+        graph = manager._operations.graph
+        readers = () if fixed else (uid,)
+        assert graph.followers(source, selector="source") == readers
+        tools = ToolsNamespace(manager)
+        tools[1].replace(weights + 100)
+        manager.remove_imagetool(1)
+        if reopen:
+            _reopen_history(manager, 0, tmp_path / "callback.itws")
+            graph = manager._operations.graph
+            assert manager._child_node(uid).materialize_pending_workspace_payload()
+            tool = manager._child_node(uid).tool_window
+        assert graph.has_source(source) is not fixed
+        assert graph.followers(source, selector="source") == readers
+        for step in (10, 20):
+            tools[0].replace(data + step)
+            manager._flush_idle_work(force=True)
+            assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+            xr.testing.assert_identical(
+                tool.tool_data, data + step + weights + (0 if fixed else 100)
+            )
+
+
+@pytest.mark.parametrize("calculation", ["scan", "native", "script"])
+def test_callback_refresh_keeps_the_last_scan_until_reload(
+    manager_context, qtbot, tmp_path, monkeypatch, calculation
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan_path, weights_path = tmp_path / "data.nc", tmp_path / "weights.nc"
+    with manager_context() as manager:
+        weights = _open_scan(manager, qtbot, weights_path)
+        data = _open_scan(manager, qtbot, scan_path)
+        tools = ToolsNamespace(manager)
+        if calculation == "native":
+            tools[0].replace(tools[0] * 2)
+        elif calculation == "script":
+            _double_first_scan(manager, weights)
+        factor = 1 if calculation == "scan" else 2
+        secondary = 2 if calculation == "script" else 0
+        tool = _ManagedSumTool(data, weights * factor)
+        uid = manager.add_childtool(
+            tool, script_inputs={"data": 1, "weights": secondary}, show=False
+        )
+        controller = manager._lineage_controller
+        (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
+        assert controller._reload_target(secondary)
+        xr.testing.assert_identical(tools[secondary].data, (weights + 100) * factor)
+        if secondary:
+            manager.remove_imagetool(secondary)
+        manager.remove_imagetool(0)
+        (weights + 200).to_netcdf(weights_path, engine="h5netcdf")
+        (data + 10).to_netcdf(scan_path, engine="h5netcdf")
+        manager._flush_idle_work(force=True)
+        assert controller._refresh_source_chain_to_uid(uid)
+        xr.testing.assert_identical(tool.tool_data, data + (weights + 100) * factor)
+        previous = tool.script_inputs[1]
+        with monkeypatch.context() as reject:
+            reject.setattr(tool, "update_inputs", lambda _inputs: False)
+            assert not manager._child_node(uid).reload_source_data()
+        assert tool.script_inputs[1] == previous
+        xr.testing.assert_identical(tool.tool_data, data + (weights + 100) * factor)
+        assert manager._child_node(uid).reload_source_data()
+        xr.testing.assert_identical(
+            tool.tool_data, data + 10 + (weights + 200) * factor
+        )
+        current = tool.script_inputs[1]
+        assert current.node_uid is None
+        assert manager._operations.graph.has_revision(current.revision_id)
+
+        _reopen_history(manager, 1, tmp_path / "callback.itws")
+        assert manager._child_node(uid).materialize_pending_workspace_payload()
+        tool = manager._child_node(uid).tool_window
+        (weights + 300).to_netcdf(weights_path, engine="h5netcdf")
+        assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+        xr.testing.assert_identical(
+            tool.tool_data, data + 10 + (weights + 200) * factor
+        )
+        assert manager._child_node(uid).reload_source_data()
+        xr.testing.assert_identical(
+            tool.tool_data, data + 10 + (weights + 300) * factor
+        )
 
 
 def test_duplicate_subtree_rebases_managed_input_dependencies(

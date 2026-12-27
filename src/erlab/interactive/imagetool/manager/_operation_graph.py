@@ -268,7 +268,10 @@ class _ManagedOperations(QtCore.QObject):
         self._installing: frozenset[str] = frozenset()
         self._pending_checkpoints: dict[
             str,
-            Callable[[ExitStack, EvaluatedEntry, ExitStack], ToolProvenanceSpec | None],
+            Callable[
+                [ExitStack, str, ExitStack, EvaluatedEntry | None],
+                ToolProvenanceSpec | None,
+            ],
         ] = {}
 
     def _reviewed_entries(
@@ -1228,7 +1231,10 @@ class _ManagedOperations(QtCore.QObject):
                 ) from exc
 
             def install(
-                undo: ExitStack, update: EvaluatedEntry, publication: ExitStack
+                undo: ExitStack,
+                owner: str,
+                publication: ExitStack,
+                update: EvaluatedEntry | None,
             ) -> ToolProvenanceSpec | None:
                 # Only a rejected publication should undo the new input bindings.
                 undo.enter_context(observed.pop_all())
@@ -1239,8 +1245,7 @@ class _ManagedOperations(QtCore.QObject):
                 publication.enter_context(
                     execution.capture_replay_sources(capture)
                 ).publish()
-                owner = update.entry_id
-                if update.forked_from is not None:
+                if update is not None and update.forked_from is not None:
                     recorded = self._fork_script(
                         result.provenance_spec, inputs, owner, undo
                     )
@@ -1248,7 +1253,7 @@ class _ManagedOperations(QtCore.QObject):
                     recorded = lineage._checkpoint_provenance(
                         node, result.provenance_spec
                     )
-                if key != update.revision.revision_id:
+                if update is None or key != update.revision.revision_id:
                     self.revisions.add(
                         spec=recorded,
                         revision_id=key,
@@ -1275,6 +1280,45 @@ class _ManagedOperations(QtCore.QObject):
             and file.replay_call.kind != "extension_loader"
             else None,
         )
+
+    def read_retained_inputs(
+        self, uid: str, operands: Collection[Pin | EarlierStep], files: FileReads
+    ) -> tuple[dict[Binding, tuple[str, xr.DataArray]], Callable[[], None] | None]:
+        """Keep the proposed input history private until the tool accepts it."""
+        if not operands:
+            return {}, None
+        with ExitStack() as resources:
+            values, previous, publish = self.graph.read_retained_inputs(
+                operands, files, resources
+            )
+            if publish is None:
+                return values, None
+            checkpoints = {
+                key: self._pending_checkpoints[key]
+                for key in previous
+                if key in self._pending_checkpoints
+            }
+
+        def commit() -> None:
+            with ExitStack() as rollback, ExitStack() as publication:
+                for key, old in previous.items():
+                    rollback.callback(self.revisions.discard_unpublished, key)
+                    if key in checkpoints:
+                        checkpoints[key](rollback, uid, publication, None)
+                    else:
+                        self.revisions.add(
+                            revision_id=key,
+                            source_owner_uid=uid,
+                            output_alias=self.revisions.output_name(old),
+                            input_labels=self.revisions.input_labels(old),
+                            graph_owned=True,
+                        )
+                publish()
+                rollback.pop_all()
+            for key in previous:
+                self._retain_host_revision(key, uid)
+
+        return values, commit
 
     def _fork_script(
         self,
@@ -2445,7 +2489,7 @@ class _ManagedOperations(QtCore.QObject):
             track_revision(key)
             checkpoint = self._pending_checkpoints.get(key)
             if checkpoint is not None:
-                checkpoint(rollback, update, publication)
+                checkpoint(rollback, uid, publication, update)
                 continue
             self.revisions.add(
                 revision_id=key,
@@ -2469,7 +2513,7 @@ class _ManagedOperations(QtCore.QObject):
             )
             return
         if checkpoint is not None and node is not None:
-            spec = checkpoint(rollback, update, publication)
+            spec = checkpoint(rollback, uid, publication, update)
             node._replace_imagetool_data(
                 protected_data(update.data),
                 spec,
@@ -2486,7 +2530,7 @@ class _ManagedOperations(QtCore.QObject):
             # Only an independent checkpoint needs a stored description.
             spec = None
             if checkpoint is not None:
-                spec = checkpoint(rollback, update, publication)
+                spec = checkpoint(rollback, uid, publication, update)
             elif update.revision.producer is None:
                 spec = self.revisions.copy_provenance(update.revision.revision_id)
             if node is None:

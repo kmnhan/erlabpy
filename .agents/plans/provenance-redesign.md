@@ -6393,6 +6393,22 @@ can share a scan. The next Reload reads the file again. Tests use
 two polarizations and distinct NetCDF scaling options to check the
 read count and values.
 
+#### Closed inputs of a tool
+
+A callback tool can read a scan and a second array, such as a set
+of weights. Change the weights, close their window and refresh the
+tool. The graph supplies the last weights shown in that window. A
+fixed input keeps the original weights. Neither action reads newer
+values from disk.
+
+Reload can read a new file. The graph prepares the same file and
+calculation steps for callback tools as for image results. The tool
+receives its own history only when it accepts the update. Rejecting
+an update leaves the previous input available. Tests repeat Reload
+after Save and reopen for a scan, an arithmetic operation and a
+saved Python program. A weighted fit also checks that Copy Full
+Code uses the primary input of the accepted calculation.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

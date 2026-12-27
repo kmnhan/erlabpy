@@ -304,7 +304,7 @@ def _fake_edit_controller(
             )
         )
         return _InputResolutionPlan(
-            target_node_uid, tuple(inputs), (), frozenset(), reason
+            target_node_uid, tuple(inputs), (), frozenset(), reason, {}
         )
 
     lineage_controller = types.SimpleNamespace(

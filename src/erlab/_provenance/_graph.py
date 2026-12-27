@@ -801,6 +801,12 @@ class _Plan:
                 waiting.add(key)
         return all(Follow(uid) in waiting for uid in selected)
 
+    def check_checkpoints(self) -> None:
+        """Check the previous revision before installing any replacements."""
+        for _, action in self.steps:
+            if isinstance(action, CheckpointStep) and action.check_current is not None:
+                action.check_current()
+
     def describe(self, graph: ProvenanceGraph) -> UpdatePlan:
         entries: dict[str, None] = {}
         earlier = []
@@ -4563,7 +4569,7 @@ class ProvenanceGraph:
             self._auto_pending.pop(entry_id, None)
 
     def image_input(self, entry_id: str) -> Follow | None:
-        """Return the live selection or output that starts an image's operations."""
+        """Return the live image, selection or tool output used as primary data."""
         inputs = self._declared.get(entry_id)
         if inputs:
             # A named input belongs to a program, even when it has one operand.
@@ -4573,6 +4579,10 @@ class ProvenanceGraph:
                 else None
             )
         entry = self._entries.get(entry_id)
+        if entry is not None and entry.tracked_inputs:
+            return next(
+                (item.dependency for item in entry.tracked_inputs if item.primary), None
+            )
         recipe = entry.recipe if entry is not None else None
         while isinstance(recipe, Recipe):
             source = recipe._captured.inputs[0][1]
@@ -5693,7 +5703,7 @@ class ProvenanceGraph:
                 recipe=None if uid in command.reloaded_uids else recipe,
                 mode=command.mode,
                 reloaded_uids=command.reloaded_uids,
-                additional=command.additional,
+                additional=tuple(map(Follow, command.additional)),
                 submitted=command.submitted,
                 registration=registration,
                 resources=resources,
@@ -5778,15 +5788,7 @@ class ProvenanceGraph:
                 forks = result.fork(targets, self._revisions)
                 destination = targets.get(uid, next(iter(targets.values())))
 
-            # Installing a host checkpoint replaces its previous revision.
-            # Check that revision once, before the reversible installation.
-            for _, action in plan.steps:
-                if (
-                    isinstance(action, CheckpointStep)
-                    and action.check_current is not None
-                ):
-                    action.check_current()
-
+            plan.check_checkpoints()
             if result.entries:
                 self._publish(
                     result,
@@ -6404,6 +6406,66 @@ class ProvenanceGraph:
             pending.extend(parents)
         return branch
 
+    def retained_input(
+        self, source: Follow | EarlierStep, *, reload: bool
+    ) -> Pin | EarlierStep | None:
+        """Keep a closed operand at its last value until an explicit file reload."""
+        if isinstance(source, Follow):
+            if source.entry_id not in self._closed:
+                return None
+            key = self._bound_revision(source)
+            if not reload or self._closed_file_branch(key) is None:
+                return Pin(key)
+            return EarlierStep(key)
+        key = source.revision_id
+        if self._closed_file_branch(key) is None:
+            return None
+        return source if reload else Pin(key)
+
+    def read_retained_inputs(
+        self,
+        operands: Collection[Pin | EarlierStep],
+        files: FileReads,
+        resources: ExitStack,
+    ) -> tuple[
+        dict[Binding, tuple[str, xr.DataArray]],
+        Mapping[str, str],
+        Callable[[], None] | None,
+    ]:
+        """Read held operands together and stage any requested file reloads."""
+        closed: dict[str, Binding] = {}
+        selected: dict[Binding, Binding] = {}
+        for source in operands:
+            if isinstance(source, Pin):
+                selected[source] = source
+                continue
+            key = source.revision_id
+            branch = self._closed_file_branch(key, closed)
+            if branch is None:
+                raise ValueError("The input no longer has a closed file source.")
+            self._recorded_branch(branch, closed)
+            selected[source] = closed[key]
+        root, *others = selected.values()
+        plan = self._plan(
+            root, mode="reload", additional=others, resources=resources, closed=closed
+        )
+        result = self._evaluate(plan, files=files)
+
+        def commit() -> None:
+            plan.check_checkpoints()
+            self._publish(
+                result,
+                recipes={},
+                historical=set(),
+                check_current=lambda: self._check_current(plan),
+            )
+
+        return (
+            {key: result.values[value] for key, value in selected.items()},
+            result.previous,
+            commit if result.revisions else None,
+        )
+
     def can_reload_closed(self, binding: Follow) -> bool:
         """Check whether Reload can rebuild this closed input from files."""
         return (
@@ -6436,6 +6498,12 @@ class ProvenanceGraph:
                 return Pin(root)
             return binding
 
+        self._recorded_branch(branch, closed)
+        return closed[root]
+
+    def _recorded_branch(
+        self, branch: dict[str, tuple[str, ...]], closed: dict[str, Binding]
+    ) -> None:
         # A duplicate can own the same revision and still follow a changed
         # input. Keep the closed calculation separate from that live recipe.
         for key in TopologicalSorter(branch).static_order():
@@ -6453,7 +6521,6 @@ class ProvenanceGraph:
                 code_owner=applied.code_owner,
             )
             closed[key] = EarlierStep(key, PendingRecipe(recorded))
-        return closed[root]
 
     def _checkpoint_step(
         self,
@@ -6562,9 +6629,10 @@ class ProvenanceGraph:
         edits: dict[EarlierStep, _EditedCalculation] | None = None,
         reloaded_uids: Collection[str] = (),
         resources: ExitStack | None = None,
-        additional: Sequence[str] = (),
+        additional: Sequence[Binding] = (),
         submitted: _ToolStep | None = None,
         registration: _Publication | None = None,
+        closed: dict[str, Binding] | None = None,
     ) -> _Plan:
         plan: dict[Binding, _Action] = {}
         producers: dict[str, list[Follow | EarlierStep]] = {}
@@ -6608,11 +6676,12 @@ class ProvenanceGraph:
             if submitted.recalculate is not None:
                 entry = replace(entry, recalculate=submitted.recalculate)
             requested[root] = replace(submitted, entry=entry)
-        closed: dict[str, Binding] = {}
+        if closed is None:
+            closed = {}
         checkpoints: dict[str, CheckpointStep | _ToolStep | None] = {}
         if edits:
             requested.update((key, edit.recorded) for key, edit in edits.items())
-        pending: list[Binding] = [*(Follow(uid) for uid in additional), root]
+        pending: list[Binding] = [*additional, root]
         while pending:
             binding = pending.pop()
             if binding in plan:

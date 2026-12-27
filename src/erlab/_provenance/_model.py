@@ -4514,6 +4514,18 @@ def iter_operation_refs(
         )
 
 
+def script_input_binding(item: ScriptInput) -> Follow | EarlierStep | None:
+    """Identify the graph operand before resolving a nested program."""
+    from erlab._provenance._records import EarlierStep, Follow
+
+    if item.follow_source:
+        if item.node_uid:
+            return Follow(item.node_uid, item.data_role)
+        if item.producer_revision_id is not None:
+            return EarlierStep(item.producer_revision_id)
+    return None
+
+
 def iter_script_input_bindings(
     script_inputs: Sequence[ScriptInput],
     *,
@@ -4525,7 +4537,7 @@ def iter_script_input_bindings(
 
     A script that opens its own file needs no external operand.
     """
-    from erlab._provenance._records import EarlierStep, Follow
+    from erlab._provenance._records import Follow
 
     visited: set[str] = set()
     pending = list(reversed(script_inputs))
@@ -4536,8 +4548,9 @@ def iter_script_input_bindings(
             continue
         if resolved_input is not None and resolved_input(item):
             continue
-        if item.node_uid:
-            yield item, Follow(item.node_uid, item.data_role)
+        binding = script_input_binding(item)
+        if isinstance(binding, Follow):
+            yield item, binding
             continue
         revision = item.producer_revision_id
         if revision is not None and revision in visited:
@@ -4548,13 +4561,13 @@ def iter_script_input_bindings(
             else input_provenance_resolver(item)
         )
         if producer is None or producer._recording is not None:
-            yield item, EarlierStep(revision) if revision is not None else None
+            yield item, binding
         elif producer.replay_inputs:
             if revision is not None:
                 visited.add(revision)
             pending.extend(reversed(producer.replay_inputs))
         elif producer.file_load_source is None:
-            yield item, EarlierStep(revision) if revision is not None else None
+            yield item, binding
 
 
 def script_inputs_dependency_refs(

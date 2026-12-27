@@ -4987,6 +4987,7 @@ def scale(data: xr.DataArray, scale: float) -> xr.DataArray:
             window_kind="imagetool",
             source_spec=spec,
         )
+        manager._register_child_node(child)
         controller = manager._provenance_edit_controller
         with monkeypatch.context() as patch:
             patch.setattr(
