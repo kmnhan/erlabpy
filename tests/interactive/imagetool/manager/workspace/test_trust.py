@@ -4900,6 +4900,8 @@ def test_local_provenance_edit_does_not_authorize_equal_code_at_another_node(
 def test_checkpoint_revert_retains_partial_approval_at_its_owner(
     qtbot, monkeypatch, manager_context, restore_kind: str
 ) -> None:
+    from unittest.mock import patch
+
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     with manager_context() as manager:
 
@@ -4994,8 +4996,18 @@ def test_checkpoint_revert_retains_partial_approval_at_its_owner(
         monkeypatch.setattr(editor, "_show_unavailable", pytest.fail)
         select_tools(manager, list(range(3, 3 + len(targets))))
         manager._update_info()
-        editor.revert_rows(rows)
+        with patch.object(
+            editor, "_replay_candidate_result", wraps=editor._replay_candidate_result
+        ) as replay:
+            editor.revert_rows(rows)
 
+        # One target can use its checkpoint. Only the other needs approval
+        # to run the calculation. A refusal must leave both windows alone.
+        if restore_kind == "mixed":
+            replay.assert_called_once()
+            assert replay.call_args.args[0] is targets[1]
+        else:
+            replay.assert_not_called()
         if restore_kind == "mixed_unapproved":
             for target in targets:
                 xr.testing.assert_identical(target.current_source_data(), data + 13)

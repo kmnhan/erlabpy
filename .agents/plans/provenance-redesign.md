@@ -6712,6 +6712,17 @@ save checks covered both roles before and after a scan change and
 after the first explicit edit. Reopening preserved the original array,
 the current scan and the expected update state in each case.
 
+During an edit the graph still owns the previous result. At
+`c43938b69` the workspace could miss the new checkpoint when checking
+which program held approval. Revert then stopped even though the
+user had approved the required code. The window now retains the new
+checkpoint through that check and releases it when the graph takes
+over. Reusing a graph checkpoint leaves the graph's history alone.
+A mixed Revert test restores one target from its checkpoint and
+replays only the other. Without approval it runs no code and leaves
+both targets unchanged. An unrelated window with the same code
+keeps its original approval state.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

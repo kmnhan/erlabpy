@@ -2346,15 +2346,13 @@ class _ManagedWindowNode(QtCore.QObject):
         graph_owned = owner == "graph"
         if not graph_owned and self.is_imagetool:
             self.manager._operations.observe_source(self, capture_delayed=True)
-        # A read can supply the starting point of an edit. Only the window
-        # recording its own source history needs the following frames too.
-        record_source = (
-            owner == "window" and data_role == "source" and self.uid not in self.graph
-        )
+        record_source = owner == "window" and data_role == "source"
         token = self.snapshot_token_for_role(data_role)
         cached = self._revision_ids_by_role.get(data_role)
         if cached is not None and cached[0] == token:
-            if record_source:
+            # Start a window history from an earlier read only when the
+            # graph does not already own that history.
+            if record_source and self.uid not in self.graph:
                 self._legacy_source_history_id = cached[1]
             return cached[1]
         view = self.recorded_display_filter if data_role == "displayed" else None
@@ -2452,6 +2450,8 @@ class _ManagedWindowNode(QtCore.QObject):
             ):
                 self._revision_ids_by_role["source"] = (token, revision_id)
             if record_source:
+                # The approval check needs the new program while the graph
+                # still holds the old one. Binding releases this reference.
                 self._legacy_source_history_id = revision_id
         return revision_id
 
