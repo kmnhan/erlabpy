@@ -388,6 +388,13 @@ class _LineageController:
                         )
                 elif state == "stale" or status == "changed":
                     self._propagate_source_state_from_uid(dependent_uid, "stale")
+                elif (
+                    status == "current"
+                    and dependent.source_state == "stale"
+                    and not graph.is_stale(dependent_uid)
+                    and (tool is None or not tool._source_refresh_deferred)
+                ):
+                    self._propagate_source_state_from_uid(dependent_uid, "fresh")
             self._manager._schedule_details_refresh(dependent_uid)
             if self._manager._is_figure_uid(dependent_uid):
                 refresh_figures = True
@@ -2115,7 +2122,7 @@ class _LineageController:
         state: _ManagedWindowNode._source_state_type,
     ) -> None:
         graph = self._manager._operations.graph
-        if state == "fresh" and (not graph.has_calculation(uid) or graph.is_stale(uid)):
+        if state == "fresh" and graph.is_stale(uid):
             raise ValueError("A fresh source needs a current calculation")
         source = self._manager._tool_graph.nodes.get(uid)
         if source is not None:
@@ -2148,6 +2155,7 @@ class _LineageController:
                     state != "fresh"
                     or target.source_state != "stale"
                     or graph.dependency_status(target_uid) != "current"
+                    or graph.is_stale(target_uid)
                 ):
                     # A reverted graph edit unblocks only readers of that same
                     # snapshot. Other inputs can still need an actual refresh.

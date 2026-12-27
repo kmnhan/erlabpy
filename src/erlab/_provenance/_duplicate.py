@@ -237,16 +237,17 @@ class EntryBranch:
             ):
                 copy_inputs(new_record, held)
         for original_uid, uid in self.entry_ids.items():
-            if not (declared := graph.declared_inputs(original_uid)):
+            if (reader := graph._declared.get(original_uid)) is None:
                 continue
-            copied = tuple(
+            inputs = tuple(
                 replace(
                     item,
                     source=follow(item.source),
                     revision_id=applied(item.revision_id),
                 )
-                for item in declared
+                for item in reader.inputs
             )
+            copied = replace(reader, inputs=inputs)
             if original_uid in graph:
                 # bind() installs these with the captured output below.
                 update.declarations[uid] = copied

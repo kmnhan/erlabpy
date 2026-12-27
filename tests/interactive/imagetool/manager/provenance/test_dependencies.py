@@ -4662,6 +4662,81 @@ def test_managed_input_reload_cancellation_preserves_state(
         assert tool.source_state == "stale"
 
 
+def test_rolling_back_a_first_read_keeps_the_requested_update(manager_context):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = _ManagedUnaryTool(scan)
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="stale")
+        graph = manager._operations.graph
+        assert uid not in graph
+        assert graph.is_stale(uid)
+        with contextlib.ExitStack() as rollback:
+            manager._operations.observe(manager._node_for_target(uid), rollback)
+            assert uid in graph
+        assert uid not in graph
+        assert graph.is_stale(uid)
+        assert graph.live_sources(uid) == (manager._node_for_target(0).uid,)
+
+
+@pytest.mark.parametrize("source", ["direct", "intermediate", "reopen"])
+@pytest.mark.parametrize("reader", [False, True])
+@pytest.mark.parametrize("requested", [False, True])
+def test_reset_filter_restores_callback_and_its_readers(
+    manager_context, tmp_path, source, reader, requested
+):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(20 + np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        if source == "direct":
+            tool = _ManagedUnaryTool(scan, data_role="displayed")
+        else:
+            tools = ToolsNamespace(manager)
+            tools.itool(tools[0] * 2, manager=True, execute=False)
+            tool = _ManagedUnaryTool(scan * 2)
+        uid = manager.add_childtool(
+            tool, script_inputs={"data": 0 if source == "direct" else 1}, show=False
+        )
+        graph = manager._operations.graph
+        if reader:
+            derivative = DerivativeTool(tool.tool_data)
+            derivative.set_script_inputs(
+                (ScriptInput(name="data"),), primary_input="data"
+            )
+            result = manager.add_childtool(
+                derivative, script_inputs={"data": uid}, show=False
+            )
+        if requested:
+            tool.set_script_inputs(
+                tool.script_inputs, primary_input="data", state="stale"
+            )
+        area = manager._node_for_target(0).slicer_area
+        area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
+        )
+        manager._flush_idle_work(force=True)
+        assert tool.source_state == "stale"
+        assert graph.dependency_status(uid) == "changed"
+        if reader:
+            assert graph.is_stale(result)
+        if source == "reopen":
+            _reopen_history(manager, 0, tmp_path / "reset.itws")
+            area = manager.get_imagetool(0).slicer_area
+            graph = manager._operations.graph
+        area.apply_filter_operation(None, emit_edited=True)
+        manager._flush_idle_work(force=True)
+        assert graph.dependency_status(uid) == "current"
+        tool = manager.get_childtool(uid)
+        assert tool.source_state == ("stale" if requested else "fresh")
+        assert tool.update_calls == 0
+        if reader:
+            assert graph.is_stale(result) is requested
+
+
 @pytest.mark.parametrize("auto", [False, True])
 @pytest.mark.parametrize("reopen", [False, True])
 def test_callback_refreshes_through_an_earlier_calculation(

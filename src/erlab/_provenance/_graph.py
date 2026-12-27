@@ -976,6 +976,20 @@ class CapturedCheckpoint:
     inputs: tuple[DeclaredInput, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingReader:
+    """A pending reader can request an update independently of input changes."""
+
+    inputs: tuple[DeclaredInput, ...]
+    invalidated: bool = False
+
+    def sources(self) -> dict[str, set[str]]:
+        sources: dict[str, set[str]] = {}
+        for item in self.inputs:
+            sources.setdefault(item.source.entry_id, set()).add(item.source.selector)
+        return sources
+
+
 @dataclass(frozen=True)
 class Installation:
     """One reversible installation, reviewed with the whole proposed graph."""
@@ -1277,7 +1291,7 @@ class _Publication:
         self.visible: dict[str, _VisibleRevision] = {}
         self.readers: dict[object, dict[str, _VisibleRevision]] = {}
         self.edges: dict[str, dict[str, set[str] | None]] = {}
-        self.declarations: dict[str, tuple[DeclaredInput, ...]] = {}
+        self.declarations: dict[str, _PendingReader | None] = {}
         self.fresh: set[str] = set()
         self.stale: set[str] = set()
         self.recheck: set[str] = set()
@@ -1387,37 +1401,28 @@ class _Publication:
             )
         self.entries[key] = entry
         self.roots[key] = roots
-        declared = self.declarations.get(key, self.graph.declared_inputs(key))
+        declared = self.declarations.get(key, self.graph._declared.get(key))
         if entry.recipe is None and not entry.tracked_inputs:
             if source.stored.links:
                 sources = self.graph._program_sources(source.stored, self.revisions)
-                if declared and sources != self._input_sources(declared):
+                if declared and sources != declared.sources():
                     raise ValueError(
                         "The recorded program would disconnect a live input."
                     )
             elif declared:
                 # An observed array can still depend on an editor or selection.
-                sources = self._input_sources(declared)
+                sources = declared.sources()
         if declared and (
             entry.recipe is not None or entry.tracked_inputs or source.stored.links
         ):
-            self.declarations[key] = ()
+            self.declarations[key] = None
         if sources is not None:
             self.index_sources(key, old, sources)
 
-    @staticmethod
-    def _input_sources(
-        inputs: tuple[DeclaredInput, ...],
-    ) -> dict[str, set[str]]:
-        sources: dict[str, set[str]] = {}
-        for item in inputs:
-            sources.setdefault(item.source.entry_id, set()).add(item.source.selector)
-        return sources
-
-    def declare(self, uid: str, inputs: tuple[DeclaredInput, ...]) -> None:
-        sources = self._input_sources(inputs)
+    def declare(self, uid: str, reader: _PendingReader | None) -> None:
+        sources = {} if reader is None else reader.sources()
         self.graph.check_sources(uid, sources)
-        self.declarations[uid] = inputs
+        self.declarations[uid] = reader
         self.index_sources(uid, self.graph._entries.get(uid), sources)
 
     @staticmethod
@@ -1434,11 +1439,11 @@ class _Publication:
     def index_sources(
         self, uid: str, old: ImageToolEntry | None, sources: dict[str, set[str]]
     ) -> None:
-        previous = (
-            self._input_sources(self.graph.declared_inputs(uid))
-            if old is None
-            else self.graph._entry_sources(old)
-        )
+        if old is not None:
+            previous = self.graph._entry_sources(old)
+        else:
+            reader = self.graph._declared.get(uid)
+            previous = {} if reader is None else reader.sources()
         self.include_targets(old, previous)
         self.include_targets(self.entries.get(uid), sources)
         for source in previous.keys() | sources.keys():
@@ -1526,6 +1531,16 @@ class _Publication:
             if entry.tracked_inputs:
                 if entry.tool_invalidation or graph._tool_inputs_changed(
                     entry.tracked_inputs
+                ):
+                    continue
+            elif (pending := graph._declared.get(uid)) is not None:
+                if (
+                    pending.invalidated
+                    or any(
+                        item.revision_id is None and item.snapshot_token is None
+                        for item in pending.inputs
+                    )
+                    or graph.dependency_status(uid) != "current"
                 ):
                     continue
             elif entry.recipe is None:
@@ -1730,7 +1745,7 @@ class ProvenanceGraph:
         self._snapshot_token = snapshot_token
         # Only windows without a calculation need a declaration. All readers
         # share the same reverse edges, including while a workspace is hidden.
-        self._declared: dict[str, tuple[DeclaredInput, ...]] = {}
+        self._declared: dict[str, _PendingReader] = {}
         self._pending_refreshes: dict[str, dict[str, bool]] = {}
         self._checkpoint_inputs = checkpoint_inputs
         self._source_state_changed = source_state_changed
@@ -1891,17 +1906,18 @@ class ProvenanceGraph:
         if self.has_calculation(entry_id):
             return
         inputs = self.resolve_inputs(bindings)
-        if self._declared.get(entry_id, ()) == inputs:
+        if self.declared_inputs(entry_id) == inputs:
             return
         self._write_generation()
         update = _Publication(self)
-        update.declare(entry_id, inputs)
+        update.declare(entry_id, _PendingReader(inputs) if inputs else None)
         update.publish_inputs()
         self._generation += 1
 
     def declared_inputs(self, entry_id: str) -> tuple[DeclaredInput, ...]:
         """Read the recorded versions used by a window without a calculation."""
-        return self._declared.get(entry_id, ())
+        declaration = self._declared.get(entry_id)
+        return () if declaration is None else declaration.inputs
 
     def followed_entries(self, entry_id: str) -> set[str]:
         return set(self._live_sources(entry_id))
@@ -2053,12 +2069,17 @@ class ProvenanceGraph:
     def _declared_state(self, entry_id: str) -> tuple[DependencyStatus, bool]:
         """Check each pending input once, stopping at calculated revisions."""
         missing = False
-        changed = entry_id in self._stale
+        # A tool can request a new calculation even when its inputs match.
+        changed = False
         pending = [entry_id]
         seen = {entry_id}
         while pending:
             owner = pending.pop()
-            for item in self._declared[owner]:
+            declaration = self._declared[owner]
+            if owner != entry_id and declaration.invalidated:
+                changed = True
+                break
+            for item in declaration.inputs:
                 uid = item.source.entry_id
                 if item.revision_id is not None and self.has_source(uid):
                     absent = uid not in self._entries
@@ -2095,8 +2116,12 @@ class ProvenanceGraph:
         return "changed" if entry_id in self._stale else "current"
 
     def is_stale(self, entry_id: str) -> bool:
-        if entry_id in self._declared:
-            return self._declared_state(entry_id)[1]
+        if (declaration := self._declared.get(entry_id)) is not None:
+            return (
+                declaration.invalidated
+                or entry_id in self._stale
+                or self._declared_state(entry_id)[1]
+            )
         if entry_id not in self._entries:
             raise KeyError(entry_id)
         return entry_id in self._stale
@@ -2374,7 +2399,9 @@ class ProvenanceGraph:
             return
         # An explicit edit replaces the bindings. A first read must preserve them.
         if publication is not None:
-            publication.declarations[entry_id] = checkpoint.inputs
+            publication.declarations[entry_id] = (
+                _PendingReader(checkpoint.inputs) if checkpoint.inputs else None
+            )
         self._publish_adopted(
             entry_id,
             _StoredRevision(
@@ -3277,32 +3304,36 @@ class ProvenanceGraph:
         if entry_id not in self._entries:
             self.declare_inputs(entry_id, ())
             return
-        self._drop_entry(entry_id)
+        self._drop_entry(entry_id, closing=True)
 
-    def discard_observation(
-        self, entry_id: str, inputs: tuple[DeclaredInput, ...]
-    ) -> bool:
-        """Undo a first read unless an accepted calculation already uses it."""
-        self._write_generation()
-        if entry_id in self._entries:
-            if any(self.has_calculation(uid) for uid in self.followers(entry_id)):
-                return False
-            self._drop_entry(entry_id, restore=inputs)
-        return True
+    def prepare_observation_rollback(self, entry_id: str) -> Callable[[], bool]:
+        """Restore the pending reader unless another calculation now uses it."""
+        reader = self._declared.get(entry_id)
+
+        def rollback() -> bool:
+            self._write_generation()
+            if entry_id in self._entries:
+                if any(self.has_calculation(uid) for uid in self.followers(entry_id)):
+                    return False
+                self._drop_entry(entry_id, closing=False, restore=reader)
+            return True
+
+        return rollback
 
     def _drop_entry(
         self,
         entry_id: str,
         *,
-        restore: tuple[DeclaredInput, ...] | None = None,
+        closing: bool,
+        restore: _PendingReader | None = None,
     ) -> None:
         entry = self._entries[entry_id]
         update = _Publication(self)
-        update.declare(entry_id, restore or ())
+        update.declare(entry_id, restore)
         followers = self._followers.get(entry_id, {})
         if entry_id in self._stale:
             update.recheck.update(self.followers(entry_id))
-        if followers and restore is None:
+        if followers and closing:
             self._closed[entry_id] = {
                 "source": self._revisions[entry.source_revision_id],
                 "displayed": self._revisions[entry.revision_id],
@@ -4545,6 +4576,13 @@ class ProvenanceGraph:
     ) -> None:
         """Record a host invalidation independently of a change to a live input."""
         self._write_generation()
+        if (
+            (reader := self._declared.get(entry_id)) is not None
+            and reader.invalidated != stale
+            and (not stale or self.dependency_status(entry_id) == "current")
+        ):
+            self._declared[entry_id] = replace(reader, invalidated=stale)
+            self._generation += 1
         entry = self._entries.get(entry_id)
         if entry is None or entry.recipe is not None:
             return
@@ -4595,7 +4633,7 @@ class ProvenanceGraph:
 
     def image_input(self, entry_id: str) -> Follow | None:
         """Return the live image, selection or tool output used as primary data."""
-        inputs = self._declared.get(entry_id)
+        inputs = self.declared_inputs(entry_id)
         if inputs:
             # A named input belongs to a program, even when it has one operand.
             return (
@@ -5217,8 +5255,8 @@ class ProvenanceGraph:
         if entry.tracked_inputs:
             return self._tool_sources(entry.tracked_inputs)
         if entry.recipe is None:
-            if entry.entry_id in self._declared:
-                return _Publication._input_sources(self._declared[entry.entry_id])
+            if (reader := self._declared.get(entry.entry_id)) is not None:
+                return reader.sources()
             return self._program_sources(self._revisions[entry.source_revision_id])
         return self._sources(entry.recipe)
 

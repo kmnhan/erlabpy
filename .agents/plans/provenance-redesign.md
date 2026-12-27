@@ -6446,6 +6446,21 @@ When several windows change together, the check uses their combined
 bindings. Tests reject direct and indirect cycles and reopen the
 workspace with the original inputs.
 
+#### Resetting a display filter
+
+When the original scan returns, a callback and its readers can use
+their original results again. The graph compares the versions of
+the inputs separately from a tool's request for a new calculation.
+The request belongs to the reader. A failed first read restores it.
+Duplicate copies it and Save records only the IDs with pending requests.
+This also covers a tool whose output has never been read.
+
+Tests apply and reset a filter on a scan. A tool reads either the
+displayed scan or twice that scan. With and without a derivative of
+the tool output, Reset restores the original status without running
+the callback. An independent request for a new calculation remains
+pending, including after Open.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

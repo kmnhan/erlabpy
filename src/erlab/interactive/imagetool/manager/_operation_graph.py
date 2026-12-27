@@ -1012,14 +1012,12 @@ class _ManagedOperations(QtCore.QObject):
 
         token = node.snapshot_token
         previous = node.snapshot_revision_bindings()
-        inputs = self.graph.declared_inputs(uid)
+        undo_read = self.graph.prepare_observation_rollback(uid)
         observation = ExitStack()
         observation.callback(self.graph.restore_inputs_on_failure(node))
 
         def restore() -> None:
-            if node.snapshot_token == token and self.graph.discard_observation(
-                uid, inputs
-            ):
+            if node.snapshot_token == token and undo_read():
                 node.restore_revision_bindings(previous)
                 # Each observation owns its own rollback. Earlier inputs
                 # can still belong to a command that already committed.

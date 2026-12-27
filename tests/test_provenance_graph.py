@@ -8235,24 +8235,47 @@ def test_failed_refresh_discards_only_dependent_requests(graph):
     assert graph.source_refresh_queued("unrelated", "kept")
 
 
-def test_pending_readers_follow_only_their_declared_data_role(graph):
+@pytest.mark.parametrize("observed", [False, True])
+def test_pending_readers_follow_only_their_declared_data_role(graph, observed):
     key = graph.add_source("scan", xr.DataArray(3))
     for role in ("source", "displayed"):
         graph.declare_inputs(
             role,
             (DeclaredInput(Follow("scan", role), revision_id=key),),
         )
+        if observed:
+            graph.add_source(role, xr.DataArray(3))
         assert graph.dependency_status(role) == "current"
     graph.set_display_operation("scan", Scale(2))
     assert graph.dependency_status("displayed") == "changed"
     assert graph.dependency_status("source") == "current"
     graph.set_display_operation("scan", None)
+    assert graph.dependency_status("displayed") == "current"
     assert not graph.is_stale("displayed")
     graph.set_display_operation("scan", Scale(3))
     graph.remove_entry("scan")
     assert graph.dependency_status("displayed") == "missing"
     assert graph.is_stale("displayed")
     assert not graph.is_stale("source")
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_resetting_a_filter_preserves_an_independent_tool_invalidation(graph, observed):
+    from erlab._provenance._duplicate import EntryBranch
+
+    key = graph.add_source("scan", xr.DataArray(3))
+    graph.declare_inputs("tool", (DeclaredInput(Follow("scan"), key),))
+    if observed:
+        graph.add_source("tool", xr.DataArray(3))
+    graph.set_checkpoint_stale("tool", stale=True)
+    EntryBranch(graph, {"tool": "copy"}).attach({})
+    graph.set_display_operation("scan", Scale(2))
+    graph.set_display_operation("scan", None)
+    assert graph.dependency_status("tool") == "current"
+    assert graph.is_stale("tool")
+    graph.set_checkpoint_stale("tool", stale=False)
+    assert not graph.is_stale("tool")
+    assert graph.is_stale("copy")
 
 
 def test_an_image_binding_is_independent_of_named_tool_inputs(graph):

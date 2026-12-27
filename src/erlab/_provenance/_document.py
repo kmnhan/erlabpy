@@ -16,6 +16,7 @@ from erlab._provenance._graph import (
     CheckpointReader,
     DisplayFilter,
     ProvenanceGraph,
+    _PendingReader,
     _Publication,
     _StoredRevision,
     recorded_ancestry,
@@ -741,6 +742,9 @@ class GraphDocument(_Record):
     revisions: dict[_Id, _Revision]
     entries: dict[_Id, _Entry]
     closed: dict[_Id, dict[_Id, _Id]]
+    pending_updates: tuple[_Id, ...] = pydantic.Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     def check_shared_revisions(self, graph: ProvenanceGraph) -> None:
         """Share incoming IDs only for identical recorded calculations."""
@@ -899,6 +903,9 @@ class GraphDocument(_Record):
                 uid: {role: ref.record.revision_id for role, ref in roles.items()}
                 for uid, roles in graph._closed.items()
             },
+            pending_updates=tuple(
+                uid for uid, reader in graph._declared.items() if reader.invalidated
+            ),
         )
 
     def restore(
@@ -1192,9 +1199,11 @@ class GraphDocument(_Record):
         sources = {
             uid: staged._entry_sources(entry) for uid, entry in staged._entries.items()
         }
+        attach = _Publication(graph)
         # The same import can supply both an earlier calculation and the
         # window that uses it. Resolve these references before pruning closed data.
         if window_inputs is not None:
+            requested = set(self.pending_updates)
             for old, uid in open_entries.items():
                 # A checkpoint can hold a tool's output without its calculation.
                 if staged.has_calculation(uid):
@@ -1203,8 +1212,9 @@ class GraphDocument(_Record):
                     window_inputs(old)
                 )
                 if inputs:
-                    staged._declared[uid] = inputs
-                    sources[uid] = _Publication._input_sources(inputs)
+                    reader = _PendingReader(inputs, invalidated=old in requested)
+                    attach.declarations[uid] = reader
+                    sources[uid] = reader.sources()
         graph._check_cycles(sources)
         for uid, row in staged._entries.items():
             if row.tracked_inputs and not row.preview_unavailable:
@@ -1222,16 +1232,14 @@ class GraphDocument(_Record):
                 raise ValueError("Tool claims to use the current inputs")
         # A released workspace can already have declared readers. Use the same
         # edge replacement as a live edit, including when a recipe takes over.
-        attach = _Publication(graph)
         attach.entries = staged._entries
         attach.roots = staged._entry_roots
         attach.stale = staged._stale
-        attach.declarations = staged._declared
         for uid, parents in sources.items():
             if uid in graph._declared:
                 if not staged.has_calculation(uid):
                     continue
-                attach.declarations[uid] = ()
+                attach.declarations[uid] = None
             attach.index_sources(uid, None, parents)
         graph._files.update(staged._files)
         graph._revisions.update(staged._revisions)
