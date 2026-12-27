@@ -24,6 +24,8 @@ do
     git archive "$rev" src tests scripts pyproject.toml | tar -x -C "$results/$rev"
     mkdir -p "$results/$rev/scripts/benchmarks/provenance"
     cp scripts/benchmarks/provenance/*.py "$results/$rev/scripts/benchmarks/provenance/"
+    # The section 36 comparison used the former Manager index.
+    git show 67dec70ff:scripts/benchmarks/provenance/graph.py > "$results/$rev/scripts/benchmarks/provenance/graph.py"
 done
 
 compare_provenance() {
@@ -55,10 +57,11 @@ compare_provenance live live-reverse
 compare_provenance persistence persistence-reverse
 ```
 
-- [Graph](graph.py) times dependency indexing and lookups on lightweight
-  window records. On the branch, it restores unrelated entries with a
-  checkpoint reader that fails if called. A separate instrumented update
-  counts inputs and completed calculations before the timed updates.
+- Run `uv run python -m scripts.benchmarks.provenance.graph` on the
+  current branch for section 75. [Graph](graph.py) times registration and
+  lookups for unopened results. It then restores unrelated entries with
+  a checkpoint reader that fails if called. A separate update counts
+  inputs and completed calculations before the timed updates.
 - [Arrays](arrays.py) writes one plane of each chunked HDF5 volume. The
   large volume has a logical size of 32 GiB. The read guard stops a request
   outside the selected plane. The baseline must stop during capture because

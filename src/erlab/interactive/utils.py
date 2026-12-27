@@ -5127,7 +5127,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @property
     def _input_owner(self) -> _ManagedWindowNode | None:
         attached = self._calculation_node
-        if attached is not None and attached.graph.owns_inputs(attached.uid):
+        if attached is not None and attached.graph.has_calculation(attached.uid):
             return attached
         return None
 

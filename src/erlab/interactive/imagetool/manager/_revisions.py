@@ -24,14 +24,14 @@ from erlab._provenance._checkpoint import (
 )
 from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import CheckpointInputs, is_unary_group
+from erlab._provenance._graph import CheckpointInputs, CheckpointReader, is_unary_group
 from erlab._provenance._model import (
     FileLoadSource,
     ReplayStep,
     ScriptInput,
     ToolProvenanceSpec,
     _normalize_legacy_script_input,
-    iter_script_input_sources,
+    iter_script_input_bindings,
     operation_group_range,
     parse_tool_provenance_spec,
 )
@@ -463,18 +463,13 @@ class _ProvenanceRevisionStore:
         # of retained arrays cannot distinguish these two slots.
         links: list[tuple[str, Follow | EarlierStep, str | None]] = []
         fixed = False
-        for item in iter_script_input_sources(
+        for item, source in iter_script_input_bindings(
             spec.replay_inputs, input_provenance_resolver=producer
         ):
-            if not item.follow_source:
+            if source is None:
                 fixed = True
-            elif item.node_uid:
-                source = Follow(item.node_uid, item.data_role)
-                links.append((item.name, source, item.revision_id))
-            elif (parent := item.producer_revision_id) is not None:
-                links.append((item.name, EarlierStep(parent), parent))
             else:
-                fixed = True
+                links.append((item.name, source, item.revision_id))
         return CheckpointInputs(
             inputs,
             tuple(links),
@@ -1145,6 +1140,14 @@ class _ProvenanceRevisionStore:
         return self.has_data(revision_id) or (
             graph is not None and graph.can_resolve(revision_id)
         )
+
+    def graph_checkpoint(self, revision_id: str) -> xr.DataArray | CheckpointReader:
+        """Keep a saved input without reading the array when its window closes."""
+        if revision_id in self._data:
+            return self._data[revision_id]
+        if not self.has_data(revision_id):
+            raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
+        return CheckpointReader(revision_id, self._captured_data)
 
     def _captured_data(self, revision_id: str) -> xr.DataArray:
         record = self._records[revision_id]

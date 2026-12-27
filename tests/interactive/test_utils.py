@@ -61,7 +61,6 @@ from erlab.interactive._file_loaders import (
 )
 from erlab.interactive.imagetool import ImageTool
 from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
-from erlab.interactive.imagetool.manager._dependency import _ManagerDependencyTracker
 from erlab.interactive.imagetool.manager._modelview import (
     _FIGURE_SOURCE_MIME,
     _MIME,
@@ -7699,9 +7698,6 @@ def test_managed_window_node_kind_specific_source_branches(qtbot, monkeypatch) -
             self.retired_windows: list[QtWidgets.QWidget] = []
             self._tool_graph = _ManagerToolGraph(self._handle_node_change)
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(
-                self._tool_graph, operation_graph=lambda: self._operations.graph
-            )
             self._workspace_controller = types.SimpleNamespace(
                 _prepare_tool_code_trust=lambda _tool, **_kwargs: lambda: None,
                 _install_workspace_save_shortcut=lambda _tool, **_kwargs: None,
@@ -8075,9 +8071,6 @@ def test_imagetool_wrapper_item_model_child_edge_branches(qtbot, monkeypatch) ->
             self._provenance_revisions = self._operations.revisions
             self._tool_graph = _ManagerToolGraph()
             self._metadata_node_uid: str | None = None
-            self._dependency_tracker = _ManagerDependencyTracker(
-                self._tool_graph, operation_graph=lambda: self._operations.graph
-            )
             self._workspace_controller = types.SimpleNamespace(
                 _prepare_tool_code_trust=lambda _tool, **_kwargs: lambda: None,
                 _install_workspace_save_shortcut=lambda _tool, **_kwargs: None,

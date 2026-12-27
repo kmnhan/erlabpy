@@ -359,13 +359,15 @@ class _ProvenanceEditController:
             return unchanged
         store = self._manager._provenance_revisions
         source = owner.parsed_source_spec()
-        if source is None or not store.has_data(owner.revision_id):
+        graph = self._manager._operations.graph
+        if source is None or not (
+            store.has_data(owner.revision_id)
+            or (
+                graph.has_revision(owner.revision_id)
+                and graph.has_independent_checkpoint(owner.revision_id)
+            )
+        ):
             return unchanged
-        if owner.fallback_role == "resolved":
-            record = store.get(owner.revision_id)
-            raw = None if record is None else record.provenance_spec
-        else:
-            raw = store.input_producer(owner)
         raw_input = owner.model_copy(
             update={
                 "source_spec": None,
@@ -373,6 +375,13 @@ class _ProvenanceEditController:
                 "fallback_role": "raw",
                 "provenance_spec": None,
             }
+        )
+        # Compare the selection with the history shown in the editor. A native
+        # scan has no second program in the checkpoint store.
+        raw = (
+            owner.parsed_provenance_spec()
+            if owner.fallback_role == "raw" and owner.provenance_spec is not None
+            else store.input_history(raw_input)
         )
         for end in range(1, len(source.operations) + 1):
             relative = source.model_copy(
@@ -398,7 +407,8 @@ class _ProvenanceEditController:
                 scope=row.scope,
                 spec=restored,
                 restored_input_revision=store.bind(
-                    typing.cast("str", raw_input.revision_id), raw
+                    owner.revision_id,
+                    None if store.has_native_producer(owner.revision_id) else raw,
                 ),
             )
         return unchanged
@@ -495,22 +505,23 @@ class _ProvenanceEditController:
             ]
         ] = []
         seen: set[tuple[str, typing.Literal["source", "displayed"]]] = set()
-        for ref in script_input_dependency_refs(
+        inputs = script_input_dependency_refs(
             spec,
             resolved_input=self._manager._lineage_controller._has_recorded_script_input,
             input_provenance_resolver=self._manager._provenance_revisions.input_producer,
-        ):
-            key = (ref.node_uid, ref.data_role)
+        )
+        for ref in self._manager._operations.graph.resolve_inputs(inputs):
+            key = (ref.source.entry_id, ref.source.role)
             if key in seen:
                 continue
             seen.add(key)
-            dependency = self._manager._tool_graph.nodes.get(ref.node_uid)
+            dependency = self._manager._tool_graph.nodes.get(ref.source.entry_id)
             token = (
                 None
                 if dependency is None
-                else dependency.snapshot_token_for_role(ref.data_role)
+                else dependency.snapshot_token_for_role(ref.source.role)
             )
-            tokens.append((ref.node_uid, ref.data_role, token))
+            tokens.append((ref.source.entry_id, ref.source.role, token))
         return tuple(tokens)
 
     def _reorder_sections(
@@ -967,9 +978,7 @@ class _ProvenanceEditController:
                 raise ValueError(
                     "Open and refresh the other ImageTool, then copy the step again."
                 )
-            if self._manager._dependency_tracker.transitively_depends_on(
-                source.uid, node.uid
-            ):
+            if self._manager._operations.graph.depends_on(source.uid, node.uid):
                 raise ValueError(
                     "This step would create a cycle. Choose another ImageTool."
                 )
@@ -2306,9 +2315,16 @@ class _ProvenanceEditController:
             self._manager._workspace_ui_refresh_context(),
             contextlib.ExitStack() as observations,
         ):
+            operations = self._manager._operations
             for edit in edits:
-                self._manager._operations.observe_inputs(edit.spec, observations)
-            self._manager._operations.graph.change_history(
+                bindings = script_input_dependency_refs(
+                    edit.spec,
+                    input_provenance_resolver=operations.revisions.input_producer,
+                )
+                operations.observe_inputs(
+                    operations.graph.resolve_inputs(bindings), observations
+                )
+            operations.graph.change_history(
                 changes,
                 files=files,
                 install_peers=self._install_history_peers(edits, approval, publication),
@@ -3410,7 +3426,7 @@ class _ProvenanceEditController:
                         raise TypeError("Select a compatible target ImageTool")
                 else:
                     dialog._candidate_data(self._manager, selected_uid, prefix_data)
-                    if self._manager._dependency_tracker.transitively_depends_on(
+                    if self._manager._operations.graph.depends_on(
                         selected_uid, node.uid
                     ):
                         raise RuntimeError(
@@ -3624,9 +3640,7 @@ class _ProvenanceEditController:
                 if selected_uid is None:
                     raise TypeError("Select a compatible shift ImageTool")
                 dialog._candidate_data(self._manager, selected_uid, prefix_data)
-                if self._manager._dependency_tracker.transitively_depends_on(
-                    selected_uid, node.uid
-                ):
+                if self._manager._operations.graph.depends_on(selected_uid, node.uid):
                     raise RuntimeError(
                         "The selected shift ImageTool would create a dependency cycle"
                     )

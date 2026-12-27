@@ -61,7 +61,6 @@ from erlab._provenance._model import (
     ReplayStage,
     ReplayStep,
     ScriptInput,
-    ScriptInputDependencyRef,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     _as_script_replay_spec,
@@ -8675,13 +8674,13 @@ def test_history_dependency_refs_skip_resolved_input_subtrees() -> None:
             ScriptInput(name="live", node_uid="live-source"),
         ),
     )
-    assert [ref.node_uid for ref in script_input_dependency_refs(spec)] == [
+    assert [ref.source.entry_id for ref in script_input_dependency_refs(spec)] == [
         "changed-source",
         "closed-source",
         "live-source",
     ]
     assert [
-        ref.node_uid
+        ref.source.entry_id
         for ref in script_input_dependency_refs(
             spec, resolved_input=lambda item: item.revision_id == "saved"
         )
@@ -8992,7 +8991,7 @@ def test_script_input_dependency_refs_recurse_and_rebase() -> None:
     )
 
     assert [
-        ref.node_uid for ref in script_inputs_dependency_refs(spec.script_inputs)
+        ref.source.entry_id for ref in script_inputs_dependency_refs(spec.script_inputs)
     ] == ["old-left", "old-right", "old-extra"]
 
     refs = script_input_dependency_refs(spec)
@@ -9000,9 +8999,9 @@ def test_script_input_dependency_refs_recurse_and_rebase() -> None:
         (
             ref.name,
             ref.label,
-            ref.node_uid,
-            ref.node_snapshot_token,
-            ref.data_role,
+            ref.source.entry_id,
+            ref.snapshot_token,
+            ref.source.role,
         )
         for ref in refs
     ] == [
@@ -9029,9 +9028,9 @@ def test_script_input_dependency_refs_recurse_and_rebase() -> None:
         (
             ref.name,
             ref.label,
-            ref.node_uid,
-            ref.node_snapshot_token,
-            ref.data_role,
+            ref.source.entry_id,
+            ref.snapshot_token,
+            ref.source.role,
         )
         for ref in script_input_dependency_refs(rebased)
     ] == [
@@ -9203,7 +9202,6 @@ def test_script_input_label_is_preserved_and_defaults_to_name() -> None:
     assert ScriptInput(name="data_0").data_role == "displayed"
     source_input = ScriptInput(name="data_0", data_role="source")
     assert source_input.model_dump(mode="json")["data_role"] == "source"
-    node_marker = "snapshot"
     assert ScriptInput(name="data_0").revision_id is None
     revision_input = ScriptInput(name="data_0", revision_id="source-revision")
     assert (
@@ -9214,19 +9212,6 @@ def test_script_input_label_is_preserved_and_defaults_to_name() -> None:
         ScriptInput(name="data_0", revision_id=" ")
     with pytest.raises(ValidationError, match="nonempty string"):
         ScriptInput(name="data_0", revision_id=0)
-
-    assert ScriptInputDependencyRef(
-        "data_0", "ImageTool 0", "node", node_marker
-    ) == ScriptInputDependencyRef(
-        name="data_0",
-        label="ImageTool 0",
-        node_uid="node",
-        node_snapshot_token=node_marker,
-    )
-    legacy_dependency = ScriptInputDependencyRef("data_0", "", "")
-    assert legacy_dependency.label == ""
-    assert legacy_dependency.node_uid == ""
-    assert legacy_dependency.data_role == "displayed"
 
     with pytest.raises(ValidationError):
         ScriptInput(name="data_0", data_role="invalid")

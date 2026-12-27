@@ -38,9 +38,6 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._console import (
         _ImageToolManagerJupyterConsole,
     )
-    from erlab.interactive.imagetool.manager._dependency import (
-        _ManagerDependencyTracker,
-    )
     from erlab.interactive.imagetool.manager._details_panel import (
         _DetailsPanelController,
     )
@@ -217,7 +214,6 @@ class _ImageToolManagerBase(QtWidgets.QMainWindow):
     _acquisition_context: _AcquisitionContextController
     _bulk_remove_depth: int
     _dask_menu: DaskMenu
-    _dependency_tracker: _ManagerDependencyTracker
     _details_panel: _DetailsPanelController
     _file_handlers: set[_MultiFileHandler]
     _figure_collection: _FigureCollectionController

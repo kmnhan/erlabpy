@@ -2819,8 +2819,7 @@ def test_pending_workspace_toolwindow_restores_named_input_dependencies(
             "weights",
         )
         assert {
-            ref.name
-            for ref in manager._lineage_controller._dependency_refs_for_uid(child_uid)
+            ref.name for ref in manager._operations.graph.declared_inputs(child_uid)
         } == {
             "data",
             "weights",

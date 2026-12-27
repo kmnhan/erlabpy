@@ -220,6 +220,102 @@ def test_restore_console_calculation_keeps_inputs_and_approval(
             assert current_workspace_code_trust_manifest(manager) == reviewed
 
 
+def test_released_program_follows_scan_before_first_use(
+    manager_context, unsigned_console_workspace, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._workspace import _controller
+
+    with manager_context() as manager:
+        monkeypatch.setattr(_controller, "confirm_code_trust", _reject_read)
+        graph = _open(manager, unsigned_console_workspace)
+        source, result = manager._tool_graph.root_wrappers.values()
+        assert graph.followers(source.uid) == (result.uid,)
+        assert graph.followed_entries(result.uid) == {source.uid}
+        assert not manager._provenance_revisions._data
+        assert not graph.is_stale(result.uid)
+
+
+@pytest.mark.parametrize("read_first", [False, True])
+def test_replace_after_close_keeps_the_last_input(
+    manager_context, unsigned_console_workspace, monkeypatch, read_first, tmp_path
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._workspace import _controller
+
+    with manager_context() as manager:
+        graph = _open(manager, unsigned_console_workspace)
+        workspace = manager._workspace_controller
+        monkeypatch.setattr(_controller, "confirm_code_trust", lambda *a, **kw: True)
+        workspace.review_and_approve_workspace_code_trust()
+        source, result = manager._tool_graph.root_wrappers.values()
+        tools = ToolsNamespace(manager)
+        if read_first:
+            _ = tools[1] + 1
+        with monkeypatch.context() as patch:
+            from erlab.interactive.imagetool.manager import _revisions
+
+            patch.setattr(
+                _revisions._RevisionCheckpointSource, "read_data", _reject_read
+            )
+            manager.remove_imagetool(0)
+        assert graph.has_source(source.uid)
+        before = result.current_public_data().copy(deep=True)
+        tools[1].replace(tools[1].thin(eV=2))
+        xr.testing.assert_identical(result.current_public_data(), before.thin(eV=2))
+        assert graph.followers(source.uid) == (result.uid,)
+        path = tmp_path / "closed.itws"
+        workspace.saving._save_workspace_document(path)
+        _open(manager, path)
+        assert manager._operations.update(result.uid, reload=True)
+        xr.testing.assert_identical(tools[1].data, before.thin(eV=2))
+
+
+@pytest.mark.parametrize("reset_filter", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_reload_uses_last_display_of_removed_scan(
+    manager_context,
+    unsigned_console_workspace,
+    monkeypatch,
+    reset_filter,
+    reopen,
+    tmp_path,
+):
+    from erlab.interactive.imagetool.manager._workspace import _controller
+
+    with manager_context() as manager:
+        _open(manager, unsigned_console_workspace)
+        workspace = manager._workspace_controller
+        monkeypatch.setattr(_controller, "confirm_code_trust", lambda *a, **kw: True)
+        workspace.review_and_approve_workspace_code_trust()
+        source = manager.get_imagetool(0).slicer_area
+        scan = source.displayed_data.copy(deep=True)
+        if reset_filter:
+            result = manager.get_imagetool(1)
+            result.slicer_area.apply_filter_operation(
+                BoxcarFilterOperation(size={"eV": 3})
+            )
+            result.mnb._reset_filters()
+            xr.testing.assert_identical(result.slicer_area.displayed_data, scan * 2)
+
+        operation = BoxcarFilterOperation(size={"alpha": 3})
+        source.apply_filter_operation(operation)
+        manager._flush_idle_work(force=True)
+        expected = operation.apply(scan) * 2
+        manager.remove_imagetool(0)
+        manager._flush_idle_work(force=True)
+        if reopen:
+            path = tmp_path / "removed.itws"
+            workspace.saving._save_workspace_document(path)
+            _open(manager, path)
+        select_tools(manager, [1])
+        manager._update_info()
+        assert manager.reload_action.isEnabled()
+        manager.reload_action.trigger()
+        xr.testing.assert_identical(
+            manager._node_for_target(1).current_public_data(), expected
+        )
+
+
 @pytest.mark.parametrize("hidden", [False, True])
 def test_upgrade_released_filter_once(manager_context, tmp_path, hidden):
     path = tmp_path / "filtered.itws"
@@ -362,6 +458,7 @@ def test_released_duplicate_follows_its_own_parent(
                     ("target", first_key),
                 )
                 assert graph.followed_entries(result) == set(children)
+                assert graph.declared_inputs(result) == ()
                 assert not graph.is_stale(result)
                 for root, child in zip(roots, children, strict=True):
                     assert (
@@ -369,6 +466,7 @@ def test_released_duplicate_follows_its_own_parent(
                         == child
                     )
                     assert graph.followed_entries(child) == {root.uid}
+                    assert graph.declared_inputs(child) == ()
                     assert root.imagetool is None
                     assert manager._child_node(child).imagetool is None
             if path == original:

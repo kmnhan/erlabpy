@@ -33,7 +33,6 @@ from erlab.interactive._file_loaders import builtin_file_loader_for_id
 from erlab.interactive.imagetool import _kspace_ui
 from erlab.interactive.imagetool._colorlevels import image_display_dtype
 from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool.manager._dependency import _combine_source_states
 from erlab.interactive.imagetool.manager._dialogs import (
     _BatchOperationDialog,
     _ConcatDialog,
@@ -42,6 +41,7 @@ from erlab.interactive.imagetool.manager._dialogs import (
     _StoreDialog,
     _WeightedFtoolDialog,
 )
+from erlab.interactive.imagetool.manager._node_change import _combine_source_states
 from erlab.interactive.imagetool.manager._operation_graph import OperationTarget
 from erlab.interactive.imagetool.manager._widgets import _WATCHED_VAR_COLORS
 from erlab.interactive.imagetool.manager._window_layout import (

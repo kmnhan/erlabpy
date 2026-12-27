@@ -1049,7 +1049,7 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def dependency_inputs(self) -> tuple[ScriptInput, ...]:
         """Return the input bindings that the native graph does not supply."""
-        if not self.is_imagetool and self.graph.owns_inputs(self.uid):
+        if not self.is_imagetool and self.graph.has_calculation(self.uid):
             return ()
         if self.is_imagetool:
             spec = self.persistence_provenance_spec
@@ -1111,7 +1111,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._pending_workspace_preview_cache = None
         self._pending_workspace_curve_cache = None
         self._notify_info_and_type_badge_change(previous_type_badge)
-        self._notify_change(_ManagedNodeChange.DEPENDENCY_INDEX)
+        self._notify_change(_ManagedNodeChange.INPUTS)
 
     def set_pending_workspace_payload(
         self,
@@ -1151,7 +1151,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._pending_workspace_curve_cache = None
         self.manager._workspace_controller._sync_node_workspace_sources(self)
         self._notify_info_and_type_badge_change(previous_type_badge)
-        self._notify_change(_ManagedNodeChange.DEPENDENCY_INDEX)
+        self._notify_change(_ManagedNodeChange.INPUTS)
 
     def set_pending_workspace_memory_payload(
         self,
@@ -1702,7 +1702,7 @@ class _ManagedWindowNode(QtCore.QObject):
             node_source_spec=self._source_spec,
             node_provenance_spec=self._provenance_spec,
             tool_input_state=None
-            if tool is None or self.graph.owns_inputs(self.uid)
+            if tool is None or self.graph.has_calculation(self.uid)
             else tool._input_state(),
             pending_payload_attrs=(
                 None
@@ -2088,7 +2088,7 @@ class _ManagedWindowNode(QtCore.QObject):
         change = (
             _ManagedNodeChange.PROVENANCE
             if refresh_display
-            else _ManagedNodeChange.DEPENDENCY_INDEX
+            else _ManagedNodeChange.INPUTS
         )
         if invalidate_derivation:
             self._derivation_display_rows_cache = None
@@ -2579,7 +2579,7 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def source_state(self) -> _source_state_type:
         graph = self.graph
-        if graph.owns_inputs(self.uid):
+        if graph.has_calculation(self.uid):
             return graph.source_state(self.uid)
         if self.tool_window is not None:
             return self.tool_window.source_state
@@ -2588,7 +2588,7 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def source_auto_update(self) -> bool:
         graph = self.graph
-        if graph.owns_inputs(self.uid):
+        if graph.has_calculation(self.uid):
             return graph.auto_enabled(self.uid)
         if self.tool_window is not None:
             return self.tool_window.source_auto_update
@@ -2597,7 +2597,7 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def has_source_binding(self) -> bool:
         if not self.is_imagetool:
-            return self.graph.owns_inputs(self.uid) or bool(self.tool_script_inputs)
+            return self.graph.has_calculation(self.uid) or bool(self.tool_script_inputs)
         return (
             self._source_spec is not None
             or self._source_binding is not None
@@ -2672,7 +2672,7 @@ class _ManagedWindowNode(QtCore.QObject):
         ids = set(_spec_revision_ids(self._source_spec))
         if self.is_imagetool:
             ids.update(_spec_revision_ids(self._provenance_spec))
-        elif not self.graph.owns_inputs(self.uid):
+        elif not self.graph.has_calculation(self.uid):
             ids.update(_script_input_revision_ids(self.active_tool_script_inputs))
         if self._legacy_source_history_id is not None:
             ids.add(self._legacy_source_history_id)
@@ -2912,7 +2912,6 @@ class _ManagedWindowNode(QtCore.QObject):
             )
         self._replay_source_data = None
         self._source_spec = require_live_source_spec(source_spec)
-        self._mark_provenance_changed()
         self._source_binding = None if self._source_spec is not None else source_binding
         if provenance_spec is not None and not isinstance(
             provenance_spec,
@@ -2924,6 +2923,7 @@ class _ManagedWindowNode(QtCore.QObject):
             )
         self._source_auto_update = bool(auto_update)
         self._output_id = None
+        self._mark_provenance_changed()
         if provenance_spec is not None:
             self.set_displayed_provenance(provenance_spec)
         elif self.has_source_binding and state == "fresh" and self.parent_uid:
@@ -2961,11 +2961,11 @@ class _ManagedWindowNode(QtCore.QObject):
                 "parse_tool_provenance_spec() when deserializing saved payloads."
             )
         self._source_spec = None
-        self._mark_provenance_changed()
         self._source_binding = None
         self._replay_source_data = None
         self._source_auto_update = bool(auto_update)
         self._output_id = output_id
+        self._mark_provenance_changed()
         if provenance_spec is not None:
             self.set_displayed_provenance(provenance_spec)
         self._set_source_state(state)
@@ -3381,9 +3381,9 @@ class _ManagedWindowNode(QtCore.QObject):
                 remember=tool._remember_output_changes,
             )
         # Only a released output still bound to this callback needs host work.
-        nodes = self.manager._tool_graph.nodes
         if any(
-            nodes[uid].legacy_output_id == output_id for uid in self._childtool_indices
+            not graph.has_calculation(uid)
+            for uid in graph.followers(self.uid, selector=output_id)
         ):
             self.manager._queue_idle_work(
                 ("tool-output-refresh", self.uid, output_id),
@@ -3395,7 +3395,7 @@ class _ManagedWindowNode(QtCore.QObject):
         manager = self.manager
         if (
             not self._suspend_descendant_signal_propagation
-            and manager._dependency_tracker.source_refresh_queued(self.uid, self.uid)
+            and manager._operations.graph.source_refresh_queued(self.uid, self.uid)
         ):
             manager._queue_idle_work(
                 ("tool-source-rerun", self.uid),
@@ -3465,10 +3465,10 @@ class _ManagedWindowNode(QtCore.QObject):
         if tool_window is None:
             return
         self._sync_input_readers()
-        if manager._operations.graph.owns_inputs(self.uid):
+        if manager._operations.graph.has_calculation(self.uid):
             return
         if not resume_pending:
-            manager._dependency_tracker.discard_source_refresh_chain(self.uid)
+            manager._operations.graph.discard_source_refreshes((self.uid,), failed=True)
             return
         if self._suspend_descendant_signal_propagation:
             return
@@ -3485,7 +3485,7 @@ class _ManagedWindowNode(QtCore.QObject):
         graph = self.graph
         if self.tool_window is not None:
             self.tool_window._set_source_auto_update(value)
-        elif graph.owns_inputs(self.uid):
+        elif graph.has_calculation(self.uid):
             graph.set_auto(self.uid, enabled=value)
         else:
             self._source_auto_update = bool(value)
@@ -3496,7 +3496,7 @@ class _ManagedWindowNode(QtCore.QObject):
         operations = self.manager._operations
         if not operations.graph.has_recipe(self.uid):
             tool = self.tool_window
-            if operations.graph.owns_inputs(self.uid):
+            if operations.graph.has_calculation(self.uid):
                 graph = operations.graph
                 if (
                     request := graph.pending_request(self.uid)
@@ -3513,9 +3513,9 @@ class _ManagedWindowNode(QtCore.QObject):
                 if tool is not None and tool.source_state != state:
                     tool._set_source_state(state)
             # Reflecting a graph notification is not a new tool invalidation.
-            if not operations.installing(self.uid) and not operations.graph.owns_inputs(
+            if not operations.installing(
                 self.uid
-            ):
+            ) and not operations.graph.has_calculation(self.uid):
                 operations.graph.set_checkpoint_stale(self.uid, stale=state != "fresh")
         self._notify_change(_ManagedNodeChange.ROW)
         self.manager._mark_node_state_dirty(self.uid)
@@ -3635,10 +3635,21 @@ class _ManagedWindowNode(QtCore.QObject):
 
     @QtCore.Slot()
     def dispose(self) -> bool:
-        try:
-            self.window = None
-        except _ManagedWindowCloseRejected:
-            return False
+        with contextlib.ExitStack() as rollback:
+            state = self.manager._workspace_state
+            if (
+                self.is_imagetool
+                and not state.closing_document
+                and not state.loading_depth
+                and self.uid not in self.graph
+                and self.graph.has_followers(self.uid)
+            ):
+                self.manager._operations.observe(self, rollback)
+            try:
+                self.window = None
+            except _ManagedWindowCloseRejected:
+                return False
+            rollback.pop_all()
         self._clear_pending_workspace_link_slicer_cache()
         self._workspace_sources.clear()
         return True
@@ -3650,7 +3661,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def reload_source_data(self) -> bool:
         """Reload this node through its one applicable framework path."""
-        if self.graph.owns_inputs(self.uid):
+        if self.graph.has_calculation(self.uid):
             return self.manager._operations.update(self.uid, reload=True)
         if self.tool_window is None:
             if not self.is_imagetool:
@@ -3672,7 +3683,7 @@ class _ManagedWindowNode(QtCore.QObject):
         return False
 
     def reload_unavailable_reason(self) -> str | None:
-        if self.graph.owns_inputs(self.uid):
+        if self.graph.has_calculation(self.uid):
             return self.manager._operations.reload_problem(self.uid)
         tool = self.tool_window
         if tool is None:
@@ -3760,7 +3771,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._notify_change(_ManagedNodeChange.ROW | _ManagedNodeChange.INFO)
 
     def _update_from_parent_source(self) -> bool:
-        if self.graph.owns_inputs(self.uid):
+        if self.graph.has_calculation(self.uid):
             return self.manager._operations.update(self.uid)
         if not self.materialize_pending_workspace_payload():
             return False
@@ -3784,7 +3795,7 @@ class _ManagedWindowNode(QtCore.QObject):
             if not self._source_auto_update:
                 self._set_source_state("stale")
                 return False
-            if self.parent_uid is not None and graph.owns_inputs(self.parent_uid):
+            if self.parent_uid is not None and graph.has_calculation(self.parent_uid):
                 return self._update_from_parent_source()
         if self.imagetool is None:
             self._set_source_state("stale")
@@ -3807,7 +3818,7 @@ class _ManagedWindowNode(QtCore.QObject):
                         self.uid, parent.source_state
                     )
                     return False
-                if manager._operations.graph.owns_inputs(parent.uid):
+                if manager._operations.graph.has_calculation(parent.uid):
                     manager._operations.submit_tool_output(
                         parent.uid, self._output_id, self.uid
                     )

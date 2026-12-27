@@ -82,30 +82,17 @@ def _ordered_nodes(
     nodes: Mapping[str, _ManagedWindowNode],
 ) -> Iterator[tuple[str, set[str]]]:
     """Consider live parents first, including parents with a legacy recipe."""
-    sources: dict[str, set[str]] = {}
-    for uid, node in nodes.items():
-        spec = node.provenance_spec
-        if (
-            node.source_spec is not None
-            and node.parent_uid is not None
-            and node.parent_uid in nodes
-        ):
-            sources[uid] = {node.parent_uid}
-        elif spec is not None:
-            sources[uid] = {
-                item.node_uid
-                for item in spec.replay_inputs
-                if item.follow_source
-                and item.node_uid is not None
-                and item.node_uid in nodes
-            }
+    sources = {
+        uid: {source for source in node.graph.live_sources(uid) if source in nodes}
+        for uid, node in nodes.items()
+    }
     dependencies = TopologicalSorter(sources)
     # A cycle in old live links leaves unrelated branches available.
     with contextlib.suppress(CycleError):
         dependencies.prepare()
     while dependencies.is_active():
         for uid in dependencies.get_ready():
-            yield uid, sources.get(uid, set())
+            yield uid, sources[uid]
             dependencies.done(uid)
 
 
@@ -115,26 +102,20 @@ def _bind_consumer_revisions(
 ) -> None:
     """Recover a released input ID only for the same window, role and snapshot."""
     for node in nodes.values():
-        if node.is_imagetool:
-            spec = node.provenance_spec
-            inputs = () if spec is None else spec.replay_inputs
-        else:
-            inputs = node.tool_script_inputs
-        for item in inputs:
-            parent = nodes.get(item.node_uid or "")
+        for item in node.graph.declared_inputs(node.uid):
+            parent = nodes.get(item.source.entry_id)
             if (
                 parent is None
                 or not parent.is_imagetool
                 or parent.current_revision_id is not None
-                or not item.follow_source
                 or item.revision_id is None
                 or not store.has_data(item.revision_id)
-                or item.node_snapshot_token != parent.source_snapshot_token
+                or item.snapshot_token != parent.source_snapshot_token
             ):
                 continue
             # A released display filter can share the source token and
             # still have its own signed script. Observe that filter below.
-            if item.data_role == "displayed" and (
+            if item.source.role == "displayed" and (
                 parent.snapshot_token != parent.source_snapshot_token
                 or parent.recorded_display_filter is not None
             ):
@@ -324,14 +305,13 @@ def recover_legacy_graph(
         ):
             continue
         if node.source_spec is not None:
-            parent = node.parent_uid
             if (
-                parent is None
-                or parent not in nodes
+                len(parents) != 1
                 or node.source_state != "fresh"
                 or not all(map(_supported, node.source_spec.operations))
             ):
                 continue
+            (parent,) = parents
             inputs = {"data": LegacyInput(revisions.checkpoint(parent), parent)}
             primary = "data"
             steps = ReplayStep.from_source_spec(node.source_spec)

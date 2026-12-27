@@ -61,7 +61,7 @@ from erlab._provenance._model import (
     FileReplayCall,
     failure_message,
     operation_context,
-    script_input_dependency_refs,
+    script_inputs_dependency_refs,
 )
 from erlab._provenance._operations import (
     ChunkOperation,
@@ -70,7 +70,7 @@ from erlab._provenance._operations import (
     RenameOperation,
     TransposeOperation,
 )
-from erlab._provenance._records import Binding, PendingRecipe, ToolInput
+from erlab._provenance._records import Binding, DeclaredInput, PendingRecipe, ToolInput
 from erlab._provenance._trust import (
     provenance_operation_requires_code_trust,
     selection_code_trust_entries,
@@ -258,9 +258,7 @@ class _ManagedOperations(QtCore.QObject):
                 )
             ),
             plan_checkpoint=self._plan_checkpoint,
-            checkpoint_sources=lambda uid: (
-                self.manager._lineage_controller._checkpoint_sources(uid)
-            ),
+            snapshot_token=self._snapshot_token,
             source_state_changed=self._source_state_changed,
         )
         self.revisions.bind_graph(self.graph)
@@ -312,10 +310,9 @@ class _ManagedOperations(QtCore.QObject):
         )
 
     def _source_state_changed(self, uid: str) -> None:
-        # A released workspace can still have children with a parent binding
-        # outside the graph. Propagating a state can update their checkpoints.
+        # Propagating to a callback can itself update a checkpoint.
         def propagate() -> None:
-            if self.manager._operations is self and self.graph.owns_inputs(uid):
+            if self.manager._operations is self and self.graph.has_calculation(uid):
                 self.manager._lineage_controller._propagate_source_state_from_uid(
                     uid, "stale" if self.graph.is_stale(uid) else "fresh"
                 )
@@ -360,7 +357,7 @@ class _ManagedOperations(QtCore.QObject):
             # is still active. Only the retained graph owns their calculations.
             with self.manager._workspace_load_context():
                 for node in self.manager._tool_graph.nodes.values():
-                    if node.tool_window is not None and self.graph.owns_inputs(
+                    if node.tool_window is not None and self.graph.has_calculation(
                         node.uid
                     ):
                         self._bind_graph_entry(node)
@@ -424,6 +421,11 @@ class _ManagedOperations(QtCore.QObject):
             ),
             checkpoint=self.revisions._captured_data,
             reports=reports,
+            declarations={
+                node.uid: self._window_inputs(node)
+                for old, node in nodes.items()
+                if old not in document.entries
+            },
             readers={
                 node: node.input_revision_ids()
                 for old, node in nodes.items()
@@ -436,6 +438,7 @@ class _ManagedOperations(QtCore.QObject):
         )
         for old in document.entries.keys() & nodes.keys():
             self._bind_graph_entry(nodes[old])
+            self.register_inputs(nodes[old], restoring=True)
 
     def _register_revisions(self, keys: Iterable[str]) -> None:
         for key in keys:
@@ -452,6 +455,39 @@ class _ManagedOperations(QtCore.QObject):
             tool._use_graph_inputs(restored=True)
             if tool.isVisible():
                 tool._flush_restore_work(run_on_show_only=True)
+
+    def _snapshot_token(self, uid: str, role: ScriptInputDataRole) -> str | None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return None if node is None else node.snapshot_token_for_role(role)
+
+    def register_inputs(
+        self, node: _ManagedWindowNode, *, restoring: bool = False
+    ) -> None:
+        """Declare a window's bindings without loading its arrays or executing code."""
+        if self.graph.has_calculation(node.uid) or (
+            not restoring
+            and (
+                self.manager._workspace_state.loading_depth or self.installing(node.uid)
+            )
+        ):
+            return
+        self.graph.declare_inputs(node.uid, self._window_inputs(node))
+
+    def _window_inputs(
+        self, node: _ManagedWindowNode
+    ) -> tuple[DeclaredInput | EarlierStep, ...]:
+        if (
+            node.is_imagetool
+            and node.has_source_binding
+            and node.parent_uid is not None
+        ):
+            return (
+                DeclaredInput(Follow(node.parent_uid, output_id=node.legacy_output_id)),
+            )
+        return script_inputs_dependency_refs(
+            node.dependency_inputs,
+            input_provenance_resolver=self.revisions.input_producer,
+        )
 
     def observe_source(
         self, node: _ManagedWindowNode, *, capture_delayed: bool = False
@@ -493,10 +529,11 @@ class _ManagedOperations(QtCore.QObject):
         )
         branch.attach(revision_ids)
         self._register_revisions(revision_ids.values())
-        for entry in branch.entries:
-            self._bind_graph_entry(
-                self.manager._node_for_target(entry_ids[entry.entry_id])
-            )
+        for uid in entry_ids.values():
+            node = self.manager._node_for_target(uid)
+            if uid in self.graph:
+                self._bind_graph_entry(node)
+            self.register_inputs(node, restoring=True)
 
     def _legacy_file_load(self, node: _ManagedWindowNode) -> FileLoad | None:
         """Use a plain file record for Reload without claiming a verified version."""
@@ -773,7 +810,7 @@ class _ManagedOperations(QtCore.QObject):
     def _adopt_recording(
         self,
         node: _ManagedWindowNode,
-        source: tuple[str, xr.DataArray],
+        source_key: str,
         display: ToolProvenanceOperation | DisplayFilter | None,
         observation: ExitStack | None,
     ) -> bool:
@@ -802,7 +839,7 @@ class _ManagedOperations(QtCore.QObject):
             ):
                 return False
         keys = {
-            row.revision_id: source[0] if row.revision_id == root else uuid.uuid4().hex
+            row.revision_id: source_key if row.revision_id == root else uuid.uuid4().hex
             for row in lineage
         }
         with ExitStack() as rollback:
@@ -823,7 +860,7 @@ class _ManagedOperations(QtCore.QObject):
                 rollback.callback(self.revisions.discard_unpublished, keys[old])
             self.graph.adopt_recorded(
                 node.uid,
-                source[1],
+                self.revisions._captured_data(source_key),
                 lineage,
                 revision_ids=keys,
                 display=display,
@@ -849,16 +886,12 @@ class _ManagedOperations(QtCore.QObject):
                 self._retain_host_revision(keys[old], node.uid)
         return True
 
-    def _checkpoint_values(
+    def _checkpoint_source(
         self,
         node: _ManagedWindowNode,
         displayed_data: xr.DataArray | None = None,
         rollback: ExitStack | None = None,
-    ) -> tuple[
-        str,
-        xr.DataArray,
-        ToolProvenanceOperation | DisplayFilter | None,
-    ]:
+    ) -> tuple[str, ToolProvenanceOperation | DisplayFilter | None]:
         view = node.recorded_display_filter
         source = node.revision_id_for_role(
             "displayed" if view is None else "source",
@@ -866,7 +899,7 @@ class _ManagedOperations(QtCore.QObject):
             displayed_data=displayed_data,
             rollback=rollback,
         )
-        return source, self.revisions._captured_data(source), view
+        return source, view
 
     def _bind_observed(
         self, node: _ManagedWindowNode, rollback: ExitStack | None = None
@@ -894,27 +927,23 @@ class _ManagedOperations(QtCore.QObject):
         self, node: _ManagedWindowNode, rollback: ExitStack
     ) -> tuple[CapturedCheckpoint, Callable[[], None]]:
         """Capture a host input. Only bind the window after the graph commits."""
-        source, values, display = self._checkpoint_values(node, rollback=rollback)
+        source, display = self._checkpoint_source(node, rollback=rollback)
         checkpoint = CapturedCheckpoint(
             node.uid,
             source,
-            values,
+            self.revisions.graph_checkpoint(source),
             file_load=self._legacy_file_load(node),
             display=display,
+            inputs=self.graph.resolve_inputs(self._window_inputs(node)),
         )
 
         return checkpoint, functools.partial(self._bind_observed, node)
 
     def observe_inputs(
-        self, spec: ToolProvenanceSpec | None, rollback: ExitStack
+        self, refs: tuple[DeclaredInput, ...], rollback: ExitStack
     ) -> None:
         """Bind the live sources of a recorded calculation before installing it."""
-        if spec is None or not spec.replay_inputs:
-            return
-        refs = script_input_dependency_refs(
-            spec, input_provenance_resolver=self.revisions.input_producer
-        )
-        for key in self.graph.unbound_inputs(ref.node_uid for ref in refs):
+        for key in self.graph.unbound_inputs(ref.source.entry_id for ref in refs):
             if (parent := self.manager._tool_graph.nodes.get(key)) is not None:
                 self.observe(parent, rollback)
 
@@ -938,17 +967,18 @@ class _ManagedOperations(QtCore.QObject):
 
         token = node.snapshot_token
         previous = node.snapshot_revision_bindings()
+        inputs = self.graph.declared_inputs(uid)
         observation = ExitStack()
         observation.callback(self.graph.restore_inputs_on_failure(node))
 
         def restore() -> None:
-            if node.snapshot_token == token and not self.graph.has_followers(node.uid):
+            if node.snapshot_token == token and self.graph.discard_observation(
+                uid, inputs
+            ):
                 node.restore_revision_bindings(previous)
                 # Each observation owns its own rollback. Earlier inputs
                 # can still belong to a command that already committed.
                 self._tokens.pop(node.uid, None)
-                if node.uid in self.graph:
-                    self.graph.remove_entry(node.uid)
                 observation.close()
 
         review = self._input_review
@@ -981,9 +1011,7 @@ class _ManagedOperations(QtCore.QObject):
         observation: ExitStack | None,
     ) -> None:
         uid = node.uid
-        source_key, source_data, display = self._checkpoint_values(
-            node, displayed_data, observation
-        )
+        source_key, display = self._checkpoint_source(node, displayed_data, observation)
         area = node.slicer_area if node.imagetool is not None else None
         if (
             area is not None
@@ -996,20 +1024,24 @@ class _ManagedOperations(QtCore.QObject):
                 origin.backing,
                 file_name=origin.name,
                 file_dims=origin.dims,
-                source=(source_key, source_data),
+                source=(source_key, self.revisions._captured_data(source_key)),
                 display=display,
                 rollback=observation,
             )
-        elif not self._adopt_recording(
-            node, (source_key, source_data), display, observation
-        ):
+        elif not self._adopt_recording(node, source_key, display, observation):
             with ExitStack() as rollback:
                 if node.is_imagetool and not node.has_source_binding:
-                    self.observe_inputs(node.persistence_provenance_spec, rollback)
+                    inputs = (
+                        self.graph.declared_inputs(uid)
+                        if uid not in self.graph
+                        and uid in self.manager._tool_graph.nodes
+                        else self.graph.resolve_inputs(self._window_inputs(node))
+                    )
+                    self.observe_inputs(inputs, rollback)
                 self.graph.adopt_checkpoint(
                     uid,
                     source_key,
-                    source_data,
+                    self.revisions.graph_checkpoint(source_key),
                     file_load=self._legacy_file_load(node),
                     display=display,
                     rollback=observation,
@@ -1024,7 +1056,7 @@ class _ManagedOperations(QtCore.QObject):
     def sync_checkpoint_state(self, node: _ManagedWindowNode) -> None:
         """Block a graph update until an older named input is current."""
         uid = node.uid
-        if uid not in self.graph or self.graph.owns_inputs(uid):
+        if uid not in self.graph or self.graph.has_calculation(uid):
             return
         stale = node.source_state != "fresh"
         if node.is_imagetool and not node.has_source_binding:
@@ -1087,7 +1119,8 @@ class _ManagedOperations(QtCore.QObject):
         if not node.is_imagetool or node.output_id is not None:
             return None
         if node.has_source_binding:
-            return ((None, Follow(self.manager._parent_node(node).uid)),)
+            (parent,) = self.graph.declared_inputs(node.uid)
+            return ((None, parent.source),)
         spec = node.provenance_spec
         if spec is None:
             return None
@@ -1620,10 +1653,9 @@ class _ManagedOperations(QtCore.QObject):
 
     def removed(self, uid: str) -> None:
         self._tokens.pop(uid, None)
-        if uid in self.graph:
-            sources = self.graph.followed_entries(uid)
-            self.graph.remove_entry(uid)
-            self._release_unused_inputs(sources)
+        sources = self.graph.followed_entries(uid)
+        self.graph.remove_entry(uid)
+        self._release_unused_inputs(sources)
 
     def submit_tool_output(
         self,
@@ -2588,7 +2620,7 @@ class _ManagedOperations(QtCore.QObject):
                     yield from self.revisions.file_paths(
                         node.persistence_provenance_spec, skip_producer=skip_recorded
                     )
-            if not graph.owns_inputs(target):
+            if not graph.has_calculation(target):
                 pending.extend(graph.live_sources(target))
                 continue
             plan = graph.plan_update(target, command="reload")

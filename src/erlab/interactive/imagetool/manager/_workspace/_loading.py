@@ -2185,6 +2185,8 @@ class _WorkspaceLoader:
             for uid, target in targets.items()
         }
         if document is None:
+            for node in nodes.values():
+                operations.register_inputs(node, restoring=True)
             recover_legacy_graph(operations, nodes.values(), legacy_payloads or {})
             for node in nodes.values():
                 operations.attach_tool(node)

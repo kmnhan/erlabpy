@@ -3257,7 +3257,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if isinstance(target, int):
             uid = manager._node_for_target(target).uid
             return (
-                (manager, uid) if manager._operations.graph.owns_inputs(uid) else None
+                (manager, uid)
+                if manager._operations.graph.has_calculation(uid)
+                else None
             )
         if not isinstance(target, str):
             return None

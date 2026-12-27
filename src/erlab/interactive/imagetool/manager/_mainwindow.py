@@ -25,7 +25,6 @@ from erlab.interactive.imagetool.manager._acquisition_context import (
 )
 from erlab.interactive.imagetool.manager._actions import _ActionsController
 from erlab.interactive.imagetool.manager._base import _ImageToolManagerBase
-from erlab.interactive.imagetool.manager._dependency import _ManagerDependencyTracker
 from erlab.interactive.imagetool.manager._details_panel import _DetailsPanelController
 from erlab.interactive.imagetool.manager._extensions._controller import (
     _ExtensionController,
@@ -101,6 +100,7 @@ if typing.TYPE_CHECKING:
 
     import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
     from erlab._provenance._files import _LoadSourceDetails
+    from erlab._provenance._graph import DependencyStatus
     from erlab._provenance._model import (
         ScriptInput,
         ScriptInputDataRole,
@@ -114,7 +114,6 @@ if typing.TYPE_CHECKING:
         FigureOperationState,
     )
     from erlab.interactive.imagetool._mainwindow import ImageTool
-    from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
     from erlab.interactive.imagetool.manager._server import (
         _ManagerServer,
@@ -130,7 +129,7 @@ if typing.TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _NOTE_COMMIT_DELAY_MS = 400
-_DEFERRED_NODE_CHANGES = _ManagedNodeChange.PROVENANCE | _ManagedNodeChange.INFO
+_DEFERRED_NODE_CHANGES = _ManagedNodeChange.PROVENANCE_DISPLAY | _ManagedNodeChange.INFO
 
 
 class _NotesPlainTextEdit(QtWidgets.QPlainTextEdit):
@@ -258,11 +257,6 @@ class ImageToolManager(_ImageToolManagerBase):
         self._tool_graph = _ManagerToolGraph(self._handle_tool_graph_node_changed)
         self._workspace_link_color_indices: dict[str, int] = {}
         self._workspace_link_color_cache_dirty = True
-        self._dependency_tracker = _ManagerDependencyTracker(
-            self._tool_graph,
-            lambda item: self._provenance_revisions.input_producer(item),
-            operation_graph=lambda: self._operations.graph,
-        )
         # This map is the single coalescing boundary for expensive node-derived work.
         self._pending_node_changes: dict[str, _ManagedNodeChange] = {}
         self._operations = _ManagedOperations(self)
@@ -1406,11 +1400,7 @@ class ImageToolManager(_ImageToolManagerBase):
     def _register_root_wrapper(self, wrapper: _ImageToolWrapper) -> None:
         self._operations.observe_source(wrapper)
         self._tool_graph.register_root(wrapper)
-        self._dependency_tracker.note_uid(wrapper.uid)
-        self._queue_managed_node_change(
-            wrapper.uid,
-            _ManagedNodeChange.DEPENDENCY_INDEX,
-        )
+        self._operations.register_inputs(wrapper)
         if wrapper.workspace_link_key is not None:
             self._invalidate_workspace_link_color_cache()
 
@@ -1419,21 +1409,13 @@ class ImageToolManager(_ImageToolManagerBase):
             self._operations.observe_source(node)
         self._tool_graph.register_child(node)
         node._sync_input_readers()
-        self._dependency_tracker.note_uid(node.uid)
-        self._queue_managed_node_change(
-            node.uid,
-            _ManagedNodeChange.DEPENDENCY_INDEX,
-        )
+        self._operations.register_inputs(node)
         if node.workspace_link_key is not None:
             self._invalidate_workspace_link_color_cache()
 
     def _register_figure_node(self, node: _ManagedWindowNode) -> None:
         self._tool_graph.register_figure(node)
-        self._dependency_tracker.note_uid(node.uid)
-        self._queue_managed_node_change(
-            node.uid,
-            _ManagedNodeChange.DEPENDENCY_INDEX,
-        )
+        self._operations.register_inputs(node)
         if node.workspace_link_key is not None:
             self._invalidate_workspace_link_color_cache()
 
@@ -1452,7 +1434,6 @@ class ImageToolManager(_ImageToolManagerBase):
             if node.workspace_link_key is not None:
                 self._invalidate_workspace_link_color_cache()
             self._cancel_managed_node_change(uid)
-            self._dependency_tracker.clear_uid(uid)
         return node
 
     def _unregister_node(self, uid: str) -> None:
@@ -1756,7 +1737,6 @@ class ImageToolManager(_ImageToolManagerBase):
             self._tool_graph.unregister_root(index)
             removed_uids.add(wrapper.uid)
             self._cancel_managed_node_change(wrapper.uid)
-            self._dependency_tracker.clear_uid(wrapper.uid)
             if wrapper.workspace_link_key is not None:
                 self._invalidate_workspace_link_color_cache()
             if not self._workspace_state.closing_document:
@@ -2145,8 +2125,12 @@ class ImageToolManager(_ImageToolManagerBase):
     ) -> None:
         if self._workspace_state.closing_document and self._bulk_remove_depth > 0:
             return
-        if uid is not None and change & _ManagedNodeChange.DEPENDENCY_INDEX:
-            self._dependency_tracker.invalidate_uid(uid)
+        if (
+            uid is not None
+            and change & _ManagedNodeChange.INPUTS
+            and (node := self._tool_graph.nodes.get(uid)) is not None
+        ):
+            self._operations.register_inputs(node)
         deferred_change = change & _DEFERRED_NODE_CHANGES
         if uid is not None and deferred_change:
             self._queue_managed_node_change(uid, deferred_change)
@@ -2297,8 +2281,6 @@ class ImageToolManager(_ImageToolManagerBase):
         change = self._pending_node_changes.pop(uid, _ManagedNodeChange.NONE)
         if uid not in self._tool_graph.nodes:
             return
-        if change & _ManagedNodeChange.DEPENDENCY_INDEX:
-            self._dependency_tracker.refs_for_uid(uid)
         if change & _ManagedNodeChange.INFO:
             self._figure_collection.update_gallery_icon(uid)
         if change & _ManagedNodeChange.PROVENANCE_DISPLAY and not self._is_figure_uid(
@@ -2591,8 +2573,8 @@ class ImageToolManager(_ImageToolManagerBase):
     def open(self, *, native: bool = True) -> None:
         self._data_ingress.open(native=native)
 
-    def dependency_status_for_uid(self, uid: str) -> _DependencyStatus | None:
-        return self._lineage_controller.dependency_status_for_uid(uid)
+    def dependency_status_for_uid(self, uid: str) -> DependencyStatus | None:
+        return self._operations.graph.dependency_status(uid)
 
     def dependency_status_label_for_uid(self, uid: str) -> str | None:
         return self._lineage_controller.dependency_status_label_for_uid(uid)

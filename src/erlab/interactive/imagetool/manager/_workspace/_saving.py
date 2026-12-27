@@ -701,7 +701,7 @@ class _WorkspaceSaver:
         ):
             return None
         graph = self._manager._operations.graph
-        if not graph.owns_inputs(node.uid):
+        if not graph.has_calculation(node.uid):
             return None
         attrs = self._pending_workspace_tool_attrs(node)
         tool = erlab.interactive.utils.ToolWindow
@@ -1823,7 +1823,7 @@ class _WorkspaceSaver:
                 self._manager._operations.observe_source(node, capture_delayed=True)
                 continue
             tool = node.tool_window
-            if tool is None or not graph.owns_inputs(uid):
+            if tool is None or not graph.has_calculation(uid):
                 continue
             references = node._workspace_tool_data_references
             # Released tools used an embedded scan or a Manager reference.

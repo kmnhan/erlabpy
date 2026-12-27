@@ -2371,6 +2371,11 @@ def test_manager_edit_interpolation_modes_and_target_binding(
             isinstance(operation, ScriptCodeOperation)
             for operation in rebound.operations
         )
+        graph = manager._operations.graph
+        assert graph.declared_inputs(source.uid) == ()
+        assert graph.followed_entries(source.uid) == (
+            {target.uid} if end_bound else set()
+        )
         if end_bound:
             expected = data.interp(eV=targets[1].eV, method="nearest")
             assert any(item.node_uid == target.uid for item in rebound.replay_inputs)
@@ -2621,8 +2626,8 @@ def test_manager_interpolation_edit_preflight_keeps_existing_result(
         monkeypatch.setattr(imagetool_dialogs.InterpolationDialog, "exec", accept_edit)
         if failure == "cycle":
             monkeypatch.setattr(
-                manager._dependency_tracker,
-                "transitively_depends_on",
+                manager._operations.graph,
+                "depends_on",
                 lambda *_args: True,
             )
         message = {
@@ -3095,7 +3100,7 @@ def test_manager_interpolation_promotion_keeps_parent_source_binding(
         xr.testing.assert_identical(
             child.slicer_area.displayed_data, display_filter.apply(expected)
         )
-        dependencies = set(manager._dependency_tracker.source_uids(child.uid))
+        dependencies = set(manager._operations.graph.live_sources(child.uid))
         assert dependencies == {parent.uid, target.uid}
 
         with qtbot.wait_signal(manager._sigDataReplaced):
@@ -3269,8 +3274,8 @@ def test_manager_bound_shift_edit_rejects_invalid_dialog_selection(
     )
     node = _fake_edit_node(spec)
     controller = _fake_edit_controller(node)
-    controller._manager._dependency_tracker = types.SimpleNamespace(
-        transitively_depends_on=lambda *_args: cycle
+    monkeypatch.setattr(
+        controller._manager._operations.graph, "depends_on", lambda *_args: cycle
     )
     prefix_data = xr.DataArray(np.arange(3.0), dims="x")
     monkeypatch.setattr(

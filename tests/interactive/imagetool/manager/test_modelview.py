@@ -18,12 +18,10 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive._options.core
 import erlab.interactive.imagetool.manager._base as manager_base
-import erlab.interactive.imagetool.manager._dependency as manager_dependency
 import erlab.interactive.imagetool.manager._io as manager_io
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.imagetool.viewer_linking as imagetool_viewer_linking
 import erlab.interactive.imagetool.viewer_state as imagetool_viewer_state
-from erlab._provenance import ProvenanceGraph
 from erlab._provenance._model import (
     FileDataSelection,
     ScriptInput,
@@ -34,7 +32,6 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import GaussianFilterOperation, ScriptCodeOperation
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import ImageToolManager, load_in_manager
-from erlab.interactive.imagetool.manager._dependency import _ManagerDependencyTracker
 from erlab.interactive.imagetool.manager._dialogs import (
     _LinkSettingsDialog,
     _NameFilterDialog,
@@ -89,195 +86,6 @@ def test_details_refresh_queue_ignores_superseded_idle_request(qtbot) -> None:
 
     assert flushed == [{"node"}]
     assert not queue._timer.isActive()
-
-
-def _dependency_tracker(graph: types.SimpleNamespace) -> _ManagerDependencyTracker:
-    operations = ProvenanceGraph()
-    return _ManagerDependencyTracker(
-        typing.cast("_ManagerToolGraph", graph), operation_graph=lambda: operations
-    )
-
-
-def test_dependency_tracker_handles_cycles_and_missing_nodes() -> None:
-    def node(*inputs: ScriptInput):
-        return types.SimpleNamespace(
-            is_imagetool=False,
-            provenance_revision=0,
-            dependency_inputs=inputs,
-        )
-
-    graph = types.SimpleNamespace(
-        nodes={
-            "first": node(
-                ScriptInput(name="second", node_uid="second"),
-                ScriptInput(name="missing", node_uid="missing"),
-            ),
-            "second": node(ScriptInput(name="first", node_uid="first")),
-        }
-    )
-    tracker = _dependency_tracker(graph)
-
-    assert not tracker.transitively_depends_on("first", "absent")
-
-
-def test_dependency_tracker_reads_current_source_tokens() -> None:
-    initial_snapshot = "snapshot-1"
-    source_node = types.SimpleNamespace(
-        dependency_inputs=(),
-        provenance_revision=0,
-        snapshot_token_for_role=lambda role: initial_snapshot,
-    )
-    dependent_node = types.SimpleNamespace(
-        dependency_inputs=(
-            ScriptInput(
-                name="source",
-                node_uid="source-uid",
-                node_snapshot_token=initial_snapshot,
-            ),
-        ),
-        provenance_revision=0,
-    )
-    graph = types.SimpleNamespace(
-        nodes={
-            "source-uid": source_node,
-            "dependent-uid": dependent_node,
-        }
-    )
-    tracker = _dependency_tracker(graph)
-    tracker.note_uid("source-uid")
-    tracker.note_uid("dependent-uid")
-
-    assert tracker.status_for_uid("dependent-uid") == "current"
-    source_node.snapshot_token_for_role = lambda role: "snapshot-2"
-    assert tracker.status_for_uid("dependent-uid") == "changed"
-    assert tracker.dependent_uids("source-uid") == ["dependent-uid"]
-
-    graph.nodes.pop("source-uid")
-    tracker.clear_uid("source-uid")
-    assert tracker.dependent_uids("source-uid") == ["dependent-uid"]
-    assert tracker.status_for_uid("dependent-uid") == "missing"
-
-    source_node.snapshot_token_for_role = lambda role: initial_snapshot
-    graph.nodes["source-uid"] = source_node
-    tracker.note_uid("source-uid")
-    assert tracker.status_for_uid("dependent-uid") == "current"
-
-    tracker.queue_source_refresh("blocker-uid", "dependent-uid")
-    tracker.clear_uid("dependent-uid")
-    assert not tracker._pending_source_refresh_targets
-
-    tracker._source_uids_by_dependent["orphan-dependent"] = {"orphan-source"}
-    tracker._remove_reverse_refs("orphan-dependent")
-
-
-def test_dependency_tracker_discards_failed_refresh_chain() -> None:
-    graph = types.SimpleNamespace(nodes={})
-    tracker = _dependency_tracker(graph)
-    tracker.queue_source_refresh("upstream", "failed")
-    tracker.queue_source_refresh("failed", "child")
-    tracker.queue_source_refresh("child", "grandchild")
-    tracker.queue_source_refresh("other-upstream", "grandchild")
-    tracker.queue_source_refresh("unrelated", "kept")
-
-    tracker.discard_source_refresh_chain("failed")
-
-    assert not tracker.source_refresh_queued("upstream", "failed")
-    assert not tracker.source_refresh_queued("failed", "child")
-    assert not tracker.source_refresh_queued("child", "grandchild")
-    assert not tracker.source_refresh_queued("other-upstream", "grandchild")
-    assert tracker.source_refresh_queued("unrelated", "kept")
-
-
-def test_dependency_tracker_drops_missing_uid_from_pending_index() -> None:
-    node = types.SimpleNamespace(
-        is_imagetool=True,
-        tool_window=None,
-        provenance_spec=None,
-        provenance_revision=0,
-    )
-    graph = types.SimpleNamespace(nodes={"removed-uid": node})
-    tracker = _dependency_tracker(graph)
-    tracker.note_uid("removed-uid")
-
-    graph.nodes.pop("removed-uid")
-
-    assert tracker.refs_for_uid("removed-uid") == ()
-    assert not tracker._unindexed_uids
-
-
-def test_dependency_tracker_cache_follows_node_identity_and_revision(
-    monkeypatch,
-) -> None:
-    def inputs(uid):
-        return (ScriptInput(name="source", node_uid=uid),)
-
-    node = types.SimpleNamespace(
-        dependency_inputs=inputs("source-a"), provenance_revision=0
-    )
-    graph = types.SimpleNamespace(nodes={"dependent": node})
-    tracker = _dependency_tracker(graph)
-    ref_scans = 0
-    original_refs = manager_dependency.script_inputs_dependency_refs
-
-    def _record_refs(script_inputs, **kwargs):
-        nonlocal ref_scans
-        ref_scans += 1
-        return original_refs(script_inputs, **kwargs)
-
-    monkeypatch.setattr(
-        manager_dependency,
-        "script_inputs_dependency_refs",
-        _record_refs,
-    )
-
-    assert tracker.refs_for_uid("dependent")[0].node_uid == "source-a"
-    assert tracker.refs_for_uid("dependent")[0].node_uid == "source-a"
-    assert ref_scans == 1
-
-    node.dependency_inputs = inputs("source-b")
-    node.provenance_revision += 1
-    assert tracker.refs_for_uid("dependent")[0].node_uid == "source-b"
-    assert ref_scans == 2
-
-    replacement = types.SimpleNamespace(
-        dependency_inputs=inputs("source-c"),
-        provenance_revision=node.provenance_revision,
-    )
-    graph.nodes["dependent"] = replacement
-    assert tracker.refs_for_uid("dependent")[0].node_uid == "source-c"
-    assert ref_scans == 3
-
-
-def test_dependency_tracker_does_not_scan_all_nodes_for_dependents() -> None:
-    class _NoIterationDict(dict[str, object]):
-        def __iter__(self):
-            pytest.fail("dependent lookup must not scan all manager nodes")
-
-    def node(*inputs):
-        return types.SimpleNamespace(dependency_inputs=inputs, provenance_revision=0)
-
-    source = ScriptInput(name="source", node_uid="source-uid")
-    nodes = _NoIterationDict(
-        {
-            "source-uid": node(),
-            "dependent-b": node(source),
-            "unrelated": node(),
-            "dependent-a": node(source),
-        }
-    )
-    graph = types.SimpleNamespace(nodes=nodes)
-    tracker = _dependency_tracker(graph)
-    for uid in ("source-uid", "dependent-b", "unrelated", "dependent-a"):
-        tracker.note_uid(uid)
-
-    assert tracker.dependent_uids("source-uid") == [
-        "dependent-b",
-        "dependent-a",
-    ]
-    assert tracker.dependent_uids("source-uid") == [
-        "dependent-b",
-        "dependent-a",
-    ]
 
 
 def test_tool_graph_structural_mutation_helpers_update_caches() -> None:
@@ -383,8 +191,8 @@ def test_tool_graph_structural_mutation_helpers_update_caches() -> None:
     graph.notify_node_change("missing", _ManagedNodeChange.PRESENTATION)
     assert len(node_changes) == change_count
 
-    graph.notify_node_change("child", _ManagedNodeChange.DEPENDENCY_INDEX)
-    assert node_changes[-1] == ("child", _ManagedNodeChange.DEPENDENCY_INDEX)
+    graph.notify_node_change("child", _ManagedNodeChange.INPUTS)
+    assert node_changes[-1] == ("child", _ManagedNodeChange.INPUTS)
 
     graph.notify_node_change("child", _ManagedNodeChange.PRESENTATION)
     assert node_changes[-1] == ("child", _ManagedNodeChange.PRESENTATION)
@@ -1848,8 +1656,8 @@ def test_dependency_refresh_batches_contiguous_rows_by_parent(
             manager._tool_graph.root_wrappers[1].uid,
         ]
         monkeypatch.setattr(
-            manager._dependency_tracker,
-            "dependent_uids",
+            manager._operations.graph,
+            "followers",
             lambda uid: (
                 [
                     *root_uids,
@@ -2279,8 +2087,8 @@ def test_tool_input_change_reindexes_and_refreshes_dependency_metadata(
         manager._flush_idle_work(force=True)
 
         assert manager.dependency_status_for_uid(uid) == "current"
-        assert uid in manager._dependency_tracker.dependent_uids(first_source.uid)
-        assert uid not in manager._dependency_tracker.dependent_uids(second_source.uid)
+        assert uid in manager._operations.graph.followers(first_source.uid)
+        assert uid not in manager._operations.graph.followers(second_source.uid)
         assert "Inputs" in manager._metadata_detail_labels
 
         rebound_input = manager._lineage_controller._script_input_for_node(
@@ -2299,28 +2107,21 @@ def test_tool_input_change_reindexes_and_refreshes_dependency_metadata(
         qtbot.wait_until(lambda: not manager._details_refresh_queue._pending_uids)
 
         assert manager.dependency_status_for_uid(uid) == "current"
-        assert uid not in manager._dependency_tracker.dependent_uids(first_source.uid)
-        assert uid in manager._dependency_tracker.dependent_uids(second_source.uid)
+        assert uid not in manager._operations.graph.followers(first_source.uid)
+        assert uid in manager._operations.graph.followers(second_source.uid)
         assert "Inputs" in manager._metadata_detail_labels
 
 
 def test_manager_node_change_job_handles_removed_and_figure_nodes() -> None:
     uid = "figure-uid"
-    indexed_uids: list[str] = []
     refreshed_uids: list[str] = []
     manager = types.SimpleNamespace(
         _pending_node_changes={
-            uid: (
-                _ManagedNodeChange.DEPENDENCY_INDEX
-                | _ManagedNodeChange.PROVENANCE_DISPLAY
-            ),
-            "removed-uid": _ManagedNodeChange.DEPENDENCY_INDEX,
+            uid: _ManagedNodeChange.PROVENANCE_DISPLAY,
+            "removed-uid": _ManagedNodeChange.PROVENANCE_DISPLAY,
         },
         _tool_graph=types.SimpleNamespace(
             nodes={uid: types.SimpleNamespace(tool_window=None)}
-        ),
-        _dependency_tracker=types.SimpleNamespace(
-            refs_for_uid=indexed_uids.append,
         ),
         _is_figure_uid=lambda candidate_uid: candidate_uid == uid,
         _schedule_details_refresh=lambda target_uid, **_kwargs: refreshed_uids.append(
@@ -2338,7 +2139,6 @@ def test_manager_node_change_job_handles_removed_and_figure_nodes() -> None:
     )
 
     assert manager._pending_node_changes == {}
-    assert indexed_uids == [uid]
     assert refreshed_uids == [uid]
 
 
@@ -2564,7 +2364,7 @@ def test_copy_full_code_materializes_tool_provenance_on_demand(
         assert child_node.passive_displayed_provenance_spec is None
         assert calls == [False]
         assert manager.dependency_status_for_uid(uid) == "current"
-        assert uid in manager._dependency_tracker.dependent_uids(source_node.uid)
+        assert uid in manager._operations.graph.followers(source_node.uid)
 
         select_child_tool(manager, uid)
         assert manager._metadata_full_code_available
@@ -2578,7 +2378,7 @@ def test_copy_full_code_materializes_tool_provenance_on_demand(
 
         assert calls == [False, True, True]
         assert manager.dependency_status_for_uid(uid) == "current"
-        assert uid in manager._dependency_tracker.dependent_uids(source_node.uid)
+        assert uid in manager._operations.graph.followers(source_node.uid)
         namespace: dict[str, object] = {}
         exec(copied[0], namespace)  # noqa: S102
         assert namespace["derived"] == 2
@@ -3587,7 +3387,7 @@ def test_remove_imagetool_removes_childtools(manager_context) -> None:
         assert not manager._tool_graph.nodes
         assert not manager._tool_graph.root_wrappers
         assert manager.tree_view.model().rowCount() == 0
-        assert not manager._dependency_tracker.dependent_uids(root.uid)
+        assert not manager._operations.graph.followers(root.uid)
         assert not manager._pending_node_changes
         assert not graph.entry_ids
         assert not graph.checkpoint_ids

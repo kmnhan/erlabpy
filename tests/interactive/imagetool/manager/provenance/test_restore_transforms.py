@@ -1,3 +1,4 @@
+import contextlib
 import json
 import pathlib
 import typing
@@ -539,11 +540,17 @@ def test_revert_selected_input_uses_saved_raw_prefix_and_reloads_current_file(
 
 
 @pytest.mark.parametrize(
-    ("missing", "pin_at"),
-    [(False, None), (True, None), (False, "outer"), (True, "inner")],
+    ("missing", "pin_at", "reopen"),
+    [
+        (False, None, True),
+        (True, None, True),
+        (False, "outer", True),
+        (True, "inner", True),
+        (False, None, False),
+    ],
 )
 def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint(
-    qtbot, monkeypatch, tmp_path, manager_context, missing, pin_at
+    qtbot, monkeypatch, tmp_path, manager_context, missing, pin_at, reopen
 ) -> None:
     monkeypatch.setattr(
         erlab.interactive.utils.MessageDialog,
@@ -558,7 +565,8 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
         IselOperation(kwargs={"y": slice(1, 5)}),
     )
     workspace = tmp_path / "reloaded-input.itws"
-    with manager_context() as manager:
+    with contextlib.ExitStack() as stack:
+        manager = stack.enter_context(manager_context())
         raw_index = manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data, _in_manager=True),
             provenance_spec=_manager_replay_file_spec(path),
@@ -629,17 +637,19 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
                 node.slicer_area._data,
                 source_spec.apply(data + 200).assign_attrs(later=True),
             )
-        manager._workspace_controller.saving._save_workspace_document(workspace)
-
-    if missing:
-        path.unlink()
-    else:
-        (data + 300).to_netcdf(path, engine="h5netcdf", mode="w")
-    with manager_context() as manager:
-        assert manager._workspace_controller.loading._load_workspace_file(
-            workspace, replace=True, associate=True, mark_dirty=False, select=False
-        )
-        node = next(iter(manager._tool_graph.root_wrappers.values()))
+        if reopen:
+            manager._workspace_controller.saving._save_workspace_document(workspace)
+            stack.close()
+        if missing:
+            path.unlink()
+        else:
+            (data + 300).to_netcdf(path, engine="h5netcdf", mode="w")
+        if reopen:
+            manager = stack.enter_context(manager_context())
+            assert manager._workspace_controller.loading._load_workspace_file(
+                workspace, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            node = next(iter(manager._tool_graph.root_wrappers.values()))
         controller = manager._provenance_edit_controller
         monkeypatch.setattr(controller, "_confirm_revert", lambda: True)
         monkeypatch.setattr(controller, "_show_unavailable", pytest.fail)

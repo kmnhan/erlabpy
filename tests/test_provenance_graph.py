@@ -15,7 +15,7 @@ from erlab._provenance._calculation import Calculation, CalculationResult
 from erlab._provenance._calls import Call, CallOperation
 from erlab._provenance._graph import Installation
 from erlab._provenance._operations import GoldFitOperation
-from erlab._provenance._records import ToolInput
+from erlab._provenance._records import DeclaredInput, ToolInput
 
 
 @dataclass(frozen=True)
@@ -193,21 +193,30 @@ def test_only_latest_of_two_delayed_reads_follows_on_refresh(graph):
     assert graph.data(graph.refresh("total")).item() == 5
 
 
-@pytest.mark.parametrize("partial", [False, True])
-def test_replace_rejects_unrecorded_live_inputs(partial):
+def test_first_read_rejects_a_program_that_drops_a_declared_input():
     from erlab._provenance._graph import CheckpointInputs
 
     def inputs(key, _graph_revisions):
-        if key == "previous" and partial:
+        if key == "previous":
             return CheckpointInputs((scan,), (("data", Follow("scan"), scan),))
         return CheckpointInputs()
 
-    graph = ProvenanceGraph(
-        checkpoint_sources=lambda uid: ("scan", "offset") if uid == "result" else (),
-        checkpoint_inputs=inputs,
-    )
+    graph = ProvenanceGraph(checkpoint_inputs=inputs)
     scan = graph.add_source("scan", xr.DataArray(1))
     graph.add_source("offset", xr.DataArray(2))
+    graph.declare_inputs(
+        "result", (DeclaredInput(Follow("scan")), DeclaredInput(Follow("offset")))
+    )
+    with pytest.raises(ValueError, match="disconnect"):
+        graph.adopt_checkpoint("result", "previous", xr.DataArray(3))
+    assert "result" not in graph
+    assert graph.live_sources("result") == ("scan", "offset")
+    assert graph.followers("offset") == ("result",)
+
+
+def test_replace_rejects_unrecorded_live_inputs(graph):
+    graph.add_source("scan", xr.DataArray(3))
+    graph.declare_inputs("result", (DeclaredInput(Follow("scan")),))
     graph.adopt_checkpoint("result", "previous", xr.DataArray(3))
     before = graph.revision_ids
     with pytest.raises(ValueError, match="disconnect"):
@@ -2991,30 +3000,22 @@ def test_reload_uses_current_sibling_views_when_publishing(file_graph, action):
 
 
 def test_reload_groups_wait_for_every_selected_prerequisite():
-    visits = []
-    external = {"offset": ("manual",)}
-
-    def sources(uid):
-        visits.append(uid)
-        return external.get(uid, ())
-
-    graph = ProvenanceGraph(checkpoint_sources=sources)
+    graph = ProvenanceGraph()
+    graph.declare_inputs("offset", (DeclaredInput(Follow("manual")),))
     graph.add_source("scan", xr.DataArray(1))
     graph.add_source("offset", xr.DataArray(2))
     graph.derive("left", Recipe.bind(Scale(2), Follow("scan")))
     graph.derive("right", Recipe.bind(Add(), Follow("scan"), other=Follow("offset")))
-    visits.clear()
     # The first row alone is ready, but the shared file must be read once.
     first, second = graph.plan_reloads(("left", "right", "manual"))
     assert first.entries == ("manual",)
     assert second.entries == ("left", "right")
     assert second.prerequisites == {"manual"}
     assert not second.also_open
-    assert visits.count("scan") == 1
 
     # An intervening host action needs the first result before it can run.
     graph.derive("last", Recipe.bind(Add(), Follow("left"), other=Follow("right")))
-    external["manual"] = ("left",)
+    graph.declare_inputs("manual", (DeclaredInput(Follow("left")),))
     first, middle, last = graph.plan_reloads(("last", "right", "manual", "left"))
     assert first.entries == ("left",)
     assert middle.entries == ("manual",)
@@ -8218,10 +8219,67 @@ def test_shared_history_edit_leaves_child_stale_until_it_uses_new_parent(
     assert not graph.is_stale("child")
 
 
+def test_failed_refresh_discards_only_dependent_requests(graph):
+    graph.queue_source_refresh("upstream", "failed")
+    graph.queue_source_refresh("failed", "child")
+    graph.queue_source_refresh("child", "grandchild")
+    graph.queue_source_refresh("other-upstream", "grandchild")
+    graph.queue_source_refresh("unrelated", "kept")
+
+    graph.discard_source_refreshes(("failed",), failed=True)
+
+    assert not graph.source_refresh_queued("upstream", "failed")
+    assert not graph.source_refresh_queued("failed", "child")
+    assert not graph.source_refresh_queued("child", "grandchild")
+    assert not graph.source_refresh_queued("other-upstream", "grandchild")
+    assert graph.source_refresh_queued("unrelated", "kept")
+
+
+def test_pending_readers_follow_only_their_declared_data_role(graph):
+    key = graph.add_source("scan", xr.DataArray(3))
+    for role in ("source", "displayed"):
+        graph.declare_inputs(
+            role,
+            (DeclaredInput(Follow("scan", role), revision_id=key),),
+        )
+        assert graph.dependency_status(role) == "current"
+    graph.set_display_operation("scan", Scale(2))
+    assert graph.dependency_status("displayed") == "changed"
+    assert graph.dependency_status("source") == "current"
+    graph.set_display_operation("scan", None)
+    assert not graph.is_stale("displayed")
+    graph.set_display_operation("scan", Scale(3))
+    graph.remove_entry("scan")
+    assert graph.dependency_status("displayed") == "missing"
+    assert graph.is_stale("displayed")
+    assert not graph.is_stale("source")
+
+
+def test_declared_bindings_retain_closed_inputs_only_while_needed(graph):
+    graph.add_source("scan", xr.DataArray(1))
+    graph.add_source("grid", xr.DataArray(2))
+    scan = DeclaredInput(Follow("scan"))
+    grid = DeclaredInput(Follow("grid", "source"))
+    graph.declare_inputs("pending", (scan, grid))
+    graph.declare_inputs("other", (scan,))
+    assert graph.followers("scan") == ("pending", "other")
+    assert graph.live_sources("pending") == ("scan", "grid")
+    assert graph.dependency_status("pending") == "current"
+    graph.remove_entry("scan")
+    assert graph.has_source("scan")
+    assert graph.dependency_status("pending") == "missing"
+    graph.declare_inputs("pending", (grid,))
+    assert graph.followers("scan") == ("other",)
+    graph.remove_entry("other")
+    assert not graph.has_source("scan")
+    assert graph.dependency_status("pending") == "current"
+    graph.remove_entry("pending")
+    assert not graph.followers("grid")
+
+
 def test_live_recipe_rejects_cycle_through_a_host_checkpoint():
-    graph = ProvenanceGraph(
-        checkpoint_sources=lambda uid: ("native",) if uid == "legacy" else ()
-    )
+    graph = ProvenanceGraph()
+    graph.declare_inputs("legacy", (DeclaredInput(Follow("native")),))
     graph.add_source("input", xr.DataArray(3))
     graph.derive("native", Recipe.bind(Scale(factor=2), Follow("input")))
     graph.add_source("legacy", xr.DataArray(6))

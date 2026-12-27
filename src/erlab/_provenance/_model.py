@@ -115,7 +115,12 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
     from erlab._provenance._document import RecordedHistory
-    from erlab._provenance._records import RoutineSource
+    from erlab._provenance._records import (
+        DeclaredInput,
+        EarlierStep,
+        Follow,
+        RoutineSource,
+    )
     from erlab._provenance._replay import ReplayGraph, ReplayStore
 else:
     # The document uses the operation classes defined here. Resolve its model
@@ -361,18 +366,6 @@ class _ProvenanceDisplayContext:
                 dim for dim in self.dims if dim not in singleton_dims
             )
         return type(self)()
-
-
-@dataclass(frozen=True)
-class ScriptInputDependencyRef:
-    """Live manager dependency captured by a script input."""
-
-    name: str
-    label: str
-    node_uid: str
-    node_snapshot_token: str | None = None
-    data_role: ScriptInputDataRole = "displayed"
-    revision_id: str | None = None
 
 
 class OperationGroupMarker(pydantic.BaseModel):
@@ -4521,28 +4514,30 @@ def iter_operation_refs(
         )
 
 
-def iter_script_input_sources(
+def iter_script_input_bindings(
     script_inputs: Sequence[ScriptInput],
     *,
     resolved_input: Callable[[ScriptInput], bool] | None = None,
     input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
     | None = None,
-) -> Iterator[ScriptInput]:
+) -> Iterator[tuple[ScriptInput, Follow | EarlierStep | None]]:
     """Follow nested scripts to their live, fixed or external operands.
 
     A script that opens its own file needs no external operand.
     """
+    from erlab._provenance._records import EarlierStep, Follow
+
     visited: set[str] = set()
     pending = list(reversed(script_inputs))
     while pending:
         item = pending.pop()
         if not item.follow_source:
-            yield item
+            yield item, None
             continue
         if resolved_input is not None and resolved_input(item):
             continue
         if item.node_uid:
-            yield item
+            yield item, Follow(item.node_uid, item.data_role)
             continue
         revision = item.producer_revision_id
         if revision is not None and revision in visited:
@@ -4553,13 +4548,13 @@ def iter_script_input_sources(
             else input_provenance_resolver(item)
         )
         if producer is None or producer._recording is not None:
-            yield item
+            yield item, EarlierStep(revision) if revision is not None else None
         elif producer.replay_inputs:
             if revision is not None:
                 visited.add(revision)
             pending.extend(reversed(producer.replay_inputs))
         elif producer.file_load_source is None:
-            yield item
+            yield item, EarlierStep(revision) if revision is not None else None
 
 
 def script_inputs_dependency_refs(
@@ -4568,23 +4563,26 @@ def script_inputs_dependency_refs(
     resolved_input: Callable[[ScriptInput], bool] | None = None,
     input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
     | None = None,
-) -> tuple[ScriptInputDependencyRef, ...]:
-    """Return the live dependencies selected by named input resolution."""
+) -> tuple[DeclaredInput | EarlierStep, ...]:
+    """Keep the live sources and earlier calculations of a named program."""
+    from erlab._provenance._records import DeclaredInput, EarlierStep
+
     return tuple(
-        ScriptInputDependencyRef(
+        source
+        if isinstance(source, EarlierStep)
+        else DeclaredInput(
+            source,
+            revision_id=item.revision_id,
+            snapshot_token=item.node_snapshot_token,
             name=item.name,
             label=item.label,
-            node_uid=item.node_uid,
-            node_snapshot_token=item.node_snapshot_token,
-            data_role=item.data_role,
-            revision_id=item.revision_id,
         )
-        for item in iter_script_input_sources(
+        for item, source in iter_script_input_bindings(
             script_inputs,
             resolved_input=resolved_input,
             input_provenance_resolver=input_provenance_resolver,
         )
-        if item.follow_source and item.node_uid
+        if source is not None
     )
 
 
@@ -4594,7 +4592,7 @@ def script_input_dependency_refs(
     resolved_input: Callable[[ScriptInput], bool] | None = None,
     input_provenance_resolver: Callable[[ScriptInput], ToolProvenanceSpec | None]
     | None = None,
-) -> tuple[ScriptInputDependencyRef, ...]:
+) -> tuple[DeclaredInput | EarlierStep, ...]:
     """Return live dependency references selected by a provenance spec."""
     spec = parse_tool_provenance_spec(value)
     return (

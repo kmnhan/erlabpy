@@ -13,9 +13,9 @@ import pydantic
 
 from erlab._provenance._checkpoint import FileVersion  # noqa: TC001 - Pydantic field
 from erlab._provenance._graph import (
+    CheckpointReader,
     DisplayFilter,
     ProvenanceGraph,
-    _CheckpointReader,
     _Publication,
     _StoredRevision,
     recorded_ancestry,
@@ -56,6 +56,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._records import DeclaredInput
     from erlab._provenance._replay import ReplayStore
 
 
@@ -912,6 +913,8 @@ class GraphDocument(_Record):
         independent: bool = False,
         reports: Mapping[str, xr.Dataset | Callable[[], xr.Dataset]] | None = None,
         readers: Mapping[object, Iterable[str]] | None = None,
+        declarations: Mapping[str, tuple[DeclaredInput | EarlierStep, ...]]
+        | None = None,
     ) -> None:
         """Validate and attach entries without reading data or running a step."""
         graph._write_generation()
@@ -1047,7 +1050,7 @@ class GraphDocument(_Record):
                 DataRevision(key, producer, checkpointed, backing),
                 owner_id(saved_revision.producer_id),
                 stored_recipe,
-                _CheckpointReader(key, checkpoint) if checkpointed else None,
+                CheckpointReader(key, checkpoint) if checkpointed else None,
                 (),
                 saved_revision.display_layout,
             )
@@ -1088,7 +1091,7 @@ class GraphDocument(_Record):
 
         for owner, inputs in owners.items():
             pending = {
-                key: staged._hold_visible(key, _CheckpointReader(key, checkpoint))
+                key: staged._hold_visible(key, CheckpointReader(key, checkpoint))
                 for key in inputs
                 if key in records
             }
@@ -1170,12 +1173,12 @@ class GraphDocument(_Record):
             # Keep the exact value used by the calculation across the next save.
             for item in entry.tracked_inputs:
                 update._visible(
-                    item.revision_id, _CheckpointReader(item.revision_id, checkpoint)
+                    item.revision_id, CheckpointReader(item.revision_id, checkpoint)
                 )
             update.bind(
                 entry,
-                _CheckpointReader(source, checkpoint),
-                _CheckpointReader(shown, checkpoint),
+                CheckpointReader(source, checkpoint),
+                CheckpointReader(shown, checkpoint),
             )
             if saved_entry.stale:
                 update.stale.add(uid)
@@ -1189,7 +1192,13 @@ class GraphDocument(_Record):
         sources = {
             uid: staged._entry_sources(entry) for uid, entry in staged._entries.items()
         }
-        staged._check_cycles(sources)
+        # The same import can supply both an earlier calculation and the
+        # window that uses it. Resolve these references before pruning closed data.
+        for uid, bindings in (declarations or {}).items():
+            if inputs := staged.resolve_inputs(bindings):
+                staged._declared[uid] = inputs
+                sources[uid] = _Publication._input_sources(inputs)
+        graph._check_cycles(sources)
         for uid, row in staged._entries.items():
             if row.tracked_inputs and not row.preview_unavailable:
                 accepted = records[row.revision_id].record.producer
@@ -1204,25 +1213,28 @@ class GraphDocument(_Record):
                 )
             ):
                 raise ValueError("Tool claims to use the current inputs")
+        # A released workspace can already have declared readers. Use the same
+        # edge replacement as a live edit, including when a recipe takes over.
+        attach = _Publication(graph)
+        attach.entries = staged._entries
+        attach.roots = staged._entry_roots
+        attach.stale = staged._stale
+        attach.declarations = staged._declared
         for uid, parents in sources.items():
-            update.include_targets(staged._entries[uid], parents)
-            for source, roles in parents.items():
-                staged._followers.setdefault(source, {})[uid] = roles
-        for uid in staged._closed.keys() & staged._followers.keys():
-            staged._trim_closed_outputs(uid)
+            if uid in graph._declared:
+                if not staged.has_calculation(uid):
+                    continue
+                attach.declarations[uid] = ()
+            attach.index_sources(uid, None, parents)
         graph._files.update(staged._files)
         graph._revisions.update(staged._revisions)
         graph._displayed.update(staged._displayed)
         graph._readers.update(staged._readers)
-        graph._entries.update(staged._entries)
-        graph._entry_roots.update(staged._entry_roots)
         graph._closed.update(
             {
                 uid: roles
                 for uid, roles in staged._closed.items()
-                if uid in staged._followers
+                if uid in graph._followers or uid in attach.edges
             }
         )
-        graph._followers.update(staged._followers)
-        graph._stale.update(staged._stale)
-        graph._generation += 1
+        attach.commit()

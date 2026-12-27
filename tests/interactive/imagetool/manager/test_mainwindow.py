@@ -112,7 +112,6 @@ from erlab.interactive.imagetool.manager._modelview import (
     _TOOL_TYPE_ROLE,
     _ImageToolWrapperItemDelegate,
 )
-from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._widgets import (
     _LoadSourceDetailsDialog,
     _WorkspacePropertiesDialog,
@@ -163,10 +162,6 @@ def test_register_linked_nodes_invalidates_workspace_link_color_cache(
             manager.color_for_workspace_link_key(root.uid)
             register(node)
             assert manager._tool_graph.nodes[node.uid] is node
-            assert (
-                manager._pending_node_changes[node.uid]
-                & _ManagedNodeChange.DEPENDENCY_INDEX
-            )
             colors.add(manager.color_for_workspace_link_key(node.uid).rgb())
             assert node.uid in manager._workspace_link_color_indices
         assert len(colors) == 3
@@ -10317,6 +10312,12 @@ def test_gold_setting_changes_only_the_requested_legacy_output(
                 output_id=name,
             )
             outputs[name] = manager._child_node(uid)
+        graph = manager._operations.graph
+        assert set(graph.followers(editor)) == {node.uid for node in outputs.values()}
+        assert graph.tool_views(editor) == ()
+        for name, output in outputs.items():
+            (item,) = graph.declared_inputs(output.uid)
+            assert item.source == Follow(editor, output_id=name)
         tool.params_poly.widgets["Shift coords"].click()
         manager._workspace_controller._drain_workspace_deferred_events()
         assert outputs[tool.Output.EDGE].source_state == "fresh"

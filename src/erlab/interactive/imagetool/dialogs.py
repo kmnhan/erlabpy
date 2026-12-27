@@ -3260,7 +3260,7 @@ class InterpolationDialog(DataTransformDialog):
         manager, target = self._manager_target()
         if manager is None or target is None:
             return False
-        return not manager._dependency_tracker.transitively_depends_on(
+        return not manager._operations.graph.depends_on(
             uid, manager._node_for_target(target).uid
         )
 
@@ -5412,9 +5412,7 @@ class ShiftDialog(DataTransformDialog):
             manager, current_node = self._current_manager_context()
         except RuntimeError:
             return False
-        return not manager._dependency_tracker.transitively_depends_on(
-            selected_uid, current_node.uid
-        )
+        return not manager._operations.graph.depends_on(selected_uid, current_node.uid)
 
     @QtCore.Slot()
     @QtCore.Slot(int)

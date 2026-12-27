@@ -80,6 +80,17 @@ class Follow:
         return self.output_id or self.role
 
 
+@dataclass(frozen=True, slots=True)
+class DeclaredInput:
+    """A live input before the graph has a calculation for its reader."""
+
+    source: Follow
+    revision_id: str | None = None
+    snapshot_token: str | None = None
+    name: str | None = None
+    label: str = ""
+
+
 @dataclass(frozen=True)
 class Pin:
     """Use this exact data revision."""

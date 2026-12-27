@@ -621,9 +621,7 @@ def test_reverting_filter_preserves_accepted_run(calculation, monkeypatch, tmp_p
             manager.get_childtool(editor).script_inputs[0].revision_id
             == item.revision_id
         )
-        assert (
-            manager._lineage_controller.dependency_status_for_uid(editor) == "current"
-        )
+        assert manager.dependency_status_for_uid(editor) == "current"
         for uid, revision in before.items():
             assert current.current_revision(uid) == revision
             assert not current.is_stale(uid)
@@ -5153,7 +5151,7 @@ def test_revert_input_without_image_output(manager_context, tmp_path, gold, prof
 
         def check():
             graph = manager._operations.graph
-            assert graph.owns_inputs(editor)
+            assert graph.has_calculation(editor)
             assert not graph.is_stale(editor)
             assert (
                 graph.entry(editor).tracked_inputs[0].revision_id == operand.revision_id
@@ -5294,7 +5292,7 @@ def test_accept_fit_without_image_output(
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         editor = add_source_childtool(manager, tool, 0, show=False)
         graph = manager._operations.graph
-        assert graph.owns_inputs(editor)
+        assert graph.has_calculation(editor)
         assert graph.entry(editor).preview_unavailable
         with pytest.raises(RuntimeError, match="Refresh"):
             tool.update_inputs({"data": scan * 2})
@@ -6262,6 +6260,9 @@ def test_first_use_of_signed_input_waits_for_publication(
         if action == "refresh":
             ToolsNamespace(manager)[0].replace(scan + 10)
         manager._flush_idle_work(force=True)
+        source = manager._node_for_target(0).uid
+        assert operations.graph.followers(source) == (uid,)
+        before = operations.graph.dependency_status(uid)
         trust = manager._workspace_state.code_trust
         workspace = manager._workspace_controller
         revisions = manager._provenance_revisions.revision_ids
@@ -6310,6 +6311,9 @@ def test_first_use_of_signed_input_waits_for_publication(
                 with pytest.raises(ValueError, match="Rejected first calculation"):
                     apply()
         assert uid not in operations.graph
+        assert operations.graph.followers(source) == (uid,)
+        assert operations.graph.live_sources(uid) == (source,)
+        assert operations.graph.dependency_status(uid) == before
         assert manager._provenance_revisions.revision_ids == revisions
         assert not published
         assert manager._workspace_state.code_trust == trust

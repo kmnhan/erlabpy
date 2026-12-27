@@ -3328,7 +3328,7 @@ def test_figure_composer_source_provenance_helper_edges(qtbot) -> None:
     live_selected_spec = live_selected_input.parsed_provenance_spec()
     assert live_selected_spec is not None
     [live_dependency] = script_input_dependency_refs(live_selected_spec)
-    assert live_dependency.node_uid == "live-node"
+    assert live_dependency.source.entry_id == "live-node"
     live_selected_graph = compile_replay_graph(
         live_selected_spec,
         live_input_resolver=lambda script_input: (
@@ -4380,7 +4380,7 @@ def test_figure_composer_provenance_replays_transitive_selected_source_chain(
     assert selected_spec is not None
     assert len(selected_spec.steps) == 2
     [dependency] = script_input_dependency_refs(selected_spec)
-    assert dependency.node_uid == "base-node"
+    assert dependency.source.entry_id == "base-node"
 
     resolved_names: list[str] = []
 

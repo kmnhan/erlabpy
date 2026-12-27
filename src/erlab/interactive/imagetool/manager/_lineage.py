@@ -21,7 +21,6 @@ from erlab._provenance._checkpoint import FileReads, editable_data
 from erlab._provenance._model import (
     ScriptInput,
     ScriptInputDataRole,
-    ScriptInputDependencyRef,
     ToolProvenanceSpec,
     has_file_load_source,
     rebase_script_input_node_uids,
@@ -46,8 +45,10 @@ from erlab.interactive.imagetool._provenance._execution import (
     rebuild_script_provenance,
     replay_file_provenance,
 )
-from erlab.interactive.imagetool.manager._dependency import _combine_source_states
-from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+from erlab.interactive.imagetool.manager._node_change import (
+    _combine_source_states,
+    _ManagedNodeChange,
+)
 from erlab.interactive.imagetool.manager._revisions import (
     _remap_provenance_revision_ids,
 )
@@ -73,7 +74,6 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._graph import CheckpointProgram
     from erlab._provenance._records import Binding
     from erlab.interactive.imagetool._provenance._execution import ExecutionAuthorizer
-    from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._revisions import (
         _ProvenanceRevision,
@@ -166,14 +166,6 @@ class _LineageController:
             authorization=capability,
         )
 
-    def _dependency_refs_for_uid(
-        self, uid: str
-    ) -> tuple[ScriptInputDependencyRef, ...]:
-        return self._manager._dependency_tracker.refs_for_uid(uid)
-
-    def dependency_status_for_uid(self, uid: str) -> _DependencyStatus | None:
-        return self._manager._dependency_tracker.status_for_uid(uid)
-
     def dependency_status_label_for_uid(self, uid: str) -> str | None:
         status = self._manager.dependency_status_for_uid(uid)
         if status is None:
@@ -196,7 +188,7 @@ class _LineageController:
         if node is not None and problem is None:
             tooltip += " Click for Reload Data options."
         graph = self._manager._operations.graph
-        if graph.owns_inputs(uid):
+        if graph.has_calculation(uid):
             if status == "missing":
                 if graph.is_stale(uid):
                     tooltip += " The result also needs an update."
@@ -209,7 +201,7 @@ class _LineageController:
 
     def dependency_input_summary_for_uid(self, uid: str) -> str | None:
         operations = self._manager._operations
-        if operations.graph.owns_inputs(uid):
+        if operations.graph.has_calculation(uid):
             return "\n".join(operations.input_labels(uid, summary=True)) or None
         node = self._manager._tool_graph.nodes.get(uid)
         if node is None:
@@ -229,7 +221,7 @@ class _LineageController:
         self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> str | None:
         operations = self._manager._operations
-        if operations.graph.owns_inputs(node.uid):
+        if operations.graph.has_calculation(node.uid):
             return operations.reload_problem(node.uid)
         if not self._node_can_reload_script_inputs(node):
             return "The recorded provenance is not complete enough to replay."
@@ -334,9 +326,9 @@ class _LineageController:
 
     def _missing_dependencies_have_recorded_file(self, uid: str) -> bool:
         missing = {
-            (ref.name, ref.node_uid, ref.node_snapshot_token, ref.data_role)
-            for ref in self._dependency_refs_for_uid(uid)
-            if ref.node_uid not in self._manager._tool_graph.nodes
+            (ref.name, ref.source.entry_id, ref.snapshot_token, ref.source.role)
+            for ref in self._manager._operations.graph.declared_inputs(uid)
+            if ref.source.entry_id not in self._manager._tool_graph.nodes
         }
         if not missing:
             return False
@@ -357,17 +349,17 @@ class _LineageController:
         graph = self._manager._operations.graph
         refresh_figures = False
         tree_uids: list[str] = []
-        for dependent_uid in self._manager._dependency_tracker.dependent_uids(uid):
+        for dependent_uid in graph.followers(uid):
             dependent = self._manager._tool_graph.nodes.get(dependent_uid)
             if dependent is not None and dependent.is_imagetool:
                 self._manager._operations.sync_checkpoint_state(dependent)
             elif (
                 dependent is not None
-                and not graph.owns_inputs(dependent_uid)
+                and not graph.has_calculation(dependent_uid)
                 and dependent.tool_script_inputs
             ):
                 state = self._tool_input_source_state(dependent)
-                status = self._manager._dependency_tracker.status_for_uid(dependent_uid)
+                status = graph.dependency_status(dependent_uid)
                 tool = dependent.tool_window
                 if state == "unavailable":
                     self._propagate_source_state_from_uid(
@@ -380,7 +372,7 @@ class _LineageController:
                     and dependent.source_auto_update
                 ):
                     if tool is not None and tool._source_refresh_deferred:
-                        self._manager._dependency_tracker.queue_source_refresh(
+                        graph.queue_source_refresh(
                             dependent_uid,
                             dependent_uid,
                             automatic=True,
@@ -389,7 +381,7 @@ class _LineageController:
                         self._propagate_source_state_from_uid(
                             dependent_uid, "unavailable"
                         )
-                    elif not graph.owns_inputs(dependent_uid):
+                    elif not graph.has_calculation(dependent_uid):
                         # Adopting a released calculation already scheduled its
                         # native Auto run. Only callbacks still need a request.
                         self._refresh_tool_inputs(
@@ -421,7 +413,7 @@ class _LineageController:
         """
         overrides = {} if state_overrides is None else state_overrides
         source_states: list[_ManagedWindowNode._source_state_type] = []
-        for uid in self._manager._dependency_tracker.source_uids(node.uid):
+        for uid in self._manager._operations.graph.live_sources(node.uid):
             source = self._manager._tool_graph.nodes.get(uid)
             if source is None:
                 return "unavailable"
@@ -512,7 +504,8 @@ class _LineageController:
             or node.source_state != "fresh"
             or (
                 not self._manager._operations.graph.has_recipe(node.uid)
-                and self.dependency_status_for_uid(node.uid) in {"changed", "missing"}
+                and self._manager._operations.graph.dependency_status(node.uid)
+                in {"changed", "missing"}
             )
         ):
             return None
@@ -720,7 +713,7 @@ class _LineageController:
                 return extension_reason
 
             operations = self._manager._operations
-            if operations.graph.owns_inputs(node.uid):
+            if operations.graph.has_calculation(node.uid):
                 if force or node is reload_node:
                     if problem := operations.reload_problem(node.uid):
                         return problem
@@ -938,9 +931,13 @@ class _LineageController:
     ) -> None:
         if provenance_spec is None or provenance_spec.kind != "script":
             return
-        if self._manager._dependency_tracker.would_create_script_input_cycle(
-            node.uid,
-            provenance_spec.replay_inputs,
+        graph = self._manager._operations.graph
+        inputs = script_input_dependency_refs(
+            provenance_spec,
+            input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+        )
+        if node.uid in graph.source_chain(
+            item.source.entry_id for item in graph.resolve_inputs(inputs)
         ):
             raise ValueError(
                 "Cannot replace this ImageTool because its named inputs would create "
@@ -960,7 +957,7 @@ class _LineageController:
         target_uid = plan.target_uid
         if target_uid is None:
             return "failed"
-        tracker = self._manager._dependency_tracker
+        graph = self._manager._operations.graph
         for kind, uid in plan.actions:
             node = self._manager._tool_graph.nodes.get(uid)
             if node is None:
@@ -969,18 +966,16 @@ class _LineageController:
                 continue
             # The input actions are in dependency order. A deferred tool
             # still displays its previous result until it signals completion.
-            if deferred and (
-                waiting := deferred.intersection(tracker.source_uids(uid))
-            ):
+            if deferred and (waiting := deferred.intersection(graph.live_sources(uid))):
                 for source in waiting:
-                    tracker.queue_source_refresh(source, uid)
-                tracker.queue_source_refresh(uid, target_uid)
+                    graph.queue_source_refresh(source, uid)
+                graph.queue_source_refresh(uid, target_uid)
                 deferred.add(uid)
                 continue
             if (
                 kind == "apply"
                 and node.source_state == "fresh"
-                and self.dependency_status_for_uid(uid) == "current"
+                and self._manager._operations.graph.dependency_status(uid) == "current"
                 and any(
                     item.node_uid in plan.live_uids for item in node.tool_script_inputs
                 )
@@ -1012,13 +1007,13 @@ class _LineageController:
                 if boundary_tool is not None and boundary_tool._source_refresh_deferred:
                     blocker = boundary
             if blocker is None:
-                if tracker.source_refresh_queued(uid, target_uid):
+                if graph.source_refresh_queued(uid, target_uid):
                     deferred.add(uid)
                     continue
                 return "failed"
             if blocker.uid != uid:
-                tracker.queue_source_refresh(blocker.uid, uid)
-            tracker.queue_source_refresh(uid, target_uid)
+                graph.queue_source_refresh(blocker.uid, uid)
+            graph.queue_source_refresh(uid, target_uid)
             deferred.add(uid)
         if deferred:
             return "deferred"
@@ -1070,10 +1065,11 @@ class _LineageController:
         force_live_reload: bool = False,
         reloaded_uids: set[str] | None = None,
     ) -> bool:
+        graph = self._manager._operations.graph
         reloaded_uids = set() if reloaded_uids is None else reloaded_uids
         if target_uid in reloaded_uids:
             return True
-        if self._manager._operations.graph.owns_inputs(target_uid):
+        if graph.has_calculation(target_uid):
             return self._manager._operations.update(
                 target_uid, reload=force_live_reload, reloaded_uids=reloaded_uids
             )
@@ -1084,26 +1080,21 @@ class _LineageController:
             node = self._manager._child_node(target_uid)
             tool = node.tool_window
             inputs = () if tool is None else tool.script_inputs
-            if tool is None or not inputs:
-                self._manager._dependency_tracker.discard_source_refresh_chain(
-                    target_uid
-                )
-                return False
 
             def fail_refresh() -> bool:
-                self._manager._dependency_tracker.discard_source_refresh_chain(
-                    target_uid
-                )
+                graph.discard_source_refreshes((target_uid,), failed=True)
                 return False
 
             def defer_refresh() -> bool:
                 for continuation_uid in continuation_uids:
-                    self._manager._dependency_tracker.queue_source_refresh(
+                    graph.queue_source_refresh(
                         target_uid,
                         continuation_uid,
                     )
                 return False
 
+            if tool is None or not inputs:
+                return fail_refresh()
             if tool._source_refresh_deferred:
                 return defer_refresh()
 
@@ -1380,7 +1371,7 @@ class _LineageController:
         sources: set[str] = set()
         graph = self._manager._operations.graph
         for node in nodes:
-            if graph.owns_inputs(node.uid):
+            if graph.has_calculation(node.uid):
                 sources.update(graph.followed_entries(node.uid))
             # A figure can still refresh an embedded snapshot even when its
             # source is absent from the graph and the tool data references.
@@ -1645,7 +1636,7 @@ class _LineageController:
         reload_boundary: _ImageToolWrapper | _ManagedWindowNode | None = None
         while True:
             if (
-                self._manager._operations.graph.owns_inputs(current.uid)
+                self._manager._operations.graph.has_calculation(current.uid)
                 or current.tool_script_inputs
             ):
                 return current
@@ -1663,7 +1654,7 @@ class _LineageController:
         return reload_boundary
 
     def _reload_target_for_child(self, uid: str) -> int | str | None:
-        if self._manager._operations.graph.owns_inputs(uid):
+        if self._manager._operations.graph.has_calculation(uid):
             return uid
         boundary = self._reload_boundary_for_child(uid)
         if boundary is None:
@@ -1700,7 +1691,7 @@ class _LineageController:
         uid = self._manager._node_for_target(target).uid
         return (
             operations.reload_problem(uid)
-            if operations.graph.owns_inputs(uid)
+            if operations.graph.has_calculation(uid)
             else None
         )
 
@@ -1709,7 +1700,7 @@ class _LineageController:
             node = self._manager._node_for_target(target)
         except KeyError:
             return "The selected item is no longer available. Select an open item."
-        if self._manager._operations.graph.owns_inputs(node.uid):
+        if self._manager._operations.graph.has_calculation(node.uid):
             return self._manager._operations.reload_problem(node.uid)
         if isinstance(target, str):
             if (boundary := self._reload_target_for_child(target)) is not None:
@@ -1753,7 +1744,7 @@ class _LineageController:
         reloaded_uids = set() if reloaded_uids is None else reloaded_uids
         if node.uid in reloaded_uids:
             reloaded = True
-        elif self._manager._operations.graph.owns_inputs(
+        elif self._manager._operations.graph.has_calculation(
             node.uid
         ) or self._has_script_inputs(node):
             roots = {node.uid, *additional}
@@ -1787,7 +1778,7 @@ class _LineageController:
                 and tool._source_refresh_deferred
             ):
                 for target_uid in target_uids:
-                    self._manager._dependency_tracker.queue_source_refresh(
+                    self._manager._operations.graph.queue_source_refresh(
                         node.uid,
                         target_uid,
                     )
@@ -1807,19 +1798,6 @@ class _LineageController:
         if uid is None:
             return
         self._manager._child_node(uid).show_source_update_dialog(parent=self._manager)
-
-    def _checkpoint_sources(self, uid: str) -> tuple[str, ...]:
-        """Return explicit live inputs for a Manager calculation outside the graph."""
-        node = self._manager._tool_graph.nodes.get(uid)
-        if node is None:
-            return ()
-        if (
-            node.is_imagetool
-            and node.has_source_binding
-            and node.parent_uid is not None
-        ):
-            return (node.parent_uid,)
-        return self._manager._dependency_tracker.source_uids(uid)
 
     def _evaluate_checkpoint(
         self,
@@ -1919,8 +1897,10 @@ class _LineageController:
                     item,
                     target_node_uid=target_uid,
                     prefer_recorded_revision=not program.reload
-                    and not script_input_dependency_refs(
-                        producer, input_provenance_resolver=store.input_producer
+                    and not self._manager._operations.graph.resolve_inputs(
+                        script_input_dependency_refs(
+                            producer, input_provenance_resolver=store.input_producer
+                        )
                     ),
                 )
                 if resolved is None and has_file_load_source(producer):
@@ -1991,7 +1971,8 @@ class _LineageController:
         )
 
     def _refresh_source_chain_to_uid(self, uid: str) -> bool:
-        if self._manager._operations.graph.owns_inputs(uid):
+        graph = self._manager._operations.graph
+        if graph.has_calculation(uid):
             return self._manager._operations.update(uid)
         node = self._manager._tool_graph.nodes.get(uid)
         if (
@@ -2001,7 +1982,7 @@ class _LineageController:
         ):
             if (
                 node.source_state == "fresh"
-                and self.dependency_status_for_uid(uid) == "current"
+                and graph.dependency_status(uid) == "current"
             ):
                 return True
             return self._manager._operations.update(uid)
@@ -2011,7 +1992,6 @@ class _LineageController:
             return False
 
         refresh_chain = [node]
-        graph = self._manager._operations.graph
         while node.has_source_binding and node.parent_uid is not None:
             try:
                 parent = self._manager._parent_node(node)
@@ -2045,14 +2025,14 @@ class _LineageController:
                 and tool._source_refresh_deferred
             ):
                 for blocker, target in itertools.pairwise(refresh_chain[index:]):
-                    self._manager._dependency_tracker.queue_source_refresh(
+                    graph.queue_source_refresh(
                         blocker.uid,
                         target.uid,
                     )
                 return False
             if node.source_state != "fresh":
                 self._propagate_source_state_from_uid(current_uid, node.source_state)
-            self._manager._dependency_tracker.pop_source_refreshes(current_uid)
+            graph.pop_source_refreshes(current_uid)
             return False
 
         try:
@@ -2066,21 +2046,19 @@ class _LineageController:
         *,
         require_self_refresh: bool = False,
     ) -> bool:
-        target_intents = self._manager._dependency_tracker.pop_source_refresh_intents(
-            uid
-        )
+        graph = self._manager._operations.graph
+        target_intents = graph.pop_source_refreshes(uid)
         # Undo can restore the accepted inputs while an Auto job is running.
         # Only that automatic rerun is obsolete. Keep manual requests.
-        graph = self._manager._operations.graph
         if (
             target_intents.get(uid)
-            and graph.owns_inputs(uid)
+            and graph.has_calculation(uid)
             and not graph.is_stale(uid)
         ):
             del target_intents[uid]
         target_uids = set(target_intents)
         if require_self_refresh and uid not in target_uids:
-            self._manager._dependency_tracker.discard_source_refreshes(target_uids)
+            graph.discard_source_refreshes(target_uids)
             return False
         self_refresh = uid in target_uids
         if self_refresh:
@@ -2107,19 +2085,18 @@ class _LineageController:
                     and source.tool_window._source_refresh_deferred
                 ):
                     for target_uid in target_uids:
-                        self._manager._dependency_tracker.queue_source_refresh(
-                            uid,
-                            target_uid,
+                        graph.queue_source_refresh(
+                            uid, target_uid, automatic=target_intents[target_uid]
                         )
                     return True
-                self._manager._dependency_tracker.discard_source_refreshes(target_uids)
+                graph.discard_source_refreshes(target_uids)
                 return False
-        for target_uid in list(target_uids):
+        for target_uid in target_uids:
             target = self._manager._tool_graph.nodes.get(target_uid)
             if target is None:
                 continue
             if target.tool_script_inputs:
-                if target.source_state == "fresh" and self.dependency_status_for_uid(
+                if target.source_state == "fresh" and graph.dependency_status(
                     target_uid
                 ) not in {"changed", "missing"}:
                     continue
@@ -2142,7 +2119,7 @@ class _LineageController:
         state: _ManagedWindowNode._source_state_type,
     ) -> None:
         graph = self._manager._operations.graph
-        if state == "fresh" and (not graph.owns_inputs(uid) or graph.is_stale(uid)):
+        if state == "fresh" and (not graph.has_calculation(uid) or graph.is_stale(uid)):
             raise ValueError("A fresh source needs a current calculation")
         source = self._manager._tool_graph.nodes.get(uid)
         if source is not None:
@@ -2154,43 +2131,19 @@ class _LineageController:
         propagated_states = {uid: state}
         while pending:
             source_uid = pending.pop()
-            source = self._manager._tool_graph.nodes.get(source_uid)
-            if source is None:
-                continue
-
-            target_uids: list[str] = []
-            for child_uid in source._childtool_indices:
-                child = self._manager._tool_graph.nodes.get(child_uid)
-                if (
-                    child is not None
-                    and child.is_imagetool
-                    and not graph.has_recipe(child_uid)
-                    and child.has_source_binding
-                ):
-                    target_uids.append(child_uid)
-            for dependent_uid in self._manager._dependency_tracker.dependent_uids(
-                source_uid
-            ):
-                dependent = self._manager._tool_graph.nodes.get(dependent_uid)
-                if (
-                    dependent is not None
-                    and not graph.owns_inputs(dependent_uid)
-                    and dependent.tool_script_inputs
-                ):
-                    target_uids.append(dependent_uid)
-                elif dependent is not None and dependent.is_imagetool:
-                    # A stale calculation has not advanced its snapshot yet.
-                    self._manager._operations.sync_checkpoint_state(dependent)
-
-            for target_uid in target_uids:
+            for target_uid in graph.followers(source_uid):
                 if target_uid in seen:
                     continue
-                seen.add(target_uid)
                 target = self._manager._tool_graph.nodes.get(target_uid)
-                if target is None:
+                if target is None or graph.has_calculation(target_uid):
                     continue
+                if target.is_imagetool and not target.has_source_binding:
+                    # A stale calculation has not advanced its snapshot yet.
+                    self._manager._operations.sync_checkpoint_state(target)
+                    continue
+                seen.add(target_uid)
                 target_state = propagated_states[source_uid]
-                if target.tool_script_inputs:
+                if not target.is_imagetool:
                     target_state = self._tool_input_source_state(
                         target,
                         state_overrides=propagated_states,
@@ -2198,8 +2151,7 @@ class _LineageController:
                 if target_state == "fresh" and (
                     state != "fresh"
                     or target.source_state != "stale"
-                    or self._manager._dependency_tracker.status_for_uid(target_uid)
-                    != "current"
+                    or graph.dependency_status(target_uid) != "current"
                 ):
                     # A reverted graph edit unblocks only readers of that same
                     # snapshot. Other inputs can still need an actual refresh.
@@ -2217,7 +2169,7 @@ class _LineageController:
         output_id: str | None = None,
     ) -> None:
         graph = self._manager._operations.graph
-        if graph.owns_inputs(uid) and graph.is_stale(uid):
+        if graph.has_calculation(uid) and graph.is_stale(uid):
             self._propagate_source_state_from_uid(uid, "stale")
             return
         parent = self._manager._node_for_target(uid)
@@ -2225,25 +2177,15 @@ class _LineageController:
             # A published script can unblock a manual update queued before
             # the graph first observed the window.
             self._resume_pending_source_refreshes(uid)
-        for child_uid in list(parent._childtool_indices):
+        for child_uid in graph.followers(uid, selector=output_id):
             if child_uid in updated_uids:
                 continue
-            try:
-                child = self._manager._child_node(child_uid)
-            except KeyError:
+            child = self._manager._tool_graph.nodes.get(child_uid)
+            if child is None or not child.is_imagetool:
                 continue
-            if not child.is_imagetool or (
-                output_id is not None and child.legacy_output_id != output_id
-            ):
-                continue
-            if graph.has_recipe(child_uid):
-                # The graph signals the first stale transition. A legacy child
-                # can have joined the branch since that notification.
-                if (
-                    child._childtool_indices
-                    and graph.is_stale(child_uid)
-                    and uid in graph.live_sources(child_uid)
-                ):
+            if graph.has_calculation(child_uid):
+                # A callback can have joined after the first stale notification.
+                if graph.has_followers(child_uid) and graph.is_stale(child_uid):
                     self._propagate_source_state_from_uid(child_uid, child.source_state)
                 continue
             if not child.has_source_binding:
@@ -2314,7 +2256,7 @@ class _LineageController:
         scripts = {
             uid
             for uid in selected
-            if not graph.owns_inputs(uid)
+            if not graph.has_calculation(uid)
             and self._has_script_inputs(self._manager._node_for_target(uid))
         }
         try:

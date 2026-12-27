@@ -2508,9 +2508,7 @@ def test_manager_dntool_source_refresh_is_responsive_and_atomic(
             xr.testing.assert_identical(tool.tool_data, data)
             xr.testing.assert_identical(tool.result, previous_result)
             xr.testing.assert_identical(output.slicer_area.data, previous_result)
-        qtbot.wait_until(
-            lambda: not manager._dependency_tracker._pending_source_refresh_targets
-        )
+        qtbot.wait_until(lambda: not manager._operations.graph.has_pending_refreshes)
 
 
 @pytest.mark.parametrize("completion", ["finish", "restore_state", "close"])
@@ -2578,7 +2576,7 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
             parent.slicer_area.replace_source_data(latest)
             qtbot.wait_until(lambda: not graph.request_current(request))
             wait_for_idle_work(qtbot, manager)
-            assert not manager._dependency_tracker.source_refresh_queued(uid, uid)
+            assert not manager._operations.graph.source_refresh_queued(uid, uid)
             assert tool._source_refresh_deferred
             xr.testing.assert_identical(tool.tool_data, data)
             xr.testing.assert_identical(output.slicer_area.data, data * 2)
@@ -2609,7 +2607,7 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
             else:
                 xr.testing.assert_identical(tool.result, data * 2)
                 assert tool._result_provenance() == accepted_provenance
-            assert not manager._dependency_tracker._pending_source_refresh_targets
+            assert not manager._operations.graph.has_pending_refreshes
             return
 
         qtbot.wait_until(lambda: len(calls) == 3 and not tool._busy)
@@ -2626,6 +2624,4 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
         xr.testing.assert_identical(graph.data(producer.inputs[0][1]), latest)
         assert not tool._source_refresh_deferred
         assert tool._input_state().pending is None
-        qtbot.wait_until(
-            lambda: not manager._dependency_tracker._pending_source_refresh_targets
-        )
+        qtbot.wait_until(lambda: not manager._operations.graph.has_pending_refreshes)

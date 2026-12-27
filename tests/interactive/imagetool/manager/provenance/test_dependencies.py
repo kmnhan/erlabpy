@@ -16,7 +16,6 @@ from pandas.errors import InvalidIndexError
 from qtpy import QtCore, QtWidgets
 
 import erlab
-import erlab.interactive.imagetool.manager._dependency as manager_dependency
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
@@ -501,9 +500,7 @@ def test_detached_replacement_accepts_multiple_captured_inputs() -> None:
     manager = types.SimpleNamespace(
         _provenance_revisions=store,
         _tool_graph=graph,
-        _dependency_tracker=manager_dependency._ManagerDependencyTracker(
-            graph, operation_graph=lambda: native
-        ),
+        _operations=types.SimpleNamespace(graph=native),
     )
     controller = manager_lineage._LineageController(manager)
     inputs = tuple(
@@ -743,9 +740,9 @@ def _add_deferred_intermediate_managed_chain(
 def _assert_queued_refresh_chain(manager, source_uid, intermediate, target_uid):
     intermediate_uid = manager._node_uid_from_window(intermediate)
     assert intermediate_uid is not None
-    tracker = manager._dependency_tracker
-    assert tracker.source_refresh_queued(source_uid, intermediate_uid)
-    assert tracker.source_refresh_queued(intermediate_uid, target_uid)
+    graph = manager._operations.graph
+    assert graph.source_refresh_queued(source_uid, intermediate_uid)
+    assert graph.source_refresh_queued(intermediate_uid, target_uid)
 
 
 def test_elided_value_label_keeps_full_text_during_resize(qtbot) -> None:
@@ -1576,8 +1573,7 @@ def test_manager_toolwindow_named_inputs_refresh_atomically(
         child_node = manager._child_node(child_uid)
         assert child_node.parent_uid == manager._node_for_target(0).uid
         assert {
-            ref.name
-            for ref in manager._lineage_controller._dependency_refs_for_uid(child_uid)
+            ref.name for ref in manager._operations.graph.declared_inputs(child_uid)
         } == {
             "data",
             "weights",
@@ -1817,7 +1813,7 @@ def test_deferred_managed_reload_resumes_selected_descendant(
             manager.reload_selected()
 
         assert parent.pending_inputs is not None
-        assert manager._dependency_tracker.source_refresh_queued(
+        assert manager._operations.graph.source_refresh_queued(
             parent_uid, descendant_uid
         )
 
@@ -1827,22 +1823,20 @@ def test_deferred_managed_reload_resumes_selected_descendant(
         qtbot.wait_until(lambda: descendant.source_state == "fresh", timeout=5000)
         xr.testing.assert_equal(parent.tool_data, updated_data + weights)
         xr.testing.assert_equal(descendant.tool_data, updated_data + weights)
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
     monkeypatch,
 ) -> None:
-    pending = {("unrelated", "dependent")}
-    tracker = types.SimpleNamespace(
-        source_refresh_queued=lambda blocker, target: (blocker, target) in pending,
-    )
+    graph = ProvenanceGraph()
+    graph.queue_source_refresh("unrelated", "dependent")
     source = types.SimpleNamespace(
         source_state="stale",
         tool_window=types.SimpleNamespace(_source_refresh_deferred=False),
     )
     manager = types.SimpleNamespace(
-        _dependency_tracker=tracker,
+        _operations=types.SimpleNamespace(graph=graph),
         _tool_graph=types.SimpleNamespace(nodes={"source": source}),
     )
     controller = manager_lineage._LineageController(manager)
@@ -2093,7 +2087,7 @@ def test_deferred_live_managed_input_resumes_downstream_once(
         xr.testing.assert_identical(descendant.tool_data, expected)
         assert downstream.update_calls == 1
         assert descendant.update_calls == 1
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 @pytest.mark.parametrize("queued_update", ["deferred", "rejected"])
@@ -2175,7 +2169,7 @@ def test_deferred_managed_self_rerun_publication_order(
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, latest)
         qtbot.wait_until(
-            lambda: manager._dependency_tracker.source_refresh_queued(
+            lambda: manager._operations.graph.source_refresh_queued(
                 source_uid,
                 source_uid,
             ),
@@ -2205,11 +2199,11 @@ def test_deferred_managed_self_rerun_publication_order(
             assert dirty_uids.count(source_uid) == 1
             assert named.update_calls == 0
             assert tree_updates == []
-            assert manager._dependency_tracker.status_for_uid(named_uid) == "changed"
+            assert manager._operations.graph.dependency_status(named_uid) == "changed"
             xr.testing.assert_identical(source.tool_data, expected)
             xr.testing.assert_identical(named.tool_data, data + weights)
             xr.testing.assert_identical(fetch(tree_uid), data + weights)
-            assert not manager._dependency_tracker._pending_source_refresh_targets
+            assert not manager._operations.graph.has_pending_refreshes
             return
 
         assert source._source_refresh_deferred is True
@@ -2234,7 +2228,7 @@ def test_deferred_managed_self_rerun_publication_order(
         assert len(tree_updates) == 1
         assert source_node.snapshot_token != initial_snapshot
         assert dirty_uids.count(source_uid) == 1
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 @pytest.mark.parametrize("manual_reload", [False, True])
@@ -2271,7 +2265,7 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, latest)
         qtbot.wait_until(
-            lambda: manager._dependency_tracker.source_refresh_queued(
+            lambda: manager._operations.graph.source_refresh_queued(
                 source_uid,
                 source_uid,
             ),
@@ -2292,7 +2286,7 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
             assert source.update_calls == 1
             assert source.source_state == "stale"
             assert target.source_state == "stale"
-            assert not manager._dependency_tracker._pending_source_refresh_targets
+            assert not manager._operations.graph.has_pending_refreshes
             return
 
         expected = latest + weights
@@ -2303,7 +2297,7 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
         xr.testing.assert_identical(source.tool_data, expected)
         xr.testing.assert_identical(target.tool_data, expected)
         assert source.update_calls == 2
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 def test_deferred_reload_resumes_managed_target_after_intermediate_update(
@@ -2345,7 +2339,7 @@ def test_deferred_reload_resumes_managed_target_after_intermediate_update(
         xr.testing.assert_identical(target.tool_data, expected)
         assert intermediate.update_calls == 1
         assert target.update_calls == 1
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 def test_deferred_abort_runs_newest_input_before_descendant_continuations(
@@ -2385,7 +2379,7 @@ def test_deferred_abort_runs_newest_input_before_descendant_continuations(
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, latest)
         qtbot.wait_until(
-            lambda: manager._dependency_tracker.source_refresh_queued(
+            lambda: manager._operations.graph.source_refresh_queued(
                 upstream_uid, upstream_uid
             ),
             timeout=5000,
@@ -2409,7 +2403,7 @@ def test_deferred_abort_runs_newest_input_before_descendant_continuations(
         xr.testing.assert_identical(target.tool_data, expected)
         assert intermediate.update_calls == 1
         assert target.update_calls == 1
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 @pytest.mark.parametrize("accept_close", [False, True])
@@ -2448,10 +2442,10 @@ def test_managed_close_cancels_only_its_own_deferred_refresh_chain(
         qtbot.wait_until(lambda: closing.update_calls == independent.update_calls == 1)
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, data + 200)
-        tracker = manager._dependency_tracker
+        graph = manager._operations.graph
         qtbot.wait_until(
             lambda: all(
-                tracker.source_refresh_queued(uid, uid) for uid in targets.values()
+                graph.source_refresh_queued(uid, uid) for uid in targets.values()
             )
         )
         pending = {tool: tool._input_state() for tool in targets}
@@ -2460,16 +2454,16 @@ def test_managed_close_cancels_only_its_own_deferred_refresh_chain(
 
         assert closing.update_calls == independent.update_calls == 1
         assert independent._input_state() == pending[independent]
-        assert tracker.source_refresh_queued(targets[independent], targets[independent])
+        assert graph.source_refresh_queued(targets[independent], targets[independent])
         if accept_close:
             assert closing._input_state().pending is None
             assert closing.active_script_inputs == closing.script_inputs
             assert not closing._source_refresh_deferred
-            assert not tracker.source_refresh_queued(targets[closing], targets[closing])
+            assert not graph.source_refresh_queued(targets[closing], targets[closing])
         else:
             assert closing._input_state() == pending[closing]
             assert closing._source_refresh_deferred
-            assert tracker.source_refresh_queued(targets[closing], targets[closing])
+            assert graph.source_refresh_queued(targets[closing], targets[closing])
 
         # Close the rejected window during test cleanup without starting its rerun.
         closing.abort_source_refresh(resume_pending=False)
@@ -2512,7 +2506,7 @@ def test_deferred_abort_discards_descendant_continuations_without_rerun(
         assert target.source_state == "stale"
         assert intermediate.update_calls == 0
         assert target.update_calls == 0
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 def test_deferred_reload_clears_managed_target_after_intermediate_failure(
@@ -2554,7 +2548,7 @@ def test_deferred_reload_clears_managed_target_after_intermediate_failure(
         )
         assert target.source_state == "unavailable"
         assert target.update_calls == 0
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 def test_deferred_managed_input_failure_clears_descendant_continuation(
@@ -2623,7 +2617,7 @@ def test_deferred_managed_input_failure_clears_descendant_continuation(
 
         qtbot.wait_until(lambda: target.source_state == "unavailable", timeout=5000)
         assert descendant.source_state == "unavailable"
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 def test_failed_live_input_reload_does_not_detach_to_recorded_fallback(
@@ -3259,8 +3253,8 @@ def test_managed_input_recorded_fallback_tracks_nested_live_dependency(
         )
 
         assert {
-            ref.node_uid
-            for ref in manager._lineage_controller._dependency_refs_for_uid(child_uid)
+            ref.source.entry_id
+            for ref in manager._operations.graph.declared_inputs(child_uid)
         } == {"missing-node"}
         assert manager._child_node(child_uid).reload_source_data()
         xr.testing.assert_identical(tool.tool_data, data + 1)
@@ -3271,8 +3265,8 @@ def test_managed_input_recorded_fallback_tracks_nested_live_dependency(
         assert refreshed_fallback is not None
         assert refreshed_fallback.script_inputs[0].node_uid == root_node.uid
         assert {
-            ref.node_uid
-            for ref in manager._lineage_controller._dependency_refs_for_uid(child_uid)
+            ref.source.entry_id
+            for ref in manager._operations.graph.declared_inputs(child_uid)
         } == {root_node.uid}
 
         updated = (data + 10).rename("data")
@@ -3388,10 +3382,8 @@ def test_detached_managed_input_reloads_from_owner_snapshot(
         )
         assert data_node.replay_source_data is None
         assert {
-            ref.node_uid
-            for ref in manager._lineage_controller._dependency_refs_for_uid(
-                data_node.uid
-            )
+            ref.source.entry_id
+            for ref in manager._operations.graph.declared_inputs(data_node.uid)
         } == {shift_node.uid}
 
         updated_shift = shift + 100.0
@@ -3472,27 +3464,23 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
         )
 
         assert {
-            ref.node_uid
-            for ref in manager._lineage_controller._dependency_refs_for_uid(
-                derived_node.uid
-            )
+            ref.source.entry_id
+            for ref in manager._operations.graph.declared_inputs(derived_node.uid)
         } == {shift_node.uid}
 
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, source + 100.0)
         assert manager.dependency_status_for_uid(derived_node.uid) == "current"
-        assert not manager._dependency_tracker.transitively_depends_on(
+        assert not manager._operations.graph.depends_on(
             derived_node.uid, source_node.uid
         )
 
-        assert derived_node.uid not in manager._dependency_tracker.dependent_uids(
+        assert derived_node.uid not in manager._operations.graph.followers(
             source_node.uid
         )
         assert {
-            ref.node_uid
-            for ref in manager._lineage_controller._dependency_refs_for_uid(
-                derived_node.uid
-            )
+            ref.source.entry_id
+            for ref in manager._operations.graph.declared_inputs(derived_node.uid)
         } == {shift_node.uid}
         assert manager.dependency_status_for_uid(derived_node.uid) == "current"
 
@@ -3582,9 +3570,7 @@ def test_detached_replacement_rejects_indirect_input_cycle(
 
         node = manager._node_for_target(0)
         dependent_node = manager._node_for_target(dependent_index)
-        assert manager._dependency_tracker.transitively_depends_on(
-            dependent_node.uid, node.uid
-        )
+        assert manager._operations.graph.depends_on(dependent_node.uid, node.uid)
         replacement_spec = legacy_script_provenance(
             manager,
             (0, dependent_index),
@@ -3647,9 +3633,7 @@ def test_failed_detached_replacement_preserves_source_binding(
         )
         provenance_before = node.provenance_spec
         snapshot_before = node.snapshot_token
-        dependency_refs_before = manager._lineage_controller._dependency_refs_for_uid(
-            node.uid
-        )
+        dependency_refs_before = manager._operations.graph.declared_inputs(node.uid)
 
         def fail_replacement(_data: xr.DataArray, *, auto_compute: bool) -> None:
             assert auto_compute
@@ -3677,7 +3661,7 @@ def test_failed_detached_replacement_preserves_source_binding(
         assert node.replay_source_data is None
         assert node.snapshot_token == snapshot_before
         assert (
-            manager._lineage_controller._dependency_refs_for_uid(node.uid)
+            manager._operations.graph.declared_inputs(node.uid)
             == dependency_refs_before
         )
 
@@ -3742,6 +3726,124 @@ def test_managed_input_auto_refresh_uses_fresh_live_script_source(
             manager._tool_graph.root_wrappers[0].snapshot_token
         )
         assert manager.dependency_status_for_uid(child_uid) == "current"
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_hidden_program_uses_an_earlier_calculation_without_its_window(
+    manager_context, tmp_path, fixed, reopen
+):
+    from erlab._provenance._model import ReplayStep, recipe
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        # A fork keeps the calculation by revision, without the original window.
+        doubled = manager._node_for_target(1)
+        item = ScriptInput(
+            name="data",
+            revision_id=doubled.current_revision_id,
+            follow_source=not fixed,
+        )
+        program = recipe(
+            ReplayStep(operation=AssignAttrsOperation(attrs={"output": True})),
+            start_label="Use an earlier result",
+            active_name="derived",
+            primary_input="data",
+            script_inputs=(item,),
+        )
+        result = (scan * 2).assign_attrs(output=True)
+        index = manager.add_imagetool(
+            itool(result, manager=False, execute=False),
+            show=False,
+            provenance_spec=program,
+        )
+        manager.remove_imagetool(1)
+        if reopen:
+            _reopen_history(manager, index, tmp_path / "earlier.itws")
+        source, output = (manager._node_for_target(i).uid for i in (0, index))
+        graph = manager._operations.graph
+        assert graph.live_sources(output) == (() if fixed else (source,))
+        assert graph.followers(source) == (() if fixed else (output,))
+        tools[0].replace(scan + 10)
+        assert graph.dependency_status(output) == (None if fixed else "changed")
+        assert manager._operations.update(output)
+        expected = result if fixed else ((scan + 10) * 2).assign_attrs(output=True)
+        xr.testing.assert_identical(
+            manager._node_for_target(index).current_public_data(), expected
+        )
+
+
+def test_hidden_programs_follow_the_full_chain_before_first_use(
+    manager_context, tmp_path
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        for index in range(2):
+            result = show_legacy_script_result(
+                manager,
+                scan * 2 ** (index + 1),
+                (index,),
+                operation_label="Double",
+                operation_code=f"derived = data_{index} * 2",
+            )
+            manager.get_imagetool(result).hide()
+        output = _reopen_history(manager, 2, tmp_path / "chain.itws")
+        graph = manager._operations.graph
+        source, middle = (manager._node_for_target(i) for i in (0, 1))
+        assert graph.depends_on(output.uid, source.uid)
+        assert graph.dependency_status(output.uid) == "current"
+        ToolsNamespace(manager)[0].replace(scan + 10)
+        assert graph.is_stale(middle.uid)
+        assert graph.is_stale(output.uid)
+        assert graph.dependency_status(output.uid) == "changed"
+        manager.reload_selected()
+        xr.testing.assert_identical(output.current_public_data(), (scan + 10) * 4)
+        assert graph.dependency_status(output.uid) == "current"
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_closed_input_of_hidden_program_before_first_update(
+    manager_context, tmp_path, fixed, shared
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        for data in (scan, scan * 2):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0).uid
+        index = show_legacy_script_result(
+            manager,
+            scan * 3,
+            (0, 1),
+            operation_label="Sum",
+            operation_code="derived = data_0 + data_1",
+            detached_input_uid=source if fixed else None,
+        )
+        tools = ToolsNamespace(manager)
+        if shared:
+            tools.itool(tools[0] * 4, manager=True, execute=False)
+        _reopen_history(manager, index, tmp_path / "initial.itws")
+        tools[0].replace(scan + 100)
+        manager.remove_imagetool(0)
+        if shared:
+            manager.remove_imagetool(3)
+        tools[1].replace(scan * 2 + 20)
+        result = _reopen_history(manager, index, tmp_path / "closed.itws")
+        xr.testing.assert_identical(result.current_public_data(), scan * 3)
+        manager.reload_selected()
+        expected = (scan if fixed else scan + 100) + (scan * 2 + 20)
+        xr.testing.assert_identical(result.current_public_data(), expected)
+        manager.remove_imagetool(index)
+        assert not manager._operations.graph.has_source(source)
 
 
 @pytest.mark.parametrize("fixed", [True, False])
@@ -3905,11 +4007,11 @@ def test_managed_reload_resumes_after_deferred_script_result_input(
 
         assert not manager._child_node(consumer_uid).reload_source_data()
         assert source.pending_inputs is not None
-        assert manager._dependency_tracker.source_refresh_queued(
+        assert manager._operations.graph.source_refresh_queued(
             source_uid,
             derived_node.uid,
         )
-        assert manager._dependency_tracker.source_refresh_queued(
+        assert manager._operations.graph.source_refresh_queued(
             derived_node.uid,
             consumer_uid,
         )
@@ -3929,7 +4031,7 @@ def test_managed_reload_resumes_after_deferred_script_result_input(
         assert consumer.update_calls == 1
         assert derived_node.provenance_spec is not None
         assert derived_node.provenance_spec.replay_inputs[0].node_uid == source_uid
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 def test_managed_multi_input_reload_refreshes_all_file_sources_once(
@@ -4678,6 +4780,10 @@ def test_duplicate_subtree_rebases_managed_input_dependencies(
             duplicated_inputs["weights"].node_snapshot_token
             == weights_node.snapshot_token
         )
+        graph = manager._operations.graph
+        assert graph.followers(duplicated_parent.uid) == (duplicated_uid,)
+        assert graph.followers(original_parent.uid) == (original_uid,)
+        assert set(graph.followers(weights_node.uid)) == {original_uid, duplicated_uid}
         assert manager.dependency_status_for_uid(duplicated_uid) == "current"
         assert duplicated_tool.source_state == "fresh"
 
@@ -5421,7 +5527,7 @@ def test_manager_manual_nested_refresh_resumes_after_deferred_parent(
         qtbot.wait_until(lambda: leaf_node.source_state == "fresh", timeout=5000)
         xr.testing.assert_identical(parent_tool.tool_data, updated_root)
         xr.testing.assert_identical(fetch(leaf_uid), updated_root.isel(y=slice(0, 2)))
-        assert not manager._dependency_tracker._pending_source_refresh_targets
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 def test_manager_meshtool_output_itools_use_distinct_output_ids(
@@ -7678,13 +7784,10 @@ def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatc
     )
     graph = types.SimpleNamespace(nodes={"result": node})
     native = ProvenanceGraph()
-    tracker = manager_dependency._ManagerDependencyTracker(
-        graph, revisions.input_producer, operation_graph=lambda: native
-    )
     lineage = manager_lineage._LineageController(
         types.SimpleNamespace(
             _tool_graph=graph,
-            _dependency_tracker=tracker,
+            _operations=types.SimpleNamespace(graph=native),
             _provenance_revisions=revisions,
         )
     )
@@ -7696,6 +7799,12 @@ def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatc
         return original(item)
 
     monkeypatch.setattr(revisions, "input_producer", record_read)
+    native.declare_inputs(
+        "result",
+        script_inputs_dependency_refs(
+            node.dependency_inputs, input_provenance_resolver=revisions.input_producer
+        ),
+    )
     assert not lineage._missing_dependencies_have_recorded_file("result")
     # One scan finds the missing binding and one checks its recorded file.
     assert len(reads) <= 2 * (shared_count + 1)
@@ -9756,8 +9865,7 @@ def test_input_details_and_dependents_follow_a_pending_rebind(
         source, previous, alternate, output = (
             manager._node_for_target(i) for i in range(4)
         )
-        tracker = manager._dependency_tracker
-        assert output.uid in tracker.dependent_uids(previous.uid)
+        assert output.uid in graph.followers(previous.uid)
         manager._operations.observe(alternate)
         application = graph.revision(graph.current_revision(output.uid)).producer
         graph.set_recipe(
@@ -9773,12 +9881,12 @@ def test_input_details_and_dependents_follow_a_pending_rebind(
             )
             graph = manager._operations.graph
             uid = output.uid
-            assert tracker.status_for_uid(uid) == "changed"
-            assert uid not in tracker.dependent_uids(previous.uid)
-            assert uid in tracker.dependent_uids(alternate.uid)
-            assert tracker.transitively_depends_on(uid, alternate.uid)
-            assert not tracker.transitively_depends_on(uid, previous.uid)
-            assert tracker.source_uids(uid) == (source.uid, alternate.uid)
+            assert graph.dependency_status(uid) == "changed"
+            assert uid not in graph.followers(previous.uid)
+            assert uid in graph.followers(alternate.uid)
+            assert graph.depends_on(uid, alternate.uid)
+            assert not graph.depends_on(uid, previous.uid)
+            assert graph.live_sources(uid) == (source.uid, alternate.uid)
             history = manager._operations.history_spec(output)
             primary, other = history.replay_inputs
             assert (primary.node_uid, other.node_uid) == (source.uid, previous.uid)
@@ -9845,10 +9953,8 @@ def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_deta
             output_name="cut",
         )
         graph = manager._operations.graph
-        tracker = manager._dependency_tracker
         assert isinstance(graph.entry(result).recipe.inputs[0][1], EarlierStep)
-        inputs = (ScriptInput(name="data", node_uid=result),)
-        assert tracker.would_create_script_input_cycle(parent.uid, inputs)
+        assert graph.depends_on(result, parent.uid)
 
         # The pending recipe takes over before the displayed child is replaced.
         manager._operations.observe(alternate)
@@ -9868,17 +9974,14 @@ def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_deta
             patch.setattr(graph, "input_bindings", unexpected_details)
             patch.setattr(parent, "current_source_data", unexpected_details)
             manager._lineage_controller._propagate_source_change_from_uid(parent.uid)
-            tracker.note_uid(result)
-            assert tracker.dependent_uids(child) == [result]
-            assert tracker.source_uids(result) == (child,)
-            assert tracker.refs_for_uid(result) == ()
-            manager._tool_graph.notify_node_change(
-                result, _ManagedNodeChange.DEPENDENCY_INDEX
-            )
+            assert graph.followers(child) == (legacy, result)
+            assert graph.live_sources(result) == (child,)
+            assert graph.declared_inputs(result) == ()
+            manager._tool_graph.notify_node_change(result, _ManagedNodeChange.INPUTS)
             manager._flush_managed_node_change(result)
-            assert tracker.dependent_uids(alternate.uid) == [child]
-            assert tracker.would_create_script_input_cycle(alternate.uid, inputs)
-            assert not tracker.would_create_script_input_cycle(parent.uid, inputs)
+            assert graph.followers(alternate.uid) == (child,)
+            assert graph.depends_on(result, alternate.uid)
+            assert not graph.depends_on(result, parent.uid)
 
         manager._operations.observe(parent)
         graph.set_recipe(child, Recipe.bind(rows, Follow(parent.uid)))
@@ -9944,7 +10047,7 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
         assert problem in manager.dependency_status_tooltip_for_uid(uid)
         assert saved_grid[:8] in manager.next_inputs_text.text()
         assert manager.dependency_status_for_uid(uid) == "missing"
-        assert manager._dependency_tracker.status_for_uid(uid) == "missing"
+        assert manager._operations.graph.dependency_status(uid) == "missing"
         problems = []
         monkeypatch.setattr(
             erlab.interactive.utils,
@@ -10292,16 +10395,16 @@ def test_dependency_index_reads_editor_inputs_without_generating_code(
             "current_provenance_spec",
             lambda **_: pytest.fail("The input index asked the editor for code"),
         )
-        tracker = manager._dependency_tracker
-        tracker.invalidate_uid(uid)
+        graph = manager._operations.graph
+        manager._operations.register_inputs(manager._node_for_target(uid))
         expected = (manager._node_for_target(0).uid,) if bound else ()
-        assert tracker.source_uids(uid) == expected
+        assert graph.live_sources(uid) == expected
 
 
 @pytest.mark.parametrize(
     "binding", ["live", "revision", "fallback", "following_revision"]
 )
-def test_dependency_tracker_uses_one_input_resolution_path(binding: str) -> None:
+def test_graph_uses_live_sources_of_each_named_input(binding: str) -> None:
     recorded_revision = "old"
     nested = ScriptInput(
         name="nested", node_uid="fallback", node_snapshot_token=recorded_revision
@@ -10322,31 +10425,22 @@ def test_dependency_tracker_uses_one_input_resolution_path(binding: str) -> None
     spec = script(
         start_label="Use input", active_name="result", script_inputs=(source,)
     )
-    node = types.SimpleNamespace(
-        dependency_inputs=spec.replay_inputs, provenance_revision=0
-    )
-    graph = types.SimpleNamespace(nodes={"owner": node})
-    native = ProvenanceGraph()
-    tracker = manager_dependency._ManagerDependencyTracker(
-        graph, operation_graph=lambda: native
-    )
+    versions = {}
+    graph = ProvenanceGraph(snapshot_token=lambda uid, role: versions.get(uid))
+    graph.declare_inputs("owner", script_input_dependency_refs(spec))
     expected = {
         "live": ["direct"],
         "revision": [],
         "fallback": ["fallback"],
         "following_revision": ["fallback"],
     }[binding]
-    assert [ref.node_uid for ref in tracker.refs_for_uid("owner")] == expected
-    assert [ref.node_uid for ref in script_input_dependency_refs(spec)] == expected
-    assert tracker.status_for_uid("owner") == ("missing" if expected else None)
+    assert graph.live_sources("owner") == tuple(expected)
+    assert graph.dependency_status("owner") == ("missing" if expected else None)
     if expected:
-        parent = types.SimpleNamespace(snapshot_token_for_role=lambda role: "old")
-        graph.nodes[expected[0]] = parent
-        tracker.note_uid(expected[0])
-        assert tracker.status_for_uid("owner") == "current"
-        parent.snapshot_token_for_role = lambda role: "new"
-        tracker.note_uid(expected[0])
-        assert tracker.status_for_uid("owner") == "changed"
+        versions[expected[0]] = "old"
+        assert graph.dependency_status("owner") == "current"
+        versions[expected[0]] = "new"
+        assert graph.dependency_status("owner") == "changed"
 
 
 def test_script_input_dependency_refs_capture_boundaries() -> None:
@@ -10359,14 +10453,16 @@ def test_script_input_dependency_refs_capture_boundaries() -> None:
     )
     root = ScriptInput(name="data", provenance_spec=fallback)
     refs = script_inputs_dependency_refs((root,))
-    assert [(ref.node_uid, ref.data_role) for ref in refs] == [("source", "source")]
+    assert [(ref.source.entry_id, ref.source.role) for ref in refs] == [
+        ("source", "source")
+    ]
     assert not script_inputs_dependency_refs(
         (root.model_copy(update={"revision_id": "retained", "follow_source": False}),)
     )
     direct = root.model_copy(update={"node_uid": "direct", "revision_id": "retained"})
-    assert [ref.node_uid for ref in script_inputs_dependency_refs((direct,))] == [
-        "direct"
-    ]
+    assert [
+        ref.source.entry_id for ref in script_inputs_dependency_refs((direct,))
+    ] == ["direct"]
     assert not script_inputs_dependency_refs(
         (direct.model_copy(update={"follow_source": False}),)
     )
@@ -10374,24 +10470,19 @@ def test_script_input_dependency_refs_capture_boundaries() -> None:
 
 def test_dependency_cycle_detection_ignores_immutable_fallback() -> None:
     native = ProvenanceGraph()
-    tracker = manager_dependency._ManagerDependencyTracker(
-        types.SimpleNamespace(nodes={}), operation_graph=lambda: native
-    )
     fallback = script(
         start_label="Use owner",
         active_name="result",
         script_inputs=(ScriptInput(name="owner", node_uid="owner"),),
     )
     source = ScriptInput(name="data", provenance_spec=fallback.model_dump(mode="json"))
-    assert tracker.would_create_script_input_cycle("owner", (source,))
-    assert not tracker.would_create_script_input_cycle(
-        "owner",
-        (
-            source.model_copy(
-                update={"revision_id": "retained", "follow_source": False}
-            ),
-        ),
+    native.declare_inputs("child", script_inputs_dependency_refs((source,)))
+    assert native.depends_on("child", "owner")
+    fixed = source.model_copy(
+        update={"revision_id": "retained", "follow_source": False}
     )
+    native.declare_inputs("child", script_inputs_dependency_refs((fixed,)))
+    assert not native.depends_on("child", "owner")
 
 
 @pytest.mark.parametrize(

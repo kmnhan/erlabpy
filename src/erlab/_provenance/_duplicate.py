@@ -9,7 +9,7 @@ from dataclasses import replace
 from graphlib import TopologicalSorter
 
 from erlab._provenance._graph import (
-    _CheckpointReader,
+    CheckpointReader,
     _Publication,
     _StoredRevision,
     _VisibleRevision,
@@ -133,7 +133,7 @@ class EntryBranch:
 
         def copy_payload(value: _Payload) -> _Payload:
             # Only an explicitly copied checkpoint has a new storage key.
-            if isinstance(value, _CheckpointReader) and value.key in revision_ids:
+            if isinstance(value, CheckpointReader) and value.key in revision_ids:
                 return replace(value, key=revision_ids[value.key])
             return value
 

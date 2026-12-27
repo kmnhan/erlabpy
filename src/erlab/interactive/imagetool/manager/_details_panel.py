@@ -637,7 +637,7 @@ class _DetailsPanelController:
     ) -> tuple[tuple[str, str | None], ...]:
         graph = self._manager._tool_graph
         keys: list[tuple[str, str | None]] = []
-        for uid in self._manager._dependency_tracker.source_uids(node.uid):
+        for uid in self._manager._operations.graph.live_sources(node.uid):
             source = graph.nodes.get(uid)
             keys.append(
                 (

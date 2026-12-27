@@ -494,12 +494,12 @@ def current_workspace_code_trust_manifest(
         tool_manifest = None
         if tool is not None:
             tool_manifest = tool._current_code_trust_manifest(
-                inputs=() if graph.owns_inputs(uid) else None
+                inputs=() if graph.has_calculation(uid) else None
             )
         attrs = node.pending_workspace_payload_attrs or {}
         if tool is None and not node.is_imagetool:
             tool_manifest = _tool_code_trust_from_attrs(
-                attrs, graph_inputs=graph.owns_inputs(uid)
+                attrs, graph_inputs=graph.has_calculation(uid)
             )
         source_spec = node.source_spec
         source_attr, source_segment = (

@@ -1604,7 +1604,7 @@ Previously the script could read the old scan before the graph read the
 new one. Refresh could also miss a stale calculation upstream of the
 script because the displayed values had not changed yet.
 
-- The [dependency index](../../src/erlab/interactive/imagetool/manager/_dependency.py)
+- The former dependency index (superseded in section 75)
   asks the graph which windows a result follows and which results follow it.
   After an input edit, history still identifies the values on screen.
   The input summary, badges and cycle checks use the next bindings.
@@ -1779,7 +1779,7 @@ leave the old result on screen. A change to scan A must not make a later
 selection unavailable. A calculation that depends on this result must
 check for cycles through scan B, even before Refresh.
 
-- The [dependency tracker](../../src/erlab/interactive/imagetool/manager/_dependency.py)
+- The former dependency tracker (superseded in section 75)
   uses the current recipe for cycle checks, input labels, status and reverse
   lookups. It follows earlier steps and stops at fixed inputs. It removes
   old index entries when the graph takes over. It no longer builds script
@@ -6313,6 +6313,71 @@ The [graph benchmark](../../scripts/benchmarks/provenance/graph.py)
 visited five inputs and ran four calculations for both 1,000 and
 10,000 entries. Across four runs per build the median Refresh time
 went from 0.507 to 0.504 ms and from 0.502 to 0.499 ms, respectively.
+
+### 75. Dependency ownership from the first load
+
+At `67dec70ff`, open the v3.30.1 console workspace. Window 1 shows
+twice the scan in window 0. Apply a three point boxcar filter along
+`alpha` in window 0, remove it and reload window 1. The maximum is
+376. If you first apply and reset a filter in window 1, the maximum
+is 362. Only the second sequence uses the last displayed scan.
+
+The graph must know the live inputs of every calculation as soon as
+it enters the document. Loading an array, opening a window, evaluating
+Python and approving code can all wait. None of these actions may
+change which inputs a calculation follows.
+
+1. **Start with regression tests.** Repeat both sequences, with and
+   without Save and reopen. Check the full arrays and both directions
+   of the dependency before the first command. Include multiple inputs,
+   fixed revisions, hidden windows and a source shared with another
+   result. Establish a performance baseline on the starting commit.
+2. **Register bindings with the graph.** Read the declared inputs at
+   creation, Open, Import and Duplicate. Keep the source or displayed
+   role, the revision used and the next live or fixed input separate.
+   Include tools, figures and older child selections. Reuse the graph's
+   source and follower indexes. Replace bindings together with their
+   owner and restore them on failure. A source that closes retains its
+   last required values until the last reader goes away.
+3. **Remove `_ManagerDependencyTracker`.** Use one graph for input
+   lookup, cycle checks, staleness, closure and update ordering. Keep
+   window placement, Qt scheduling and presentation in the Manager.
+   Remove the fallback indexes and their invalidation paths. A saved
+   Python program can require approval to run. Its links must be known
+   even when approval is absent.
+4. **Test the boundaries.** Verify mixed native and recorded results,
+   edits, undo, removal in either order, rejected commands, Auto,
+   recovery and repeated saves. Check that registering inputs needs
+   neither a data read nor a code review. Run the affected suites under
+   PyQt6 and PySide6 and inspect the remaining dependency decisions.
+5. **Measure the cost.** Compare Open, updates and visibility saves
+   with 64, 384 and 1,536 inputs. Keep section 60's incremental save
+   path. Verify that an update visits the affected branch and leaves
+   unrelated arrays, code approvals and windows alone. Record the
+   results and any limits here and in the PR.
+
+#### Registration and first use
+
+The [graph](../../src/erlab/_provenance/_graph.py) registers each
+reader when its input IDs become known. A declaration gives the source
+window and data role or named output, together with the version used.
+It needs no array. A reference to an earlier calculation follows that
+calculation's inputs even if its window has closed. A fixed input keeps
+the recorded value without subscribing to later changes.
+
+One walk of the named inputs defines these bindings for both registration
+and execution. When the graph accepts a calculation, its recipe takes
+over the same edges. A failed first read restores the declaration. The
+Manager supplies the current version of an uncaptured array and handles
+Qt signals. It has no dependency index to rebuild.
+
+In the released workspace, both sequences now give 362, with the same
+values at every point, including after Save and reopen. A second test
+keeps a doubled scan by revision, removes its window, changes the scan
+and refreshes a saved program. The live input follows the new scan and
+the fixed input keeps the original array. Revert uses the recorded scan
+even when the source file has changed or disappeared. Only an explicit
+Reload reads the current file.
 
 ## Review priorities
 

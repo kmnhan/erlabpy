@@ -121,21 +121,15 @@ def derivation_panel(qtbot, monkeypatch):
             ),
             _set_metadata_fields=lambda _fields: None,
             _update_metadata_pane=lambda: None,
-            _dependency_tracker=types.SimpleNamespace(
-                source_uids=lambda _uid: (
-                    ()
-                    if spec is None
-                    else tuple(
-                        ref.node_uid for ref in script_input_dependency_refs(spec)
-                    )
-                ),
-            ),
             _lineage_controller=types.SimpleNamespace(
                 _has_recorded_script_input=lambda _input: False,
             ),
         )
         manager._operations = _ManagedOperations(typing.cast("typing.Any", manager))
         manager._provenance_revisions = manager._operations.revisions
+        manager._operations.graph.declare_inputs(
+            "node", script_input_dependency_refs(spec)
+        )
         controller = manager_details_panel._DetailsPanelController(
             typing.cast("typing.Any", manager)
         )
