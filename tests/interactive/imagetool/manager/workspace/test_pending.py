@@ -2289,7 +2289,7 @@ def test_hidden_filtered_workspace_input_keeps_both_revisions(
         xr.testing.assert_identical(
             replay[manager._operations.output_name(node.uid)], expected_display
         )
-        manager._lineage_controller._propagate_source_change_from_uid(node.uid)
+        manager._refresh_dependency_dependents(node.uid)
         assert node.imagetool is None
         graph = manager._operations.graph
         source_id = graph.source_revision(node.uid)

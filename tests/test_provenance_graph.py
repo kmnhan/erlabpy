@@ -8259,6 +8259,72 @@ def test_pending_readers_follow_only_their_declared_data_role(graph, observed):
     assert not graph.is_stale("source")
 
 
+@pytest.mark.parametrize("requested", [False, True])
+def test_observation_cannot_accept_a_new_input(graph, requested):
+    raw = graph.add_source("scan", xr.DataArray(3))
+    graph.declare_inputs("cut", (DeclaredInput(Follow("scan"), revision_id=raw),))
+    graph.adopt_checkpoint("cut", "first", xr.DataArray(3))
+    graph.set_display_operation("scan", Scale(2))
+    if requested:
+        graph.set_checkpoint_stale("cut", stale=True)
+    graph.adopt_checkpoint("cut", "renamed", xr.DataArray(3, name="cut"))
+    assert graph.source_state("cut") == "stale"
+    assert graph.dependency_status("cut") == "changed"
+    graph.set_display_operation("scan", None)
+    assert graph.source_state("cut") == ("stale" if requested else "fresh")
+    assert graph.dependency_status("cut") == "current"
+
+
+def test_layout_keeps_the_pending_recipe_and_accepted_filter(graph):
+    from erlab._provenance._operations import RenameOperation, TransposeOperation
+
+    raw = xr.DataArray(np.arange(6).reshape(2, 3), dims=("x", "y"), name="scan")
+    graph.add_source("scan", raw)
+    graph.derive("result", Recipe.bind(Scale(2), Follow("scan")))
+    graph.set_display_operation("result", Scale(3))
+    graph.set_recipe("result", Recipe.bind(Scale(5), Follow("scan")))
+    graph.apply_layout({"result": RenameOperation(name="cut")})
+    graph.apply_layout({"result": TransposeOperation()})
+    expected = raw.T.rename("cut")
+    assert graph.is_stale("result")
+    xr.testing.assert_identical(
+        graph.data(graph.source_revision("result")), expected * 2
+    )
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("result")), expected * 6
+    )
+
+    graph.set_display_operation("scan", Scale(7))
+    graph.set_display_operation("scan", None)
+    assert graph.is_stale("result")
+    refreshed = graph.refresh("result")
+    xr.testing.assert_identical(graph.data(refreshed), expected * 15)
+    assert not graph.is_stale("result")
+
+
+def test_status_reads_do_not_query_live_windows():
+    version = "first"
+    reads = []
+
+    def snapshot(uid, role):
+        reads.append(uid)
+        return version
+
+    graph = ProvenanceGraph(snapshot_token=snapshot)
+    graph.declare_inputs(
+        "result", (DeclaredInput(Follow("scan"), snapshot_token=version),)
+    )
+    for token, status in (("second", "changed"), ("first", "current")):
+        version = token
+        graph.source_changed("scan")
+        reads.clear()
+        assert graph.source_state("result") == (
+            "stale" if status == "changed" else "fresh"
+        )
+        assert graph.dependency_status("result") == status
+        assert not reads
+
+
 def test_new_snapshot_checks_only_the_changed_input():
     tokens = {"scan": "initial", "other": "fixed"}
     checked = []

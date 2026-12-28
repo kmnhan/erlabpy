@@ -1071,6 +1071,258 @@ def test_first_save_replaces_released_tool_inputs(manager_context, tmp_path, sav
         xr.testing.assert_identical(graph.read_operand(restored), expected)
 
 
+def _refresh_result(manager, index):
+    manager.tree_view.clearSelection()
+    select_tools(manager, [index])
+    manager._update_info()
+    assert manager.refresh_revision_button.isEnabled()
+    manager.refresh_revision_button.click()
+    manager._flush_idle_work(force=True)
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_refresh_through_a_filtered_selection_records_the_input(
+    manager_context, tmp_path, reopen
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = _released_workspace(tmp_path, "v3.30.1-filtered-selection")
+    with manager_context() as manager:
+        graph = _open(manager, path)
+        tools = ToolsNamespace(manager)
+        (uid,) = manager._node_for_target(0)._childtool_indices
+        original = manager.get_imagetool(uid).slicer_area.displayed_data.copy(deep=True)
+        tools.itool(tools[0].children[0] * 2, manager=True)
+        parent = manager.get_imagetool(0).slicer_area
+        op = BoxcarFilterOperation(size={"alpha": 3})
+        parent.apply_filter_operation(op, emit_edited=True)
+        manager._flush_idle_work(force=True)
+        _refresh_result(manager, 1)
+        xr.testing.assert_allclose(tools[1].data, 2 * op.apply(original))
+        if reopen:
+            manager._workspace_controller.saving._save_workspace_document(path)
+            graph = _open(manager, path)
+            parent = manager.get_imagetool(0).slicer_area
+        parent.apply_filter_operation(None, emit_edited=True)
+        manager._flush_idle_work(force=True)
+        _refresh_result(manager, 1)
+        xr.testing.assert_allclose(tools[1].data, 2 * original)
+        for target in (uid, manager._node_for_target(1).uid):
+            assert graph.source_state(target) == "fresh"
+            assert graph.dependency_status(target) == "current"
+
+
+@pytest.mark.parametrize("read_first", [False, True])
+@pytest.mark.parametrize("auto", [False, True])
+def test_selection_recovers_when_a_dimension_returns(
+    manager_context, tmp_path, accept_dialog, read_first, auto
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = _released_workspace(tmp_path, "v3.30.1-filtered-selection")
+    with manager_context() as manager:
+        _open(manager, path)
+        (uid,) = manager._node_for_target(0)._childtool_indices
+        child = manager._child_node(uid)
+        original = manager.get_imagetool(uid).slicer_area.displayed_data.copy(deep=True)
+        parent = manager.get_imagetool(0).slicer_area
+        scan = parent.displayed_data.copy(deep=True)
+        if read_first:
+            _ = ToolsNamespace(manager)[0] * 2
+        child._set_source_auto_update(auto)
+        parent.replace_source_data(scan.rename(beta="hv"))
+        manager._flush_idle_work(force=True)
+        assert child.source_state == ("unavailable" if auto else "stale")
+        xr.testing.assert_identical(child.slicer_area.displayed_data, original)
+        parent.replace_source_data(scan + 1)
+        manager._flush_idle_work(force=True)
+
+        def update(dialog):
+            assert dialog.update_button.isVisible()
+            assert dialog.update_button.isEnabled()
+            dialog.update_button.click()
+
+        if not auto:
+            assert child.source_state == "stale"
+            accept_dialog(child.show_source_update_dialog, accept_call=update)
+        xr.testing.assert_allclose(child.slicer_area.displayed_data, original + 1)
+        assert child.source_state == "fresh"
+
+
+@pytest.mark.parametrize("auto", [False, True])
+@pytest.mark.parametrize("save_first", [False, True])
+def test_opening_a_released_editor_preserves_its_output(
+    manager_context, tmp_path, monkeypatch, auto, save_first
+):
+    path = _released_workspace(tmp_path, "v3.30.1-derivative")
+    with manager_context() as manager:
+        graph = _open(manager, path)
+        if save_first:
+            manager._workspace_controller.saving._save_workspace_document(path)
+            graph = _open(manager, path)
+        (editor,) = manager._node_for_target(0)._childtool_indices
+        parent = manager._child_node(editor)
+        (uid,) = parent._childtool_indices
+        output = manager._child_node(uid)
+        output._set_source_auto_update(auto)
+        assert parent.tool_window is None
+        before = parent.snapshot_token
+        assert graph.source_state(uid) == "fresh"
+        monkeypatch.setattr(
+            manager._operations,
+            "submit_tool_output",
+            lambda *args, **kwargs: pytest.fail(
+                "Opening the editor recomputed its output"
+            ),
+        )
+        manager.get_childtool(editor)
+        manager._workspace_controller._drain_workspace_deferred_events()
+        assert parent.snapshot_token == before
+        assert graph.source_state(uid) == "fresh"
+        assert graph.dependency_status(uid) == "current"
+
+
+@pytest.mark.parametrize("action", ["refresh", "auto", "reopen"])
+def test_rename_preserves_pending_output_update(
+    manager_context, tmp_path, qtbot, action
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = _released_workspace(tmp_path, "v3.30.1-derivative")
+    with manager_context() as manager:
+        graph = _open(manager, path)
+        (editor,) = manager._node_for_target(0)._childtool_indices
+        manager.get_childtool(editor)
+        (uid,) = manager._child_node(editor)._childtool_indices
+        tools = ToolsNamespace(manager)
+        original = manager.get_imagetool(uid).slicer_area.displayed_data.copy(deep=True)
+        tools.itool(tools[0].children[0].children[0] * 2, manager=True)
+        result = manager._node_for_target(1)
+        if action == "auto":
+            result._set_source_auto_update(True)
+        scan = manager.get_imagetool(0).slicer_area
+        scan.replace_source_data(scan.displayed_data * 2)
+        manager._flush_idle_work(force=True)
+        assert manager._lineage_controller._refresh_source_chain_to_uid(editor)
+        manager._flush_idle_work(force=True)
+        assert graph.source_state(uid) == "stale"
+        model = manager.tree_view._model
+        assert model.setData(model._row_index(uid), "renamed")
+        manager._flush_idle_work(force=True)
+        if action == "reopen":
+            manager._workspace_controller.saving._save_workspace_document(path)
+            graph = _open(manager, path)
+        assert graph.source_state(uid) == "stale"
+        assert graph.dependency_status(uid) == "changed"
+        if action == "auto":
+            # The output has Auto off. Its reader waits for the output.
+            assert result.source_state == "stale"
+            assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+            qtbot.wait_until(lambda: result.source_state == "fresh")
+        else:
+            _refresh_result(manager, 1)
+        xr.testing.assert_allclose(tools[1].data, original * 4)
+        assert graph.source_state(uid) == "fresh"
+        assert manager.get_imagetool(uid).slicer_area.displayed_data.name == "renamed"
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_layout_on_a_released_selection(manager_context, tmp_path, qtbot, automatic):
+    path = _released_workspace(tmp_path, "v3.30.1-filtered-selection")
+    with manager_context() as manager:
+        graph = _open(manager, path)
+        (uid,) = manager._node_for_target(0)._childtool_indices
+        node = manager._child_node(uid)
+        area = manager.get_imagetool(uid).slicer_area
+        original = area.displayed_data.copy(deep=True)
+        node.name = "cut"
+        area.transpose_main_image()
+        expected = original.rename("cut").T
+        xr.testing.assert_identical(area.displayed_data, expected)
+        node._set_source_auto_update(automatic)
+        manager._workspace_controller.saving._save_workspace_document(path)
+        graph = _open(manager, path)
+        node = manager._child_node(uid)
+        assert node.source_auto_update == automatic
+        xr.testing.assert_identical(node.current_public_data(), expected)
+        parent = manager.get_imagetool(0).slicer_area
+        parent.replace_source_data(parent.displayed_data + 3)
+        manager._flush_idle_work(force=True)
+        if not automatic:
+            assert node.source_state == "stale"
+            assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+        qtbot.wait_until(lambda: graph.source_state(uid) == "fresh")
+        xr.testing.assert_identical(node.current_public_data(), expected + 3)
+        manager._workspace_controller.saving._save_workspace_document(path)
+        graph = _open(manager, path)
+        xr.testing.assert_identical(
+            manager._child_node(uid).current_public_data(), expected + 3
+        )
+        assert graph.live_sources(uid) == (manager._node_for_target(0).uid,)
+        assert graph.dependency_status(uid) == "current"
+
+
+@pytest.mark.parametrize(
+    "case", ["derivative", "linked", "linked-input", "tool-output"]
+)
+def test_layout_on_a_released_output(manager_context, tmp_path, case):
+    label = "derivative" if case.startswith("linked") else case
+    path = _released_workspace(tmp_path, f"v3.30.1-{label}")
+    with manager_context() as manager:
+        graph = _open(manager, path)
+        (editor,) = manager._node_for_target(0)._childtool_indices
+        expected = {}
+        for uid in manager._child_node(editor)._childtool_indices:
+            output = manager._child_node(uid)
+            area = manager.get_imagetool(uid).slicer_area
+            target = area
+            before = area.displayed_data.copy(deep=True)
+            state = output.source_state
+            if case.startswith("linked"):
+                if case == "linked":
+                    index = manager.add_imagetool(
+                        erlab.interactive.itool(before, manager=False, execute=False),
+                        show=False,
+                    )
+                else:
+                    # This gesture changes the editor's input dimensions too.
+                    index = 0
+                    state = "stale"
+                target = manager.get_imagetool(index).slicer_area
+                manager.link_imagetools(index, uid)
+            output_id = output.output_id
+            target.transpose_main_image()
+            xr.testing.assert_identical(area.displayed_data, before.T)
+            target.undo()
+            xr.testing.assert_identical(area.displayed_data, before)
+            target.redo()
+            xr.testing.assert_identical(area.displayed_data, before.T)
+            assert output.source_state == state
+            assert graph.live_sources(uid) == (editor,)
+            assert output.output_id == output_id
+            expected[uid] = before.T, state
+        manager._workspace_controller.saving._save_workspace_document(path)
+        graph = _open(manager, path)
+        for uid, (data, state) in expected.items():
+            xr.testing.assert_identical(
+                manager.get_imagetool(uid).slicer_area.displayed_data, data
+            )
+            assert graph.live_sources(uid) == (editor,)
+            assert graph.source_state(uid) == state
+
+        if case == "tool-output":
+            tool = manager.get_childtool(editor)
+            tool.update()
+            for uid, result in zip(
+                expected, (tool._corrected, tool._mesh), strict=True
+            ):
+                assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+                assert graph.has_recipe(uid)
+                xr.testing.assert_identical(
+                    manager._child_node(uid).current_public_data(), result.T
+                )
+
+
 @pytest.mark.parametrize("auto", [False, True])
 @pytest.mark.parametrize("deferred", [False, True])
 def test_first_refresh_binds_a_released_output(

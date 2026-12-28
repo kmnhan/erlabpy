@@ -720,6 +720,22 @@ class _WorkspaceSaver:
         report = graph.tool_report(node.uid)
         return ds if report is None else ds.assign(report.data_vars)
 
+    def _materialize_saved_tool(self, node: _ManagedWindowNode) -> None:
+        if (
+            node.pending_workspace_payload is not None
+            and not node.materialize_pending_workspace_payload()
+        ):
+            message = "Could not read this saved tool from the workspace"
+            if node.display_text:
+                message += f": {node.display_text!r}"
+            message += f" ({node.uid})"
+            _, unavailable_uids = self._pending_workspace_tool_reference_status(node)
+            if unavailable_uids:
+                message += ". Unavailable manager-node references: " + ", ".join(
+                    unavailable_uids
+                )
+            raise ValueError(f"{message}.")
+
     def _serialize_workspace_node(
         self,
         constructor: dict[str, xr.Dataset],
@@ -755,22 +771,7 @@ class _WorkspaceSaver:
         elif (pending_ds := self.pending_calculation_dataset(node)) is not None:
             constructor[f"{path}/tool"] = pending_ds
         else:
-            if (
-                node.pending_workspace_payload is not None
-                and not node.materialize_pending_workspace_payload()
-            ):
-                message = "Could not read this saved tool from the workspace"
-                if node.display_text:
-                    message += f": {node.display_text!r}"
-                message += f" ({node.uid})"
-                _, unavailable_uids = self._pending_workspace_tool_reference_status(
-                    node
-                )
-                if unavailable_uids:
-                    message += ". Unavailable manager-node references: " + ", ".join(
-                        unavailable_uids
-                    )
-                raise ValueError(f"{message}.")
+            self._materialize_saved_tool(node)
             tool = typing.cast("erlab.interactive.utils.ToolWindow", node.tool_window)
             if not tool.can_save_and_load():
                 return
@@ -1819,15 +1820,35 @@ class _WorkspaceSaver:
         finally:
             self._manager._workspace_state.saving_depth -= 1
 
-    def _prepare_tool_payloads(self) -> tuple[dict[str, frozenset[str]], set[str]]:
+    def _prepare_tool_payloads(
+        self, previous: Mapping[str, Mapping[str, typing.Any]]
+    ) -> tuple[dict[str, frozenset[str]], set[str]]:
         """Reuse a tool payload only if its references match the graph."""
         result_keys = {}
-        rewrite = set()
+        rewrite = set(
+            self._workspace_stale_reference_rewrite_uids(
+                frozenset(self._manager._tool_graph.nodes)
+            )
+        )
         graph = self._manager._operations.graph
         for uid, node in self._manager._tool_graph.nodes.items():
             if node.is_imagetool:
                 self._manager._operations.observe_source(node, capture_delayed=True)
                 continue
+            # Serializing an old tool can transfer its inputs to the graph.
+            # Complete the transfer before taking the graph snapshot.
+            if (
+                node.pending_workspace_tool_payload is not None
+                and uid not in graph
+                and (
+                    uid in rewrite
+                    or uid in self._manager._workspace_state.dirty_data
+                    or self._tool_payload_has_saved_input_provenance(
+                        node, previous.get(uid)
+                    )
+                )
+            ):
+                self._materialize_saved_tool(node)
             tool = node.tool_window
             if tool is None or not graph.has_calculation(uid):
                 continue
@@ -1923,7 +1944,9 @@ class _WorkspaceSaver:
             )
         }
 
-        result_keys, migrate_tools = self._prepare_tool_payloads()
+        result_keys, stale_reference_uids = self._prepare_tool_payloads(
+            previous_entries
+        )
         script_snapshot = self._workspace_script_snapshot()
         graph = self._manager._operations.graph
         graph_version = graph.workspace_version
@@ -1952,12 +1975,6 @@ class _WorkspaceSaver:
                 manifest
             )
         ]
-        available_uids = frozenset(
-            str(entry["uid"]) for entry in base_entries if "uid" in entry
-        )
-        stale_reference_uids = migrate_tools.union(
-            self._workspace_stale_reference_rewrite_uids(available_uids)
-        )
         dirty_data = (
             self._manager._workspace_state.dirty_data
             | self._manager._workspace_state.dirty_added

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import itertools
 import json
 import logging
 import pathlib
@@ -345,25 +344,6 @@ class _LineageController:
         refresh_figures = False
         tree_uids: list[str] = []
         for dependent_uid in graph.followers(uid):
-            dependent = self._manager._tool_graph.nodes.get(dependent_uid)
-            if (
-                dependent is not None
-                and not dependent.is_imagetool
-                and not graph.has_calculation(dependent_uid)
-                and dependent.source_auto_update
-                and dependent.tool_script_inputs
-                and graph.ready_to_update(dependent_uid)
-            ):
-                tool = dependent.tool_window
-                if tool is not None and tool._source_refresh_deferred:
-                    graph.queue_source_refresh(
-                        dependent_uid, dependent_uid, automatic=True
-                    )
-                elif not dependent.materialize_pending_workspace_payload():
-                    dependent._set_source_state("unavailable")
-                elif not graph.has_calculation(dependent_uid):
-                    # A released native editor schedules Auto when it attaches.
-                    self._refresh_tool_inputs(dependent_uid, allow_recorded=False)
             self._manager._schedule_details_refresh(dependent_uid)
             if self._manager._is_figure_uid(dependent_uid):
                 refresh_figures = True
@@ -1108,15 +1088,14 @@ class _LineageController:
                     allow_recorded=allow_recorded,
                     reloaded_uids=reloaded_uids if force_live_reload else None,
                 )
-                with node._suspend_descendant_propagation():
-                    updated = tool._apply_inputs(
-                        resolved,
-                        refreshed_inputs,
-                        on_commit=commit,
-                        publication_context=(
-                            self._manager._workspace_controller.local_provenance_change
-                        ),
-                    )
+                updated = tool._apply_inputs(
+                    resolved,
+                    refreshed_inputs,
+                    on_commit=commit,
+                    publication_context=(
+                        self._manager._workspace_controller.local_provenance_change
+                    ),
+                )
             except _TrustedProvenanceReplayCancelled:
                 return fail_refresh()
             except Exception as exc:
@@ -1129,7 +1108,6 @@ class _LineageController:
 
             node._sync_input_readers()
             if updated:
-                self._propagate_source_change_from_uid(target_uid)
                 self._resume_pending_source_refreshes(target_uid)
             elif tool.source_state != "fresh":
                 if tool._source_refresh_deferred:
@@ -1924,74 +1902,16 @@ class _LineageController:
         )
 
     def _refresh_source_chain_to_uid(self, uid: str) -> bool:
+        """Let one graph request plan all prerequisites of a manual update."""
+        node = self._manager._tool_graph.nodes.get(uid)
+        if node is None:
+            return False
         graph = self._manager._operations.graph
         if graph.has_calculation(uid):
             return self._manager._operations.update(uid)
-        node = self._manager._tool_graph.nodes.get(uid)
-        if (
-            node is not None
-            and not node.has_source_binding
-            and self._node_can_reload_script_inputs(node)
-        ):
-            if (
-                node.source_state == "fresh"
-                and graph.dependency_status(uid) == "current"
-            ):
-                return True
-            return self._manager._operations.update(uid)
-        try:
-            node = self._manager._child_node(uid)
-        except KeyError:
-            return False
-
-        refresh_chain = [node]
-        # A tool resolves its named inputs, which can change independently
-        # of where its window sits in the tree.
-        while node.is_imagetool and node.has_source_binding:
-            try:
-                parent = node.image_source()
-            except KeyError:
-                return False
-            if graph.has_recipe(parent.uid):
-                if graph.is_stale(parent.uid) and not self._manager._operations.update(
-                    parent.uid
-                ):
-                    return False
-                break
-            if isinstance(parent, _ImageToolWrapper):
-                break
-            refresh_chain.append(parent)
-            node = parent
-
-        refresh_chain.reverse()
-        for index, node in enumerate(refresh_chain):
-            current_uid = node.uid
-
-            if not node.has_source_binding or node.source_state == "fresh":
-                continue
-            updated = node._update_from_parent_source()
-            if updated and node.source_state == "fresh":
-                self._resume_pending_source_refreshes(current_uid)
-                continue
-            tool = node.tool_window
-            if (
-                tool is not None
-                and tool.source_state == "stale"
-                and tool._source_refresh_deferred
-            ):
-                for blocker, target in itertools.pairwise(refresh_chain[index:]):
-                    graph.queue_source_refresh(
-                        blocker.uid,
-                        target.uid,
-                    )
-                return False
-            graph.pop_source_refreshes(current_uid)
-            return False
-
-        try:
-            return self._manager._child_node(uid).source_state == "fresh"
-        except KeyError:
-            return False
+        if node.source_state == "fresh":
+            return True
+        return node._update_from_parent_source()
 
     def _resume_pending_source_refreshes(
         self,
@@ -2060,50 +1980,6 @@ class _LineageController:
             else:
                 self._refresh_source_chain_to_uid(target_uid)
         return self_refresh
-
-    def _propagate_source_change_from_uid(
-        self,
-        uid: str,
-        parent_data: xr.DataArray | None = None,
-        *,
-        updated_uids: Collection[str] = (),
-        output_id: str | None = None,
-    ) -> None:
-        graph = self._manager._operations.graph
-        if graph.source_state(uid) != "fresh":
-            return
-        parent = self._manager._node_for_target(uid)
-        if parent.is_imagetool and uid in updated_uids:
-            # A published script can unblock a manual update queued before
-            # the graph first observed the window.
-            self._resume_pending_source_refreshes(uid)
-        for child_uid in graph.followers(uid, selector=output_id):
-            if child_uid in updated_uids:
-                continue
-            child = self._manager._tool_graph.nodes.get(child_uid)
-            if child is None or not child.is_imagetool:
-                continue
-            if graph.has_calculation(child_uid) or not child.has_source_binding:
-                continue
-            if (
-                parent_data is None
-                and child.imagetool is not None
-                and child.output_id is None
-            ):
-                # A hidden parent can still be a deferred workspace payload.
-                try:
-                    parent_data = parent.current_source_data()
-                except Exception:
-                    child._set_source_state("unavailable")
-                    return
-            previous_state = child.source_state
-            updated = child.handle_parent_source_replaced(parent_data)
-            if updated or child.source_state != previous_state:
-                self._manager.tree_view.refresh(child_uid)
-            if updated:
-                self._propagate_source_change_from_uid(
-                    child_uid, updated_uids=updated_uids
-                )
 
     def show_selected(self) -> None:
         """Show selected windows."""

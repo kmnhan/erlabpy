@@ -1732,8 +1732,8 @@ class ImageToolManager(_ImageToolManagerBase):
                 self.tree_view.imagetool_removed(index)
 
             self._operations.graph.retain_inputs(wrapper, ())
-            self._operations.removed(wrapper.uid)
             self._tool_graph.unregister_root(index)
+            self._operations.removed(wrapper.uid)
             removed_uids.add(wrapper.uid)
             self._cancel_managed_node_change(wrapper.uid)
             if wrapper.workspace_link_key is not None:

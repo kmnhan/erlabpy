@@ -7801,7 +7801,6 @@ def test_managed_tool_without_a_window(manager_context, qtbot):
         tool = _PersistentTool(data)
         qtbot.addWidget(tool)
         node = _ManagedWindowNode(manager, "unbound", None, tool)
-        assert not node.handle_parent_source_replaced(data)
         node.window = None
         assert node._detach_imagetool() is None
         assert node._metadata_data() is None
@@ -7860,7 +7859,6 @@ def test_managed_imagetool_materializes_selection_before_display(
             node._materialized_source_spec(data)
         assert node._resolved_output_payload() is None
         assert not node._update_from_parent_source()
-        assert not node.handle_parent_source_replaced(data)
 
 
 def test_managed_imagetool_defers_output_without_a_window(manager_context) -> None:
@@ -7924,7 +7922,8 @@ def test_managed_imagetool_defers_output_without_a_window(manager_context) -> No
         )
         output = manager._child_node(visible)
         tool.output_data = None
-        assert not output.handle_parent_source_replaced(data)
+        tool._notify_data_changed()
+        manager._flush_idle_work(force=True)
         assert output.source_state == "unavailable"
 
         manager._child_node(parent_uid).window = None

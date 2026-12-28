@@ -12204,14 +12204,7 @@ def test_manager_ktool_output_itool_marks_stale_without_recomputing(
         )
         assert set(metadata_updates) == {child_uid}
 
-        state_changes: list[str] = []
-        monkeypatch.setattr(
-            output_node,
-            "_set_source_state",
-            lambda state: state_changes.append(state),
-        )
-        assert not output_node.handle_parent_source_replaced(anglemap)
-        assert state_changes == []
+        assert output_node.source_state == "stale"
         assert graph.current_revision(child_uid) == angle_revision
         assert graph.current_revision(output_uid) == converted_revision
         delta_spin.setValue(original_delta)

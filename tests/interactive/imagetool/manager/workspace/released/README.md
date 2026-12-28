@@ -49,6 +49,10 @@ unless specified below. Hide the windows before saving, except for MeshTool.
 - **derivative**. With `x = np.arange(6.)`, open
   `(x[:, None] + 2 * x[None, :]) ** 3` on `(alpha, eV)` in DerivativeTool.
   Open the result in ImageTool and hide all three windows before saving.
+- **filtered-selection**. Open `np.arange(144.).reshape(6, 8, 3)**2 + 20`
+  on `(alpha, eV, beta)`. Open the main image at `beta=1` in a new
+  window, turn off Auto and apply a three-point boxcar along `eV` to
+  the slice.
 - **duplicate**. Start with `np.arange(24, dtype=np.float32).reshape(2, 3, 4)`
   on `(z, x, y)` with `z = [10., 11.]`. Add `scan.isel(z=1)` as a child
   with Auto off. Replace the scan with `scan + 1`, refresh the child, then

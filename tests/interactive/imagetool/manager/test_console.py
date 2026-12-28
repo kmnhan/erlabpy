@@ -1599,7 +1599,7 @@ def test_console_replacements_keep_only_required_arrays(console_source, tmp_path
 
 @pytest.mark.parametrize(
     "callback",
-    ["refresh_source_status", "_propagate_source_change_from_uid"],
+    ["refresh_source_status", "_schedule_selected_details_refresh"],
 )
 def test_console_publication_survives_notification_failure(
     console_source, monkeypatch, callback
@@ -1618,7 +1618,7 @@ def test_console_publication_survives_notification_failure(
         observer = (
             manager._node_for_target(child)
             if callback == "refresh_source_status"
-            else manager._lineage_controller
+            else manager
         )
         patch.setattr(observer, callback, fail)
         tools[0].replace(tools[0] + 1)

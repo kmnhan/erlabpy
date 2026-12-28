@@ -177,7 +177,6 @@ class OperationTarget:
     destination: str | None
     window_options: Mapping[str, typing.Any] | None = None
     input_names: Mapping[str, str] | None = None
-    layout: AbstractContextManager[None] | None = None
     reviewed_entries: tuple[CodeTrustEntry, ...] = ()
 
 
@@ -264,6 +263,7 @@ class _ManagedOperations(QtCore.QObject):
                 )
             ),
             plan_checkpoint=self._plan_checkpoint,
+            refresh_declared=self._refresh_declared,
             snapshot_token=self._snapshot_token,
             source_state_changed=self._source_state_changed,
         )
@@ -328,22 +328,21 @@ class _ManagedOperations(QtCore.QObject):
                 and (node := self.manager._tool_graph.nodes.get(uid)) is not None
             ):
                 node.refresh_source_status()
+                if (
+                    node.is_imagetool
+                    and self.graph.has_pending_refreshes
+                    and node.source_state == "fresh"
+                ):
+                    self.manager._lineage_controller._resume_pending_source_refreshes(
+                        uid
+                    )
 
         self.graph.dispatch(notify)
 
-    def propagate_changes(self, uid: str, installed: Collection[str]) -> None:
-        """Refresh remaining parent bindings after all observers have returned."""
-
-        def propagate() -> None:
-            if (
-                self.manager._operations is self
-                and uid in self.manager._tool_graph.nodes
-            ):
-                self.manager._lineage_controller._propagate_source_change_from_uid(
-                    uid, updated_uids=installed
-                )
-
-        self.graph.dispatch(propagate)
+    def _refresh_declared(self, uid: str) -> None:
+        """Supply a deferred editor or checkpoint when the graph schedules Auto."""
+        node = self.manager._node_for_target(uid)
+        node._update_from_parent_source(automatic=True)
 
     def _schedule_update(self, callback: Callable[[], None]) -> None:
         def run() -> None:
@@ -433,7 +432,10 @@ class _ManagedOperations(QtCore.QObject):
             ),
             checkpoint=self.revisions._captured_data,
             reports=reports,
-            window_inputs=lambda old: self._window_inputs(nodes[old]),
+            window_inputs=lambda old: (
+                self._window_inputs(nodes[old]),
+                nodes[old].source_auto_update,
+            ),
             readers={
                 node: node.input_revision_ids()
                 for old, node in nodes.items()
@@ -511,7 +513,9 @@ class _ManagedOperations(QtCore.QObject):
             )
         ):
             return
-        self.graph.declare_inputs(node.uid, self._window_inputs(node))
+        self.graph.declare_inputs(
+            node.uid, self._window_inputs(node), auto=node.source_auto_update
+        )
 
     def _window_inputs(
         self, node: _ManagedWindowNode
@@ -1175,9 +1179,88 @@ class _ManagedOperations(QtCore.QObject):
             return bindings
         return () if reload and spec.file_load_source is not None else None
 
+    def submit_callback_output(
+        self,
+        node: _ManagedWindowNode,
+        data: xr.DataArray,
+        spec: ToolProvenanceSpec | None,
+    ) -> None:
+        """Publish the output supplied by the extension for an existing window."""
+        with self.prepare_inputs() as rollback, ExitStack() as resources:
+            self.observe(node, rollback)
+            step = self._callback_step(node, resources, (data, spec))
+            self.graph.refresh(node.uid, checkpoint=step)
+            rollback.pop_all()
+
+    def _callback_step(
+        self,
+        node: _ManagedWindowNode,
+        resources: ExitStack,
+        supplied: tuple[xr.DataArray, ToolProvenanceSpec | None] | None = None,
+    ) -> CheckpointStep:
+        """Read an extension result once and retain its editor's exact snapshot."""
+        parent = node.image_source()
+        source = Follow(parent.uid, output_id=node.legacy_output_id)
+        snapshot = self.graph.selection_input(source)
+        execution = self.manager._extensions.execution
+        validate_sources: Callable[[], None] | None = None
+
+        def check_current() -> None:
+            if (
+                self.graph.selection_input(source) != snapshot
+                or self.graph.image_input(node.uid) != source
+            ):
+                raise ValueError(
+                    "The tool changed while reading its output. Try again."
+                )
+            if validate_sources is not None:
+                validate_sources()
+
+        def evaluate(
+            key: str,
+            inputs: Mapping[Binding, tuple[str, xr.DataArray]],
+            files: FileReads,
+            authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None],
+        ) -> xr.DataArray:
+            nonlocal validate_sources
+            with execution.capture_replay_sources() as capture:
+                result = supplied or node._resolved_output_payload()
+                if result is None:
+                    raise ValueError(
+                        "Run the calculation in the tool before opening its result."
+                    )
+                data, spec = result
+                data = checkpoint_data(data)
+            validate_sources = capture.require_current_for_publication
+
+            def install(
+                undo: ExitStack,
+                owner: str,
+                publication: ExitStack,
+                update: EvaluatedEntry | None,
+            ) -> ToolProvenanceSpec | None:
+                publication.enter_context(
+                    execution.capture_replay_sources(capture)
+                ).publish()
+                if update is None or key != update.revision.revision_id:
+                    self.revisions.add(
+                        spec=spec,
+                        revision_id=key,
+                        source_owner_uid=owner,
+                        graph_owned=True,
+                    )
+                    self.revisions.attach_checkpoint(key, data)
+                return spec
+
+            self._pending_checkpoints[key] = install
+            resources.callback(self._pending_checkpoints.pop, key)
+            return data
+
+        return CheckpointStep((), evaluate, check_current, snapshot=snapshot)
+
     def _plan_checkpoint(
         self, program: CheckpointProgram, resources: ExitStack | None
-    ) -> CheckpointStep | None:
+    ) -> CheckpointStep | Recipe | None:
         """Include legacy ImageTool calculations in the requesting graph update."""
         bindings: tuple[tuple[str | None, Binding], ...] = tuple(
             (name, selected)
@@ -1199,6 +1282,26 @@ class _ManagedOperations(QtCore.QObject):
             node = self.manager._tool_graph.nodes.get(program.entry_id)
             if node is None:
                 raise ValueError("An input window closed. Try the update again.")
+            if node.legacy_output_id is not None:
+                parent = node.image_source()
+                if (
+                    resources is None
+                    or not parent.materialize_pending_workspace_payload()
+                ):
+                    return None
+                tool = parent.tool_window
+                if tool is None:
+                    return None
+                if not tool._uses_graph():
+                    return self._callback_step(node, resources)
+                output_id = node.legacy_output_id
+                return self.graph.plan_tool_output(
+                    node.uid,
+                    self.graph.tool_output(parent.uid, output_id),
+                    tool._graph_output_operations(output_id)
+                    or (tool._graph_output_step(output_id),),
+                    resources,
+                )
             spec = node.provenance_spec if node.is_imagetool else None
             selected = self._window_checkpoint_inputs(
                 node, spec, bindings, reload=program.reload
@@ -1498,20 +1601,21 @@ class _ManagedOperations(QtCore.QObject):
             ]
         ],
     ) -> None:
-        """Apply all edits to their accepted sources in one publication."""
-        targets = []
-        for node, operation, layout in edits:
-            uid = node.uid
-            if self.manager._tool_graph.nodes.get(uid) is not node:
-                raise RuntimeError("The destination window closed before the edit")
-            targets.append(
-                OperationTarget(
-                    (operation,), {"data": Follow(uid, "source")}, uid, layout=layout
-                )
-            )
-        self.submit_many(
-            targets, placement="replace", output_name=None, preserve_display=True
-        )
+        """Keep the windows and their undo transactions together until publication."""
+        with self.prepare_inputs() as rollback, ExitStack() as placements:
+            operations = {}
+            for node, operation, layout in edits:
+                uid = node.uid
+                if self.manager._tool_graph.nodes.get(uid) is not node:
+                    raise RuntimeError("The destination window closed before the edit")
+                if uid in operations:
+                    raise ValueError("Select each window only once.")
+                self.observe(node, rollback)
+                operations[uid] = operation
+                self._placements[uid] = _Placement(None, None, None, layout=layout)
+                placements.callback(self._placements.pop, uid)
+            self.graph.apply_layout(operations)
+            rollback.pop_all()
 
     @contextmanager
     def prepare_inputs(self) -> Iterator[ExitStack]:
@@ -1711,9 +1815,6 @@ class _ManagedOperations(QtCore.QObject):
                         accepted=True,
                         edited=emit_edited,
                     )
-                # Children with parent bindings still need the filtered source,
-                # even when they also received a filter in this selection.
-                self.propagate_changes(node.uid, ())
 
     def changed(
         self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
@@ -2018,7 +2119,6 @@ class _ManagedOperations(QtCore.QObject):
                 output_name,
                 label,
                 target.input_names,
-                target.layout,
                 reviewed_entries=tuple(
                     replace(
                         entry,
@@ -2191,6 +2291,11 @@ class _ManagedOperations(QtCore.QObject):
         previews: list[
             tuple[_ManagedWindowNode, Callable[[], Callable[[], None] | None] | None]
         ] = []
+        changed_previews = {
+            update.entry_id
+            for update in updates
+            if update.calculation is not None and update.source_changed
+        }
         attachments: dict[_ManagedWindowNode, Callable[[], None]] = {}
         views: list[Callable[[], None]] = []
         added: dict[str, None] = {}
@@ -2253,6 +2358,8 @@ class _ManagedOperations(QtCore.QObject):
                 notify_after_commit(notify)
             for node, _ in previews:
                 notify_after_commit(self.manager.tree_view.refresh, node.uid)
+                if node.uid not in changed_previews:
+                    continue
                 tool = node.tool_window
                 if tool is None:
                     continue
@@ -2263,11 +2370,8 @@ class _ManagedOperations(QtCore.QObject):
                 notify_after_commit(tool._notify_provenance_changed)
                 notify_after_commit(tool.sigDataChanged.emit)
                 notify_after_commit(tool.sigInfoChanged.emit)
-            installed = {update.entry_id for update in updates}
             for update in updates:
                 uid = update.entry_id
-                if update.source_changed:
-                    self.propagate_changes(uid, installed)
                 notify_after_commit(
                     self.manager._schedule_selected_details_refresh, changed_uid=uid
                 )
@@ -2539,7 +2643,8 @@ class _ManagedOperations(QtCore.QObject):
         alias, labels = self._presentation(update.revision, name, earlier, update)
         checkpoint = self._pending_checkpoints.get(update.revision.revision_id)
         if update.calculation is not None and node is not None:
-            self._install_preview(node, update, rollback)
+            if update.source_changed:
+                self._install_preview(node, update, rollback)
             if update.revision.revision_id in self.revisions:
                 return
             self.revisions.add(
@@ -2550,8 +2655,19 @@ class _ManagedOperations(QtCore.QObject):
                 input_labels=labels,
             )
             return
-        if checkpoint is not None and node is not None:
-            spec = checkpoint(rollback, uid, publication, update)
+        if node is not None and (
+            checkpoint is not None
+            or (destination is not None and destination.layout is not None)
+            or (
+                update.recipe is None
+                and isinstance(update.revision.producer, Application)
+            )
+        ):
+            spec = (
+                checkpoint(rollback, uid, publication, update)
+                if checkpoint is not None
+                else None
+            )
             node._replace_imagetool_data(
                 protected_data(update.data),
                 spec,
@@ -2819,6 +2935,7 @@ class _ManagedOperations(QtCore.QObject):
         reloaded_uids: set[str] | None = None,
         additional: Sequence[str] = (),
         also_open: Sequence[str] = (),
+        automatic: bool = False,
     ) -> bool:
         try:
             with self.prepare_inputs() as observations:
@@ -2837,11 +2954,13 @@ class _ManagedOperations(QtCore.QObject):
                     if not self._reload(uid, reloaded_uids, additional, also_open):
                         return False
                 else:
-                    if self.graph.refresh(uid) is None:
+                    if self.graph.refresh(uid, automatic=automatic) is None:
                         return False
         except (CancelledError, _TrustedProvenanceReplayCancelled):
             return False
         except Exception as exc:
+            if automatic:
+                raise
             self._update_failed(exc)
             return False
         self.manager._schedule_selected_details_refresh(changed_uid=uid)

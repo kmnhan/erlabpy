@@ -927,6 +927,52 @@ def test_manager_compact_file_suffix_accepts_cross_platform_paths(
     assert manager_wrapper._compact_file_suffix([path]) == " (scan)"
 
 
+@pytest.mark.parametrize("reader", ["none", "console", "script"])
+def test_watched_frames_keep_only_consumed_inputs(manager_context, tmp_path, reader):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager._data_watched_update("scan", "kernel", scan)
+        if reader == "console":
+            _ = (ToolsNamespace(manager)[0] * 2).data
+        elif reader == "script":
+            show_legacy_script_result(
+                manager,
+                scan * 2,
+                (0,),
+                data_role="displayed",
+                operation_label="Double",
+                operation_code="derived = data_0 * 2",
+            )
+
+        def check_frames():
+            revisions = manager._provenance_revisions
+            latest = manager.get_imagetool(0).slicer_area.displayed_data
+            xr.testing.assert_allclose(latest, scan + 100)
+            frames = [
+                revisions.resolve_data(key)
+                for key in revisions.revision_ids
+                if revisions.has_data(key)
+            ]
+            assert len(frames) <= (3 if reader == "script" else 1)
+            if reader == "script":
+                assert any(scan.equals(data) for data in frames)
+                xr.testing.assert_allclose(
+                    manager.get_imagetool(1).slicer_area.displayed_data, 2 * scan
+                )
+            else:
+                assert all(latest.equals(data) for data in frames)
+
+        for frame in range(1, 101):
+            manager._data_watched_update("scan", "kernel", scan + frame)
+            manager._flush_idle_work(force=True)
+        manager._workspace_controller._discard_unreachable_provenance_revisions()
+        check_frames()
+        _reopen_history(manager, 0, tmp_path / "watched.itws")
+        check_frames()
+
+
 def test_manager_childtool_from_filtered_parent_uses_display_provenance(
     qtbot,
     manager_context: Callable[
@@ -2142,19 +2188,8 @@ def test_deferred_managed_self_rerun_publication_order(
             source_spec=full_data(),
             source_auto_update=True,
         )
-        tree_node = manager._child_node(tree_uid)
         tree_updates: list[xr.DataArray] = []
-        replace_tree_data = tree_node.handle_parent_source_replaced
-
-        def record_tree_update(parent_data: xr.DataArray) -> bool:
-            tree_updates.append(parent_data.copy(deep=True))
-            return replace_tree_data(parent_data)
-
-        monkeypatch.setattr(
-            tree_node,
-            "handle_parent_source_replaced",
-            record_tree_update,
-        )
+        tree_tool.slicer_area.sigSourceDataReplaced.connect(tree_updates.append)
 
         first = (data + 100.0).rename("data")
         with qtbot.wait_signal(manager._sigDataReplaced):
@@ -7337,6 +7372,9 @@ def test_manager_output_refresh_updates_stale_parent_source(
         qtbot.wait_until(lambda: child_node.source_state == "stale", timeout=5000)
         qtbot.wait_until(lambda: output_node.source_state == "stale", timeout=5000)
         xr.testing.assert_identical(fetch(output_uid), initial_output)
+        output_tool.slicer_area.transpose_main_image()
+        assert output_node.source_state == "stale"
+        xr.testing.assert_identical(fetch(output_uid), initial_output.T)
 
         assert (
             manager._lineage_controller._refresh_source_chain_to_uid(output_uid) is True
@@ -7344,7 +7382,21 @@ def test_manager_output_refresh_updates_stale_parent_source(
         assert child.update_calls == 1
         assert child.source_state == "fresh"
         assert output_node.source_state == "fresh"
-        xr.testing.assert_identical(fetch(output_uid), updated + 10.0)
+        xr.testing.assert_identical(fetch(output_uid), (updated + 10.0).T)
+        assert child.open_output() is output_tool
+        xr.testing.assert_identical(fetch(output_uid), (updated + 10.0).T)
+
+        def change_editor():
+            child._notify_data_changed()
+            return "update"
+
+        errors = []
+        monkeypatch.setattr(child, "_show_output_error", errors.append)
+        monkeypatch.setattr(child, "_prompt_existing_output_imagetool", change_editor)
+        assert child.open_output() is None
+        assert len(errors) == 1
+        assert output_node.source_state == "stale"
+        xr.testing.assert_identical(fetch(output_uid), (updated + 10.0).T)
 
         def edit_during_prompt():
             manager._operations.submit(
@@ -7356,11 +7408,10 @@ def test_manager_output_refresh_updates_stale_parent_source(
             )
             return "update"
 
-        errors = []
+        errors.clear()
         monkeypatch.setattr(
             child, "_prompt_existing_output_imagetool", edit_during_prompt
         )
-        monkeypatch.setattr(child, "_show_output_error", errors.append)
         assert child.open_output() is None
         assert len(errors) == 1
         assert manager._operations.graph.has_recipe(output_uid)
@@ -10592,7 +10643,7 @@ def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_deta
         with monkeypatch.context() as patch:
             patch.setattr(graph, "input_bindings", unexpected_details)
             patch.setattr(parent, "current_source_data", unexpected_details)
-            manager._lineage_controller._propagate_source_change_from_uid(parent.uid)
+            manager._refresh_dependency_dependents(parent.uid)
             assert graph.followers(child) == (legacy, result)
             assert graph.live_sources(result) == (child,)
             assert graph.declared_inputs(result) == ()
@@ -11090,10 +11141,16 @@ def test_graph_uses_live_sources_of_each_named_input(binding: str) -> None:
     assert graph.live_sources("owner") == tuple(expected)
     assert graph.dependency_status("owner") == ("missing" if expected else None)
     if expected:
-        versions[expected[0]] = "old"
-        assert graph.dependency_status("owner") == "current"
-        versions[expected[0]] = "new"
-        assert graph.dependency_status("owner") == "changed"
+        uid = expected[0]
+        for token, status in (
+            ("old", "current"),
+            ("new", "changed"),
+            (None, "missing"),
+            ("new", "changed"),
+        ):
+            versions[uid] = token
+            graph.source_changed(uid)
+            assert graph.dependency_status("owner") == status
 
 
 def test_script_input_dependency_refs_capture_boundaries() -> None:

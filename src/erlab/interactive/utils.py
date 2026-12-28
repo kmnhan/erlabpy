@@ -4981,6 +4981,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 "Open an accepted result by output_id without passing data"
             )
         node = self._managed_node
+        token = node.snapshot_token if node is not None and not native else None
         spec = None
         if node is None or not native:
             if data is None:
@@ -5018,7 +5019,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     node.uid, output_id, existing
                 )
             else:
-                uid = node.open_callback_output(output_id, existing, data, spec)
+                uid = node.open_callback_output(output_id, existing, data, spec, token)
         except Exception as exc:
             self._show_output_error(exc)
             return None
@@ -5243,7 +5244,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @property
     def source_auto_update(self) -> bool:
         """Return whether compatible source changes should be applied automatically."""
-        if (attached := self._input_owner) is not None:
+        if (attached := self._managed_node) is not None and (
+            attached.graph.has_calculation(attached.uid)
+            or attached.graph.declared_inputs(attached.uid)
+        ):
             return attached.graph.auto_enabled(attached.uid)
         return self._source_auto_update
 
@@ -5327,7 +5331,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         with self._coalesce_provenance_changes():
             self._script_inputs = normalized
             self._primary_input = primary_input
-            self._source_auto_update = bool(auto_update)
+            if (node := self._managed_node) is not None and node.graph.declared_inputs(
+                node.uid
+            ):
+                node.graph.set_auto(node.uid, enabled=auto_update)
+            else:
+                self._source_auto_update = bool(auto_update)
             if changed:
                 self._notify_provenance_changed()
         self._set_source_state(state if normalized else "fresh")
@@ -5465,12 +5474,12 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     self._script_inputs = transaction.script_inputs
             self._discard_input_transaction(accepted=True)
             state: typing.Literal["stale", "fresh"] = (
-                "stale" if rerun_requested and not self._source_auto_update else "fresh"
+                "stale" if rerun_requested and not self.source_auto_update else "fresh"
             )
             self._set_source_state(state)
             self._require_standalone()
             self.sigDataChanged.emit()
-        if rerun_requested and self._source_auto_update:
+        if rerun_requested and self.source_auto_update:
             single_shot(self, 0, self._rerun_source_refresh)
 
     def _rerun_source_refresh(self) -> None:
@@ -5521,12 +5530,15 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if active:
             self._set_source_state("stale")
         self._sigSourceRefreshAborted.emit(resume_pending)
-        if resume_pending and rerun_requested and self._source_auto_update:
+        if resume_pending and rerun_requested and self.source_auto_update:
             single_shot(self, 0, self._rerun_source_refresh)
 
     def _set_source_auto_update(self, value: bool) -> None:
         """Update the auto-refresh flag and notify manager-facing UI state."""
-        if (attached := self._input_owner) is not None:
+        if (attached := self._managed_node) is not None and (
+            attached.graph.has_calculation(attached.uid)
+            or attached.graph.declared_inputs(attached.uid)
+        ):
             attached.graph.set_auto(attached.uid, enabled=value)
         else:
             self._source_auto_update = bool(value)
@@ -5794,7 +5806,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         dialog = _ToolSourceUpdateDialog(
             parent if parent is not None else self,
             state=self._source_state,
-            auto_update=self._source_auto_update,
+            auto_update=self.source_auto_update,
         )
         result = dialog.exec()
         if result == int(QtWidgets.QDialog.DialogCode.Accepted):

@@ -48,6 +48,8 @@ of a replaced calculation and the approval of unchanged code.
 [Section 75](#75-dependency-ownership-from-the-first-load) registers
 dependencies before opening a window. [Section 76](#76-freshness-before-first-use)
 defines when a result needs an update, including before its first read.
+[Section 77](#77-accepted-results-and-window-layout) separates a change
+to the accepted array's layout from accepting a new calculation.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -6816,6 +6818,59 @@ The four clipboard cases passed 16 times each. The affected GoldTool
 case passed 16 times. A single Manager completed 16 cycles of both
 workflows on each build. Closing the tools released every tracked
 window and revision. I made no changes to Qt cleanup for these crashes.
+
+### 77. Accepted results and window layout
+
+At `4fc4afd49`, Rename can clear a pending update. Refresh through a
+selection can leave the graph comparing its previous input. After Reset,
+the Manager then shows a filtered result as current. A connected output
+can also reject Transpose because the Manager tries to replace its source.
+
+**Rule.** The graph records the inputs a calculation actually used.
+Only a successful calculation can accept new input versions and complete
+its request. Withdrawing a request or returning to the accepted inputs
+can remove the corresponding reason for an update. Reading a checkpoint,
+opening an editor or changing a layout does none of these.
+
+1. **Regression tests first.** Use released workspaces and Manager
+   actions. Check the complete arrays after Rename and downstream Refresh,
+   then after Filter, downstream Refresh and Reset. Include Auto and
+   Save and Open. Transpose a released tool output and a linked scan.
+   Open an unchanged editor. Restore a missing dimension before and after
+   a first read. Count the frames a watched variable keeps.
+2. **Accept results in the graph.** Use the existing publication for
+   calculation results, checkpoint observations and view changes. Record
+   the exact selected operands, including unnamed image inputs, during
+   evaluation. A direct update and one requested through a descendant
+   must commit the same versions. Remove input repairs from the installer.
+3. **Derive update decisions once.** Reconcile changed inputs, requests
+   and availability through the graph's existing follower index. Use
+   that decision for the badge, Update Now, Refresh and Auto. Include
+   readers that have supplied only snapshot tokens. Remove independent
+   Manager decisions and recursive propagation. Keep Qt scheduling and
+   callbacks at the host boundary.
+4. **Edit the layout of the accepted result.** Keep the source binding,
+   applied inputs, pending recipe, requests, Auto and filter. Record
+   public name and axis changes for downstream readers, history, replay
+   and copied Python. Use one reversible installation for linked windows
+   and Undo. Retain the guard against a destructive data replacement.
+   Keep untracked lazy scans lazy. Prove these rules with a selection,
+   DerivativeTool and both MeshTool outputs before continuing.
+5. **Restore without accepting a calculation.** Keep the saved identity
+   when an editor opens. Preserve the recorded arrays and live links of
+   released outputs whose original settings are unknown. Use the next
+   successful calculation to bind an executable recipe. Restore the graph
+   after resolving input identities, including on Import and Duplicate.
+6. **Separate acquisition from history.** Keep the current watched
+   frame, inputs retained by calculations and deliberate history. An
+   unused frame must not retain its predecessor. Check this before and
+   after the first reader, edits and Save and Open.
+7. **Verify the boundary.** Exercise failed and superseded publications,
+   joins, missing inputs, partial figure refresh, closed windows and
+   worker completion. Check both Qt bindings. Compare with `4fc4afd49`
+   using 64, 384 and 1,536 recorded and live inputs. A visibility save
+   must write only the changed window. A new scan must check only its
+   affected readers. Status queries must not load arrays or approve code.
 
 ## Review priorities
 

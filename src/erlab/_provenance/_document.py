@@ -932,7 +932,9 @@ class GraphDocument(_Record):
         independent: bool = False,
         reports: Mapping[str, xr.Dataset | Callable[[], xr.Dataset]] | None = None,
         readers: Mapping[object, Iterable[str]] | None = None,
-        window_inputs: Callable[[str], tuple[DeclaredInput | EarlierStep, ...]]
+        window_inputs: Callable[
+            [str], tuple[tuple[DeclaredInput | EarlierStep, ...], bool]
+        ]
         | None = None,
     ) -> None:
         """Validate and attach entries without reading data or running a step."""
@@ -1223,9 +1225,8 @@ class GraphDocument(_Record):
                 # A checkpoint can hold a tool's output without its calculation.
                 if staged.has_calculation(uid):
                     continue
-                inputs = graph.declared_inputs(uid) or staged.resolve_inputs(
-                    window_inputs(old)
-                )
+                bindings, auto = window_inputs(old)
+                inputs = graph.declared_inputs(uid) or staged.resolve_inputs(bindings)
                 if old in self.selection_versions:
                     if len(inputs) != 1 or inputs[0].name is not None:
                         raise ValueError(
@@ -1240,7 +1241,7 @@ class GraphDocument(_Record):
                         ),
                     )
                 if inputs:
-                    reader = _PendingReader(inputs)
+                    reader = _PendingReader(inputs, auto=auto)
                     attach.declarations[uid] = reader
                     sources[uid] = reader.sources()
         graph._check_cycles(sources)

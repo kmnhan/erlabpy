@@ -920,6 +920,7 @@ def test_workspace_keeps_live_selection_settings_for_a_graph_checkpoint(
 
         manager.get_imagetool(uid)
         manager.get_imagetool(0).slicer_area.replace_source_data(scan + 10)
+        manager._flush_idle_work(force=True)
         assert child.source_state == "fresh"
         xr.testing.assert_identical(child.current_source_data(), (scan + 10).isel(z=1))
 

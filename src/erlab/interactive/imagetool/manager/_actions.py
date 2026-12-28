@@ -1352,6 +1352,7 @@ class _ActionsController:
                 replacement.provenance,
                 replay_source_data=replacement.replay_source,
                 preserve_filter=True,
+                new_source=True,
                 on_commit=commit_watch,
                 materialize=False,
             )

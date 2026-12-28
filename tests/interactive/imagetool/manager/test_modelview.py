@@ -807,8 +807,8 @@ def test_linked_child_imagetool_badge_is_interactive(
         delegate.updateEditorGeometry(editor, option, child_index)
         assert editor.geometry().right() < status_rect.left()
 
+        child_node._set_source_auto_update(False)
         with monkeypatch.context() as patch:
-            patch.setattr(child_node, "_source_auto_update", False)
             patch.setattr(
                 manager,
                 "dependency_status_for_uid",
@@ -835,6 +835,7 @@ def test_linked_child_imagetool_badge_is_interactive(
             finally:
                 dependency_painter.end()
 
+        child_node._set_source_auto_update(True)
         delegate._link_icon_cache.clear()
         canvas = QtGui.QPixmap(option.rect.size())
         canvas.fill(QtGui.QColor("white"))
@@ -2740,12 +2741,12 @@ def test_childtool_data_changed_deduplicates_descendant_refresh(
         )
         manager._workspace_controller._mark_workspace_clean()
 
-        propagated_uids: list[str] = []
+        resumed_uids: list[str] = []
         refreshed_uids: list[str | None] = []
         monkeypatch.setattr(
             manager._lineage_controller,
-            "_propagate_source_change_from_uid",
-            lambda changed_uid: propagated_uids.append(changed_uid),
+            "_resume_pending_source_refreshes",
+            lambda changed_uid: resumed_uids.append(changed_uid),
         )
         monkeypatch.setattr(
             manager.tree_view,
@@ -2759,14 +2760,14 @@ def test_childtool_data_changed_deduplicates_descendant_refresh(
         child_node._handle_tool_data_changed()
 
         assert manager._workspace_state.dirty_data == {uid}
-        assert propagated_uids == []
+        assert resumed_uids == []
         assert refreshed_uids == []
         assert manager._interaction_gate.has_work(("snapshot-token-refresh", uid))
         assert manager._interaction_gate.has_work(("tool-data-refresh", uid))
 
         manager._flush_idle_work(force=True)
 
-        assert propagated_uids == [uid]
+        assert resumed_uids == [uid]
         assert refreshed_uids == [uid]
 
 
@@ -2800,11 +2801,6 @@ def test_childtool_update_burst_rebuilds_selected_details_once(
             original_set_metadata_node(node)
 
         monkeypatch.setattr(manager, "_set_metadata_node", _record_metadata_rebuild)
-        monkeypatch.setattr(
-            manager._lineage_controller,
-            "_propagate_source_change_from_uid",
-            lambda _uid: None,
-        )
         manager._interaction_gate.note_activity()
 
         child_node = manager._child_node(uid)
