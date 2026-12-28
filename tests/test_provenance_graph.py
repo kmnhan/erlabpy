@@ -8321,7 +8321,11 @@ def test_reading_a_failed_auto_result_does_not_retry_it():
         attempts.append(uid)
         raise ValueError("No data")
 
-    graph = ProvenanceGraph(refresh_declared=fail)
+    seen = []
+    graph = ProvenanceGraph(
+        refresh_declared=fail,
+        source_state_changed=lambda uid: seen.append(graph.source_state(uid)),
+    )
     first = graph.add_source("scan", xr.DataArray(1))
     graph.declare_inputs(
         "cut", (DeclaredInput(Follow("scan"), revision_id=first),), auto=True
@@ -8329,11 +8333,14 @@ def test_reading_a_failed_auto_result_does_not_retry_it():
     graph.replace("scan", Recipe.bind(Scale(2), Follow("scan")))
     assert graph.source_state("cut") == "unavailable"
     assert graph.auto_error("cut") == "No data"
+    assert seen == ["stale", "unavailable"]
     graph.adopt_checkpoint("cut", "original", xr.DataArray(1))
     assert attempts == ["cut"]
     assert graph.source_state("cut") == "unavailable"
     graph.replace("scan", Recipe.bind(Scale(2), Follow("scan")))
     assert attempts == ["cut", "cut"]
+    graph.set_auto("cut", enabled=False)
+    assert seen[-1] == "stale"
 
 
 def test_status_reads_do_not_query_live_windows():
@@ -8680,6 +8687,22 @@ def test_checkpoint_rejects_cycle_through_a_live_recipe():
     assert graph.current_revision("twice") == twice
     assert graph.followers("scan") == ("twice",)
     assert not graph.followers("twice")
+
+
+def test_installing_a_checkpoint_does_not_complete_a_pending_selection(graph):
+    from contextlib import nullcontext
+
+    from erlab._provenance._graph import CapturedCheckpoint
+
+    raw = graph.add_source("scan", xr.DataArray(1))
+    inputs = (DeclaredInput(Follow("scan"), revision_id=raw),)
+    graph.declare_inputs("cut", inputs)
+    graph.adopt_checkpoint("cut", "first", xr.DataArray(1))
+    graph.set_checkpoint_stale("cut", stale=True)
+    peer = CapturedCheckpoint("cut", "restored", xr.DataArray(1), inputs=inputs)
+    graph.change_history([], install_peers=nullcontext(Installation((peer,))))
+    assert graph.source_state("cut") == "stale"
+    assert graph.dependency_status("cut") == "current"
 
 
 def test_checkpoints_cannot_create_a_cycle_together(graph):

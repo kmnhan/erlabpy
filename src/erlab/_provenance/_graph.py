@@ -997,6 +997,9 @@ class CapturedCheckpoint:
     display: ToolProvenanceOperation | DisplayFilter | None = None
     backing: FileVersion | None = None
     inputs: tuple[DeclaredInput, ...] = ()
+    # A restored checkpoint can have exactly the same inputs as a new selection.
+    # Only an evaluated selection supplies its operand here.
+    selection: DeclaredInput | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1721,8 +1724,10 @@ class _Publication:
         graph._entry_roots.update(self.roots)
         self.publish_inputs()
         for uid in self.accepted:
-            graph._stale.pop(uid, None)
-            if uid in graph._pending_refreshes:
+            if (
+                graph._stale.pop(uid, None) is not None
+                or uid in graph._pending_refreshes
+            ):
                 self.notify.append(uid)
         for uid in self.stale:
             prior = graph._stale.get(uid)
@@ -2226,24 +2231,32 @@ class ProvenanceGraph:
             raise KeyError(revision_id)
         return revision_id not in self._displayed
 
+    def _input_version_changes(self, item: DeclaredInput) -> tuple[bool, bool]:
+        """Check availability and version using the identifier the reader took."""
+        uid = item.source.entry_id
+        if item.revision_id is not None and self.has_source(uid):
+            return uid not in self._entries, not self._uses_version(
+                item.source, item.revision_id
+            )
+        if self._snapshot_token is not None:
+            # A first read can give the same snapshot a revision ID.
+            token = self._snapshot_token(uid, item.source.role)
+            return token is None, (
+                token is not None
+                and item.snapshot_token is not None
+                and token != item.snapshot_token
+            )
+        return uid not in self._entries and uid not in self._declared, False
+
     def _input_changes(self, reader: _PendingReader) -> tuple[bool, bool, bool]:
         """Check direct operands against their accepted versions and availability."""
         missing = changed = blocked = False
         for item in reader.inputs:
-            uid = item.source.entry_id
-            if (state := self._stale.get(uid)) is not None:
+            if (state := self._stale.get(item.source.entry_id)) is not None:
                 changed = True
                 blocked |= state.unavailable
-            if item.revision_id is not None and self.has_source(uid):
-                absent = uid not in self._entries
-                changed |= not self._uses_version(item.source, item.revision_id)
-            elif self._snapshot_token is not None:
-                token = self._snapshot_token(uid, item.source.role)
-                absent = token is None
-                if token is not None and item.snapshot_token is not None:
-                    changed |= token != item.snapshot_token
-            else:
-                absent = uid not in self._entries and uid not in self._declared
+            absent, different = self._input_version_changes(item)
+            changed |= different
             missing |= absent
             blocked |= absent and item.requires_live
         return missing, changed, blocked
@@ -2560,15 +2573,15 @@ class ProvenanceGraph:
             return
         # An explicit edit replaces the bindings. A first read must preserve them.
         if publication is not None:
-            inputs = checkpoint.inputs
-            if len(inputs) == 1 and inputs[0].name is None:
-                selected = inputs[0]
-                if selected != self.selection_input(selected.source):
+            if (selected := checkpoint.selection) is not None:
+                if checkpoint.inputs:
+                    raise ValueError("A selection supplies its own input")
+                if any(self._input_version_changes(selected)):
                     raise _SupersededEvaluation("The selection's input changed")
                 publication.accept(entry_id, selected)
             else:
                 publication.declarations[entry_id] = (
-                    _PendingReader(inputs) if inputs else None
+                    _PendingReader(checkpoint.inputs) if checkpoint.inputs else None
                 )
         self._publish_adopted(
             entry_id,
@@ -4861,7 +4874,7 @@ class ProvenanceGraph:
             if pending.auto != enabled:
                 self._declared[entry_id] = replace(pending, auto=enabled)
                 self._generation += 1
-        self._auto_errors.pop(entry_id, None)
+        self._set_auto_error(entry_id, None)
         if enabled and entry_id in self._stale:
             self._queue_auto([entry_id])
         else:
@@ -5782,6 +5795,21 @@ class ProvenanceGraph:
             # Another input must not restart a failed result or its descendants.
             self._forget_refreshes(cancelled)
 
+    def _set_auto_error(self, entry_id: str, error: str | None) -> None:
+        """Notify the same observers as an input change when Auto fails or recovers."""
+        if error is None and entry_id not in self._auto_errors:
+            return
+        before = self.source_state(entry_id)
+        if error is None:
+            self._auto_errors.pop(entry_id, None)
+        else:
+            self._auto_errors[entry_id] = error
+        if self._source_state_changed is not None and before != self.source_state(
+            entry_id
+        ):
+            with self.deliver():
+                notify_after_commit(self._source_state_changed, entry_id)
+
     def auto_error(self, entry_id: str) -> str | None:
         """Return the last automatic refresh error for this entry."""
         if entry_id not in self._entries and entry_id not in self._declared:
@@ -5816,10 +5844,12 @@ class ProvenanceGraph:
                 try:
                     self._post(self._run_auto)
                 except Exception as exc:
-                    for entry_id in self._auto_pending:
-                        self._auto_errors[entry_id] = f"Could not schedule Auto: {exc}"
-                    self._auto_pending.clear()
+                    pending, self._auto_pending = self._auto_pending, {}
                     self._auto_scheduled = False
+                    for entry_id in pending:
+                        self._set_auto_error(
+                            entry_id, f"Could not schedule Auto: {exc}"
+                        )
         finally:
             self._posting_auto = False
 
@@ -5857,7 +5887,7 @@ class ProvenanceGraph:
                     # change or an explicit retry will queue the entry again.
                     self._auto_pending.pop(entry_id, None)
                     if entry_id in self._stale and self.auto_enabled(entry_id):
-                        self._auto_errors[entry_id] = failure_message(exc)
+                        self._set_auto_error(entry_id, failure_message(exc))
         finally:
             self._auto_scheduled = False
         self._queue_auto(next_pass)
@@ -6186,7 +6216,7 @@ class ProvenanceGraph:
         if isinstance(exc, (CancelledError, _SupersededEvaluation)):
             return
         if command.automatic:
-            self._auto_errors[command.entry_id] = failure_message(exc)
+            self._set_auto_error(command.entry_id, failure_message(exc))
             if all(
                 other.automatic
                 or (other.is_cancelled is not None and other.is_cancelled())

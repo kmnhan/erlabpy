@@ -3055,8 +3055,9 @@ def test_selection_edit_accepts_the_input_it_used(manager_context, monkeypatch, 
         )
 
 
-def test_new_frame_during_selection_edit_preserves_previous_selection(
-    manager_context, monkeypatch
+@pytest.mark.parametrize("replace", [False, True])
+def test_parent_read_or_replacement_during_selection_edit(
+    manager_context, monkeypatch, replace
 ):
     from erlab._provenance._graph import _SupersededEvaluation
 
@@ -3065,13 +3066,21 @@ def test_new_frame_during_selection_edit_preserves_previous_selection(
         controller = manager._provenance_edit_controller
         replay = controller._replay_candidate_result
 
-        def replace_during_edit(*args, **kwargs):
+        def read_during_edit(*args, **kwargs):
             result = replay(*args, **kwargs)
-            parent.slicer_area.replace_source_data(scan * 3)
+            if replace:
+                parent.slicer_area.replace_source_data(scan * 3)
+            else:
+                manager._operations.observe(parent)
             return result
 
-        monkeypatch.setattr(controller, "_replay_candidate_result", replace_during_edit)
+        monkeypatch.setattr(controller, "_replay_candidate_result", read_during_edit)
         edited = full_data(IselOperation(kwargs={"x": slice(2, 6)}))
+        if not replace:
+            controller._validate_and_replace(node, "source", edited)
+            xr.testing.assert_identical(node.current_public_data(), edited.apply(scan))
+            assert node.source_state == "fresh"
+            return
         with pytest.raises(_SupersededEvaluation):
             controller._validate_and_replace(node, "source", edited)
         assert node.source_state == "stale"

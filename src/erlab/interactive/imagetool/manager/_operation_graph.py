@@ -993,7 +993,8 @@ class _ManagedOperations(QtCore.QObject):
             self.revisions.graph_checkpoint(source),
             file_load=self._legacy_file_load(node),
             display=display,
-            inputs=(selection,)
+            selection=selection,
+            inputs=()
             if selection is not None
             else self.graph.resolve_inputs(self._window_inputs(node)),
         )
