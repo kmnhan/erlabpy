@@ -6872,6 +6872,116 @@ opening an editor or changing a layout does none of these.
    must write only the changed window. A new scan must check only its
    affected readers. Status queries must not load arrays or approve code.
 
+#### Results
+
+At `4fc4afd49`, the new tests reproduced a lost update on Rename, the
+rejected Transpose, incorrect data after Reset, a false update on opening
+an editor, failed recovery when a dimension returned and retained scan
+frames. The tests compare the arrays as well as the update state.
+
+The graph now accepts the versions read by a successful calculation.
+This includes a selection evaluated while updating a later result.
+A checkpoint read can give the same input a revision ID. It cannot
+complete the update. The graph checks affected readers after it installs
+all bindings and before it notifies the Manager. The Manager schedules
+Qt work and refreshes the affected rows.
+
+Rename and Transpose use the accepted source and filtered arrays.
+They keep the next calculation and any request to update. A linked
+change and its Undo each use one reversible installation. A released
+tool output retains its saved values until a calculation supplies a
+recipe. Code for export cannot take over the live input.
+
+CI exposed an edit that required a new selection input for a scalar
+assignment. The graph now applies that edit to the accepted image.
+The tests edit the same coordinate twice, revert it, save, reopen
+and refresh. The writer rebuilds the coordinate links when an edit
+changes them. The reader still checks those links.
+
+Opening an unchanged editor preserves its saved binding. Watched scans
+keep the current frame, inputs used by calculations and deliberate
+history. The tests check retention before workspace cleanup and after
+Open.
+
+#### Checks
+
+At `b0110eb76`, all 73 GitHub checks passed. Ruff, mypy and the test
+partition check passed locally. Each local run covered all 14,736 test
+IDs once. PyQt6 passed 14,721 and skipped 15. PySide6 passed 14,719
+and skipped 17.
+
+Additional local probes used an independent model to check 800,000
+input states across 200 graphs. The probe rolled back 1,990 reads.
+All 22,976 notifications saw the final update state. On each Qt
+binding, six sequences of 64 Manager actions checked both the selection
+and a result that used it. The sequences included 36 saves followed
+by Open. Nine more cases combined a filter on the parent with another
+on the selection, including Undo, Auto and Open.
+
+#### Measurements
+
+Each pair compares section 76 (`4fc4afd49`) with section 77
+(`b0110eb76`). The same M1 Pro ran both builds with Python 3.14.3
+and offscreen PyQt6. The return pass reversed the order of builds and
+workspace sizes. Each signed workspace contained 64 averages and a
+DerivativeTool. Each average used 1, 6 or 24 recorded or live inputs.
+
+Times are medians in milliseconds, except for the 95th percentile.
+Each row includes two full saves, ten warm opens and 128 refreshes
+per build. The first visibility save follows opening the saved editor.
+The repeated times cover 128 saves after warmup. Visibility measurements
+start at Save and stop at the completion callback.
+
+| Inputs | MB | Full save | Open | First visibility save | Repeated visibility save | 95th percentile | Refresh |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 recorded | 0.84 | 1,108 / 1,095 | 969 / 951 | 59.5 / 36.9 | 3.35 / 3.21 | 4.12 / 3.94 | 3.23 / 3.26 |
+| 384 recorded | 2.45 | 1,601 / 1,521 | 1,667 / 1,612 | 105.6 / 36.6 | 3.37 / 3.25 | 4.20 / 3.75 | 3.23 / 3.17 |
+| 1,536 recorded | 7.90 | 3,200 / 3,126 | 4,355 / 4,183 | 254.3 / 44.1 | 3.67 / 3.44 | 4.42 / 4.21 | 3.19 / 3.17 |
+| 64 live | 0.64 | 1,404 / 1,392 | 1,002 / 1,012 | 54.7 / 36.5 | 3.45 / 3.24 | 4.04 / 3.92 | 3.21 / 3.17 |
+| 384 live | 0.88 | 1,391 / 1,402 | 1,035 / 1,049 | 59.4 / 36.1 | 3.27 / 3.32 | 3.96 / 3.98 | 3.13 / 3.20 |
+| 1,536 live | 1.58 | 1,486 / 1,517 | 1,129 / 1,163 | 72.3 / 38.0 | 3.27 / 3.86 | 3.97 / 4.71 | 3.13 / 3.38 |
+
+All 12 first visibility saves used a full snapshot on section 76.
+Section 77 captured only the changed window from the first save
+onward. The revision IDs stayed the same. Across 768 repeated saves
+per build the median was 3.39 / 3.36 ms and the 95th percentile was
+4.14 / 4.21 ms.
+
+The 1,536 live input case took longer on section 77 in separate runs.
+I repeated it by alternating builds on copies of the same signed file.
+For 384 repeated saves per build, the median was 3.20 / 3.19 ms with
+the editor loaded and 3.16 / 3.18 ms with it unopened. A second check
+measured the save stages. With the editor loaded, the store took
+2.18 / 2.18 ms of the total 3.74 / 3.72 ms. Neither build read the
+metadata body, checked every object or requested window inputs during
+those repeated saves. The first save can still verify the metadata body.
+
+**Live inputs.** A change to the first of 24 scans took 1.83 / 1.68 ms
+and a change to the last took 1.86 / 1.71 ms in the alternating runs.
+Each scan supplied 64 results. These times include queued work and
+exclude recomputing the averages. The check read the update status of
+every result after each frame. Across the six workspace sizes, a watched
+frame took 9.83 / 9.72 ms and DerivativeTool Refresh took 3.18 / 3.22 ms.
+
+**Large workspace.** Adding a 1,200 × 512 × 512 Dask array of 32-bit
+floats to the 1,536 live input case produced a 1.02 GB file. The two
+full saves took 5.61 and 4.11 s on section 76 and 4.16 and 4.22 s on
+section 77. Four warm opens per build took a median 1.31 / 1.28 s.
+
+Immediate visibility saves took 3.87 / 4.00 ms for the small scan and
+4.03 / 4.19 ms for the volume. Starting the timer after 160 ms for
+the plots to settle gave 9.04 / 8.40 ms and 8.25 / 8.34 ms. Each
+measurement used 28 saves per build. After 64 saves each file grew by
+0.73 MB. Open preserved the signature, all 27 revisions and the status
+of all 64 results. Both arrays matched the originals in full.
+
+**Graph costs.** Refresh of two branches that join visited five inputs
+and ran four operations at both sizes. Across 1,024 timed updates per
+build and size, the median was 0.521 / 0.520 ms with 1,000 graph
+entries and 0.513 / 0.512 ms with 10,000. Registering 10,000 entries
+took 36.7 / 38.3 ms and retained 3.58 / 3.66 MB. Checking followers,
+ancestry and input state for one entry took 1.44 / 1.21 µs.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
