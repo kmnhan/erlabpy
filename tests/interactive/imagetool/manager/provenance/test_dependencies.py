@@ -967,7 +967,6 @@ def test_watched_frames_keep_only_consumed_inputs(manager_context, tmp_path, rea
         for frame in range(1, 101):
             manager._data_watched_update("scan", "kernel", scan + frame)
             manager._flush_idle_work(force=True)
-        manager._workspace_controller._discard_unreachable_provenance_revisions()
         check_frames()
         _reopen_history(manager, 0, tmp_path / "watched.itws")
         check_frames()

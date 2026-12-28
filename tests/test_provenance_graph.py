@@ -8570,6 +8570,40 @@ def test_resetting_a_filter_preserves_an_independent_tool_invalidation(
     assert graph.is_stale("copy")
 
 
+def test_export_code_cannot_replace_a_live_selection():
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._graph import CheckpointInputs
+
+    def inputs(key, _graph_revisions):
+        if key == "export":
+            return CheckpointInputs((scan,), (("data", Follow("scan"), scan),))
+        return CheckpointInputs()
+
+    graph = ProvenanceGraph(checkpoint_inputs=inputs)
+    scan = graph.add_source("scan", xr.DataArray(2))
+    parent = graph.add_source("parent", xr.DataArray(6))
+    selection = DeclaredInput(Follow("parent"), parent)
+    graph.declare_inputs("view", (selection,))
+    graph.adopt_checkpoint("view", "export", xr.DataArray(6))
+
+    restored = ProvenanceGraph(checkpoint_inputs=inputs)
+    GraphDocument.capture(graph).restore(
+        restored,
+        open_entries={uid: uid for uid in graph.entry_ids},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+        window_inputs=lambda uid: (((selection,) if uid == "view" else ()), False),
+    )
+    for current in (graph, restored):
+        assert current.image_input("view") == Follow("parent")
+        current.set_display_operation("scan", Scale(3))
+        assert not current.is_stale("view")
+        current.set_display_operation("parent", Scale(2))
+        assert current.is_stale("view")
+
+
 def test_first_read_of_a_stored_program_preserves_its_update_request():
     from erlab._provenance._graph import CheckpointInputs
 

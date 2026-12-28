@@ -48,7 +48,6 @@ from erlab._provenance._files import (
 from erlab._provenance._graph import (
     BatchCalculationError,
     CapturedCheckpoint,
-    CheckpointInputs,
     CheckpointProgram,
     CheckpointStep,
     Installation,
@@ -252,7 +251,7 @@ class _ManagedOperations(QtCore.QObject):
             read_file=_read_file,
             install=self._install,
             release_checkpoint=self.revisions.release_checkpoint,
-            checkpoint_inputs=self._checkpoint_inputs,
+            checkpoint_inputs=self.revisions.checkpoint_inputs,
             schedule_update=self._schedule_update,
             schedule_tool=self._schedule_tool,
             update_failed=self._update_failed,
@@ -297,17 +296,6 @@ class _ManagedOperations(QtCore.QObject):
                     raise CancelledError("The tool requires approval")
             reviewed.extend(placement.reviewed_entries)
         return tuple(reviewed)
-
-    def _checkpoint_inputs(
-        self, key: str, graph_revisions: Collection[str]
-    ) -> CheckpointInputs:
-        """Keep the parent binding of a released output with an export script."""
-        inputs = self.revisions.checkpoint_inputs(key, graph_revisions)
-        if inputs.links and (uid := self.revisions.owner(key)) is not None:
-            node = self.manager._tool_graph.nodes.get(uid)
-            if node is not None and node.is_imagetool and node.has_source_binding:
-                return CheckpointInputs(inputs.revisions)
-        return inputs
 
     def _authorize(self, entries: tuple[CodeTrustEntry, ...]) -> object | None:
         if (review := self._input_review) is not None and review.owners:
@@ -2658,19 +2646,21 @@ class _ManagedOperations(QtCore.QObject):
                 input_labels=labels,
             )
             return
+        spec = None
+        if checkpoint is not None:
+            spec = checkpoint(rollback, uid, publication, update)
+        elif update.revision.producer is None and (
+            update.source_changed or node is None
+        ):
+            spec = self.revisions.copy_provenance(update.revision.revision_id)
+
         if node is not None and (
             checkpoint is not None
             or (destination is not None and destination.layout is not None)
-            or (
-                update.recipe is None
-                and isinstance(update.revision.producer, Application)
-            )
+            # Reverting the last edit reveals the original checkpoint. It
+            # still has its live operand even though it has no producer.
+            or (update.recipe is None and self.graph.declared_inputs(uid))
         ):
-            spec = (
-                checkpoint(rollback, uid, publication, update)
-                if checkpoint is not None
-                else None
-            )
             node._replace_imagetool_data(
                 protected_data(update.data),
                 spec,
@@ -2682,14 +2672,7 @@ class _ManagedOperations(QtCore.QObject):
             spec = node.provenance_spec if update.revision.producer is None else None
         elif node is not None and isinstance(update.revision.producer, FileLoad):
             self._install_file(node, update, update.revision.producer)
-            spec = None
         else:
-            # Only an independent checkpoint needs a stored description.
-            spec = None
-            if checkpoint is not None:
-                spec = checkpoint(rollback, uid, publication, update)
-            elif update.revision.producer is None:
-                spec = self.revisions.copy_provenance(update.revision.revision_id)
             if node is None:
                 if destination is None or destination.window_options is None:
                     raise RuntimeError("The destination window is no longer available.")

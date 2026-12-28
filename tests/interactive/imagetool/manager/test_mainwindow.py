@@ -3600,8 +3600,11 @@ def test_metadata_editor_parses_remembered_missing_numeric_fields(
         assert isinstance(value, float)
 
 
+@pytest.mark.parametrize("pending", [False, True])
 def test_metadata_editor_updates_child_source_assignments(
     qtbot,
+    monkeypatch: pytest.MonkeyPatch,
+    pending: bool,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -3621,16 +3624,28 @@ def test_metadata_editor_updates_child_source_assignments(
             source_spec=full_data(AssignAttrsOperation(attrs={"seed": 1})),
         )
         child_node = manager._node_for_target(child_uid)
-        assert child_node.displayed_source_spec is not None
+        area = manager.get_imagetool(0).slicer_area
+        if pending:
+            area.replace_source_data(parent + 100)
+            manager._flush_idle_work(force=True)
+            assert child_node.source_state == "stale"
 
+        messages = _block_message_dialog(monkeypatch)
         assert manager._metadata_editor.apply_edits(
             {child_uid: (MetadataCellEdit(field, value="reference"),)}
-        )
+        ), messages
 
-        assert manager.get_imagetool(child_uid).slicer_area.data.attrs["sample"] == (
-            "reference"
-        )
-        assert "sample" not in manager.get_imagetool(0).slicer_area.data.attrs
+        expected = child.assign_attrs(sample="reference")
+        xr.testing.assert_identical(child_node.current_public_data(), expected)
+        assert "sample" not in area.data.attrs
+        if pending:
+            assert child_node.source_state == "stale"
+            assert manager._lineage_controller._refresh_source_chain_to_uid(child_uid)
+            xr.testing.assert_identical(
+                child_node.current_public_data(),
+                (parent + 100).assign_attrs(expected.attrs),
+            )
+        assert child_node.source_state == "fresh"
 
 
 def test_metadata_preserving_replacement_keeps_child_source_binding(

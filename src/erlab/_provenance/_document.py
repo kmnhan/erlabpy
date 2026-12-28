@@ -19,6 +19,7 @@ from erlab._provenance._graph import (
     _PendingReader,
     _Publication,
     _StoredRevision,
+    checkpoint_history,
     recorded_ancestry,
     recorded_display,
 )
@@ -909,9 +910,9 @@ class GraphDocument(_Record):
             },
             unfiltered_views=graph._unfiltered_views,
             selection_versions={
-                uid: (reader.inputs[0].revision_id, reader.inputs[0].snapshot_token)
+                uid: (selected.revision_id, selected.snapshot_token)
                 for uid, reader in graph._declared.items()
-                if len(reader.inputs) == 1 and reader.inputs[0].name is None
+                if (selected := reader.selection) is not None
             },
             pending_updates={
                 uid: state.request
@@ -1082,12 +1083,18 @@ class GraphDocument(_Record):
         owners = dict(readers or {})
         programs = {}
         if graph._checkpoint_inputs is not None:
+            # A tool's export script can refer to the original scan. Only the
+            # saved selection can decide which editor supplies the next result.
+            selections = {
+                checkpoint_history(revision(self.entries[uid].source), records)[0]
+                for uid in self.selection_versions.keys() & self.entries.keys()
+            }
             for key, record in records.items():
                 if record.record.producer is None:
                     operands = graph._checkpoint_inputs(key, records.keys())
                     # A detached program can read the result of another one.
                     # Resolve both in dependency order, regardless of save order.
-                    if operands.links is not None:
+                    if operands.links is not None and key not in selections:
                         programs[key] = operands
                         dependencies[key].update(
                             source.revision_id

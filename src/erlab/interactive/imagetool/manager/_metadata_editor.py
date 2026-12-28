@@ -1911,6 +1911,7 @@ class _MetadataEditorController(QtCore.QObject):
         self,
         target: int | str,
         edits: Sequence[MetadataCellEdit],
+        observations: contextlib.ExitStack,
     ) -> HistoryChange | _ValidatedProvenanceEdit | None:
         node = self.manager._node_for_target(target)
         operations = self.manager._operations
@@ -1982,6 +1983,11 @@ class _MetadataEditorController(QtCore.QObject):
             added_operations.append(AssignAttrsOperation(attrs=added_attrs))
         if not replacements and not added_operations:
             return None
+        if not isinstance(spec, str) and not replacements and node.has_source_binding:
+            # An assignment edits the accepted image. It can run before the first
+            # read of a selection or a tool whose original settings are unknown.
+            operations.observe(node, observations)
+            spec = operations.graph.source_revision(node.uid)
         if isinstance(spec, str):
             return HistoryChange(
                 node.uid,
@@ -2015,7 +2021,7 @@ class _MetadataEditorController(QtCore.QObject):
         if candidate is None:
             raise RuntimeError("The edited metadata has no provenance.")
 
-        terminal_edit = not removed_assignment
+        terminal_edit = scope == "display" and not removed_assignment
         if replacements:
             first_changed = next(
                 i for i, (key, _) in enumerate(operation_refs) if key in replacements
@@ -2026,8 +2032,14 @@ class _MetadataEditorController(QtCore.QObject):
             )
         slicer_area = self.manager.get_imagetool(target).slicer_area
         terminal_edit = terminal_edit and not slicer_area.has_active_filter
-        replay_source_data = node.resolved_replay_source_data()
-        if candidate.kind in {"full_data", "public_data", "selection"}:
+        replay_source_data = (
+            node.resolved_replay_source_data() if terminal_edit else None
+        )
+        if terminal_edit and candidate.kind in {
+            "full_data",
+            "public_data",
+            "selection",
+        }:
             if replay_source_data is None and not operation_refs:
                 replay_source_data = current
             elif replay_source_data is None:
@@ -2066,11 +2078,12 @@ class _MetadataEditorController(QtCore.QObject):
             with (
                 execution.capture_replay_sources() as publication,
                 contextlib.ExitStack() as approval,
+                contextlib.ExitStack() as observations,
             ):
                 changes = []
                 plans = []
                 for target, edits in edits_by_target.items():
-                    plan = self._plan_target_edit(target, edits)
+                    plan = self._plan_target_edit(target, edits, observations)
                     if isinstance(plan, HistoryChange):
                         changes.append(plan)
                     elif plan is not None:
@@ -2081,6 +2094,7 @@ class _MetadataEditorController(QtCore.QObject):
                     self.manager._workspace_controller.local_provenance_change()
                 )
                 editor._publish_history(changes, plans, publication, approval)
+                observations.pop_all()
         except Exception as exc:
             erlab.interactive.utils.MessageDialog.critical(
                 self.manager,

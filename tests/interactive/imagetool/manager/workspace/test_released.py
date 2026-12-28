@@ -1227,6 +1227,70 @@ def test_rename_preserves_pending_output_update(
         assert manager.get_imagetool(uid).slicer_area.displayed_data.name == "renamed"
 
 
+@pytest.mark.parametrize("case", ["filtered-selection", "derivative"])
+@pytest.mark.parametrize("revert", [False, True])
+def test_metadata_patch_on_a_pending_result(
+    manager_context, tmp_path, monkeypatch, case, revert
+):
+    from erlab.interactive.imagetool.manager._metadata_editor import (
+        MetadataCellEdit,
+        MetadataField,
+    )
+
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *args: pytest.fail(str(args[-1])),
+    )
+    path = _released_workspace(tmp_path, f"v3.30.1-{case}")
+    with manager_context() as manager:
+        graph = _open(manager, path)
+        scan = manager.get_imagetool(0).slicer_area
+        (uid,) = manager._node_for_target(0)._childtool_indices
+        if case == "derivative":
+            editor = uid
+            manager.get_childtool(editor)
+            (uid,) = manager._child_node(editor)._childtool_indices
+        area = manager.get_imagetool(uid).slicer_area
+        if case == "filtered-selection":
+            area.transpose_main_image()
+        original = area.displayed_data.copy(deep=True)
+        sources = graph.live_sources(uid)
+
+        scan.replace_source_data(scan.displayed_data * 2)
+        manager._flush_idle_work(force=True)
+        if case == "derivative":
+            assert manager._lineage_controller._refresh_source_chain_to_uid(editor)
+        assert graph.source_state(uid) == "stale"
+
+        field = MetadataField(kind="attribute", name="sample")
+        for value in ("sample", "reference"):
+            assert manager._metadata_editor.apply_edits(
+                {uid: (MetadataCellEdit(field, value=value),)}
+            )
+            xr.testing.assert_identical(
+                area.displayed_data, original.assign_attrs(sample=value)
+            )
+            assert graph.live_sources(uid) == sources
+            assert graph.source_state(uid) == "stale"
+
+        if revert:
+            assert manager._metadata_editor.apply_edits(
+                {uid: (MetadataCellEdit(field, revert=True),)}
+            )
+            xr.testing.assert_identical(area.displayed_data, original)
+
+        manager._workspace_controller.saving._save_workspace_document(path)
+        graph = _open(manager, path)
+        assert graph.source_state(uid) == "stale"
+        assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+        result = manager._child_node(uid).current_public_data()
+        xr.testing.assert_allclose(result, original * 2)
+        assert result.attrs.get("sample") == (None if revert else "reference")
+        assert graph.live_sources(uid) == sources
+        assert graph.source_state(uid) == "fresh"
+
+
 @pytest.mark.parametrize("automatic", [False, True])
 def test_layout_on_a_released_selection(
     manager_context, tmp_path, qtbot, monkeypatch, automatic

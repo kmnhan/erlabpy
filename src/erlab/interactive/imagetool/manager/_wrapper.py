@@ -1965,12 +1965,9 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
     ) -> ToolProvenanceSpec | None:
         source_spec = self.source_spec
-        # The editor needs the same selection and trailing layout that Refresh
-        # applies. Reading the rows does not change the stored selection.
-        if source_spec is not None and (
-            layout := self.graph.checkpoint_layout(self.uid)
-        ):
-            source_spec = source_spec.append_operations(*layout)
+        # The editor and Refresh use the same steps after the selection.
+        if source_spec is not None and (steps := self.graph.checkpoint_steps(self.uid)):
+            source_spec = source_spec.append_operations(*steps)
         if self.imagetool is not None:
             return self.slicer_area.displayed_live_source_spec(source_spec)
         return source_spec
