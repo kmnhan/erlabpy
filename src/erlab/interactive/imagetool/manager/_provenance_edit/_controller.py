@@ -112,6 +112,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
+    from erlab._provenance._records import DeclaredInput
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive.imagetool.manager._extensions._execution import (
         _ReplaySourceCapture,
@@ -2387,8 +2388,10 @@ class _ProvenanceEditController:
                 views.append(
                     signals.enter_context(edit.node._stage_data_installation(rollback))
                 )
-                self._apply_validated_edit(edit, installation=revisions)
-                checkpoint, bind = operations.history_checkpoint(edit.node, revisions)
+                selected = self._apply_validated_edit(edit, installation=revisions)
+                checkpoint, bind = operations.history_checkpoint(
+                    edit.node, revisions, selected
+                )
                 checkpoints.append(checkpoint)
                 bindings.append(bind)
                 installed[edit.node.uid] = edit.node.snapshot_token
@@ -4276,7 +4279,7 @@ class _ProvenanceEditController:
         edit: _ValidatedProvenanceEdit,
         *,
         installation: contextlib.ExitStack,
-    ) -> None:
+    ) -> DeclaredInput | None:
         if edit.recorded_revision is not None:
             original_spec = edit.recorded_revision.provenance_spec
             unchanged_recipe = _same_bound_provenance(
@@ -4303,7 +4306,7 @@ class _ProvenanceEditController:
                 restored_revision_id=restored,
                 installation=installation,
             )
-            return
+            return None
         replacement_filter = (
             edit.node.slicer_area._replacement_filter(
                 typing.cast("ToolProvenanceOperation", edit.filter_operation), edit.data
@@ -4320,19 +4323,19 @@ class _ProvenanceEditController:
             replay.commit_revisions(store)
             for key in replay.revisions.revision_ids:
                 installation.callback(store.discard_unpublished, key)
+        selected = None
         if edit.scope == "source":
             live_spec = require_live_source_spec(edit.spec)
-            if live_spec is None or node.image_source_uid is None:
+            if live_spec is None or replay is None or replay.selection is None:
                 raise RuntimeError("Source-bound edits need live source provenance")
-            parent = node.image_source()
-            parent_data = parent.current_source_data()
-            displayed = parent.derive_provenance(live_spec, parent_data)
+            selected, parent_data = replay.selection
+            displayed = node.image_source().derive_provenance(live_spec, parent_data)
             node.revision_id_for_role("source", rollback=installation)
             with node._suspend_snapshot_updates():
                 node.set_source_binding(
                     live_spec,
                     auto_update=node.source_auto_update,
-                    state="fresh",
+                    state=None,
                     provenance_spec=displayed,
                 )
             node._replace_imagetool_data(
@@ -4360,6 +4363,7 @@ class _ProvenanceEditController:
                 edit.node.slicer_area._apply_recorded_filter(
                     replacement_filter, update=True, emit_edited=True, preview=False
                 )
+        return selected
 
     def _file_load_batch_peers(
         self,
@@ -4438,8 +4442,11 @@ class _ProvenanceEditController:
                 self._replay_file_candidate(spec, files=files), spec
             )
         if spec.is_live_source:
-            if scope == "source" and node.image_source_uid is not None:
+            selection = None
+            if scope == "source" and (parent := node.image_source_uid) is not None:
                 parent_data = node.image_source().current_source_data()
+                graph = self._manager._operations.graph
+                selection = graph.selection_input(Follow(parent)), parent_data
             else:
                 parent_data = node.resolved_replay_source_data()
             if parent_data is None:
@@ -4452,6 +4459,7 @@ class _ProvenanceEditController:
                     authorization=authorization,
                 ),
                 spec,
+                selection=selection,
             )
         if spec.kind == "script":
             external_input_names = script_replay_source_input_names(spec)

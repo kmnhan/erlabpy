@@ -4048,8 +4048,13 @@ def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs(changed):
 
 
 def test_auto_failure_is_isolated_and_retried_on_next_change(graph):
+    from erlab._provenance._operations import RenameOperation
+
+    attempts = []
+
     class FailOnTwo(Scale):
         def apply(self, data):
+            attempts.append(data.item())
             if data.item() == 2:
                 raise ValueError("input equals two")
             return super().apply(data)
@@ -4066,11 +4071,14 @@ def test_auto_failure_is_isolated_and_retried_on_next_change(graph):
     assert graph.is_stale("C")
     assert graph.entry("D").revision_id != d0
     assert graph.auto_error("B") == "input equals two"
+    graph.apply_layout({"B": RenameOperation(name="cut")})
+    assert attempts == [1, 2]
+    assert graph.source_state("B") == "unavailable"
     graph.replace("A", Recipe.bind(Scale(2), Follow("A")))
     assert graph.auto_error("B") is None
     assert not graph.is_stale("C")
     xr.testing.assert_identical(
-        graph.data(graph.entry("C").revision_id), xr.DataArray(24)
+        graph.data(graph.entry("C").revision_id), xr.DataArray(24, name="cut")
     )
 
 
@@ -8304,6 +8312,28 @@ def test_layout_keeps_the_pending_recipe_and_accepted_filter(graph):
     refreshed = graph.refresh("result")
     xr.testing.assert_identical(graph.data(refreshed), expected * 15)
     assert not graph.is_stale("result")
+
+
+def test_reading_a_failed_auto_result_does_not_retry_it():
+    attempts = []
+
+    def fail(uid):
+        attempts.append(uid)
+        raise ValueError("No data")
+
+    graph = ProvenanceGraph(refresh_declared=fail)
+    first = graph.add_source("scan", xr.DataArray(1))
+    graph.declare_inputs(
+        "cut", (DeclaredInput(Follow("scan"), revision_id=first),), auto=True
+    )
+    graph.replace("scan", Recipe.bind(Scale(2), Follow("scan")))
+    assert graph.source_state("cut") == "unavailable"
+    assert graph.auto_error("cut") == "No data"
+    graph.adopt_checkpoint("cut", "original", xr.DataArray(1))
+    assert attempts == ["cut"]
+    assert graph.source_state("cut") == "unavailable"
+    graph.replace("scan", Recipe.bind(Scale(2), Follow("scan")))
+    assert attempts == ["cut", "cut"]
 
 
 def test_status_reads_do_not_query_live_windows():

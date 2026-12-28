@@ -38,6 +38,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance._files import _LoadSourceDetails
     from erlab._provenance._model import ToolProvenanceSpec
+    from erlab._provenance._records import DeclaredInput
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
     from erlab.interactive.imagetool.manager import ImageToolManager
     from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
@@ -73,6 +74,7 @@ class _ProvenanceReplayResult:
     data: xr.DataArray
     provenance_spec: ToolProvenanceSpec
     revisions: _ProvenanceRevisionStore | None = None
+    selection: tuple[DeclaredInput, xr.DataArray] | None = None
 
     def commit_revisions(self, store: _ProvenanceRevisionStore) -> None:
         if self.revisions is not None:

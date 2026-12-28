@@ -1965,6 +1965,12 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
     ) -> ToolProvenanceSpec | None:
         source_spec = self.source_spec
+        # The editor needs the same selection and trailing layout that Refresh
+        # applies. Reading the rows does not change the stored selection.
+        if source_spec is not None and (
+            layout := self.graph.checkpoint_layout(self.uid)
+        ):
+            source_spec = source_spec.append_operations(*layout)
         if self.imagetool is not None:
             return self.slicer_area.displayed_live_source_spec(source_spec)
         return source_spec
@@ -2777,8 +2783,11 @@ class _ManagedWindowNode(QtCore.QObject):
         key = operations.current_history(self)
         if key is not None and (
             not self.is_imagetool
-            or operations.graph.history_output_name(key) is not None
             or operations.graph.has_recipe(self.uid)
+            or (
+                source_spec is None
+                and operations.graph.history_output_name(key) is not None
+            )
         ):
             rows = history_rows(operations, self.uid, key, source_label_resolver)
         elif source_spec is not None and self.image_source_uid is not None:

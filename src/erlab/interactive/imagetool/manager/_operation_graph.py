@@ -980,7 +980,10 @@ class _ManagedOperations(QtCore.QObject):
         self._tokens[uid] = node.snapshot_token
 
     def history_checkpoint(
-        self, node: _ManagedWindowNode, rollback: ExitStack
+        self,
+        node: _ManagedWindowNode,
+        rollback: ExitStack,
+        selection: DeclaredInput | None,
     ) -> tuple[CapturedCheckpoint, Callable[[], None]]:
         """Capture a host input. Only bind the window after the graph commits."""
         source, display = self._checkpoint_source(node, rollback=rollback)
@@ -990,7 +993,9 @@ class _ManagedOperations(QtCore.QObject):
             self.revisions.graph_checkpoint(source),
             file_load=self._legacy_file_load(node),
             display=display,
-            inputs=self.graph.resolve_inputs(self._window_inputs(node)),
+            inputs=(selection,)
+            if selection is not None
+            else self.graph.resolve_inputs(self._window_inputs(node)),
         )
 
         return checkpoint, functools.partial(self._bind_observed, node)

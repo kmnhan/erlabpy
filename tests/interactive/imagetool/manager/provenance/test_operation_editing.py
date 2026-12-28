@@ -2997,6 +2997,89 @@ def test_manager_interpolation_promotion_pins_detached_replay_source(
         xr.testing.assert_identical(rebuilt, operation.apply(data))
 
 
+def _selection_for_edit(manager):
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"), name="scan")
+    index = manager.add_imagetool(
+        erlab.interactive.imagetool.ImageTool(scan), show=False
+    )
+    initial = full_data(IselOperation(kwargs={"x": slice(0, 3)}))
+    uid = manager.add_imagetool_child(
+        erlab.interactive.imagetool.ImageTool(initial.apply(scan)),
+        index,
+        source_spec=initial,
+        show=False,
+    )
+    return scan, manager._node_for_target(index), manager._child_node(uid)
+
+
+@pytest.mark.parametrize("layout", [False, True])
+def test_selection_edit_accepts_the_input_it_used(manager_context, monkeypatch, layout):
+    with manager_context() as manager:
+        scan, parent, node = _selection_for_edit(manager)
+        graph = manager._operations.graph
+        graph.set_checkpoint_stale(node.uid, stale=True)
+        if layout:
+            node.name = "cut"
+            node.slicer_area.transpose_main_image()
+        parent.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="minmax"), emit_edited=True
+        )
+        assert graph.dependency_status(node.uid) == "changed"
+
+        controller = manager._provenance_edit_controller
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.scope == "source" and row.edit_ref is not None
+        )
+        assert controller._can_edit_row(node, row)[0]
+        edit = IselOperation(kwargs={"x": slice(2, 6)})
+        monkeypatch.setattr(controller, "_edited_native_operations", lambda *_: (edit,))
+        read = Mock(wraps=parent.current_source_data)
+        monkeypatch.setattr(parent, "current_source_data", read)
+        controller._edit_operation_row(node, row)
+        read.assert_called_once_with()
+        assert graph.source_state(node.uid) == "fresh"
+        assert graph.dependency_status(node.uid) == "current"
+        expected = edit.apply(parent.slicer_area.displayed_data)
+        xr.testing.assert_identical(
+            node.current_public_data(), expected.T.rename("cut") if layout else expected
+        )
+
+        parent.slicer_area.apply_filter_operation(None, emit_edited=True)
+        assert graph.is_stale(node.uid)
+        assert manager._lineage_controller._refresh_source_chain_to_uid(node.uid)
+        expected = edit.apply(scan)
+        xr.testing.assert_identical(
+            node.current_public_data(), expected.T.rename("cut") if layout else expected
+        )
+
+
+def test_new_frame_during_selection_edit_preserves_previous_selection(
+    manager_context, monkeypatch
+):
+    from erlab._provenance._graph import _SupersededEvaluation
+
+    with manager_context() as manager:
+        scan, parent, node = _selection_for_edit(manager)
+        controller = manager._provenance_edit_controller
+        replay = controller._replay_candidate_result
+
+        def replace_during_edit(*args, **kwargs):
+            result = replay(*args, **kwargs)
+            parent.slicer_area.replace_source_data(scan * 3)
+            return result
+
+        monkeypatch.setattr(controller, "_replay_candidate_result", replace_during_edit)
+        edited = full_data(IselOperation(kwargs={"x": slice(2, 6)}))
+        with pytest.raises(_SupersededEvaluation):
+            controller._validate_and_replace(node, "source", edited)
+        assert node.source_state == "stale"
+        xr.testing.assert_identical(node.current_public_data(), scan[:3])
+        assert manager._lineage_controller._refresh_source_chain_to_uid(node.uid)
+        xr.testing.assert_identical(node.current_public_data(), scan[:3] * 3)
+
+
 def test_manager_interpolation_promotion_keeps_parent_source_binding(
     qtbot, monkeypatch: pytest.MonkeyPatch, manager_context
 ) -> None:
@@ -6079,6 +6162,7 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
         scope="source",
         data=data,
         spec=spec,
+        replay_result=result,
         filter_operation=NormalizeOperation(dims=("y",), mode="area"),
         metadata_operations=metadata_operations,
     )
@@ -6087,7 +6171,7 @@ def test_manager_provenance_edit_controller_live_replay_and_replace(
 
     parent.derive_provenance.assert_called_once_with(spec, parent_data)
     node.set_source_binding.assert_called_once_with(
-        spec, auto_update=True, state="fresh", provenance_spec=displayed
+        spec, auto_update=True, state=None, provenance_spec=displayed
     )
     node._replace_imagetool_data.assert_called_once_with(
         data,
