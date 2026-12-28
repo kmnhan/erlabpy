@@ -1263,13 +1263,13 @@ def test_metadata_patch_on_a_pending_result(
             assert manager._lineage_controller._refresh_source_chain_to_uid(editor)
         assert graph.source_state(uid) == "stale"
 
-        field = MetadataField(kind="attribute", name="sample")
-        for value in ("sample", "reference"):
+        field = MetadataField(kind="coordinate", name="temperature")
+        for value in (10.0, 20.0):
             assert manager._metadata_editor.apply_edits(
                 {uid: (MetadataCellEdit(field, value=value),)}
             )
             xr.testing.assert_identical(
-                area.displayed_data, original.assign_attrs(sample=value)
+                area.displayed_data, original.assign_coords(temperature=value)
             )
             assert graph.live_sources(uid) == sources
             assert graph.source_state(uid) == "stale"
@@ -1285,8 +1285,10 @@ def test_metadata_patch_on_a_pending_result(
         assert graph.source_state(uid) == "stale"
         assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
         result = manager._child_node(uid).current_public_data()
-        xr.testing.assert_allclose(result, original * 2)
-        assert result.attrs.get("sample") == (None if revert else "reference")
+        expected = original * 2
+        if not revert:
+            expected = expected.assign_coords(temperature=20.0)
+        xr.testing.assert_allclose(result, expected)
         assert graph.live_sources(uid) == sources
         assert graph.source_state(uid) == "fresh"
 

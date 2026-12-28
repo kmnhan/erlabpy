@@ -2277,6 +2277,8 @@ def _write_workspace_dataset_group_to_file(
         "compression",
         "compression_opts",
         "contiguous",
+        # Rebuild the links after an edit adds or removes a coordinate.
+        "coordinates",
         "fletcher32",
         "original_shape",
         "preferred_chunks",
