@@ -18,6 +18,7 @@ from erlab.interactive.imagetool.manager._workspace._arrays import (
 from erlab.interactive.imagetool.manager._workspace._store import WorkspaceStore
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
+    copy_full_code_for_uid,
     select_child_tool,
     select_tools,
     set_transform_launch_mode,
@@ -1227,7 +1228,11 @@ def test_rename_preserves_pending_output_update(
 
 
 @pytest.mark.parametrize("automatic", [False, True])
-def test_layout_on_a_released_selection(manager_context, tmp_path, qtbot, automatic):
+def test_layout_on_a_released_selection(
+    manager_context, tmp_path, qtbot, monkeypatch, automatic
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
     path = _released_workspace(tmp_path, "v3.30.1-filtered-selection")
     with manager_context() as manager:
         graph = _open(manager, path)
@@ -1245,6 +1250,20 @@ def test_layout_on_a_released_selection(manager_context, tmp_path, qtbot, automa
         node = manager._child_node(uid)
         assert node.source_auto_update == automatic
         xr.testing.assert_identical(node.current_public_data(), expected)
+
+        inputs = {}
+
+        def checkpoint_name(key, _reserved):
+            inputs["initial"] = ToolsNamespace(manager).checkpoint(key)
+            return "initial"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint_name)
+        code = copy_full_code_for_uid(monkeypatch, manager, uid)
+        replay = _exec_generated_code(code, inputs)
+        xr.testing.assert_identical(
+            replay[manager._operations.output_name(uid)], expected
+        )
+
         parent = manager.get_imagetool(0).slicer_area
         parent.replace_source_data(parent.displayed_data + 3)
         manager._flush_idle_work(force=True)

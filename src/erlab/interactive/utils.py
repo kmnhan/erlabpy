@@ -5466,7 +5466,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     if transaction.commit is not None:
                         transaction.commit()
                 except Exception:
-                    self.abort_source_refresh()
+                    self.abort_source_refresh(resume_pending=False)
                     raise
                 with self._provenance_mutation(
                     changed=transaction.script_inputs != self._script_inputs
@@ -5730,7 +5730,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             try:
                 return self.update_inputs(validated)
             except Exception:
-                self.abort_source_refresh()
+                self.abort_source_refresh(resume_pending=False)
                 raise
             finally:
                 self._source_refreshing = False

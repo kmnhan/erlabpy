@@ -3745,6 +3745,7 @@ def test_manager_concat_replace_can_remove_unpreserved_sources(
             pre_call=_replace_first_source_and_remove_others,
         )
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+        qtbot.wait_until(lambda: manager._child_node(child_uid).source_state == "fresh")
 
         assert list(manager._tool_graph.root_wrappers) == [0]
         assert child_uid in manager._tool_graph.nodes

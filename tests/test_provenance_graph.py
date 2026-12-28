@@ -8260,13 +8260,17 @@ def test_pending_readers_follow_only_their_declared_data_role(graph, observed):
 
 
 @pytest.mark.parametrize("requested", [False, True])
-def test_observation_cannot_accept_a_new_input(graph, requested):
+def test_observation_cannot_accept_a_new_input(requested):
+    changed = []
+    graph = ProvenanceGraph(source_state_changed=changed.append)
     raw = graph.add_source("scan", xr.DataArray(3))
     graph.declare_inputs("cut", (DeclaredInput(Follow("scan"), revision_id=raw),))
     graph.adopt_checkpoint("cut", "first", xr.DataArray(3))
-    graph.set_display_operation("scan", Scale(2))
     if requested:
         graph.set_checkpoint_stale("cut", stale=True)
+    changed.clear()
+    graph.set_display_operation("scan", Scale(2))
+    assert changed == ["cut"]
     graph.adopt_checkpoint("cut", "renamed", xr.DataArray(3, name="cut"))
     assert graph.source_state("cut") == "stale"
     assert graph.dependency_status("cut") == "changed"

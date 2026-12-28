@@ -716,16 +716,15 @@ def test_wrapper_source_data_replaced_uses_parent_fallback(
         wrapper = manager._tool_graph.root_wrappers[0]
         updated = test_data.copy(deep=True)
         updated.data = np.asarray(updated.data) * 7
-        reads = 0
+        reads = []
 
-        def read():
-            nonlocal reads
-            reads += 1
+        def read(role, **kwargs):
+            reads.append(role)
             return updated
 
-        monkeypatch.setattr(wrapper, "current_source_data", read)
+        monkeypatch.setattr(wrapper, "data_for_role", read)
         wrapper._handle_source_data_replaced(object())
-        assert reads == 0
+        assert not reads
         children = [
             manager.add_imagetool_child(
                 itool(test_data, manager=False, execute=False),
@@ -737,11 +736,16 @@ def test_wrapper_source_data_replaced_uses_parent_fallback(
             for _ in range(2)
         ]
 
-        # Registration reads the parent to compose each initial history.
-        reads = 0
+        reads.clear()
+        monkeypatch.setattr(
+            wrapper,
+            "current_source_data",
+            lambda: pytest.fail("Re-read a selected input"),
+        )
         wrapper._handle_source_data_replaced(object())
+        manager._flush_idle_work(force=True)
 
-        assert reads == 1
+        assert reads == ["displayed"]
         for uid in children:
             xr.testing.assert_identical(
                 manager._child_node(uid).current_public_data(), updated

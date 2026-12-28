@@ -1729,6 +1729,7 @@ class _Publication:
                 graph._stale[uid] = _CHANGED
             elif not prior.changed:
                 graph._stale[uid] = replace(prior, changed=True)
+                self.notify.append(uid)
         # A workspace can bind children before their parents. Reconcile only
         # after all new edges and accepted versions are visible.
         self.recheck.update(uid for uid, reader in self.declarations.items() if reader)
@@ -6530,7 +6531,9 @@ class ProvenanceGraph:
             old = self._entries.get(target)
             # Registration exposes an existing tool and its saved result. Its
             # readers already have an identity, even before the first array.
-            if result.registration is not None and value.calculation is not None:
+            if result.registration is not None and (
+                target in self._declared or self.has_followers(target)
+            ):
                 continue
             if (
                 value.calculation is not None

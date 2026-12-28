@@ -703,6 +703,7 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
     qtbot, tmp_path, manager_context, inspected_programs, monkeypatch, filtered
 ):
     from erlab._provenance._operations import BoxcarFilterOperation
+    from erlab.interactive.derivative import DerivativeTool
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
     from tests.interactive.imagetool.manager.provenance._common import (
         _manager_replay_file_spec,
@@ -711,8 +712,8 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
     path = tmp_path / "signed.itws"
     # Keep cursor values in the writer's float format on the first show.
     data = xr.DataArray(
-        np.arange(6.0).reshape(2, 3),
-        coords={"x": np.arange(2.0), "y": np.arange(3.0)},
+        np.arange(24.0).reshape(4, 6),
+        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
     )
     with manager_context() as manager:
         file = _manager_replay_file_spec(tmp_path / "scan.nc")
@@ -740,6 +741,9 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
             show=False,
         )
         expected = data + 2
+        tool = DerivativeTool(expected)
+        tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+        editor = manager.add_childtool(tool, script_inputs={"data": index}, show=False)
         if filtered:
             node = manager._node_for_target(index)
             operation = BoxcarFilterOperation(size={"x": 3})
@@ -757,6 +761,9 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
         assert _trust_uses_saved_signature(trust)
         assert any(e.location.startswith("revisions/") for e in trust.manifest.entries)
         node = manager._node_for_target(manager._tool_graph.displayed_indices[-1])
+        # Reading an unchanged editor must not invalidate the next display save.
+        assert manager._child_node(editor).tool_window is None
+        manager.get_childtool(editor)
         inspected_programs.clear()
         inspections = []
         inspect = workspace_trust.workspace_code_trust_manifest

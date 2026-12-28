@@ -766,10 +766,17 @@ class _ManagedWindowNode(QtCore.QObject):
 
         return attach_trust
 
+    def _record_tool_binding_change(self) -> None:
+        # Opening a saved editor reads the existing binding and references.
+        # Only a change of ownership invalidates a display save.
+        state = self.manager._workspace_state
+        if not state.loading_depth or self.pending_workspace_tool_payload is None:
+            state.binding_generation += 1
+
     def _claim_tool_window(self) -> None:
         """Make graph inputs available before any observer reads the workspace."""
         if self._tool_window is not None:
-            self.manager._workspace_state.binding_generation += 1
+            self._record_tool_binding_change()
             self._tool_window._set_managed_node(self)
 
     def _sync_manager_window_reference(self) -> None:
@@ -828,7 +835,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def _set_workspace_tool_data_references(
         self, references: Mapping[str, Mapping[str, typing.Any]]
     ) -> None:
-        self.manager._workspace_state.binding_generation += 1
+        self._record_tool_binding_change()
         self._workspace_tool_data_references = {
             variable_name: dict(reference)
             for variable_name, reference in references.items()
@@ -3231,21 +3238,18 @@ class _ManagedWindowNode(QtCore.QObject):
             self._source_binding = None
             self._source_auto_update = False
             self._output_id = None
-        self.set_displayed_provenance(provenance_spec, advance_snapshot=False)
-        self._replay_source_data = None
-        bind_revision_before_refresh = restored_revision_id is not None or bool(
-            metadata_operations
-        )
-        # Publish only after the source revision is bound. Otherwise the graph
-        # can capture a second checkpoint for the same restored values.
+        # Stop exposing the previous graph result before binding this display.
+        # Publish the token only after the new source revision is bound.
         if not self._suspend_snapshot_token_updates:
             self._stage_snapshot_token()
         if new_source:
-            # A new acquisition is independent of the preceding frame. Readers
-            # keep the revisions they used. Capture this one on its first read.
+            # Only readers and deliberate history retain the preceding frame.
             self._legacy_source_history_id = None
-            self._sync_input_readers()
-        elif restored_revision_id is not None:
+        self.set_displayed_provenance(provenance_spec, advance_snapshot=False)
+        bind_revision_before_refresh = restored_revision_id is not None or bool(
+            metadata_operations
+        )
+        if restored_revision_id is not None:
             self.restore_current_revision_id(restored_revision_id)
         elif metadata_operations:
             revision_id = self.manager._provenance_revisions.add_metadata_edit(
@@ -3260,7 +3264,7 @@ class _ManagedWindowNode(QtCore.QObject):
                     self.manager._provenance_revisions.discard_unpublished, revision_id
                 )
             self.restore_current_revision_id(revision_id)
-        else:
+        elif not new_source:
             self.revision_id_for_role(
                 "source",
                 primary_checkpoint_required=not self.has_source_binding,
@@ -3774,13 +3778,17 @@ class _ManagedWindowNode(QtCore.QObject):
         graph = operations.graph
         if graph.has_calculation(self.uid):
             return operations.update(self.uid, automatic=automatic)
-        if not self.has_source_binding:
+        if not graph.declared_inputs(self.uid):
             return False
         if self.window is None and self.pending_workspace_payload is None:
             if not graph.auto_blockers(self.uid):
                 self._set_source_state("unavailable")
             return False
-        if self.is_imagetool and not (parent := self.image_source()).is_imagetool:
+        if (
+            self.is_imagetool
+            and self.has_source_binding
+            and not (parent := self.image_source()).is_imagetool
+        ):
             if not parent.materialize_pending_workspace_payload():
                 self._set_source_state("unavailable")
                 return False

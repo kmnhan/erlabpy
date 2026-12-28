@@ -1876,12 +1876,16 @@ class _LineageController:
         return typing.cast("LiveInputResolver", _memoized_live_input_resolver(resolve))
 
     def _checkpoint_provenance(
-        self, node: _ManagedWindowNode | None, spec: ToolProvenanceSpec
+        self,
+        node: _ManagedWindowNode | None,
+        spec: ToolProvenanceSpec,
+        inputs: Mapping[Binding, tuple[str, xr.DataArray]],
     ) -> ToolProvenanceSpec | None:
         """Bind the description to the inputs installed in this command."""
         if node is not None and node.has_source_binding:
             parent = node.image_source()
-            data = parent.current_source_data()
+            _, raw = inputs[Follow(parent.uid)]
+            data = parent._finalize_script_input_data(raw)
             if node.source_binding is not None:
                 node._materialized_source_spec(data)
             return parent.derive_provenance(spec, data)

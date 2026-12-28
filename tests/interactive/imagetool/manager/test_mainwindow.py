@@ -5373,6 +5373,7 @@ def test_batch_filter_recomputes_child_after_parent_publication(
         dialog.sigma_spins["x"].setValue(1.0)
 
         assert manager.apply_batch_filter_dialog(dialog)
+        manager._flush_idle_work(force=True)
 
         xarray.testing.assert_identical(
             parent.slicer_area.displayed_data, parent_expected
@@ -5412,6 +5413,7 @@ def test_batch_filter_recomputes_child_after_parent_publication(
         )
 
         parent.slicer_area.apply_filter_operation(None, emit_edited=True)
+        manager._flush_idle_work(force=True)
         xarray.testing.assert_identical(child.slicer_area._data, source)
         xarray.testing.assert_identical(
             child.slicer_area.displayed_data, parent_expected

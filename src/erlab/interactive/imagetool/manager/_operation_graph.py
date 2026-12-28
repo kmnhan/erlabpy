@@ -1384,7 +1384,7 @@ class _ManagedOperations(QtCore.QObject):
                     )
                 else:
                     recorded = lineage._checkpoint_provenance(
-                        node, result.provenance_spec
+                        node, result.provenance_spec, inputs
                     )
                 if update is None or key != update.revision.revision_id:
                     self.revisions.add(
@@ -2289,13 +2289,10 @@ class _ManagedOperations(QtCore.QObject):
                     )
 
         previews: list[
-            tuple[_ManagedWindowNode, Callable[[], Callable[[], None] | None] | None]
+            tuple[
+                _ManagedWindowNode, Callable[[], Callable[[], None] | None] | None, bool
+            ]
         ] = []
-        changed_previews = {
-            update.entry_id
-            for update in updates
-            if update.calculation is not None and update.source_changed
-        }
         attachments: dict[_ManagedWindowNode, Callable[[], None]] = {}
         views: list[Callable[[], None]] = []
         added: dict[str, None] = {}
@@ -2331,7 +2328,7 @@ class _ManagedOperations(QtCore.QObject):
             # A child QObject can signal even if its editor is blocked. Never
             # change any live controls while an update can still be rejected.
             completed: list[Callable[[], None]] = []
-            for node, draw in previews:
+            for node, draw, _ in previews:
                 tool = node.tool_window
                 if tool is not None and node in attachments:
                     # Approval can update the fit and emit child control signals.
@@ -2356,9 +2353,9 @@ class _ManagedOperations(QtCore.QObject):
                 notify_after_commit(publish)
             for notify in completed:
                 notify_after_commit(notify)
-            for node, _ in previews:
+            for node, _, changed in previews:
                 notify_after_commit(self.manager.tree_view.refresh, node.uid)
-                if node.uid not in changed_previews:
+                if not changed:
                     continue
                 tool = node.tool_window
                 if tool is None:
@@ -2414,7 +2411,7 @@ class _ManagedOperations(QtCore.QObject):
                     application = update.calculation.application
                     if application is None or application.is_source_view:
                         # The window already displays this input and its calibration.
-                        previews.append((node, None))
+                        previews.append((node, None, update.source_changed))
                         continue
                 if node is not None:
                     if update.calculation is not None:
@@ -2446,7 +2443,7 @@ class _ManagedOperations(QtCore.QObject):
                             if tool is None
                             else tool._prepare_editor_change(update.calculation)
                         )
-                        previews.append((node, draw))
+                        previews.append((node, draw, update.source_changed))
                 else:
                     added[uid] = None
             with ExitStack() as notifications, approval.stack.pop_all() as review:
