@@ -813,7 +813,11 @@ class _ProvenanceRevisionStore:
 
     def selected_steps(
         self,
-        rows: Sequence[tuple[str, _ProvenanceDisplayRow, ToolProvenanceSpec | None]],
+        rows: Sequence[
+            tuple[
+                tuple[int, ...], str, _ProvenanceDisplayRow, ToolProvenanceSpec | None
+            ]
+        ],
         *,
         portable: bool,
     ) -> SelectedSteps | list[SelectedProvenanceScope]:
@@ -821,7 +825,7 @@ class _ProvenanceRevisionStore:
         from erlab._provenance._replay import ReplayGraphError
 
         graph = self.graph
-        if rows and all(row.block_revision is not None for _, row, _ in rows):
+        if rows and all(row.block_revision is not None for _, _, row, _ in rows):
             if graph is None:
                 raise ReplayGraphError("The recorded calculation is unavailable.")
             try:
@@ -831,8 +835,9 @@ class _ProvenanceRevisionStore:
                         (
                             typing.cast("str", row.block_revision),
                             typing.cast("int", ref.operation_index),
+                            row.script_input_path,
                         )
-                        for _, row, _ in rows
+                        for _, _, row, _ in rows
                         if (ref := row.replay_ref) is not None
                     ),
                     output_name=self.output_name,
@@ -853,7 +858,11 @@ class _ProvenanceRevisionStore:
             ],
             ToolProvenanceSpec,
         ] = {}
-        for uid, row, spec in rows:
+        # Fragments of authored code keep their order in the program. Insert
+        # each nested input immediately before the step that consumes it.
+        for _, uid, row, spec in sorted(
+            rows, key=lambda item: (*item[0], float("inf"))
+        ):
             ref = typing.cast("_ProvenanceStepRef", row.replay_ref)
             if row.block_revision is not None:
                 spec = self.recorded_spec(row.block_revision)

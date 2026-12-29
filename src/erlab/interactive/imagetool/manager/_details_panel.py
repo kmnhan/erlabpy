@@ -1295,26 +1295,14 @@ class _DetailsPanelController:
             iterator += 1
         return ordered
 
-    def _selected_operation_rows(self):
-        root_order: list[QtWidgets.QTreeWidgetItem] = []
-
-        def input_first_order(
-            item: QtWidgets.QTreeWidgetItem,
-        ) -> tuple[int | float, ...]:
-            path: list[int] = []
-            current = item
-            while (parent := current.parent()) is not None:
-                path.append(parent.indexOfChild(current))
-                current = parent
-            if current not in root_order:
-                root_order.append(current)
-            root_index = root_order.index(current)
-            # Inputs appear below their consumer in the tree, but execute first.
-            return (root_index, *reversed(path), float("inf"))
-
-        for item in sorted(
-            self._manager._selected_derivation_items(), key=input_first_order
-        ):
+    def _selected_derivation_scopes(
+        self,
+        *,
+        portable: bool = False,
+    ) -> SelectedSteps | list[SelectedProvenanceScope]:
+        rows = []
+        tree = self._manager.metadata_derivation_list
+        for item in self._manager._selected_derivation_items():
             row = typing.cast(
                 "_ProvenanceDisplayRow", item.data(0, _METADATA_DERIVATION_ROW_ROLE)
             )
@@ -1325,15 +1313,11 @@ class _DetailsPanelController:
             ref = row.replay_ref
             if ref is None or ref.kind != "operation":
                 continue  # Source and file headings are not calculations.
-            yield uid, row
-
-    def _selected_derivation_scopes(
-        self,
-        *,
-        portable: bool = False,
-    ) -> SelectedSteps | list[SelectedProvenanceScope]:
-        rows = []
-        for uid, row in self._selected_operation_rows():
+            position = []
+            index = tree.indexFromItem(item)
+            while index.isValid():
+                position.append(index.row())
+                index = index.parent()
             if (
                 uid is None
                 or (node := self._manager._tool_graph.nodes.get(uid)) is None
@@ -1344,7 +1328,7 @@ class _DetailsPanelController:
                 spec = self._manager._provenance_edit_controller._display_spec_for_row(
                     node, row
                 )
-            rows.append((uid, row, spec))
+            rows.append((tuple(reversed(position)), uid, row, spec))
         return self._manager._provenance_revisions.selected_steps(
             rows, portable=portable
         )

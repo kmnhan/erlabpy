@@ -404,9 +404,12 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
         )
 
 
-def test_manager_selected_derivation_step_payload_filters_rows() -> None:
+def test_manager_selected_derivation_step_payload_filters_rows(qtbot) -> None:
+    tree = QtWidgets.QTreeWidget()
+    qtbot.addWidget(tree)
+
     def item(row: _ProvenanceDisplayRow) -> QtWidgets.QTreeWidgetItem:
-        tree_item = QtWidgets.QTreeWidgetItem()
+        tree_item = QtWidgets.QTreeWidgetItem(tree)
         tree_item.setData(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE, row)
         return tree_item
 
@@ -484,6 +487,7 @@ def test_manager_selected_derivation_step_payload_filters_rows() -> None:
     manager = types.SimpleNamespace(
         _metadata_node_uid="node",
         _tool_graph=types.SimpleNamespace(nodes={"node": object()}),
+        metadata_derivation_list=tree,
         _selected_derivation_items=lambda: selected_items,
         _provenance_edit_controller=edit_controller,
         _provenance_revisions=_ProvenanceRevisionStore(),

@@ -772,16 +772,58 @@ class SelectedSteps(_Record):
     def capture(
         cls,
         graph: ProvenanceGraph,
-        blocks: Iterable[tuple[str, int]],
+        blocks: Iterable[tuple[str, int, tuple[int, ...]]],
         *,
         output_name: Callable[[str], str],
         input_names: Callable[[str], dict[str, str]],
         portable: Callable[[Mapping[str, str]], RecordedHistory] | None = None,
     ) -> typing.Self:
-        """Select accepted applications, including the layout between them."""
-        chosen: dict[str, DataRevision] = {}
+        """Copy the selected uses in input order, including intervening layouts."""
+        # A revision can appear in several branches. A selection identifies
+        # a use by its input path. Only uses with the same selected operands
+        # can share a calculation in the copy.
+        selected: dict[tuple[tuple[int, ...], str], str] = {}
+        shared: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
+        calls: dict[str, Application] = {}
         names = {}
-        for key, index in blocks:
+
+        def include(
+            key: str, step: Application, inputs: tuple[tuple[str, str], ...]
+        ) -> str:
+            if (key, inputs) in shared:
+                return shared[key, inputs]
+            # A portable operand can still refer to the original calculation.
+            # Never give a changed calculation the ID of that original.
+            copy_id = shared[key, inputs] = uuid.uuid4().hex
+            calls[copy_id] = replace(step, inputs=inputs)
+            return copy_id
+
+        def operand(path: tuple[int, ...], index: int, parent: str) -> str:
+            if index == 0 and (path, parent) in selected:
+                return selected[path, parent]  # Previous member of the same group.
+            path = (*path, index)
+            layouts = []
+            key = parent
+            while (path, key) not in selected:
+                previous = graph.revision(key).producer
+                if not isinstance(previous, Application) or not (
+                    previous.is_source_view
+                    or previous.operation.frame_action() in ("layout", "storage")
+                ):
+                    return parent
+                layouts.append((key, previous))
+                key = previous.inputs[0][1]
+                path = (*path, 0)
+            bound = selected[path, key]
+            for key, previous in reversed(layouts):
+                bound = include(key, previous, (("data", bound),))
+            return bound
+
+        # Order the selected inputs before each consumer, irrespective of
+        # the order of the rows in the view. Members of a group share a path.
+        for key, index, path in sorted(
+            blocks, key=lambda block: (*block[2], float("inf"), block[1])
+        ):
             block = graph.history_block(key)
             if block is None:
                 raise ValueError("The selected operation is no longer available.")
@@ -789,51 +831,35 @@ class SelectedSteps(_Record):
             ids = (*(step.inputs[0][1] for step in steps[1:]), key)
             if not 0 <= index < len(ids):
                 raise ValueError("The selected step has changed. Select it again.")
-            for member in ids if graph.has_display_filter(key) else (ids[index],):
-                chosen[member] = graph.revision(member)
-            names[ids[0]] = input_names(key)
-        if not chosen:
+            for i in range(len(steps)) if graph.has_display_filter(key) else (index,):
+                member = ids[i]
+                step = steps[i]
+                inputs = tuple(
+                    (slot, operand(path, n, parent))
+                    for n, (slot, parent) in enumerate(step.inputs)
+                )
+                result = selected[path, member] = include(member, step, inputs)
+                if i == 0:
+                    names[result] = input_names(key)
+        if not calls:
             raise ValueError("Select a calculation to copy.")
-        result = next(reversed(chosen))
-        for row in tuple(chosen.values()):
-            for _, key in typing.cast("Application", row.producer).inputs:
-                layouts = []
-                while key not in chosen:
-                    previous = graph.revision(key)
-                    operation = previous.producer
-                    if not isinstance(operation, Application) or not (
-                        operation.is_source_view
-                        or operation.operation.frame_action() in ("layout", "storage")
-                    ):
-                        break
-                    layouts.append(previous)
-                    key = operation.inputs[0][1]
-                if key in chosen:
-                    chosen.update((item.revision_id, item) for item in layouts)
-        # Stop at the selection boundary. The leftmost operand is supplied
-        # by the user on Paste. Other operands can carry recorded ancestry.
-        rows = recorded_ancestry(
-            (result,), lambda k: chosen.get(k) or DataRevision(k, None, False)
-        )
-        calls = [row for row in rows if isinstance(row.producer, Application)]
-        if len(chosen) != len(calls):
+        consumed = {parent for call in calls.values() for _, parent in call.inputs}
+        if calls.keys() - consumed != {result}:
             raise ValueError("Select connected steps that produce one result.")
         operations = strip_partial_operation_groups(
-            tuple(typing.cast("Application", row.producer).operation for row in calls)
+            tuple(call.operation for call in calls.values())
         )
-        step = typing.cast("Application", chosen[result].producer)
-        while (key := step.inputs[0][1]) in chosen:
-            step = typing.cast("Application", chosen[key].producer)
-        # The target supplies one argument. Two windows or two roles can share
-        # a revision without referring to the same argument. Keep that revision
-        # for all other inputs, including any portable file history.
+        step = calls[result]
+        while (key := step.inputs[0][1]) in calls:
+            step = calls[key]
+        # Replace every occurrence of the primary argument. Two windows or
+        # two roles of the same window can initially share one revision.
         primary = step.origin("data")
         argument = uuid.uuid4().hex
-        chosen[argument] = DataRevision(argument, None, False)
+        records = [DataRevision(argument, None, False)]
         auxiliary: dict[str, str] = {}
-        for row, op in zip(calls, operations, strict=True):
-            call = typing.cast("Application", row.producer)
-            inputs = []
+        for (copy_id, call), op in zip(calls.items(), operations, strict=True):
+            edges = []
             for origin, parent in call.recorded_inputs():
                 if (
                     parent == key
@@ -841,24 +867,26 @@ class SelectedSteps(_Record):
                     and origin.pinned == primary.pinned
                 ):
                     parent = argument
-                elif parent not in chosen and parent not in auxiliary:
+                elif parent not in calls and parent not in auxiliary:
                     auxiliary[parent] = output_name(parent)
-                inputs.append((origin.slot, parent))
-            chosen[row.revision_id] = replace(
-                row, producer=replace(call, operation=op, inputs=tuple(inputs))
+                edges.append((origin.slot, parent))
+            records.append(
+                DataRevision(
+                    copy_id, replace(call, operation=op, inputs=tuple(edges)), False
+                )
             )
         imported = ()
         if auxiliary and portable is not None:
             imported = ((portable(auxiliary), auxiliary),)
         else:
-            chosen.update((k, DataRevision(k, None, False)) for k in auxiliary)
+            records.extend(DataRevision(k, None, False) for k in auxiliary)
         history = RecordedHistory.capture(
-            tuple(chosen.values()),
-            {result: output_name(result)},
+            tuple(records),
+            {result: output_name(member)},
             input_names=names,
             imported=imported,
         )
-        return cls(history=history, selected=tuple(row.revision_id for row in calls))
+        return cls(history=history, selected=tuple(calls))
 
     @property
     def output_name(self) -> str:
