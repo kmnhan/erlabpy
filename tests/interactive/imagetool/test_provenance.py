@@ -2027,6 +2027,23 @@ def test_registered_provenance_define_operation_code_api() -> None:
     ] == []
     assert "_bound_script_statement_code" in ExtensionRoutineOperation.__dict__
 
+    # A second operand needs both execution and notebook support. A unary
+    # expression alone is insufficient even if it renders a valid preview.
+    base = ToolProvenanceOperation
+    for operation in _OPERATION_TYPES.values():
+        if operation.input_slots is base.input_slots:
+            continue
+        assert operation.dialog_input_role in {"displayed", "source"}
+        assert operation.apply_with_inputs is not base.apply_with_inputs, operation
+        assert any(
+            getattr(operation, method) is not getattr(base, method)
+            for method in (
+                "expression_code_with_inputs",
+                "statement_code_with_inputs",
+                "_statement_replay_code_with_inputs",
+            )
+        ), operation
+
 
 @pytest.mark.parametrize(
     "operation",

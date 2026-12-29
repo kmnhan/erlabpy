@@ -68,8 +68,11 @@ def test_all_builtin_calculations_have_a_workflow():
         if key != _saved_tools.FIGURE_COMPOSER_TOOL_ID and cls is not KspaceToolGUI:
             registered.add(cls)
     assert registered == {*_OUTPUTS, Fit1DTool, ResolutionTool}
+    base = erlab.interactive.utils.ToolWindow
     for cls in registered:
-        assert cls.update_inputs is erlab.interactive.utils.ToolWindow.update_inputs
+        assert cls.update_inputs is base.update_inputs
+        assert cls._launch_output_imagetool is base._launch_output_imagetool
+        assert cls._initial_calculation is not base._initial_calculation
         assert cls._uses_graph()
     assert declared == {
         (cls, output) for cls, outputs in _OUTPUTS.items() for output in outputs
@@ -364,7 +367,15 @@ def test_recorded_output_owns_calculation(
             "A passive action asked the editor to publish or supply a calculation"
         )
 
-    cls = type(manager.get_childtool(editor))
+    tool = manager.get_childtool(editor)
+    cls = type(tool)
+    # An editor restored from an older file might carry stale input metadata.
+    # All named outputs must keep the operands accepted by the graph.
+    original_inputs = tool.script_inputs
+    assert original_inputs
+    monkeypatch.setattr(tool, "_script_inputs", (ScriptInput(name="unrelated"),))
+    monkeypatch.setattr(tool, "_primary_input", "unrelated")
+    assert tool.script_inputs == original_inputs
     manager._node_for_target(editor).hide()
     accepted = graph.tool_result_revisions(editor)
     report = graph.tool_report(editor)
