@@ -366,7 +366,9 @@ class _ProvenanceEditController:
     ) -> tuple[_ProvenanceReorderSection, ...]:
         if scope == "graph":
             return spec._reorder_sections()
-        active_filter_ref = self._active_filter_ref(node, spec)
+        active_filter_ref = self._manager._operations.graph.active_filter_ref(
+            node.uid, spec
+        )
         return spec._reorder_sections(
             fixed_refs=(() if active_filter_ref is None else (active_filter_ref,))
         )
@@ -875,7 +877,9 @@ class _ProvenanceEditController:
                         "No editor is available for this complete operation group.",
                     )
                 return True, ""
-        active_filter_ref = self._active_filter_ref(node, spec)
+        active_filter_ref = self._manager._operations.graph.active_filter_ref(
+            node.uid, spec
+        )
         if (
             row.application_id is None
             and spec.kind == "script"
@@ -1609,7 +1613,10 @@ class _ProvenanceEditController:
                 )
                 if (
                     not session.row.script_input_path
-                    and self._active_filter_ref(node, spec) == ref
+                    and self._manager._operations.graph.active_filter_ref(
+                        node.uid, spec
+                    )
+                    == ref
                 ):
                     active_filter_ref = ref
             candidates.append(
@@ -2706,7 +2713,10 @@ class _ProvenanceEditController:
         active: DisplayFilter | ToolProvenanceOperation | None = None
         if row.application_id is not None:
             active = graph.display_filter_for_edit(node.uid, row.application_id)
-        elif not row.script_input_path and self._active_filter_ref(node, spec) == ref:
+        elif (
+            not row.script_input_path
+            and self._manager._operations.graph.active_filter_ref(node.uid, spec) == ref
+        ):
             active = operation
         if active is not None:
             self._edit_active_filter(node, active, dialog_match.dialog_cls)
@@ -3436,21 +3446,16 @@ class _ProvenanceEditController:
         active_filter_ref: _ProvenanceStepRef | None = None,
         filter_operation: ToolProvenanceOperation | None = None,
     ) -> PreparedEdit:
-        base_candidate = candidate
-        if retain_active_filter and filter_operation is None:
-            base_candidate, filter_operation = self._split_active_filter(
-                node,
-                candidate,
-                active_filter_ref=active_filter_ref,
-            )
         try:
-            with self._report_replay_errors(base_candidate):
+            with self._report_replay_errors(candidate):
                 return self._manager._operations.graph.prepare_edit(
                     node.uid,
                     scope,
-                    base_candidate,
+                    candidate,
                     authorization=authorization,
                     display=filter_operation,
+                    retain_filter=retain_active_filter,
+                    active_filter_ref=active_filter_ref,
                 )
         except _TrustedProvenanceReplayCancelled:
             raise
@@ -3559,58 +3564,6 @@ class _ProvenanceEditController:
                         f"{warning_details}"
                     )
                 raise
-
-    def _active_filter_ref(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-    ) -> _ProvenanceStepRef | None:
-        if node.imagetool is None:
-            return None
-        steps = node.slicer_area._display_filter_steps()
-        if steps:
-            operations = spec.operations
-            for start in range(len(operations) - len(steps), -1, -1):
-                if operations[start : start + len(steps)] == steps:
-                    # A filter is either the sole step or lies between two transposes.
-                    return _ProvenanceStepRef(
-                        "operation", operation_index=start + len(steps) // 2
-                    )
-        return None
-
-    def _split_active_filter(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-        *,
-        active_filter_ref: _ProvenanceStepRef | None = None,
-    ) -> tuple[
-        ToolProvenanceSpec,
-        ToolProvenanceOperation | None,
-    ]:
-        active_ref = active_filter_ref or self._active_filter_ref(node, spec)
-        if active_ref is None:
-            return spec, None
-        active_operation = spec._operation_for_ref(active_ref)
-        if active_operation is None:
-            return spec, None
-        index = typing.cast("int", active_ref.operation_index)
-        start, stop = index, index + 1
-        steps = node.slicer_area._display_filter_steps()
-        operations = spec.operations
-        # Remove the layout transposes with the filter, including when its
-        # parameters changed in the candidate spec.
-        if (
-            len(steps) == 3
-            and index > 0
-            and stop < len(operations)
-            and operations[index - 1] == steps[0]
-            and operations[stop] == steps[2]
-        ):
-            start -= 1
-            stop += 1
-        base_spec = spec._replace_operation_range_ref(active_ref, start, stop, ())
-        return base_spec, active_operation
 
     def _confirm_revert(self) -> bool:
         msg_box = QtWidgets.QMessageBox(self._manager)

@@ -6311,6 +6311,78 @@ class ProvenanceGraph:
             uid, scope, candidate, display=None if view is None else view.operation
         )
 
+    def _filter_steps(self, uid: str) -> tuple[ToolProvenanceOperation, ...]:
+        if uid in self:
+            stored = self._revisions[self.current_revision(uid)]
+            return tuple(step.operation for step in stored.display_applications())
+        return (
+            () if self._resources is None else self._resources.initial_filter_steps(uid)
+        )
+
+    def selection_history(self, uid: str) -> ToolProvenanceSpec | None:
+        """Expose exactly the accepted steps after the source selection."""
+        selected = self.declared_selection(uid)
+        spec = None if selected is None else selected.selection_spec()
+        if spec is not None:
+            if steps := self.checkpoint_steps(uid):
+                spec = spec.append_operations(*steps)
+            for operation in self._filter_steps(uid):
+                spec = spec.append_display_operation(operation)
+        return spec
+
+    def active_filter_ref(
+        self,
+        uid: str,
+        spec: ToolProvenanceSpec,
+    ) -> _ProvenanceStepRef | None:
+        """Locate the accepted display filter within a proposed history."""
+        from erlab._provenance._model import _ProvenanceStepRef
+
+        steps = self._filter_steps(uid)
+        if steps:
+            operations = spec.operations
+            for start in range(len(operations) - len(steps), -1, -1):
+                if operations[start : start + len(steps)] == steps:
+                    # A filter is either the sole step or lies between two transposes.
+                    return _ProvenanceStepRef(
+                        "operation", operation_index=start + len(steps) // 2
+                    )
+        return None
+
+    def _split_active_filter(
+        self,
+        uid: str,
+        spec: ToolProvenanceSpec,
+        *,
+        active_filter_ref: _ProvenanceStepRef | None = None,
+    ) -> tuple[
+        ToolProvenanceSpec,
+        ToolProvenanceOperation | None,
+    ]:
+        active_ref = active_filter_ref or self.active_filter_ref(uid, spec)
+        if active_ref is None:
+            return spec, None
+        active_operation = spec._operation_for_ref(active_ref)
+        if active_operation is None:
+            return spec, None
+        index = typing.cast("int", active_ref.operation_index)
+        start, stop = index, index + 1
+        steps = self._filter_steps(uid)
+        operations = spec.operations
+        # Remove the layout transposes with the filter, including when its
+        # parameters changed in the candidate spec.
+        if (
+            len(steps) == 3
+            and index > 0
+            and stop < len(operations)
+            and operations[index - 1] == steps[0]
+            and operations[stop] == steps[2]
+        ):
+            start -= 1
+            stop += 1
+        base_spec = spec._replace_operation_range_ref(active_ref, start, stop, ())
+        return base_spec, active_operation
+
     def prepare_edit(
         self,
         uid: str,
@@ -6319,12 +6391,18 @@ class ProvenanceGraph:
         *,
         authorization: object | None = None,
         display: ToolProvenanceOperation | None = None,
+        retain_filter: bool = False,
+        active_filter_ref: _ProvenanceStepRef | None = None,
     ) -> PreparedEdit:
         """Read one proposal. Keep the target version from before the first read."""
         store = self.checkpoints
         if store is None:
             raise ValueError("No input store for this program")
         target = self.selection_input(Follow(uid))
+        if retain_filter and display is None:
+            spec, display = self._split_active_filter(
+                uid, spec, active_filter_ref=active_filter_ref
+            )
         files = FileReads()
         if (
             display is not None
@@ -7136,8 +7214,7 @@ class ProvenanceGraph:
             key = self.source_revision(uid)
             if self.checkpoints is None or self.has_producer(key):
                 return None
-            record = self.checkpoints.get(key)
-            return None if record is None else record.provenance_spec
+            return self.checkpoints.copy_provenance(key)
         if self._resources is None:
             return None
         return self._resources.initial_program(uid)

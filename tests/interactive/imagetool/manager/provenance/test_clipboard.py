@@ -3700,6 +3700,7 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
 
         before_data = tool.slicer_area._data.copy(deep=True)
         before_spec = node.provenance_spec
+        key = manager._operations.graph.current_revision(node.uid)
         with pytest.raises(ValueError, match="no portable recorded provenance"):
             manager._provenance_edit_controller._paste_steps_into_node(
                 node,
@@ -3719,7 +3720,8 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
                 ),
                 source_manager_id="another-manager",
             )
-        assert node.provenance_spec is before_spec
+        assert manager._operations.graph.current_revision(node.uid) == key
+        assert node.provenance_spec == before_spec
         xr.testing.assert_identical(tool.slicer_area._data, before_data)
 
 

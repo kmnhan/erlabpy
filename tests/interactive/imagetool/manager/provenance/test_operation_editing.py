@@ -1834,7 +1834,7 @@ def test_manager_edit_bound_shift_rebinds_without_script_code(
 
         monkeypatch.setattr(imagetool_dialogs.ShiftDialog, "exec", reject_edit)
         controller._edit_operation_row(source_node, row)
-        assert source_node.provenance_spec is original_spec
+        assert source_node.provenance_spec == original_spec
         xr.testing.assert_identical(fetch(0), original_data)
 
         def accept_second_shift(dialog: imagetool_dialogs.ShiftDialog) -> int:
@@ -1902,7 +1902,7 @@ def test_manager_edit_bound_shift_rebinds_without_script_code(
         )
         with pytest.raises(ValueError, match="not current"):
             controller._edit_operation_row(source_node, row)
-        assert source_node.provenance_spec is stale_spec
+        assert source_node.provenance_spec == stale_spec
         xr.testing.assert_identical(fetch(0), stale_data)
 
         monkeypatch.setattr(
@@ -2612,7 +2612,7 @@ def test_manager_edit_interpolation_modes_and_target_binding(
             lambda _dialog: int(QtWidgets.QDialog.DialogCode.Rejected),
         )
         controller._edit_operation_row(source, row)
-        assert source.provenance_spec is spec
+        assert source.provenance_spec == spec
         xr.testing.assert_identical(source.current_source_data(), before)
 
         manual_values = np.linspace(-0.18, 0.18, 3)
@@ -2908,7 +2908,7 @@ def test_manager_interpolation_edit_preflight_keeps_existing_result(
         }[failure]
         with pytest.raises((RuntimeError, TypeError, ValueError), match=message):
             manager._provenance_edit_controller._edit_operation_row(source, row)
-        assert source.provenance_spec is before
+        assert source.provenance_spec == before
         xr.testing.assert_identical(source.current_source_data(), before_data)
 
 
@@ -6283,69 +6283,25 @@ def test_edit_rejects_replay_without_a_source() -> None:
         )
 
 
-def test_manager_provenance_edit_controller_active_filter_refs_and_split() -> None:
-    controller = _fake_edit_controller()
+def test_selection_edit_keeps_the_filter_and_its_input_order(manager_context):
     active = NormalizeOperation(dims=("x",), mode="area")
-    node = _fake_edit_node(full_data(), active_filter=active)
-
-    assert (
-        controller._active_filter_ref(
-            typing.cast("typing.Any", _fake_edit_node(full_data())),
-            full_data(active),
-        )
-        is None
-    )
-
-    live_spec = full_data(IselOperation(kwargs={"x": 0}), active)
-    assert controller._active_filter_ref(
-        typing.cast("typing.Any", node),
-        live_spec,
-    ) == _ProvenanceStepRef("operation", operation_index=1)
-
-    file_spec = _manager_provenance_file_spec(
-        pathlib.Path("scan.h5")
-    ).append_replay_stage(full_data(active))
-    assert controller._active_filter_ref(
-        typing.cast("typing.Any", node),
-        file_spec,
-    ) == _ProvenanceStepRef(
-        "operation",
-        operation_index=0,
-    )
-    base_spec, split_operation = controller._split_active_filter(
-        typing.cast("typing.Any", node),
-        file_spec,
-    )
-    assert split_operation == active
-    assert base_spec.steps == ()
-
-    script_file_spec = script(
-        start_label="Load source",
-        seed_code=typing.cast("str", file_spec.seed_code),
-        active_name="derived",
-        file_load_source=file_spec.file_load_source,
-        steps=file_spec.steps,
-    )
-    assert controller._active_filter_ref(
-        typing.cast("typing.Any", node),
-        script_file_spec,
-    ) == _ProvenanceStepRef(
-        "operation",
-        operation_index=0,
-    )
-    base_spec, split_operation = controller._split_active_filter(
-        typing.cast("typing.Any", node),
-        script_file_spec,
-    )
-    assert split_operation == active
-    assert base_spec.kind == "script"
-    assert base_spec.steps == ()
-
-    node.slicer_area._accepted_filter_provenance_operation = None
-    assert controller._split_active_filter(
-        typing.cast("typing.Any", node),
-        live_spec,
-    ) == (live_spec, None)
+    with manager_context() as manager:
+        data = xr.DataArray(np.arange(6.0).reshape(2, 3) + 1, dims=("x", "y"))
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        assert graph.active_filter_ref(node.uid, full_data(active)) is None
+        node.slicer_area.apply_filter_operation(active)
+        node.slicer_area.transpose_main_image()
+        spec = node.displayed_provenance_spec
+        assert spec is not None
+        ref = graph.active_filter_ref(node.uid, spec)
+        assert ref is not None
+        assert spec._operation_for_ref(ref) == active
+        base, applied = graph._split_active_filter(node.uid, spec)
+        assert applied == active
+        assert active not in base.operations
+        assert not base.operations or base.operations[-1] != spec.operations[-1]
 
 
 def test_tool_provenance_spec_row_reference_helpers_cover_edge_branches() -> None:

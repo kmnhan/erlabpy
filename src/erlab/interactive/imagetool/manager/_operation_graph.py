@@ -997,6 +997,12 @@ class _ManagedOperations(QtCore.QObject):
         area = node.slicer_area
         return SessionFile.capture(area._file_path, area._load_func)
 
+    def initial_filter_steps(self, uid: str) -> tuple[ToolProvenanceOperation, ...]:
+        node = self.manager._tool_graph.nodes.get(uid)
+        if node is None or node.imagetool is None:
+            return ()
+        return node.slicer_area._display_filter_steps()
+
     def initial_program(self, uid: str) -> ToolProvenanceSpec | None:
         node = self.manager._tool_graph.nodes.get(uid)
         return None if node is None else node.persistence_provenance_spec
@@ -1202,9 +1208,6 @@ class _ManagedOperations(QtCore.QObject):
         self, node: _ManagedWindowNode, *, passive: bool = True
     ) -> ToolProvenanceSpec | None:
         """Read history without opening a hidden window or changing saved metadata."""
-        key = self.current_history(node)
-        if key is not None and (spec := self.revisions.recorded_spec(key)) is not None:
-            return spec
         if passive:
             return node.passive_displayed_provenance_spec
         return node.displayed_provenance_spec

@@ -1942,13 +1942,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def displayed_source_spec(
         self,
     ) -> ToolProvenanceSpec | None:
-        source_spec = self.source_spec
-        # The editor and Refresh use the same steps after the selection.
-        if source_spec is not None and (steps := self.graph.checkpoint_steps(self.uid)):
-            source_spec = source_spec.append_operations(*steps)
-        if self.imagetool is not None:
-            return self.slicer_area.displayed_live_source_spec(source_spec)
-        return source_spec
+        return self.graph.selection_history(self.uid)
 
     @property
     def provenance_spec(
@@ -1957,13 +1951,10 @@ class _ManagedWindowNode(QtCore.QObject):
         if self.tool_window is not None:
             return self._tool_provenance_spec(flush_deferred_restore=True)
         operations = self.manager._operations
-        if operations.current_history(self) is not None:
-            key = operations.graph.source_revision(self.uid)
-            if (spec := operations.revisions.recorded_spec(key)) is not None:
-                return spec
-        if self._provenance_spec is not None:
-            return self._provenance_spec
-        return self.source_spec
+        if self.uid in self.graph and not operations.installing(self.uid):
+            key = self.graph.source_revision(self.uid)
+            return operations.revisions.copy_provenance(key) or self.source_spec
+        return self._provenance_spec or self.source_spec
 
     def _tool_provenance_spec(
         self,
@@ -2102,7 +2093,9 @@ class _ManagedWindowNode(QtCore.QObject):
             operations = self.manager._operations
             if (key := operations.current_history(self)) is not None:
                 return operations.revisions.recorded_spec(key)
-            if self.imagetool is not None:
+            if self.imagetool is not None and (
+                self.uid not in self.graph or operations.installing(self.uid)
+            ):
                 return self.slicer_area.displayed_provenance_spec(self.provenance_spec)
         return self.provenance_spec
 
