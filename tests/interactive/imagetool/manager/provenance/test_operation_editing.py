@@ -487,7 +487,10 @@ def test_manager_metadata_history_shares_protected_values(
         xr.testing.assert_identical(restored.resolve_data(revision_id), expected)
 
 
-def test_metadata_evaluates_each_assignment_once(manager_context, monkeypatch):
+@pytest.mark.parametrize("released", [False, True])
+def test_metadata_evaluates_each_assignment_once(
+    manager_context, monkeypatch, tmp_path, released
+):
     scan = _provenance_paste_test_data("scan").isel(z=0, drop=True)
     calls = []
     apply = AssignAttrsOperation.apply
@@ -497,7 +500,18 @@ def test_metadata_evaluates_each_assignment_once(manager_context, monkeypatch):
         return apply(operation, data)
 
     with manager_context() as manager:
-        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        if released:
+            path = tmp_path / "input.nc"
+            scan.to_netcdf(path, engine="h5netcdf")
+            _add_file_replay_tool(
+                manager,
+                scan.assign_attrs(sample="old"),
+                _manager_replay_file_spec(
+                    path, AssignAttrsOperation(attrs={"sample": "old"})
+                ),
+            )
+        else:
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         monkeypatch.setattr(AssignAttrsOperation, "apply", count)
         edit = MetadataCellEdit(MetadataField(kind="attribute", name="sample"), "Au")
         assert manager._metadata_editor.apply_edits({0: (edit,)})
@@ -507,6 +521,36 @@ def test_metadata_evaluates_each_assignment_once(manager_context, monkeypatch):
         xr.testing.assert_identical(
             graph.data(graph.current_revision(node.uid)), scan.assign_attrs(sample="Au")
         )
+
+
+def test_history_edit_cannot_replace_a_later_frame(manager_context, tmp_path):
+    from erlab._provenance._graph import _SupersededEvaluation
+
+    scan = _provenance_paste_test_data("scan").isel(z=0, drop=True)
+    path = tmp_path / "scan.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        manager._operations.observe(node)
+        graph = manager._operations.graph
+        editor = manager._provenance_edit_controller
+        with (
+            manager._extensions.execution.capture_replay_sources() as sources,
+            contextlib.ExitStack() as approval,
+        ):
+            prepared = editor._validated_edit(
+                node, "display", _manager_replay_file_spec(path), where="File edit"
+            )
+            # A different frame arrives while the other selected files are checked.
+            node.slicer_area.replace_source_data(scan + 7)
+            key = graph.current_revision(node.uid)
+            before = manager._provenance_revisions.revision_ids
+            with pytest.raises(_SupersededEvaluation):
+                editor._publish_history((), (prepared,), sources, approval)
+        assert graph.current_revision(node.uid) == key
+        assert manager._provenance_revisions.revision_ids == before
+        xr.testing.assert_identical(node.current_public_data(), scan + 7)
 
 
 def test_metadata_on_a_calculation_preserves_refresh_and_revert(
