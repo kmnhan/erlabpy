@@ -699,7 +699,7 @@ def test_wrapper_source_data_replaced_uses_parent_fallback(
             reads.append(role)
             return updated
 
-        monkeypatch.setattr(wrapper, "data_for_role", read)
+        monkeypatch.setattr(wrapper, "_window_data", read)
         wrapper._handle_source_data_replaced(object())
         assert not reads
         children = [
@@ -750,13 +750,13 @@ def test_graph_captures_the_signaled_public_data(manager_context, monkeypatch, c
         operations.observe(node)
         previous = operations.graph.current_revision(node.uid)
         requested = []
-        data_for_role = node.data_for_role
+        window_data = node._window_data
 
         def record(role, **kwargs):
             requested.append(role)
-            return data_for_role(role, **kwargs)
+            return window_data(role, **kwargs)
 
-        monkeypatch.setattr(node, "data_for_role", record)
+        monkeypatch.setattr(node, "_window_data", record)
         if case == "filtered":
             tool.slicer_area.apply_filter_operation(
                 NormalizeOperation(dims=("x",), mode="min"), emit_edited=True
@@ -774,7 +774,7 @@ def test_graph_captures_the_signaled_public_data(manager_context, monkeypatch, c
         if case != "filtered":
             assert previous not in node.active_revision_ids()
         assert requested.count("displayed") == (1 if case == "no_array" else 0)
-        expected = data_for_role("displayed")
+        expected = window_data("displayed")
         stored = operations.graph.data(key)
         xr.testing.assert_identical(stored, expected)
         if case == "promoted_1d":
@@ -782,7 +782,7 @@ def test_graph_captures_the_signaled_public_data(manager_context, monkeypatch, c
                 stored, (arr + 3).assign_attrs(arr.attrs).rename(arr.name)
             )
         if case == "filtered":
-            assert not stored.equals(data_for_role("source"))
+            assert not stored.equals(window_data("source"))
         with pytest.raises(ValueError, match="read-only"):
             expected.values[:] = -123
         xr.testing.assert_identical(operations.graph.data(key), stored)

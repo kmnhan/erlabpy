@@ -3075,7 +3075,7 @@ class InterpolationDialog(DataTransformDialog):
         source_data: xr.DataArray,
     ) -> xr.DataArray:
         node = self._current_target_node(manager, uid)
-        target_data = node.data_for_role("displayed", owner_node=node)
+        target_data = node.data_for_role("displayed")
         error = self._target_coordinates_error(source_data, target_data)
         if error is not None:
             raise ValueError(error)
@@ -3126,9 +3126,7 @@ class InterpolationDialog(DataTransformDialog):
                 self._current_target_node(manager, node.uid)
                 if node.pending_workspace_memory_payload is not None:
                     return check_pending(node)
-                return coordinate_error(
-                    node.data_for_role("displayed", owner_node=node)
-                )
+                return coordinate_error(node.data_for_role("displayed"))
             except (LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
                 return str(exc)
 
@@ -5348,7 +5346,7 @@ class ShiftDialog(DataTransformDialog):
         }:
             raise ValueError("The selected shift ImageTool is not current.")
         try:
-            shift_data = node.data_for_role("source", owner_node=node)
+            shift_data = node.data_for_role("source")
         except (OSError, RuntimeError) as exc:
             raise ValueError(
                 "The selected shift ImageTool data is unavailable."
@@ -5381,7 +5379,7 @@ class ShiftDialog(DataTransformDialog):
             source_data = (
                 self.data
                 if self.is_provenance_edit_mode
-                else current_node.data_for_role("source", owner_node=current_node)
+                else current_node.data_for_role("source")
             )
             self._candidate_data(manager, node.uid, source_data)
         except (LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
@@ -5472,7 +5470,7 @@ class ShiftDialog(DataTransformDialog):
                     "Select a compatible shift ImageTool.",
                 )
                 return
-            data = current_node.data_for_role("source", owner_node=current_node)
+            data = current_node.data_for_role("source")
             self._candidate_data(manager, selected_uid, data)
             if self.launch_mode == "replace" and not self._replacement_is_safe():
                 QtWidgets.QMessageBox.warning(

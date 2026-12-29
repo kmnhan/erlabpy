@@ -2005,7 +2005,7 @@ def test_manager_figure_workspace_reference_helper_edges(
             raise RuntimeError("unavailable")
 
         with monkeypatch.context() as context:
-            context.setattr(root_node, "data_for_role", unavailable_data)
+            context.setattr(root_node, "_window_data", unavailable_data)
             assert not controller._tool_data_reference_matches_current_data(
                 current_reference,
                 data,

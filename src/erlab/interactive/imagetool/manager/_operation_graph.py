@@ -865,7 +865,7 @@ class _ManagedOperations(QtCore.QObject):
         return self.manager._node_for_target(uid).replay_source_data
 
     def initial_data(self, uid: str, role: ScriptInputDataRole) -> xr.DataArray:
-        return self.manager._node_for_target(uid).data_for_role(role)
+        return self.manager._node_for_target(uid)._window_data(role)
 
     def reader_revision(self, uid: str, role: ScriptInputDataRole) -> str:
         return self.manager._node_for_target(uid).revision_id_for_role(

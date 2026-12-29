@@ -2339,7 +2339,7 @@ class _ManagedWindowNode(QtCore.QObject):
             data = (
                 self._finalize_script_input_data(displayed_data)
                 if displayed_data is not None and data_role == "displayed"
-                else self.data_for_role(data_role)
+                else self._window_data(data_role)
             )
             revision_id = self.manager._provenance_revisions.add(
                 data,
@@ -2387,19 +2387,18 @@ class _ManagedWindowNode(QtCore.QObject):
             return self.provenance_spec
         return self.displayed_provenance_spec
 
-    def data_for_role(
-        self,
-        data_role: ScriptInputDataRole,
-        *,
-        owner_node: _ManagedWindowNode | None = None,
-    ) -> xr.DataArray:
-        """Return the live array represented by a script-input data role."""
+    def data_for_role(self, data_role: ScriptInputDataRole) -> xr.DataArray:
+        """Read the accepted input with its graph role."""
+        return self.graph.reference_data(self.uid, data_role)
+
+    def _window_data(self, data_role: ScriptInputDataRole) -> xr.DataArray:
+        """Read the external frame before the graph accepts it."""
         if self.pending_workspace_memory_payload is not None:
             loader = self.manager._workspace_controller.loading
             data = loader._workspace_tool_reference_source_data(
                 self.uid,
                 data_role=data_role,
-                owner_node=self if owner_node is None else owner_node,
+                owner_node=self,
             )
             # This payload represents an in-memory window. Its deferred HDF5
             # reader must not determine the layout of a calculation.

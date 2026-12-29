@@ -7470,6 +7470,8 @@ class ProvenanceGraph:
 
     def accepted_data(self, source: Follow) -> xr.DataArray:
         """Use the same accepted operand in an editor and a calculation."""
+        if source.entry_id in self and source.output_id is None:
+            return self.capture(source.entry_id, source.role).data
         if self.has_source(source.entry_id):
             return self.data(self._bound_revision(source))
         if self._resources is None or source.tool_output_id is not None:
@@ -7693,11 +7695,11 @@ class ProvenanceGraph:
         self,
         uid: str,
         role: ScriptInputDataRole,
-        selection: ToolProvenanceSpec | None,
+        selection: ToolProvenanceSpec | None = None,
         *,
-        authorization: object | None,
+        authorization: object | None = None,
     ) -> xr.DataArray:
-        """Resolve an editor's workspace reference from its accepted input."""
+        """Read the same accepted operand in a tool, dialog or workspace reference."""
         data = self.accepted_data(Follow(uid, role))
         return (
             data
