@@ -9618,6 +9618,50 @@ def test_recorded_datetime_indexer(graph, reopen):
         assert result.timestamp.dtype == np.dtype("datetime64[ns]")
 
 
+def test_reorder_cannot_split_an_accepted_group(graph):
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._model import (
+        _ProvenanceOperationBlockRef,
+        stamp_operation_group,
+    )
+    from erlab._provenance._operations import ArithmeticOperation
+
+    scan = xr.DataArray([1.0, 4.0], dims="x")
+    graph.add_source("scan", scan)
+    add, double = stamp_operation_group(
+        (
+            ArithmeticOperation.from_scalar("+", 1),
+            ArithmeticOperation.from_scalar("*", 2),
+        ),
+        kind="calibration",
+    )
+    graph.derive("out", Recipe.bind(add, Follow("scan")))
+    graph.replace("out", Recipe.bind(double, Follow("out")))
+    last = graph.replace(
+        "out", Recipe.bind(ArithmeticOperation.from_scalar("-", 3), Follow("out"))
+    )
+    (section,) = graph.reorder_sections("out")
+    group, subtract = (block.ref for block in section.blocks)
+    split = (
+        _ProvenanceOperationBlockRef(0, 1),
+        subtract,
+        _ProvenanceOperationBlockRef(1, 2),
+    )
+    with pytest.raises(ValueError, match="every block"):
+        graph.change_history(
+            (HistoryChange("out", last, "reorder", order={section.ref: split}),)
+        )
+    assert graph.current_revision("out") == last
+    xr.testing.assert_identical(graph.data(last), (scan + 1) * 2 - 3)
+
+    graph.change_history(
+        (HistoryChange("out", last, "reorder", order={section.ref: (subtract, group)}),)
+    )
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("out")), (scan - 3 + 1) * 2
+    )
+
+
 def test_reorder_preserves_each_operation_and_follows_the_next_scan(graph):
     from erlab._provenance import HistoryChange
     from erlab._provenance._operations import ArithmeticOperation

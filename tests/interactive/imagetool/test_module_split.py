@@ -221,6 +221,8 @@ def test_manager_only_requests_calculations() -> None:
         "script_input_declarations",
         "plan_inputs",
         "selected_steps_spec",
+        "full_data",
+        "script",
         "_emit_recorded_lineage",
     }
     # The UI can read these records for presentation. It cannot build new ones.
