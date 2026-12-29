@@ -537,13 +537,6 @@ class _ExpressionStep:
                 if isinstance(item, _ExpressionStep):
                     pending.extend(item.inputs)
 
-    @property
-    def entry_ids(self) -> frozenset[str]:
-        """Return the source entries a host may need to observe before publication."""
-        return frozenset(
-            item.entry_id for item in self._walk() if isinstance(item, CapturedInput)
-        )
-
 
 def _conversion_group(
     operation: ToolProvenanceOperation,
@@ -627,10 +620,6 @@ class CapturedCalculation:
     @property
     def data(self) -> xr.DataArray:
         return protected_data(self._data)
-
-    @property
-    def entry_ids(self) -> frozenset[str]:
-        return self._step.entry_ids
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
@@ -4334,7 +4323,7 @@ class ProvenanceGraph:
             return Pin(revision_id)
         return EarlierStep(revision_id, PendingRecipe(recipe))
 
-    def replacement_selection(self, uid: str) -> DeclaredInput | None:
+    def _replacement_selection(self, uid: str) -> DeclaredInput | None:
         """Keep callbacks and selections requiring approval with their owner."""
         from erlab._provenance._operations import ExtensionRoutineOperation
         from erlab._provenance._trust import provenance_operation_requires_code_trust
@@ -4352,9 +4341,9 @@ class ProvenanceGraph:
             return None
         return selected
 
-    def replacement_sources(self, uid: str) -> tuple[str, ...]:
+    def _replacement_sources(self, uid: str) -> tuple[str, ...]:
         """List the images needed to keep the old value in a replacement."""
-        selected = self.replacement_selection(uid)
+        selected = self._replacement_selection(uid)
         return (uid,) if selected is None else (uid, selected.source.entry_id)
 
     def _previous_input(
@@ -4365,7 +4354,7 @@ class ProvenanceGraph:
     ) -> Binding:
         """Keep the previous value and its calculation when replacing a result."""
         uid = entry.entry_id
-        if (selected := self.replacement_selection(uid)) is not None:
+        if (selected := self._replacement_selection(uid)) is not None:
             if self.source_state(uid) != "fresh":
                 raise ValueError("Update this ImageTool before replacing its data.")
             # The selected scan is already available. Record the steps without
@@ -4853,6 +4842,8 @@ class ProvenanceGraph:
         entry_id: str,
         calculation: _ExpressionStep,
         held: list[_VisibleRevision],
+        replace_existing: bool,
+        undo: ExitStack,
     ) -> tuple[
         tuple[_ExpressionStep, ...],
         dict[CapturedInput | _ExpressionStep, tuple[str, Binding]],
@@ -4877,11 +4868,21 @@ class ProvenanceGraph:
                 source = Follow(item.entry_id, item.role)
                 reads.setdefault(source, []).append(item)
 
-        owned = (
-            self._replacement_bindings(entry_id, reads, held)
-            if entry_id in self
-            else {}
-        )
+        # A variable can outlive the last published follower of a window.
+        # Restore observation once for the exact reads collected above.
+        sources = dict.fromkeys(source.entry_id for source in reads)
+        if replace_existing:
+            if entry_id in sources:
+                sources.update(dict.fromkeys(self._replacement_sources(entry_id)))
+            sources[entry_id] = None
+        self._observe_inputs(sources, undo)
+        if replace_existing:
+            if entry_id not in self:
+                raise KeyError(entry_id)
+            owned = self._replacement_bindings(entry_id, reads, held)
+        else:
+            self._check_new_entry(entry_id)
+            owned = {}
         historical = False
         resolved: dict[CapturedInput | _ExpressionStep, tuple[str, Binding]] = {}
         for source, operands in reads.items():
@@ -4912,65 +4913,68 @@ class ProvenanceGraph:
         is_cancelled: Callable[[], bool] | None = None,
     ) -> str:
         """Publish an evaluated expression without executing any of its steps again."""
-        generation = self._write_generation()
+        self._write_generation()
         _check_cancelled(is_cancelled)
-        if replace_existing:
-            if entry_id not in self._entries:
-                raise KeyError(entry_id)
-        else:
-            self._check_new_entry(entry_id)
         if type(calculation) is not CapturedCalculation:
             raise TypeError("Expected an evaluated calculation")
-
         held: list[_VisibleRevision] = []
-        steps, resolved, historical = self._calculation_inputs(
-            entry_id, calculation._step, held
-        )
-        result = _Evaluation(sources=self._revisions)
-        captured = {}
-        for step in steps:
-            slots = ("data", *step.operation.input_slots())
-            operands = tuple(resolved[item] for item in step.inputs)
-            used = tuple(
-                (slot, key) for slot, (key, _) in zip(slots, operands, strict=True)
+        with ExitStack() as undo:
+            steps, resolved, historical = self._calculation_inputs(
+                entry_id, calculation._step, held, replace_existing, undo
             )
-            bindings = tuple(
-                (slot, binding)
-                for slot, (_, binding) in zip(slots, operands, strict=True)
+            generation = self._generation
+            result = _Evaluation(sources=self._revisions)
+            captured = {}
+            for step in steps:
+                slots = ("data", *step.operation.input_slots())
+                operands = tuple(resolved[item] for item in step.inputs)
+                used = tuple(
+                    (slot, key) for slot, (key, _) in zip(slots, operands, strict=True)
+                )
+                bindings = tuple(
+                    (slot, binding)
+                    for slot, (_, binding) in zip(slots, operands, strict=True)
+                )
+                recipe = Recipe._from_snapshot(
+                    step.operation,
+                    bindings,
+                    origins=tuple(
+                        InputOrigin(slot, "source")
+                        for slot, item in zip(slots, step.inputs, strict=True)
+                        if isinstance(item, CapturedInput) and item.role == "source"
+                    ),
+                )
+                producer = recipe._captured.application(used)
+                key = self._stage_revision(result, recipe, producer)
+                for slot, item in zip(slots, step.inputs, strict=True):
+                    if (
+                        isinstance(item, CapturedInput)
+                        and item.presentation is not None
+                    ):
+                        captured[key, slot] = item.presentation
+                resolved[step] = key, EarlierStep(key)
+
+            revision_id, _ = resolved[calculation._step]
+            root = result.revisions[revision_id].recipe
+            self._check_recipe(entry_id, root, staged=result.revisions)
+            raw = (
+                revision_id,
+                result.revisions[revision_id].prepare_image(calculation.data),
             )
-            recipe = Recipe._from_snapshot(
-                step.operation,
-                bindings,
-                origins=tuple(
-                    InputOrigin(slot, "source")
-                    for slot, item in zip(slots, step.inputs, strict=True)
-                    if isinstance(item, CapturedInput) and item.role == "source"
-                ),
+            result.entries[entry_id] = _EntryResult(raw, raw, captured)
+
+            def check_current() -> None:
+                _check_cancelled(is_cancelled)
+                if generation != self._generation:
+                    raise _SupersededEvaluation("Provenance changed during publication")
+
+            self._publish(
+                result,
+                targets=(entry_id,),
+                historical={entry_id} if historical else set(),
+                check_current=check_current,
             )
-            producer = recipe._captured.application(used)
-            key = self._stage_revision(result, recipe, producer)
-            for slot, item in zip(slots, step.inputs, strict=True):
-                if isinstance(item, CapturedInput) and item.presentation is not None:
-                    captured[key, slot] = item.presentation
-            resolved[step] = key, EarlierStep(key)
-
-        revision_id, _ = resolved[calculation._step]
-        root = result.revisions[revision_id].recipe
-        self._check_recipe(entry_id, root, staged=result.revisions)
-        raw = revision_id, result.revisions[revision_id].prepare_image(calculation.data)
-        result.entries[entry_id] = _EntryResult(raw, raw, captured)
-
-        def check_current() -> None:
-            _check_cancelled(is_cancelled)
-            if generation != self._generation:
-                raise _SupersededEvaluation("Provenance changed during publication")
-
-        self._publish(
-            result,
-            targets=(entry_id,),
-            historical={entry_id} if historical else set(),
-            check_current=check_current,
-        )
+            undo.pop_all()
         return revision_id
 
     def bind_paste(
@@ -5054,7 +5058,7 @@ class ProvenanceGraph:
         primary = selection.selected[-1]
         while primary in steps:
             primary = steps[primary].inputs[0][1]
-        sources = set(self.replacement_sources(entry_id))
+        sources = set(self._replacement_sources(entry_id))
         if local:
             for app in steps.values():
                 for origin, key in app.recorded_inputs():
@@ -5198,7 +5202,7 @@ class ProvenanceGraph:
                 if isinstance(ref, Follow):
                     sources[ref.entry_id] = None
                     if replace_existing and ref.entry_id == uid:
-                        sources.update(dict.fromkeys(self.replacement_sources(uid)))
+                        sources.update(dict.fromkeys(self._replacement_sources(uid)))
         for source in sources:
             observe(source)
         self.submit(

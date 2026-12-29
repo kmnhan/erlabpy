@@ -186,7 +186,6 @@ def test_publish_preserves_two_revisions_and_closed_inputs_across_restore(graph)
     stack = CapturedCalculation(
         ConcatOperation(dim="scan", input_count=4), (current, old, filled, current)
     )
-    assert stack.entry_ids == {"scan", "reference"}
     data = xr.concat([raw + 10, raw, (raw + 20).fillna(3), raw + 10], dim="scan")
     graph.publish_calculation("stack", stack)
     xr.testing.assert_identical(graph.data(graph.current_revision("stack")), data)

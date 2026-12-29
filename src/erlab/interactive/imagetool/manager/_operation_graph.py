@@ -1568,22 +1568,7 @@ class _ManagedOperations(QtCore.QObject):
     ) -> None:
         """Install an already calculated result through the usual graph transaction."""
         uid = destination if destination is not None else self.manager._next_node_uid()
-        # A window can lose its last published follower while a console variable
-        # still holds its earlier revision. Restore observation before binding it.
-        sources = calculation.entry_ids
-        if destination is not None:
-            if (
-                destination in sources
-                and (selected := self.graph.replacement_selection(destination))
-                is not None
-            ):
-                sources |= {selected.source.entry_id}
-            sources |= {destination}
-        with self.prepare_inputs() as rollback:
-            for source in sources:
-                node = self.manager._tool_graph.nodes.get(source)
-                if node is not None and source not in self.graph:
-                    self.observe(node, rollback)
+        with self.prepare_inputs():
             self._placements[uid] = _Placement(
                 None,
                 (window_options or {}) if destination is None else None,
@@ -1597,7 +1582,6 @@ class _ManagedOperations(QtCore.QObject):
                     replace_existing=destination is not None,
                     is_cancelled=is_cancelled,
                 )
-                rollback.pop_all()
             finally:
                 self._placements.pop(uid, None)
 
