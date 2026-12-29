@@ -1142,6 +1142,7 @@ class _WorkspaceLoader:
                         reserved = self._reserve_workspace_uids(
                             manifest,
                             incoming_extension_state,
+                            replace=replace,
                             selected_paths=selected_paths,
                         )
                         if incoming_graph is None:
@@ -1613,53 +1614,35 @@ class _WorkspaceLoader:
                 loaded_targets_by_uid.pop(reserved_uid, None)
         loaded_targets_by_uid[saved_uid] = target
 
+    @staticmethod
     def _reserve_workspace_uids(
-        self,
         manifest: Mapping[str, typing.Any] | None,
         incoming_scripts: _WorkspaceScriptState | None = None,
         *,
+        replace: bool,
         selected_paths: Collection[str] | None = None,
     ) -> dict[str, str]:
-        """Allocate every incoming node identity before any node is restored.
+        """Keep saved identities on Open and allocate independent ones on Import.
 
-        Failed nodes still need distinct identities because their unresolved script
-        requirements remain in the document after a degraded load.
+        A closed window can still supply a recorded input or a script requirement.
+        The set of open windows cannot tell us which identities are free.
         """
-        incoming_uids: list[str] = []
-        manifest_uids: set[str] = set()
+        incoming: set[str] = set()
         for entry in workspace_format._iter_workspace_manifest_node_entries(manifest):
             if selected_paths is not None and entry.get("path") not in selected_paths:
                 continue
             uid = entry.get("uid")
             if not isinstance(uid, str) or not uid:
                 continue
-            if uid in manifest_uids:
+            if uid in incoming:
                 raise ValueError(
                     f"Workspace manifest contains duplicate node UID {uid!r}"
                 )
-            manifest_uids.add(uid)
-            incoming_uids.append(uid)
+            incoming.add(uid)
         if incoming_scripts is not None:
             for requirement in incoming_scripts.requirements:
-                for uid in requirement.referencing_nodes:
-                    if uid not in manifest_uids:
-                        manifest_uids.add(uid)
-                        incoming_uids.append(uid)
-
-        nodes = self._manager._tool_graph.nodes
-        used = set(nodes)
-        # Imported windows must not become live inputs of the open document.
-        used.update(
-            self._manager._lineage_controller._provenance_source_uids(nodes.values())
-        )
-        reserved: dict[str, str] = {}
-        for saved_uid in incoming_uids:
-            candidate = saved_uid
-            while candidate in used:
-                candidate = uuid.uuid4().hex
-            reserved[saved_uid] = candidate
-            used.add(candidate)
-        return reserved
+                incoming.update(requirement.referencing_nodes)
+        return {uid: uid if replace else uuid.uuid4().hex for uid in incoming}
 
     def _record_workspace_loaded_node_target(
         self,
@@ -2154,6 +2137,7 @@ class _WorkspaceLoader:
         manifest: Mapping[str, typing.Any] | None,
         *,
         replace: bool,
+        uid_map: dict[str, str],
         legacy_payloads: Mapping[str, workspace_revisions.LegacyPayload] | None = None,
     ) -> None:
         operations = self._manager._operations
@@ -2171,8 +2155,9 @@ class _WorkspaceLoader:
             if document is not None and not replace
             else incoming & operations.graph.revision_ids
         )
-        uid_map, revision_map = lineage._rebase_loaded_workspace_dependency_refs(
+        revision_map = lineage._rebase_loaded_workspace_dependency_refs(
             targets,
+            uid_map=uid_map,
             replace=replace,
             fork_revisions=operations.revisions.fork_sources(copies)
             | self._incoming_histories,
@@ -2520,6 +2505,7 @@ class _WorkspaceLoader:
                     loaded_targets_by_uid,
                     manifest,
                     replace=replace,
+                    uid_map=reserved_uids,
                     legacy_payloads=legacy_payloads,
                 )
                 legacy_payloads.clear()
@@ -2743,7 +2729,10 @@ class _WorkspaceLoader:
                     self._raise_no_workspace_windows_loaded()
                 with profiler.stage("link/layout restore"):
                     self._restore_workspace_dependencies(
-                        loaded_targets_by_uid, manifest, replace=replace
+                        loaded_targets_by_uid,
+                        manifest,
+                        replace=replace,
+                        uid_map=reserved_uids,
                     )
                     self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
                 if replace:

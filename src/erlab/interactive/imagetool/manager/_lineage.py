@@ -246,11 +246,12 @@ class _LineageController:
         self,
         loaded_targets_by_uid: Mapping[str, int | str],
         *,
-        replace: bool = False,
+        uid_map: dict[str, str],
+        replace: bool,
         fork_revisions: Mapping[str, _ProvenanceRevision] | None = None,
         document: GraphDocument | None = None,
-    ) -> tuple[dict[str, str], Mapping[str, str]]:
-        uid_map: dict[str, str] = {}
+    ) -> Mapping[str, str]:
+        """Extend the load's window map to inputs without a window of their own."""
         nodes = []
         for saved_uid, target in loaded_targets_by_uid.items():
             try:
@@ -260,27 +261,22 @@ class _LineageController:
             nodes.append(node)
             if node.uid != saved_uid:
                 uid_map[saved_uid] = node.uid
-        closed = self._provenance_source_uids(nodes) - loaded_targets_by_uid.keys()
+        sources = self._provenance_source_uids(nodes)
         if document is not None:
-            # An unselected window can still supply a recorded input. Give the
-            # graph and its history the same ID for each closed source.
-            closed.update(document.window_ids() - loaded_targets_by_uid.keys())
-        for uid in closed:
-            if replace and uid not in self._manager._tool_graph.nodes:
-                # Preserve signed revision locations when reopening the same document.
+            sources.update(document.window_ids())
+        for uid in sources - loaded_targets_by_uid.keys() - uid_map.keys():
+            uid_map[uid] = uid if replace else uuid.uuid4().hex
+        if replace:
+            for uid in uid_map.keys() - loaded_targets_by_uid.keys():
                 self._manager._tool_graph.consume_uid(uid)
-                uid_map[uid] = uid
-            else:
-                uid_map[uid] = uuid.uuid4().hex
         if not fork_revisions and all(old == new for old, new in uid_map.items()):
-            return uid_map, {}
-        revision_ids = self._rebase_node_dependency_refs(
+            return {}
+        return self._rebase_node_dependency_refs(
             loaded_targets_by_uid.values(),
             uid_map,
             fork_revisions=fork_revisions,
             graph_revisions=() if document is None else document.revisions.keys(),
         )
-        return uid_map, revision_ids
 
     @staticmethod
     def _rebase_tool_data_reference_node_uids(

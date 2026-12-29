@@ -392,22 +392,15 @@ def test_workspace_uid_reservation_includes_failed_requirement_nodes() -> None:
         referencing_nodes=("loaded", "failed"),
     )
     scripts = workspace_loading._WorkspaceScriptState((requirement,))
-    loader = object.__new__(workspace_loading._WorkspaceLoader)
-    loader._manager = types.SimpleNamespace(
-        _tool_graph=types.SimpleNamespace(
-            nodes={"loaded": object(), "failed": object()}
-        ),
-        _lineage_controller=types.SimpleNamespace(
-            _provenance_source_uids=lambda nodes: set()
-        ),
-    )
     manifest = {
         "nodes": [
             {"path": "0", "kind": "imagetool", "uid": "loaded"},
         ]
     }
 
-    uid_map = loader._reserve_workspace_uids(manifest, scripts)
+    uid_map = workspace_loading._WorkspaceLoader._reserve_workspace_uids(
+        manifest, scripts, replace=False
+    )
     scripts.rebase_nodes(uid_map)
 
     assert set(uid_map) == {"loaded", "failed"}
@@ -441,14 +434,11 @@ def test_workspace_reserved_uid_metadata_keeps_saved_target_mapping() -> None:
     )
 
 
-def test_workspace_uid_reservation_validates_manifest_and_requirement_uids() -> None:
-    loader = object.__new__(workspace_loading._WorkspaceLoader)
-    loader._manager = types.SimpleNamespace(
-        _tool_graph=types.SimpleNamespace(nodes={"used": object()}),
-        _lineage_controller=types.SimpleNamespace(
-            _provenance_source_uids=lambda nodes: set()
-        ),
-    )
+@pytest.mark.parametrize("replace", [True, False], ids=["open", "import"])
+def test_workspace_uid_reservation_validates_manifest_and_requirement_uids(
+    replace,
+) -> None:
+    reserve = workspace_loading._WorkspaceLoader._reserve_workspace_uids
     requirement = _WorkspaceScriptRequirement(
         script_name="analysis.py",
         capability_id="analysis",
@@ -466,18 +456,22 @@ def test_workspace_uid_reservation_validates_manifest_and_requirement_uids() -> 
         ]
     }
 
-    reserved = loader._reserve_workspace_uids(
+    reserved = reserve(
         manifest,
         workspace_loading._WorkspaceScriptState((requirement,)),
+        replace=replace,
         selected_paths={"0"},
     )
     assert set(reserved) == {"used", "requirement-only"}
-    assert reserved["used"] != "used"
-    assert reserved["requirement-only"] == "requirement-only"
+    assert len(set(reserved.values())) == 2
+    if replace:
+        assert all(src == dest for src, dest in reserved.items())
+    else:
+        assert reserved.keys().isdisjoint(reserved.values())
 
     with pytest.raises(ValueError, match="duplicate node UID"):
-        loader._reserve_workspace_uids(
-            {"nodes": [{"uid": "duplicate"}, {"uid": "duplicate"}]}
+        reserve(
+            {"nodes": [{"uid": "duplicate"}, {"uid": "duplicate"}]}, replace=replace
         )
 
 
