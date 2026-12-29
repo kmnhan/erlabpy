@@ -73,11 +73,11 @@ def remap_input_coordinates(
 
 def initial_normal_emission_from_slicer_area(
     slicer_area: ImageSlicerArea,
+    data: xr.DataArray,
     *,
     configuration: AxesConfiguration | int | None = None,
 ) -> tuple[tuple[float, float] | None, float | None]:
     """Return ktool-compatible normal-emission seed values from an ImageTool."""
-    data = slicer_area.displayed_data
     dim_values = {
         str(dim): float(value)
         for dim, value in zip(

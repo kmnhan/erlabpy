@@ -1063,7 +1063,6 @@ def test_kspace_conversion_seed_helpers_cover_nonuniform_guidelines() -> None:
         attrs={"configuration": int(AxesConfiguration.Type1)},
     )
     slicer_area = SimpleNamespace(
-        displayed_data=data,
         current_values=(0.0, 20.0),
         main_image=SimpleNamespace(
             display_axis=(0, 1),
@@ -1080,7 +1079,7 @@ def test_kspace_conversion_seed_helpers_cover_nonuniform_guidelines() -> None:
     )
 
     normal_emission, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
-        slicer_area
+        slicer_area, data
     )
 
     assert normal_emission == pytest.approx((0.5, 30.0))
@@ -1116,7 +1115,6 @@ def test_kspace_conversion_seed_infers_delta_from_configuration_and_axis_order(
         attrs={"configuration": int(configuration)},
     )
     slicer_area = SimpleNamespace(
-        displayed_data=data,
         current_values=(0.0, 0.0),
         main_image=SimpleNamespace(
             display_axis=(0, 1),
@@ -1130,7 +1128,7 @@ def test_kspace_conversion_seed_infers_delta_from_configuration_and_axis_order(
     )
 
     normal_emission, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
-        slicer_area
+        slicer_area, data
     )
 
     assert normal_emission == pytest.approx((0.0, 0.0))
@@ -1144,7 +1142,6 @@ def test_kspace_conversion_seed_uses_base_sign_without_configuration() -> None:
         coords={"alpha": [-1.0, 0.0, 1.0], "beta": [-1.0, 0.0, 1.0]},
     )
     slicer_area = SimpleNamespace(
-        displayed_data=data,
         current_values=(0.0, 0.0),
         main_image=SimpleNamespace(
             display_axis=(0, 1),
@@ -1158,7 +1155,7 @@ def test_kspace_conversion_seed_uses_base_sign_without_configuration() -> None:
     )
 
     normal_emission, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
-        slicer_area
+        slicer_area, data
     )
 
     assert normal_emission == pytest.approx((0.0, 0.0))
@@ -1166,6 +1163,7 @@ def test_kspace_conversion_seed_uses_base_sign_without_configuration() -> None:
 
     _, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
         slicer_area,
+        data,
         configuration=AxesConfiguration.Type2,
     )
     assert delta == pytest.approx(12.0)
@@ -1185,7 +1183,6 @@ def test_kspace_conversion_seed_ignores_guidelines_outside_first_two_angle_axes(
         attrs={"configuration": int(AxesConfiguration.Type1)},
     )
     slicer_area = SimpleNamespace(
-        displayed_data=data,
         current_values=(0.0, 0.0, 0.0),
         main_image=SimpleNamespace(
             display_axis=(0, 1),
@@ -1199,7 +1196,7 @@ def test_kspace_conversion_seed_ignores_guidelines_outside_first_two_angle_axes(
     )
 
     normal_emission, delta = _kspace_ui.initial_normal_emission_from_slicer_area(
-        slicer_area
+        slicer_area, data
     )
 
     assert normal_emission == pytest.approx((0.0, 0.0))

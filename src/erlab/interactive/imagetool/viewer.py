@@ -1513,6 +1513,17 @@ class ImageSlicerArea(QtWidgets.QWidget):
             public = public.transpose(*target_dims, transpose_coords=True)
         return public.copy(deep=False)
 
+    def _tool_input(self, selection: ToolProvenanceSpec | None = None) -> xr.DataArray:
+        """Use the accepted display and the same selection as a subsequent update."""
+        manager = self._manager_instance if self._in_manager else None
+        if (
+            manager is not None
+            and (node := manager.node_from_slicer_area(self)) is not None
+        ):
+            return node.graph.reference_data(node.uid, "displayed", selection)
+        data = self.displayed_data
+        return data if selection is None else selection.apply(data)
+
     def _tool_source_parent_data(self) -> xr.DataArray:
         """Return physical data for source-bound analysis tools."""
         return self.displayed_data
@@ -4974,8 +4985,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             cmap = None
             gamma = 0.5
 
+        data = self._tool_input()
         initial_normal_emission, initial_delta = (
-            _kspace_ui.initial_normal_emission_from_slicer_area(self)
+            _kspace_ui.initial_normal_emission_from_slicer_area(self, data)
         )
         manager = self._manager_instance if self._in_manager else None
 
@@ -4990,7 +5002,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     manager._operations.displayed_operand(node, node.snapshot_token),
                 )
             tool = erlab.interactive.ktool(
-                self.displayed_data,
+                data,
                 cmap=cmap,
                 gamma=gamma,
                 # There is no caller variable to infer from a menu action.
@@ -5020,7 +5032,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
     def open_in_meshtool(self) -> None:
         """Open the interactive mesh removal tool."""
         tool = erlab.interactive.meshtool(
-            self.displayed_data, data_name=self.watched_data_name, execute=False
+            self._tool_input(), data_name=self.watched_data_name, execute=False
         )
         self._declare_full_data_tool_input(tool)
         self.add_tool_window(tool)

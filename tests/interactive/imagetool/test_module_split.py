@@ -232,13 +232,26 @@ def test_manager_only_requests_calculations() -> None:
         "Application",
         "ToolInput",
         "DeclaredInput",
+        "InputOrigin",
+        "DataRevision",
+        "DisplayFilter",
+        "FileLoad",
+        "CheckpointStep",
         "ReplayStep",
     }
     violations = []
     for path in manager.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        calls = constructors | {"apply", "apply_with_inputs", "evaluate"}
+        calls = constructors | forbidden | {"apply", "apply_with_inputs", "evaluate"}
         for node in ast.walk(tree):
+            # Only the window adapter reads a physical frame. Other consumers
+            # request its accepted value even when the display lags behind.
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "displayed_data"
+                and path != manager / "_wrapper.py"
+            ):
+                violations.append((path.name, node.lineno, node.attr))
             if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
                 "erlab._provenance"
             ):

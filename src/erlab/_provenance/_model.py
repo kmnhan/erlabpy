@@ -4350,6 +4350,21 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             authorization=authorization,
         )
 
+    def selected_view(
+        self, data: xr.DataArray, *, transpose: bool, squeeze: bool
+    ) -> tuple[ToolProvenanceSpec, xr.DataArray]:
+        """Record the requested layout on an already evaluated plot selection."""
+        from erlab._provenance._operations import SqueezeOperation, TransposeOperation
+
+        steps: list[ToolProvenanceOperation] = []
+        if transpose:
+            steps.append(TransposeOperation(dims=data.dims[::-1]))
+        if squeeze and 1 in data.shape:
+            steps.append(SqueezeOperation())
+        if not steps:
+            return self, data
+        return self.append_operations(*steps), selection(*steps).apply(data)
+
     def _generated_replay_graph(
         self,
         *,

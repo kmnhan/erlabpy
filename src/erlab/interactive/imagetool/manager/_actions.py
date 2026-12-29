@@ -1325,9 +1325,7 @@ class _ActionsController:
         if index is None:
             return None
         with contextlib.suppress(KeyError):
-            node = self._manager._node_for_target(index)
-            if node.is_imagetool:
-                return node.data_for_role("displayed")
+            return self._manager.get_imagetool(index).slicer_area._tool_input()
         return None
 
     def _send_imagetool_data(self, index_or_uid: int | str) -> None:

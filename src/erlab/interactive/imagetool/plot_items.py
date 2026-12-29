@@ -27,12 +27,7 @@ from erlab._provenance._model import (
     public_data,
     selection,
 )
-from erlab._provenance._operations import (
-    IselOperation,
-    SelectCoordOperation,
-    SqueezeOperation,
-    TransposeOperation,
-)
+from erlab._provenance._operations import IselOperation, SelectCoordOperation
 from erlab.interactive.imagetool._colorlevels import (
     finite_percentile_limits,
     resolve_image_levels,
@@ -1367,15 +1362,16 @@ class ItoolPlotItem(pg.PlotItem):
         ToolProvenanceSpec
             Source spec for the current parent data.
         """
-        operations = list(self._selection_operations(self.slicer_area.current_cursor))
+        if transpose or squeeze:
+            return self._tool_selection(transpose=transpose, squeeze=squeeze)[0]
+        return selection(*self._selection_operations(self.slicer_area.current_cursor))
 
-        if transpose:
-            operations.append(
-                TransposeOperation(dims=tuple(reversed(self.current_data.dims)))
-            )
-        if squeeze and any(size == 1 for size in self.current_data.shape):
-            operations.append(SqueezeOperation())
-        return selection(*operations)
+    def _tool_selection(
+        self, *, transpose: bool = False, squeeze: bool = False
+    ) -> tuple[ToolProvenanceSpec, xr.DataArray]:
+        source = selection(*self._selection_operations(self.slicer_area.current_cursor))
+        data = self.slicer_area._tool_input(source)
+        return source.selected_view(data, transpose=transpose, squeeze=squeeze)
 
     @staticmethod
     def _bind_tool_source_input(
@@ -1671,12 +1667,12 @@ class ItoolPlotItem(pg.PlotItem):
     @QtCore.Slot()
     def open_in_goldtool(self) -> None:
         if self.is_image:  # pragma: no branch
-            data = self.current_data
+            source, data = self._tool_selection()
             try:
                 tool = erlab.interactive.goldtool(
                     data, data_name=self.get_selection_code(), execute=False
                 )
-                self._bind_tool_source_input(tool, self.make_tool_source_spec())
+                self._bind_tool_source_input(tool, source)
                 self.slicer_area.add_tool_window(tool)
             except Exception:
                 erlab.interactive.utils.MessageDialog.critical(
@@ -1686,7 +1682,7 @@ class ItoolPlotItem(pg.PlotItem):
     @QtCore.Slot()
     def open_in_restool(self) -> None:
         if self.is_image:  # pragma: no branch
-            data = self.current_data
+            source, data = self._tool_selection()
 
             if "eV" not in data.dims:
                 QtWidgets.QMessageBox.critical(
@@ -1698,29 +1694,25 @@ class ItoolPlotItem(pg.PlotItem):
             tool = erlab.interactive.restool(
                 data, data_name=self.get_selection_code(), execute=False
             )
-            self._bind_tool_source_input(tool, self.make_tool_source_spec())
+            self._bind_tool_source_input(tool, source)
             self.slicer_area.add_tool_window(tool)
 
     @QtCore.Slot()
     def open_in_dtool(self) -> None:
         if self.is_image:  # pragma: no branch
-            # Use the same selection as Refresh. A rendered image can have
-            # index coordinates that are absent from the measured data.
-            source = self.make_tool_source_spec()
-            selected = source.apply(self.slicer_area._tool_source_parent_data())
-            transpose = TransposeOperation(dims=selected.dims[::-1])
+            source, data = self._tool_selection(transpose=True)
             tool = erlab.interactive.dtool(
-                transpose.apply(selected),
+                data,
                 data_name=self.get_selection_code(),
                 execute=False,
             )
-            self._bind_tool_source_input(tool, source.append_operations(transpose))
+            self._bind_tool_source_input(tool, source)
             self.slicer_area.add_tool_window(tool)
 
     @QtCore.Slot()
     def open_in_dntool(self) -> None:
         if self.is_image:  # pragma: no branch
-            data = self.current_data.T
+            source, data = self._tool_selection(transpose=True)
             if "eV" not in data.dims:
                 QtWidgets.QMessageBox.critical(
                     None,
@@ -1731,19 +1723,18 @@ class ItoolPlotItem(pg.PlotItem):
             tool = erlab.interactive.dntool(
                 data, data_name=self.get_selection_code(), execute=False
             )
-            self._bind_tool_source_input(
-                tool, self.make_tool_source_spec(transpose=True)
-            )
+            self._bind_tool_source_input(tool, source)
             self.slicer_area.add_tool_window(tool)
 
     @QtCore.Slot()
     def open_in_ftool(self) -> None:
+        source, data = self._tool_selection(squeeze=True)
         tool = erlab.interactive.ftool(
-            self.current_data.squeeze(),
+            data,
             data_name=self.get_selection_code(),
             execute=False,
         )
-        self._bind_tool_source_input(tool, self.make_tool_source_spec(squeeze=True))
+        self._bind_tool_source_input(tool, source)
         self.slicer_area.add_tool_window(tool)
 
     @QtCore.Slot()
