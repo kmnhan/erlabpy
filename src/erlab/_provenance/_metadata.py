@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections.abc
 import dataclasses
+import json
 import typing
 
 import numpy as np
@@ -16,6 +17,8 @@ from erlab._provenance._model import (
     ToolProvenanceSpec,
     _ProvenanceStepRef,
     compose_full_provenance,
+    decode_provenance_value,
+    encode_provenance_value,
     full_data,
     iter_operation_refs,
 )
@@ -25,7 +28,7 @@ from erlab._provenance._operations import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Hashable, Iterable, Sequence
+    from collections.abc import Callable, Hashable, Iterable, Sequence
 
     import xarray as xr
 
@@ -314,3 +317,131 @@ def plan_assignments(
         )
     patch = (*patch_operations, *added_operations) if terminal_edit else ()
     return scope, candidate, patch
+
+
+class AcquisitionContextField(MetadataField):
+    """A scalar assignment with a collision rule for newly loaded files."""
+
+    value: typing.Any
+    replace_existing: bool = False
+
+    @pydantic.model_validator(mode="after")
+    def _validate_value(self) -> typing.Self:
+        decoded = self.decoded_value
+        if (
+            self.kind == "coordinate"
+            and getattr(decoded, "ndim", None) != 0
+            and not isinstance(decoded, str | bytes)
+        ):
+            try:
+                iter(decoded)
+            except TypeError:
+                pass
+            else:
+                raise ValueError("Coordinates require a scalar value.")
+        try:
+            json.dumps(self.value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Field values must have a stable serializable representation."
+            ) from exc
+        return self
+
+    @classmethod
+    def from_value(
+        cls,
+        *,
+        kind: MetadataFieldKind,
+        name: str,
+        value: typing.Any,
+        replace_existing: bool = False,
+    ) -> typing.Self:
+        return cls(
+            kind=kind,
+            name=name,
+            value=encode_provenance_value(value),
+            replace_existing=replace_existing,
+        )
+
+    @property
+    def decoded_value(self) -> typing.Any:
+        return decode_provenance_value(self.value)
+
+    @property
+    def key(self) -> tuple[MetadataFieldKind, str]:
+        return self.kind, self.name
+
+
+_ContextStatus = typing.Literal["add", "replace", "identical", "keep"]
+
+
+@dataclasses.dataclass(frozen=True)
+class ContextResolution:
+    data: xr.DataArray
+    operations: tuple[ToolProvenanceOperation, ...]
+    statuses: tuple[_ContextStatus, ...]
+    errors: tuple[str, ...] = ()
+
+    @property
+    def added(self) -> int:
+        return self.statuses.count("add")
+
+    @property
+    def replaced(self) -> int:
+        return self.statuses.count("replace")
+
+    @property
+    def identical(self) -> int:
+        return self.statuses.count("identical")
+
+    @property
+    def kept(self) -> int:
+        return self.statuses.count("keep")
+
+
+def prepare_acquisition(
+    data: xr.DataArray,
+    fields: Sequence[AcquisitionContextField],
+    validate: Callable[[xr.DataArray], None] | None,
+) -> ContextResolution:
+    """Apply the requested file metadata once and discard the whole batch on failure."""
+    operations: list[ToolProvenanceOperation] = []
+    attrs: dict[Hashable, typing.Any] = {}
+    statuses: list[_ContextStatus] = []
+    try:
+        for field in fields:
+            desired = field.decoded_value
+            if (
+                field.kind == "coordinate"
+                and field.name in data.coords
+                and data.coords[field.name].ndim
+            ):
+                # An array coordinate cannot be identical to a scalar. Avoid reading it.
+                present = True
+            else:
+                value = _field_value(data, field)
+                present = value is not _MISSING
+                if present and _values_equal(value, desired):
+                    statuses.append("identical")
+                    continue
+            if present and not field.replace_existing:
+                statuses.append("keep")
+                continue
+            if field.kind == "attribute":
+                attrs[field.name] = desired
+            else:
+                if attrs:
+                    operations.append(AssignAttrsOperation(attrs=attrs, per_frame=True))
+                    attrs = {}
+                operations.append(field.operation(desired))
+            statuses.append("replace" if present else "add")
+        if attrs:
+            operations.append(AssignAttrsOperation(attrs=attrs, per_frame=True))
+        if not operations:
+            return ContextResolution(data, (), tuple(statuses))
+        processed = full_data(*operations).apply(data).rename(data.name)
+        if validate is not None:
+            validate(processed)
+    except Exception as exc:
+        return ContextResolution(data, (), tuple(statuses), (str(exc),))
+    return ContextResolution(processed, tuple(operations), tuple(statuses))

@@ -80,7 +80,11 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._document import SelectedSteps, _ToolOperand
     from erlab._provenance._execution import InputPlan, ReplayResources, ReplayResult
     from erlab._provenance._files import SessionFile
-    from erlab._provenance._metadata import MetadataCellEdit
+    from erlab._provenance._metadata import (
+        AcquisitionContextField,
+        ContextResolution,
+        MetadataCellEdit,
+    )
     from erlab._provenance._model import (
         FileReplayCall,
         ScriptInput,
@@ -6137,6 +6141,20 @@ class ProvenanceGraph:
             self._resources.validate_image(data)
         replay = ReplayResult(data, bound.restore_program)
         return PreparedEdit(target, store, replay, FileReads(), _record=bound)
+
+    def prepare_acquisition(
+        self,
+        data: xr.DataArray,
+        fields: Sequence[AcquisitionContextField],
+    ) -> ContextResolution:
+        """Apply acquisition fields in order before the first display."""
+        from erlab._provenance._metadata import prepare_acquisition
+
+        return prepare_acquisition(
+            data,
+            fields,
+            None if self._resources is None else self._resources.validate_image,
+        )
 
     def prepare_metadata(
         self, uid: str, edits: Sequence[MetadataCellEdit], undo: ExitStack

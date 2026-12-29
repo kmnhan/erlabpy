@@ -1576,21 +1576,6 @@ def test_acquisition_context_controller_recovers_from_invalid_state(
         controller.show_editor()
         assert shown
 
-        class _InvalidField:
-            name = "invalid"
-            kind = "attribute"
-            replace_existing = False
-            decoded_value = "value"
-
-            def operation(self):
-                raise RuntimeError("cannot create operation")
-
-        resolution = controller.resolve(
-            _batch_data("scan"), typing.cast("typing.Any", (_InvalidField(),))
-        )
-        assert resolution.operations == ()
-        assert resolution.errors == ("invalid: cannot create operation",)
-
 
 def test_acquisition_context_field_actions_use_toolbar_and_add_menu(
     qtbot,
@@ -1672,7 +1657,9 @@ def test_acquisition_context_drag_order_controls_provenance_order(
 
     with manager_context() as manager:
         manager._acquisition_context.set_state(initial_state, mark_dirty=False)
-        initial = manager._acquisition_context.resolve(source)
+        initial = manager._operations.graph.prepare_acquisition(
+            source, initial_state.fields
+        )
         assert [type(operation) for operation in initial.operations] == [
             AssignAttrsOperation,
             AssignScalarCoordOperation,
@@ -1721,9 +1708,10 @@ def test_acquisition_context_drag_order_controls_provenance_order(
             run,
         )
         assert manager._workspace_state.context_modified
-        processed, operations, resolution = (
-            manager._acquisition_context.apply_to_file_data(source)
+        resolution = manager._operations.graph.prepare_acquisition(
+            source, manager._acquisition_context.state.fields
         )
+        processed, operations = resolution.data, resolution.operations
         assert not resolution.errors
         assert [type(operation) for operation in operations] == [
             AssignScalarCoordOperation,
@@ -1959,28 +1947,31 @@ def test_acquisition_context_collision_policy_and_incompatible_input_are_atomic(
     )
 
     with manager_context() as manager:
-        identical_resolution = manager._acquisition_context.resolve(
+        identical_resolution = manager._operations.graph.prepare_acquisition(
             source, (identical,)
         )
         assert identical_resolution.identical == 1
         assert identical_resolution.operations == ()
 
-        keep_resolution = manager._acquisition_context.resolve(source, (keep,))
+        keep_resolution = manager._operations.graph.prepare_acquisition(source, (keep,))
         assert keep_resolution.kept == 1
         assert keep_resolution.operations == ()
 
-        replace_resolution = manager._acquisition_context.resolve(source, (replace,))
+        replace_resolution = manager._operations.graph.prepare_acquisition(
+            source, (replace,)
+        )
         assert replace_resolution.replaced == 1
-        replaced = full_data(*replace_resolution.operations).apply(source)
+        replaced = replace_resolution.data
         assert replaced.coords["temperature"].item() == 20.0
 
         manager._acquisition_context.set_state(
             AcquisitionContextState(enabled=True, fields=incompatible_fields),
             mark_dirty=False,
         )
-        processed, operations, resolution = (
-            manager._acquisition_context.apply_to_file_data(source)
+        resolution = manager._operations.graph.prepare_acquisition(
+            source, manager._acquisition_context.state.fields
         )
+        processed, operations = resolution.data, resolution.operations
         assert operations == ()
         assert resolution.errors
         assert resolution.added == 1

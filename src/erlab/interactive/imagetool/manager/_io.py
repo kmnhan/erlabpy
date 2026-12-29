@@ -297,22 +297,22 @@ class _DataIngressController:
             source_data = prepared.data
             if watched_var is not None:
                 source_data = source_data.rename(watched_var[0])
-            context_data = source_data
-            context_operations: tuple[ToolProvenanceOperation, ...] = ()
-            context_resolution = None
-            if this_load_func is not None:
-                context_data, context_operations, context_resolution = (
-                    self._manager._acquisition_context.apply_to_file_data(source_data)
-                )
+            context = self._manager._acquisition_context.state
+            resolution = self._manager._operations.graph.prepare_acquisition(
+                source_data,
+                context.fields
+                if this_load_func is not None and context.enabled
+                else (),
+            )
             image_tool: ImageTool | None = None
             try:
                 image_tool = ImageTool(
-                    context_data,
+                    resolution.data,
                     **kwargs,
                     load_func=this_load_func,
                     preparation_operations=(
                         *preparation_operations,
-                        *context_operations,
+                        *resolution.operations,
                     ),
                 )
                 if _extension_publication is not None:
@@ -339,7 +339,7 @@ class _DataIngressController:
                     source_input_dtype=source_input_dtype,
                     _file_data=(
                         source_data
-                        if context_operations
+                        if resolution.operations
                         and not preparation_operations
                         and kwargs.get("file_path") is not None
                         else None
@@ -348,8 +348,7 @@ class _DataIngressController:
                 if _extension_publication is not None:
                     _extension_publication.record_publication()
                 indices.append(new_index)
-                if context_resolution is not None:
-                    context_summary.add_resolution(context_resolution)
+                context_summary.add_resolution(resolution)
                 if watched_var is not None:
                     node = self._manager._node_for_target(indices[-1])
                     if node.imagetool is not None:
