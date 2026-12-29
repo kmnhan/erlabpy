@@ -16,6 +16,7 @@ import erlab.interactive.imagetool.manager._details_panel as manager_details_pan
 import erlab.interactive.imagetool.manager._mainwindow as manager_mainwindow
 import erlab.interactive.imagetool.manager._source_labels as manager_source_labels
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
+from erlab._provenance import Follow
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -2456,9 +2457,12 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
         assert replay_source is not None
         xr.testing.assert_identical(replay_source, source)
 
-        manager._provenance_edit_controller._paste_structured_steps(
-            root,
-            (AssignAttrsOperation(attrs={"pasted": True}),),
+        manager._operations.submit(
+            AssignAttrsOperation(attrs={"pasted": True}),
+            {"data": Follow(root.uid, "displayed")},
+            placement="replace",
+            destination=root.uid,
+            output_name="derived",
         )
 
         assert root.replay_source_data is None
@@ -4841,7 +4845,6 @@ def test_reviewing_edge_file_does_not_approve_a_paused_copy(
 def test_rejected_edge_correction_preserves_derived_window(
     qtbot, manager_context, custom_edge_file, failure, tmp_path, monkeypatch
 ):
-    from erlab._provenance import Follow
     from erlab._provenance._operations import ArithmeticOperation
 
     scan, _, review, _ = custom_edge_file
@@ -7425,7 +7428,7 @@ def test_remove_transpose_restores_the_file_revision(
 def test_duplicate_interpolation_branch_keeps_its_inputs(
     qtbot, interpolation_tools, tmp_path, reopen
 ):
-    from erlab._provenance import Follow, Recipe
+    from erlab._provenance import Recipe
     from erlab._provenance._operations import InterpolationFromInputOperation
 
     manager, source, target = interpolation_tools
@@ -7495,7 +7498,7 @@ def test_duplicate_interpolation_branch_keeps_its_inputs(
 def test_reopened_interpolation_keeps_closed_grid_after_rebind(
     qtbot, interpolation_tools, tmp_path
 ):
-    from erlab._provenance import Follow, Recipe
+    from erlab._provenance import Recipe
     from erlab._provenance._operations import InterpolationFromInputOperation
 
     manager, source, target = interpolation_tools
@@ -7535,7 +7538,7 @@ def test_reopened_interpolation_keeps_closed_grid_after_rebind(
 def test_imported_interpolation_refreshes_only_its_own_inputs(
     qtbot, interpolation_tools, tmp_path
 ):
-    from erlab._provenance import Follow, Recipe
+    from erlab._provenance import Recipe
     from erlab._provenance._operations import InterpolationFromInputOperation
 
     manager, source, target = interpolation_tools
@@ -8305,7 +8308,6 @@ def test_edit_recorded_interpolation_after_transpose(
 def test_edit_submitted_operation_with_its_regular_dialog(
     qtbot, accept_dialog, interpolation_tools
 ):
-    from erlab._provenance import Follow
 
     manager, source, _ = interpolation_tools
     raw = source.slicer_area.displayed_data

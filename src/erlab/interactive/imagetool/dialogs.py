@@ -20,7 +20,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab._provenance import Follow, _kspace_conversion, _kspace_memory
+from erlab._provenance import _kspace_conversion, _kspace_memory
 from erlab._provenance._code import (
     _REPLAY_FRAMEWORK_IMPORTS,
     _CodeAnalyzer,
@@ -927,16 +927,16 @@ class DataTransformDialog(_DataManipulationDialog):
         manager: ImageToolManager,
         operation: ToolProvenanceOperation,
         *following: ToolProvenanceOperation,
-        data: Follow,
+        data: str,
         output_name: str,
-        **inputs: Follow,
+        **inputs: str,
     ) -> None:
         manager._operations.submit(
             operation,
-            {"data": data, **inputs},
+            manager._operations.graph.dialog_inputs(operation, data=data, **inputs),
             then=following,
             placement=self.launch_mode,
-            destination=None if self.launch_mode == "detach" else data.entry_id,
+            destination=None if self.launch_mode == "detach" else data,
             window_options=self._itool_kwargs()
             if self.launch_mode != "replace"
             else None,
@@ -972,7 +972,7 @@ class DataTransformDialog(_DataManipulationDialog):
                 self._submit_transform(
                     manager,
                     *self.source_spec_for_data(input_data).operations,
-                    data=Follow(node.uid, "displayed"),
+                    data=node.uid,
                     output_name=self.graph_output_name,
                 )
                 if self.launch_mode == "replace":
@@ -3521,8 +3521,8 @@ class InterpolationDialog(DataTransformDialog):
         self._submit_transform(
             manager,
             operation,
-            data=Follow(current_node.uid, "displayed"),
-            target=Follow(uid, "displayed"),
+            data=current_node.uid,
+            target=uid,
             output_name="interpolated",
         )
 
@@ -5486,8 +5486,8 @@ class ShiftDialog(DataTransformDialog):
             self._submit_transform(
                 manager,
                 self._bound_shift_operation(),
-                data=Follow(current_node.uid, "source"),
-                shift=Follow(selected_uid, "source"),
+                data=current_node.uid,
+                shift=selected_uid,
                 output_name="shifted",
             )
         except (KeyError, TypeError, ValueError) as exc:

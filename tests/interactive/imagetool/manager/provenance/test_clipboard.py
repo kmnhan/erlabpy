@@ -64,9 +64,6 @@ from erlab.interactive.imagetool._provenance._execution import (
 from erlab.interactive.imagetool.manager import replace_data
 from erlab.interactive.imagetool.manager._console import ToolsNamespace
 from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
-from erlab.interactive.imagetool.manager._provenance_edit import (
-    _controller as provenance_edit_controller,
-)
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
@@ -965,11 +962,13 @@ def test_copy_steps_rejects_an_unavailable_calculation(manager_context, monkeypa
         assert len(rows) == 2
         select_metadata_rows(manager, rows)
         editor = manager._provenance_edit_controller
-        resolve = editor._display_spec_for_row
+        graph = manager._operations.graph
+        resolve = graph.history_block
+        displayed = graph.current_revision(tools[1].uid)
         monkeypatch.setattr(
-            editor,
-            "_display_spec_for_row",
-            lambda node, row: None if row.script_input_path else resolve(node, row),
+            graph,
+            "history_block",
+            lambda key: resolve(key) if key == displayed else None,
         )
         refused = []
         monkeypatch.setattr(editor, "_show_unavailable", refused.append)
@@ -1098,11 +1097,11 @@ def test_failed_paste_preserves_child_source(manager_context) -> None:
             routine_name="Scale",
             parameters={},
         )
-        with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure) as exc:
-            manager._provenance_edit_controller._paste_structured_steps(
-                child, (bad_step,)
+        with pytest.raises(erlab.extensions.ExtensionExecutionError):
+            manager._provenance_edit_controller._paste_steps_into_node(
+                child,
+                script(bad_step, start_label="Missing routine", active_name="derived"),
             )
-        assert isinstance(exc.value.cause, erlab.extensions.ExtensionExecutionError)
         assert child.has_source_binding
         assert child.source_spec == original
         xr.testing.assert_identical(child.current_public_data(), data)
@@ -1657,7 +1656,7 @@ def _check_transposed_filter_copy(sender, target, operation, full_copy):
     assert selected is not None
     assert selected.operations == display
     xr.testing.assert_identical(
-        replay[selected.spec.active_name], operation.apply(thinned).T
+        replay[selected.spec.output_name], operation.apply(thinned).T
     )
 
 
@@ -1926,17 +1925,9 @@ def test_manager_copy_paste_structured_provenance_steps(
         qtbot.keyRelease(manager.metadata_derivation_list, QtCore.Qt.Key.Key_Control)
         xr.testing.assert_identical(dest_tool.slicer_area._data, expected)
 
-        dest_node = manager._tool_graph.root_wrappers[dest_index]
-        assert dest_node.displayed_provenance_spec is not None
-        assert all(
-            not step.context_names for step in dest_node.displayed_provenance_spec.steps
-        )
-        replay_namespace = _exec_generated_code(
-            dest_node.displayed_provenance_spec.display_code(),
-            {"data": dest_base.copy(deep=True)},
-        )
-        replayed = replay_namespace["derived"]
-        assert isinstance(replayed, xr.DataArray)
+        replayed = _replay_full_copy(manager, dest_base.copy(deep=True), monkeypatch)[
+            "derived"
+        ]
         xr.testing.assert_identical(replayed, expected)
 
         bad_mime = QtCore.QMimeData()
@@ -2223,7 +2214,7 @@ def test_selected_addition_uses_current_alignment(manager_context, monkeypatch):
             copied = _exec_generated_code(
                 clipboard.text(), {"data": left, "other": right}
             )
-            xr.testing.assert_identical(copied[payload.spec.active_name], expected)
+            xr.testing.assert_identical(copied[payload.spec.output_name], expected)
             manager.tree_view.clearSelection()
             select_tools(manager, [3])
             manager._update_info()
@@ -2267,7 +2258,8 @@ def test_paste_preserves_both_operations(manager_context, monkeypatch, destinati
             # A named result such as a converted map must not use its
             # output name to look up the input of the pasted operation.
             copied = json.loads(payload)
-            copied["provenance_spec"]["active_name"] = "converted"
+            roots = copied["selection"]["history"]["roots"]
+            roots[next(iter(roots))] = "converted"
             payload = json.dumps(copied).encode()
             manager.add_imagetool(
                 _history_window(scan + 1),
@@ -2332,27 +2324,19 @@ def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
                 manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
             )
         )
-        document = json.loads(raw)
-        assert document["version"] == 4
-        assert len(document["provenance_spec"]["steps"]) == 1
-        assert len(document["provenance_spec"]["recorded_inputs"]["calculations"]) == 5
-        assert all(
-            item.get("provenance_spec") is None
-            for item in document["provenance_spec"]["script_inputs"]
-        )
+        document = json.loads(raw)["selection"]
+        assert len(document["selected"]) == 1
+        assert len(document["history"]["calculations"]) == 6
         payload = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
         )
-        assert len(payload.steps) == 1
-        other = payload.spec.replay_inputs[1]
-        assert other.provenance_spec is None
-        assert other.revision_id in payload.spec.recorded_inputs.roots
+        assert len(payload.operations) == 1
         copied = _exec_generated_code(
-            payload.spec.display_code(),
-            {"data": scan, "data_2": scan + 10},
+            clipboard.text(),
+            {"data": scan, "other": (scan + 10) * 32},
         )
         xr.testing.assert_identical(
-            copied[payload.spec.active_name], scan + (scan + 10) * 32
+            copied[payload.spec.output_name], scan + (scan + 10) * 32
         )
 
 
@@ -2442,10 +2426,12 @@ def test_copy_reopened_concat_preserves_repeated_inputs(
             clipboard.mimeData()
         )
         assert payload is not None
-        assert payload.steps[0].input_bindings == {
-            slot: slot for slot in operation.input_slots()
-        }
-        assert [item.data_role for item in payload.spec.replay_inputs] == [role] * 4
+        selected = payload.spec.lineage()[-1].producer
+        assert tuple(slot for slot, _ in selected.inputs) == (
+            "data",
+            *operation.input_slots(),
+        )
+        assert [item.role for item, _ in selected.recorded_inputs()] == [role] * 4
         assert node.imagetool is None
         filtered = target - target.min("x")
         data = target if role == "source" else filtered
@@ -2581,12 +2567,10 @@ def test_paste_shift_keeps_the_selected_input_role(
             QtWidgets.QApplication.clipboard().mimeData()
         )
         assert payload is not None
-        inputs = {item.name: item for item in payload.spec.replay_inputs}
-        primary = inputs.pop(payload.spec.replay_primary_input)
-        (shift_name,) = inputs
-        assert primary.node_uid is None
-        assert primary.revision_id is None
-        assert primary.data_role == ("displayed" if console else "source")
+        selected = payload.spec.lineage()[-1]
+        role = selected.producer.origin("data").role
+        assert role == ("displayed" if console else "source")
+        names = payload.spec.history.input_names.get(selected.revision_id, {})
 
         raw = scan + 100
         if native:
@@ -2601,9 +2585,12 @@ def test_paste_shift_keeps_the_selected_input_role(
         expected = erlab.analysis.transform.shift(expected_input, offsets, along="eV")
         copied = _exec_generated_code(
             QtWidgets.QApplication.clipboard().text(),
-            {primary.name: expected_input, shift_name: offsets},
+            {
+                names.get("data", "data"): expected_input,
+                names.get("shift", "shift"): offsets,
+            },
         )
-        xr.testing.assert_identical(copied[payload.spec.active_name], expected)
+        xr.testing.assert_identical(copied[payload.spec.output_name], expected)
         manager.tree_view.clearSelection()
         select_tools(manager, [3])
         manager._update_info()
@@ -2612,7 +2599,10 @@ def test_paste_shift_keeps_the_selected_input_role(
         if native:
             xr.testing.assert_identical(graph.data(graph.refresh(target.uid)), expected)
             assert (
-                target.provenance_spec.replay_inputs[0].data_role == primary.data_role
+                graph.revision(graph.source_revision(target.uid))
+                .producer.origin("data")
+                .role
+                == role
             )
 
 
@@ -2761,6 +2751,9 @@ def test_copied_interpolation_uses_file_backed_target_history_in_another_manager
     destination = (scan * 10).rename("other")
     mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
     with manager_context() as manager:
+        monkeypatch.setattr(
+            manager._provenance_edit_controller, "_show_unavailable", pytest.fail
+        )
         for array in (scan, grid):
             path = tmp_path / f"{array.name}.h5"
             array.to_netcdf(path, engine="h5netcdf")
@@ -2823,15 +2816,16 @@ def test_copied_interpolation_uses_file_backed_target_history_in_another_manager
             receiver._provenance_edit_controller, "_show_failed", fail_paste
         )
         if change_grid:
-            lineage = receiver._lineage_controller
-            rebuild = lineage._rebuild_script_provenance
+            graph = receiver._operations.graph
+            read = graph._read_file
 
-            def remove_grid(*args, **kwargs):
-                result = rebuild(*args, **kwargs)
-                (tmp_path / "grid.h5").unlink()
+            def remove_grid(source, call):
+                result = read(source, call)
+                if pathlib.Path(source.path).name == "grid.h5":
+                    (tmp_path / "grid.h5").unlink()
                 return result
 
-            monkeypatch.setattr(lineage, "_rebuild_script_provenance", remove_grid)
+            monkeypatch.setattr(graph, "_read_file", remove_grid)
             with pytest.raises(OSError, match=r"grid\.h5"):
                 receiver._paste_provenance_steps_from_clipboard()
             expected = destination
@@ -4812,10 +4806,12 @@ def test_paste_arithmetic_on_filtered_result(
         return a - b
 
     with manager_context() as manager:
+
+        def fail_paste(_title, exc, **_):
+            raise exc
+
         monkeypatch.setattr(
-            manager._provenance_edit_controller,
-            "_show_failed",
-            lambda _title, exc, **_: pytest.fail(str(exc)),
+            manager._provenance_edit_controller, "_show_failed", fail_paste
         )
         for data in (scan, other, scan + 20):
             manager.add_imagetool(_history_window(data), show=False)
@@ -4844,7 +4840,7 @@ def test_paste_arithmetic_on_filtered_result(
         def check(parent, second):
             raw = parent + 100
             expected = calculate(raw - raw.min("x"), second)
-            xr.testing.assert_identical(target.slicer_area.displayed_data, expected)
+            xr.testing.assert_identical(target.current_public_data(), expected)
             graph = manager._operations.graph
             for query in (graph.recorded_inputs, graph.update_inputs):
                 assert [source.entry_id for _, source, *_ in query(target.uid)] == [
@@ -4868,10 +4864,12 @@ def test_paste_arithmetic_on_filtered_result(
 def test_paste_with_watched_auxiliary(manager_context, monkeypatch):
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
     with manager_context() as manager:
+
+        def fail_paste(_title, exc, **_):
+            raise exc
+
         monkeypatch.setattr(
-            manager._provenance_edit_controller,
-            "_show_failed",
-            lambda _title, exc, **_: pytest.fail(str(exc)),
+            manager._provenance_edit_controller, "_show_failed", fail_paste
         )
         manager.add_imagetool(_history_window(scan), show=False)
         manager._data_watched_update("background", "watch:background", scan * 2)
@@ -4886,8 +4884,102 @@ def test_paste_with_watched_auxiliary(manager_context, monkeypatch):
         select_tools(manager, [3])
         manager._update_info()
         manager._paste_provenance_steps_from_clipboard()
-        xr.testing.assert_identical(tools[3].data, scan + 5 - scan * 2)
+        xr.testing.assert_identical(
+            tools[3].data, scan + 5 - (scan * 2).rename("background")
+        )
         manager._data_watched_update("background", "watch:background", scan * 3)
         assert manager._operations.graph.is_stale(tools[3].uid)
         assert manager._operations.update(tools[3].uid)
-        xr.testing.assert_identical(tools[3].data, scan + 5 - scan * 3)
+        xr.testing.assert_identical(
+            tools[3].data, scan + 5 - (scan * 3).rename("background")
+        )
+
+
+@pytest.mark.usefixtures("approve_pasted_code")
+def test_paste_connected_calculations_keeps_every_branch(
+    manager_context, monkeypatch, tmp_path
+):
+    from erlab._provenance._operations import PythonOperation
+
+    scan = xr.DataArray(
+        np.arange(30.0).reshape(5, 6),
+        coords={"x": np.arange(5.0), "eV": np.arange(6.0)},
+        name="scan",
+    )
+    shift = xr.DataArray([0.0, 1.0, 0.0, -1.0, 0.0], dims="x", coords={"x": scan.x})
+    grid = scan.isel(eV=slice(None, None, 2))
+    target = scan * 5
+
+    def expected(data, offsets):
+        shifted = erlab.analysis.transform.shift(data + 1, offsets, along="eV")
+        return xr.concat([shifted.interp(eV=grid.eV), grid], dim="branch") / 2
+
+    with manager_context() as manager:
+        for data in (scan, shift, grid, target):
+            manager.add_imagetool(_history_window(data), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] + 1, manager=True, execute=False)
+        uid = tools[4].uid
+        for operation, index in (
+            (ShiftFromInputOperation(along="eV"), 1),
+            (InterpolationFromInputOperation(dimensions=("eV",)), 2),
+            (ConcatOperation(input_count=2, dim="branch"), 2),
+        ):
+            (slot,) = operation.input_slots()
+            manager._operations.submit(
+                operation,
+                {"data": Follow(uid), slot: Follow(tools[index].uid)},
+                placement="replace",
+                destination=uid,
+                output_name="derived",
+            )
+        manager._operations.submit(
+            PythonOperation(code="result = data / 2"),
+            {"data": Follow(uid)},
+            placement="replace",
+            destination=uid,
+            output_name="derived",
+        )
+        xr.testing.assert_identical(tools[4].data, expected(scan, shift))
+        manager._set_metadata_node(manager._node_for_target(4))
+        rows = _application_rows(manager)
+        assert len(rows) == 5
+        select_metadata_rows(manager, rows)
+        editor = manager._provenance_edit_controller
+        monkeypatch.setattr(editor, "_show_unavailable", pytest.fail)
+
+        def fail(_title, exc, **_):
+            raise exc
+
+        monkeypatch.setattr(editor, "_show_failed", fail)
+        with monkeypatch.context() as guard:
+            guard.setattr(
+                editor,
+                "_display_spec_for_row",
+                lambda *_, **__: pytest.fail(
+                    "reconstructed a script from a native selection"
+                ),
+            )
+            manager._copy_selected_derivation_code()
+        clipboard = QtWidgets.QApplication.clipboard()
+        copied = _exec_generated_code(
+            clipboard.text(),
+            {"data": target, "shift": shift, "target": grid, "other_0": grid},
+        )
+        xr.testing.assert_identical(copied["derived"], expected(target, shift))
+        manager.tree_view.clearSelection()
+        select_tools(manager, [3])
+        manager._update_info()
+        manager._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(tools[3].data, expected(target, shift))
+        node = _reopen_history(manager, 3, tmp_path / "connected.itws")
+        graph = manager._operations.graph
+        assert graph.followed_entries(node.uid) == {
+            manager._node_for_target(i).uid for i in (1, 2)
+        }
+        manager._data_replace([-shift], [1])
+        assert graph.is_stale(node.uid)
+        assert manager._operations.update(node.uid)
+        xr.testing.assert_identical(
+            node.current_public_data(), expected(target, -shift)
+        )

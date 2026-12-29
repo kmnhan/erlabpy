@@ -17,7 +17,6 @@ from pyqtgraph.GraphicsScene import mouseEvents
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab._provenance import Follow
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -1596,7 +1595,7 @@ class ItoolPlotItem(pg.PlotItem):
             try:
                 manager._operations.submit(
                     first.operation,
-                    {"data": Follow(uid, "displayed")},
+                    manager._operations.graph.dialog_inputs(first.operation, data=uid),
                     then=tuple(step.operation for step in following),
                     placement="nest",
                     destination=uid,

@@ -325,9 +325,9 @@ class _LineageController:
         store = self._manager._provenance_revisions
         provenance_spec = None
         if not store.has_native_producer(revision_id):
-            # Only an authored program or an external source needs a fallback.
-            bound = store.bind(revision_id, node.provenance_for_role(data_role))
-            producer = to_replay_provenance_spec(bound.provenance_spec)
+            # A reader must describe the captured revision even if its window
+            # has since acquired a different label or notebook connection.
+            producer = to_replay_provenance_spec(store.copy_provenance(revision_id))
             provenance_spec = (
                 producer.model_dump(mode="json")
                 if producer is not None

@@ -16,6 +16,7 @@ import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, FileSource, Follow, Pin
+from erlab._provenance._document import SelectedSteps
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -97,11 +98,13 @@ _MULTI_PROVENANCE_DIFFERENCE_ROW = _ProvenanceDisplayRow(
 
 @dataclasses.dataclass(frozen=True)
 class _ProvenanceStepsClipboardPayload:
-    spec: ToolProvenanceSpec
+    spec: ToolProvenanceSpec | SelectedSteps
     source_manager_id: str | None = None
 
     @property
     def steps(self) -> tuple[ReplayStep, ...]:
+        if isinstance(self.spec, SelectedSteps):
+            raise TypeError("A graph selection contains applications.")
         primary = next(
             (
                 item
@@ -117,6 +120,12 @@ class _ProvenanceStepsClipboardPayload:
 
     @property
     def operations(self) -> tuple[ToolProvenanceOperation, ...]:
+        if isinstance(self.spec, SelectedSteps):
+            return tuple(
+                row.producer.operation
+                for row in self.spec.lineage()
+                if isinstance(row.producer, Application)
+            )
         return tuple(step.operation for step in self.steps)
 
 
@@ -196,11 +205,18 @@ def _provenance_step_clipboard_payload(
         if version not in {1, 2, 3, _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION}:
             return None
         if version in {3, _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION}:
-            spec = parse_tool_provenance_spec(payload.get("provenance_spec"))
             source_manager_id = payload.get("source_manager_id")
-            if spec is None or spec.kind != "script":
-                return None
             if source_manager_id is not None and not isinstance(source_manager_id, str):
+                return None
+            if (
+                version == _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION
+                and "selection" in payload
+            ):
+                selection = SelectedSteps.model_validate(payload["selection"])
+                selection.lineage()
+                return _ProvenanceStepsClipboardPayload(selection, source_manager_id)
+            spec = parse_tool_provenance_spec(payload.get("provenance_spec"))
+            if spec is None or spec.kind != "script":
                 return None
             result = _ProvenanceStepsClipboardPayload(spec, source_manager_id)
             return result if result.steps else None
@@ -1396,9 +1412,63 @@ class _DetailsPanelController:
             iterator += 1
         return ordered
 
+    def _selected_operation_rows(self):
+        root_order: list[QtWidgets.QTreeWidgetItem] = []
+
+        def input_first_order(
+            item: QtWidgets.QTreeWidgetItem,
+        ) -> tuple[int | float, ...]:
+            path: list[int] = []
+            current = item
+            while (parent := current.parent()) is not None:
+                path.append(parent.indexOfChild(current))
+                current = parent
+            if current not in root_order:
+                root_order.append(current)
+            root_index = root_order.index(current)
+            # Inputs appear below their consumer in the tree, but execute first.
+            return (root_index, *reversed(path), float("inf"))
+
+        for item in sorted(
+            self._manager._selected_derivation_items(), key=input_first_order
+        ):
+            row = typing.cast(
+                "_ProvenanceDisplayRow", item.data(0, _METADATA_DERIVATION_ROW_ROLE)
+            )
+            uid = self._manager._metadata_node_uid
+            targets = item.data(0, _METADATA_DERIVATION_TARGET_ROWS_ROLE)
+            if targets:
+                uid, row = targets[0]
+            ref = row.replay_ref
+            if ref is None or ref.kind != "operation":
+                continue  # Source and file headings are not calculations.
+            yield uid, row
+
     def _selected_derivation_scopes(
         self,
-    ) -> list[SelectedProvenanceScope]:
+        *,
+        portable: bool = False,
+    ) -> SelectedSteps | list[SelectedProvenanceScope]:
+        selected_rows = list(self._selected_operation_rows())
+        if selected_rows and all(
+            row.block_revision is not None for _, row in selected_rows
+        ):
+            revisions = self._manager._provenance_revisions
+            try:
+                return SelectedSteps.capture(
+                    self._manager._operations.graph,
+                    (
+                        (row.block_revision, row.replay_ref.operation_index)
+                        for _, row in selected_rows
+                    ),
+                    output_name=revisions.output_name,
+                    input_names=lambda key: {
+                        slot: label.name for slot, label in revisions.input_labels(key)
+                    },
+                    portable=revisions.recorded_history if portable else None,
+                )
+            except (ValueError, KeyError) as exc:
+                raise ReplayGraphError(str(exc)) from exc
         groups = [
             tuple(group)
             for _key, group in itertools.groupby(
@@ -1510,6 +1580,8 @@ class _DetailsPanelController:
             scopes = self._selected_derivation_scopes()
             if not scopes:
                 return None
+            if isinstance(scopes, SelectedSteps):
+                return scopes.code()
             return (
                 selected_provenance_code(
                     scopes,
@@ -1532,35 +1604,8 @@ class _DetailsPanelController:
             ],
             ToolProvenanceSpec,
         ] = {}
-        root_order: list[QtWidgets.QTreeWidgetItem] = []
-
-        def input_first_order(
-            item: QtWidgets.QTreeWidgetItem,
-        ) -> tuple[int | float, ...]:
-            path: list[int] = []
-            current = item
-            while (parent := current.parent()) is not None:
-                path.append(parent.indexOfChild(current))
-                current = parent
-            if current not in root_order:
-                root_order.append(current)
-            root_index = root_order.index(current)
-            # Inputs appear below their consumer in the tree, but execute first.
-            return (root_index, *reversed(path), float("inf"))
-
-        for item in sorted(
-            self._manager._selected_derivation_items(), key=input_first_order
-        ):
-            row = typing.cast(
-                "_ProvenanceDisplayRow", item.data(0, _METADATA_DERIVATION_ROW_ROLE)
-            )
-            uid = self._manager._metadata_node_uid
-            targets = item.data(0, _METADATA_DERIVATION_TARGET_ROWS_ROLE)
-            if targets:
-                uid, row = targets[0]
-            ref = row.replay_ref
-            if ref is None or ref.kind != "operation":
-                continue  # Source and file headings are not calculations.
+        for uid, row in self._selected_operation_rows():
+            ref = typing.cast("_ProvenanceStepRef", row.replay_ref)
             if (
                 uid is None
                 or (node := self._manager._tool_graph.nodes.get(uid)) is None
@@ -1637,13 +1682,17 @@ class _DetailsPanelController:
 
     def _selected_derivation_step_payload(
         self,
-        scopes: list[SelectedProvenanceScope] | None = None,
+        scopes: SelectedSteps | list[SelectedProvenanceScope] | None = None,
     ) -> _ProvenanceStepsClipboardPayload | None:
         if scopes is None:
             try:
                 scopes = self._selected_derivation_scopes()
             except ReplayGraphError:
                 return None
+        if isinstance(scopes, SelectedSteps):
+            return _ProvenanceStepsClipboardPayload(
+                scopes, self._manager._manager_record.internal_id
+            )
         if not scopes or any(
             scope.input_scopes != {scope.spec.replay_primary_input: index - 1}
             for index, scope in enumerate(scopes)
@@ -1812,10 +1861,14 @@ class _DetailsPanelController:
     def _copy_selected_derivation_code(self) -> None:
         revisions = self._manager._provenance_revisions
         try:
-            scopes = self._selected_derivation_scopes()
+            scopes = self._selected_derivation_scopes(portable=True)
             if not scopes:
                 return
-            code = selected_provenance_code(scopes, input_store=revisions)
+            code = (
+                scopes.code()
+                if isinstance(scopes, SelectedSteps)
+                else selected_provenance_code(scopes, input_store=revisions)
+            )
             payload = self._selected_derivation_step_payload(scopes)
         except ReplayGraphError as exc:
             self._manager._provenance_edit_controller._show_unavailable(str(exc))
@@ -1828,12 +1881,19 @@ class _DetailsPanelController:
         if payload is None:
             erlab.interactive.utils.copy_to_clipboard(code)
             return
-        spec = revisions.portable_spec(payload.spec)
+        if isinstance(payload.spec, SelectedSteps):
+            contents = {"selection": payload.spec.model_dump(mode="json")}
+        else:
+            contents = {
+                "provenance_spec": revisions.portable_spec(payload.spec).model_dump(
+                    mode="json"
+                )
+            }
         payload_text = json.dumps(
             {
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
                 "version": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
-                "provenance_spec": spec.model_dump(mode="json"),
+                **contents,
                 "source_manager_id": payload.source_manager_id,
             },
             separators=(",", ":"),

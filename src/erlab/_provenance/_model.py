@@ -1234,6 +1234,8 @@ class ToolProvenanceOperation(pydantic.BaseModel):
     matches, the console directs the user to work on a snapshot.
     """
 
+    # Recorded operations retain the role of each operand.
+    dialog_input_role: typing.ClassVar[ScriptInputDataRole] = "displayed"
     live_applicable: typing.ClassVar[bool] = True
     batch_available: typing.ClassVar[bool] = False
     statement_mutates_input: typing.ClassVar[bool] = False

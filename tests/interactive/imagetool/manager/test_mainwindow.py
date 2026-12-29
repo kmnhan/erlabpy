@@ -12214,10 +12214,12 @@ def test_manager_reused_output_child_keeps_stale_state(
         qtbot.wait_until(lambda: len(child_node._childtool_indices) == 1, timeout=5000)
 
         output_uid = child_node._childtool_indices[0]
-        manager._operations.append_operations(
-            output_uid,
-            (IselOperation(kwargs={"kx": slice(0, 3)}),),
-            input_role="displayed",
+        manager._operations.submit(
+            IselOperation(kwargs={"kx": slice(0, 3)}),
+            {"data": Follow(output_uid, "displayed")},
+            placement="replace",
+            destination=output_uid,
+            output_name="derived",
         )
         manager.promote_child_imagetool(output_uid)
         output_node = manager._node_for_target(output_uid)

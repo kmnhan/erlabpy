@@ -43,6 +43,7 @@ from erlab._provenance._model import (
     ProvenanceInt,
     ProvenanceIntMapping,
     ProvenanceMapping,
+    ScriptInputDataRole,
     ToolProvenanceOperation,
     _coerce_float_mapping_field,
     _console_mapping_values,
@@ -292,6 +293,7 @@ class ConcatOperation(CallOperation):
     """Concatenate the current array and ordered, separately bound input arrays."""
 
     op: typing.Literal["concat"] = "concat"
+    dialog_input_role: typing.ClassVar[ScriptInputDataRole] = "source"
     history_output_name: typing.ClassVar[str] = "derived"
     live_applicable: typing.ClassVar[bool] = False
     input_count: int = pydantic.Field(strict=True, ge=2)
@@ -579,6 +581,7 @@ class ShiftFromInputOperation(_BaseShiftOperation):
     """Shift data by a separately recorded provenance input."""
 
     op: typing.Literal["shift_from_input"] = "shift_from_input"
+    dialog_input_role: typing.ClassVar[ScriptInputDataRole] = "source"
     history_output_name: typing.ClassVar[str] = "shifted"
     live_applicable: typing.ClassVar[bool] = False
 

@@ -13,7 +13,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.slicer
-from erlab._provenance import Follow, _kspace_memory
+from erlab._provenance import _kspace_memory
 from erlab._provenance._graph import (
     BatchCalculationError,
     DisplayFilter,
@@ -718,7 +718,9 @@ class _ActionsController:
                 plan.append(
                     OperationTarget(
                         spec.operations,
-                        {"data": Follow(node.uid, "displayed")},
+                        self._manager._operations.graph.dialog_inputs(
+                            spec.operations[0], data=node.uid
+                        ),
                         None if launch_mode == "detach" else node.uid,
                         dialog._itool_kwargs(area)
                         if launch_mode != "replace"

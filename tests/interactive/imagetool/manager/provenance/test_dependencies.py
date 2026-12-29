@@ -7164,8 +7164,12 @@ def test_manager_fit2d_output_itools_use_distinct_output_ids(
         itool(fit_input - 1, manager=True)
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
         parent = manager._node_for_target(0)
-        manager._operations.append_operations(
-            parent.uid, (ArithmeticOperation.from_scalar("+", 1),), input_role="source"
+        manager._operations.submit(
+            ArithmeticOperation.from_scalar("+", 1),
+            {"data": Follow(parent.uid, "source")},
+            placement="replace",
+            destination=parent.uid,
+            output_name="derived",
         )
 
         def checkpoint(key, _reserved):

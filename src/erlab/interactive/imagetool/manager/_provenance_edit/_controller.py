@@ -18,7 +18,7 @@ import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._checkpoint import FileReads
-from erlab._provenance._document import detached_script_input
+from erlab._provenance._document import SelectedSteps, bind_pasted_program
 from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import CapturedCheckpoint, DisplayFilter
 from erlab._provenance._model import (
@@ -50,7 +50,6 @@ from erlab._provenance._operations import (
     InterpolationFromInputOperation,
     InterpolationOperation,
     NormalizeOperation,
-    PythonOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
     SortByOperation,
@@ -59,7 +58,6 @@ from erlab._provenance._records import DeclaredInput, script_input_declarations
 from erlab._provenance._replay import ResolvedReplayInput
 from erlab._provenance._trust import (
     provenance_code_trust_entries,
-    provenance_operation_requires_code_trust,
     script_replay_source_input_names,
 )
 from erlab.interactive._code_trust import _ui as trust_ui
@@ -114,7 +112,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
     import xarray as xr
 
@@ -819,7 +817,7 @@ class _ProvenanceEditController:
 
     def can_paste_steps(
         self,
-        spec: ToolProvenanceSpec | None,
+        spec: ToolProvenanceSpec | SelectedSteps | None,
     ) -> tuple[bool, str]:
         if spec is None:
             return False, "The clipboard does not contain copied ImageTool steps."
@@ -829,7 +827,7 @@ class _ProvenanceEditController:
 
     def paste_steps(
         self,
-        spec: ToolProvenanceSpec,
+        spec: ToolProvenanceSpec | SelectedSteps,
         *,
         source_manager_id: str | None = None,
     ) -> None:
@@ -840,7 +838,11 @@ class _ProvenanceEditController:
         targets = self._paste_target_nodes()
         # A Manager ID can resolve live inputs, but it cannot authenticate
         # clipboard contents. Review the exact program once for all targets.
-        entries = provenance_code_trust_entries(spec, location_prefix="clipboard")
+        entries = (
+            spec.code_entries()
+            if isinstance(spec, SelectedSteps)
+            else provenance_code_trust_entries(spec, location_prefix="clipboard")
+        )
         if entries and not trust_ui.confirm_code_trust(
             self._manager,
             create_manifest("erlab.clipboard", 1, entries),
@@ -884,270 +886,37 @@ class _ProvenanceEditController:
                 ),
             )
 
-    def _rebind_pasted_workflow(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-        *,
-        portable_inputs: bool,
-        recorded: Mapping[str, str] | None = None,
-    ) -> ToolProvenanceSpec:
-        """Bind selected primary scopes to the destination's captured data."""
-        if spec.recorded_inputs is not None:
-            recorded = {key: key for key in spec.recorded_inputs.roots}
-        inputs: list[ScriptInput] = []
-        for item in spec.replay_inputs:
-            if item.name != spec.replay_primary_input:
-                inputs.append(
-                    detached_script_input(item, recorded) if portable_inputs else item
-                )
-                continue
-            nested = item.parsed_provenance_spec()
-            if nested is None:
-                inputs.append(
-                    self._manager._lineage_controller._script_input_for_node(
-                        node,
-                        name=item.name,
-                        detached_input_uid=node.uid,
-                        data_role=item.data_role
-                        if self._is_bound_transform(spec)
-                        else "source",
-                        source_spec=item.parsed_source_spec(),
-                    )
-                )
-                continue
-            rebound = self._rebind_pasted_workflow(
-                node, nested, portable_inputs=portable_inputs, recorded=recorded
-            )
-            inputs.append(
-                item.model_copy(
-                    update={
-                        "node_uid": None,
-                        "node_snapshot_token": None,
-                        "revision_id": None,
-                        "resolved_revision_id": None,
-                        "provenance_spec": rebound.model_dump(mode="json"),
-                    }
-                )
-            )
-        operations = restamp_operation_groups(
-            tuple(step.operation for step in spec.steps)
-        )
-        return spec.with_replay_inputs(inputs).model_copy(
-            update={
-                "recorded_inputs": spec.recorded_inputs if portable_inputs else None,
-                "steps": tuple(
-                    step.model_copy(update={"operation": operation})
-                    for step, operation in zip(spec.steps, operations, strict=True)
-                ),
-            }
-        )
-
-    @staticmethod
-    def _live_workflow_steps(spec: ToolProvenanceSpec) -> tuple[ReplayStep, ...] | None:
-        if (
-            spec.replay_primary_input is None
-            or len(spec.replay_inputs) != 1
-            or spec.replay_inputs[0].name != spec.replay_primary_input
-            or spec.seed_code is not None
-            or any(
-                not step.operation.live_applicable
-                or step.input_bindings
-                or step.input_policy is not None
-                or step.legacy_context is not None
-                for step in spec.steps
-            )
-        ):
-            return None
-        nested = spec.replay_inputs[0].resolved_provenance_spec()
-        if nested is None:
-            return spec.steps
-        previous = _ProvenanceEditController._live_workflow_steps(nested)
-        return None if previous is None else (*previous, *spec.steps)
-
-    @staticmethod
-    def _is_bound_transform(spec: ToolProvenanceSpec) -> bool:
-        return (
-            len(spec.steps) == 1
-            and spec.seed_code is None
-            and spec.steps[0].input_policy is None
-            and spec.steps[0].legacy_context is None
-            and isinstance(
-                spec.steps[0].operation,
-                (
-                    ConcatOperation,
-                    InterpolationFromInputOperation,
-                    ShiftFromInputOperation,
-                ),
-            )
-        )
-
-    def _paste_bound_transform(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-    ) -> bool:
-        """Keep the destination's own inputs when pasting a live multi-input step."""
-        if not self._is_bound_transform(spec):
-            return False
-        step = spec.steps[0]
-        operation = step.operation
-        inputs = {item.name: item for item in spec.replay_inputs}
-        primary = inputs.get(spec.replay_primary_input or "")
-        if (
-            primary is None
-            or primary.source_spec is not None
-            or primary.provenance_spec is not None
-        ):
-            return False
-        bindings = {"data": Follow(node.uid, primary.data_role)}
-        for slot in operation.input_slots():
-            other = inputs.get(step.input_bindings.get(slot, ""))
-            if (
-                other is None
-                or not other.follow_source
-                or other.source_spec is not None
-            ):
-                return False
-            source = self._manager._lineage_controller._live_script_input_node(
-                other, target_node_uid=node.uid
-            )
-            if source is None or not source.is_imagetool:
-                raise ValueError(
-                    "Open and update the other ImageTool, then copy the step again."
-                )
-            if self._manager._operations.graph.depends_on(source.uid, node.uid):
-                raise ValueError(
-                    "This step would create a cycle. Choose another ImageTool."
-                )
-            bindings[slot] = Follow(source.uid, other.data_role)
-        self._manager._operations.submit(
-            operation,
-            bindings,
-            placement="replace",
-            destination=node.uid,
-            output_name=spec.active_name or "derived",
-            input_names={"data": primary.name, **step.input_bindings},
-        )
-        return True
-
     def _paste_steps_into_node(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
+        spec: ToolProvenanceSpec | SelectedSteps,
         *,
         source_manager_id: str | None = None,
         reviewed_entries: tuple[CodeTrustEntry, ...] = (),
     ) -> None:
-        live_steps = self._live_workflow_steps(spec)
-        if live_steps is None and spec.replay_primary_input is not None:
-            if (
-                source_manager_id == self._manager._manager_record.internal_id
-                and (node.has_source_binding or self._can_paste_native(node))
-                and self._paste_bound_transform(node, spec)
-            ):
-                return
-            local = self._rebind_pasted_workflow(
-                node,
+        local = source_manager_id == self._manager._manager_record.internal_id
+        if isinstance(spec, ToolProvenanceSpec):
+            spec = bind_pasted_program(
                 spec,
-                portable_inputs=(
-                    source_manager_id != self._manager._manager_record.internal_id
+                local=local,
+                destination=lambda item: (
+                    self._manager._lineage_controller._script_input_for_node(
+                        node,
+                        name=item.name,
+                        detached_input_uid=node.uid,
+                        data_role=item.data_role,
+                        source_spec=item.parsed_source_spec(),
+                    )
                 ),
             )
+        if isinstance(spec, SelectedSteps):
+            self._manager._operations.paste(
+                node, spec, local=local, reviewed_entries=reviewed_entries
+            )
+        else:
             self._paste_detached_steps(
-                node,
-                local,
-                where="validating the pasted provenance workflow",
+                node, spec, where="validating the pasted program"
             )
-            return
-
-        # Live operations keep the destination's existing source binding.
-        replay_steps = spec.steps if live_steps is None else live_steps
-        operations = restamp_operation_groups(
-            tuple(step.operation for step in replay_steps)
-        )
-        if any(not operation.live_applicable for operation in operations) or any(
-            step.input_policy is not None or step.legacy_context is not None
-            for step in replay_steps
-        ):
-            self._paste_detached_steps(
-                node,
-                script(
-                    start_label="Start from current ImageTool data",
-                    active_name=spec.active_name or "derived",
-                    steps=tuple(
-                        step.model_copy(update={"operation": operation})
-                        for step, operation in zip(
-                            replay_steps, operations, strict=True
-                        )
-                    ),
-                ),
-                where="validating the pasted script provenance steps",
-            )
-            return
-        self._paste_structured_steps(
-            node,
-            operations,
-            output_name=spec.active_name if live_steps is not None else None,
-            reviewed_entries=reviewed_entries,
-        )
-
-    def _can_paste_native(self, node: _ManagedWindowNode) -> bool:
-        """Keep an existing recipe or take the plain window as a new origin."""
-        graph = self._manager._operations.graph
-        if graph.has_recipe(node.uid):
-            return True
-        if graph.declared_selection(node.uid) is not None:
-            return graph.replacement_selection(node.uid) is not None
-        spec = node.passive_displayed_provenance_spec
-        return (
-            spec is None
-            or (spec.kind == "full_data" and not spec.operations)
-            or (spec.kind == "script" and bool(spec.replay_inputs))
-        )
-
-    def _paste_structured_steps(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        operations: tuple[ToolProvenanceOperation, ...],
-        *,
-        output_name: str | None = None,
-        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
-    ) -> None:
-        if self._can_paste_native(node) and all(
-            isinstance(operation, PythonOperation)
-            or (
-                not isinstance(operation, ExtensionRoutineOperation)
-                and not provenance_operation_requires_code_trust(operation)
-            )
-            for operation in operations
-        ):
-            self._manager._operations.append_operations(
-                node.uid,
-                operations,
-                input_role="displayed",
-                output_name=output_name,
-                reviewed_entries=reviewed_entries,
-            )
-            return
-        if node.image_source_uid is not None and node.displayed_source_spec is not None:
-            candidate = node.displayed_source_spec.append_replacement_operations(
-                *operations
-            )
-            self._validate_and_replace(
-                node,
-                "source",
-                candidate,
-                where="validating the pasted provenance steps",
-                retain_active_filter=False,
-            )
-            return
-
-        self._paste_detached_steps(
-            node,
-            full_data(*operations),
-            where="validating the pasted provenance steps",
-        )
 
     def _paste_detached_steps(
         self,
@@ -3467,7 +3236,7 @@ class _ProvenanceEditController:
                 self._manager._operations.observe(
                     self._manager._node_for_target(selected_uid)
                 )
-                changed["target"] = Follow(selected_uid)
+                changed = graph.dialog_inputs(replacement, target=selected_uid)
             graph.edit_application(
                 node.uid, revision, replacement, changed_inputs=changed
             )
@@ -3678,7 +3447,7 @@ class _ProvenanceEditController:
                 self._manager._operations.observe(
                     self._manager._node_for_target(selected_uid)
                 )
-                changed["shift"] = Follow(selected_uid, role="source")
+                changed = graph.dialog_inputs(replacement, shift=selected_uid)
             graph.edit_application(
                 node.uid, revision, replacement, changed_inputs=changed
             )

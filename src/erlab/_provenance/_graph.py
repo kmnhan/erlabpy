@@ -75,7 +75,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Collection, Hashable, Iterable, Iterator, Sequence
 
     from erlab._code_trust import CodeTrustEntry
-    from erlab._provenance._document import _ToolOperand
+    from erlab._provenance._document import SelectedSteps, _ToolOperand
     from erlab._provenance._model import (
         FileReplayCall,
         ScriptInputDataRole,
@@ -2623,38 +2623,13 @@ class ProvenanceGraph:
     def _recorded_step_inputs(
         self, revision_id: str
     ) -> Iterator[tuple[str, Follow | Pin | FileSource, str | None, str | None]]:
-        # Expand a shared step once within each operand. Two tool slots can
-        # use the same file, even when a single read supplied both arrays.
-        pending = [revision_id]
-        seen = set()
-        while pending:
-            key = pending.pop()
-            if key in seen:
-                continue
-            seen.add(key)
-            stored = self._revisions[key]
-            producer = stored.record.producer
-            earlier = []
-            if isinstance(producer, FileLoad):
-                yield "file", producer.source, key, None
-            elif isinstance(producer, Application):
-                for origin, used in producer.recorded_inputs():
-                    if isinstance(origin.source, Follow):
-                        yield origin.slot, origin.source, used, None
-                    elif origin.pinned:
-                        # A view can pin its own raw frame for replay. It did
-                        # not acquire a separate input when the axes changed.
-                        if producer.operation.frame_action() != "layout":
-                            yield origin.slot, Pin(used), used, None
-                    else:
-                        earlier.append(used)
-            else:
-                for slot, source, used, token in stored.links or ():
-                    if isinstance(source, EarlierStep):
-                        earlier.append(used or source.revision_id)
-                    elif used is not None or token is not None:
-                        yield slot, source, used, token
-            pending.extend(reversed(earlier))
+        for slot, source, used, token in self._bindings(
+            self._revisions[revision_id], recorded=True, external=True
+        ):
+            if not isinstance(source, EarlierStep) and (
+                used is not None or token is not None
+            ):
+                yield slot, source, used, token
 
     def update_inputs(
         self, entry_id: str
@@ -2726,69 +2701,88 @@ class ProvenanceGraph:
         *,
         expand: bool = True,
         external: bool = False,
+        recorded: bool = False,
         staged: Mapping[str, _StoredRevision] | None = None,
     ) -> Iterator[tuple[str, Binding | FileSource, str | None, str | None]]:
-        """Expand earlier steps of both native and named calculations once."""
+        """Visit each slot in argument order and expand each earlier step once."""
         if recipe is None:
             return
-        pending = [recipe]
+        pending = [self._step_slots(recipe, recorded, external, staged)]
         seen: set[EarlierStep] = set()
         while pending:
-            step = pending.pop()
-            if isinstance(step, EarlierStep):
-                if step.pending is not None:
-                    step = step.pending.recipe
-                else:
-                    key = step.revision_id
-                    step = (
-                        None if staged is None else staged.get(key)
-                    ) or self._revisions[key]
-                    if not step.replayable:
-                        raise ValueError(
-                            "A source revision has no earlier producing step"
-                        )
-            if isinstance(step, FileLoad):
-                yield "file", step.source, None, None
+            item = next(pending[-1], None)
+            if item is None:
+                pending.pop()
                 continue
-            inputs: Iterable[tuple[str, Binding, str | None, str | None]]
-            if isinstance(step, _StoredRevision):
-                if isinstance(step.recipe, FileLoad):
-                    yield "file", step.recipe.source, None, None
-                    continue
-                if isinstance(step.recipe, Recipe):
-                    applied = typing.cast("Application", step.record.producer)
-                    inputs = (
-                        (
-                            slot,
-                            source,
-                            key if isinstance(source, Follow) else None,
-                            None,
-                        )
-                        for (slot, source), (_, key) in zip(
-                            step.recipe._captured.inputs, applied.inputs, strict=True
-                        )
-                    )
-                else:
-                    inputs = step.links or ()
+            yield item
+            _, source, used, _ = item
+            if expand and isinstance(source, EarlierStep):
+                if recorded:
+                    source = EarlierStep(used or source.revision_id)
+                if source not in seen:
+                    seen.add(source)
+                    pending.append(self._step_slots(source, recorded, external, staged))
+
+    def _step_slots(
+        self,
+        step: Recipe | FileLoad | _StoredRevision | EarlierStep,
+        recorded: bool,
+        external: bool,
+        staged: Mapping[str, _StoredRevision] | None,
+    ) -> Iterator[tuple[str, Binding | FileSource, str | None, str | None]]:
+        if isinstance(step, EarlierStep):
+            if step.pending is not None:
+                step = step.pending.recipe
             else:
-                inputs = (
-                    (slot, binding, None, None)
-                    for slot, binding in step._captured.inputs
+                key = step.revision_id
+                step = (None if staged is None else staged.get(key)) or self._revisions[
+                    key
+                ]
+                if not recorded and not step.replayable:
+                    raise ValueError("A source revision has no earlier producing step")
+        stored = step if isinstance(step, _StoredRevision) else None
+        action = (
+            (stored.record.producer if recorded else stored.recipe)
+            if stored is not None
+            else step
+        )
+        if isinstance(action, FileLoad):
+            yield (
+                "file",
+                action.source,
+                stored.record.revision_id if recorded and stored else None,
+                None,
+            )
+        elif isinstance(action, Application):
+            for origin, key in action.recorded_inputs():
+                if isinstance(origin.source, Follow):
+                    yield origin.slot, origin.source, key, None
+                elif origin.pinned:
+                    if action.operation.frame_action() != "layout":
+                        yield origin.slot, Pin(key), key, None
+                else:
+                    yield origin.slot, EarlierStep(key), key, None
+        elif isinstance(action, Recipe):
+            applied = (
+                None
+                if stored is None
+                else typing.cast("Application", stored.record.producer)
+            )
+            for index, (slot, binding) in enumerate(action._captured.inputs):
+                if (
+                    external
+                    and isinstance(binding, Pin)
+                    and action._captured.operation.frame_action() == "layout"
+                ):
+                    continue
+                used = (
+                    applied.inputs[index][1]
+                    if applied is not None and isinstance(binding, Follow)
+                    else None
                 )
-            earlier: list[EarlierStep] = []
-            for slot, binding, used, token in inputs:
-                if external and isinstance(binding, Pin):
-                    plan = step.recipe if isinstance(step, _StoredRevision) else step
-                    if (
-                        isinstance(plan, Recipe)
-                        and plan._captured.operation.frame_action() == "layout"
-                    ):
-                        continue
-                yield slot, binding, used, token
-                if expand and isinstance(binding, EarlierStep) and binding not in seen:
-                    seen.add(binding)
-                    earlier.append(binding)
-            pending.extend(reversed(earlier))
+                yield slot, binding, used, None
+        elif stored is not None:
+            yield from stored.links or ()
 
     def next_inputs(
         self, entry_id: str
@@ -3797,6 +3791,11 @@ class ProvenanceGraph:
             return None
         return selected
 
+    def replacement_sources(self, uid: str) -> tuple[str, ...]:
+        """List the images needed to keep the old value in a replacement."""
+        selected = self.replacement_selection(uid)
+        return (uid,) if selected is None else (uid, selected.source.entry_id)
+
     def _previous_input(
         self,
         entry: ImageToolEntry,
@@ -4389,6 +4388,176 @@ class ProvenanceGraph:
             check_current=check_current,
         )
         return revision_id
+
+    def paste(
+        self,
+        entry_id: str,
+        selection: SelectedSteps,
+        *,
+        local: bool,
+        observe: Callable[[str], None],
+        bind_code: Callable[[str, tuple[CodeTrustEntry, ...]], None],
+    ) -> None:
+        """Replace the selected primary operand and bind all other slots by origin."""
+        from erlab._provenance._model import restamp_operation_groups
+
+        selection = selection.model_copy(deep=True)
+        selected = selection.lineage()
+        history = selection.history
+        steps = {
+            row.revision_id: row.producer
+            for row in selected
+            if isinstance(row.producer, Application)
+        }
+        primary = selection.selected[-1]
+        while primary in steps:
+            primary = steps[primary].inputs[0][1]
+        sources = set(self.replacement_sources(entry_id))
+        if local:
+            for app in steps.values():
+                for origin, key in app.recorded_inputs():
+                    if (
+                        key != primary
+                        and key not in steps
+                        and origin.entry_id is not None
+                        and not self.has_source(origin.entry_id)
+                    ):
+                        sources.add(origin.entry_id)
+        for uid in sources:
+            observe(uid)
+        operations = dict(
+            zip(
+                steps,
+                restamp_operation_groups(
+                    tuple(app.operation for app in steps.values())
+                ),
+                strict=True,
+            )
+        )
+        held: list[_VisibleRevision] = []
+        # Each branch enters the existing evaluation plan once. Temporary
+        # revision IDs are replaced with the actual IDs during evaluation.
+        planned: dict[str, EarlierStep] = {}
+        files: dict[Binding, FileVersion] = {}
+        previous: dict[Follow, Binding] = {}
+
+        def resolve(origin: InputOrigin, key: str, *, chosen: bool) -> Binding:
+            follow = origin.source
+            if chosen and key == primary:
+                follow = Follow(entry_id, origin.role)
+            elif branch := planned.get(key):
+                return branch
+            elif not (
+                local
+                and chosen
+                and isinstance(follow, Follow)
+                and self.has_source(follow.entry_id)
+            ):
+                if local and key in self._revisions:
+                    stored = self._revisions[key]
+                    return (
+                        Pin(key)
+                        if origin.pinned or not chosen
+                        else stored.recorded_input()
+                    )
+                raise ValueError(
+                    "The copied input is unavailable. Open the original scan "
+                    "and copy the steps again."
+                )
+            if follow.entry_id != entry_id:
+                return follow
+            if follow not in previous:
+                previous[follow] = self._previous_input(
+                    self._entries[entry_id], follow.role, held
+                )
+            return previous[follow]
+
+        for row in history.lineage():
+            key = row.revision_id
+            producer = row.producer
+            chosen = key in steps
+            if producer is None or (not chosen and local and key in self._revisions):
+                continue
+            recipe: Recipe | FileLoad
+            if isinstance(producer, FileLoad):
+                if row.backing is None:
+                    raise ValueError("The copied input has no recorded file version.")
+                recipe = FileLoad(self.file_source(producer.source.path), producer.call)
+            else:
+                bindings = tuple(
+                    (origin.slot, resolve(origin, source, chosen=chosen))
+                    for origin, source in producer.recorded_inputs()
+                )
+                recipe = Recipe._from_snapshot(
+                    operations.get(key, producer.operation),
+                    bindings,
+                    origins=_fixed_origins(producer.origins),
+                )
+                bind_code(
+                    entry_id,
+                    calculation_code_trust_entries(
+                        recipe._captured.operation, recipe._captured.code_owner
+                    ),
+                )
+            ref = planned[key] = EarlierStep(uuid.uuid4().hex, PendingRecipe(recipe))
+            if isinstance(producer, FileLoad) and row.backing is not None:
+                files[ref] = row.backing
+        output = planned.pop(selection.selected[-1])
+        root = typing.cast("PendingRecipe", output.pending).recipe
+        self._check_recipe(entry_id, root)
+        plan = self._plan(
+            Follow(entry_id), recipe=root, intermediates=tuple(planned.values())
+        )
+        plan.recorded_files.update(files)
+        result = self._evaluate(plan)
+        self._publish(
+            result, targets=(entry_id,), check_current=lambda: self._check_current(plan)
+        )
+
+    @staticmethod
+    def dialog_inputs(
+        operation: ToolProvenanceOperation, **entries: str
+    ) -> dict[str, Follow]:
+        """Bind selected entries using the operation's input role."""
+        return {
+            name: Follow(uid, operation.dialog_input_role)
+            for name, uid in entries.items()
+        }
+
+    def submit_operations(
+        self,
+        requests: Mapping[
+            str, tuple[Sequence[ToolProvenanceOperation], Mapping[str, Follow | Pin]]
+        ],
+        *,
+        observe: Callable[[str], None],
+        replace_existing: bool,
+        bind_code: Callable[[str, tuple[CodeTrustEntry, ...]], None] | None,
+    ) -> None:
+        """Capture the required windows before planning the whole batch."""
+        recipes = {}
+        following = {}
+        sources: dict[str, None] = {}
+        for uid, (operations, inputs) in requests.items():
+            first, *steps = operations
+            recipes[uid] = Recipe.bind(first, **inputs)
+            if steps:
+                following[uid] = steps
+            if replace_existing:
+                sources[uid] = None
+            for ref in inputs.values():
+                if isinstance(ref, Follow):
+                    sources[ref.entry_id] = None
+                    if replace_existing and ref.entry_id == uid:
+                        sources.update(dict.fromkeys(self.replacement_sources(uid)))
+        for source in sources:
+            observe(source)
+        self.submit(
+            recipes,
+            then=following,
+            bind_code=bind_code,
+            replace_existing=replace_existing,
+        )
 
     def submit(
         self,
@@ -7782,6 +7951,7 @@ class ProvenanceGraph:
         root: Binding,
         *,
         recipe: Recipe | FileLoad | None = None,
+        intermediates: Sequence[EarlierStep] = (),
         mode: _Mode = "displayed",
         edits: dict[EarlierStep, _EditedCalculation] | None = None,
         reloaded_uids: Collection[str] = (),
@@ -7797,14 +7967,22 @@ class ProvenanceGraph:
         dependencies: dict[Binding, tuple[Binding, ...]] = {}
         sources: dict[str, _StoredRevision] = {}
         observed: dict[str, tuple[ImageToolEntry | None, _Stale | None]] = {}
+        temporary = {ref.revision_id for ref in intermediates}
         if recipe is not None:
             # Pending edits can pin inputs that Replace does not evaluate.
             sources.update(
-                (node, self._revisions[node]) for node in self._recipe_revisions(recipe)
+                (node, self._revisions[node])
+                for node in self._recipe_revisions(recipe)
+                if node not in temporary
             )
         display_sources: dict[str, EarlierStep] = {}
         recorded_files: dict[Binding, FileVersion] = {}
         requested: dict[Binding, _Action] = {root: recipe} if recipe is not None else {}
+        requested.update(
+            (ref, ref.pending.recipe)
+            for ref in intermediates
+            if ref.pending is not None
+        )
         if isinstance(submitted, CheckpointStep):
             requested[root] = submitted
         elif submitted is not None:
@@ -7850,7 +8028,10 @@ class ProvenanceGraph:
                     self._entries.get(binding.entry_id),
                     self._stale.get(binding.entry_id),
                 )
-            elif binding.revision_id not in sources:
+            elif (
+                binding.revision_id not in sources
+                and binding.revision_id not in temporary
+            ):
                 sources[binding.revision_id] = self._revisions[binding.revision_id]
             step = (
                 requested[binding]

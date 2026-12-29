@@ -38,7 +38,7 @@ from erlab._provenance._checkpoint import (
     protected_data,
     same_input,
 )
-from erlab._provenance._document import detached_script
+from erlab._provenance._document import SelectedSteps, detached_script
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
     _SUPPORTED_CALLABLE_LOADERS,
@@ -577,6 +577,7 @@ class _ManagedOperations(QtCore.QObject):
             spec = node.imagetool._provenance_spec
             if (
                 (origin is not None and origin.call is not None)
+                or (capture_delayed and self._watch(node) is not None)
                 or (spec is not None and spec._recording is not None)
                 or (capture_delayed and area._uncaptured_layout())
                 # Attaching a window must not trigger an acquisition. The first
@@ -2279,31 +2280,45 @@ class _ManagedOperations(QtCore.QObject):
             finally:
                 self._placements.pop(uid, None)
 
-    def append_operations(
+    def paste(
         self,
-        uid: str,
-        operations: tuple[ToolProvenanceOperation, ...],
+        node: _ManagedWindowNode,
+        selection: SelectedSteps,
         *,
-        input_role: ScriptInputDataRole,
-        output_name: str | None = None,
-        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
+        local: bool,
+        reviewed_entries: tuple[CodeTrustEntry, ...],
     ) -> None:
-        """Apply a pasted workflow or change layout under the accepted filter."""
-        if not operations:
-            return
-        self.submit_many(
-            [
-                OperationTarget(
-                    operations,
-                    {"data": Follow(uid, input_role)},
-                    uid,
-                    reviewed_entries=reviewed_entries,
+        with self.prepare_inputs() as rollback:
+
+            def observe(uid: str) -> None:
+                if (window := self.manager._tool_graph.nodes.get(uid)) is not None:
+                    self.observe(window, rollback)
+
+            root = selection.selected[-1]
+            self._placements[node.uid] = _Placement(
+                None,
+                {},
+                selection.output_name,
+                input_names=selection.history.input_names.get(root),
+            )
+            try:
+                self.graph.paste(
+                    node.uid,
+                    selection,
+                    local=local,
+                    observe=observe,
+                    bind_code=functools.partial(
+                        self._bind_review,
+                        {
+                            node.uid: {
+                                entry.execution_identity() for entry in reviewed_entries
+                            }
+                        },
+                    ),
                 )
-            ],
-            placement="replace",
-            output_name=output_name,
-            preserve_display=input_role == "source",
-        )
+                rollback.pop_all()
+            finally:
+                self._placements.pop(node.uid, None)
 
     def submit(
         self,
@@ -2337,43 +2352,43 @@ class _ManagedOperations(QtCore.QObject):
             self.manager._sigDataReplaced.emit()
         return uid
 
+    def _bind_review(
+        self,
+        reviewed: Mapping[str, set[typing.Any]],
+        uid: str,
+        entries: tuple[CodeTrustEntry, ...],
+    ) -> None:
+        # Only a new step in this submission can acquire the approval.
+        # Existing inputs keep their own owners even for identical code.
+        if not entries or uid not in reviewed:
+            return
+        if any(entry.execution_identity() not in reviewed[uid] for entry in entries):
+            raise CancelledError("The reviewed code changed.")
+        placement = self._placements[uid]
+        self._placements[uid] = replace(
+            placement, reviewed_entries=placement.reviewed_entries + entries
+        )
+
     def submit_many(
         self,
         targets: Sequence[OperationTarget],
         *,
         placement: typing.Literal["nest", "detach", "replace"],
         output_name: str | None,
-        preserve_display: bool = False,
     ) -> tuple[str, ...]:
         """Prepare all inputs and window placements for a single publication."""
-        following = {}
-        sources: set[str] = set()
-        recipes = {}
+        requests = {}
         placements = {}
         reviewed = {}
         batch = len(targets) > 1
         for target in targets:
-            inputs = {
-                binding.entry_id
-                for binding in target.inputs.values()
-                if isinstance(binding, Follow)
-            }
-            sources.update(inputs)
             destination = target.destination
             if placement == "detach":
                 if destination is not None:
                     raise ValueError("A top-level result has no destination window.")
             elif destination is None:
                 raise ValueError("A child or replacement needs a destination window.")
-            elif placement == "replace":
-                sources.add(destination)
-                if (
-                    destination in inputs
-                    and (selected := self.graph.replacement_selection(destination))
-                    is not None
-                ):
-                    sources.add(selected.source.entry_id)
-            else:
+            elif placement == "nest":
                 # A placement alone must not capture an unrelated window.
                 self.manager._node_for_target(destination)
             uid = (
@@ -2381,12 +2396,9 @@ class _ManagedOperations(QtCore.QObject):
                 if placement == "replace"
                 else self.manager._next_node_uid()
             )
-            if uid in recipes:
+            if uid in requests:
                 raise ValueError("Select each replacement window only once.")
-            operation, *steps = target.operations
-            recipes[uid] = Recipe.bind(operation, **target.inputs)
-            if steps:
-                following[uid] = steps
+            requests[uid] = (target.operations, target.inputs)
             label = None
             if batch:
                 source_binding = target.inputs["data"]
@@ -2407,31 +2419,22 @@ class _ManagedOperations(QtCore.QObject):
                     entry.execution_identity() for entry in target.reviewed_entries
                 }
 
-        def bind_code(uid: str, entries: tuple[CodeTrustEntry, ...]) -> None:
-            # Only a new step in this submission can acquire the approval.
-            # Existing inputs keep their own owners even for identical code.
-            if not entries or uid not in reviewed:
-                return
-            if any(
-                entry.execution_identity() not in reviewed[uid] for entry in entries
-            ):
-                raise CancelledError("The reviewed code changed.")
-            placement = self._placements[uid]
-            self._placements[uid] = replace(
-                placement, reviewed_entries=placement.reviewed_entries + entries
-            )
-
+        sources: set[str] = set()
         try:
             with self.prepare_inputs() as rollback:
-                for source in sources:
-                    self.observe(self.manager._node_for_target(source), rollback)
+
+                def observe(uid: str) -> None:
+                    self.observe(self.manager._node_for_target(uid), rollback)
+                    sources.add(uid)
+
                 self._placements.update(placements)
-                self.graph.submit(
-                    recipes,
-                    then=following,
-                    bind_code=bind_code if reviewed else None,
+                self.graph.submit_operations(
+                    requests,
+                    observe=observe,
+                    bind_code=functools.partial(self._bind_review, reviewed)
+                    if reviewed
+                    else None,
                     replace_existing=placement == "replace",
-                    preserve_display=preserve_display,
                 )
                 rollback.pop_all()
         except BatchCalculationError as exc:
@@ -2441,7 +2444,7 @@ class _ManagedOperations(QtCore.QObject):
             for uid in placements:
                 self._placements.pop(uid, None)
         self._release_unused_inputs(sources)
-        return tuple(recipes)
+        return tuple(requests)
 
     def _record_inputs(
         self,

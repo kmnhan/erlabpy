@@ -329,8 +329,12 @@ def test_recorded_output_owns_calculation(
         manager._node_for_target(uid)._set_source_auto_update(auto)
         xr.testing.assert_identical(graph.data(graph.current_revision(uid)), expected)
         others = {other: graph.entry(other) for other in results if other != uid}
-        manager._operations.append_operations(
-            uid, (RenameOperation(name="first"),), input_role="source"
+        manager._operations.submit(
+            RenameOperation(name="first"),
+            {"data": Follow(uid, "source")},
+            placement="replace",
+            destination=uid,
+            output_name="derived",
         )
         change = graph.operation_change(
             uid, graph.source_revision(uid), (RenameOperation(name="edited"),)

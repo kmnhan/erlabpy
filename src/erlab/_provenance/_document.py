@@ -32,6 +32,8 @@ from erlab._provenance._model import (
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     parse_tool_provenance_operation,
+    restamp_operation_groups,
+    strip_partial_operation_groups,
 )
 from erlab._provenance._records import (
     Application,
@@ -58,6 +60,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._records import DeclaredInput
     from erlab._provenance._replay import ReplayStore
 
@@ -449,9 +452,11 @@ class RecordedHistory(_Record):
     def has_recorded_script_inputs(self, key: str) -> bool:
         """Check that every input of a script comes from this history."""
         program = self.scripts.get(key)
-        return program is not None and all(
-            source in self.revisions for source in _script_sources(program)
-        )
+        if program is None:
+            return False
+        if program.seed_code is not None and not program.replay_inputs:
+            return True
+        return all(source in self.revisions for source in _script_sources(program))
 
     def source_names(self, lineage: tuple[DataRevision, ...]) -> dict[str, str]:
         """Allocate one notebook name per distinct external input."""
@@ -659,6 +664,266 @@ class RecordedSpec(ToolProvenanceSpec):
             )
         except ReplayGraphError:
             return None
+
+
+class SelectedSteps(_Record):
+    """An ordered cut through a recording. Other rows supply portable inputs."""
+
+    history: RecordedHistory
+    selected: tuple[_Id, ...]
+
+    @classmethod
+    def capture(
+        cls,
+        graph: ProvenanceGraph,
+        blocks: Iterable[tuple[str, int]],
+        *,
+        output_name: Callable[[str], str],
+        input_names: Callable[[str], dict[str, str]],
+        portable: Callable[[Mapping[str, str]], RecordedHistory] | None = None,
+    ) -> typing.Self:
+        """Select accepted applications, including the layout between them."""
+        chosen: dict[str, DataRevision] = {}
+        names = {}
+        for key, index in blocks:
+            block = graph.history_block(key)
+            if block is None:
+                raise ValueError("The selected operation is no longer available.")
+            steps, _ = block
+            ids = (*(step.inputs[0][1] for step in steps[1:]), key)
+            if not 0 <= index < len(ids):
+                raise ValueError("The selected step has changed. Select it again.")
+            for member in ids if graph.has_display_filter(key) else (ids[index],):
+                chosen[member] = graph.revision(member)
+            names[ids[0]] = input_names(key)
+        if not chosen:
+            raise ValueError("Select a calculation to copy.")
+        result = next(reversed(chosen))
+        for row in tuple(chosen.values()):
+            for _, key in typing.cast("Application", row.producer).inputs:
+                layouts = []
+                while key not in chosen:
+                    previous = graph.revision(key)
+                    operation = previous.producer
+                    if not isinstance(
+                        operation, Application
+                    ) or operation.operation.frame_action() not in (
+                        "layout",
+                        "storage",
+                    ):
+                        break
+                    layouts.append(previous)
+                    key = operation.inputs[0][1]
+                if key in chosen:
+                    chosen.update((item.revision_id, item) for item in layouts)
+        # Stop at the selection boundary. The leftmost operand is supplied
+        # by the user on Paste. Other operands can carry recorded ancestry.
+        rows = recorded_ancestry(
+            (result,), lambda k: chosen.get(k) or DataRevision(k, None, False)
+        )
+        calls = [row for row in rows if isinstance(row.producer, Application)]
+        if len(chosen) != len(calls):
+            raise ValueError("Select connected steps that produce one result.")
+        operations = strip_partial_operation_groups(
+            tuple(typing.cast("Application", row.producer).operation for row in calls)
+        )
+        for row, op in zip(calls, operations, strict=True):
+            chosen[row.revision_id] = replace(
+                row,
+                producer=replace(
+                    typing.cast("Application", row.producer), operation=op
+                ),
+            )
+        key = result
+        while key in chosen:
+            key = typing.cast("Application", chosen[key].producer).inputs[0][1]
+        auxiliary = {
+            item.revision_id: output_name(item.revision_id)
+            for item in rows
+            if item.producer is None and item.revision_id != key
+        }
+        imported = ()
+        if auxiliary and portable is not None:
+            fallback = portable(auxiliary)
+            imported = ((fallback, auxiliary),)
+            if key not in fallback.revisions:
+                chosen[key] = DataRevision(key, None, False)
+        else:
+            chosen.update((k, DataRevision(k, None, False)) for k in (*auxiliary, key))
+        history = RecordedHistory.capture(
+            tuple(chosen.values()),
+            {result: output_name(result)},
+            input_names=names,
+            imported=imported,
+        )
+        return cls(history=history, selected=tuple(row.revision_id for row in calls))
+
+    @property
+    def output_name(self) -> str:
+        return self.history.roots[self.selected[-1]]
+
+    def lineage(self) -> tuple[DataRevision, ...]:
+        keys = set(self.selected)
+        if (
+            not keys
+            or len(keys) != len(self.selected)
+            or set(self.history.roots) != {self.selected[-1]}
+        ):
+            raise ValueError("Select steps that produce one result.")
+        rows = recorded_ancestry(
+            self.history.roots,
+            lambda key: (
+                self.history.revision(key)
+                if key in keys
+                else DataRevision(key, None, False)
+            ),
+        )
+        if {
+            row.revision_id for row in rows if isinstance(row.producer, Application)
+        } != keys:
+            raise ValueError("A selection must contain connected calculations.")
+        return rows
+
+    def code(self) -> str:
+        from erlab._provenance._recorded_code import _emit_recorded_lineage
+
+        rows = self.lineage()
+        return _emit_recorded_lineage(
+            rows,
+            output_name=self.output_name,
+            source_names=self.history.source_names(rows),
+        )
+
+    def code_entries(self) -> tuple[CodeTrustEntry, ...]:
+        from erlab._provenance._trust import calculation_code_trust_entries
+
+        return tuple(
+            entry
+            for row in self.history.lineage()
+            if isinstance(row.producer, Application)
+            for entry in calculation_code_trust_entries(
+                row.producer.operation, row.producer.code_owner
+            )
+        )
+
+
+def bind_pasted_program(
+    spec: ToolProvenanceSpec,
+    *,
+    local: bool,
+    destination: Callable[[ScriptInput], ScriptInput],
+) -> SelectedSteps | ToolProvenanceSpec:
+    """Import a released clipboard or bind an authored program to a new input."""
+    if selection := _program_applications(spec, local=local):
+        return selection
+
+    def bind(
+        program: ToolProvenanceSpec, recorded: Mapping[str, str] | None
+    ) -> ToolProvenanceSpec:
+        if program.recorded_inputs is not None:
+            recorded = {key: key for key in program.recorded_inputs.roots}
+        inputs = []
+        for item in program.replay_inputs:
+            if item.name != program.replay_primary_input:
+                inputs.append(item if local else detached_script_input(item, recorded))
+            elif (nested := item.parsed_provenance_spec()) is None:
+                inputs.append(destination(item))
+            else:
+                inputs.append(
+                    item.model_copy(
+                        update={
+                            "node_uid": None,
+                            "node_snapshot_token": None,
+                            "revision_id": None,
+                            "resolved_revision_id": None,
+                            "provenance_spec": bind(nested, recorded).model_dump(
+                                mode="json"
+                            ),
+                        }
+                    )
+                )
+        operations = restamp_operation_groups(
+            tuple(step.operation for step in program.steps)
+        )
+        return program.with_replay_inputs(inputs).model_copy(
+            update={
+                "recorded_inputs": None if local else program.recorded_inputs,
+                "steps": tuple(
+                    step.model_copy(update={"operation": op})
+                    for step, op in zip(program.steps, operations, strict=True)
+                ),
+            }
+        )
+
+    return bind(spec, None)
+
+
+def _program_applications(
+    spec: ToolProvenanceSpec, *, local: bool
+) -> SelectedSteps | None:
+    """Import structured steps by named slot. Keep scripts with their own context."""
+    rows: dict[str, DataRevision] = {}
+    labels = {}
+    selected = []
+    key = uuid.uuid4().hex
+    rows[key] = DataRevision(key, None, False)
+    scopes = []
+    current: ToolProvenanceSpec | None = spec
+    while current is not None:
+        if current.seed_code is not None or current.kind != "script":
+            return None
+        inputs = {item.name: item for item in current.replay_inputs}
+        primary = inputs.get(current.replay_primary_input or "")
+        if primary is not None and primary.source_spec is not None:
+            return None
+        scopes.append((current, inputs, primary))
+        current = primary.parsed_provenance_spec() if primary else None
+    for scope, inputs, primary in reversed(scopes):
+        for step in scope.steps:
+            op = step.operation
+            if (
+                step.input_policy is not None
+                or step.legacy_context is not None
+                or (not op.live_applicable and not op.input_slots())
+            ):
+                return None
+            edges = [("data", key)]
+            origins = [
+                InputOrigin("data", primary.data_role if primary else "displayed")
+            ]
+            for slot in op.input_slots():
+                item = inputs.get(step.input_bindings.get(slot, ""))
+                if not (
+                    local
+                    and item
+                    and item.node_uid
+                    and item.follow_source
+                    and item.source_spec is None
+                ):
+                    return None
+                source = item.producer_revision_id or uuid.uuid4().hex
+                rows[source] = DataRevision(source, None, False)
+                edges.append((slot, source))
+                origins.append(InputOrigin(slot, Follow(item.node_uid, item.data_role)))
+            key = uuid.uuid4().hex
+            labels[key] = {
+                "data": primary.name if primary else "data",
+                **step.input_bindings,
+            }
+            rows[key] = DataRevision(
+                key, Application(op, tuple(edges), tuple(origins)), False
+            )
+            selected.append(key)
+    if not selected:
+        return None
+    return SelectedSteps(
+        history=RecordedHistory.capture(
+            tuple(rows.values()),
+            {key: spec.active_name or "derived"},
+            input_names=labels,
+        ),
+        selected=tuple(selected),
+    )
 
 
 class _ToolOperand(_Record):

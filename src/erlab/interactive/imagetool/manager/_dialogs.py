@@ -14,7 +14,6 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
-from erlab._provenance import Follow
 from erlab._provenance._operations import ConcatOperation
 
 if typing.TYPE_CHECKING:
@@ -535,14 +534,22 @@ class _ConcatDialog(QtWidgets.QDialog):
                 operation = ConcatOperation(
                     input_count=len(selected), **self.concat_kwargs()
                 )
-                slots = ("data", *operation.input_slots())
                 replacement = self.replacement_target()
                 manager._operations.submit(
                     operation,
-                    {
-                        slot: Follow(manager._node_for_target(target).uid, "source")
-                        for slot, target in zip(slots, selected, strict=True)
-                    },
+                    manager._operations.graph.dialog_inputs(
+                        operation,
+                        **dict(
+                            zip(
+                                ("data", *operation.input_slots()),
+                                (
+                                    manager._node_for_target(target).uid
+                                    for target in selected
+                                ),
+                                strict=True,
+                            )
+                        ),
+                    ),
                     placement="detach" if replacement is None else "replace",
                     destination=(
                         None
