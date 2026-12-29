@@ -1,4 +1,4 @@
-"""Match scalar metadata edits to existing assignments in the accepted graph."""
+"""Resolve editor coordinates and metadata assignments in the accepted graph."""
 
 from __future__ import annotations
 
@@ -23,8 +23,14 @@ from erlab._provenance._model import (
     iter_operation_refs,
 )
 from erlab._provenance._operations import (
+    AffineCoordOperation,
     AssignAttrsOperation,
     AssignScalarCoordOperation,
+    BoxcarFilterOperation,
+    DivideByCoordOperation,
+    GaussianFilterOperation,
+    NormalizeOperation,
+    SortByOperation,
 )
 
 if typing.TYPE_CHECKING:
@@ -37,6 +43,79 @@ if typing.TYPE_CHECKING:
 _AssignmentRef: typing.TypeAlias = _ProvenanceStepRef | str
 MetadataFieldKind = typing.Literal["coordinate", "attribute"]
 _MISSING = object()
+
+
+def editor_coordinates(
+    operations: Sequence[ToolProvenanceOperation], read: Callable[[], xr.DataArray]
+) -> xr.DataArray | None:
+    """Recover only the coordinates needed to open a terminal editor.
+
+    These operations have editors that need no input intensities. A missing
+    or ambiguous coordinate requires replay of the recorded prefix instead.
+    """
+    if len(operations) != 1:
+        return None
+    operation = operations[0]
+    if not isinstance(
+        operation,
+        NormalizeOperation
+        | BoxcarFilterOperation
+        | GaussianFilterOperation
+        | DivideByCoordOperation
+        | SortByOperation
+        | AffineCoordOperation,
+    ):
+        return None
+    try:
+        data = read().copy(deep=False)
+        if isinstance(operation, NormalizeOperation):
+            if not set(operation.dims).issubset(data.dims):
+                return None
+        elif isinstance(operation, BoxcarFilterOperation):
+            if not set(operation.size).issubset(data.dims):
+                return None
+        elif isinstance(operation, GaussianFilterOperation):
+            for dim in operation.sigma:
+                if dim not in data.dims:
+                    return None
+                values = np.asarray(data[dim].values, dtype=np.float64)
+                if (
+                    values.size < 2
+                    or np.allclose(np.diff(values), 0.0)
+                    or not erlab.utils.array.is_uniform_spaced(values)
+                ):
+                    return None
+        elif isinstance(operation, SortByOperation):
+            for key in operation.variables:
+                if key not in data.dims and data.coords[key].ndim != 1:
+                    return None
+        else:
+            coord = data.coords[operation.coord_name]
+            if not np.issubdtype(coord.dtype, np.number) or np.issubdtype(
+                coord.dtype, np.complexfloating
+            ):
+                return None
+            if isinstance(operation, AffineCoordOperation):
+                if (
+                    operation.scale == 0
+                    or operation.offset_coord == operation.coord_name
+                ):
+                    return None
+                offset = erlab.analysis.transform._coordinate_offset(
+                    data,
+                    operation.offset,
+                    operation.offset_coord,
+                    operation.offset_coord_sign,
+                )
+                original = (np.asarray(coord.values) - offset) / operation.scale
+                if not np.all(np.isfinite(original)):
+                    return None
+                return data.assign_coords(
+                    {operation.coord_name: coord.copy(data=original)}
+                )
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+        return None
+    return data
 
 
 def _values_equal(left: typing.Any, right: typing.Any) -> bool:

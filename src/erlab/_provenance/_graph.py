@@ -5726,6 +5726,40 @@ class ProvenanceGraph:
             raise ValueError("The operation group changed. Reopen the editor.")
         return copy.deepcopy(tuple(step.applied for step in group))
 
+    def editor_input(
+        self,
+        uid: str,
+        spec: ToolProvenanceSpec,
+        start: int,
+        stop: int,
+        *,
+        application_id: str | None,
+        nested: bool,
+    ) -> tuple[tuple[ToolProvenanceOperation, ...], xr.DataArray | ToolProvenanceSpec]:
+        """Return the original operand or the exact prefix that must be replayed."""
+        from erlab._provenance._model import _ProvenanceStepRef
+
+        if application_id is not None:
+            applications = self.editable_applications(uid, application_id)
+            return (
+                tuple(step.operation for step in applications),
+                self.data(applications[0].inputs[0][1]),
+            )
+        operations = spec.operations[start:stop]
+        if not operations:
+            raise ValueError("No provenance operations were provided for editing")
+        if not nested and stop == len(spec.operations):
+            from erlab._provenance._metadata import editor_coordinates
+
+            data = editor_coordinates(
+                operations, lambda: self.accepted_data(Follow(uid, "source"))
+            )
+            if data is not None:
+                return operations, data
+        return operations, spec._prefix_before_ref(
+            _ProvenanceStepRef("operation", operation_index=start)
+        )
+
     def operation_change(
         self,
         entry_id: str,

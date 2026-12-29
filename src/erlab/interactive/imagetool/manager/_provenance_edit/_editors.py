@@ -11,14 +11,9 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive.utils
 from erlab._provenance._operations import (
-    BoxcarFilterOperation,
     ConcatOperation,
-    DivideByCoordOperation,
-    GaussianFilterOperation,
-    NormalizeOperation,
     PythonOperation,
     ScriptCodeOperation,
-    SortByOperation,
 )
 from erlab.interactive.imagetool import _kspace_ui, dialogs
 from erlab.interactive.imagetool.manager._dialogs import _ConcatDialog
@@ -51,36 +46,6 @@ class _OperationEditorContractState:
     grouped: bool
     overrides_group_matcher: bool
     group_kind: str | None = None
-
-
-_NATIVE_TERMINAL_CURRENT_DATA_EDITORS: tuple[
-    tuple[
-        type[dialogs._DataManipulationDialog],
-        type[ToolProvenanceOperation],
-    ],
-    ...,
-] = (
-    (
-        dialogs.NormalizeDialog,
-        NormalizeOperation,
-    ),
-    (
-        dialogs.GaussianFilterDialog,
-        GaussianFilterOperation,
-    ),
-    (
-        dialogs._BoxcarFilterDialog,
-        BoxcarFilterOperation,
-    ),
-    (
-        dialogs.DivideByCoordDialog,
-        DivideByCoordOperation,
-    ),
-    (
-        dialogs.SortByDialog,
-        SortByOperation,
-    ),
-)
 
 
 def _step_code(operation: ToolProvenanceOperation) -> str:

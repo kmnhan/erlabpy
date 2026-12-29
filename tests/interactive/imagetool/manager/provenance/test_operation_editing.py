@@ -5156,7 +5156,6 @@ def test_manager_terminal_current_data_edit_opens_without_replay(
             node,
             row,
             spec,
-            row.edit_ref,
             dialog_match,
         )
         is None
@@ -5557,105 +5556,66 @@ def test_manager_extension_routine_editor_preserves_identity_and_cancel(
     assert len(candidates) == 1
 
 
-def test_manager_terminal_current_data_edit_seed_rejects_grouped_operations(
-    tmp_path: pathlib.Path,
-) -> None:
+def test_manager_terminal_current_data_edit_seed_rejects_grouped_operations() -> None:
     data = _native_current_seed_data()
     operation = NormalizeOperation(dims=("x",), mode="minmax")
     operations: tuple[ToolProvenanceOperation, ...] = (
         operation,
         SortByOperation(variables=("x",)),
     )
-    spec = _manager_replay_file_spec(tmp_path / "source.h5", *operations)
-    node = _fake_edit_node(spec)
-    node.current_source_data = lambda: data
-    controller = _fake_edit_controller(node)
-    row = spec.display_rows()[1]
-    assert row.edit_ref is not None
+    from erlab._provenance._metadata import editor_coordinates
 
-    seed = controller._terminal_current_data_edit_seed(
-        node,
-        spec,
-        row.edit_ref,
-        provenance_editors._OperationDialogMatch(
-            imagetool_dialogs.NormalizeDialog,
-            0,
-            len(operations),
-        ),
-        operations,
-    )
-
+    seed = editor_coordinates(operations, lambda: data)
     assert seed is None
 
 
 @pytest.mark.parametrize(
-    ("operation", "dialog_cls", "current_data"),
+    ("operation", "current_data"),
     [
         pytest.param(
             NormalizeOperation(dims=("missing",), mode="minmax"),
-            imagetool_dialogs.NormalizeDialog,
             _native_current_seed_data(),
             id="normalize-missing-dim",
         ),
         pytest.param(
             GaussianFilterOperation(sigma={"missing": 0.25}),
-            imagetool_dialogs.GaussianFilterDialog,
             _native_current_seed_data(),
             id="gaussian-missing-dim",
         ),
         pytest.param(
             GaussianFilterOperation(sigma={"x": 0.25}),
-            imagetool_dialogs.GaussianFilterDialog,
             _native_current_seed_data().isel(x=slice(0, 1)),
             id="gaussian-degenerate-coord",
         ),
         pytest.param(
             GaussianFilterOperation(sigma={"x": 0.25}),
-            imagetool_dialogs.GaussianFilterDialog,
             _native_current_seed_data().assign_coords(x=["a", "b", "c"]),
             id="gaussian-nonnumeric-coord",
         ),
         pytest.param(
             DivideByCoordOperation(coord_name="missing"),
-            imagetool_dialogs.DivideByCoordDialog,
             _native_current_seed_data(),
             id="divide-by-missing-coord",
         ),
         pytest.param(
             DivideByCoordOperation(coord_name="label"),
-            imagetool_dialogs.DivideByCoordDialog,
             _native_current_seed_data().assign_coords(label=("x", ["a", "b", "c"])),
             id="divide-by-nonnumeric-coord",
         ),
         pytest.param(
             SortByOperation(variables=("missing",)),
-            imagetool_dialogs.SortByDialog,
             _native_current_seed_data(),
             id="sortby-missing-key",
         ),
     ],
 )
 def test_manager_terminal_current_data_edit_seed_rejects_invalid_metadata(
-    tmp_path: pathlib.Path,
     operation: ToolProvenanceOperation,
-    dialog_cls: type[imagetool_dialogs._DataManipulationDialog],
     current_data: xr.DataArray,
 ) -> None:
-    spec = _manager_replay_file_spec(tmp_path / "source.h5", operation)
-    node = _fake_edit_node(spec)
-    node.current_source_data = lambda: current_data
-    controller = _fake_edit_controller(node)
-    row = spec.display_rows()[1]
-    assert row.edit_ref is not None
+    from erlab._provenance._metadata import editor_coordinates
 
-    seed = controller._terminal_current_data_edit_seed(
-        node,
-        spec,
-        row.edit_ref,
-        provenance_editors._OperationDialogMatch(dialog_cls, 0, 1),
-        (operation,),
-    )
-
+    seed = editor_coordinates((operation,), lambda: current_data)
     assert seed is None
 
 
@@ -5721,7 +5681,6 @@ def test_manager_affine_coord_edit_opens_without_replay(
             node,
             row,
             spec,
-            row.edit_ref,
             dialog_match,
         )
         is None
@@ -5754,15 +5713,6 @@ def test_manager_affine_coord_edit_opens_without_replay(
                 coords={"x": [0.0, 1.0], "y": [20.5, 40.5, 60.5]},
             ),
             id="grouped-operations",
-        ),
-        pytest.param(
-            (NormalizeOperation(dims=("x",), mode="minmax"),),
-            xr.DataArray(
-                np.arange(6, dtype=float).reshape((2, 3)),
-                dims=("x", "y"),
-                coords={"x": [0.0, 1.0], "y": [10.0, 20.0, 30.0]},
-            ),
-            id="wrong-operation",
         ),
         pytest.param(
             (
@@ -5828,29 +5778,12 @@ def test_manager_affine_coord_edit_opens_without_replay(
     ],
 )
 def test_manager_affine_coord_edit_seed_rejects_unsafe_current_data(
-    tmp_path: pathlib.Path,
     operations: tuple[ToolProvenanceOperation, ...],
     current_data: xr.DataArray,
 ) -> None:
-    spec = _manager_replay_file_spec(tmp_path / "source.h5", *operations)
-    node = _fake_edit_node(spec)
-    node.current_source_data = lambda: current_data
-    controller = _fake_edit_controller(node)
-    row = spec.display_rows()[1]
-    assert row.edit_ref is not None
+    from erlab._provenance._metadata import editor_coordinates
 
-    seed = controller._terminal_affine_coord_edit_seed(
-        node,
-        spec,
-        row.edit_ref,
-        provenance_editors._OperationDialogMatch(
-            imagetool_dialogs.AssignCoordsDialog,
-            0,
-            len(operations),
-        ),
-        operations,
-    )
-
+    seed = editor_coordinates(operations, lambda: current_data)
     assert seed is None
 
 
@@ -5936,7 +5869,6 @@ def test_manager_affine_coord_edit_falls_back_to_replay(
             node,
             row,
             spec,
-            row.edit_ref,
             dialog_match,
         )
         is None
@@ -6023,7 +5955,6 @@ def test_manager_terminal_current_data_edit_falls_back_to_replay(
             node,
             row,
             spec,
-            row.edit_ref,
             dialog_match,
         )
         is None
@@ -6038,7 +5969,6 @@ def test_manager_provenance_edit_controller_native_dialog_error_branches() -> No
     row = _ProvenanceDisplayRow(
         DerivationEntry("Aggregate", None),
     )
-    ref = _ProvenanceStepRef("operation", operation_index=0)
 
     with pytest.raises(RuntimeError, match="Active display filter"):
         controller._edit_active_filter(
@@ -6051,7 +5981,6 @@ def test_manager_provenance_edit_controller_native_dialog_error_branches() -> No
             typing.cast("typing.Any", _fake_edit_node(spec)),
             row,
             spec,
-            ref,
             provenance_editors._OperationDialogMatch(
                 imagetool_dialogs.AggregateDialog,
                 0,
@@ -6071,7 +6000,6 @@ def test_manager_provenance_native_operation_editor_cancel_and_replay_failures(
         DerivationEntry("isel", None),
         edit_ref=_ProvenanceStepRef("operation", operation_index=0),
     )
-    ref = typing.cast("_ProvenanceStepRef", row.edit_ref)
     dialog_match = provenance_editors._OperationDialogMatch(
         SelectionDialog,
         0,
@@ -6104,7 +6032,6 @@ def test_manager_provenance_native_operation_editor_cancel_and_replay_failures(
             typing.cast("typing.Any", _fake_edit_node(spec)),
             row,
             spec,
-            ref,
             dialog_match,
         )
         is None
@@ -6127,7 +6054,6 @@ def test_manager_provenance_native_operation_editor_cancel_and_replay_failures(
             typing.cast("typing.Any", _fake_edit_node(spec)),
             row,
             spec,
-            ref,
             dialog_match,
         )
 
@@ -6141,7 +6067,6 @@ def test_manager_provenance_native_operation_editor_cancel_and_replay_failures(
             typing.cast("typing.Any", _fake_edit_node(spec)),
             row,
             spec,
-            ref,
             dialog_match,
         )
     assert "opening the provenance editor" in str(exc.value)
