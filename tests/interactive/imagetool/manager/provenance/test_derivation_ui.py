@@ -2485,6 +2485,51 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
         xr.testing.assert_identical(graph.data(graph.refresh(root.uid)), expected)
 
 
+@pytest.mark.parametrize("new_revision", [False, True])
+def test_reorder_follows_graph_versions(manager_context, monkeypatch, new_revision):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        operations = manager._operations
+        operations.submit(
+            AssignAttrsOperation(attrs={"order": 1}),
+            {"data": Follow(node.uid)},
+            then=(AssignAttrsOperation(attrs={"order": 2}),),
+            placement="replace",
+            destination=node.uid,
+            output_name="scan",
+        )
+        select_tools(manager, [0])
+        manager._update_info(uid=node.uid)
+        graph = operations.graph
+        initial = graph.current_revision(node.uid)
+        token = node.snapshot_token
+        rejected = []
+        monkeypatch.setattr(
+            QtWidgets.QMessageBox, "information", lambda *args: rejected.append(True)
+        )
+
+        def reorder(dialog):
+            assert dialog.current_view.move_current(1)
+            if new_revision:
+                assert graph.refresh(node.uid) != initial
+            # Contradict the graph in both directions.
+            monkeypatch.setattr(
+                node, "_snapshot_token", token if new_revision else "changed"
+            )
+            dialog.apply_button.click()
+            return dialog.result()
+
+        monkeypatch.setattr(_ProvenanceReorderDialog, "exec", reorder)
+        manager._provenance_edit_controller.open_reorder_dialog()
+        assert bool(rejected) == new_revision
+        expected = scan.assign_attrs(order=2 if new_revision else 1)
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(node.uid)), expected
+        )
+
+
 def test_manager_provenance_reorder_session_rejects_each_stale_input(
     reorder_tools,
 ) -> None:
