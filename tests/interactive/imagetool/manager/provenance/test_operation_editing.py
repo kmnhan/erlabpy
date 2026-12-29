@@ -5384,8 +5384,9 @@ def test_manager_extension_operation_edit_raises_when_descriptor_is_unavailable(
         )
 
 
+@pytest.mark.parametrize("watched", [False, True])
 def test_manager_paste_detached_untrusted_script_propagates_cancel(
-    manager_context,
+    manager_context, watched
 ) -> None:
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     local = script(
@@ -5402,12 +5403,51 @@ def test_manager_paste_detached_untrusted_script_propagates_cancel(
         yield None
 
     with manager_context() as manager:
-        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        if watched:
+            manager._data_watched_update("scan", "kernel", data)
+        else:
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
         node = manager._node_for_target(0)
+        before = node.current_public_data().copy(deep=True)
+        revisions = manager._provenance_revisions.revision_ids
+        bindings = node.snapshot_revision_bindings()
         manager._workspace_controller.local_code_edit = block_local_edit
         with pytest.raises(manager_widgets._TrustedProvenanceReplayCancelled):
             manager._provenance_edit_controller._paste_steps_into_node(node, local)
-        xr.testing.assert_identical(node.current_public_data(), data)
+        xr.testing.assert_identical(node.current_public_data(), before)
+        assert node.uid not in node.graph
+        assert manager._provenance_revisions.revision_ids == revisions
+        assert node.snapshot_revision_bindings() == bindings
+
+
+def test_paste_cannot_replace_a_frame_received_during_code_approval(manager_context):
+    from erlab._provenance._graph import _SupersededEvaluation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    program = script(
+        ScriptCodeOperation(label="Offset", code="derived = derived + 3"),
+        start_label="Start from data",
+        seed_code="derived = data",
+        active_name="derived",
+    )
+    with manager_context() as manager:
+        manager._data_watched_update("scan", "kernel", scan)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        node = manager._node_for_target(0)
+
+        @contextlib.contextmanager
+        def approve(*args, **kwargs):
+            manager._data_watched_update("scan", "kernel", scan + 10)
+            with _authorize_local_edit(*args, **kwargs) as approval:
+                yield approval
+
+        manager._workspace_controller.local_code_edit = approve
+        with pytest.raises(_SupersededEvaluation):
+            manager._provenance_edit_controller._paste_steps_into_node(node, program)
+        xr.testing.assert_identical(node.current_public_data(), scan + 10)
+        assert node.graph.is_stale(manager._node_for_target(1).uid)
 
 
 def test_manager_extension_routine_editor_preserves_identity_and_cancel(
