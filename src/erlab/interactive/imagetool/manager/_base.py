@@ -234,7 +234,6 @@ class _ImageToolManagerBase(QtWidgets.QMainWindow):
     _metadata_reorder_steps_action: QtGui.QAction
     _metadata_revert_step_action: QtGui.QAction
     _metadata_detail_labels: dict[str, QtWidgets.QLabel]
-    _metadata_full_code_available: bool
     _metadata_monospace_font: QtGui.QFont
     _metadata_editor: _MetadataEditorController
     _metadata_node_uid: str | None

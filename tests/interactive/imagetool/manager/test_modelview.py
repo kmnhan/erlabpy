@@ -2341,16 +2341,20 @@ def test_copy_full_code_materializes_tool_provenance_on_demand(
         assert uid in manager._operations.graph.followers(source_node.uid)
 
         select_child_tool(manager, uid)
-        assert manager._metadata_full_code_available
-        assert calls == [False, True]
+        page = manager.metadata_provenance_page
+        assert page.steps.topLevelItemCount() == 0
+        assert (
+            page.contextMenuPolicy() == QtCore.Qt.ContextMenuPolicy.ActionsContextMenu
+        )
+        action = manager._metadata_copy_full_action
+        assert action in page.actions()
+        assert action.isVisible()
+        assert calls == [False]
 
-        menu = manager._build_metadata_derivation_menu(include_row_actions=False)
-        assert menu is not None
-        assert manager._metadata_copy_full_action in menu.actions()
-        manager._metadata_copy_full_action.trigger()
+        action.trigger()
         manager._flush_idle_work(force=True)
 
-        assert calls == [False, True, True]
+        assert calls == [False, True]
         assert manager.dependency_status_for_uid(uid) == "current"
         assert uid in manager._operations.graph.followers(source_node.uid)
         namespace: dict[str, object] = {}
@@ -2396,10 +2400,15 @@ def test_full_tool_provenance_promotion_refreshes_cached_derivation(
         assert calls == [False]
 
         select_child_tool(manager, uid)
+        assert calls == [False]
+        assert manager.metadata_derivation_list.topLevelItemCount() == 0
 
+        assert child_node.displayed_provenance_spec is provenance
+        qtbot.wait_until(
+            lambda: manager.metadata_derivation_list.topLevelItemCount() > 0
+        )
         assert calls == [False, True]
         assert child_node.derivation_display_rows
-        assert manager.metadata_derivation_list.topLevelItemCount() > 0
 
 
 def test_repeated_stale_propagation_does_not_refresh_unchanged_child(

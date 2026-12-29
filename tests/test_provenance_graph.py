@@ -3973,8 +3973,11 @@ def test_stale_checkpoint_requires_an_update_before_use(graph, command):
     original = graph.add_source("legacy", xr.DataArray(2))
     output = graph.derive("result", Recipe.bind(Scale(3), Follow("legacy")))
     graph.set_checkpoint_stale("legacy", stale=True)
-    with pytest.raises(ValueError, match="legacy"):
+    with pytest.raises(ValueError, match="Update") as error:
         getattr(graph, command)("result")
+    # The entry ID belongs in the traceback, outside the message shown in the UI.
+    assert "legacy" not in str(error.value)
+    assert any("legacy" in note for note in error.value.__notes__)
     assert graph.revision_ids == {original, output}
     assert graph.current_revision("legacy") == original
     assert graph.current_revision("result") == output

@@ -5109,7 +5109,7 @@ class ProvenanceGraph:
         try:
             order.prepare()
         except CycleError as exc:
-            raise ValueError("Refresh bindings would create a cycle") from exc
+            raise ValueError("Updating these inputs would create a cycle") from exc
 
     def change_history(
         self,
@@ -7584,7 +7584,9 @@ class ProvenanceGraph:
                         else checkpoint
                     )
                 elif resources is not None and uid in self._stale:
-                    raise ValueError(f"Refresh the source of entry {uid!r} first")
+                    error = ValueError("Update the source of this result first.")
+                    error.add_note(f"Stale input entry {uid!r}")
+                    raise error
             if mode == "reload" and self._closed and isinstance(step, Recipe):
                 inputs_for_reload = tuple(
                     (slot, self._reload_binding(source, closed))

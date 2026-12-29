@@ -1052,7 +1052,6 @@ class ImageToolManager(_ImageToolManagerBase):
         self._recent_directory: str | None = None
         self._recent_loader_kwargs_by_filter: dict[str, dict[str, typing.Any]] = {}
         self._recent_loader_extensions_by_filter: dict[str, dict[str, typing.Any]] = {}
-        self._metadata_full_code_available = False
         self._metadata_node_uid: str | None = None
         self._notes_node_uid: str | None = None
         self._updating_note_editor = False
@@ -1079,6 +1078,12 @@ class ImageToolManager(_ImageToolManagerBase):
         self._metadata_copy_full_action.triggered.connect(
             self._copy_full_derivation_code
         )
+        self._metadata_copy_full_action.setVisible(False)
+        # A tool can supply its export on demand, before the first row exists.
+        self.metadata_provenance_page.setContextMenuPolicy(
+            QtCore.Qt.ContextMenuPolicy.ActionsContextMenu
+        )
+        self.metadata_provenance_page.addAction(self._metadata_copy_full_action)
         self._metadata_paste_steps_action = QtGui.QAction("Paste", self)
         self._metadata_paste_steps_action.setObjectName(
             "manager_paste_provenance_steps_action"

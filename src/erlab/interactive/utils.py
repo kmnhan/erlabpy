@@ -5659,7 +5659,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     def _require_standalone(self) -> None:
         if self._calculation_node is not None:
             raise RuntimeError(
-                "Use Refresh or run the managed calculation to replace its data"
+                "Use Update or run the managed calculation to replace its data"
             )
 
     def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool | None:

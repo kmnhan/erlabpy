@@ -5302,7 +5302,7 @@ def test_accept_fit_without_image_output(
         graph = manager._operations.graph
         assert graph.has_calculation(editor)
         assert graph.entry(editor).preview_unavailable
-        with pytest.raises(RuntimeError, match="Refresh"):
+        with pytest.raises(RuntimeError, match="Update"):
             tool.update_inputs({"data": scan * 2})
         tool.refit_on_source_update_check.setChecked(True)
         assert tool._run_fit() if cls is Fit1DTool else tool.do_fit()

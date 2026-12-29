@@ -13473,7 +13473,8 @@ def test_managed_file_operand_keeps_lazy_checkpoint_and_reloads_origin(
         def check_unavailable(dialog: QtWidgets.QMessageBox) -> None:
             assert str(path) in dialog.text()
             assert "has changed" in dialog.text()
-            assert "Refresh" in dialog.text()
+            assert "reload" in dialog.text().lower()
+            assert "update" in dialog.text().lower()
             dialog.accept()
 
         accept_dialog(manager._copy_full_derivation_code, accept_call=check_unavailable)

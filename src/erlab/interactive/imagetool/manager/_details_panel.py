@@ -542,7 +542,7 @@ class _DetailsPanelController:
 
     def _clear_metadata(self) -> None:
         self._manager.metadata_provenance_page.clear_summary()
-        self._manager._metadata_full_code_available = False
+        self._manager._metadata_copy_full_action.setVisible(False)
         self._manager._metadata_node_uid = None
         self._metadata_fields_cache = ()
         self._metadata_derivation_key = None
@@ -559,7 +559,7 @@ class _DetailsPanelController:
         self._metadata_multi_node_uids = ()
         self._set_notes_node(node)
         operations = self._manager._operations
-        self._manager._metadata_full_code_available = (
+        self._manager._metadata_copy_full_action.setVisible(
             node.tool_window is not None
             or operations.graph.has_recorded_derivation(node.uid)
             or operations.history_spec(node) is not None
@@ -727,7 +727,7 @@ class _DetailsPanelController:
         self._manager.metadata_provenance_page.clear_summary()
         node_uids = tuple(node.uid for node in nodes)
         same_selection = self._metadata_multi_node_uids == node_uids
-        self._manager._metadata_full_code_available = False
+        self._manager._metadata_copy_full_action.setVisible(False)
         self._manager._metadata_node_uid = None
         self._metadata_multi_node_uids = node_uids
         self._set_notes_node(None)
@@ -1790,8 +1790,7 @@ class _DetailsPanelController:
         self._manager._metadata_paste_steps_action.setEnabled(paste_enabled)
         self._manager._metadata_paste_steps_action.setToolTip(paste_reason)
         menu.addAction(self._manager._metadata_paste_steps_action)
-        if self._manager._metadata_full_code_available:
-            self._manager._metadata_copy_full_action.setEnabled(True)
+        if self._manager._metadata_copy_full_action.isVisible():
             menu.addAction(self._manager._metadata_copy_full_action)
         menu.addSeparator()
         menu.addAction(self._manager._metadata_delete_step_action)
@@ -2061,7 +2060,7 @@ class _DetailsPanelController:
             if self._manager._metadata_node_uid is None
             else self._manager._tool_graph.nodes.get(self._manager._metadata_node_uid)
         )
-        if node is None or not self._manager._metadata_full_code_available:
+        if node is None or not self._manager._metadata_copy_full_action.isVisible():
             return
         native = self._manager._operations.graph
         # A tool may export more than the preview shared by its outputs.

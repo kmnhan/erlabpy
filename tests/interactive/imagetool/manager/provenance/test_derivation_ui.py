@@ -3729,7 +3729,6 @@ def test_details_source_menu_opens_exact_selected_input(qtbot, available: bool) 
         _provenance_edit_controller=controller,
         _selected_derivation_target_rows=lambda: (("owner", row),),
         _selected_derivation_code=lambda: None,
-        _metadata_full_code_available=False,
     )
     for name in (
         "edit_step",
@@ -6816,10 +6815,15 @@ def test_replace_stale_child_explains_how_to_recover(
     monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", error)
     dialog.accept()
     error.assert_called_once()
-    assert "Refresh" in error.call_args.kwargs["informative_text"]
+    manager._set_metadata_node(child)
+    update = manager.metadata_provenance_page.update_button
+    assert not update.isHidden()
+    assert update.isEnabled()
+    assert update.text() in error.call_args.kwargs["informative_text"]
     assert child.has_source_binding
     xr.testing.assert_identical(child.current_source_data(), original)
-    assert child._update_from_parent_source()
+    update.click()
+    assert child.source_state == "fresh"
     dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
     assert manager._operations.graph.followed_entries(uid) == {parent.uid}
