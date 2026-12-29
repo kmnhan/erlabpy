@@ -1737,39 +1737,39 @@ class _DetailsPanelController:
         tool = node.tool_window
         if native.watch(node.uid) is not None:
             self._manager._operations.observe_source(node, capture_delayed=True)
-        if (tool is None or tool._COPY_GRAPH_PREVIEW) and (
+        preview = (tool is None or tool._COPY_GRAPH_PREVIEW) and (
             native.has_recorded_derivation(node.uid)
             or native.watch(node.uid) is not None
-        ):
-            try:
+        )
+
+        def source() -> tuple[str, str | None] | None:
+            if (load := self._load_source_for_replay(node)) is not None:
+                return load
+            name = self._manager._prompt_replay_input_name(node)
+            return None if name is None else (name, None)
+
+        try:
+            if preview:
                 code = recorded_code(
                     native,
                     node.uid,
                     self._manager._operations.output_name(node.uid),
                     self._checkpoint_name,
                 )
-            except ReplayGraphError as exc:
-                QtWidgets.QMessageBox.warning(self._manager, "Copy Full Code", str(exc))
-                return
-        else:
-            compiled = node._derivation_replay_graph()
-            if compiled is None:
-                self._show_unavailable_replay_code_dialog(node)
-                return
-
-            def source() -> tuple[str, str | None] | None:
-                if (load := self._load_source_for_replay(node)) is not None:
-                    return load
-                name = self._manager._prompt_replay_input_name(node)
-                return None if name is None else (name, None)
-
-            try:
+            else:
+                compiled = node._derivation_replay_graph()
+                if compiled is None:
+                    self._show_unavailable_replay_code_dialog(node)
+                    return
                 code = exported_program_code(
                     native, *compiled, self._checkpoint_name, source
                 )
-            except ReplayGraphError:
+        except (OSError, ReplayGraphError) as exc:
+            if isinstance(exc, ReplayGraphError) and not preview:
                 self._show_unavailable_replay_code_dialog(node)
-                return
+            else:
+                QtWidgets.QMessageBox.warning(self._manager, "Copy Full Code", str(exc))
+            return
         if code:
             erlab.interactive.utils.copy_to_clipboard(code)
 

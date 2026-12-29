@@ -255,7 +255,7 @@ def _input_name(
         and graph.revision(key).backing == row.backing
         and graph.has_independent_checkpoint(key)
     ):
-        raise ReplayGraphError(
+        raise OSError(
             f"Input {row.backing.path!r} has changed or is unavailable. "
             "Restore the original file, or reload its source from disk "
             "and update this result."
