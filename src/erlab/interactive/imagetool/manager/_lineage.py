@@ -219,19 +219,6 @@ class _LineageController:
     def _has_recorded_script_input(self, script_input: ScriptInput) -> bool:
         return self._manager._provenance_revisions.has_input_value(script_input)
 
-    def _script_input_unavailable_reason(
-        self,
-        script_input: ScriptInput,
-        *,
-        target_node_uid: str | None = None,
-        prefer_recorded_revisions: bool = False,
-    ) -> str | None:
-        return self._manager._operations.graph.plan_inputs(
-            (script_input,),
-            target_node_uid=target_node_uid,
-            mode="recorded" if prefer_recorded_revisions else "replay",
-        ).unavailable_reason
-
     def _provenance_source_uids(self, nodes: Iterable[_ManagedWindowNode]) -> set[str]:
         """Find source windows, including closed windows in a recorded input."""
         pending: list[ScriptInput] = []

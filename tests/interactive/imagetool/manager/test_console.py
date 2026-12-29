@@ -5044,9 +5044,7 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             provenance_spec=full_data().model_dump(mode="json"),
         )
         assert (
-            manager._lineage_controller._script_input_unavailable_reason(
-                full_data_input
-            )
+            manager._operations.graph.plan_inputs((full_data_input,)).unavailable_reason
             is not None
         )
         missing_file_input = ScriptInput(
@@ -5060,11 +5058,9 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
                 }
             ).model_dump(mode="json"),
         )
-        missing_file_reason = (
-            manager._lineage_controller._script_input_unavailable_reason(
-                missing_file_input
-            )
-        )
+        missing_file_reason = manager._operations.graph.plan_inputs(
+            (missing_file_input,)
+        ).unavailable_reason
         assert missing_file_reason is not None
         assert str(tmp_path / "missing.nc") in missing_file_reason
         load_source = file_spec.file_load_source
@@ -5085,18 +5081,18 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
                 }
             ).model_dump(mode="json"),
         )
-        assert manager._lineage_controller._script_input_unavailable_reason(
-            no_replay_call_input
-        )
+        assert manager._operations.graph.plan_inputs(
+            (no_replay_call_input,)
+        ).unavailable_reason
         valid_file_input = ScriptInput(
             name="valid_file",
             label="Valid file",
             provenance_spec=file_spec.model_dump(mode="json"),
         )
         assert (
-            manager._lineage_controller._script_input_unavailable_reason(
-                valid_file_input
-            )
+            manager._operations.graph.plan_inputs(
+                (valid_file_input,)
+            ).unavailable_reason
             is None
         )
 
@@ -5112,9 +5108,9 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             provenance_spec=script_file_spec.model_dump(mode="json"),
         )
         assert (
-            manager._lineage_controller._script_input_unavailable_reason(
-                script_file_input
-            )
+            manager._operations.graph.plan_inputs(
+                (script_file_input,)
+            ).unavailable_reason
             is None
         )
 
@@ -5130,11 +5126,9 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
                 }
             ).model_dump(mode="json"),
         )
-        missing_script_reason = (
-            manager._lineage_controller._script_input_unavailable_reason(
-                missing_script_file_input
-            )
-        )
+        missing_script_reason = manager._operations.graph.plan_inputs(
+            (missing_script_file_input,)
+        ).unavailable_reason
         assert missing_script_reason is not None
         assert str(missing_script_file) in missing_script_reason
 
@@ -5159,9 +5153,9 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
                 }
             ).model_dump(mode="json"),
         )
-        reason = manager._lineage_controller._script_input_unavailable_reason(
-            missing_loader_input
-        )
+        reason = manager._operations.graph.plan_inputs(
+            (missing_loader_input,)
+        ).unavailable_reason
         assert reason is not None
         assert missing_loader in reason
 
@@ -5176,9 +5170,9 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             ).model_dump(mode="json"),
         )
         assert (
-            manager._lineage_controller._script_input_unavailable_reason(
-                nonreplayable_script_input
-            )
+            manager._operations.graph.plan_inputs(
+                (nonreplayable_script_input,)
+            ).unavailable_reason
             is not None
         )
         nested_missing_input = ScriptInput(
@@ -5191,9 +5185,9 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
                 script_inputs=(missing_file_input,),
             ).model_dump(mode="json"),
         )
-        nested_reason = manager._lineage_controller._script_input_unavailable_reason(
-            nested_missing_input
-        )
+        nested_reason = manager._operations.graph.plan_inputs(
+            (nested_missing_input,)
+        ).unavailable_reason
         assert nested_reason is not None
         assert str(tmp_path / "missing.nc") in nested_reason
         nested_valid_input = ScriptInput(
@@ -5207,9 +5201,9 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             ).model_dump(mode="json"),
         )
         assert (
-            manager._lineage_controller._script_input_unavailable_reason(
-                nested_valid_input
-            )
+            manager._operations.graph.plan_inputs(
+                (nested_valid_input,)
+            ).unavailable_reason
             is None
         )
 

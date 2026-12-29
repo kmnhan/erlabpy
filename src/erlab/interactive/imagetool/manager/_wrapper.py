@@ -1082,16 +1082,7 @@ class _ManagedWindowNode(QtCore.QObject):
             if recipe is None:
                 return self.tool_script_inputs
             document = FigureDocument(recipe)
-        used = document.direct_sources_used_by_recipe(
-            enabled_only=True, executable_only=True
-        )
-        required = set(document.source_dependency_names(used))
-        return tuple(
-            item
-            for source in document.recipe.sources
-            if source.name in required
-            and (item := source.to_script_input()) is not None
-        )
+        return document.calculation_inputs()
 
     @property
     def active_tool_script_inputs(self) -> tuple[ScriptInput, ...]:

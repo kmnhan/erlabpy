@@ -1473,10 +1473,10 @@ def test_manager_multi_edit_applies_after_deferred_materialization(
             accept_call=lambda dialog: dialog.reject(),
         )
 
-        assert (
-            sum(node.pending_workspace_memory_payload is not None for node in nodes)
-            == 1
-        )
+        # Opening the editor only needs the coordinates. Cancel keeps
+        # both hidden windows deferred.
+        assert all(node.pending_workspace_memory_payload is not None for node in nodes)
+        assert all(node.imagetool is None for node in nodes)
         assert tuple(node.provenance_spec for node in nodes) == before_specs
         manager._update_info()
         suffix_item = manager.metadata_derivation_list.topLevelItem(
@@ -1500,6 +1500,9 @@ def test_manager_multi_edit_applies_after_deferred_materialization(
             operation = node.provenance_spec.operations[-1]
             assert isinstance(operation, NormalizeOperation)
             assert operation.mode == "minmax"
+            low = test_data.min("eV")
+            expected = (test_data - low) / (test_data.max("eV") - low)
+            xr.testing.assert_allclose(node.current_public_data(), expected)
 
 
 def test_manager_multi_selection_edits_shared_suffix_once(
@@ -2226,13 +2229,15 @@ def test_history_replay_plan_resolves_nested_captured_inputs(
             len(manager._operations.graph.edit_versions(node.uid, spec, "display")) == 1
         )
         assert (
-            lineage._script_input_unavailable_reason(
-                outer, target_node_uid=node.uid, prefer_recorded_revisions=True
-            )
+            manager._operations.graph.plan_inputs(
+                (outer,), target_node_uid=node.uid, mode="recorded"
+            ).unavailable_reason
             is None
         )
         assert (
-            lineage._script_input_unavailable_reason(outer, target_node_uid=node.uid)
+            manager._operations.graph.plan_inputs(
+                (outer,), target_node_uid=node.uid
+            ).unavailable_reason
             is not None
         )
         result = controller._replay_candidate_result(node, "display", spec)
@@ -8092,6 +8097,7 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     from erlab.interactive.imagetool.manager._workspace._pending import (
         _PendingWorkspacePayloads,
     )
+    from tests.interactive.imagetool.manager.helpers import _exec_generated_code
 
     manager, source, target = interpolation_tools
     raw = xr.DataArray(
@@ -8146,8 +8152,8 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     monkeypatch.setattr(manager._details_panel, "_checkpoint_name", name_checkpoint)
     monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
     manager._metadata_copy_full_action.trigger()
-    exec(copied.pop(), namespace)  # noqa: S102
-    xr.testing.assert_identical(namespace["interpolated"], expected)
+    exported = _exec_generated_code(copied.pop(), namespace)
+    xr.testing.assert_identical(exported["interpolated"], expected)
 
     filter_id = graph.display_filter_revision(result.uid)
     assert graph.display_filter_for_edit(result.uid, filter_id).operation == filtered
@@ -8158,9 +8164,11 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     reopened.slicer_area.state = state
     xr.testing.assert_identical(reopened.slicer_area.displayed_data, expected)
     xr.testing.assert_identical(
-        _PendingWorkspacePayloads._apply_pending_workspace_filter(
-            saved_data,
-            *_PendingWorkspacePayloads._saved_display_filter(json.dumps(state)),
+        _PendingWorkspacePayloads._restored_imagetool_source_data(
+            result.imagetool.to_dataset(),
+            attrs=None,
+            data_role="displayed",
+            name=saved_data.name,
         ),
         expected,
     )

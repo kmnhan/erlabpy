@@ -2362,7 +2362,29 @@ class ProvenanceGraph:
             visible = _VisibleRevision(visible.stored, visible.data)
         return CapturedInput(entry_id, role, visible, self._generation, presentation)
 
-    def program_inputs(
+    def check_program_inputs(self, uid: str, inputs: Sequence[ScriptInput]) -> None:
+        """Check the same edges as admission before a host requests approval."""
+        self.check_sources(
+            uid, tuple(item.source.entry_id for item in self._program_inputs(inputs))
+        )
+
+    def declare_program(self, uid: str, *, auto: bool) -> None:
+        """Register only external inputs that an approved operation does not own."""
+        if self.has_calculation(uid) or self.declared_selection(uid) is not None:
+            return
+        editor = self.editor_inputs(uid)
+        if editor is None:
+            spec = self.initial_program(uid)
+            inputs = () if spec is None else spec.replay_inputs
+        else:
+            inputs = editor
+        self.declare_inputs(
+            uid,
+            self._program_inputs(inputs, requires_live=editor is not None),
+            auto=auto,
+        )
+
+    def _program_inputs(
         self,
         inputs: Sequence[ScriptInput],
         *,
@@ -2395,7 +2417,7 @@ class ProvenanceGraph:
                 raise RuntimeError("The selection has no parent ImageTool.")
             inputs[source] = None
         if spec.replay_inputs:
-            for item in self.program_inputs(spec.replay_inputs, recorded=True):
+            for item in self._program_inputs(spec.replay_inputs, recorded=True):
                 inputs[item.source] = None
         return tuple(self.selection_input(source) for source in inputs)
 
@@ -6768,7 +6790,7 @@ class ProvenanceGraph:
         load = None
         if selected is None and spec is not None:
             load = self.checkpoint_file(spec)
-            inputs = self.program_inputs(spec.replay_inputs)
+            inputs = self._program_inputs(spec.replay_inputs)
             self._observe_inputs((ref.source.entry_id for ref in inputs), undo)
         view = None
         if edit._filter is not None:

@@ -50,6 +50,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._model import ScriptInput
     from erlab.interactive._figurecomposer._model._state import (
         FigureAxesSelectionState,
         FigureOperationState,
@@ -1031,6 +1032,19 @@ class FigureDocument:
         return sum(
             name in self.operation_source_dependency_names(operation)
             for operation in self.recipe.operations
+        )
+
+    def calculation_inputs(self) -> tuple[ScriptInput, ...]:
+        """Declare the sources of enabled plots, including indirect selections."""
+        used = self.direct_sources_used_by_recipe(
+            enabled_only=True, executable_only=True
+        )
+        required = set(self.source_dependency_names(used))
+        return tuple(
+            item
+            for source in self.recipe.sources
+            if source.name in required
+            and (item := source.to_script_input()) is not None
         )
 
     def sources_used_by_recipe(self) -> set[str]:

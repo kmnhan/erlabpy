@@ -426,10 +426,7 @@ class _ManagedOperations(QtCore.QObject):
             or self.installing(uid)
         ):
             return
-        self.graph.check_sources(
-            uid,
-            tuple(item.source.entry_id for item in self.graph.program_inputs(inputs)),
-        )
+        self.graph.check_program_inputs(uid, inputs)
 
     def register_inputs(
         self, node: _ManagedWindowNode, *, restoring: bool = False
@@ -437,21 +434,11 @@ class _ManagedOperations(QtCore.QObject):
         """Declare a window's bindings without loading its arrays or executing code."""
         if self.manager._tool_graph.nodes.get(node.uid) is not node:
             return  # Registration follows construction.
-        if self.graph.has_calculation(node.uid) or (
-            not restoring
-            and (
-                self.manager._workspace_state.loading_depth or self.installing(node.uid)
-            )
+        if not restoring and (
+            self.manager._workspace_state.loading_depth or self.installing(node.uid)
         ):
             return
-        if self.graph.declared_selection(node.uid) is None:
-            self.graph.declare_inputs(
-                node.uid,
-                self.graph.program_inputs(
-                    node.dependency_inputs, requires_live=not node.is_imagetool
-                ),
-                auto=node.source_auto_update,
-            )
+        self.graph.declare_program(node.uid, auto=node.source_auto_update)
 
     def observe_source(
         self, node: _ManagedWindowNode, *, capture_delayed: bool = False
@@ -872,7 +859,7 @@ class _ManagedOperations(QtCore.QObject):
 
     def editor_inputs(self, uid: str) -> tuple[ScriptInput, ...] | None:
         node = self.manager._tool_graph.nodes.get(uid)
-        return None if node is None or node.is_imagetool else node.tool_script_inputs
+        return None if node is None or node.is_imagetool else node.dependency_inputs
 
     def replay_seed(self, uid: str) -> xr.DataArray | None:
         return self.manager._node_for_target(uid).replay_source_data
