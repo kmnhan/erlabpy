@@ -6615,6 +6615,35 @@ def test_workspace_approval_observes_the_committed_edit(manager_context, monkeyp
         assert observed == [current]
 
 
+@pytest.mark.parametrize("action", ["restore", "clear"])
+def test_window_installs_the_graph_filter(manager_context, monkeypatch, action):
+    from erlab._provenance._graph import DisplayFilter
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        node = manager._node_for_target(index)
+        area = node.slicer_area
+        operations = manager._operations
+        op = BoxcarFilterOperation(size={"x": 3})
+        if action == "restore":
+            # A saved filter can refer to an earlier scan's dimension order.
+            operations.submit_filters({node.uid: DisplayFilter(op, ("a", "b"))})
+            expected = op.apply(scan)
+        else:
+            area.apply_filter_operation(op)
+            monkeypatch.setattr(area, "_recorded_filter", None)
+            monkeypatch.setattr(area, "_applied_func", None)
+            operations.submit_filters({node.uid: None})
+            expected = scan
+        graph = operations.graph
+        assert area._recorded_filter == graph.display_filter(node.uid)
+        xr.testing.assert_identical(_value(graph, node.uid), expected)
+        xr.testing.assert_identical(area.displayed_data, expected)
+
+
 def test_restore_filter_uses_one_graph_calculation(manager_context, monkeypatch):
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     with manager_context() as manager:

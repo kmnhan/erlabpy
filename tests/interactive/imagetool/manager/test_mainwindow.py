@@ -4906,6 +4906,7 @@ def test_batch_sortby_transform_replace(
 
 def test_batch_affine_coord_offset_uses_each_scalar_coordinate(
     qtbot,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -4939,7 +4940,21 @@ def test_batch_affine_coord_offset_uses_each_scalar_coordinate(
             dialog.coord_widget.offset_coord_sign_combo.findData(-1)
         )
 
-        assert manager.apply_batch_transform_dialog(dialog, "replace")
+        second = manager._node_for_target(1)
+        manager._operations.observe(second)
+        with monkeypatch.context() as patch:
+            # The previous frame in the viewer has no photon energy.
+            patch.setattr(
+                second.slicer_area,
+                "_accepted_data_for_dims",
+                lambda _dims: data1.drop_vars("hv"),
+            )
+            patch.setattr(
+                erlab.interactive.utils.MessageDialog,
+                "critical",
+                lambda *args, **kwargs: pytest.fail(str(kwargs)),
+            )
+            assert manager.apply_batch_transform_dialog(dialog, "replace")
         operation = AffineCoordOperation(
             coord_name="eV",
             scale=1.0,

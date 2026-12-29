@@ -2776,6 +2776,29 @@ def test_figure_can_use_watched_input_after_calculation(
         assert source.node_uid == manager._node_for_target(0).uid
 
 
+@pytest.mark.parametrize("reader", ["console", "selection", "notebook"])
+def test_watched_readers_use_the_accepted_frame(manager_context, monkeypatch, reader):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager._data_watched_update("scan", "watch:scan", scan)
+        tools = ToolsNamespace(manager)
+        select_tools(manager, [0])
+        node = manager._node_for_target(0)
+        manager._operations.observe(node)
+        monkeypatch.setattr(
+            node.slicer_area, "_accepted_data_for_dims", lambda _dims: scan + 10
+        )
+        if reader == "console":
+            actual = tools[0].data
+        elif reader == "selection":
+            (actual,) = tools.selected_data
+        else:
+            actual = manager._get_imagetool_data("watch:scan")
+        xr.testing.assert_identical(actual, scan)
+
+
 def test_watched_writeback_revokes_the_original_variable(manager_context, monkeypatch):
     import types
 
