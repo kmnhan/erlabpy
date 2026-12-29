@@ -1332,18 +1332,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 )
             self.manager._mark_node_state_dirty(self.uid)
             return
-        if (
-            manual
-            and name_changed
-            and self.is_imagetool
-            and (
-                self.graph.needs_capture(self.uid)
-                or (
-                    self.imagetool is not None
-                    and not self.slicer_area._has_delayed_acquisition
-                )
-            )
-        ):
+        if manual and name_changed and self.is_imagetool:
             from erlab._provenance._operations import RenameOperation
 
             operation = RenameOperation(name=_normalize_dataarray_name(name))
@@ -1352,7 +1341,7 @@ class _ManagedWindowNode(QtCore.QObject):
             )
             return
         if self.imagetool is not None:
-            self._rename_imagetool_data(name, record_provenance=manual)
+            self._rename_imagetool_data(name)
             return
         self._name = name
         self._invalidate_info_text_cache()
@@ -1360,14 +1349,12 @@ class _ManagedWindowNode(QtCore.QObject):
         self._pending_workspace_preview_cache = None
         self._pending_workspace_curve_cache = None
         if name_changed:
-            if manual and self.is_imagetool:
-                self._advance_snapshot_token(defer_refresh=True)
             self._notify_change(
                 _ManagedNodeChange.PRESENTATION | _ManagedNodeChange.DEPENDENTS
             )
         self.manager._mark_node_state_dirty(self.uid)
 
-    def _rename_imagetool_data(self, name: str, *, record_provenance: bool) -> None:
+    def _rename_imagetool_data(self, name: str) -> None:
         if self.imagetool is None:
             return
         slicer_area = self.slicer_area
@@ -1378,8 +1365,6 @@ class _ManagedWindowNode(QtCore.QObject):
             self.imagetool.setWindowTitle(self.label_text)
             return
         self._install_name(data_name)
-        if record_provenance:
-            self._record_data_rename_provenance(data_name)
         self._advance_snapshot_token(defer_refresh=True)
         self._invalidate_info_text_cache()
         self.imagetool.setWindowTitle(self.label_text)
@@ -1420,18 +1405,6 @@ class _ManagedWindowNode(QtCore.QObject):
             )
 
         return publish
-
-    def _record_data_rename_provenance(self, name: str | None) -> None:
-        spec = self.provenance_spec
-        if spec is not None:
-            self._provenance_spec = spec.append_final_rename(name)
-            if self.imagetool is not None:
-                self.imagetool.set_provenance_spec(self._provenance_spec)
-        if self._source_spec is not None:
-            self._source_spec = require_live_source_spec(
-                self._source_spec.append_final_rename(name)
-            )
-        self._mark_provenance_changed()
 
     def _file_label_paths(self) -> tuple[pathlib.Path, ...]:
         paths: list[pathlib.Path] = []

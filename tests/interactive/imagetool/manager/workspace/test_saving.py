@@ -1697,12 +1697,9 @@ def test_workspace_save_preserves_watched_root_replay(
         assert restored.watched
         assert restored._provenance_spec is None
         assert restored.has_replay_source
-        xr.testing.assert_identical(
-            manager._provenance_edit_controller._replay_candidate_result(
-                restored, "display", restored.provenance_spec
-            ).data,
-            data,
-        )
+        # Reopening a workspace cannot reconnect a notebook variable.
+        assert restored.provenance_spec is None
+        xr.testing.assert_identical(restored.resolved_replay_source_data(), data)
 
         edits = (
             MetadataCellEdit(

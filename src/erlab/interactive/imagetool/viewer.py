@@ -49,7 +49,12 @@ from erlab._provenance._files import (
     _select_loaded_file_data,
     _serialize_loader_kwargs,
 )
-from erlab._provenance._graph import DisplayFilter, FilterPreview, notify_after_commit
+from erlab._provenance._graph import (
+    DisplayFilter,
+    FilterPreview,
+    SourceLayout,
+    notify_after_commit,
+)
 from erlab._provenance._model import (
     FileDataSelection,
     FileReplayCall,
@@ -168,8 +173,6 @@ class _FileInput:
 
     backing: FileVersion
     call: FileReplayCall | None
-    name: Hashable | None
-    dims: tuple[Hashable, ...]
 
 
 @dataclass
@@ -1478,6 +1481,12 @@ class ImageSlicerArea(QtWidgets.QWidget):
         return tuple(
             next(ordered_layout_dims) if dim in layout_dim_set else dim
             for dim in self._data.dims
+        )
+
+    def _uncaptured_layout(self) -> tuple[ToolProvenanceOperation, ...]:
+        """Report the view of a scan before the graph has captured its first frame."""
+        return self._source_input_layout.changes(
+            self._data.name, self._public_source_dims_for_current_layout()
         )
 
     def _restore_public_source_layout(self, data: xr.DataArray) -> xr.DataArray:
@@ -2951,6 +2960,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
         data = prepared.data
         self._source_input_dtype = prepared.source_dtype
+        self._source_input_layout = SourceLayout(data.name, data.dims)
         call = None
         if _file_backing is not None and not rad2deg and not preparation_operations:
             resolved = _resolve_load_func(
@@ -2959,9 +2969,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             if resolved is not None:
                 call = resolved.replay_call()
         self._file_input = (
-            None
-            if _file_backing is None
-            else _FileInput(_file_backing, call, data.name, data.dims)
+            None if _file_backing is None else _FileInput(_file_backing, call)
         )
         source = _display_source(data.copy(deep=False), rad2deg, auto_compute)
         if data.chunks is not None and source.chunks is None:
@@ -3085,6 +3093,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         source, state = self._data, self.state
         view, filtered = self._recorded_filter, self._accepted_filter_data
         origin, loader = self._file_input, self._load_func
+        layout = self._source_input_layout
         steps, dtype = self._load_preparation_operations, self._source_input_dtype
 
         def restore() -> None:
@@ -3097,6 +3106,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     )
                 self._set_state(state)
                 self._file_input, self._load_func = origin, loader
+                self._source_input_layout = layout
                 self._load_preparation_operations, self._source_input_dtype = (
                     steps,
                     dtype,
@@ -3173,7 +3183,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 raise RuntimeError("The window closed before replacement")
             prepared = _single_input(data, self)
             source = _display_source(prepared.data, rad2deg, auto_compute)
-            manager._operations.replace_frames({node: replace(prepared, data=source)})
+            manager._operations.replace_frames(
+                {node: replace(prepared, data=source)}, override=False
+            )
         else:
             self.set_data(
                 data,

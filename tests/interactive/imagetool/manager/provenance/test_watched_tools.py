@@ -2741,3 +2741,29 @@ def test_new_frame_keeps_layout_out_of_calculations(manager_context, tmp_path, w
         send(scan + 10)
         check(node, scan + 10)
         check(_reopen_history(manager, 0, tmp_path / "scan.itws"), scan + 10)
+
+
+@pytest.mark.parametrize("read_before_frame", [False, True])
+def test_layout_before_reading_a_lazy_scan(manager_context, read_before_frame):
+    import dask.array as da
+    from dask.callbacks import Callback
+
+    scan = xr.DataArray(
+        da.zeros((8, 8, 20), chunks=(2, 2, 1)), dims=("x", "y", "z"), name="scan"
+    )
+    with manager_context() as manager:
+        tool = erlab.interactive.imagetool.ImageTool(scan, auto_compute=False)
+        manager.add_imagetool(tool, show=False)
+        node = manager._node_for_target(0)
+        blocks = []
+        with Callback(pretask=lambda key, *_: blocks.append(key)):
+            node.name = "cut"
+            node.slicer_area.transpose_main_image()
+        assert not any(isinstance(k, tuple) and k[1:] == (0, 0, 0) for k in blocks)
+        if read_before_frame:
+            manager._operations.observe(node)
+        incoming = scan.compute() + 2
+        node.slicer_area.replace_source_data(incoming)
+        xr.testing.assert_identical(
+            node.current_source_data(), incoming.transpose("y", "x", "z").rename("cut")
+        )

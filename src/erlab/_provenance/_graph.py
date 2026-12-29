@@ -291,12 +291,27 @@ class CheckpointProgram(typing.NamedTuple):
 
 
 @dataclass(frozen=True, slots=True)
-class _LayoutInput:
-    """View metadata for composing adjacent changes and undoing a filter."""
+class SourceLayout:
+    """The name and axis order before a change in the viewer."""
 
-    displayed: str | None
     name: Hashable | None
     dims: tuple[Hashable, ...]
+    displayed: str | None = None
+
+    def changes(
+        self, name: Hashable | None, dims: tuple[Hashable, ...]
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        """Describe the complete layout relative to this input."""
+        from erlab._provenance._operations import RenameOperation, TransposeOperation
+
+        steps: list[ToolProvenanceOperation] = []
+        if name != self.name:
+            steps.append(
+                RenameOperation(name=typing.cast("str | None", name), as_layout=True)
+            )
+        if dims != self.dims:
+            steps.append(TransposeOperation(dims=dims, as_layout=True))
+        return tuple(steps)
 
 
 @dataclass(eq=False, slots=True, weakref_slot=True)
@@ -315,7 +330,7 @@ class _StoredRevision:
 
     # Only for composing adjacent view commands. Calculations and workspace
     # reads start a new sequence with their own accepted input.
-    layout_input: _LayoutInput | None = None
+    layout_input: SourceLayout | None = None
 
     # Reports contain numeric arrays or the opaque bytes of a saved fit.
     # They are never deserialized by the graph.
@@ -1075,6 +1090,7 @@ class CapturedCheckpoint:
     # Only an evaluated selection supplies its operand here.
     selection: DeclaredInput | None = None
     watch: WatchedInput | None = None
+    auto: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1245,10 +1261,10 @@ class EvaluatedEntry:
 
     entry_id: str
     revision: DataRevision
-    recipe: Recipe | FileLoad | None
+    keep_binding: bool
     payload: xr.DataArray | None
     display: EvaluatedDisplay | None = None
-    earlier: tuple[tuple[DataRevision, Recipe | FileLoad | None], ...] = ()
+    earlier: tuple[DataRevision, ...] = ()
     source_changed: bool = True
     previous: Mapping[str, str] = field(default_factory=dict)
     captured: _CapturedLabels = field(default_factory=dict)
@@ -1288,7 +1304,7 @@ class _EntryResult:
         published: set[str],
         *,
         source_changed: bool,
-        recipe: Recipe | FileLoad | None,
+        keep_binding: bool,
         previous: Mapping[str, str],
     ) -> EvaluatedEntry:
         source_id, source_data = self.source
@@ -1320,17 +1336,14 @@ class _EntryResult:
             seen.update(inputs)
         published.update(seen)
         earlier = tuple(
-            (
-                copy.deepcopy(revisions[key].record),
-                copy.deepcopy(revisions[key].recipe),
-            )
+            copy.deepcopy(revisions[key].record)
             for key in order.static_order()
             if key != source_id and (revisions[key].replayable or key in previous)
         )
         return EvaluatedEntry(
             entry_id,
             copy.deepcopy(source.record),
-            copy.deepcopy(recipe),
+            keep_binding,
             None if callable(source_data) else protected_data(source_data),
             None
             if shown_id == source_id
@@ -1491,7 +1504,11 @@ class _Publication:
         pending = [(stored, operands)]
         while pending:
             current, operands = pending.pop()
-            if current.links is None and current.record.revision_id not in records:
+            if (
+                current.links is None
+                and current.record.revision_id not in records
+                and not self._prepared
+            ):
                 operands.bind(current, records)
                 # An intermediate window can close before its first reader
                 # enters the graph. Keep its program without reading its array.
@@ -1590,6 +1607,8 @@ class _Publication:
         """Complete a calculation with the operands selected by its evaluator."""
         if selection is not None:
             self.declare(uid, _PendingReader((selection,)))
+        elif uid in self.graph._declared:
+            self.declare(uid, None)
         self.accepted.add(uid)
         self.stale.discard(uid)
 
@@ -2894,11 +2913,20 @@ class ProvenanceGraph:
             accepted.append(step)
         return tuple(accepted)
 
+    def prepare_snapshot(
+        self, data: xr.DataArray, layout: tuple[ToolProvenanceOperation, ...]
+    ) -> xr.DataArray:
+        """Apply compatible view changes to a scan without reading its pixels."""
+        for step in self._frame_steps(layout, data):
+            data = step.apply(data)
+        return data
+
     def replace_frames(
         self,
         frames: Sequence[CapturedCheckpoint],
         *,
         on_commit: Callable[[], None],
+        override: bool = True,
         snapshots: tuple[str, ...] = (),
         install_peers: AbstractContextManager[Installation] | None = None,
     ) -> None:
@@ -2925,7 +2953,7 @@ class ProvenanceGraph:
             if steps:
                 self._apply_unary_steps(result, uid, self._frame_steps(steps, data))
             self._restore_history_display(result, uid, frame.display)
-            if uid in self._declared or self._live_sources(uid):
+            if override and (uid in self._declared or self._live_sources(uid)):
                 # An override replaces the accepted value only. Its live
                 # calculation and automatic update choice belong to the entry.
                 result.retained_recipes[uid] = entry.recipe
@@ -2940,6 +2968,7 @@ class ProvenanceGraph:
         self._publish(
             result,
             recipes=replacements,
+            auto=dict.fromkeys(replacements, False),
             historical=set(),
             check_current=check_current,
             on_commit=on_commit,
@@ -2958,12 +2987,20 @@ class ProvenanceGraph:
         display: ToolProvenanceOperation | DisplayFilter | None = None,
         rollback: ExitStack | None = None,
         watch: WatchedInput | None = None,
+        auto: bool = False,
     ) -> None:
         """Bind an already protected checkpoint from the host revision store."""
         self._write_generation()
         self._bind_checkpoint(
             CapturedCheckpoint(
-                entry_id, revision_id, owned, file_load, display, backing, watch=watch
+                entry_id,
+                revision_id,
+                owned,
+                file_load,
+                display,
+                backing,
+                watch=watch,
+                auto=auto,
             ),
             rollback=rollback,
         )
@@ -3016,6 +3053,7 @@ class ProvenanceGraph:
             ),
             owned,
             display=display,
+            auto=checkpoint.auto,
             publication=publication,
             rollback=rollback,
         )
@@ -3482,33 +3520,22 @@ class ProvenanceGraph:
             tracked_inputs=tracked_inputs,
         )
 
-    def adopt_file_view(
+    def adopt_view(
         self,
         entry_id: str,
-        file_load: FileLoad,
-        backing: FileVersion | None,
+        original: SourceLayout,
         *,
-        file_name: Hashable | None,
-        file_dims: tuple[Hashable, ...],
+        file_load: FileLoad | None = None,
+        backing: FileVersion | None = None,
         file_data: xr.DataArray | None = None,
         preparation: tuple[ToolProvenanceOperation, ...] = (),
         source: tuple[str, xr.DataArray],
         display: ToolProvenanceOperation | DisplayFilter | None,
         rollback: ExitStack | None = None,
     ) -> None:
-        """Record the reversible changes between a file and its current view."""
-        from erlab._provenance._operations import RenameOperation, TransposeOperation
-
+        """Admit a source and its layout together on first use."""
         source_key, source_data = source
-        steps = list(preparation)
-        if source_data.name != file_name:
-            steps.append(
-                RenameOperation(
-                    name=typing.cast("str | None", source_data.name), as_layout=True
-                )
-            )
-        if source_data.dims != file_dims:
-            steps.append(TransposeOperation(dims=source_data.dims, as_layout=True))
+        steps = preparation + original.changes(source_data.name, source_data.dims)
         if not steps:
             self.adopt_checkpoint(
                 entry_id,
@@ -3532,10 +3559,12 @@ class ProvenanceGraph:
             # dtype. Acquisition settings change only coordinates and attrs.
             # Reuse the signal so an edit cannot resurrect the integer buffer
             # or read a lazy file twice.
-            raw = source_data.rename(file_name).transpose(*file_dims)
+            raw = source_data.rename(original.name).transpose(*original.dims)
             if file_data is not None:
                 raw = file_data.copy(deep=False, data=raw.data)
-            owned = checkpoint_data(raw, backing=backing)
+            owned = (
+                checkpoint_data(raw, backing=backing) if file_load is not None else raw
+            )
             stored = _StoredRevision(
                 DataRevision(raw_key, file_load, True, backing),
                 raw_key,
@@ -3547,8 +3576,10 @@ class ProvenanceGraph:
                 staged.append(stored)
                 key = source_key if index + 1 == len(steps) else uuid.uuid4().hex
                 stored = self._record_unary(
-                    stored, key, operation, EarlierStep(stored.record.revision_id)
+                    stored, key, operation, stored.recorded_input()
                 )
+                if index >= len(preparation):
+                    stored.layout_input = original
         self._publish_adopted(
             entry_id,
             stored,
@@ -4388,32 +4419,26 @@ class ProvenanceGraph:
                 changed: _Payload = _RenamedCheckpoint(saved, rename.name)
                 if base is None:
                     reader = typing.cast("CheckpointReader", saved.payload)
-                    base = _LayoutInput(
-                        entry.revision_id if entry.revision_id != previous else None,
+                    base = SourceLayout(
                         *read_layout(reader.key),
+                        displayed=entry.revision_id
+                        if entry.revision_id != previous
+                        else None,
                     )
                 name, dims = rename.name, base.dims
             else:
                 data = source.data
                 if base is None:
-                    base = _LayoutInput(
-                        entry.revision_id if entry.revision_id != previous else None,
+                    base = SourceLayout(
                         data.name,
                         data.dims,
+                        entry.revision_id if entry.revision_id != previous else None,
                     )
                 changed = protected_data(operation.apply(data))
                 name, dims = changed.name, changed.dims
             # Build the final view directly on the accepted input. Returning to
             # its name and order also restores its identity for existing readers.
-            steps: list[ToolProvenanceOperation] = []
-            if name != base.name:
-                steps.append(
-                    RenameOperation(
-                        name=typing.cast("str | None", name), as_layout=True
-                    )
-                )
-            if dims != base.dims:
-                steps.append(TransposeOperation(dims=dims, as_layout=True))
+            steps = base.changes(name, dims)
             key = stored.record.revision_id
             binding = self._previous_step(key, recipe)
             for step in steps:
@@ -6543,30 +6568,11 @@ class ProvenanceGraph:
         return tuple(self._live_sources(entry_id))
 
     def _live_sources(self, entry_id: str) -> Iterable[str]:
-        entry = self._entries.get(entry_id)
-        if entry is not None and entry.tracked_inputs:
-            return dict.fromkeys(
-                source.entry_id
-                for item in entry.tracked_inputs
-                if (source := item.dependency) is not None
-            )
-        if entry is not None and entry.recipe is not None:
-            # Installed recipes have already passed binding validation. A simple
-            # selection or transform needs no traversal or per-role index.
-            if isinstance(entry.recipe, Recipe):
-                inputs = entry.recipe._captured.inputs
-                if len(inputs) == 1:
-                    binding = inputs[0][1]
-                    if isinstance(binding, Follow):
-                        return (binding.entry_id,)
-                    if isinstance(binding, Pin):
-                        return ()
-            return self._sources(entry.recipe)
-        if entry is not None and self._revisions[entry.source_revision_id].links:
+        if (entry := self._entries.get(entry_id)) is not None:
             return self._entry_sources(entry)
-        return dict.fromkeys(
-            item.source.entry_id for item in self.declared_inputs(entry_id)
-        )
+        if (reader := self._declared.get(entry_id)) is not None:
+            return reader.sources()
+        return ()
 
     def _check_recipe(
         self,
@@ -7223,31 +7229,8 @@ class ProvenanceGraph:
             elif old.revision_id != value.displayed[0]:
                 display_changes.add(target)
 
-        if self._install is not None and result.entries:
-            published = {
-                key
-                for value in result.entries.values()
-                for key in (value.source[0], value.displayed[0])
-            }
-            updates = tuple(
-                value.for_host(
-                    target,
-                    result.revisions,
-                    published,
-                    source_changed=target in source_changes,
-                    recipe=result.entry_recipe(target),
-                    previous=result.previous,
-                )
-                for target, value in result.entries.items()
-            )
-            installation = self._install(updates)
-        else:
-            installation = None
         with ExitStack() as views:
             installed = []
-            if installation is not None:
-                installed.append(views.enter_context(installation))
-                check_current()
             update = result.registration or _Publication(self, result.revisions)
             for target, value in result.entries.items():
                 if value.calculation is not None:
@@ -7296,16 +7279,6 @@ class ProvenanceGraph:
                     )
                 update.bind(entry, source_data, data)
 
-            # An earlier script can read a new value from this same publication.
-            # Bind the visible windows first so the script retains that value.
-            for key in result.previous:
-                if (
-                    stored := result.revisions.get(key)
-                ) is not None and stored.links is not None:
-                    for _, source, used, _ in stored.links:
-                        if isinstance(source, EarlierStep) and used in result.revisions:
-                            update._visible(used, result.values[Pin(used)][1])
-                    update.retain_checkpoint(stored)
             if install_peers is not None:
                 installed.append(views.enter_context(install_peers))
                 check_current()
@@ -7345,6 +7318,44 @@ class ProvenanceGraph:
                 ):
                     update.stale.add(uid)
                     update.auto.add(uid)
+            # No native window sees the proposal until all its final bindings,
+            # including those of imported checkpoints, have passed validation.
+            if self._install is not None and result.entries:
+                published = {
+                    key
+                    for value in result.entries.values()
+                    for key in (value.source[0], value.displayed[0])
+                }
+                updates = tuple(
+                    value.for_host(
+                        target,
+                        result.revisions,
+                        published,
+                        source_changed=target in source_changes,
+                        keep_binding=update.declarations.get(
+                            target, self._declared.get(target)
+                        )
+                        is not None,
+                        previous=result.previous,
+                    )
+                    for target, value in result.entries.items()
+                )
+                view = views.enter_context(self._install(updates))
+                if view.checkpoints:
+                    raise ValueError("A window installer cannot add graph inputs.")
+                installed.insert(0, view)
+                check_current()
+
+            # An earlier script can read a new value from this same publication.
+            # Bind the visible windows first so the script retains that value.
+            for key in result.previous:
+                if (
+                    stored := result.revisions.get(key)
+                ) is not None and stored.links is not None:
+                    for _, source, used, _ in stored.links:
+                        if isinstance(source, EarlierStep) and used in result.revisions:
+                            update._visible(used, result.values[Pin(used)][1])
+                    update.retain_checkpoint(stored)
             reviews = [view.review for view in installed if view.review is not None]
             if reviews:
                 validate()

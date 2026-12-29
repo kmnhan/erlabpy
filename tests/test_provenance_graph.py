@@ -7208,12 +7208,13 @@ def test_adopting_file_view_publishes_only_the_final_value(file_graph, monkeypat
             raise ValueError("Cannot filter this source")
 
     def adopt(operation):
-        graph.adopt_file_view(
+        from erlab._provenance._graph import SourceLayout
+
+        graph.adopt_view(
             "source",
-            load,
-            FileVersion.capture(path),
-            file_name=raw.name,
-            file_dims=raw.dims,
+            SourceLayout(raw.name, raw.dims),
+            file_load=load,
+            backing=FileVersion.capture(path),
             source=("named", named),
             display=operation,
         )
@@ -8941,6 +8942,31 @@ def test_checkpoints_cannot_create_a_cycle_together(graph):
     assert graph.current_revision("right") == right
     assert not graph.followers("left")
     assert not graph.followers("right")
+
+
+def test_invalid_mixed_edit_never_reaches_the_window_installer():
+    from contextlib import nullcontext
+
+    from erlab._provenance import HistoryChange
+    from erlab._provenance._graph import CapturedCheckpoint
+
+    def install(updates):
+        pytest.fail("The final bindings must be valid before installation.")
+
+    graph = ProvenanceGraph()
+    scan = graph.add_source("scan", xr.DataArray(1))
+    cut = graph.derive("cut", Recipe.bind(Scale(2), Follow("scan")))
+    graph._install = install
+    change = HistoryChange("cut", cut, "edit", Scale(3))
+    peer = CapturedCheckpoint(
+        "scan", "new", xr.DataArray(2), inputs=(DeclaredInput(Follow("cut")),)
+    )
+    with pytest.raises(ValueError, match="cycle"):
+        graph.change_history([change], install_peers=nullcontext(Installation((peer,))))
+    assert graph.current_revision("scan") == scan
+    assert graph.current_revision("cut") == cut
+    assert graph.followers("scan") == ("cut",)
+    assert not graph.followers("cut")
 
 
 def test_live_recipe_rejects_cycle_through_a_host_checkpoint():

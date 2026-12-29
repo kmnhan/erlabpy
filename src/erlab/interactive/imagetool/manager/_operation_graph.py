@@ -54,6 +54,7 @@ from erlab._provenance._graph import (
     CheckpointProgram,
     CheckpointStep,
     Installation,
+    SourceLayout,
     notify_after_commit,
     recorded_group,
 )
@@ -110,7 +111,12 @@ if typing.TYPE_CHECKING:
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument, RecordedHistory
-    from erlab._provenance._graph import DisplayFilter, FilterPreview, ToolRequest
+    from erlab._provenance._graph import (
+        DisplayFilter,
+        EvaluatedCalculation,
+        FilterPreview,
+        ToolRequest,
+    )
     from erlab._provenance._model import (
         ScriptInput,
         ScriptInputDataRole,
@@ -567,6 +573,8 @@ class _ManagedOperations(QtCore.QObject):
             if (
                 (origin is not None and origin.call is not None)
                 or (spec is not None and spec._recording is not None)
+                or (capture_delayed and spec is not None and spec.kind == "file")
+                or (capture_delayed and area._uncaptured_layout())
                 # Attaching a window must not trigger an acquisition. The first
                 # reader captures the source and filter from a single frame.
                 or (
@@ -1029,6 +1037,7 @@ class _ManagedOperations(QtCore.QObject):
             display=display,
             selection=selection,
             watch=self._watch(node),
+            auto=node.source_auto_update,
             inputs=()
             if selection is not None
             else self.graph.resolve_inputs(self._window_inputs(node)),
@@ -1121,14 +1130,20 @@ class _ManagedOperations(QtCore.QObject):
             spec = node.imagetool._provenance_spec
             if spec is not None and spec.kind == "file":
                 file = self.legacy_file_origin(spec)
-        if area is not None and file is not None:
+        if area is not None and (
+            file is not None
+            or (
+                area._uncaptured_layout()
+                and not node.has_source_binding
+                and node.provenance_spec is None
+            )
+        ):
             accepted = self.revisions._captured_data(source_key)
-            self.graph.adopt_file_view(
+            self.graph.adopt_view(
                 uid,
-                file,
-                None if origin is None else origin.backing,
-                file_name=origin.name if origin else accepted.name,
-                file_dims=origin.dims if origin else accepted.dims,
+                area._source_input_layout,
+                file_load=file,
+                backing=None if origin is None else origin.backing,
                 preparation=area._load_preparation_operations,
                 file_data=file_data,
                 source=(source_key, accepted),
@@ -1145,6 +1160,7 @@ class _ManagedOperations(QtCore.QObject):
                     self.revisions.graph_checkpoint(source_key),
                     file_load=self._legacy_file_load(node),
                     watch=self._watch(node),
+                    auto=node.source_auto_update,
                     display=display,
                     rollback=observation,
                 )
@@ -1536,11 +1552,13 @@ class _ManagedOperations(QtCore.QObject):
             detached.append(item)
         return spec.with_replay_inputs(detached)
 
-    def _install_preview(
-        self, node: _ManagedWindowNode, update: EvaluatedEntry, undo: ExitStack
+    def _stage_revision(
+        self,
+        node: _ManagedWindowNode,
+        undo: ExitStack,
+        calculation: EvaluatedCalculation | None = None,
     ) -> None:
-        """Install the graph's result while public editor notifications are blocked."""
-        tool = node.tool_window
+        """Change the revision without replacing the ImageTool pixels."""
         snapshot = node.snapshot_token
         raw = node.snapshot_token_for_role("source")
         bindings = node.snapshot_revision_bindings()
@@ -1551,8 +1569,8 @@ class _ManagedOperations(QtCore.QObject):
             node.restore_revision_bindings(bindings)
 
         undo.callback(restore)
-        if tool is None and update.calculation is not None:
-            self._stage_pending_calculation(node, update.calculation, undo)
+        if node.tool_window is None and calculation is not None:
+            self._stage_pending_calculation(node, calculation, undo)
         node._stage_snapshot_token()
 
     @staticmethod
@@ -1644,6 +1662,7 @@ class _ManagedOperations(QtCore.QObject):
         self,
         incoming: Mapping[_ManagedWindowNode, _PreparedInputData],
         *,
+        override: bool = True,
         watch: tuple[str, str] | None = None,
         commit_watch: Callable[[], None] | None = None,
     ) -> None:
@@ -1708,9 +1727,12 @@ class _ManagedOperations(QtCore.QObject):
                 )
             self.graph.replace_frames(
                 frames,
+                override=override,
                 on_commit=commit,
                 snapshots=tuple(unobserved),
-                install_peers=self._install_snapshots(unobserved)
+                install_peers=self._install_snapshots(
+                    unobserved, keep_history=not override
+                )
                 if unobserved
                 else None,
             )
@@ -1719,7 +1741,11 @@ class _ManagedOperations(QtCore.QObject):
     @contextmanager
     def _install_snapshots(
         self,
-        changes: Mapping[str, AbstractContextManager[None] | xr.DataArray],
+        changes: Mapping[
+            str, AbstractContextManager[None] | xr.DataArray | RenameOperation
+        ],
+        *,
+        keep_history: bool = False,
     ) -> Iterator[Installation]:
         """Stage untouched windows in the same transaction as calculated results."""
         views: list[tuple[_ManagedWindowNode, Callable[[], None]]] = []
@@ -1728,6 +1754,8 @@ class _ManagedOperations(QtCore.QObject):
             for node, deliver in views:
                 node.release_inactive_graph_bindings()
                 notify_after_commit(deliver)
+                if isinstance(changes[node.uid], RenameOperation):
+                    continue
                 notify_after_commit(
                     node._schedule_snapshot_token_refresh, defer_refresh=True
                 )
@@ -1737,6 +1765,10 @@ class _ManagedOperations(QtCore.QObject):
         with ExitStack() as restore, ExitStack() as stages:
             for uid, change in changes.items():
                 node = self.manager._node_for_target(uid)
+                if isinstance(change, RenameOperation):
+                    self._stage_revision(node, restore)
+                    views.append((node, node._stage_rename(restore, change.name)))
+                    continue
                 deliver = stages.enter_context(
                     node._stage_data_installation(
                         restore, keep_history=not isinstance(change, xr.DataArray)
@@ -1745,12 +1777,23 @@ class _ManagedOperations(QtCore.QObject):
                 views.append((node, deliver))
                 with node.slicer_area.link_sync_suppressed():
                     if isinstance(change, xr.DataArray):
-                        node.slicer_area.set_data(
-                            change, auto_compute=False, source_replaced=True
+                        area = node.slicer_area
+                        layout = area._uncaptured_layout()
+                        area.set_data(
+                            self.graph.prepare_snapshot(change, layout),
+                            auto_compute=False,
+                            source_replaced=True,
+                            _keep_layout=False,
                         )
-                        node._legacy_source_history_id = None
+                        area._source_input_layout = SourceLayout(
+                            change.name, change.dims
+                        )
                         node.set_displayed_provenance(None, advance_snapshot=False)
                         node._stage_snapshot_token()
+                        if keep_history and node.tracks_source_history:
+                            node.revision_id_for_role("source", rollback=restore)
+                        else:
+                            node._legacy_source_history_id = None
                     else:
                         # The viewer can change axes without reading a whole scan.
                         with change:
@@ -1770,7 +1813,7 @@ class _ManagedOperations(QtCore.QObject):
         ],
     ) -> None:
         """Keep the windows and their undo transactions together until publication."""
-        snapshots: dict[str, AbstractContextManager[None]] = {}
+        snapshots: dict[str, AbstractContextManager[None] | RenameOperation] = {}
 
         with (
             self.manager._workspace_controller.defer_saves(),
@@ -1784,11 +1827,12 @@ class _ManagedOperations(QtCore.QObject):
                     raise RuntimeError("The destination window closed before the edit")
                 if uid in operations or uid in snapshots:
                     raise ValueError("Select each window only once.")
-                if (
-                    not self.graph.needs_capture(uid)
-                    and node.slicer_area._has_delayed_acquisition
+                if not self.graph.needs_capture(uid) and (
+                    node.imagetool is None or node.slicer_area._has_delayed_acquisition
                 ):
-                    snapshots[uid] = layout
+                    snapshots[uid] = (
+                        operation if isinstance(operation, RenameOperation) else layout
+                    )
                     continue
                 self.observe(node, rollback)
                 operations[uid] = operation
@@ -2677,7 +2721,7 @@ class _ManagedOperations(QtCore.QObject):
                         elif update.calculation is None:
                             node = self.manager._node_for_target(uid)
                             if update.rename is not None:
-                                self._install_preview(node, update, rollback)
+                                self._stage_revision(node, rollback)
                                 views.append(
                                     node._stage_rename(
                                         rollback,
@@ -2756,7 +2800,7 @@ class _ManagedOperations(QtCore.QObject):
         """Recheck each new routine once, including steps without a window."""
         scripts = {}
         for update in updates:
-            for revision in (update.revision, *(rev for rev, _ in update.earlier)):
+            for revision in (update.revision, *update.earlier):
                 step = revision.producer
                 if not isinstance(step, Application) or not isinstance(
                     step.operation, ExtensionRoutineOperation
@@ -2829,7 +2873,7 @@ class _ManagedOperations(QtCore.QObject):
             name = self.output_name(uid)
         # An edited or refreshed step can have no window of its own. Its row
         # needs the recorded inputs while the graph owns the calculated array.
-        earlier = {rev.revision_id: rev for rev, _ in update.earlier}
+        earlier = {rev.revision_id: rev for rev in update.earlier}
         for revision in earlier.values():
             key = revision.revision_id
             if key in self.revisions:
@@ -2856,7 +2900,7 @@ class _ManagedOperations(QtCore.QObject):
         checkpoint = self._pending_checkpoints.get(update.revision.revision_id)
         if update.calculation is not None and node is not None:
             if update.source_changed:
-                self._install_preview(node, update, rollback)
+                self._stage_revision(node, rollback, update.calculation)
             if update.revision.revision_id in self.revisions:
                 return
             self.revisions.add(
@@ -2881,9 +2925,7 @@ class _ManagedOperations(QtCore.QObject):
         elif node is not None and (
             checkpoint is not None
             or (destination is not None and destination.layout is not None)
-            # Reverting the last edit reveals the original checkpoint. It
-            # still has its live operand even though it has no producer.
-            or (update.recipe is None and self.graph.declared_inputs(uid))
+            or update.keep_binding
         ):
             node._replace_imagetool_data(
                 protected_data(update.data),
