@@ -23,6 +23,24 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterator
 
 
+def image_display_dtype(dtype: np.dtype) -> np.dtype:
+    """Keep float32 images and convert all other input types to float64."""
+    return np.dtype(np.float32 if dtype == np.dtype(np.float32) else np.float64)
+
+
+def needs_image_cast(dtype: np.dtype | str | None) -> bool:
+    """Test a numeric image dtype without reading its values."""
+    if dtype is None:
+        return False
+    dtype = np.dtype(dtype)
+    return dtype.kind in "buifc" and dtype != image_display_dtype(dtype)
+
+
+def image_data(data: xr.DataArray) -> xr.DataArray:
+    """Prepare an ImageTool array without changing the dtype inside an expression."""
+    return data.astype(np.float64) if needs_image_cast(data.dtype) else data
+
+
 @dataclass(frozen=True)
 class FileVersion:
     """Identity of the regular file that backs all deferred reads of an input."""

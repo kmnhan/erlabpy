@@ -537,6 +537,9 @@ class Application:
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, str], ...]
     origins: tuple[InputOrigin, ...] = ()
+    # None identifies an intermediate. A published image records whether
+    # this revision needed conversion, even when the answer was no.
+    image_cast: bool | None = field(default=None, kw_only=True)
     code_owner: str | None = field(default=None, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -603,17 +606,20 @@ class Application:
             )
             if not isinstance(result, xr.DataArray):
                 raise TypeError("An operation must produce a DataArray")
-        return result
+        return result.astype("float64") if self.image_cast else result
 
     def code(self, names: Mapping[str, str], *, output_name: str) -> str:
         """Emit the applied step using names for its exact input revisions."""
         (_, primary), *others = self.inputs
-        return self.operation.replay_code(
+        code = self.operation.replay_code(
             names[primary],
             output_name=output_name,
             bound_inputs={slot: names[node] for slot, node in others},
             reserved_names=(*names.values(), output_name),
         )
+        if self.image_cast:
+            code += f'\n{output_name} = {output_name}.astype("float64")'
+        return code
 
 
 @dataclass(frozen=True)

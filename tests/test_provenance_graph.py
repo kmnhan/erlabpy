@@ -515,7 +515,9 @@ def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
     graph.derive("R", Recipe.bind(Scale(factor=3), Follow("F")))
     graph.derive("C", Recipe.bind(Add(), Follow("L"), other=Follow("R")))
     assert graph.revision(f0).producer.inputs == (("file", source.source_id),)
-    assert graph.revision(f0).producer.call == first.call
+    assert graph.revision(f0).producer.call == first.call.model_copy(
+        update={"cast_float64": True}
+    )
 
     second = FileLoad(
         source,
@@ -542,7 +544,9 @@ def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
     f1 = graph.entry("F").revision_id
     assert f0 != f1
     assert reads == [(str(path), "first"), (str(path), "second")]
-    assert graph.revision(f1).producer.call == second.call
+    assert graph.revision(f1).producer.call == second.call.model_copy(
+        update={"cast_float64": True}
+    )
     for name in ["L", "R"]:
         assert graph.revision(graph.entry(name).revision_id).producer.inputs == (
             ("data", f1),
@@ -1884,7 +1888,9 @@ def test_stale_result_uses_the_inputs_shown_in_its_command_plan(file_graph, comm
             ((_, original), (_, used_a)) = graph.revision(b2).producer.inputs
             assert used_a == a
             assert original != b0
-            assert graph.revision(original).producer == load
+            recorded = graph.revision(original).producer
+            assert recorded.source == load.source
+            assert recorded.call == load.call.model_copy(update={"cast_float64": True})
             xr.testing.assert_identical(graph.data(b2), xr.DataArray([13, 24]))
             xr.testing.assert_identical(graph.data(c1), xr.DataArray([26, 48]))
             assert reads == [str(path), str(path)]
@@ -8259,6 +8265,9 @@ def test_edit_an_earlier_application_keeps_recorded_and_live_inputs(graph):
 def test_edit_replaced_secondary_operand_used_in_two_slots(graph):
     @dataclass(frozen=True)
     class Combine:
+        def frame_action(self):
+            return None
+
         def input_slots(self):
             return ("first", "second")
 
@@ -10041,3 +10050,40 @@ def test_layout_rejects_rebinding_before_installation(monkeypatch):
     assert graph.entry("cut").auto
     assert graph.followers("scan") == ("cut",)
     assert not graph.followers("other")
+
+
+@pytest.mark.parametrize("choice", ["filter", "transpose", "chunks"])
+def test_update_checks_new_axes_before_publishing(graph, choice):
+    from erlab._provenance._operations import (
+        ChunkOperation,
+        NormalizeOperation,
+        TransposeOperation,
+    )
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "eV"))
+    graph.add_source("scan", scan)
+    if choice == "chunks":
+        operation = ChunkOperation.capture({"x": 2, "eV": 2})
+    elif choice == "transpose":
+        operation = TransposeOperation(dims=("eV", "x"))
+    else:
+        operation = Scale(1)
+    graph.derive("result", Recipe.bind(operation, Follow("scan")))
+    if choice == "filter":
+        graph.set_display_operation(
+            "result", NormalizeOperation(dims=("eV",), mode="min")
+        )
+    old = graph.entry("result")
+    displayed = graph.data(old.revision_id)
+    incoming = scan.rename(eV="ky") + 10
+    graph.adopt_checkpoint("scan", "frame", incoming)
+    if choice == "chunks":
+        data = graph.data(graph.refresh("result"))
+        xr.testing.assert_identical(data, incoming)
+        assert data.chunksizes == {"x": (2, 1), "ky": (4,)}
+    else:
+        with pytest.raises((ValueError, KeyError), match="eV"):
+            graph.refresh("result")
+        assert graph.entry("result") == old
+        xr.testing.assert_identical(graph.data(old.revision_id), displayed)
+        assert graph.is_stale("result")

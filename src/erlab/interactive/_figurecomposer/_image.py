@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import typing
 
+from erlab._provenance._checkpoint import image_display_dtype
 from erlab.interactive._figurecomposer._text import _RawCode
-from erlab.interactive.imagetool._colorlevels import (
-    display_safe_values,
-    image_display_dtype,
-)
+from erlab.interactive.imagetool._colorlevels import display_safe_values
 
 if typing.TYPE_CHECKING:
     import xarray as xr

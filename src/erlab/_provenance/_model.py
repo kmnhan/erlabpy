@@ -2483,6 +2483,7 @@ class FileReplayCall(pydantic.BaseModel):
     )
     kwargs: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
     selection: FileDataSelection
+    # This fact describes an accepted scan. A new scan supplies its own dtype.
     cast_float64: bool = False
     radian_coords: tuple[str, ...] = pydantic.Field(
         default=(), exclude_if=lambda value: not value
@@ -2493,6 +2494,14 @@ class FileReplayCall(pydantic.BaseModel):
         arbitrary_types_allowed=True,
         extra="forbid",
     )
+
+    def loader_call(self) -> typing.Self:
+        """Keep the loader settings independent of a previous image's dtype."""
+        return (
+            self.model_copy(update={"cast_float64": False})
+            if self.cast_float64
+            else self
+        )
 
     @pydantic.model_validator(mode="before")
     @classmethod

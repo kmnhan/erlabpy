@@ -104,19 +104,29 @@ def _add_application(
     (_, primary), *others = producer.inputs
     primary = keys[primary]
     others = [(slot, keys[parent]) for slot, parent in others]
+    raw = f"{key}:raw" if producer.image_cast else key
     if producer.is_source_view and not final:
-        replay.add_node(key, "relay", parents=(primary,))
-        return
-    # The code emitter takes both the receiver and its source context.
-    replay.add_node(
-        key,
-        "operation",
-        parents=(primary, primary, *(source for _, source in others)),
-        payload={
-            "operation": producer.operation,
-            "input_bindings": tuple(others),
-        },
-    )
+        replay.add_node(raw, "relay", parents=(primary,))
+    else:
+        # The code emitter takes both the receiver and its source context.
+        replay.add_node(
+            raw,
+            "operation",
+            parents=(primary, primary, *(source for _, source in others)),
+            payload={
+                "operation": producer.operation,
+                "input_bindings": tuple(others),
+            },
+        )
+    if producer.image_cast:
+        from erlab._provenance._operations import Float64Operation
+
+        replay.add_node(
+            key,
+            "operation",
+            parents=(raw, raw),
+            payload={"operation": Float64Operation(), "input_bindings": ()},
+        )
 
 
 def _compile_recorded_history(

@@ -35,6 +35,7 @@ from erlab._provenance import (
 from erlab._provenance._checkpoint import (
     FileReads,
     checkpoint_data,
+    needs_image_cast,
     protected_data,
     same_input,
 )
@@ -47,7 +48,6 @@ from erlab._provenance._files import (
     _legacy_dataarray_selection,
     _load_file_source_data,
     _load_provenance_from_file_details,
-    _needs_float64_cast,
     _resolve_load_func,
 )
 from erlab._provenance._graph import (
@@ -1722,7 +1722,6 @@ class _ManagedOperations(QtCore.QObject):
         commit_watch: Callable[[], None] | None = None,
     ) -> None:
         """Give an observed source one protected frame, including its display cast."""
-        from erlab.interactive.imagetool._colorlevels import image_display_dtype
         from erlab.interactive.imagetool.manager._wrapper import (
             _ImageToolWrapper,
             _normalize_dataarray_name,
@@ -1758,10 +1757,11 @@ class _ManagedOperations(QtCore.QObject):
                     self.manager.get_imagetool(uid)
                     unobserved[uid] = data
                     continue
-                data = data.astype(image_display_dtype(data.dtype), copy=False)
                 if mode != "independent":
                     self.observe(node, rollback)
-                    data = self.graph.prepare_frame(uid, data)
+                data = self.graph.prepare_frame(
+                    uid, data, independent=mode == "independent"
+                )
                 load = spec = None
                 if prepared.file_path is not None:
                     load, spec = self._opened_file(
@@ -1786,7 +1786,7 @@ class _ManagedOperations(QtCore.QObject):
                         watch=WatchedInput(
                             *watch,
                             typing.cast("str | None", data.name),
-                            _needs_float64_cast(prepared.source_dtype),
+                            needs_image_cast(prepared.source_dtype),
                         )
                         if watch is not None
                         else None,

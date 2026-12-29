@@ -17,7 +17,6 @@ from erlab._provenance._operations import (
     CoarsenOperation,
     ComputeOperation,
     ConcatOperation,
-    Float64Operation,
     IselOperation,
     SelectCoordOperation,
     SetItemOperation,
@@ -365,10 +364,6 @@ class _ConsoleDataHandleBase:
             )
             if not dialog.exec():
                 return None
-        # ImageTool displays masks and integer values as float64. Keep the
-        # original dtype inside the calculation and convert only for display.
-        if result.data.dtype not in (np.float32, np.float64):
-            return result._calculate(Float64Operation())
         return result
 
     def _binary_operation(

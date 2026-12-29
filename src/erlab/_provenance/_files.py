@@ -17,6 +17,7 @@ from erlab._provenance._checkpoint import (
     FileVersion,
     _guard_file_variables,
     _read_versioned_file,
+    needs_image_cast,
 )
 from erlab._provenance._code import _provenance_value_code
 from erlab._provenance._model import (
@@ -553,13 +554,6 @@ def _format_call_kwargs(kwargs: dict[str, typing.Any]) -> str:
     )
 
 
-def _needs_float64_cast(source_input_dtype: np.dtype[typing.Any] | str | None) -> bool:
-    return source_input_dtype is not None and np.dtype(source_input_dtype) not in (
-        np.dtype(np.float32),
-        np.dtype(np.float64),
-    )
-
-
 def _file_data_selection_code(
     load_expr: str,
     selection: FileDataSelection,
@@ -828,7 +822,7 @@ def _resolve_load_func(
             "selections are only supported while migrating persisted state"
         )
     if previous is None:
-        cast_float64 = _needs_float64_cast(source_input_dtype)
+        cast_float64 = needs_image_cast(source_input_dtype)
     else:
         cast_float64 = previous.cast_float64
         radian_coords = previous.radian_coords

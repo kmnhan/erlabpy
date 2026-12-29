@@ -17,11 +17,6 @@ class ImageLevels:
     fallback: bool
 
 
-def image_display_dtype(dtype: np.dtype) -> np.dtype:
-    """Keep float32 images and convert all other inputs to float64."""
-    return np.dtype(np.float32 if dtype == np.dtype(np.float32) else np.float64)
-
-
 def limits_require_display_mask(mn: float, mx: float, limit: float) -> bool:
     return bool(np.isinf(mn) or np.isinf(mx) or mn < -limit or mx > limit)
 

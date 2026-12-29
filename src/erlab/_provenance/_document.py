@@ -151,6 +151,9 @@ class _RecordedRevision(_Record):
         default=(), exclude_if=lambda items: not items
     )
     backing: FileVersion | None = None
+    image_cast: bool | None = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @classmethod
     def capture(
@@ -164,6 +167,9 @@ class _RecordedRevision(_Record):
             if isinstance(producer, Application)
             else (),
             backing=record.backing,
+            image_cast=producer.image_cast
+            if isinstance(producer, Application)
+            else None,
             **fields,
         )
 
@@ -174,13 +180,14 @@ class _RecordedRevision(_Record):
             if self.calculation is None
             else calls[self.calculation].model_dump_json()
         )
-        return self.operands, self.origins, self.backing, result
+        return self.operands, self.origins, self.backing, self.image_cast, result
 
     def application(self, call: _Call) -> Application:
         return Application(
             call.operation,
             self.operands,
             origins=tuple(map(_load_origin, self.origins)),
+            image_cast=self.image_cast,
             code_owner=call.code_owner,
         )
 
@@ -1264,8 +1271,11 @@ class GraphDocument(_Record):
         calculations: list[FileLoad | _Call] = []
         for saved in self.calculations:
             if isinstance(saved, _Load):
-                existing = graph._files.get(saved.source.path)
-                source = existing or saved.source
+                source = (
+                    graph._files.get(saved.source.path)
+                    or staged._files.get(saved.source.path)
+                    or saved.source
+                )
                 staged._files[source.path] = source
                 calculations.append(FileLoad(source, saved.call))
             else:
@@ -1341,6 +1351,7 @@ class GraphDocument(_Record):
                         for slot, value in saved_revision.operands
                     ),
                     code_owner=call.code_owner,
+                    image_cast=saved_revision.image_cast,
                     origins=tuple(
                         _load_origin(item).remap(window)
                         for item in saved_revision.origins

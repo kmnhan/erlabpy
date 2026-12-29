@@ -35,6 +35,7 @@ from erlab._provenance._checkpoint import (
     _needs_file_guard,
     _read_versioned_file,
     has_deferred_variables,
+    image_data,
     protected_data,
 )
 from erlab._provenance._files import (
@@ -81,7 +82,6 @@ from erlab.interactive._options.runtime import (
     initialize_plot_defaults,
 )
 from erlab.interactive.imagetool import _history, _kspace_ui
-from erlab.interactive.imagetool._colorlevels import image_display_dtype
 from erlab.interactive.imagetool._provenance._execution import (
     can_reload_with_trusted_code,
     can_reload_without_trust,
@@ -228,10 +228,7 @@ def _angle_coords(data: xr.DataArray, rad2deg: bool | Iterable[str]) -> tuple[st
 def _display_source(
     data: xr.DataArray, *, auto_compute: bool, radian_coords: tuple[str, ...] = ()
 ) -> xr.DataArray:
-    dtype = image_display_dtype(data.dtype)
-    if data.dtype != dtype:
-        data = data.astype(dtype)
-    data = _convert_angles(data, radian_coords)
+    data = _convert_angles(image_data(data), radian_coords)
     if (
         auto_compute
         and data.chunks is not None
@@ -1713,12 +1710,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self, operation: ToolProvenanceOperation, data: xr.DataArray
     ) -> DisplayFilter:
         current = self._recorded_filter
-        dims = (
-            current.input_dims
-            if current is not None and set(current.input_dims) == set(data.dims)
-            else data.dims
-        )
-        return DisplayFilter(operation, dims)
+        if current is None:
+            return DisplayFilter(operation, data.dims)
+        return replace(current, operation=operation).for_dims(data.dims)
 
     def _filter_operation_result_for_replacement(
         self,

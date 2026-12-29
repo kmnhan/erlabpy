@@ -13,13 +13,10 @@ from qtpy import QtCore, QtWidgets
 from xarray.indexes import PandasIndex
 
 import erlab
-from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._checkpoint import image_display_dtype, protected_data
 from erlab._provenance._operations._selection import _get_inc, qsel_args_from_indexers
 from erlab.interactive import _shortcut_sequences
-from erlab.interactive.imagetool._colorlevels import (
-    display_safe_values,
-    image_display_dtype,
-)
+from erlab.interactive.imagetool._colorlevels import display_safe_values
 from erlab.interactive.imagetool._colorlevels import (
     limits_require_display_mask as _limits_require_display_mask,
 )

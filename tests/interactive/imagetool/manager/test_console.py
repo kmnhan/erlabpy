@@ -2319,6 +2319,32 @@ def test_manager_console_mask_keeps_display_dtype_on_refresh(
     )
 
 
+def test_shared_intermediate_mask_stays_boolean(console_source, monkeypatch):
+    manager, tools, scan = console_source
+    mask = tools[0] > 3
+    tools.itool(mask + mask, manager=True, execute=False)
+    # Boolean addition differs from adding the two published masks above.
+    expected = (scan > 3).astype("float64")
+    graph = manager._operations.graph
+    for refresh in (False, True):
+        if refresh:
+            assert manager._operations.update(tools[1].uid)
+        key = graph.current_revision(tools[1].uid)
+        (_, first), (_, second) = graph.revision(key).producer.inputs
+        assert first == second
+        assert graph.data(first).dtype == bool
+        assert graph.data(key).dtype == np.float64
+        xr.testing.assert_identical(tools[1].data, expected)
+        xr.testing.assert_identical(
+            _replay_console_result(monkeypatch, manager, 1), expected
+        )
+
+    # Opening the same intermediate as a window creates an image boundary.
+    opened = manager._operations.open_recorded(first)
+    assert graph.data(first).dtype == bool
+    assert graph.data(graph.current_revision(opened)).dtype == np.float64
+
+
 def test_manager_console_arithmetic_operators(console_source):
     _, tools, scan = console_source
     for calculate in (

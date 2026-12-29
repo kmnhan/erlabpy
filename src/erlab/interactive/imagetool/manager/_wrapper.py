@@ -40,6 +40,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
+from erlab._provenance._checkpoint import needs_image_cast
 from erlab._provenance._files import (
     _default_load_source_name,
     _deserialize_loader_kwargs,
@@ -49,7 +50,6 @@ from erlab._provenance._files import (
     _load_source_details_from_provenance,
     _LoadFunc,
     _LoadSourceDetails,
-    _needs_float64_cast,
     _parse_serialized_file_data_selection,
     _registered_local_callable_loader,
 )
@@ -3871,7 +3871,7 @@ class _ImageToolWrapper(_ManagedWindowNode):
             self._watched_varname,
             self._watched_uid,
             _normalize_dataarray_name(self.name),
-            _needs_float64_cast(self._source_input_dtype),
+            needs_image_cast(self._source_input_dtype),
         )
 
     @property
