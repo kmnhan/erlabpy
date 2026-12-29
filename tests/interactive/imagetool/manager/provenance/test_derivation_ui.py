@@ -4,6 +4,7 @@ import pathlib
 import types
 import typing
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from unittest.mock import Mock
 
 import numpy as np
@@ -174,7 +175,7 @@ def test_rebuilding_closed_scan_reuses_only_an_unchanged_input(
             )
             assert store.get(original).checkpoint.source is not None
         initial = store.revision_ids
-        rebuild = manager._lineage_controller._rebuild_script_provenance
+        rebuild = manager._operations.graph.replay_program
         unchanged = rebuild(spec)
         unchanged.commit_revisions(store)
         (item,) = unchanged.provenance_spec.script_inputs
@@ -306,13 +307,11 @@ def test_shared_revision_reload_and_standalone_export(
         xr.testing.assert_identical(namespace[output], expected)
 
         latest.to_netcdf(path, engine="h5netcdf")
-        lineage = manager._lineage_controller
+        native = manager._operations.graph
         assert manager._operations.graph.plan_inputs(edges).unavailable_reason is None
-        recorded = lineage._rebuild_script_provenance(
-            spec, prefer_recorded_revisions=True
-        )
+        recorded = native.replay_program(spec, prefer_recorded_revisions=True)
         xr.testing.assert_identical(recorded.data, expected)
-        updated = lineage._rebuild_script_provenance(spec)
+        updated = native.replay_program(spec)
         refreshed = latest[:, :2] + latest[:, 2:]
         xr.testing.assert_identical(updated.data, refreshed)
         low, high = updated.provenance_spec.script_inputs
@@ -331,7 +330,7 @@ def test_shared_revision_reload_and_standalone_export(
                 latest.isel(y=slice(0, 2) if edge.name == "low" else slice(2, 4)),
             )
         updated.commit_revisions(store)
-        repeated = lineage._rebuild_script_provenance(updated.provenance_spec)
+        repeated = native.replay_program(updated.provenance_spec)
         assert not repeated.revisions.revision_ids
         assert repeated.provenance_spec.script_inputs == (low, high)
         export = tmp_path / "standalone.h5"
@@ -411,13 +410,13 @@ def test_compact_reload_uses_its_own_revision_code_approval(
             assert execution_capability_allows(capability, manifest.entries) is (
                 index == 0
             )
-        lineage = manager._lineage_controller
-        result = lineage._rebuild_script_provenance(
+        native = manager._operations.graph
+        result = native.replay_program(
             nodes[0].provenance_spec, target_node_uid=nodes[0].uid
         )
         xr.testing.assert_identical(result.data, (2 * data).rename("doubled"))
-        with pytest.raises(_TrustedProvenanceReplayCancelled):
-            lineage._rebuild_script_provenance(
+        with pytest.raises(CancelledError):
+            native.replay_program(
                 nodes[1].provenance_spec, target_node_uid=nodes[1].uid
             )
 
@@ -4562,7 +4561,6 @@ def _correct_with_reviewed_fit(qtbot, source, placement):
 def test_custom_edge_correction_keeps_the_recorded_input(
     qtbot, manager_context, custom_edge_file, placement, tmp_path, monkeypatch
 ):
-    from concurrent.futures import CancelledError
 
     from erlab._provenance._trust import _opaque_fit_dataset_payload
     from erlab.interactive._code_trust import untrusted_document_trust
@@ -4774,7 +4772,6 @@ def test_import_keeps_reviewed_edge_and_pauses_incoming_script(
 def test_reviewing_edge_file_does_not_approve_a_paused_copy(
     qtbot, manager_context, custom_edge_file, tmp_path
 ):
-    from concurrent.futures import CancelledError
 
     from erlab.interactive._code_trust import untrusted_document_trust
     from erlab.interactive.imagetool.manager._workspace._trust import (

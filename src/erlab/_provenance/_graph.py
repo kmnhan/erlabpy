@@ -78,7 +78,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import SelectedSteps, _ToolOperand
-    from erlab._provenance._execution import InputPlan, ReplayResources
+    from erlab._provenance._execution import InputPlan, ReplayResources, ReplayResult
     from erlab._provenance._files import SessionFile
     from erlab._provenance._model import (
         FileReplayCall,
@@ -2297,6 +2297,28 @@ class ProvenanceGraph:
     def revision_dependencies(self, key: str) -> tuple[DeclaredInput, ...]:
         """Return the inputs needed to open an accepted revision."""
         return self.resolve_inputs((EarlierStep(key),))
+
+    def program_inputs(
+        self,
+        inputs: Sequence[ScriptInput],
+        *,
+        requires_live: bool = False,
+        recorded: bool = False,
+    ) -> tuple[DeclaredInput, ...]:
+        """Resolve all uses of saved programs by the same rules as registration."""
+        from erlab._provenance._records import script_input_declarations
+
+        store = self.checkpoints
+        if store is None:
+            raise ValueError("No input store for this program")
+        return self.resolve_inputs(
+            script_input_declarations(
+                inputs,
+                requires_live=requires_live,
+                resolved_input=store.has_input_value if recorded else None,
+                input_provenance_resolver=store.input_producer,
+            )
+        )
 
     def resolve_inputs(
         self, inputs: tuple[DeclaredInput | EarlierStep, ...]
@@ -4772,10 +4794,7 @@ class ProvenanceGraph:
             return bound
         # The program must read this display, including its filter. Never turn
         # native operations back into steps in the pasted script.
-        seed = self.named_input(
-            uid, name=name, label=label, role="displayed", detached=True
-        )
-        parent = self._program_root(seed.revision_id) if seed.revision_id else None
+        parent = self._program_root(self._reader_key(uid, "displayed"))
         composed = compose_full_provenance(
             parent, bound, script_context_names=("data", "derived")
         )
@@ -6690,6 +6709,13 @@ class ProvenanceGraph:
             raise ValueError("The requested input is not available")
         return self._resources.initial_data(source.entry_id, source.role)
 
+    def _reader_key(self, uid: str, role: ScriptInputDataRole) -> str:
+        if uid in self:
+            return self._bound_revision(Follow(uid, role))
+        if self._resources is None:
+            raise KeyError(uid)
+        return self._resources.reader_revision(uid, role)
+
     def named_input(
         self,
         uid: str,
@@ -6704,12 +6730,7 @@ class ProvenanceGraph:
         """Describe an accepted input or capture an external value on first use."""
         from erlab._provenance._model import ScriptInput, to_replay_provenance_spec
 
-        if uid in self:
-            key = self._bound_revision(Follow(uid, role))
-        elif self._resources is not None:
-            key = self._resources.reader_revision(uid, role)
-        else:
-            raise KeyError(uid)
+        key = self._reader_key(uid, role)
         payload = None
         if self.checkpoints is not None and not self.has_producer(key):
             producer = to_replay_provenance_spec(self.checkpoints.copy_provenance(key))
@@ -6761,6 +6782,243 @@ class ProvenanceGraph:
         if self._resources is None:
             return None
         return self._resources.initial_program(uid)
+
+    def program_problem(
+        self,
+        uid: str,
+        spec: ToolProvenanceSpec,
+        *,
+        has_seed: bool,
+    ) -> str | None:
+        """Check recorded operands for the editor without reading array data."""
+        from erlab._provenance._execution import script_provenance_replayable
+        from erlab._provenance._replay import ResolvedReplayInput
+        from erlab._provenance._trust import script_replay_source_input_names
+
+        store = self.checkpoints
+        external_input_names = set(script_replay_source_input_names(spec))
+        if external_input_names and not has_seed:
+            return "The original replay source is no longer available."
+
+        def resolve_recorded(script_input: ScriptInput) -> ResolvedReplayInput | None:
+            if (
+                script_input.revision_id is not None
+                and store is not None
+                and store.can_resolve(script_input.revision_id)
+            ):
+                return ResolvedReplayInput(
+                    typing.cast("xr.DataArray", None), script_input
+                )
+            return None
+
+        if not script_provenance_replayable(
+            spec,
+            external_input_names=external_input_names or None,
+            allow_code=True,
+            live_input_resolver=resolve_recorded,
+        ):
+            return "This provenance contains recorded code that cannot be replayed."
+        return self.plan_inputs(
+            spec.replay_inputs,
+            target_node_uid=uid,
+            mode="recorded",
+        ).unavailable_reason
+
+    def program_code(
+        self,
+        spec: ToolProvenanceSpec | None,
+        *,
+        location: str,
+        target: str | None = None,
+    ) -> tuple[CodeTrustEntry, ...]:
+        """Locate code in a description or in the steps an edit would run."""
+        from erlab._provenance._execution import reader_resolver
+        from erlab._provenance._trust import provenance_code_trust_entries
+
+        store = self.checkpoints
+        return provenance_code_trust_entries(
+            spec,
+            location_prefix=location,
+            live_input_resolver=None
+            if target is None or store is None
+            else reader_resolver(
+                store,
+                target_node_uid=target,
+                prefer_recorded_revisions=True,
+            ),
+        )
+
+    def replay_program(
+        self,
+        spec: ToolProvenanceSpec,
+        *,
+        target_node_uid: str | None = None,
+        authorization: object | None = None,
+        prefer_recorded_revisions: bool = False,
+        files: FileReads | None = None,
+    ) -> ReplayResult:
+        """Stage an authored program with the inputs used for this evaluation."""
+        from erlab._provenance._execution import reader_resolver, replay_program
+
+        store = self.checkpoints
+        host = self._resources
+        if store is None:
+            raise ValueError("No input store for this program")
+        resolve = reader_resolver(
+            store,
+            target_node_uid=target_node_uid,
+            prefer_recorded_revisions=prefer_recorded_revisions,
+        )
+
+        def allow(entries: tuple[CodeTrustEntry, ...]) -> object | None:
+            return self._approval(entries) if authorization is None else authorization
+
+        return replay_program(
+            spec,
+            store,
+            resolve,
+            uid=target_node_uid,
+            routine_source=self._routine_source,
+            host=host,
+            authorize=allow,
+            files=files,
+        )
+
+    def resolve_recorded_input(self, item: ScriptInput) -> xr.DataArray | None:
+        """Read the value used by a step, including a recorded input selection."""
+        from erlab._provenance._execution import recorded_input
+
+        if self.checkpoints is None:
+            return None
+        resolved = recorded_input(self.checkpoints, item)
+        if resolved is None:
+            return None
+        data = resolved.data
+        if (
+            resolved.data_role == "raw"
+            and (source := item.parsed_source_spec()) is not None
+        ):
+            return self.apply_selection(source, data)
+        return data
+
+    def apply_selection(
+        self,
+        spec: ToolProvenanceSpec,
+        data: xr.DataArray,
+        *,
+        authorization: object | None = None,
+        location: str = "workspace/provenance",
+        approvals: list[CodeTrustEntry] | None = None,
+    ) -> xr.DataArray:
+        """Apply a declared selection under the same approval as a replay."""
+        from erlab._provenance._trust import provenance_code_trust_entries
+
+        if authorization is None:
+            authorization = self._approval(
+                provenance_code_trust_entries(spec, location_prefix=location), approvals
+            )
+        return spec.apply(
+            data,
+            routine_source=self._routine_source,
+            authorization=authorization,
+        )
+
+    def replay_seed(self, uid: str) -> xr.DataArray | None:
+        """Get a released program's external array without inspecting its window."""
+        if self._resources is None:
+            return None
+        seen = set()
+        while uid not in seen:
+            seen.add(uid)
+            if (seed := self._resources.replay_seed(uid)) is not None:
+                return seed
+            source = self.image_input(uid)
+            if source is None:
+                if uid in self and self.has_producer(self.source_revision(uid)):
+                    return None
+                if self.initial_program(uid) is None:
+                    return self.accepted_data(Follow(uid, "source"))
+                return None
+            uid = source.entry_id
+        raise ValueError("Cycle in recorded inputs")
+
+    def replay_edit(
+        self,
+        uid: str,
+        scope: typing.Literal["display", "source"],
+        spec: ToolProvenanceSpec,
+        *,
+        authorization: object | None = None,
+        files: FileReads | None = None,
+    ) -> ReplayResult:
+        """Preview an edited external program against its exact recorded operands."""
+        from erlab._provenance._execution import (
+            ReplayResult,
+            replay_file_provenance,
+            replay_script_provenance,
+        )
+        from erlab._provenance._trust import script_replay_source_input_names
+
+        host = self._resources
+        loader = None if host is None else host.replay_loader
+
+        def allow(entries: tuple[CodeTrustEntry, ...]) -> object | None:
+            return self._approval(entries) if authorization is None else authorization
+
+        if spec.kind == "file":
+            data = replay_file_provenance(
+                spec,
+                files=files,
+                routine_source=self._routine_source,
+                extension_loader_executor=loader,
+                authorize=allow,
+            )
+            return ReplayResult(data, spec)
+        if spec.is_live_source:
+            selection = None
+            if scope == "source":
+                source = self.image_input(uid)
+                if source is None:
+                    raise ValueError("The selection has no parent input.")
+                binding = self.selection_input(source).with_selection(spec)
+                parent_data = self.accepted_data(source)
+                selection = (binding, parent_data)
+            else:
+                parent_data = self.replay_seed(uid)
+            if parent_data is None:
+                raise RuntimeError("Live provenance needs a parent source to replay")
+            return ReplayResult(
+                self.apply_selection(
+                    spec,
+                    parent_data,
+                    authorization=authorization,
+                    location=f"nodes/{uid}/source/provenance",
+                ),
+                spec,
+                selection=selection,
+            )
+        if spec.kind != "script":
+            raise RuntimeError("Unsupported provenance kind")
+        if names := script_replay_source_input_names(spec):
+            seed = self.replay_seed(uid)
+            if seed is None:
+                raise RuntimeError("Script provenance needs its replay source")
+            data = replay_script_provenance(
+                spec,
+                dict.fromkeys(names, seed),
+                files=files,
+                routine_source=self._routine_source,
+                extension_loader_executor=loader,
+                authorize=allow,
+            )
+            return ReplayResult(data, spec)
+        return self.replay_program(
+            spec,
+            target_node_uid=uid,
+            authorization=authorization,
+            prefer_recorded_revisions=True,
+            files=files,
+        )
 
     def plan_inputs(
         self,
@@ -9467,7 +9725,6 @@ class ProvenanceGraph:
             replay_program,
         )
         from erlab._provenance._model import compose_display_provenance
-        from erlab._provenance._trust import provenance_code_trust_entries
 
         host = self._resources
         store = self.checkpoints
@@ -9506,13 +9763,11 @@ class ProvenanceGraph:
                 raise ValueError("The recorded calculation is no longer available.")
             elif step.selection is not None:
                 parent, raw = inputs[step.selection.source]
-                entries = provenance_code_trust_entries(
-                    spec, location_prefix=f"nodes/{uid}/source/provenance"
-                )
-                data = spec.apply(
+                data = self.apply_selection(
+                    spec,
                     editable_data(raw),
-                    routine_source=self._routine_source,
-                    authorization=authorize(entries),
+                    location=f"nodes/{uid}/source/provenance",
+                    approvals=result.approvals,
                 )
                 spec = compose_display_provenance(
                     self._program_root(parent), spec, parent_data=raw
@@ -9538,24 +9793,15 @@ class ProvenanceGraph:
                     reload=program.reload,
                 )
 
-                def allow(entries: tuple[CodeTrustEntry, ...]) -> object | None:
-                    if host is not None and step.spec is not None:
-                        entries = host.locate_program(
-                            program.producer_id,
-                            step.spec,
-                            entries,
-                            lambda item: resolve(item) is not None,
-                        )
-                    return authorize(entries)
-
                 replayed = replay_program(
                     spec,
                     store,
                     resolve,
                     uid=uid if uid is not None else store.owner(program.revision_id),
                     routine_source=self._routine_source,
-                    loader=None if host is None else host.replay_loader,
-                    authorize=allow,
+                    host=host,
+                    owner=program.producer_id,
+                    authorize=authorize,
                     files=result.files,
                 )
                 data, spec, staged = (

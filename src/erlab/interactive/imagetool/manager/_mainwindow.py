@@ -2634,34 +2634,6 @@ class ImageToolManager(_ImageToolManagerBase):
             data_role=data_role,
         )
 
-    def _authorize_provenance_execution(
-        self,
-        entries: tuple[typing.Any, ...],
-        *,
-        reason: str,
-        raise_on_block: bool = True,
-    ) -> object | None:
-        return self._lineage_controller._authorize_provenance_execution(
-            entries,
-            reason=reason,
-            raise_on_block=raise_on_block,
-        )
-
-    def _apply_provenance(
-        self,
-        spec: ToolProvenanceSpec,
-        data: xr.DataArray,
-        *,
-        reason: str,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        return self._lineage_controller._apply_provenance(
-            spec,
-            data,
-            reason=reason,
-            authorization=authorization,
-        )
-
     def _reload_unavailable_reason_for_target(self, target: int | str) -> str | None:
         return self._lineage_controller._reload_unavailable_reason_for_target(target)
 

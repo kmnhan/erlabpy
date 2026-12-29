@@ -7,6 +7,7 @@ import pathlib
 import types
 import typing
 from collections.abc import Callable, Mapping
+from concurrent.futures import CancelledError
 
 import numpy as np
 import pydantic
@@ -433,9 +434,7 @@ def test_transfer_rebases_a_shared_revision_once(manager_context, tmp_path, tran
         manager.get_imagetool(duplicate.index).slicer_area.replace_source_data(
             data + 10
         )
-        reloaded = manager._lineage_controller._rebuild_script_provenance(
-            result.provenance_spec
-        )
+        reloaded = manager._operations.graph.replay_program(result.provenance_spec)
         xr.testing.assert_identical(reloaded.data, 4 * (data + 10))
 
 
@@ -8841,7 +8840,7 @@ def _add_interpolation_with_selected_grid(manager, scan, grid, *later_steps):
     if later_steps:
         spec = spec.append_operations(*later_steps)
     # The released writer also records a producer for the selected checkpoint.
-    rebuilt = manager._lineage_controller._rebuild_script_provenance(spec)
+    rebuilt = manager._operations.graph.replay_program(spec)
     rebuilt.commit_revisions(manager._provenance_revisions)
     manager.add_imagetool(
         itool(rebuilt.data, manager=False, execute=False),
@@ -9324,7 +9323,6 @@ def test_queued_replace_reviews_its_own_input(manager_context, monkeypatch):
 def test_replaced_script_auto_refresh_cannot_authorize_a_paused_copy(
     manager_context, qtbot, tmp_path
 ):
-    from concurrent.futures import CancelledError
 
     from erlab.interactive._code_trust import untrusted_document_trust
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
@@ -9391,7 +9389,6 @@ def _mixed_update_state(manager, nodes):
 def test_rejected_replay_of_replaced_script_keeps_history(
     manager_context, monkeypatch, failure
 ):
-    from concurrent.futures import CancelledError
 
     from erlab.interactive._code_trust import untrusted_document_trust
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
@@ -11562,8 +11559,8 @@ def test_cancelled_live_replay_keeps_only_reusable_node_checkpoint(
         )
         initial = manager._provenance_revisions.revision_ids
         for _ in range(3):
-            with pytest.raises(manager_widgets._TrustedProvenanceReplayCancelled):
-                manager._lineage_controller._rebuild_script_provenance(spec)
+            with pytest.raises(CancelledError):
+                manager._operations.graph.replay_program(spec)
             added = manager._provenance_revisions.revision_ids - initial
             assert len(added) == 1
             assert added <= retained_revision_ids(manager)

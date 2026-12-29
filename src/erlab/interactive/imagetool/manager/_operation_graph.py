@@ -444,12 +444,9 @@ class _ManagedOperations(QtCore.QObject):
             or self.installing(uid)
         ):
             return
-        bindings = script_input_declarations(
-            inputs, input_provenance_resolver=self.revisions.input_producer
-        )
         self.graph.check_sources(
             uid,
-            tuple(item.source.entry_id for item in self.graph.resolve_inputs(bindings)),
+            tuple(item.source.entry_id for item in self.graph.program_inputs(inputs)),
         )
 
     def register_inputs(
@@ -468,10 +465,8 @@ class _ManagedOperations(QtCore.QObject):
         if self.graph.declared_selection(node.uid) is None:
             self.graph.declare_inputs(
                 node.uid,
-                script_input_declarations(
-                    node.dependency_inputs,
-                    requires_live=not node.is_imagetool,
-                    input_provenance_resolver=self.revisions.input_producer,
+                self.graph.program_inputs(
+                    node.dependency_inputs, requires_live=not node.is_imagetool
                 ),
                 auto=node.source_auto_update,
             )
@@ -1041,6 +1036,9 @@ class _ManagedOperations(QtCore.QObject):
         node = self.manager._tool_graph.nodes.get(uid)
         return None if node is None or node.is_imagetool else node.tool_script_inputs
 
+    def replay_seed(self, uid: str) -> xr.DataArray | None:
+        return self.manager._node_for_target(uid).replay_source_data
+
     def initial_data(self, uid: str, role: ScriptInputDataRole) -> xr.DataArray:
         return self.manager._node_for_target(uid).data_for_role(role)
 
@@ -1111,17 +1109,24 @@ class _ManagedOperations(QtCore.QObject):
         spec: ToolProvenanceSpec,
         entries: tuple[CodeTrustEntry, ...],
         skip: Callable[[ScriptInput], bool],
+        *,
+        window: bool = False,
     ) -> tuple[CodeTrustEntry, ...]:
         from erlab.interactive.imagetool.manager._workspace._trust import (
             _revision_location,
             locate_replay_code_entries,
+            provenance_location,
         )
 
+        if window and owner not in self.manager._tool_graph.nodes:
+            raise CancelledError
         return locate_replay_code_entries(
             self.revisions,
             spec,
             entries,
-            location_prefix=_revision_location(owner),
+            location_prefix=provenance_location(self.manager, owner)
+            if window
+            else _revision_location(owner),
             skip_producer=skip,
         )
 

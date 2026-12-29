@@ -881,13 +881,15 @@ class _WorkspaceController:
         if reference.get("kind") != "manager_node":
             return True
         node_uid = typing.cast("str", reference.get("node_uid"))
-        node = self._manager._tool_graph.nodes[node_uid]
+        graph = self._manager._operations.graph
         data_role = typing.cast(
             "typing.Literal['source', 'displayed']",
             reference.get("data_role", "displayed"),
         )
         try:
-            resolved = node.data_for_role(data_role)
+            from erlab._provenance import Follow
+
+            resolved = graph.accepted_data(Follow(node_uid, data_role))
             tool = owner_node.tool_window
             if tool is None:
                 return False
@@ -921,10 +923,8 @@ class _WorkspaceController:
                     if authorization is None:
                         return False
             if source_spec is not None:
-                resolved = source_spec.apply(
-                    resolved,
-                    authorization=authorization,
-                    routine_source=self._manager._extensions.execution.routine_source,
+                resolved = graph.apply_selection(
+                    source_spec, resolved, authorization=authorization
                 )
         except Exception:
             return False

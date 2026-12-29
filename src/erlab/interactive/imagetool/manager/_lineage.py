@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import functools
 import json
 import logging
 import pathlib
@@ -16,13 +15,7 @@ import erlab
 import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import Follow
-from erlab._provenance._execution import (
-    ReplayResult,
-    file_load_source_status,
-    reader_resolver,
-    recorded_input,
-    replay_program,
-)
+from erlab._provenance._execution import file_load_source_status
 from erlab._provenance._model import (
     ScriptInput,
     ScriptInputDataRole,
@@ -31,13 +24,10 @@ from erlab._provenance._model import (
     rebase_script_inputs_node_uids,
 )
 from erlab._provenance._revisions import _remap_provenance_revision_ids
-from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive import _persistence_constants
-from erlab.interactive._code_trust import execution_capability_allows
 from erlab.interactive.imagetool.manager._widgets import (
     _DEPENDENCY_STATUS_LABELS,
     _DEPENDENCY_STATUS_TOOLTIPS,
-    _TrustedProvenanceReplayCancelled,
 )
 from erlab.interactive.imagetool.manager._wrapper import (
     _ImageToolWrapper,
@@ -49,9 +39,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
-    from erlab._provenance._checkpoint import FileReads
     from erlab._provenance._document import GraphDocument
-    from erlab._provenance._execution import ExecutionAuthorizer
     from erlab._provenance._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
@@ -64,71 +52,6 @@ class _LineageController:
         self._manager = manager
         self._remove_confirmation_dialog: QtWidgets.QMessageBox | None = None
         self._remove_confirmation_finished_callback: Callable[[int], None] | None = None
-
-    def _authorize_provenance_execution(
-        self,
-        entries: tuple[typing.Any, ...],
-        *,
-        reason: str,
-        raise_on_block: bool = True,
-    ) -> object | None:
-        capability = (
-            self._manager._workspace_controller.issue_code_execution_capability(
-                entries,
-                focus_on_block=True,
-                allow_partial=True,
-            )
-        )
-        if capability is not None:
-            return capability
-        logger.info("Blocked untrusted recorded Python code needed to %s", reason)
-        if raise_on_block:
-            raise _TrustedProvenanceReplayCancelled
-        return None
-
-    def _provenance_execution_authorizer(
-        self,
-        *,
-        reason: str,
-        raise_on_block: bool = True,
-    ):
-        return functools.partial(
-            self._authorize_provenance_execution,
-            reason=reason,
-            raise_on_block=raise_on_block,
-        )
-
-    def _apply_provenance(
-        self,
-        spec: ToolProvenanceSpec,
-        data: xr.DataArray,
-        *,
-        reason: str,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        """Apply structured provenance under the workspace trust decision."""
-        entries = functools.partial(
-            provenance_code_trust_entries,
-            spec,
-            location_prefix="workspace/provenance",
-        )
-        capability = authorization
-        if capability is None:
-            capability = (
-                self._manager._workspace_controller.issue_code_execution_capability(
-                    entries,
-                    focus_on_block=True,
-                    allow_partial=True,
-                )
-            )
-        if capability is None:
-            logger.info("Blocked untrusted recorded Python code needed to %s", reason)
-            raise _TrustedProvenanceReplayCancelled
-        return spec.apply(
-            data,
-            routine_source=self._manager._extensions.execution.routine_source,
-            authorization=capability,
-        )
 
     def dependency_status_label_for_uid(self, uid: str) -> str | None:
         status = self._manager.dependency_status_for_uid(uid)
@@ -293,22 +216,6 @@ class _LineageController:
             detached=node.uid == detached_input_uid,
         )
 
-    def _resolve_recorded_script_input(
-        self, script_input: ScriptInput
-    ) -> tuple[xr.DataArray, ScriptInput] | None:
-        resolved = recorded_input(self._manager._provenance_revisions, script_input)
-        if resolved is None:
-            return None
-        data = resolved.data
-        if (
-            resolved.data_role == "raw"
-            and (source := script_input.parsed_source_spec()) is not None
-        ):
-            data = self._apply_provenance(
-                source, data, reason="resolve this recorded input"
-            )
-        return data, script_input
-
     def _has_recorded_script_input(self, script_input: ScriptInput) -> bool:
         return self._manager._provenance_revisions.has_input_value(script_input)
 
@@ -324,65 +231,6 @@ class _LineageController:
             target_node_uid=target_node_uid,
             mode="recorded" if prefer_recorded_revisions else "replay",
         ).unavailable_reason
-
-    def _rebuild_script_provenance(
-        self,
-        spec: ToolProvenanceSpec,
-        *,
-        target_node_uid: str | None = None,
-        authorization: object | None = None,
-        authorize: ExecutionAuthorizer | None = None,
-        prefer_recorded_revisions: bool = False,
-        files: FileReads | None = None,
-    ) -> ReplayResult:
-        resolve_live = reader_resolver(
-            self._manager._provenance_revisions,
-            target_node_uid=target_node_uid,
-            prefer_recorded_revisions=prefer_recorded_revisions,
-        )
-
-        def authorize_program(entries):
-            if authorization is None:
-                located_entries = entries
-                if target_node_uid is not None:
-                    from erlab.interactive.imagetool.manager._workspace._trust import (
-                        locate_replay_code_entries,
-                        provenance_location,
-                    )
-
-                    if target_node_uid not in self._manager._tool_graph.nodes:
-                        raise _TrustedProvenanceReplayCancelled
-                    location = provenance_location(self._manager, target_node_uid)
-
-                    located_entries = locate_replay_code_entries(
-                        self._manager._provenance_revisions,
-                        spec,
-                        entries,
-                        location_prefix=location,
-                        skip_producer=lambda item: resolve_live(item) is not None,
-                    )
-                capability = (
-                    self._authorize_provenance_execution(
-                        located_entries, reason="reload this result"
-                    )
-                    if authorize is None
-                    else authorize(located_entries)
-                )
-                if not execution_capability_allows(capability, entries):
-                    raise _TrustedProvenanceReplayCancelled
-                return capability
-            return authorization
-
-        return replay_program(
-            spec,
-            self._manager._provenance_revisions,
-            resolve_live,
-            uid=target_node_uid,
-            routine_source=self._manager._extensions.execution.routine_source,
-            loader=self._manager._extensions.replay_loader,
-            authorize=authorize_program,
-            files=files,
-        )
 
     def _provenance_source_uids(self, nodes: Iterable[_ManagedWindowNode]) -> set[str]:
         """Find source windows, including closed windows in a recorded input."""

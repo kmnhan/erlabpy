@@ -1,10 +1,10 @@
-import contextlib
 import dataclasses
 import pathlib
 import types
 import typing
 import warnings
 from collections.abc import Sequence
+from concurrent.futures import CancelledError
 
 import numpy as np
 import pytest
@@ -15,8 +15,8 @@ import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._dialogs as manager_dialogs
 import erlab.interactive.imagetool.manager._extensions._dialogs as extension_dialogs
-import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
+from erlab._provenance import ProvenanceGraph
 from erlab._provenance._files import (
     _deserialize_loader_kwargs,
     _load_provenance_from_file_details,
@@ -67,15 +67,7 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
 )
 from erlab._provenance._revisions import _ProvenanceRevisionStore
-from erlab._provenance._trust import provenance_code_trust_entries
-from erlab.interactive._code_trust import (
-    issue_complete_execution_capability,
-    new_document_trust,
-)
 from erlab.interactive.imagetool.dialogs import SelectionDialog
-from erlab.interactive.imagetool.manager._provenance_edit import (
-    _controller as provenance_edit_controller,
-)
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _editors as provenance_editors,
 )
@@ -1481,18 +1473,6 @@ def test_manager_provenance_dialog_class_lookup_skips_base_restore_hooks() -> No
     del _NoRestoreTransformDialog, _NoRestoreFilterDialog
 
 
-def _trust_required_script_spec() -> ToolProvenanceSpec:
-    return script(
-        ScriptCodeOperation(
-            label="User code",
-            code="import os\nderived = data_0 + int(os.path.exists(os.devnull))",
-        ),
-        start_label="Run user code",
-        active_name="derived",
-        script_inputs=(ScriptInput(name="data_0", label="Input"),),
-    )
-
-
 def test_manager_selection_provenance_edit_restores_from_high_dimensional_source(
     qtbot: typing.Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -1506,41 +1486,8 @@ def test_manager_selection_provenance_edit_restores_from_high_dimensional_source
     node.replay_source_data = parent_data
     node.has_replay_source = True
 
-    manager = QtWidgets.QWidget()
-    qtbot.addWidget(manager)
-    manager._metadata_node_uid = "node"
-    manager._tool_graph = types.SimpleNamespace(nodes={"node": node})
-    manager._selected_imagetool_targets = lambda: ()
-    manager._node_for_target = lambda target: manager._tool_graph.nodes[target]
-    node.image_source = lambda: pytest.fail("parent data should be detached")
-    manager._extensions = types.SimpleNamespace(
-        replay_loader=lambda *_args, **_kwargs: pytest.fail(
-            "built-in provenance must not use extension loader execution"
-        ),
-        execution=types.SimpleNamespace(
-            routine_source=lambda *_args, **_kwargs: pytest.fail(
-                "built-in provenance must not use extension execution"
-            ),
-            capture_replay_sources=lambda: contextlib.nullcontext(
-                types.SimpleNamespace(
-                    require_current_for_publication=lambda: None,
-                    publish=lambda: None,
-                )
-            ),
-        ),
-    )
-    manager._lineage_controller = types.SimpleNamespace(
-        _script_input_unavailable_reason=lambda *_args, **_kwargs: None,
-        _rebuild_script_provenance=lambda *_args, **_kwargs: pytest.fail(
-            "selection edit should not rebuild script provenance"
-        ),
-        _authorize_provenance_execution=lambda *_args, **_kwargs: None,
-        _apply_provenance=lambda provenance, data, **_kwargs: provenance.apply(data),
-    )
-    manager._update_info = lambda **_kwargs: None
-    controller = provenance_edit_controller._ProvenanceEditController(
-        typing.cast("typing.Any", manager)
-    )
+    controller = _fake_edit_controller(node)
+    manager = controller._manager
 
     monkeypatch.setattr(
         erlab.interactive.imagetool,
@@ -1628,145 +1575,47 @@ def test_manager_source_bound_derivation_rows_are_metadata_only(
         ]
 
 
-def test_manager_script_replay_uses_workspace_document_trust() -> None:
-    trust_checks: list[typing.Any] = []
-    capability = object()
-    workspace_controller = types.SimpleNamespace(
-        issue_code_execution_capability=lambda entries, **_kwargs: (
-            trust_checks.append(entries) or capability
-        ),
-    )
-    manager = types.SimpleNamespace(_workspace_controller=workspace_controller)
-    controller = manager_lineage._LineageController(typing.cast("typing.Any", manager))
-    entries = (object(),)
-
-    assert (
-        controller._authorize_provenance_execution(entries, reason="reload")
-        is capability
-    )
-    assert len(trust_checks) == 1
-    assert trust_checks[0] is entries
-
-
-def test_manager_script_replay_stops_when_workspace_code_is_untrusted() -> None:
-    manager = types.SimpleNamespace(
-        _workspace_controller=types.SimpleNamespace(
-            issue_code_execution_capability=lambda _entries, **_kwargs: None,
-        )
-    )
-    controller = manager_lineage._LineageController(typing.cast("typing.Any", manager))
-    entries = (object(),)
-
-    with pytest.raises(manager_widgets._TrustedProvenanceReplayCancelled):
-        controller._authorize_provenance_execution(entries, reason="reload this result")
-    assert (
-        controller._authorize_provenance_execution(
-            entries,
-            reason="reload this result",
-            raise_on_block=False,
-        )
-        is None
+def test_program_execution_requires_approval_for_the_exact_code(
+    manager_context, monkeypatch
+):
+    from erlab.extensions import _routine
+    from tests.interactive.imagetool.manager.provenance._common import (
+        _authorize_execution,
     )
 
+    with manager_context() as manager:
+        graph = manager._operations.graph
+        raw = xr.DataArray([1.0, 2.0], dims="x")
+        key = manager._provenance_revisions.add(raw)
 
-def test_manager_provenance_authorization_forwards_exact_entries() -> None:
-    trust_checks: list[typing.Any] = []
-    trust_options: list[dict[str, typing.Any]] = []
-    capability = object()
-
-    def issue_code_execution_capability(entries, **kwargs) -> object:
-        trust_checks.append(entries)
-        trust_options.append(kwargs)
-        return capability
-
-    manager = types.SimpleNamespace(
-        _workspace_controller=types.SimpleNamespace(
-            issue_code_execution_capability=issue_code_execution_capability,
-        )
-    )
-    controller = manager_lineage._LineageController(typing.cast("typing.Any", manager))
-    entries = (object(),)
-
-    assert (
-        controller._authorize_provenance_execution(
-            entries,
-            reason="reload this result",
-        )
-        is capability
-    )
-    assert len(trust_checks) == 1
-    assert trust_checks[0] is entries
-    assert trust_options == [{"focus_on_block": True, "allow_partial": True}]
-
-
-def test_manager_trust_required_script_can_reload_and_rebuilds_trusted(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-) -> None:
-    original_spec = _trust_required_script_spec()
-    source_path = tmp_path / "source.h5"
-    source_path.touch()
-    spec = original_spec.model_copy(
-        update={
-            "script_inputs": (
-                original_spec.script_inputs[0].model_copy(
-                    update={
-                        "provenance_spec": _manager_replay_file_spec(
-                            source_path
-                        ).model_dump(mode="json")
-                    }
+        def request(value):
+            return script(
+                ScriptCodeOperation(label="Offset", code=f"result = scan + {value}"),
+                start_label="Use scan",
+                active_name="result",
+                script_inputs=(
+                    ScriptInput(name="scan", revision_id=key, follow_source=False),
                 ),
             )
-        }
-    )
-    ensured: list[str] = []
-    trusted_flags: list[bool] = []
-    manager = types.SimpleNamespace(
-        _extensions=types.SimpleNamespace(
-            unavailable_reason_for_node=lambda _uid: None,
-            capability_status=lambda *_args, **_kwargs: None,
-            replay_loader=lambda *_args, **_kwargs: pytest.fail(
-                "built-in provenance must not use extension loader execution"
-            ),
-            execution=types.SimpleNamespace(
-                routine_source=lambda *_args, **_kwargs: pytest.fail(
-                    "built-in provenance must not use extension execution"
-                )
-            ),
-        ),
-        _tool_graph=types.SimpleNamespace(nodes={}),
-    )
-    manager._provenance_revisions = _ProvenanceRevisionStore()
-    controller = manager_lineage._LineageController(typing.cast("typing.Any", manager))
-    entries = provenance_code_trust_entries(spec, location_prefix="runtime")
-    assert entries
-    _trust, capability = issue_complete_execution_capability(
-        new_document_trust(), entries
-    )
-    assert capability is not None
-    controller._authorize_provenance_execution = (  # type: ignore[method-assign]
-        lambda _entries, *, reason, **_kwargs: ensured.append(reason) or capability
-    )
-    from erlab._provenance import _execution
 
-    def rebuild_script_provenance(
-        spec_arg: ToolProvenanceSpec,
-        **kwargs: typing.Any,
-    ) -> tuple[xr.DataArray, ToolProvenanceSpec]:
-        trusted_flags.append(kwargs["authorize"](entries) is capability)
-        return xr.DataArray([2.0], dims=("x",)), spec_arg
+        approvals = []
 
-    monkeypatch.setattr(
-        _execution,
-        "rebuild_script_provenance",
-        rebuild_script_provenance,
-    )
+        def approve(entries, **kwargs):
+            if not approvals:
+                approvals.append(_authorize_execution(entries))
+            return approvals[0]
 
-    result = controller._rebuild_script_provenance(spec)
-
-    assert ensured == ["reload this result"]
-    assert trusted_flags == [True]
-    xr.testing.assert_identical(result.data, xr.DataArray([2.0], dims=("x",)))
+        monkeypatch.setattr(
+            manager._workspace_controller, "issue_code_execution_capability", approve
+        )
+        xr.testing.assert_identical(graph.replay_program(request(1)).data, raw + 1)
+        monkeypatch.setattr(
+            _routine,
+            "run_stored_python",
+            lambda *_args, **_kwargs: pytest.fail("Ran different code"),
+        )
+        with pytest.raises(CancelledError):
+            graph.replay_program(request(2))
 
 
 def test_manager_provenance_edit_file_load_helper_edges(
@@ -1949,7 +1798,7 @@ def test_manager_edit_script_code_trust_cancel_does_not_show_error(
     assert failures == []
 
 
-def _staged_replay_controller():
+def _staged_replay_graph(authorize=lambda _entries: None):
     store = _ProvenanceRevisionStore()
     raw_revision = store.add(
         xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
@@ -1968,25 +1817,15 @@ def _staged_replay_controller():
         active_name="result",
         script_inputs=(ScriptInput(name="data", provenance_spec=inner),),
     )
-    manager = types.SimpleNamespace(
-        _provenance_revisions=store,
-        _tool_graph=types.SimpleNamespace(nodes={}),
-        _extensions=types.SimpleNamespace(
-            execution=types.SimpleNamespace(routine_source=None), replay_loader=None
-        ),
-        _workspace_controller=types.SimpleNamespace(
-            issue_code_execution_capability=lambda *_args, **_kwargs: None
-        ),
-    )
-    return manager_lineage._LineageController(manager), store, spec
+    return ProvenanceGraph(checkpoints=store, authorize=authorize), store, spec
 
 
 def test_rebuild_discarded_captures_on_authorization_cancel() -> None:
-    controller, store, spec = _staged_replay_controller()
+    graph, store, spec = _staged_replay_graph()
     initial = store.revision_ids
     for _ in range(3):
-        with pytest.raises(manager_widgets._TrustedProvenanceReplayCancelled):
-            controller._rebuild_script_provenance(spec)
+        with pytest.raises(CancelledError):
+            graph.replay_program(spec)
         assert store.revision_ids == initial
 
 
@@ -1995,10 +1834,7 @@ def test_rebuild_discarded_captures_on_execution_failure() -> None:
         _authorize_execution,
     )
 
-    controller, store, spec = _staged_replay_controller()
-    controller._authorize_provenance_execution = lambda entries, **_kwargs: (
-        _authorize_execution(entries)
-    )
+    graph, store, spec = _staged_replay_graph(_authorize_execution)
     spec = spec.model_copy(
         update={
             "steps": (
@@ -2015,7 +1851,7 @@ def test_rebuild_discarded_captures_on_execution_failure() -> None:
     initial = store.revision_ids
     for _ in range(3):
         with pytest.raises(ValueError, match="missing"):
-            controller._rebuild_script_provenance(spec)
+            graph.replay_program(spec)
         assert store.revision_ids == initial
 
 
@@ -2026,10 +1862,7 @@ def test_rebuild_denoise_from_split_checkpoint(monkeypatch):
         _authorize_execution,
     )
 
-    controller, store, _ = _staged_replay_controller()
-    controller._authorize_provenance_execution = lambda entries, **_: (
-        _authorize_execution(entries)
-    )
+    graph, store, _ = _staged_replay_graph(_authorize_execution)
     data = xr.DataArray(
         np.arange(120.0).reshape(5, 3, 8),
         coords={"alpha": np.arange(5), "hv": [20, 25, 30], "eV": np.arange(8)},
@@ -2050,9 +1883,7 @@ def test_rebuild_denoise_from_split_checkpoint(monkeypatch):
     monkeypatch.setattr(_denoise, "_load_session", lambda *a, **kw: (None, None))
     monkeypatch.setattr(_denoise, "_predict", lambda session, image, *a, **kw: image)
 
-    result = controller._rebuild_script_provenance(
-        spec, prefer_recorded_revisions=True
-    ).data
+    result = graph.replay_program(spec, prefer_recorded_revisions=True).data
     code = spec.display_code(input_store=store)
     assert code
     copied = _exec_generated_code(code, {"scan": saved})["derived"]
@@ -2075,12 +1906,9 @@ def test_rebuild_captures_commit_only_when_result_is_adopted() -> None:
         _authorize_execution,
     )
 
-    controller, store, spec = _staged_replay_controller()
-    controller._authorize_provenance_execution = lambda entries, **_kwargs: (
-        _authorize_execution(entries)
-    )
+    graph, store, spec = _staged_replay_graph(_authorize_execution)
     initial = store.revision_ids
-    result = controller._rebuild_script_provenance(spec)
+    result = graph.replay_program(spec)
     assert store.revision_ids == initial
     assert result.revisions is not None
     captured = result.provenance_spec.script_inputs[0].revision_id

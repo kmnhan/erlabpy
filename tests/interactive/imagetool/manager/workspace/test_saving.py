@@ -34,6 +34,7 @@ from erlab._provenance._model import (
     FileDataSelection,
     ReplayStep,
     ScriptInput,
+    ToolProvenanceSpec,
     full_data,
     parse_tool_provenance_spec,
     script,
@@ -786,7 +787,7 @@ def test_manager_workspace_restores_revision_history_without_recipe_execution(
         def _forbid_replay(*args, **kwargs):
             raise AssertionError("workspace load executed provenance")
 
-        monkeypatch.setattr(manager, "_apply_provenance", _forbid_replay)
+        monkeypatch.setattr(ToolProvenanceSpec, "apply", _forbid_replay)
         manager.remove_all_tools()
         assert not manager._provenance_revisions.revision_ids
         assert manager._workspace_controller.loading._load_workspace_file(
@@ -1434,8 +1435,8 @@ def test_manager_reload_retains_exact_pinned_input_and_shares_current_checkpoint
             name = _persistence_constants.ITOOL_DATA_NAME
             assert checkpoint[name].id == payload[name].id
         monkeypatch.setattr(
-            manager,
-            "_apply_provenance",
+            ToolProvenanceSpec,
+            "apply",
             lambda *_args, **_kwargs: pytest.fail("Restoring inputs executed a recipe"),
         )
         assert manager._workspace_controller.loading._load_workspace_file(
@@ -1447,9 +1448,7 @@ def test_manager_reload_retains_exact_pinned_input_and_shares_current_checkpoint
             registry.resolve_data(revisions[-1]).compute(), expected + 30
         )
         assert all(not registry.has_data(i) for i in revisions[:-1])
-        resolved, _ = manager._lineage_controller._resolve_recorded_script_input(
-            pinned_input
-        )
+        resolved = manager._operations.graph.resolve_recorded_input(pinned_input)
         xr.testing.assert_identical(resolved.compute(), expected)
 
 
@@ -1568,7 +1567,7 @@ def test_manager_workspace_normalizes_legacy_seed_on_load_and_save(
         def _forbid_replay(*args, **kwargs):
             raise AssertionError("migration executed a recipe")
 
-        monkeypatch.setattr(manager, "_apply_provenance", _forbid_replay)
+        monkeypatch.setattr(ToolProvenanceSpec, "apply", _forbid_replay)
         assert manager._workspace_controller.loading._load_workspace_file(
             source_path,
             replace=not imported,

@@ -2626,8 +2626,8 @@ def test_manager_provenance_script_file_revert_reports_missing_source(
         _RecordingMessageDialog,
     )
     monkeypatch.setattr(
-        controller._manager._lineage_controller,
-        "_rebuild_script_provenance",
+        controller._manager._operations.graph,
+        "replay_program",
         raise_missing_rebuild,
     )
     monkeypatch.setattr(
@@ -3412,21 +3412,21 @@ def test_manager_provenance_file_replay_validation_prechecks_missing_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
-    controller = _fake_edit_controller(_fake_edit_node(full_data()))
+    node = _fake_edit_node(full_data())
+    controller = _fake_edit_controller(node)
     spec = _manager_provenance_file_spec(tmp_path / "missing.h5")
 
     monkeypatch.setattr(
-        provenance_edit_controller,
-        "replay_file_provenance",
+        "erlab._provenance._execution.replay_file_provenance",
         lambda _spec, **_kwargs: pytest.fail(
             "missing files should fail before loader replay"
         ),
     )
 
     with pytest.raises(FileNotFoundError, match="no longer accessible"):
-        controller._replay_file_candidate(spec)
+        controller._replay_candidate_result(node, "display", spec)
     with pytest.raises(provenance_edit_files._MissingProvenanceSourceFileError) as exc:
-        controller._replay_file_candidate(spec)
+        controller._replay_candidate_result(node, "display", spec)
     assert exc.value.source_path == tmp_path / "missing.h5"
 
 
@@ -3436,7 +3436,8 @@ def test_manager_provenance_file_replay_validation_captures_loader_warnings(
 ) -> None:
     file_path = tmp_path / "scan.h5"
     file_path.touch()
-    controller = _fake_edit_controller(_fake_edit_node(full_data()))
+    node = _fake_edit_node(full_data())
+    controller = _fake_edit_controller(node)
     spec = _manager_provenance_file_spec(file_path)
 
     def _warn_then_fail(
@@ -3456,15 +3457,14 @@ def test_manager_provenance_file_replay_validation_captures_loader_warnings(
         raise RuntimeError("real replay failure")
 
     monkeypatch.setattr(
-        provenance_edit_controller,
-        "replay_file_provenance",
+        "erlab._provenance._execution.replay_file_provenance",
         _warn_then_fail,
     )
 
     with warnings.catch_warnings(record=True) as escaped_warnings:
         warnings.simplefilter("always")
         with pytest.raises(RuntimeError, match="real replay failure") as exc_info:
-            controller._replay_file_candidate(spec)
+            controller._replay_candidate_result(node, "display", spec)
 
     assert not escaped_warnings
     notes = "\n".join(getattr(exc_info.value, "__notes__", ()))

@@ -1503,12 +1503,6 @@ def test_admission_checks_actual_selection(
             assert tool.script_inputs == (item,)
             return
 
-        def reject_manager_selection(*args, **kwargs):
-            pytest.fail("The Manager tried to apply a native input selection")
-
-        monkeypatch.setattr(
-            manager._lineage_controller, "_apply_provenance", reject_manager_selection
-        )
         # Figure registration cannot bypass the scan and selection checks.
         with pytest.raises(ValueError, match="figure"):
             manager.add_figuretool(tool, show=False)
@@ -2413,6 +2407,16 @@ def _renamed_child(manager, parent):
     )
 
 
+def _replace_scan(graph, uid, data):
+    from erlab._provenance._graph import CapturedCheckpoint
+
+    graph.replace_frames(
+        [CapturedCheckpoint(uid, "replacement", data)],
+        mode="independent",
+        on_commit=lambda: None,
+    )
+
+
 def _native_copy(graph, **options):
     from erlab._provenance import ProvenanceGraph
     from erlab._provenance._document import GraphDocument
@@ -2735,9 +2739,7 @@ def test_sparse_refit_preserves_gaps_ranges_and_constraints(
             tool._launch_output_imagetool(output_id=key)
         )
         graph = _native_copy(manager._operations.graph)
-        graph.adopt_checkpoint(
-            manager._node_for_target(source).uid, "changed", 2 * scan
-        )
+        _replace_scan(graph, manager._node_for_target(source).uid, 2 * scan)
         assert graph.refresh(view) is not None
         np.testing.assert_allclose(
             graph.data(graph.current_revision(view)), [2.0, np.nan, 1.5], rtol=1e-5
@@ -6170,7 +6172,7 @@ def test_fit_sequence_seeds_come_from_the_scan(
 
         check(1.0, deserialize_dataset(graph.tool_report(uid)[FIT_ROWS].values))
         other = _native_copy(graph)
-        other.adopt_checkpoint(source, "twice", 2 * scan)
+        _replace_scan(other, source, 2 * scan)
         other.refresh(uid)
         check(2.0, deserialize_dataset(other.tool_report(uid)[FIT_ROWS].values))
 

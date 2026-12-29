@@ -7,6 +7,7 @@ import pathlib
 import typing
 from collections import Counter
 from collections.abc import Callable, Sequence
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 
 import numpy as np
@@ -127,6 +128,7 @@ class ReplayResources(typing.Protocol):
         group: _ReloadGroup | None = None,
         continuations: tuple[str, ...] = (),
     ) -> bool: ...
+    def replay_seed(self, uid: str) -> xr.DataArray | None: ...
     def initial_data(self, uid: str, role: ScriptInputDataRole) -> xr.DataArray: ...
     def reader_revision(self, uid: str, role: ScriptInputDataRole) -> str: ...
     def holds_checkpoint(self, uid: str, key: str) -> bool: ...
@@ -149,6 +151,8 @@ class ReplayResources(typing.Protocol):
         spec: ToolProvenanceSpec,
         entries: tuple[CodeTrustEntry, ...],
         skip: Callable[[ScriptInput], bool],
+        *,
+        window: bool = False,
     ) -> tuple[CodeTrustEntry, ...]: ...
 
 
@@ -1059,19 +1063,37 @@ def replay_program(
     *,
     uid: str | None,
     routine_source: RoutineSource | None,
-    loader: Callable[[FileLoadSource], typing.Any] | None,
+    host: ReplayResources | None,
+    owner: str | None = None,
     authorize: ExecutionAuthorizer,
     files: FileReads | None,
 ) -> ReplayResult:
     """Stage the calculation and the exact revisions it read together."""
+
+    def allow(entries: tuple[CodeTrustEntry, ...]) -> object | None:
+        location = owner if owner is not None else uid
+        if not entries or host is None or location is None:
+            return authorize(entries)
+        located = host.locate_program(
+            location,
+            spec,
+            entries,
+            lambda item: resolve(item) is not None,
+            window=owner is None,
+        )
+        capability = authorize(located)
+        if not execution_capability_allows(capability, entries):
+            raise CancelledError("The calculation requires approval")
+        return capability
+
     revisions = store.stage()
     data, rebuilt_spec = rebuild_script_provenance(
         spec,
         input_store=store,
         live_input_resolver=resolve,
         routine_source=routine_source,
-        extension_loader_executor=loader,
-        authorize=authorize,
+        extension_loader_executor=None if host is None else host.replay_loader,
+        authorize=allow,
         files=files,
         _capture_input_revision=functools.partial(
             store.capture_rebuilt_input,

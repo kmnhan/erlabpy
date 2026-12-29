@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import functools
 import pathlib
 import traceback
 import typing
 import warnings
+from concurrent.futures import CancelledError
 
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
@@ -19,14 +19,7 @@ import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, HistoryChange
 from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._document import SelectedSteps
-from erlab._provenance._execution import (
-    ReplayResult,
-    file_load_source_status,
-    reader_resolver,
-    replay_file_provenance,
-    replay_script_provenance,
-    script_provenance_replayable,
-)
+from erlab._provenance._execution import ReplayResult, file_load_source_status
 from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import CapturedCheckpoint, DisplayFilter
 from erlab._provenance._model import (
@@ -62,8 +55,6 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     SortByOperation,
 )
-from erlab._provenance._records import script_input_declarations
-from erlab._provenance._replay import ResolvedReplayInput
 from erlab._provenance._revisions import _same_bound_provenance
 from erlab._provenance._trust import (
     provenance_code_trust_entries,
@@ -450,13 +441,10 @@ class _ProvenanceEditController:
                 uid = operations.open_recorded(key)
                 self._manager.reveal_nodes((uid,))
                 return
-            resolved = self._manager._lineage_controller._resolve_recorded_script_input(
-                item
-            )
-            if resolved is None:
+            data = operations.graph.resolve_recorded_input(item)
+            if data is None:
                 self._show_unavailable("This input has no saved data.")
                 return
-            data, _input = resolved
             tool = erlab.interactive.itool(data, manager=False, execute=False)
             if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
                 return
@@ -466,7 +454,7 @@ class _ProvenanceEditController:
                 show=True,
                 activate=True,
             )
-        except _TrustedProvenanceReplayCancelled:
+        except (CancelledError, _TrustedProvenanceReplayCancelled):
             return
         except Exception as exc:
             self._show_failed(
@@ -520,12 +508,10 @@ class _ProvenanceEditController:
             ]
         ] = []
         seen: set[tuple[str, typing.Literal["source", "displayed"]]] = set()
-        inputs = script_input_declarations(
-            spec.replay_inputs,
-            resolved_input=self._manager._lineage_controller._has_recorded_script_input,
-            input_provenance_resolver=self._manager._provenance_revisions.input_producer,
+        inputs = self._manager._operations.graph.program_inputs(
+            spec.replay_inputs, recorded=True
         )
-        for ref in self._manager._operations.graph.resolve_inputs(inputs):
+        for ref in inputs:
             key = (ref.source.entry_id, ref.source.role)
             if key in seen:
                 continue
@@ -620,34 +606,9 @@ class _ProvenanceEditController:
         node: _ImageToolWrapper | _ManagedWindowNode,
         spec: ToolProvenanceSpec,
     ) -> str | None:
-        external_input_names = set(script_replay_source_input_names(spec))
-        if external_input_names and not node.has_replay_source:
-            return "The original replay source is no longer available."
-
-        def resolve_recorded(script_input: ScriptInput) -> ResolvedReplayInput | None:
-            if (
-                script_input.revision_id is not None
-                and self._manager._provenance_revisions.can_resolve(
-                    script_input.revision_id
-                )
-            ):
-                return ResolvedReplayInput(
-                    typing.cast("xr.DataArray", None), script_input
-                )
-            return None
-
-        if not script_provenance_replayable(
-            spec,
-            external_input_names=external_input_names or None,
-            allow_code=True,
-            live_input_resolver=resolve_recorded,
-        ):
-            return "This provenance contains recorded code that cannot be replayed."
-        return self._manager._operations.graph.plan_inputs(
-            spec.replay_inputs,
-            target_node_uid=node.uid,
-            mode="recorded",
-        ).unavailable_reason
+        return self._manager._operations.graph.program_problem(
+            node.uid, spec, has_seed=node.has_replay_source
+        )
 
     def can_reorder_steps(self) -> tuple[bool, str]:
         node = self._metadata_node()
@@ -1922,7 +1883,6 @@ class _ProvenanceEditController:
                         node=candidate.node,
                         scope=candidate.scope,
                         resolve_inputs=True,
-                        prefer_recorded_revisions=True,
                     ),
                     (),
                 )
@@ -2064,7 +2024,6 @@ class _ProvenanceEditController:
                     node=candidate.node,
                     scope=candidate.scope,
                     resolve_inputs=True,
-                    prefer_recorded_revisions=True,
                 )
                 current = (
                     candidate.node.displayed_source_spec
@@ -3039,8 +2998,7 @@ class _ProvenanceEditController:
                     recorded_data = graph.data(dict(applied.inputs)["target"])
                 else:
                     bound_input = typing.cast("ScriptInput", current_input)
-                    lineage = self._manager._lineage_controller
-                    recorded_data = lineage._rebuild_script_provenance(
+                    recorded_data = graph.replay_program(
                         script(
                             start_label="Use recorded interpolation target",
                             active_name=bound_input.name,
@@ -3761,7 +3719,6 @@ class _ProvenanceEditController:
             node=node,
             scope=scope,
             resolve_inputs=True,
-            prefer_recorded_revisions=True,
         )
         if not entries:
             return (), ()
@@ -3821,37 +3778,21 @@ class _ProvenanceEditController:
         node: _ImageToolWrapper | _ManagedWindowNode,
         scope: typing.Literal["display", "source"],
         resolve_inputs: bool = False,
-        prefer_recorded_revisions: bool = False,
     ) -> tuple[typing.Any, ...]:
         from erlab.interactive.imagetool.manager._workspace._trust import (
             node_location,
             provenance_location,
         )
 
-        return provenance_code_trust_entries(
+        return self._manager._operations.graph.program_code(
             spec,
-            location_prefix=(
+            location=(
                 f"{node_location(node.uid)}/source/provenance"
                 if scope == "source"
                 else provenance_location(self._manager, node.uid)
             ),
-            live_input_resolver=(
-                reader_resolver(
-                    self._manager._provenance_revisions,
-                    target_node_uid=node.uid,
-                    prefer_recorded_revisions=prefer_recorded_revisions,
-                )
-                if resolve_inputs
-                else None
-            ),
+            target=node.uid if resolve_inputs else None,
         )
-
-    @staticmethod
-    def _capability_authorizer(authorization: object | None):
-        def authorize(_entries: tuple[typing.Any, ...]) -> object | None:
-            return authorization
-
-        return authorize
 
     def _validated_edit(
         self,
@@ -4051,94 +3992,19 @@ class _ProvenanceEditController:
         authorization: object | None = None,
         files: FileReads | None = None,
     ) -> ReplayResult:
-        if spec.kind == "file":
-            return ReplayResult(self._replay_file_candidate(spec, files=files), spec)
-        if spec.is_live_source:
-            selection = None
-            if scope == "source":
-                graph = self._manager._operations.graph
-                source = graph.image_input(node.uid)
-                if source is None:
-                    raise ValueError("The selection has no parent input.")
-                binding = graph.selection_input(source).with_selection(spec)
-                parent_data = graph.accepted_data(source)
-                selection = (binding, parent_data)
-            else:
-                parent_data = node.resolved_replay_source_data()
-            if parent_data is None:
-                raise RuntimeError("Live provenance needs a parent source to replay")
-            return ReplayResult(
-                self._manager._lineage_controller._apply_provenance(
-                    spec,
-                    parent_data,
-                    reason="apply this provenance order",
-                    authorization=authorization,
-                ),
-                spec,
-                selection=selection,
-            )
-        if spec.kind == "script":
-            external_input_names = script_replay_source_input_names(spec)
-            if external_input_names:
-                source_data = node.resolved_replay_source_data()
-                if source_data is None:
-                    raise RuntimeError("Script provenance needs its replay source")
-                replay_inputs = dict.fromkeys(external_input_names, source_data)
-                return ReplayResult(
-                    replay_script_provenance(
-                        spec,
-                        replay_inputs,
-                        files=files,
-                        routine_source=(
-                            self._manager._extensions.execution.routine_source
-                        ),
-                        extension_loader_executor=(
-                            self._manager._extensions.replay_loader
-                        ),
-                        authorize=(
-                            functools.partial(
-                                self._manager._lineage_controller._authorize_provenance_execution,
-                                reason="apply this provenance order",
-                            )
-                            if authorization is None
-                            else self._capability_authorizer(authorization)
-                        ),
-                    ),
-                    spec,
-                )
-            return self._manager._lineage_controller._rebuild_script_provenance(
-                spec,
-                target_node_uid=node.uid,
-                authorization=authorization,
-                prefer_recorded_revisions=True,
-                files=files,
-            )
-        raise RuntimeError("Unsupported provenance kind")
-
-    def _replay_file_candidate(
-        self,
-        spec: ToolProvenanceSpec,
-        *,
-        files: FileReads | None = None,
-    ) -> xr.DataArray:
         load_source = spec.file_load_source
-        if load_source is not None:
+        if spec.kind == "file" and load_source is not None:
             source_path = pathlib.Path(load_source.path)
             if not source_path.exists():
                 raise _MissingProvenanceSourceFileError(source_path)
         with warnings.catch_warnings(record=True) as replay_warnings:
             warnings.simplefilter("always")
             try:
-                return replay_file_provenance(
-                    spec,
-                    files=files,
-                    routine_source=(self._manager._extensions.execution.routine_source),
-                    extension_loader_executor=(self._manager._extensions.replay_loader),
-                    authorize=functools.partial(
-                        self._manager._lineage_controller._authorize_provenance_execution,
-                        reason="reload this file provenance",
-                    ),
+                return self._manager._operations.graph.replay_edit(
+                    node.uid, scope, spec, authorization=authorization, files=files
                 )
+            except CancelledError as exc:
+                raise _TrustedProvenanceReplayCancelled from exc
             except Exception as exc:
                 if warning_details := _replay_warning_details(replay_warnings):
                     exc.add_note(

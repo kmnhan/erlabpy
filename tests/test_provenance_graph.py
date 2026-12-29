@@ -50,6 +50,14 @@ class Add:
         return data + inputs["other"]
 
 
+def _replace_source(graph, uid, key, data):
+    from erlab._provenance._graph import CapturedCheckpoint
+
+    graph.replace_frames(
+        [CapturedCheckpoint(uid, key, data)], mode="independent", on_commit=lambda: None
+    )
+
+
 @pytest.fixture
 def graph() -> ProvenanceGraph:
     return ProvenanceGraph()
@@ -320,7 +328,7 @@ def test_published_replacement_owns_earlier_display_and_keeps_live_inputs(graph)
     assert graph.data(graph.refresh("result")).item() == 67
 
     past = CapturedCalculation(Scale(2), (graph.capture("result"),))
-    graph.adopt_checkpoint("result", "later", xr.DataArray(99))
+    _replace_source(graph, "result", "later", xr.DataArray(99))
     graph.publish_calculation("result", past, replace_existing=True)
     assert not graph.followed_entries("result")
     assert graph.data(graph.refresh("result")).item() == 134
@@ -2143,7 +2151,7 @@ def test_reload_distinguishes_closed_and_owned_copies_of_one_step(file_graph, so
         replacement.to_netcdf(other_path, engine="h5netcdf")
         graph.replace("scan", FileLoad(graph.file_source(str(other_path)), load.call))
     else:
-        graph.adopt_checkpoint("scan", "changed", replacement)
+        _replace_source(graph, "scan", "changed", replacement)
     graph.remove_entry("doubled")
     if source != "live":
         graph.remove_entry("scan")
@@ -2545,7 +2553,7 @@ def test_window_edits_cannot_replace_a_tool_calculation(graph, change):
         else:
             graph.set_recipe("fit", recipe)
 
-    with pytest.raises(ValueError, match="tool"):
+    with pytest.raises(ValueError, match=r"calculation|tool"):
         apply_edit()
     assert graph.entry("fit") == original
     assert graph.current_revision("fit") == accepted
@@ -2919,7 +2927,7 @@ def test_restore_and_copy_keep_the_accepted_input_of_a_stale_tool(graph, copy_st
         graph, "tool", FillNaOperation(value=2), FillNaOperation(value=-2), "other"
     )
     graph.derive("view", Recipe.bind(RenameOperation(name="shown"), Follow("tool")))
-    graph.adopt_checkpoint("scan", "new", raw * 2)
+    _replace_source(graph, "scan", "new", raw * 2)
     # Only the tool still holds the selected array.
     assert not graph.revision(key).checkpointed
     arrays = {uid: graph.checkpoint_snapshot(uid) for uid in graph.checkpoint_ids}
@@ -4031,7 +4039,7 @@ def test_output_history_targets_only_the_original_links(graph):
         link, _change_conversion(_conversion(scan, 4.2, hv=62.0))
     )
     graph.remove_entry("closed")
-    graph.adopt_checkpoint("detached", "unrelated", scan)
+    _replace_source(graph, "detached", "unrelated", scan)
     graph.submit_tool_output("new", link, _conversion(scan, 4.2, hv=62.0))
     # Leave a separate, pending resolution edit on both remaining conversions.
     graph.update_tool_output(
@@ -7437,7 +7445,7 @@ def test_replacing_source_retains_the_recorded_input(graph):
     )
     with graph.retain(key):
         assert graph.revision(key).producer.inputs == (("data", source),)
-        graph.adopt_checkpoint("source", "later", data + 100)
+        _replace_source(graph, "source", "later", data + 100)
         assert graph.is_virtual(key)
         xr.testing.assert_identical(graph.data(key), data.rename("new"))
 

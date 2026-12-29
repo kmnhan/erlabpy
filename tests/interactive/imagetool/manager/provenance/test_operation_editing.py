@@ -3137,7 +3137,7 @@ def test_manager_interpolation_promotion_pins_detached_replay_source(
         )
         copied = _exec_generated_code(promoted.display_code(), {"data": data})
         xr.testing.assert_identical(copied[promoted.active_name], operation.apply(data))
-        rebuilt = manager._lineage_controller._rebuild_script_provenance(
+        rebuilt = manager._operations.graph.replay_program(
             promoted, target_node_uid=node.uid
         ).data
         xr.testing.assert_identical(rebuilt, operation.apply(data))
@@ -3285,7 +3285,7 @@ def test_manager_interpolation_promotion_keeps_parent_source_binding(
         xr.testing.assert_identical(
             copied[promoted.active_name], source_spec.apply(data)
         )
-        rebuilt = manager._lineage_controller._rebuild_script_provenance(
+        rebuilt = manager._operations.graph.replay_program(
             promoted, target_node_uid=child.uid
         ).data
         xr.testing.assert_identical(rebuilt, source_spec.apply(data))

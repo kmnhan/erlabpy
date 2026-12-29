@@ -1206,9 +1206,7 @@ def test_recorded_resolved_input_with_nan_parameters_applies_transform_once(
             resolved_revision_id=revision_id,
             source_spec=source_spec,
         )
-        recorded, _source = manager._lineage_controller._resolve_recorded_script_input(
-            source
-        )
+        recorded = manager._operations.graph.resolve_recorded_input(source)
         xr.testing.assert_identical(recorded, resolved)
 
 
@@ -1387,8 +1385,8 @@ def test_manager_repeated_shift_restores_primary_checkpoints_after_sources_close
         controller = manager._provenance_edit_controller
         monkeypatch.setattr(controller, "_confirm_revert", lambda: True)
         monkeypatch.setattr(
-            manager._lineage_controller,
-            "_authorize_provenance_execution",
+            manager._operations.graph,
+            "replay_edit",
             lambda *args, **kwargs: pytest.fail(
                 "Restoring a checkpoint ran provenance"
             ),

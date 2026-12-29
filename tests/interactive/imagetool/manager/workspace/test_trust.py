@@ -6,6 +6,7 @@ import json
 import sys
 import threading
 import typing
+from concurrent.futures import CancelledError
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -66,9 +67,6 @@ from erlab.interactive._figurecomposer._model._state import (
     FigureRecipeState,
 )
 from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool.manager._widgets import (
-    _TrustedProvenanceReplayCancelled,
-)
 from erlab.interactive.imagetool.manager._workspace._trust import (
     current_workspace_code_trust_manifest,
     workspace_code_trust_manifest,
@@ -307,7 +305,6 @@ def fitted_tool_input():
 def test_cancelled_workspace_review_keeps_displayed_result(
     manager_context, fitted_tool_input, tmp_path, monkeypatch, qtbot
 ):
-    from concurrent.futures import CancelledError
 
     from erlab.interactive.derivative import DerivativeTool
 
@@ -356,7 +353,6 @@ def test_cancelled_workspace_review_keeps_displayed_result(
 def test_paused_tool_cannot_run_its_selection_during_attachment(
     manager_context, qtbot, fitted_tool_input, monkeypatch
 ):
-    from concurrent.futures import CancelledError
 
     from erlab.interactive._dntool import DenoiseTool
 
@@ -412,7 +408,6 @@ def test_attaching_a_local_selection_keeps_imported_code_paused(
 def test_native_tool_selection_keeps_one_approval_when_hidden(
     manager_context, tmp_path, unsigned_console_workspace, fitted_tool_input, computed
 ):
-    from concurrent.futures import CancelledError
 
     from erlab.interactive._dntool import DenoiseTool
     from erlab.interactive.derivative import DerivativeTool
@@ -517,7 +512,6 @@ def test_native_recipe_restores_without_granting_fit_expression_approval():
 def test_signed_calculation_rejects_a_different_parameter_expression(
     manager_context, approved_elsewhere
 ):
-    from concurrent.futures import CancelledError
 
     from erlab._provenance import Follow, ProvenanceGraph, Recipe
     from erlab._provenance._document import GraphDocument
@@ -3764,16 +3758,12 @@ def test_manager_provenance_apply_authorizes_model_fit_expression_before_executi
         ) as dispatch,
     ):
         manager._workspace_state.code_trust = untrusted_document_trust()
-        with pytest.raises(_TrustedProvenanceReplayCancelled):
-            manager._apply_provenance(
-                provenance, data, reason="test provenance authorization"
-            )
+        with pytest.raises(CancelledError):
+            manager._operations.graph.apply_selection(provenance, data)
         dispatch.assert_not_called()
 
         manager._workspace_state.code_trust = new_document_trust()
-        result = manager._apply_provenance(
-            provenance, data, reason="test provenance authorization"
-        )
+        result = manager._operations.graph.apply_selection(provenance, data)
         dispatch.assert_called_once()
 
     assert result.item() == pytest.approx((basis @ x) / (basis @ basis))

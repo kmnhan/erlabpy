@@ -14,7 +14,7 @@ import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.utils
-from erlab._provenance._execution import InputPlan, ReplayResult
+from erlab._provenance._execution import InputPlan
 from erlab._provenance._files import _register_local_callable_loader
 from erlab._provenance._model import (
     FileLoadSource,
@@ -308,17 +308,6 @@ def _fake_edit_controller(
         _has_recorded_script_input=lambda item: (
             item.revision_id is not None and revisions.has_data(item.revision_id)
         ),
-        _rebuild_script_provenance=lambda spec, **_kwargs: ReplayResult(
-            data=xr.DataArray([1.0], dims=("x",)),
-            provenance_spec=spec,
-        ),
-        _apply_provenance=lambda spec, data, **kwargs: spec.apply(
-            data,
-            authorization=kwargs.get("authorization"),
-        ),
-        _authorize_provenance_execution=(
-            lambda entries, **_kwargs: _authorize_execution(entries)
-        ),
     )
     manager = QtWidgets.QWidget()
     manager.__dict__.update(
@@ -347,6 +336,9 @@ def _fake_edit_controller(
         ),
         _workspace_controller=types.SimpleNamespace(
             local_code_edit=_authorize_local_edit,
+            issue_code_execution_capability=lambda entries, **_kw: _authorize_execution(
+                entries
+            ),
             local_provenance_change=contextlib.nullcontext,
             saving=types.SimpleNamespace(
                 _workspace_node_path_for_node=lambda current: f"nodes/{current.uid}"
@@ -393,6 +385,7 @@ def _fake_edit_node(
         revision_id_for_role=lambda _role, *, rollback=None: None,
         _suspend_snapshot_updates=contextlib.nullcontext,
         replay_source_data=None,
+        persistence_provenance_spec=spec,
         has_replay_source=False,
         source_spec=source_spec,
         displayed_provenance_spec=spec,
