@@ -1970,6 +1970,51 @@ def file_graph(tmp_path):
     return graph, path, load, reads
 
 
+def test_local_paste_uses_the_live_file_after_releasing_the_copied_result(file_graph):
+    import gc
+    from contextlib import ExitStack
+
+    from erlab._provenance import FileLoad
+    from erlab._provenance._document import RecordedHistory, SelectedSteps
+    from erlab._provenance._operations import ArithmeticOperation
+
+    graph, path, load, reads = file_graph
+    graph.add_source("scan", xr.DataArray([5.0, 6.0]))
+    original = graph.derive("reference", load)
+    result = graph.derive(
+        "result",
+        Recipe.bind(
+            ArithmeticOperation(symbol="-"), Follow("scan"), other=Follow("reference")
+        ),
+    )
+    selection = SelectedSteps.capture(
+        graph,
+        [(result, 0, ())],
+        output_name=lambda _: "difference",
+        input_names=lambda _: {},
+        portable=lambda roots: RecordedHistory.from_graph(graph, roots),
+    )
+    graph.remove_entry("result")
+    replacement = path.with_name("replacement.nc")
+    xr.DataArray([3, 4]).to_netcdf(replacement, engine="h5netcdf")
+    graph.replace("reference", FileLoad(graph.file_source(str(replacement)), load.call))
+    gc.collect()
+    assert not graph.has_revision(original)
+    reads.clear()
+
+    graph.add_source("target", xr.DataArray([30.0, 40.0]))
+    with ExitStack() as undo:
+        graph.paste(
+            "target", selection, local=True, undo=undo, bind_code=lambda *_: None
+        )
+        undo.pop_all()
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("target")), xr.DataArray([27.0, 36.0])
+    )
+    assert graph.followed_entries("target") == {"reference"}
+    assert not reads
+
+
 @pytest.mark.parametrize("command", ["refresh", "reload"])
 def test_stale_result_uses_the_inputs_shown_in_its_command_plan(file_graph, command):
     graph, path, load, reads = file_graph
