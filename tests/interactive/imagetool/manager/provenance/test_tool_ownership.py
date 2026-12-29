@@ -6251,7 +6251,11 @@ def test_update_uses_the_admitted_program_without_a_window_cache(
         tools[0].replace(scan + 10)
         assert manager._operations.update(node.uid)
         xr.testing.assert_identical(node.current_public_data(), scan + 9)
+        accepted = graph.initial_program(node.uid)
+        assert accepted is not None
         node._provenance_spec = None
+        assert manager._operations.history_spec(node) == accepted
+        assert node.persistence_provenance_spec == accepted
         tools[0].replace(scan + 20)
         graph.refresh(node.uid)
         xr.testing.assert_identical(node.current_public_data(), scan + 19)

@@ -801,6 +801,8 @@ def test_edited_selection_runs_its_filter_once(manager_context, monkeypatch):
         monkeypatch.setattr(NormalizeOperation, "apply", count)
         declare = Mock(wraps=graph.declare_inputs)
         monkeypatch.setattr(graph, "declare_inputs", declare)
+        # A stale window description cannot remove a filter from a selection.
+        monkeypatch.setattr(node.slicer_area, "_display_filter_steps", lambda: ())
         editor._apply_candidates((candidate,), where="Edit")
         # The view must not infer the input again from its tree position.
         declare.assert_not_called()
