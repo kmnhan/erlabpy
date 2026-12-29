@@ -4795,3 +4795,99 @@ def test_copy_steps_keeps_python_between_native_steps(
             "python",
             "arithmetic",
         ]
+
+
+@pytest.mark.parametrize("expression", ["a - b", "a * 2 - b", "a - b * 2"])
+def test_paste_arithmetic_on_filtered_result(
+    manager_context, monkeypatch, qtbot, tmp_path, expression
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    other = xr.ones_like(scan)
+
+    def calculate(a, b):
+        if expression == "a * 2 - b":
+            return a * 2 - b
+        if expression == "a - b * 2":
+            return a - b * 2
+        return a - b
+
+    with manager_context() as manager:
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **_: pytest.fail(str(exc)),
+        )
+        for data in (scan, other, scan + 20):
+            manager.add_imagetool(_history_window(data), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(calculate(tools[0], tools[1]), manager=True, execute=False)
+        tools.itool(tools[2] + 100, manager=True, execute=False)
+        target = manager._node_for_target(4)
+        target.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        select_tools(manager, [3])
+        manager._update_info()
+        rows = _application_rows(manager)
+        select_metadata_rows(manager, rows)
+        clipboard = QtWidgets.QApplication.clipboard()
+        clipboard.clear()
+        manager._copy_selected_derivation_code()
+        assert clipboard.mimeData().hasFormat(
+            manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+        )
+        manager.tree_view.clearSelection()
+        select_tools(manager, [4])
+        manager._update_info()
+        manager._paste_provenance_steps_from_clipboard()
+
+        def check(parent, second):
+            raw = parent + 100
+            expected = calculate(raw - raw.min("x"), second)
+            xr.testing.assert_identical(target.slicer_area.displayed_data, expected)
+            graph = manager._operations.graph
+            for query in (graph.recorded_inputs, graph.update_inputs):
+                assert [source.entry_id for _, source, *_ in query(target.uid)] == [
+                    manager._node_for_target(i).uid for i in (2, 1)
+                ]
+
+        check(scan + 20, other)
+        target = _reopen_history(manager, 4, tmp_path / "pasted.itws")
+        check(scan + 20, other)
+        graph = manager._operations.graph
+        manager._data_replace([scan * 3], [2])
+        assert graph.is_stale(target.uid)
+        assert manager._operations.update(target.uid)
+        check(scan * 3, other)
+        graph.set_auto(target.uid, enabled=True)
+        manager._data_replace([other * 4], [1])
+        qtbot.wait_until(lambda: not graph.is_stale(target.uid))
+        check(scan * 3, other * 4)
+
+
+def test_paste_with_watched_auxiliary(manager_context, monkeypatch):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **_: pytest.fail(str(exc)),
+        )
+        manager.add_imagetool(_history_window(scan), show=False)
+        manager._data_watched_update("background", "watch:background", scan * 2)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] - tools[1], manager=True, execute=False)
+        select_tools(manager, [2])
+        manager._update_info()
+        select_metadata_rows(manager, _application_rows(manager))
+        manager._copy_selected_derivation_code()
+        manager.add_imagetool(_history_window(scan + 5), show=False)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [3])
+        manager._update_info()
+        manager._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(tools[3].data, scan + 5 - scan * 2)
+        manager._data_watched_update("background", "watch:background", scan * 3)
+        assert manager._operations.graph.is_stale(tools[3].uid)
+        assert manager._operations.update(tools[3].uid)
+        xr.testing.assert_identical(tools[3].data, scan + 5 - scan * 3)

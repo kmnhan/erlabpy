@@ -2756,7 +2756,7 @@ def test_layout_before_reading_a_lazy_scan(manager_context, read_before_frame):
         manager.add_imagetool(tool, show=False)
         node = manager._node_for_target(0)
         blocks = []
-        with Callback(pretask=lambda key, *_: blocks.append(key)):
+        with Callback(pretask=lambda key, *_, blocks=blocks: blocks.append(key)):
             node.name = "cut"
             node.slicer_area.transpose_main_image()
         assert not any(isinstance(k, tuple) and k[1:] == (0, 0, 0) for k in blocks)
@@ -2767,3 +2767,110 @@ def test_layout_before_reading_a_lazy_scan(manager_context, read_before_frame):
         xr.testing.assert_identical(
             node.current_source_data(), incoming.transpose("y", "x", "z").rename("cut")
         )
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_figure_can_use_watched_input_after_calculation(manager_context, observed):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager._data_watched_update("scan", "watch:scan", scan)
+        if observed:
+            tools = ToolsNamespace(manager)
+            tools.itool(tools[0] * 2, manager=True, execute=False)
+        _, sources, data = manager._figure_workflows._figure_sources_from_targets([0])
+        (source,) = sources
+        xr.testing.assert_identical(data[source.name], scan)
+        assert source.node_uid == manager._node_for_target(0).uid
+
+
+def test_watched_writeback_revokes_the_original_variable(manager_context, monkeypatch):
+    import types
+
+    from erlab._provenance._operations import BoxcarFilterOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from erlab.interactive.imagetool.manager._watcher._core import _Watcher
+
+    scan = xr.DataArray(np.zeros((6, 4)), dims=("x", "y"), name="scan")
+    scan[2] = 9.0
+    expected = scan.copy()
+    expected[1:4] = 3.0
+    shell = types.SimpleNamespace(user_ns={"scan": scan})
+    watcher = _Watcher(shell)
+    watcher.watched_vars["scan"] = {"uid": "watch:scan"}
+    with manager_context() as manager:
+        manager._data_watched_update("scan", "watch:scan", scan)
+        monkeypatch.setattr(
+            erlab.interactive.imagetool.manager,
+            "fetch",
+            lambda uid, **_: manager._get_imagetool_data(uid),
+        )
+        root = manager._node_for_target(0)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+
+        # Exercise the receive side synchronously, without a network race.
+        def sync(name, uid, event):
+            if event == "updated":
+                watcher._apply_update_now(name, uid)
+
+        manager._sigWatchedDataEdited.connect(sync)
+        try:
+            root.slicer_area.apply_filter_operation(
+                BoxcarFilterOperation(size={"x": 3}), emit_edited=True
+            )
+        finally:
+            manager._sigWatchedDataEdited.disconnect(sync)
+        xr.testing.assert_identical(shell.user_ns["scan"], expected)
+        tools.itool(tools[0] * 3, manager=True, execute=False)
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel, "_checkpoint_name", lambda *_: "original"
+        )
+        monkeypatch.setattr(manager, "_prompt_replay_input_name", lambda *_: "original")
+        for index, result in enumerate((expected, scan * 2, expected * 3)):
+            node = manager._node_for_target(index)
+            manager._set_metadata_node(node)
+            manager._copy_full_derivation_code()
+            values = _exec_generated_code(
+                copied.pop(), {**shell.user_ns, "original": scan}
+            )
+            xr.testing.assert_identical(
+                values[manager._operations.output_name(node.uid)], result
+            )
+        assert root._watched_connected
+        manager._data_watched_update("scan", "watch:scan", scan * 4)
+        manager._set_metadata_node(root)
+        manager._copy_full_derivation_code()
+        values = _exec_generated_code(copied.pop(), {"scan": scan * 4})
+        xr.testing.assert_identical(
+            values[manager._operations.output_name(root.uid)], expected * 4
+        )
+
+
+def test_unread_watched_frames_stay_lazy(manager_context, monkeypatch):
+    import dask.array as da
+    from dask.callbacks import Callback
+
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    monkeypatch.setattr(erlab.interactive.options.model.io.dask, "compute_threshold", 0)
+    with manager_context() as manager:
+        for value in (1.0, 2.0):
+            array = da.full((16, 16, 16), value, chunks=(4, 4, 4))
+            scan = xr.DataArray(array, dims=("x", "y", "z"), name="scan")
+            blocks = []
+            with Callback(pretask=lambda key, *_, blocks=blocks: blocks.append(key)):
+                manager._data_watched_update("scan", "watch:scan", scan)
+                manager._flush_idle_work(force=True)
+            assert not blocks
+            assert manager.get_imagetool(0).slicer_area.data_chunked
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 3, manager=True, execute=False)
+        manager._data_watched_update("scan", "watch:scan", scan + 1)
+        assert tools[1].data.chunks == scan.chunks
+        xr.testing.assert_identical(tools[1].data, scan * 3)
+        assert manager._operations.update(tools[1].uid)
+        xr.testing.assert_identical(tools[1].data, (scan + 1) * 3)

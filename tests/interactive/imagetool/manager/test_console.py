@@ -6312,3 +6312,67 @@ def test_edit_saved_console_expression_before_denoising(
         xr.testing.assert_allclose(
             manager._node_for_target(2).current_public_data(), expected
         )
+
+
+@pytest.mark.parametrize("reload_child", [True, False])
+def test_reload_uses_the_new_scan_dtype(
+    qtbot, tmp_path, manager_context, monkeypatch, reload_child
+):
+    scan = xr.DataArray(
+        np.full((3, 4), 2001.0, dtype="float32"), dims=("x", "y"), name="scan"
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        tools = manager_console.ToolsNamespace(manager)
+        tools.itool(tools[0] * 100, manager=True, execute=False)
+        for dtype in ("int16", "float32"):
+            replacement = tmp_path / "next.h5"
+            scan.astype(dtype).to_netcdf(replacement, engine="h5netcdf")
+            replacement.replace(path)
+            if not reload_child:
+                assert manager._operations.update(tools[0].uid, reload=True)
+            assert manager._operations.update(tools[1].uid, reload=reload_child)
+            expected = scan.astype(float) if dtype == "int16" else scan
+            graph = manager._operations.graph
+            parent = graph.data(graph.source_revision(tools[0].uid))
+            assert parent.dtype == expected.dtype
+            xr.testing.assert_identical(tools[1].data, expected * 100)
+            copied = _replay_console_result(monkeypatch, manager, 1)
+            assert copied.dtype == expected.dtype
+            xr.testing.assert_identical(copied, expected * 100)
+
+
+def test_edit_to_mask_normalizes_only_the_published_image(
+    console_source, accept_dialog, monkeypatch, tmp_path
+):
+    manager, tools, scan = console_source
+    tools.itool(tools[0].clip(min=0), manager=True, execute=False)
+    node = manager._node_for_target(1)
+    manager._set_metadata_node(node)
+    graph = manager._operations.graph
+    row = next(
+        r
+        for r in node.derivation_display_rows
+        if r.application_id == graph.source_revision(node.uid)
+    )
+    editor = manager._provenance_edit_controller
+    accept_dialog(
+        lambda: editor.edit_row(row),
+        pre_call=lambda dialog: dialog.code_edit.setPlainText("result = data > 3"),
+    )
+    mask = (scan > 3).astype(float)
+    xr.testing.assert_identical(tools[1].data, mask)
+    tools.itool(tools[1] + tools[1], manager=True, execute=False)
+    xr.testing.assert_identical(tools[2].data, mask * 2)
+    path = tmp_path / "mask.itws"
+    manager._workspace_controller.saving._save_workspace_document(path)
+    assert manager._workspace_controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    assert manager._operations.update(manager._node_for_target(2).uid)
+    for index in (1, 2):
+        replayed = _replay_console_result(monkeypatch, manager, index)
+        assert replayed.dtype == np.float64
+        xr.testing.assert_identical(replayed, mask * index)

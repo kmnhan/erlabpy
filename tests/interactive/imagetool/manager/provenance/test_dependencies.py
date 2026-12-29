@@ -7546,33 +7546,34 @@ def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
     )
 
 
+# The 3.30 contributor guide passes the array to the launcher. This
+# extension supplies a Python expression and has no native calculation.
+class _CallbackOutputTool(_ManagedUnaryTool):
+    IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
+        "out": erlab.interactive.utils.ToolImageOutputDefinition(
+            data_method="_output",
+            provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
+                start_label="Start from parent",
+                label="Use output",
+                expression_method="_expression",
+                assign="result",
+            ),
+        )
+    }
+
+    def _expression(self, *, primary_input, data):
+        return f"{primary_input} + 10"
+
+    def _output(self):
+        return self.tool_data + 10.0
+
+    def open_output(self):
+        return self._launch_output_imagetool(self._output(), output_id="out")
+
+
 def test_manager_output_refresh_updates_stale_parent_source(
     qtbot, manager_context, monkeypatch
 ) -> None:
-    # The 3.30 contributor guide passes the array to the launcher. This
-    # extension supplies a Python expression and has no native calculation.
-    class _OutputTool(_ManagedUnaryTool):
-        IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
-            "out": erlab.interactive.utils.ToolImageOutputDefinition(
-                data_method="_output",
-                provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                    start_label="Start from parent",
-                    label="Use output",
-                    expression_method="_expression",
-                    assign="result",
-                ),
-            )
-        }
-
-        def _expression(self, *, primary_input, data):
-            return f"{primary_input} + 10"
-
-        def _output(self):
-            return self.tool_data + 10.0
-
-        def open_output(self):
-            return self._launch_output_imagetool(self._output(), output_id="out")
-
     data = xr.DataArray(
         np.arange(12, dtype=float).reshape((3, 4)),
         dims=["x", "y"],
@@ -7588,7 +7589,7 @@ def test_manager_output_refresh_updates_stale_parent_source(
         assert isinstance(root_tool, erlab.interactive.imagetool.ImageTool)
         manager.add_imagetool(root_tool, show=False)
 
-        child = _OutputTool(data)
+        child = _CallbackOutputTool(data)
         child_uid = manager.add_childtool(
             child,
             script_inputs={"data": 0},
@@ -12003,3 +12004,127 @@ def test_hidden_rename_skips_image_reads(manager_context, request):
         assert not tasks
         assert node.current_source_data().name == "cut"
         assert node.current_source_data().chunks == scan.chunks
+
+
+@pytest.mark.parametrize("origin", ["selection", "callback", "native"])
+def test_promote_then_close_parent_and_transfer(
+    manager_context, qtbot, tmp_path, origin
+):
+    scan = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5), dims=("x", "y", "z"), name="scan"
+    )
+    with manager_context() as manager:
+        manager.show()
+        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        if origin == "native":
+            parent.slicer_area.images[0].open_in_new_window()
+            qtbot.wait_until(lambda: bool(parent._childtool_indices))
+            (uid,) = parent._childtool_indices
+        elif origin == "selection":
+            spec = full_data(AssignAttrsOperation(attrs={"test": "value"}))
+            uid = manager.add_imagetool_child(
+                itool(spec.apply(scan), manager=False, execute=False),
+                0,
+                show=False,
+                source_spec=spec,
+            )
+        else:
+            tool = _CallbackOutputTool(scan)
+            manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+            uid = manager._node_uid_from_window(tool.open_output())
+        graph = manager._operations.graph
+        before = manager._node_for_target(uid).current_source_data()
+        graph.set_auto(uid, enabled=True)
+        manager.promote_child_imagetool(uid)
+        sources = graph.live_sources(uid)
+        auto = graph.auto_enabled(uid)
+        manager.remove_imagetool(0)
+        path = tmp_path / "promoted.itws"
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(path)
+        for replace in (True, False):
+            assert workspace.loading._load_workspace_file(
+                path, replace=replace, associate=replace, mark_dirty=False, select=False
+            )
+            assert manager.ntools == (1 if replace else 2)
+            for index in manager._tool_graph.displayed_indices:
+                restored = manager._node_for_target(index)
+                xr.testing.assert_identical(restored.current_source_data(), before)
+                if origin != "native":
+                    assert manager._operations.graph.live_sources(restored.uid) == ()
+                else:
+                    assert manager._operations.graph.has_recipe(restored.uid)
+        assert auto == (origin == "native")
+        assert sources == ((parent.uid,) if origin == "native" else ())
+
+
+@pytest.mark.parametrize("mode", ["update", "auto", "reload", "watch"])
+@pytest.mark.parametrize("extra_axis", [False, True])
+def test_new_axes_reset_gui_order_and_keep_filter(
+    qtbot, manager_context, tmp_path, monkeypatch, mode, extra_axis
+):
+    from erlab._provenance._operations import NormalizeOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "eV"), name="scan")
+    incoming = (
+        scan.expand_dims(angle=[1, 2], axis=-1) if extra_axis else scan.rename(eV="ky")
+    )
+    path = tmp_path / "axes.h5"
+    with manager_context() as manager:
+        monkeypatch.setattr(
+            erlab.interactive.utils.MessageDialog,
+            "critical",
+            lambda *args: pytest.fail(str(args[1:])),
+        )
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_choose_reload_commit",
+            lambda updates: "replace",
+        )
+        tools = ToolsNamespace(manager)
+        if mode == "reload":
+            scan.to_netcdf(path, engine="h5netcdf")
+            open_netcdf_scans(qtbot, manager, [path])
+        elif mode == "watch":
+            manager._data_watched_update("scan", "kernel", scan)
+        else:
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        if mode in ("update", "auto"):
+            tools.itool(tools[0] * 2, manager=True, execute=False)
+        node = manager._node_for_target(manager.ntools - 1)
+        area = node.slicer_area
+        area.transpose_main_image()
+        area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+        graph = manager._operations.graph
+        if mode == "watch":
+            manager._data_watched_update("scan", "kernel", incoming)
+            assert node._watched_connected
+        elif mode == "reload":
+            new = tmp_path / "new.h5"
+            incoming.to_netcdf(new, engine="h5netcdf")
+            new.replace(path)
+            assert manager._operations.update(node.uid, reload=True)
+        else:
+            graph.set_auto(node.uid, enabled=mode == "auto")
+            manager._data_replace([incoming], [0])
+            if mode == "auto":
+                qtbot.wait_until(
+                    lambda: (
+                        not graph.is_stale(node.uid)
+                        or graph.auto_error(node.uid) is not None
+                    )
+                )
+                assert graph.auto_error(node.uid) is None
+            else:
+                assert manager._operations.update(node.uid)
+            incoming = incoming * 2
+        expected = incoming - incoming.min("x")
+        xr.testing.assert_identical(area.displayed_data, expected)
+        area.transpose_main_image()
+        dims = expected.dims
+        xr.testing.assert_identical(
+            area.displayed_data, expected.transpose(dims[1], dims[0], *dims[2:])
+        )
