@@ -1772,6 +1772,7 @@ def test_unwatch_keeps_the_child_bound_to_the_same_imagetool(
         assert tuple(manager._operations.graph.external_inputs(child_uid)) == bindings
         assert child.derivation_display_rows == child_rows
         assert page.sources.text() == source
+        assert manager.metadata_derivation_list.topLevelItemCount() == 0
 
 
 def test_derivation_display_rows_track_materialized_imagetool_state(

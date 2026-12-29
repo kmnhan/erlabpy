@@ -5609,6 +5609,71 @@ def test_console_records_scalar_missing_values(console_source, monkeypatch):
     )
 
 
+def test_many_console_inputs_leave_the_calculation_visible(
+    console_source, qtbot, monkeypatch
+):
+    from tests.interactive.imagetool.manager.helpers import legacy_script_provenance
+
+    manager, tools, scan = console_source
+    for i in range(1, 6):
+        manager.add_imagetool(itool(scan + i, manager=False, execute=False), show=False)
+    names = tuple(f"scan_{i}" for i in range(6))
+    spec = legacy_script_provenance(
+        manager,
+        tuple(range(6)),
+        operation_label="Average scans",
+        operation_code=f"derived = ({' + '.join(names)}) / 6",
+        input_names=names,
+    )
+    manager.add_imagetool(
+        itool(scan + 2.5, manager=False, execute=False),
+        show=False,
+        provenance_spec=spec,
+    )
+    result = manager._node_for_target(6)
+    manager._set_metadata_node(result)
+    page = manager.metadata_provenance_page
+    assert page.steps.topLevelItemCount() == 1
+    assert page.steps.topLevelItem(0).data(1, QtCore.Qt.ItemDataRole.AccessibleTextRole)
+    tools[5].replace(scan + 10)
+    manager._flush_idle_work(force=True)
+    manager._set_metadata_node(result)
+    assert page.sources.text().count("<br>") <= 1
+    assert names[-1] in page.sources.text()
+    assert not page.update_button.isHidden()
+    assert page.steps.topLevelItemCount() == 2
+    previous = page.steps.topLevelItem(0)
+    assert previous.childIndicatorPolicy() != (
+        QtWidgets.QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator
+    )
+    assert previous.data(1, QtCore.Qt.ItemDataRole.AccessibleTextRole) == "Open copy"
+
+    def choose_source(accept):
+        menu = QtWidgets.QApplication.activePopupWidget()
+        assert isinstance(menu, QtWidgets.QMenu)
+        try:
+            actions = menu.actions()
+            assert len(actions) == len(names)
+            assert names[-1] in actions[-1].text()
+            if accept:
+                qtbot.mouseClick(
+                    menu,
+                    QtCore.Qt.MouseButton.LeftButton,
+                    pos=menu.actionGeometry(actions[-1]).center(),
+                )
+        finally:
+            menu.close()
+
+    revealed = []
+    monkeypatch.setattr(manager, "reveal_nodes", revealed.append)
+    QtCore.QTimer.singleShot(0, lambda: choose_source(False))
+    page.sources.linkActivated.emit("inputs:recorded")
+    assert not revealed
+    QtCore.QTimer.singleShot(0, lambda: choose_source(True))
+    page.sources.linkActivated.emit("inputs:recorded")
+    assert revealed == [(manager._node_for_target(5).uid,)]
+
+
 def test_console_inspector_local_steps_and_recorded_source(
     console_source, qtbot, accept_dialog
 ):
@@ -5932,8 +5997,9 @@ def test_recorded_steps_open_the_exact_input(console_source, owner, qtbot, tmp_p
         assert tree.topLevelItem(0).data(1, action) == "Open copy"
     item = tree.topLevelItem(0)
     item.setExpanded(True)
-    inherited = item.child(0)
-    assert inherited is not None
+    # After a change the recorded raw input also has its own Open copy action.
+    inherited = item.child(item.childCount() - 1)
+    assert inherited.text(0) == "Negate"
     tree.setCurrentItem(inherited)
     before = set(manager._tool_graph.nodes)
     tree.itemActivated.emit(inherited, 0)
@@ -5971,7 +6037,12 @@ def test_edit_saved_console_expression_before_denoising(
     manager_context, accept_dialog, tmp_path, monkeypatch
 ):
     from erlab._provenance import Follow
-    from erlab._provenance._operations import DenoiseOperation, ImageDerivativeOperation
+    from erlab._provenance._operations import (
+        ChunkOperation,
+        ComputeOperation,
+        DenoiseOperation,
+        ImageDerivativeOperation,
+    )
     from erlab.analysis.image.ml import _denoise
     from tests.interactive.imagetool.manager.helpers import legacy_script_provenance
 
@@ -6001,7 +6072,9 @@ def test_edit_saved_console_expression_before_denoising(
             operation_label="Evaluate console expression",
             operation_code="derived = data_0.fillna(0)",
             input_names=("data_0",),
-        ).append_operations(denoise)
+        ).append_operations(
+            denoise, ChunkOperation(chunks={"eV": 4}), ComputeOperation()
+        )
         data = denoise.apply(scan.fillna(0))
         manager.add_imagetool(
             itool(data, manager=False, execute=False),
@@ -6056,7 +6129,12 @@ def test_edit_saved_console_expression_before_denoising(
         assert editor.can_edit_row(fill)[0]
         recorded = editor._display_spec_for_row(node, fill)
         assert recorded.primary_input == "data_0"
-        assert recorded.operations[0].op == "fillna"
+        assert [op.op for op in recorded.operations] == [
+            "fillna",
+            "denoise",
+            "chunk",
+            "compute",
+        ]
         child = manager._node_for_target(2)
         assert manager._operations.graph.is_stale(child.uid)
         assert manager._operations.update(child.uid)

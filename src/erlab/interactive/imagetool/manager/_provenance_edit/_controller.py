@@ -434,12 +434,9 @@ class _ProvenanceEditController:
         )
 
     def _row_input(self, row: _ProvenanceDisplayRow | None) -> ScriptInput | None:
-        if row is None or (node := self._metadata_node()) is None:
+        if row is None or self._metadata_node() is None:
             return None
-        if row.recorded_input is not None:
-            return row.recorded_input
-        spec = self._root_display_spec_for_row(node, row, passive=True)
-        return self._manager._details_panel._script_input_for_row(spec, row)
+        return row.recorded_input
 
     def can_open_input_row(self, row: _ProvenanceDisplayRow | None) -> tuple[bool, str]:
         if (item := self._row_input(row)) is None:
@@ -1000,7 +997,7 @@ class _ProvenanceEditController:
             )
             if source is None or not source.is_imagetool:
                 raise ValueError(
-                    "Open and refresh the other ImageTool, then copy the step again."
+                    "Open and update the other ImageTool, then copy the step again."
                 )
             if self._manager._operations.graph.depends_on(source.uid, node.uid):
                 raise ValueError(

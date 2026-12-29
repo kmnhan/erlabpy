@@ -89,6 +89,7 @@ from erlab.interactive.imagetool.manager._revision_history import (
     _InputLabels,
 )
 from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+from erlab.interactive.imagetool.manager._source_labels import window_source_label
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )
@@ -2241,7 +2242,7 @@ class _ManagedOperations(QtCore.QObject):
                         )
                     if node.source_state != "fresh":
                         raise ValueError(
-                            "Refresh this ImageTool before replacing its data."
+                            "Update this ImageTool before replacing its data."
                         )
                     sources.add(selection[0])
                     selections[destination] = selection
@@ -2947,12 +2948,7 @@ class _ManagedOperations(QtCore.QObject):
             if path := next(paths, None):
                 return f"{pathlib.Path(path).name} · closed"
             return "Closed window · saved input"
-        if source.is_imagetool and (
-            indices := self.manager._tool_graph.node_path(source)
-        ):
-            label = "ImageTool " + ".".join(map(str, indices))
-        else:
-            label = source.type_badge_text or source.name or "Tool"
+        label = window_source_label(self.manager, source)
         if binding.selector != "displayed":
             label += f" ({binding.selector})"
         return label

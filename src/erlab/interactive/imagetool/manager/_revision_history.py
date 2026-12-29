@@ -15,12 +15,7 @@ from erlab._provenance._model import (
     _ProvenanceStepRef,
     recipe,
 )
-from erlab._provenance._operations import (
-    ChunkOperation,
-    ComputeOperation,
-    RenameOperation,
-    TransposeOperation,
-)
+from erlab._provenance._operations import RenameOperation, TransposeOperation
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -162,10 +157,6 @@ def history_rows(
                 )
             group = []
             for index, operation in visible:
-                layout = isinstance(operation, ComputeOperation | ChunkOperation) or (
-                    isinstance(operation, TransposeOperation | RenameOperation)
-                    and operands[0].data_role == "source"
-                )
                 ref = _ProvenanceStepRef("operation", operation_index=index)
                 revision = ids[index]
                 editable = owner is None and owned.get(revision) == "operation"
@@ -179,7 +170,8 @@ def history_rows(
                         block_revision=current,
                         edit_owner_uid=owner,
                         is_display_filter=filtered,
-                        is_layout=layout,
+                        is_view_change=operands[0].data_role == "source"
+                        and isinstance(operation, TransposeOperation | RenameOperation),
                         script_input_path=path,
                         on_primary_chain=primary,
                         children=tuple(

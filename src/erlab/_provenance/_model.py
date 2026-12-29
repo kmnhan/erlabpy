@@ -182,7 +182,7 @@ class _ProvenanceDisplayRow:
     block_revision: str | None = None
     edit_owner_uid: str | None = None
     is_display_filter: bool = False
-    is_layout: bool = False
+    is_view_change: bool = False
     operation: ToolProvenanceOperation | None = field(
         default=None, compare=False, repr=False
     )
@@ -196,6 +196,13 @@ class _ProvenanceDisplayRow:
         compare=False,
         repr=False,
     )
+
+    @property
+    def is_layout(self) -> bool:
+        return self.is_view_change or (
+            self.operation is not None
+            and _operation_is(self.operation, "chunk", "compute")
+        )
 
     @property
     def has_children(self) -> bool:

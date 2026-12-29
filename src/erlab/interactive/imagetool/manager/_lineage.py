@@ -1805,7 +1805,7 @@ class _LineageController:
                 if resolved is None and has_file_load_source(producer):
                     raise ValueError(
                         f"No saved scan for {item.name!r}. "
-                        "Use Reload Data to read the file."
+                        "Choose Reload from disk to read the file."
                     )
                 return resolved
             if binding in inputs:
@@ -2097,7 +2097,7 @@ class _LineageController:
     ) -> str:
         msg_box = QtWidgets.QMessageBox(self._manager)
         msg_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
-        msg_box.setWindowTitle("Reload Data")
+        msg_box.setWindowTitle("Reload from disk")
         msg_box.setText("The reloaded data has different coordinates.")
         views = "\n".join(label for label, _ in resets)
         msg_box.setInformativeText(

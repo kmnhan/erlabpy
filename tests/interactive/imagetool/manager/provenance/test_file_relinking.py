@@ -1150,23 +1150,6 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
     )
     assert controller.can_edit_row(active_row) == (True, "")
 
-    source_row = _ProvenanceDisplayRow(
-        DerivationEntry("source", None),
-        edit_ref=edit_ref,
-        replay_ref=replay_ref,
-        scope="source",
-    )
-
-    unsupported_spec = full_data(RenameOperation(name="renamed"))
-    controller = _fake_edit_controller(
-        _fake_edit_node(
-            full_data(),
-            source_display_spec=unsupported_spec,
-            image_source_uid="parent",
-        )
-    )
-    assert not controller.can_edit_row(source_row)[0]
-
     live_row = _ProvenanceDisplayRow(
         DerivationEntry("live", None),
         edit_ref=edit_ref,

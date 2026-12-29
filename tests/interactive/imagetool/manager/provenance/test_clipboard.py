@@ -775,7 +775,6 @@ def test_manager_metadata_derivation_refresh_uses_stable_cache_key(
     controller._set_metadata_node(node)
 
     assert derivation_list.topLevelItem(0) is original_item
-    assert controller._metadata_derivation_spec is equivalent_spec
 
     node.derivation_display_rows_cache_key = ("next-snapshot", None, None)
     controller._set_metadata_node(node)

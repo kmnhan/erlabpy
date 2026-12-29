@@ -13,7 +13,6 @@ from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
-import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.imagetool.manager._dialogs as manager_dialogs
 import erlab.interactive.imagetool.manager._extensions._dialogs as extension_dialogs
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
@@ -24,14 +23,12 @@ from erlab._provenance._files import (
     _serialize_loader_kwargs,
 )
 from erlab._provenance._model import (
-    DerivationEntry,
     FileDataSelection,
     FileLoadSource,
     FileReplayCall,
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
-    _ProvenanceDisplayRow,
     _ProvenanceStepRef,
     file_load,
     full_data,
@@ -1700,63 +1697,6 @@ def test_manager_provenance_authorization_forwards_exact_entries() -> None:
     assert len(trust_checks) == 1
     assert trust_checks[0] is entries
     assert trust_options == [{"focus_on_block": True, "allow_partial": True}]
-
-
-def test_manager_provenance_lightweight_helper_edges() -> None:
-    parent = types.SimpleNamespace(
-        uid="parent",
-        parent_uid=None,
-        _childtool_indices=(),
-        is_imagetool=True,
-        type_badge_text="",
-        name="",
-    )
-    child = types.SimpleNamespace(
-        uid="child",
-        parent_uid="parent",
-        is_imagetool=True,
-        type_badge_text="",
-        name="",
-    )
-    manager = types.SimpleNamespace(
-        _tool_graph=types.SimpleNamespace(
-            nodes={"parent": parent},
-            root_wrappers={},
-            node_path=lambda _node: None,
-        ),
-        _provenance_revisions=_ProvenanceRevisionStore(),
-    )
-    panel = manager_details_panel._DetailsPanelController(
-        typing.cast("typing.Any", manager)
-    )
-    assert panel._script_input_current_node_label(child) == "ImageTool child"
-
-    script_input_row = _ProvenanceDisplayRow(
-        DerivationEntry("Use data_0 from Input", None),
-        replay_ref=_ProvenanceStepRef(
-            "script_input",
-            script_input_index=0,
-        ),
-        script_input_path=(0,),
-    )
-    assert (
-        panel._script_input_for_row(
-            full_data(),
-            script_input_row,
-        )
-        is None
-    )
-    assert (
-        panel._script_input_for_row(
-            script(
-                start_label="Run script",
-                active_name="derived",
-                script_inputs=(ScriptInput(name="data_0", label="Input"),),
-            ),
-            script_input_row,
-        )
-        is None
-    )
 
 
 def test_manager_trust_required_script_can_reload_and_rebuilds_trusted(

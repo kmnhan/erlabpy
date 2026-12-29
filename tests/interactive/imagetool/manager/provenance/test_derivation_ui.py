@@ -3662,13 +3662,15 @@ def test_source_label_live_managed_tool() -> None:
         is_imagetool=False, type_badge_text="FitTool", name="fit"
     )
     manager = types.SimpleNamespace(
-        _tool_graph=types.SimpleNamespace(nodes={"live": node})
+        _tool_graph=types.SimpleNamespace(
+            nodes={"live": node}, node_path=lambda _node: (5, 1)
+        )
     )
     source = ScriptInput(name="data", label="Old FitTool title", node_uid="live")
     assert manager_source_labels.script_input_source_label(manager, source) == "FitTool"
     node.is_imagetool = True
     assert manager_source_labels.script_input_source_label(manager, source) == (
-        "ImageTool child"
+        "ImageTool 5.1"
     )
 
 
