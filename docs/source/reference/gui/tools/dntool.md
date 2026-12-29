@@ -30,8 +30,8 @@ retain the input coordinates. With Dask, each chunk must span the full
 energy axis and the selected angle axis.
 
 The output and copied code use the last completed run. After changing
-a setting, choose {guilabel}`Run denoise` again. In the Manager, refresh
-the output or enable {guilabel}`Auto`.
+a setting, choose {guilabel}`Run denoise` again. In the Manager, choose
+{guilabel}`Update` on the output or enable automatic updates.
 
 Saved tools include the last completed result, so reopening does not run the model
 again. To repeat the calculation or run the copied code with a custom model,

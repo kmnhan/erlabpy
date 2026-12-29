@@ -213,7 +213,7 @@ result available for Save until the update succeeds.
    {meth}`abort_source_refresh() <erlab.interactive.utils.ToolWindow.abort_source_refresh>`
    on failure or cancellation.
 
-Refresh, Auto and Reload can run a recorded calculation with the editor
+Updates and file reloads can run a recorded calculation with the editor
 closed. Put the numerical work in the operation or in
 `erlab._provenance._calculation`. In `_prepare_graph_view(calculation)`,
 prepare the display data and return a function that updates the widgets.
@@ -332,7 +332,7 @@ Connect a button or menu action to a method that calls
 calls the declared data method.
 
 An extension that supplies only a data callback can still call
-`_launch_output_imagetool(data, output_id=...)`. Refresh calls its
+`_launch_output_imagetool(data, output_id=...)`. An update calls its
 data method again. Once a tool supplies a native calculation, open
 the output by ID alone.
 
@@ -359,7 +359,7 @@ when its editor is closed.
 | Create an output | Record the operations and bind the inputs once. |
 | Edit a calculation setting | Change only that setting in each linked output's pending recipe. |
 | Accept a result | Record the arrays, inputs and settings of that run. Keep independent edits to the outputs. |
-| Refresh or Auto | Evaluate the pending recipe in the graph. |
+| Manual or automatic update | Evaluate the pending recipe in the graph. |
 | Edit a recorded step | Change the selected calculation through the graph. |
 | Undo or Redo | Restore the settings that changed in each affected output. Keep independent edits. |
 
@@ -492,7 +492,7 @@ Add only the tests that match the features that the tool implements:
 | Background work | Cover cancellation, stale results, failure, and close behavior. Test both Qt bindings for lifetime-sensitive code. |
 | Extra persisted values | Round-trip each persistence hook. |
 | Generated code | Execute the code in an explicit namespace and compare the result with the tool output. |
-| Graph calculations | Run Refresh in `test_tool_ownership.py` with Qt imports blocked. Check the result and report against an independent calculation. |
+| Graph calculations | Run an update in `test_tool_ownership.py` with Qt imports blocked. Check the result and report against an independent calculation. |
 | Declared ImageTool outputs | Check each output and its copied code after closing the editor. |
 | Dialogs | Cover accepted and cancelled paths. |
 

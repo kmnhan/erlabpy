@@ -60,7 +60,8 @@ window it submits the displayed input and the selected
 {ref}`result placement <imagetool-manager-result-placement>`. The Manager
 checks the batch, records the inputs and restores the calculation on reopen.
 Keep execution and Python generation in the operation. Overriding only
-`process_data()` would change the standalone path without changing Refresh.
+`process_data()` would change the standalone path without changing how
+the Manager updates the result.
 
 ## Recording the result
 
@@ -70,13 +71,13 @@ pieces of information that can differ after a source window changes.
 | Action | Input |
 | --- | --- |
 | {guilabel}`Copy Full Code` | The `Application` records the input revisions and operation arguments used to produce the displayed result. |
-| {guilabel}`Refresh` | Each input binding in the `Recipe` follows a window or selects a fixed revision. |
+| {guilabel}`Update` | Each input binding in the `Recipe` follows a window or selects a fixed revision. |
 
 The graph retains the arrays needed for recovery. Submit the operation
 even if it cannot generate Python. For example, an edge correction with
 a saved custom model can still refresh on a new angle grid.
 
-Built-in operations run in the current process. Refresh, replay and
+Built-in operations run in the current process. Updates, replay and
 copied Python use the active xarray settings. If a reduction must preserve
 attributes, for example, pass `keep_attrs=True` explicitly.
 
@@ -106,7 +107,7 @@ Use the cases in `tests/interactive/imagetool/` as examples.
   `manager/provenance/test_derivation_ui.py`. Exercise each supported placement
   with an accepted filter. Check that an incompatible target leaves the
   whole batch unchanged.
-- Save and reopen a stale result. Check the copied Python before Refresh and
+- Save and reopen a stale result. Check the copied Python before the update and
   the new values afterwards. For an edit followed by another step, see
   `test_reopened_replacement_edits_the_recorded_thin_input` in
   `manager/provenance/test_operation_editing.py`. It changes the factor

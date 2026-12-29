@@ -45,11 +45,11 @@ You can also right-click either plot to open its data in ImageTool.
 ## Comparing two derivative settings
 
 1. In a managed dtool, choose {guilabel}`Open in ImageTool`. Leave
-   {guilabel}`Auto` off for the result.
+   automatic updates off for the result.
 2. Change the derivative or smoothing settings.
 3. Choose {guilabel}`Open in ImageTool` again and select
    {guilabel}`Open New` to compare the two results.
 
-The first window keeps its data and copied code until you
-{guilabel}`Refresh` it. Changing the color limits leaves the calculation
+The first window keeps its data and copied code until you choose
+{guilabel}`Update`. Changing the color limits leaves the calculation
 unchanged.

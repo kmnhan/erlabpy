@@ -52,5 +52,5 @@ image, recheck the peak positions and mask widths.
 
 Both outputs and their copied code keep the last completed calculation
 until you select {guilabel}`Go!` again. In the Manager, use
-{guilabel}`Refresh` or enable {guilabel}`Auto` to update an open output.
+{guilabel}`Update` on an open output or enable automatic updates.
 A workspace or standalone tool file saves both results.

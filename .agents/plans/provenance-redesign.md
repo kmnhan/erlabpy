@@ -1,7 +1,7 @@
 # ImageTool provenance redesign
 
 A user with a stale result needs to know which inputs produced the data on
-screen, which inputs Refresh will use, and which windows an update may change.
+screen, which inputs Update will use, and which windows it may change.
 The Manager must show these answers even after a workspace is reopened. A
 contributor should be able to add an ordinary calculation without deciding
 those rules again.
@@ -7092,18 +7092,20 @@ of recorded history.
 
 ### A stale result
 
-Set A₀ = [10, 20], B₀ = [1, 2] and C₀ = 2 × B₀. Turn Auto off for C.
+Set A₀ = [10, 20], B₀ = [1, 2] and C₀ = 2 × B₀. Turn off automatic updates for C.
 
 | Action | B displays | C displays | Inputs used by C | Input for next update |
 | --- | --- | --- | --- | --- |
 | Create C | [1, 2] | [2, 4] | B₀ | B₀ |
 | Replace B with B + A | [11, 22] | [2, 4] | B₀ | B₁ |
-| Refresh C | [11, 22] | [22, 44] | B₁ | B₁ |
+| Update C | [11, 22] | [22, 44] | B₁ | B₁ |
 
 Save and reopen in the middle row. History, editing and executed **Copy Full
-Code** must still explain C₀ even if the caller overwrote B₀. **Inputs for next
-update** must identify B₁ and show Auto. Explain an unavailable input and how
-to restore or replace it. A failed update leaves C₀ available.
+Code** must still explain C₀ even if the caller overwrote B₀. The source
+link identifies B. The status reports that B changed. Expanding the input
+shows B₀. **Open copy** opens that recorded input if B has changed or closed.
+**Update** uses B₁. Name a different source under **On update** only when
+the binding changes. A failed update leaves C₀ available.
 [Graph examples](../../tests/test_provenance_graph.py) ·
 [Manager examples](../../tests/interactive/imagetool/manager/test_mainwindow.py)
 
@@ -7112,10 +7114,10 @@ to restore or replace it. A failed update leaves C₀ available.
 | Command | Input and publication rule |
 | --- | --- |
 | History, Copy Full Code and workspace reopen | Use recorded applications and settings. A settings-only edit keeps recorded operands. An explicit edit can rebind an input and rebuild later steps on the selected branch. |
-| Refresh | Resolve current bindings and stale prerequisites in dependency order. Use the loaded file versions. Respect pins and evaluate shared producers once per request. |
-| Auto | Schedule eligible Refresh commands. Wait at a stale prerequisite with Auto off. Resume when the blocker clears. |
-| Reload and Replace | Allow requested file origins to advance. Require new versioned reads of each path to agree. Stage all affected graph revisions and publish approved updates together. Use the same policy from the menu and dependency badge. |
-| Reload and Open as New | Keep the advanced inputs with the new calculation. Leave existing revisions and bindings intact. |
+| Update | Resolve current bindings and stale prerequisites in dependency order. Use the loaded file versions. Respect pins and evaluate shared producers once per request. |
+| Automatic updates | Schedule eligible updates. Wait at a stale prerequisite with automatic updates off. Resume when the blocker clears. |
+| Reload from disk | Show the files and affected results before a derived reload. Allow requested file origins to advance. Require new versioned reads of each path to agree. Stage all affected graph revisions and publish approved updates together. Use the same policy from the menu and dependency badge. |
+| Open as New | Keep the advanced inputs with the new calculation. Leave existing revisions and bindings intact. |
 | Cancel, failure or superseded work | Discard the staged changes. Preserve the last successful data, history and followers. |
 
 Editing a file load with unchanged settings keeps its revision. Changing loader

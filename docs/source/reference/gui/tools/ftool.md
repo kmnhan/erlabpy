@@ -165,10 +165,10 @@ standard error. If no valid points remain, `ftool` does not open.
 
 In ImageTool Manager, each parameter output keeps the parameter you selected
 when you opened it. Changing the plotted parameter leaves the open outputs
-unchanged. When you fit the curves again, use {guilabel}`Refresh` on an output
-to read the new values or standard errors. With {guilabel}`Auto` enabled, the
-output updates automatically. Both actions use the fit results already in
-`ftool`. A curve without a result has a missing value.
+unchanged. When you fit the curves again, use {guilabel}`Update` on an output
+to read the new values or standard errors. Manual and automatic updates
+use the fit results already in `ftool`. A curve without a result has a
+missing value.
 
 For a complete fit with a supported model and common settings,
 {guilabel}`Copy Full Code` on an output uses

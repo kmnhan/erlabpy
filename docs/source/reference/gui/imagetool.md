@@ -154,7 +154,9 @@ processing. {guilabel}`Auto Chunk` lets Dask choose the sizes. Its choice
 can change with the shape of the input. {guilabel}`Load Into Memory` reads
 the entire array. These actions apply to the source before the display
 filter. If the Manager cannot reconstruct the original input from a file,
-it may need to read it to keep a copy.
+it may need to read it to keep a copy. In the Manager, {guilabel}`Size`
+in {guilabel}`Details` shows the array size and whether the data are in
+memory or split into chunks.
 
 (imagetool-slicing)=
 
@@ -193,7 +195,7 @@ For a procedure that synchronizes slices and bins across windows, see
   - {guilabel}`New Window` opens the selection with its filters and color
     settings. In the Manager, the new window keeps the selection made
     when it opened. Moving the original cursor leaves that selection
-    in place. {guilabel}`Refresh` reapplies it to updated data.
+    in place. {guilabel}`Update` reapplies it to updated data.
   - {guilabel}`Save data as HDF5…` saves the slice or line profile at the
     active cursor. Use {ref}`File → Save As… <how-to-gui-export-data-from-imagetool>`
     for the full array.
@@ -260,7 +262,7 @@ top-level row, or replace the current row.
   Leave all matching coordinates checked to use {meth}`xarray.DataArray.interp_like`,
   or check only the coordinates to match with {meth}`xarray.DataArray.interp`.
   The list shows the input and target point counts and the target coordinate range.
-  A result in Manager keeps both input tools as dependencies. Refresh the result
+  A result in Manager keeps both input tools as dependencies. Update the result
   after an input changes. This mode is available for individual tools in Manager.
 - {menuselection}`Edit --> Interpolate Uniform Grid…` uses
   {func}`erlab.analysis.interpolate.interp_uniform` to space a fixed number of
@@ -307,7 +309,7 @@ top-level row, or replace the current row.
   all dimensions or {guilabel}`Extracted Mesh` to inspect the mesh pattern.
 - {menuselection}`Edit --> Correct With Edge…` applies a saved fit with
   {func}`erlab.analysis.gold.correct_with_edge`. For an ERLab polynomial
-  edge, the Manager records the coefficients. {guilabel}`Refresh` evaluates
+  edge, the Manager records the coefficients. {guilabel}`Update` evaluates
   the polynomial at the current angles. {guilabel}`Copy Full Code` includes
   the coefficients. A serialized model can require code approval.
 - {menuselection}`Edit --> Divide by Coordinate…` divides the intensity

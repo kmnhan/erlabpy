@@ -92,9 +92,9 @@ an ImageTool in the manager, the converted data opens as a child row under `ktoo
 outside the manager, it opens as a normal standalone ImageTool window.
 
 In the Manager, changing the geometry or grid can make an existing
-result stale. {guilabel}`Refresh` converts the scan with the new settings.
-Enable {guilabel}`Auto` to update it automatically. Changing an overlay
-or the preview energy leaves the result current.
+result stale. Choose {guilabel}`Update` to convert the scan with the new
+settings or enable automatic updates. Changing an overlay or the preview
+energy leaves the result current.
 
 ```{image} ../../../images/ktool_2_light.png
 :align: center

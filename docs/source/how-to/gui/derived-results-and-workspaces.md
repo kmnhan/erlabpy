@@ -25,9 +25,10 @@ See {ref}`imagetool-editing` for the available operations and
 
 1. Select the result in the Manager and open {guilabel}`Provenance`.
    A {guilabel}`Stale` result still shows the previous calculation.
-2. Check {guilabel}`Inputs for next update`. Choose {guilabel}`Refresh` to
-   repeat the calculation with those inputs. Enable {guilabel}`Auto`
-   to follow future changes automatically.
+2. Check which input changed. Choose {guilabel}`Update` to repeat
+   the calculation with the current data in the Manager.
+3. To follow later changes automatically, select the checkbox below
+   the steps.
 
 If the result is {guilabel}`Unavailable`, check for missing inputs or
 dimensions that the operation needs. The previous result stays visible
@@ -43,16 +44,17 @@ before using its parameters.
 
 ### Updating a result with several inputs
 
-Expand the operation in {guilabel}`Provenance`. {guilabel}`Inputs used`
-lists the data that produced the displayed result. Compare this list with
-{guilabel}`Inputs for next update` before refreshing. For example, an
+Check the sources at the top of {guilabel}`Provenance`. For example, an
 interpolation can follow a scan in one window and a grid in another.
+Expand an input to see how the Manager obtained the data used in the
+displayed result.
 
-- Choose {guilabel}`Refresh` to use the current input arrays. If you
+- Choose {guilabel}`Update` to use the current input arrays. If you
   closed the grid window, the Manager can still use its recorded grid.
-- Choose {guilabel}`Reload Data` to read the source files again. If a
-  file moved, edit its load step. Enable {guilabel}`Also relink selected
-  file loads` to change related paths together.
+- Choose {guilabel}`Reload from disk…` to read the source files again.
+  Check the list of files and affected windows. If a file moved, edit
+  its load step. Enable {guilabel}`Also relink selected file loads`
+  to change related paths together.
 
 When you reload several results that share a calculation, the Manager
 updates them together. If you cancel a fit, the group keeps its previous
@@ -89,7 +91,7 @@ result.
 If a file changed and the Manager still has the original array, the dialog
 can offer a `tools.checkpoint(...)` command. Choose a distinct variable
 name and run the assignment in the Manager console before using the copied
-code. To use the new file instead, reload the source and refresh the result.
+code. To use the new file instead, reload the source and update the result.
 
 (how-to-gui-save-manager-workspace)=
 
@@ -177,8 +179,8 @@ paused.
    source, cancel the review.
 5. If you accept all listed content, select
    {guilabel}`Trust Workspace and Run Code`.
-6. Repeat the blocked action, such as {guilabel}`Reload Data` or a Figure Composer
-   render.
+6. Repeat the blocked action, such as {guilabel}`Reload from disk…` or a
+   Figure Composer render.
 
 If you cancel, data and other non-executable workspace state remain available. Manager
 keeps stored code paused.

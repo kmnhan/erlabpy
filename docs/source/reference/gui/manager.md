@@ -120,7 +120,7 @@ Tree badges describe live state:
 | Colored link | The group shares cursor positions, bin widths and plot proportions. Select the link to change the group settings. |
 | Dask icon | The array is split into chunks. A scan {ref}`offloaded to a workspace <how-to-gui-reduce-manager-memory>` needs that file. |
 | Variable name | A {ref}`notebook watch <working-with-notebooks>` connects the row to a Python variable. |
-| {guilabel}`Changed` or {guilabel}`Missing` | An input or calculation changed, or an input window closed. Select the badge to check the available updates. |
+| {guilabel}`Closed` | An input window closed. Select the badge to check the available updates. |
 | {guilabel}`Stale` | The displayed result still uses an earlier input or setting. |
 | {guilabel}`Unavailable` | The Manager cannot currently repeat the calculation. Check its inputs. |
 | {guilabel}`Auto` | The result follows compatible input changes automatically. |
@@ -141,25 +141,28 @@ pointer over the tree.
 A child usually appears below its primary input. A calculation can use
 several windows even though it has one parent.
 
-The {guilabel}`Provenance` tab follows the primary input. Expand a step
-to see its other inputs. {guilabel}`Open Input` opens the recorded data
-when available.
+The {guilabel}`Provenance` tab lists the sources and the calculations
+in the selected window. Expand an input to inspect its recorded steps.
+{guilabel}`Copy Full Code` uses these inputs, even if a source has changed.
 
-| In {guilabel}`Provenance` | Which data the Manager uses |
+| Action | Which data the Manager uses |
 | --- | --- |
-| {guilabel}`Inputs used` | The inputs that produced the displayed result. {guilabel}`Copy Full Code` uses this history. |
-| {guilabel}`Inputs for next update` | {guilabel}`Refresh` uses the current values of linked inputs and keeps fixed inputs at their recorded values. |
-| {guilabel}`Reload Data` | Reads the recorded files again and repeats the operations. A watched input uses the last array accepted from the notebook. |
+| {guilabel}`Show source` | Selects the window that supplied the input. |
+| {guilabel}`Open copy` | Opens the recorded input when the source has changed or closed. |
+| {guilabel}`Update` | Uses the current values of linked inputs and keeps fixed inputs at their recorded values. |
+| {guilabel}`Reload from disk…` | Reads the source files again and repeats the calculations. For a derived result, the Manager lists the files and affected windows first. |
 
 A closed window can still supply its recorded data. Reloading from disk
 requires enough information to identify the files, arrays, and steps.
 If an older workspace lacks that information, you can still inspect
 the saved result.
 
-{guilabel}`Edit Step…` repeats later steps with the new settings.
-{guilabel}`Revert to This Step…` discards those later steps.
-{guilabel}`Reorder Steps…` changes their order. To edit a calculation
-that belongs to a linked input window, select that window first.
+Choose {guilabel}`Edit…` or {guilabel}`Edit code…` beside a step to
+change it and repeat the later calculations. To edit an input's steps,
+use {guilabel}`Show source` or {guilabel}`Open copy` on that input.
+
+Right-click a step and choose {guilabel}`Revert to This Step…` to discard
+later steps. {guilabel}`Reorder Steps…` changes their order.
 
 (imagetool-manager-result-placement)=
 
@@ -312,10 +315,10 @@ difference.qshow(manager=True)
 ```
 
 The difference keeps the values used in the calculation even if a scan
-changes before you open it. {guilabel}`Refresh` uses the current inputs.
+changes before you open it. {guilabel}`Update` uses the current inputs.
 For a Python helper, the Manager records the array operations that ran.
 A branch chosen by an `if` statement and numbers obtained with `.item()`
-stay fixed on refresh.
+stay fixed on update.
 
 | Intent | Console expression |
 | --- | --- |
@@ -407,11 +410,17 @@ show_in_manager([data_a, data_b], link=True, target=1)
 replace_data(3, new_data, target=1)
 ```
 
-{func}`replace_data <erlab.interactive.imagetool.manager.replace_data>`
-removes the link to the previous file. To read an updated file and keep
-the link, use {guilabel}`Reload Data`. When you send a NumPy array, the
-Manager captures its values and coordinates so an acquisition program
-can reuse its input buffer.
+When you send a NumPy array, the Manager captures its values and
+coordinates so an acquisition program can reuse its input buffer.
+
+- On a scan opened from a file,
+  {func}`replace_data <erlab.interactive.imagetool.manager.replace_data>`
+  removes the file link.
+  Choose {guilabel}`Reload from disk…` to read the file again and keep the link.
+- On a linked result, `replace_data` supplies the displayed values until
+  the next update. The result keeps its inputs and automatic update setting.
+  To start an independent history, pass a plain array to
+  `tools[3].replace(new_data)` in the Manager console.
 
 Additional functions and objects such as {data}`managers <erlab.interactive.imagetool.manager.managers>`, {func}`replace_data <erlab.interactive.imagetool.manager.replace_data>`, {func}`watch <erlab.interactive.imagetool.manager.watch>`, and {func}`manager_selection_info <erlab.interactive.imagetool.manager.manager_selection_info>` give you finer control when building custom acquisition pipelines or editor integrations.
 

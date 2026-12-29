@@ -1250,8 +1250,9 @@ def replace_data(
 
     .. versionchanged:: 3.31.0
        Replacing a scan removes the link to its original file. To read
-       an updated file and keep the link, use :guilabel:`Reload Data`
-       in the Manager.
+       an updated file and keep the link, use :guilabel:`Reload from disk…`
+       in the Manager. A linked result keeps its inputs and automatic update
+       setting. The next update replaces the supplied values.
 
     Parameters
     ----------
