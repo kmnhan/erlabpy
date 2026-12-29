@@ -2320,6 +2320,14 @@ class ProvenanceGraph:
             )
         return uid not in self._entries and uid not in self._declared, False
 
+    def current_input(self, item: DeclaredInput) -> bool:
+        """Check whether a window still supplies the exact version a reader used."""
+        if item.snapshot_token is None and (
+            item.revision_id is None or not self.has_source(item.source.entry_id)
+        ):
+            return False
+        return not any(self._input_version_changes(item))
+
     def _input_changes(self, reader: _PendingReader) -> tuple[bool, bool, bool]:
         """Check direct operands against their accepted versions and availability."""
         missing = changed = blocked = False
@@ -4972,13 +4980,75 @@ class ProvenanceGraph:
             or self._retained_inputs_changed(recipe, {})
         )
 
+    def _copy_recipe(self, key: str) -> Recipe | FileLoad | None:
+        """Keep available sources live and recover lost links from accepted inputs."""
+        stored = self._revisions[key]
+        if stored.recipe is None and isinstance(stored.record.producer, Application):
+            return stored.record.producer.pinned_recipe()
+        if not any(
+            isinstance(binding, Follow) and not self.has_source(binding.entry_id)
+            for _, binding, _, _ in self._bindings(stored)
+        ):
+            return stored.recipe
+
+        # Closing the last reader can release an entire chain of windows.
+        # Only the new entry owns these bindings. Other readers keep theirs.
+        copies: dict[str, Pin | EarlierStep] = {}
+        for record in recorded_ancestry((key,), lambda k: self._revisions[k].record):
+            uid = record.revision_id
+            recipe = self._revisions[uid].recipe
+            if isinstance(recipe, Recipe) and isinstance(record.producer, Application):
+                inputs = tuple(
+                    (
+                        slot,
+                        copies[used]
+                        if isinstance(binding, EarlierStep)
+                        or (
+                            isinstance(binding, Follow)
+                            and not self.has_source(binding.entry_id)
+                        )
+                        else binding,
+                    )
+                    for (slot, binding), (_, used) in zip(
+                        recipe._captured.inputs, record.producer.inputs, strict=True
+                    )
+                )
+                if inputs != recipe._captured.inputs:
+                    recipe = recipe._with_inputs(inputs)
+            if uid == key:
+                return recipe
+            copies[uid] = self._previous_step(uid, recipe)
+        raise KeyError(key)
+
+    def open_recorded(self, entry_id: str, revision_id: str) -> None:
+        """Give an exact earlier result its own editable window."""
+        self._write_generation()
+        self._check_new_entry(entry_id)
+        recipe = self._copy_recipe(revision_id)
+        plan, result, stale = self._retain_history(
+            entry_id, _RetainedCalculation(revision_id, recipe)
+        )
+
+        def check_current() -> None:
+            self._check_current(plan)
+            self._check_new_entry(entry_id)
+            if recipe is not None:
+                self._check_recipe(entry_id, recipe)
+
+        self._publish(
+            result,
+            recipes={entry_id: recipe},
+            historical={entry_id} if stale else set(),
+            check_current=check_current,
+        )
+
     def _retain_history(
         self, uid: str, target: _RetainedCalculation
     ) -> tuple[_Plan, _Evaluation, bool]:
         """Restore the exact selected revision and its pending input bindings."""
         stored = self._revisions[target.revision_id]
         plan = self._plan(Pin(target.revision_id))
-        plan.observed[uid] = self._entries[uid], self._stale.get(uid)
+        plan.observed[uid] = self._entries.get(uid), self._stale.get(uid)
         result = self._evaluate(plan)
         raw = result.values[plan.root]
         result.revisions[raw[0]] = stored

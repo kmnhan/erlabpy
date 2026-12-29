@@ -2813,17 +2813,7 @@ class _ManagedWindowNode(QtCore.QObject):
         ):
             rows = history_rows(operations, self.uid, key, source_label_resolver)
         elif source_spec is not None and self.image_source_uid is not None:
-            rows = []
-            parent = self.image_source()
-            parent_provenance = operations.history_spec(parent)
-            if parent_provenance is not None:
-                rows.extend(
-                    parent_provenance.display_rows(
-                        _lazy_script_inputs=True,
-                        _input_history=self.manager._provenance_revisions.input_history,
-                        source_label_resolver=source_label_resolver,
-                    )
-                )
+            rows = history_rows(operations, self.uid, None, source_label_resolver)
             source_spec = self.displayed_source_spec
             if source_spec is not None:
                 rows.extend(
@@ -2853,51 +2843,18 @@ class _ManagedWindowNode(QtCore.QObject):
     def derivation_display_rows_cache_key(
         self,
     ) -> tuple[int, ...]:
-        return self._derivation_display_rows_lineage_generation
+        return (
+            self._derivation_display_rows_generation,
+            self.slicer_area.accepted_filter_revision
+            if self.imagetool is not None
+            else 0,
+            self.manager._tool_graph.structure_generation,
+        )
 
     @property
     def provenance_revision(self) -> int:
         """Return the revision of this node's logical provenance content."""
         return self._provenance_revision
-
-    @property
-    def _derivation_display_rows_lineage_generation(self) -> tuple[int, ...]:
-        filter_revision = (
-            self.slicer_area.accepted_filter_revision
-            if self.imagetool is not None
-            else 0
-        )
-        generation = (
-            self._derivation_display_rows_generation,
-            filter_revision,
-            self.manager._tool_graph.structure_generation,
-        )
-        if self.source_spec is None or self.image_source_uid is None:
-            return generation
-
-        generations: list[tuple[int, ...]] = [generation]
-        seen_uids = {self.uid}
-        node = self.image_source()
-        while True:
-            if node.uid in seen_uids:
-                raise RuntimeError(
-                    f"Managed derivation lineage for {self.uid!r} contains a cycle"
-                )
-            seen_uids.add(node.uid)
-            node_filter_revision = (
-                node.slicer_area.accepted_filter_revision
-                if node.imagetool is not None
-                else 0
-            )
-            generations.append(
-                (node._derivation_display_rows_generation, node_filter_revision)
-            )
-            if node.source_spec is None or node.image_source_uid is None:
-                break
-            node = node.image_source()
-        return tuple(
-            value for generation in reversed(generations) for value in generation
-        )
 
     def _derivation_replay_graph(self) -> tuple[ReplayGraph, str] | None:
         """Compile a custom tool export or a calculation supplied as a script."""
@@ -3830,16 +3787,30 @@ class _ManagedWindowNode(QtCore.QObject):
             return int(QtWidgets.QDialog.DialogCode.Rejected)
 
         state = self._source_update_dialog_state()
-        dialog = erlab.interactive.utils._ToolSourceUpdateDialog(
-            parent if parent is not None else self.manager,
-            state=state,
-            auto_update=self.source_auto_update,
-        )
         sources = tuple(self.graph.external_inputs(self.uid))
         has_live = any(
             isinstance(source, Follow)
             and source.entry_id in self.manager._tool_graph.nodes
             for _, source in sources
+        )
+        if (
+            state == "fresh"
+            and not has_live
+            and self.manager._operations.has_reload_file(self.uid)
+        ):
+            target = self.index if isinstance(self, _ImageToolWrapper) else self.uid
+            accepted = self.manager._lineage_controller.reload_selected(
+                disk_targets=(target,)
+            )
+            return int(
+                QtWidgets.QDialog.DialogCode.Accepted
+                if accepted
+                else QtWidgets.QDialog.DialogCode.Rejected
+            )
+        dialog = erlab.interactive.utils._ToolSourceUpdateDialog(
+            parent if parent is not None else self.manager,
+            state=state,
+            auto_update=self.source_auto_update,
         )
         dialog.auto_update_check.setVisible(has_live)
         dialog.save_button.setVisible(has_live)

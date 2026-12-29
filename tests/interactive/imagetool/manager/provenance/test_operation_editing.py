@@ -702,6 +702,9 @@ def test_reopened_filters_support_open_input_and_revert(
         xr.testing.assert_identical(
             opened.current_public_data(), normalize.apply(scan * 2)
         )
+        # The new window is a reader of the exact filtered revision.
+        assert graph.current_revision(opened.uid) == other
+        manager.remove_imagetool(opened.index)
         assert not store.has_data(other)
 
         manager._set_metadata_node(node)

@@ -843,6 +843,23 @@ class _ManagedOperations(QtCore.QObject):
             None if spec is None else self.revisions.portable_spec(spec)
         )
 
+    def open_recorded(self, revision_id: str) -> str:
+        """Open a separate window on an accepted input without reloading its files."""
+        uid = self.manager._next_node_uid()
+        self._placements[uid] = _Placement(
+            None, {}, self.revisions.output_name(revision_id)
+        )
+        try:
+            with self.prepare_inputs() as rollback:
+                self.observe_inputs(
+                    self.graph.resolve_inputs((EarlierStep(revision_id),)), rollback
+                )
+                self.graph.open_recorded(uid, revision_id)
+                rollback.pop_all()
+        finally:
+            self._placements.pop(uid)
+        return uid
+
     def portable_history(self, node: _ManagedWindowNode) -> RecordedHistory | None:
         """Detach the source. The window saves its display filter separately."""
         if self.current_history(node) is None:

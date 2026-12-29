@@ -1628,7 +1628,7 @@ def test_manager_multi_selection_edits_active_filters(
             )
 
 
-def test_manager_multi_selection_disables_inherited_parent_rows(
+def test_selection_only_offers_its_own_steps_for_editing(
     qtbot,
     tmp_path: pathlib.Path,
     test_data,
@@ -1678,37 +1678,25 @@ def test_manager_multi_selection_disables_inherited_parent_rows(
             if (item := manager.metadata_derivation_list.topLevelItem(index))
             is not None
         ]
-        inherited_items = [
-            item
+        assert projection_items
+        assert all(
+            not item.data(0, manager_widgets._METADATA_DERIVATION_TARGET_ROWS_ROLE)
             for item in projection_items
-            if (
-                targets := item.data(
-                    0, manager_widgets._METADATA_DERIVATION_TARGET_ROWS_ROLE
-                )
-            )
-            and all(
-                target_row.edit_ref is not None
-                and target_row.edit_ref.kind == "operation"
-                for _uid, target_row in targets
-            )
-        ]
-        assert inherited_items, [
-            item.data(0, manager_widgets._METADATA_DERIVATION_TARGET_ROWS_ROLE)
-            for item in projection_items
-        ]
-        inherited_item = inherited_items[0]
-        select_metadata_items(manager, [inherited_item])
-        target_rows = manager._selected_derivation_target_rows()
-        editable, _reason = manager._provenance_edit_controller.can_edit_rows(
-            target_rows
         )
-        assert not editable
-        menu = manager._build_metadata_derivation_menu()
-        assert menu is not None
-        assert not manager._metadata_edit_step_action.isEnabled()
-        assert not manager._metadata_revert_step_action.isEnabled()
-        assert not manager._metadata_delete_step_action.isEnabled()
-        assert any(item.isDisabled() for item in projection_items)
+        child = manager._node_for_target(child_uid)
+        assert any(
+            isinstance(row.operation, IselOperation)
+            for row in child.derivation_display_rows
+        )
+        # A pending selection has only the steps it accepted. Editing the
+        # parent's history must not insert a new operation in the child.
+        manager._node_for_target(0).set_displayed_provenance(
+            parent_spec.append_operations(AssignAttrsOperation(attrs={"edited": True}))
+        )
+        assert not any(
+            isinstance(row.operation, (NormalizeOperation, AssignAttrsOperation))
+            for row in child.derivation_display_rows
+        )
 
 
 def test_manager_multi_provenance_expansion_keeps_deferred_nodes_passive(

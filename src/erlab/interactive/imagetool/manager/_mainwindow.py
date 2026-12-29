@@ -635,9 +635,6 @@ class ImageToolManager(_ImageToolManagerBase):
         self.reload_action.setShortcutContext(
             QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut
         )
-        self.reload_action.setToolTip(
-            "Reread the source files and update the selected results"
-        )
         self.reload_action.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
         self.reload_action.setVisible(False)
 

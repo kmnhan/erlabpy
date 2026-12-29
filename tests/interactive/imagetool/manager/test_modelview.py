@@ -394,7 +394,7 @@ def test_childtool_hover_preview_hides_missing_imageitem_pixmap(
             assert uid == "child-1"
             return child_node
 
-        def dependency_status_for_uid(self, uid: str) -> None:
+        def dependency_status_badge_for_uid(self, uid: str) -> None:
             assert uid == "child-1"
             return
 

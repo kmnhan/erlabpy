@@ -7441,6 +7441,23 @@ def test_filtered_entry_keeps_source_recipe_and_historical_display(graph):
         assert graph.is_stale("C")
 
 
+def test_open_recorded_keeps_local_steps_after_all_ancestors_close(graph):
+    graph.add_source("scan", xr.DataArray(2))
+    first = graph.derive("parent", Recipe.bind(Scale(3), Follow("scan")))
+    key = graph.replace("parent", Recipe.bind(Scale(5), Follow("parent")))
+    graph.derive("child", Recipe.bind(Scale(7), Follow("parent")))
+    graph.remove_entry("parent")
+    graph.remove_entry("scan")
+    assert not graph.has_source("scan")
+    graph.open_recorded("copy", key)
+    assert graph.current_revision("copy") == key
+    assert set(graph.editable_history("copy")) == {first, key}
+    assert not graph.followed_entries("copy")
+    edited = graph.edit_application("copy", first, Scale(4))
+    assert graph.data(edited).item() == 40
+    assert graph.data(graph.current_revision("child")).item() == 210
+
+
 def test_failed_install_preserves_bindings_and_never_notifies():
     from contextlib import contextmanager
 
@@ -7469,6 +7486,10 @@ def test_failed_install_preserves_bindings_and_never_notifies():
     reject = True
     with pytest.raises(RuntimeError, match="installation failed"):
         graph.submit(change, replace_existing=True)
+    with pytest.raises(RuntimeError, match="installation failed"):
+        graph.open_recorded("copy", old)
+    assert "copy" not in graph
+    assert graph.followers("a") == ("row",)
     reject = False
     assert graph.current_revision("row") == old
     assert graph.revision_ids == revisions

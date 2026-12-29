@@ -5623,7 +5623,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @QtCore.Slot()
     def reload_source_data(self) -> bool:
         """Reload this tool from its managed ImageTool source chain."""
-        if not qt_is_valid(self.reload_data_action):
+        if not qt_is_valid(self.reload_data_action) or (
+            self._managed_node is None and self._input_resolver is None
+        ):
             return False
         if (reason := self._refresh_reload_tooltip()) is not None:
             _show_reload_unavailable_dialog(self, reason)

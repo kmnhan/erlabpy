@@ -5901,3 +5901,67 @@ def test_result_update_and_file_reload_are_distinct(
         assert graph.current_revision(result.uid) == current
         accept_dialog(manager.reload_action.trigger)
         xr.testing.assert_identical(tools[1].data, -(scan + 10).rename("renamed"))
+
+
+@pytest.mark.parametrize("owner", ["current", "changed", "closed"])
+def test_recorded_steps_open_the_exact_input(console_source, owner, qtbot, tmp_path):
+    manager, tools, scan = console_source
+    manager.show()
+    tools.itool(-tools[0], manager=True, execute=False)
+    tools.itool(tools[1].clip(min=0), manager=True, execute=False)
+    parent = manager._node_for_target(1)
+    child = manager._node_for_target(2)
+    child_uid = child.uid
+    graph = manager._operations.graph
+    used = graph.current_revision(parent.uid)
+    displayed = graph.current_revision(child_uid)
+    manager.tree_view.clearSelection()
+    select_tools(manager, [2])
+    manager._update_info()
+    tree = manager.metadata_derivation_list
+    manager.inspector_tabs.setCurrentWidget(manager.metadata_provenance_page)
+    action = QtCore.Qt.ItemDataRole.AccessibleTextRole
+    assert tree.topLevelItem(0).data(1, action) == "Show source"
+    if owner != "current":
+        tools[0].replace(scan + 10)
+        assert manager._operations.update(parent.uid)
+        assert graph.current_revision(parent.uid) != used
+        if owner == "closed":
+            manager.remove_imagetool(1)
+        manager._update_info()
+        assert tree.topLevelItem(0).data(1, action) == "Open copy"
+    item = tree.topLevelItem(0)
+    item.setExpanded(True)
+    inherited = item.child(0)
+    assert inherited is not None
+    tree.setCurrentItem(inherited)
+    before = set(manager._tool_graph.nodes)
+    tree.itemActivated.emit(inherited, 0)
+    if owner == "current":
+        qtbot.wait_until(lambda: manager._metadata_node_uid == parent.uid)
+        assert set(manager._tool_graph.nodes) == before
+        return
+    (copy_uid,) = set(manager._tool_graph.nodes) - before
+    opened = manager._node_for_target(copy_uid)
+    xr.testing.assert_identical(opened.current_public_data(), -scan)
+    assert graph.current_revision(copy_uid) == used
+    assert graph.is_stale(copy_uid)
+    assert graph.current_revision(child_uid) == displayed
+    assert graph.followed_entries(copy_uid) == {manager._node_for_target(0).uid}
+    manager._set_metadata_node(opened)
+    step = opened.derivation_display_rows[-1]
+    assert manager._provenance_edit_controller.can_edit_row(step)[0]
+    path = tmp_path / "history.itws"
+    workspace = manager._workspace_controller
+    workspace.saving._save_workspace_document(path)
+    assert workspace.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    assert graph.current_revision(copy_uid) == used
+    assert graph.is_stale(copy_uid)
+    assert manager._operations.update(copy_uid)
+    xr.testing.assert_identical(
+        manager._node_for_target(copy_uid).current_public_data(), -(scan + 10)
+    )
+    assert graph.current_revision(child_uid) == displayed

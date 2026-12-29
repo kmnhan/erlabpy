@@ -89,13 +89,13 @@ def describe_applications(
 def history_rows(
     operations: _ManagedOperations,
     uid: str,
-    key: str,
+    key: str | None,
     source_label: Callable[[ScriptInput], str],
 ) -> list[_ProvenanceDisplayRow]:
     """Walk local calculations. Read the input history only on expansion."""
     graph = operations.graph
     store = operations.revisions
-    owned = graph.editable_history(uid)
+    owned = graph.editable_history(uid) if key is not None else {}
 
     def owner_for(item: ScriptInput, parent: str | None) -> str | None:
         if (
@@ -223,4 +223,19 @@ def history_rows(
                 rows[-1] = replace(rows[-1], revision_id=result)
         return tuple(rows)
 
-    return list(branch(key, (), True, None))
+    if key is not None:
+        return list(branch(key, (), True, None))
+    # A selection awaiting its first update has a source link. Expand only
+    # the accepted input if the graph can still supply its history.
+    used = graph.declared_selection(uid)
+    if used is None or used.revision_id is None:
+        return []
+    item = ScriptInput(
+        name="data",
+        node_uid=used.source.entry_id,
+        revision_id=used.revision_id,
+        data_role=used.source.role,
+    )
+    if not store.has_input_producer(item):
+        return []
+    return [input_row(item, 0, (), used.revision_id, False, used.source.entry_id)]

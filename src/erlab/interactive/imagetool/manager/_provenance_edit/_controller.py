@@ -53,7 +53,7 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     SortByOperation,
 )
-from erlab._provenance._records import script_input_declarations
+from erlab._provenance._records import DeclaredInput, script_input_declarations
 from erlab._provenance._replay import ResolvedReplayInput
 from erlab._provenance._trust import (
     provenance_code_trust_entries,
@@ -114,7 +114,6 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
-    from erlab._provenance._records import DeclaredInput
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive.imagetool.manager._extensions._execution import (
         _ReplaySourceCapture,
@@ -416,50 +415,75 @@ class _ProvenanceEditController:
             )
         return unchanged
 
-    def can_open_input_row(self, row: _ProvenanceDisplayRow | None) -> tuple[bool, str]:
-        node = self._metadata_node()
-        if node is None or row is None:
-            return False, "Select one provenance input."
+    def current_input_owner(self, row: _ProvenanceDisplayRow) -> str | None:
+        """Only navigate to a live source if its accepted input still matches."""
+        item = row.recorded_input
+        if item is None or not item.follow_source or item.node_uid is None:
+            return None
+        if item.node_uid not in self._manager._tool_graph.nodes:
+            return None
+        version = DeclaredInput(
+            Follow(item.node_uid, item.data_role),
+            item.revision_id,
+            item.node_snapshot_token,
+        )
+        return (
+            item.node_uid
+            if self._manager._operations.graph.current_input(version)
+            else None
+        )
+
+    def _row_input(self, row: _ProvenanceDisplayRow | None) -> ScriptInput | None:
+        if row is None or (node := self._metadata_node()) is None:
+            return None
+        if row.recorded_input is not None:
+            return row.recorded_input
         spec = self._root_display_spec_for_row(node, row, passive=True)
-        script_input = self._manager._details_panel._script_input_for_row(spec, row)
-        if script_input is None:
-            return False, "This row is not a provenance input."
-        if not self._manager._lineage_controller._has_recorded_script_input(
-            script_input
-        ):
+        return self._manager._details_panel._script_input_for_row(spec, row)
+
+    def can_open_input_row(self, row: _ProvenanceDisplayRow | None) -> tuple[bool, str]:
+        if (item := self._row_input(row)) is None:
+            return False, "Select one provenance input."
+        if not self._manager._lineage_controller._has_recorded_script_input(item):
             return False, "This input has no saved data."
         return True, ""
 
     def open_input_row(self, row: _ProvenanceDisplayRow | None) -> None:
-        available, reason = self.can_open_input_row(row)
-        if not available:
-            self._show_unavailable(reason)
+        item = self._row_input(row)
+        if item is None:
+            self._show_unavailable("Select one provenance input.")
             return
-        node = self._metadata_node()
-        if node is None or row is None:
+        operations = self._manager._operations
+        key = item.resolved_revision_id
+        if key is None and item.source_spec is None:
+            key = item.revision_id
+        try:
+            if key is not None and operations.graph.has_producer(key):
+                uid = operations.open_recorded(key)
+                self._manager.reveal_nodes((uid,))
+                return
+            resolved = self._manager._lineage_controller._resolve_recorded_script_input(
+                item
+            )
+            if resolved is None:
+                self._show_unavailable("This input has no saved data.")
+                return
+            data, _input = resolved
+            tool = erlab.interactive.itool(data, manager=False, execute=False)
+            if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
+                return
+            self._manager.add_imagetool(
+                tool,
+                provenance_spec=operations.revisions.input_history(item),
+                show=True,
+                activate=True,
+            )
+        except _TrustedProvenanceReplayCancelled:
             return
-        spec = self._root_display_spec_for_row(node, row)
-        script_input = self._manager._details_panel._script_input_for_row(spec, row)
-        if script_input is None:
-            return
-        resolved = self._manager._lineage_controller._resolve_recorded_script_input(
-            script_input
-        )
-        if resolved is None:
-            self._show_unavailable("This input has no saved data.")
-            return
-        data, _input = resolved
-        tool = erlab.interactive.itool(data, manager=False, execute=False)
-        if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
-            return
-        self._manager.add_imagetool(
-            tool,
-            provenance_spec=self._manager._provenance_revisions.input_history(
-                script_input
-            ),
-            show=True,
-            activate=True,
-        )
+        except Exception as exc:
+            self._show_failed(
+                "Open Input", exc, text="Could not open the recorded input."
+            )
 
     def _reorder_target(
         self,

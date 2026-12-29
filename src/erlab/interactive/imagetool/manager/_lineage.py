@@ -182,7 +182,7 @@ class _LineageController:
         if graph.source_state(uid) == "unavailable":
             return "Update unavailable. Click for details."
         if status == "missing":
-            return "Update uses the last available data from the closed window."
+            return "A source window is closed. Click to see the available options."
         if graph.source_state(uid) == "stale":
             return "Click to update this result from its current inputs."
         if graph.auto_enabled(uid):
@@ -1962,10 +1962,11 @@ class _LineageController:
 
     def reload_selected(
         self, *, disk_targets: Sequence[int | str] | None = None
-    ) -> None:
+    ) -> bool:
+        """Report whether the user accepted a reload with a valid plan."""
         selected_reload_candidates = self._selected_reload_candidates(disk_targets)
         if selected_reload_candidates is None:
-            return
+            return False
 
         reload_targets, child_targets, unavailable_reason = selected_reload_candidates
         if unavailable_reason is not None:
@@ -1973,12 +1974,12 @@ class _LineageController:
                 self._manager,
                 unavailable_reason,
             )
-            return
+            return False
 
         if disk_targets is not None and not self.confirm_disk_reload(
             tuple(self._manager._node_for_target(target).uid for target in disk_targets)
         ):
-            return
+            return False
         selected = {
             self._manager._node_for_target(target).uid: target
             for target in reload_targets
@@ -1998,7 +1999,7 @@ class _LineageController:
                 "The selected items have a dependency cycle. Change their inputs "
                 "before reloading.",
             )
-            return
+            return False
 
         reloaded_uids: set[str] = set()
         unchanged: set[str] = set()
@@ -2030,6 +2031,7 @@ class _LineageController:
                 "Reload their original inputs to update them.",
                 5000,
             )
+        return True
 
     @staticmethod
     def _reload_incompatibility_details(

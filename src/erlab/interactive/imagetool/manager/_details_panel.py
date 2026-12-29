@@ -158,7 +158,7 @@ def _step_summary(row: _ProvenanceDisplayRow) -> tuple[str, str]:
         label = row.entry.label.partition(" from ")[2]
         if not label or label == "Saved":
             return "Saved input", ""
-        return "Show steps used from " + label, ""
+        return "Steps from " + label, ""
     if op is not None:
         name, _, settings = row.entry.label.partition("(")
         if settings.endswith(")"):
@@ -766,9 +766,9 @@ class _DetailsPanelController:
     def _script_input_labels_cache_key(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
-    ) -> tuple[tuple[str, str | None], ...]:
+    ) -> tuple[tuple[str, str | None, str | None], ...]:
         graph = self._manager._tool_graph
-        keys: list[tuple[str, str | None]] = []
+        keys: list[tuple[str, str | None, str | None]] = []
         for uid in self._manager._operations.graph.live_sources(node.uid):
             source = graph.nodes.get(uid)
             keys.append(
@@ -777,6 +777,7 @@ class _DetailsPanelController:
                     None
                     if source is None
                     else self._script_input_current_node_label(source),
+                    None if source is None else source.snapshot_token,
                 )
             )
         return tuple(keys)
@@ -946,6 +947,17 @@ class _DetailsPanelController:
             )
         elif row.has_children and row.recorded_input is not None:
             tooltip_lines.append("Expand to see the steps that produced this input.")
+            if not target_rows:
+                editor = self._manager._provenance_edit_controller
+                if editor.current_input_owner(row) is not None:
+                    action = "Show source"
+                elif editor.can_open_input_row(row)[0]:
+                    action = "Open copy"
+                else:
+                    action = ""
+                if action:
+                    item.setData(1, QtCore.Qt.ItemDataRole.AccessibleTextRole, action)
+                    can_activate = True
         elif activation_reason and row.edit_ref is not None:
             tooltip_lines.extend(("", activation_reason))
         item.setToolTip(0, "\n".join(tooltip_lines))
@@ -2234,10 +2246,21 @@ class _DetailsPanelController:
 
     def _activate_selected_derivation_step(self) -> None:
         target_rows = self._manager._selected_derivation_target_rows()
-        editable, _reason = self._manager._provenance_edit_controller.can_edit_rows(
-            target_rows
-        )
-        if editable:
+        editor = self._manager._provenance_edit_controller
+        if len(target_rows) == 1:
+            row = target_rows[0][1]
+            if not row.on_primary_chain or row.recorded_input is not None:
+                item = self._manager.metadata_derivation_list.currentItem()
+                while item is not None:
+                    source = item.data(0, _METADATA_DERIVATION_ROW_ROLE)
+                    if source.recorded_input is not None:
+                        if (uid := editor.current_input_owner(source)) is not None:
+                            self._manager.reveal_nodes((uid,))
+                        elif editor.can_open_input_row(source)[0]:
+                            editor.open_input_row(source)
+                        return
+                    item = item.parent()
+        if editor.can_edit_rows(target_rows)[0]:
             self._manager._edit_selected_derivation_step()
 
     def _revert_selected_derivation_step(self) -> None:
@@ -2523,18 +2546,29 @@ class _DetailsPanelController:
         )
         self._manager.store_action.setEnabled(bool(imagetool_targets))
 
-        reload_relevant = (
-            something_selected
-            and not self._manager._selected_figure_uids()
-            and all(
-                self._manager._operations.has_reload_file(
-                    self._manager._node_for_target(target).uid
+        targets = (*imagetool_targets, *selection_children)
+        reload_action = self._manager.reload_action
+        paths = (
+            [
+                next(
+                    self._manager._operations.reload_paths(
+                        self._manager._node_for_target(target).uid
+                    ),
+                    None,
                 )
-                for target in (*imagetool_targets, *selection_children)
-            )
+                for target in targets
+            ]
+            if not self._manager._selected_figure_uids()
+            else []
         )
-        self._manager.reload_action.setVisible(reload_relevant)
-        self._manager.reload_action.setEnabled(reload_relevant)
+        reload_relevant = bool(paths) and all(paths)
+        reload_action.setVisible(reload_relevant)
+        reload_action.setEnabled(reload_relevant)
+        if reload_relevant:
+            tooltip = "Reread the source files and update the selected results"
+            if len(paths) == 1:
+                tooltip += f"\n{paths[0]}"
+            reload_action.setToolTip(tooltip)
         self._manager.unwatch_action.setVisible(
             bool(imagetool_targets)
             and len(selection_watched) == len(imagetool_targets)
