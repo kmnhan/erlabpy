@@ -9177,6 +9177,17 @@ def test_checkpoint_rejects_cycle_through_a_live_recipe():
     assert not graph.followers("twice")
 
 
+def test_a_host_checkpoint_cannot_overwrite_a_calculation(graph):
+    graph.add_source("scan", xr.DataArray(2))
+    key = graph.derive("cut", Recipe.bind(Scale(2), Follow("scan")))
+    with pytest.raises(ValueError, match="calculation"):
+        graph.adopt_checkpoint("cut", "other", xr.DataArray(100))
+    assert graph.current_revision("cut") == key
+    assert graph.followers("scan") == ("cut",)
+    graph.adopt_checkpoint("scan", "new", xr.DataArray(3))
+    assert graph.data(graph.refresh("cut")).item() == 6
+
+
 def test_installing_a_checkpoint_does_not_complete_a_pending_selection(graph):
 
     from erlab._provenance._graph import CapturedCheckpoint

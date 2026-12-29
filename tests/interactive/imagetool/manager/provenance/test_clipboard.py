@@ -4394,6 +4394,36 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         assert child_node.source_spec is None
 
 
+def test_authored_paste_uses_the_accepted_display(manager_context, monkeypatch):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager._workspace_controller.local_code_edit = _authorize_local_edit
+        manager.add_imagetool(_history_window(scan), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        node = manager._node_for_target(1)
+        node.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        program = script(
+            ScriptCodeOperation(label="Offset", code="result = derived + 3"),
+            start_label="Start from data",
+            seed_code="derived = data",
+            active_name="result",
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(node, "current_public_data", lambda: scan + 100)
+            manager._provenance_edit_controller._paste_steps_into_node(node, program)
+
+        expected = (scan - scan.min("x")) * 2 + 3
+        xr.testing.assert_identical(node.current_public_data(), expected)
+        select_tools(manager, [1])
+        manager._update_info()
+        xr.testing.assert_identical(
+            _replay_full_copy(manager, scan, monkeypatch)["result"], expected
+        )
+
+
 @pytest.mark.usefixtures("approve_pasted_code")
 def test_manager_paste_script_steps_replays_from_current_output_name(
     monkeypatch: pytest.MonkeyPatch,

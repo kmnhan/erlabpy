@@ -487,6 +487,28 @@ def test_manager_metadata_history_shares_protected_values(
         xr.testing.assert_identical(restored.resolve_data(revision_id), expected)
 
 
+def test_metadata_evaluates_each_assignment_once(manager_context, monkeypatch):
+    scan = _provenance_paste_test_data("scan").isel(z=0, drop=True)
+    calls = []
+    apply = AssignAttrsOperation.apply
+
+    def count(operation, data):
+        calls.append(operation.attrs)
+        return apply(operation, data)
+
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        monkeypatch.setattr(AssignAttrsOperation, "apply", count)
+        edit = MetadataCellEdit(MetadataField(kind="attribute", name="sample"), "Au")
+        assert manager._metadata_editor.apply_edits({0: (edit,)})
+        assert calls == [{"sample": "Au"}]
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(node.uid)), scan.assign_attrs(sample="Au")
+        )
+
+
 def test_metadata_on_a_calculation_preserves_refresh_and_revert(
     manager_context, monkeypatch
 ):
@@ -3159,10 +3181,11 @@ def test_selection_edit_accepts_the_input_it_used(manager_context, monkeypatch, 
         assert controller._can_edit_row(node, row)[0]
         edit = IselOperation(kwargs={"x": slice(2, 6)})
         monkeypatch.setattr(controller, "_edited_native_operations", lambda *_: (edit,))
-        read = Mock(wraps=parent.current_source_data)
-        monkeypatch.setattr(parent, "current_source_data", read)
-        controller._edit_operation_row(node, row)
-        read.assert_called_once_with()
+        # The display is already in the graph. A late window read could
+        # pair a different scan with the accepted revision ID.
+        with monkeypatch.context() as patch:
+            patch.setattr(parent, "current_source_data", lambda: scan + 100)
+            controller._edit_operation_row(node, row)
         assert graph.source_state(node.uid) == "fresh"
         assert graph.dependency_status(node.uid) == "current"
         expected = edit.apply(parent.slicer_area.displayed_data)
