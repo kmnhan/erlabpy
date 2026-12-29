@@ -98,7 +98,7 @@ class PythonOperation(ToolProvenanceOperation):
         return "Python"
 
     def derivation_entry(self) -> DerivationEntry:
-        return DerivationEntry(self.derivation_label(), self.code)
+        return DerivationEntry(self.derivation_label(), self.code, copyable=True)
 
     def _statement_replay_code_with_inputs(
         self,

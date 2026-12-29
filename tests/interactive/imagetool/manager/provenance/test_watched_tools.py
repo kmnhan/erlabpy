@@ -14,7 +14,7 @@ import erlab.interactive.imagetool._highdim as imagetool_highdim
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 from erlab._provenance._model import FileDataSelection, ScriptInput, full_data
-from erlab._provenance._operations import QSelAggregationOperation, RenameOperation
+from erlab._provenance._operations import QSelAggregationOperation
 from erlab.interactive import _persistence_constants
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
@@ -135,7 +135,12 @@ def test_manager_data_watched_update_replaces_existing_tool_source_data(
 
         xr.testing.assert_identical(tool.slicer_area.data, updated.rename("data"))
         assert wrapper.provenance_spec is not None
-        assert wrapper.provenance_spec.operations == (RenameOperation(name="data"),)
+        assert not wrapper.provenance_spec.operations
+        code = wrapper.provenance_spec.display_code()
+        xr.testing.assert_identical(
+            _exec_generated_code(code, {"data": updated})["derived"],
+            tool.slicer_area.data,
+        )
         assert wrapper.replay_source_data is None
         xr.testing.assert_identical(
             wrapper.resolved_replay_source_data(), updated.rename("data")
@@ -1833,115 +1838,35 @@ def test_manager_watched_update_to_1d_refreshes_copy_code_cleanup(
         _assert_modelfit_code_replays_source(copied[-1], "my_data", updated)
 
 
-def test_manager_duplicate_watched_1d_root_preserves_copy_code_cleanup(
-    qtbot,
-    monkeypatch,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    data = xr.DataArray(np.arange(5), dims=("x",), coords={"x": np.arange(5)})
+@pytest.mark.parametrize("action", ["duplicate", "reopen"])
+def test_fit_on_a_disconnected_watch_uses_the_saved_frame(
+    manager_context, qtbot, monkeypatch, action, tmp_path
+):
+    from tests.interactive.imagetool.manager.provenance._common import _reopen_history
 
+    scan = xr.DataArray(np.arange(5), dims=("x",), coords={"x": np.arange(5)})
     with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
+        manager._data_watched_update("my_1d", "kernel", scan)
+        if action == "duplicate":
+            index = manager.duplicate_imagetool(0)
+            manager._data_watched_update("my_1d", "kernel", scan + 10)
+            source = manager._node_for_target(index)
+            assert not source.watched
+        else:
+            source = _reopen_history(manager, 0, tmp_path / "scan.itws")
+            assert not source._watched_connected
 
-        manager._data_ingress.receive_data(
-            [data], {}, watched_var=("my_1d", "kernel-0")
-        )
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-        replay_source = manager._tool_graph.root_wrappers[
-            0
-        ].resolved_replay_source_data()
-        assert replay_source is not None
-
-        duplicated = manager.duplicate_imagetool(0)
-        assert isinstance(duplicated, int)
-        duplicated_wrapper = manager._tool_graph.root_wrappers[duplicated]
-        assert duplicated_wrapper.replay_source_data is None
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(
-                duplicated_wrapper.provenance_spec.replay_inputs[0].revision_id
-            ),
-            replay_source,
-        )
-
-        parent_tool = manager.get_imagetool(duplicated)
-        parent_tool.slicer_area.images[0].open_in_ftool()
-        qtbot.wait_until(
-            lambda: (
-                len(manager._tool_graph.root_wrappers[duplicated]._childtool_indices)
-                == 1
-            ),
-            timeout=5000,
-        )
-
-        child_uid = manager._tool_graph.root_wrappers[duplicated]._childtool_indices[0]
-        child_tool = manager.get_childtool(child_uid)
-
-        copied: list[str] = []
-        monkeypatch.setattr(
-            erlab.interactive.utils,
-            "copy_to_clipboard",
-            lambda text: copied.append(text) or text,
-        )
-        child_tool.copy_code()
-
-        assert copied
-        _assert_modelfit_code_replays_source(copied[-1], "my_1d", data)
-
-
-def test_manager_workspace_roundtrip_watched_1d_root_preserves_copy_code_cleanup(
-    qtbot,
-    monkeypatch,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    data = xr.DataArray(np.arange(5), dims=("x",), coords={"x": np.arange(5)})
-
-    with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-
-        manager._data_ingress.receive_data(
-            [data], {}, watched_var=("my_1d", "kernel-0")
-        )
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-
-        tree = manager._workspace_controller.saving._to_datatree()
-        assert tree["0/imagetool"].attrs["manager_node_source_input_ndim"] == 1
-
-        manager.remove_all_tools()
-        qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-
-        for node in tree.values():
-            manager._workspace_controller.loading._load_workspace_node(
-                typing.cast("xr.DataTree", node)
-            )
-
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-
-        parent_tool = manager.get_imagetool(0)
-        parent_tool.slicer_area.images[0].open_in_ftool()
-        qtbot.wait_until(
-            lambda: len(manager._tool_graph.root_wrappers[0]._childtool_indices) == 1,
-            timeout=5000,
-        )
-
-        child_uid = manager._tool_graph.root_wrappers[0]._childtool_indices[0]
-        child_tool = manager.get_childtool(child_uid)
-
-        copied: list[str] = []
-        monkeypatch.setattr(
-            erlab.interactive.utils,
-            "copy_to_clipboard",
-            lambda text: copied.append(text) or text,
-        )
-        child_tool.copy_code()
-
-        assert copied
-        _assert_modelfit_code_replays_source(copied[-1], "my_1d", data)
+        assert source.source_input_ndim == 1
+        tool = manager.get_imagetool(source.index)
+        saved = scan.astype(float).rename("my_1d")
+        xr.testing.assert_identical(source.current_source_data(), saved)
+        tool.slicer_area.images[0].open_in_ftool()
+        qtbot.wait_until(lambda: len(source._childtool_indices) == 1)
+        child = manager.get_childtool(source._childtool_indices[0])
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        child.copy_code()
+        _assert_modelfit_code_replays_source(copied.pop(), "data", saved)
 
 
 def test_manager_dependency_summary_names_missing_input(manager_context):
@@ -2716,3 +2641,103 @@ def test_watched_transpose_exports_the_public_view(manager_context, monkeypatch)
             shown = node.slicer_area.displayed_data
             xr.testing.assert_identical(shown, frame.T.astype(float).rename("cut"))
             xr.testing.assert_identical(namespace["derived"], shown)
+
+
+def test_watched_name_in_copied_child_is_the_recorded_name(
+    manager_context, monkeypatch
+):
+    from erlab._provenance import Follow
+    from erlab._provenance._operations import PythonOperation
+
+    scan = xr.DataArray(np.full((4, 6), 5.0), dims=("x", "y"), name="raw")
+    with manager_context() as manager:
+        manager._data_watched_update("signal", "kernel", scan)
+        parent = manager._node_for_target(0)
+        child = manager._operations.submit(
+            PythonOperation(code='data * (2 if data.name == "signal" else 3)'),
+            {"data": Follow(parent.uid)},
+            placement="nest",
+            destination=parent.uid,
+            output_name="derived",
+        )
+        expected = scan.rename("signal") * 2
+        xr.testing.assert_identical(
+            manager._child_node(child).current_source_data(), expected
+        )
+        parent.name = "reference"
+        manager._flush_idle_work(force=True)
+        assert manager._operations.graph.is_stale(child)
+        code = copy_full_code_for_uid(monkeypatch, manager, child)
+        result = _exec_generated_code(code, {"signal": scan})
+        xr.testing.assert_identical(result["derived"], expected)
+
+
+@pytest.mark.parametrize("watched", [True, False])
+@pytest.mark.parametrize("observed", [True, False])
+def test_frame_with_new_axes_resets_only_incompatible_layout(
+    manager_context, watched, observed, monkeypatch
+):
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *args: pytest.fail(str(args[-1])),
+    )
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="raw")
+    volume = xr.concat([scan, scan + 10], dim="z")
+    with manager_context() as manager:
+
+        def send(data):
+            if watched:
+                manager._data_watched_update("scan", "kernel", data)
+            else:
+                manager._data_replace([data], [0])
+            manager._flush_idle_work(force=True)
+
+        send(scan)
+        node = manager._node_for_target(0)
+        if observed:
+            manager._operations.observe(node)
+        node.name = "cut"
+        node.slicer_area.transpose_main_image()
+        send(volume)
+        if watched:
+            assert node.watched
+        xr.testing.assert_identical(node.current_source_data(), volume.rename("cut"))
+        send(volume + 1)
+        xr.testing.assert_identical(
+            node.current_source_data(), (volume + 1).rename("cut")
+        )
+
+
+@pytest.mark.parametrize("watched", [True, False])
+def test_new_frame_keeps_layout_out_of_calculations(manager_context, tmp_path, watched):
+    from tests.interactive.imagetool.manager.provenance._common import _reopen_history
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="raw")
+    with manager_context() as manager:
+
+        def send(data):
+            if watched:
+                manager._data_watched_update("scan", "kernel", data)
+            else:
+                manager._data_replace([data], [0])
+            manager._flush_idle_work(force=True)
+
+        def check(node, expected):
+            manager._set_metadata_node(node)
+            for item in metadata_items(manager.metadata_derivation_list):
+                row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+                assert row.operation is None
+            xr.testing.assert_identical(
+                node.current_source_data(), expected.T.rename("cut")
+            )
+
+        send(scan)
+        node = manager._node_for_target(0)
+        manager._operations.observe(node)
+        node.name = "cut"
+        node.slicer_area.transpose_main_image()
+        check(node, scan)
+        send(scan + 10)
+        check(node, scan + 10)
+        check(_reopen_history(manager, 0, tmp_path / "scan.itws"), scan + 10)

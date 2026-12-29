@@ -15,7 +15,6 @@ from erlab._provenance._model import (
     _ProvenanceStepRef,
     recipe,
 )
-from erlab._provenance._operations import RenameOperation, TransposeOperation
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -170,8 +169,6 @@ def history_rows(
                         block_revision=current,
                         edit_owner_uid=owner,
                         is_display_filter=filtered,
-                        is_view_change=operands[0].data_role == "source"
-                        and isinstance(operation, TransposeOperation | RenameOperation),
                         script_input_path=path,
                         on_primary_chain=primary,
                         children=tuple(

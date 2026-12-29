@@ -56,8 +56,6 @@ from erlab.interactive.imagetool.manager._source_labels import (
 )
 from erlab.interactive.imagetool.manager._widgets import (
     _METADATA_DERIVATION_ACTIVATABLE_ROLE,
-    _METADATA_DERIVATION_CODE_ROLE,
-    _METADATA_DERIVATION_COPYABLE_ROLE,
     _METADATA_DERIVATION_INPUT_ROLE,
     _METADATA_DERIVATION_NUMBER_ROLE,
     _METADATA_DERIVATION_ROW_ROLE,
@@ -422,8 +420,10 @@ class _DetailsPanelController:
             if selected is None:
                 return
             operations = self._manager._operations
-            inputs = operations.graph.external_inputs(
-                selected, recorded=uid == "inputs:recorded"
+            inputs = (
+                operations.graph.recorded_inputs(selected)
+                if uid == "inputs:recorded"
+                else operations.graph.update_inputs(selected)
             )
             changed = operations.graph.changed_inputs(selected)
             label = self._manager.metadata_provenance_page.sources
@@ -500,16 +500,18 @@ class _DetailsPanelController:
         page = self._manager.metadata_provenance_page
         page.summary.show()
         page.title.set_full_text(node.display_text.replace(": ", " · ", 1))
-        sources = tuple(graph.external_inputs(uid))
+        sources = tuple(graph.update_inputs(uid))
         state = graph.source_state(uid)
         pending = state != "fresh"
-        used = tuple(graph.external_inputs(uid, recorded=True)) if pending else sources
+        used = tuple(graph.recorded_inputs(uid))
         text = self._source_links(
             used,
             changed=graph.changed_inputs(uid) if pending and len(used) > 1 else None,
         )
         if sources != used and sources:
-            text += "<br>On update  " + self._source_links(sources, recorded=False)
+            if text:
+                text += "<br>"
+            text += "On update  " + self._source_links(sources, recorded=False)
         page.sources.setText(text)
         page.sources.setVisible(bool(text))
 
@@ -936,8 +938,6 @@ class _DetailsPanelController:
         elif activation_reason and row.edit_ref is not None:
             tooltip_lines.extend(("", activation_reason))
         item.setToolTip(0, "\n".join(tooltip_lines))
-        item.setData(0, _METADATA_DERIVATION_CODE_ROLE, entry.code)
-        item.setData(0, _METADATA_DERIVATION_COPYABLE_ROLE, entry.copyable)
         item.setData(0, _METADATA_DERIVATION_ROW_ROLE, row)
         item.setData(0, _METADATA_DERIVATION_ACTIVATABLE_ROLE, can_activate)
         item.setData(0, _METADATA_DERIVATION_TARGET_ROWS_ROLE, target_rows)
@@ -1407,6 +1407,7 @@ class _DetailsPanelController:
                     entry[0],
                     entry[2].scope,
                     entry[2].script_input_path,
+                    entry[2].block_revision,
                 ),
             )
         ]
@@ -1519,32 +1520,6 @@ class _DetailsPanelController:
         except ReplayGraphError:
             return None
 
-    def _connecting_layouts(
-        self,
-        node: _ManagedWindowNode,
-        first: str | None,
-        last: str,
-    ) -> list[_ProvenanceDisplayRow]:
-        graph = self._manager._operations.graph
-        if first is None or first == last:
-            return []
-        inputs = graph.history_inputs(last)
-        if not inputs or inputs[0][1] == first:
-            return []
-        layouts = {
-            row.block_revision: row
-            for row in node.derivation_display_rows
-            if row.is_layout
-        }
-        chain = []
-        while inputs and inputs[0][1] != first:
-            current = inputs[0][1]
-            if current not in layouts:
-                return []
-            chain.append(layouts[current])
-            inputs = graph.history_inputs(current)
-        return chain[::-1] if inputs else []
-
     def _selected_derivation_steps(
         self,
     ) -> list[tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]]:
@@ -1552,7 +1527,9 @@ class _DetailsPanelController:
             tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]
         ] = []
         selected_refs: dict[
-            tuple[str, str, tuple[int, ...], _ProvenanceStepRef, str | None],
+            tuple[
+                str, str, tuple[int, ...], _ProvenanceStepRef, str | None, str | None
+            ],
             ToolProvenanceSpec,
         ] = {}
         root_order: list[QtWidgets.QTreeWidgetItem] = []
@@ -1574,10 +1551,6 @@ class _DetailsPanelController:
         for item in sorted(
             self._manager._selected_derivation_items(), key=input_first_order
         ):
-            if not item.data(0, _METADATA_DERIVATION_COPYABLE_ROLE) or not item.data(
-                0, _METADATA_DERIVATION_CODE_ROLE
-            ):
-                continue
             row = typing.cast(
                 "_ProvenanceDisplayRow", item.data(0, _METADATA_DERIVATION_ROW_ROLE)
             )
@@ -1586,20 +1559,33 @@ class _DetailsPanelController:
             if targets:
                 uid, row = targets[0]
             ref = row.replay_ref
-            if ref is None or ref.kind != "operation" or uid is None:
-                continue
-            node = self._manager._tool_graph.nodes.get(uid)
-            if node is None:
-                continue
+            if ref is None or ref.kind != "operation":
+                continue  # Source and file headings are not calculations.
+            if (
+                uid is None
+                or (node := self._manager._tool_graph.nodes.get(uid)) is None
+            ):
+                raise ReplayGraphError("The source window is no longer available.")
             spec = self._manager._provenance_edit_controller._display_spec_for_row(
                 node, row
             )
-            if spec is None:
-                continue
-            operation = spec._operation_for_ref(ref)
-            if operation is None:
-                continue
-            identity = (uid, row.scope, row.script_input_path, ref, row.revision_id)
+            if spec is None or (operation := spec._operation_for_ref(ref)) is None:
+                raise ReplayGraphError(
+                    "The selected step has changed. Select it again."
+                )
+            entry = operation.derivation_entry()
+            if not entry.copyable or not entry.code:
+                raise ReplayGraphError(
+                    f"Cannot copy the selected step {entry.label!r}."
+                )
+            identity = (
+                uid,
+                row.scope,
+                row.script_input_path,
+                ref,
+                row.revision_id,
+                row.block_revision,
+            )
             if identity in selected_refs:
                 if selected_refs[identity] != spec:
                     raise ReplayGraphError(
@@ -1611,15 +1597,28 @@ class _DetailsPanelController:
                 # Keep a hidden layout only when it connects two selected steps.
                 previous = selected[-1][2]
                 first = previous.block_revision or previous.revision_id
-                for layout in self._connecting_layouts(node, first, row.block_revision):
-                    editor = self._manager._provenance_edit_controller
-                    layout_spec = editor._display_spec_for_row(node, layout)
-                    if layout_spec is None or layout.replay_ref is None:
-                        raise ReplayGraphError("The recorded layout is unavailable.")
-                    index = typing.cast("int", layout.replay_ref.operation_index)
-                    selected.append(
-                        (uid, layout_spec, layout, layout_spec.steps[index])
+                if first is not None and first != row.block_revision:
+                    operations = self._manager._operations
+                    layouts = operations.graph.layouts_between(
+                        first, row.block_revision
                     )
+                    for depth, key in enumerate(layouts):
+                        layout = operations.revisions.recorded_spec(key)
+                        if layout is None:
+                            raise ReplayGraphError(
+                                "The recorded layout is unavailable."
+                            )
+                        link = replace(
+                            row,
+                            block_revision=key,
+                            revision_id=key,
+                            script_input_path=(
+                                *row.script_input_path,
+                                *((0,) * (len(layouts) - depth)),
+                            ),
+                            replay_ref=replace(ref, operation_index=0),
+                        )
+                        selected.append((uid, layout, link, layout.steps[0]))
             if row.is_display_filter:
                 # Replay both axis changes with the filter.
                 for index, step in enumerate(spec.steps):
@@ -1638,11 +1637,13 @@ class _DetailsPanelController:
 
     def _selected_derivation_step_payload(
         self,
+        scopes: list[SelectedProvenanceScope] | None = None,
     ) -> _ProvenanceStepsClipboardPayload | None:
-        try:
-            scopes = self._selected_derivation_scopes()
-        except ReplayGraphError:
-            return None
+        if scopes is None:
+            try:
+                scopes = self._selected_derivation_scopes()
+            except ReplayGraphError:
+                return None
         if not scopes or any(
             scope.input_scopes != {scope.spec.replay_primary_input: index - 1}
             for index, scope in enumerate(scopes)
@@ -1809,14 +1810,24 @@ class _DetailsPanelController:
         menu.exec(viewport.mapToGlobal(pos))
 
     def _copy_selected_derivation_code(self) -> None:
-        code = self._manager._selected_derivation_code()
-        if not code:
+        revisions = self._manager._provenance_revisions
+        try:
+            scopes = self._selected_derivation_scopes()
+            if not scopes:
+                return
+            code = selected_provenance_code(scopes, input_store=revisions)
+            payload = self._selected_derivation_step_payload(scopes)
+        except ReplayGraphError as exc:
+            self._manager._provenance_edit_controller._show_unavailable(str(exc))
             return
-        payload = self._selected_derivation_step_payload()
+        if not code:
+            self._manager._provenance_edit_controller._show_unavailable(
+                "Cannot copy all the selected calculations."
+            )
+            return
         if payload is None:
             erlab.interactive.utils.copy_to_clipboard(code)
             return
-        revisions = self._manager._provenance_revisions
         spec = revisions.portable_spec(payload.spec)
         payload_text = json.dumps(
             {
@@ -1965,32 +1976,6 @@ class _DetailsPanelController:
         owner = self._manager._tool_graph.nodes.get(record.source_owner_uid)
         return owner, record.provenance_spec
 
-    def _watched_checkpoint(self, key: str) -> tuple[str, ToolProvenanceSpec] | None:
-        source, _ = self._checkpoint_origin(key)
-        if (
-            not isinstance(source, _ImageToolWrapper)
-            or not source._watched_connected
-            or source._watched_varname is None
-        ):
-            return None
-        name = source._watched_varname
-        try:
-            if _notebook_name(name) != name:
-                return None
-        except (ValueError, ReplayGraphError):
-            return None
-        # Build the input from the live binding. Never emit saved script text.
-        graph = self._manager._operations.graph
-        if source.uid not in graph or key != graph.frame_input(source.uid)[0]:
-            return None
-        spec = source._watched_input_provenance_spec()
-        if spec is None or name == spec.active_name:
-            return None
-        record = self._manager._provenance_revisions.get(key)
-        if record is None or record.watch != (name, source._watched_uid):
-            return None
-        return name, spec
-
     def _checkpoint_name(self, key: str, reserved: set[str]) -> str | None:
         source, _ = self._checkpoint_origin(key)
 
@@ -2071,9 +2056,8 @@ class _DetailsPanelController:
             key = native.current_revision(node.uid)
             output_name = self._manager._operations.output_name(node.uid)
             with native.retain(key):
-                history = self._manager._provenance_revisions.recorded_history(
-                    {key: output_name}
-                )
+                store = self._manager._provenance_revisions
+                history = store.recorded_history({key: output_name})
                 lineage = history.lineage()
                 names = {}
                 watched_sources = {}
@@ -2086,10 +2070,10 @@ class _DetailsPanelController:
                             revision.backing.verify()
                             continue
                     if revision.producer is None:
-                        watched = self._watched_checkpoint(revision.revision_id)
-                        if watched is not None and watched[0] not in reserved:
+                        watched = store.watched_input(revision.revision_id)
+                        if watched is not None and watched.variable not in reserved:
                             watched_sources[revision.revision_id] = watched
-                            reserved.add(watched[0])
+                            reserved.add(watched.variable)
                             continue
                         if history.has_recorded_script_inputs(revision.revision_id):
                             continue
@@ -2100,7 +2084,7 @@ class _DetailsPanelController:
                     reserved.add(checkpoint_name)
                 # A prompt for another input can process a watch update.
                 if names and any(
-                    self._watched_checkpoint(revision_id) != binding
+                    store.watched_input(revision_id) != binding
                     for revision_id, binding in watched_sources.items()
                 ):
                     QtWidgets.QMessageBox.warning(
@@ -2116,10 +2100,7 @@ class _DetailsPanelController:
                         output_name=output_name,
                         source_names=names,
                         scripts=history.scripts,
-                        watched_sources={
-                            revision_id: spec
-                            for revision_id, (_, spec) in watched_sources.items()
-                        },
+                        watched_sources=watched_sources,
                     )
                 except ReplayGraphError as exc:
                     QtWidgets.QMessageBox.warning(

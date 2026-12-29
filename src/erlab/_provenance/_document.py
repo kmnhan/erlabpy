@@ -115,7 +115,7 @@ class _RecordedRevision(_Record):
 
     calculation: pydantic.NonNegativeInt | None
     operands: tuple[tuple[str, _Id], ...]
-    origins: tuple[tuple[str, ScriptInputDataRole, _Id | None], ...] = pydantic.Field(
+    origins: tuple[InputOrigin, ...] = pydantic.Field(
         default=(), exclude_if=lambda items: not items
     )
     backing: FileVersion | None = None
@@ -128,11 +128,7 @@ class _RecordedRevision(_Record):
         return cls(
             calculation=None if producer is None else calls.index(producer),
             operands=producer.inputs if isinstance(producer, Application) else (),
-            origins=tuple(
-                (item.slot, item.role, item.entry_id) for item in producer.origins
-            )
-            if isinstance(producer, Application)
-            else (),
+            origins=producer.origins if isinstance(producer, Application) else (),
             backing=record.backing,
             **fields,
         )
@@ -150,7 +146,7 @@ class _RecordedRevision(_Record):
         return Application(
             call.operation,
             self.operands,
-            origins=tuple(InputOrigin(*origin) for origin in self.origins),
+            origins=self.origins,
             code_owner=call.code_owner,
         )
 
@@ -1044,10 +1040,7 @@ class GraphDocument(_Record):
                     ),
                     code_owner=call.code_owner,
                     origins=tuple(
-                        InputOrigin(
-                            slot, role, window(uid) if uid is not None else None
-                        )
-                        for slot, role, uid in saved_revision.origins
+                        item.remap(window) for item in saved_revision.origins
                     ),
                 )
             else:
@@ -1220,11 +1213,7 @@ class GraphDocument(_Record):
                 staged._unfiltered_views[open_entries.get(old) or window(old)] = {
                     revision(view): revision(source) for view, source in views.items()
                 }
-        # Resolve every selector before pruning the outputs of a closed tool.
-        sources = {
-            uid: staged._entry_sources(entry) for uid, entry in staged._entries.items()
-        }
-        attach = _Publication(graph)
+        attach = _Publication(graph, restored=staged)
         # The same import can supply both an earlier calculation and the
         # window that uses it. Resolve these references before pruning closed data.
         if window_inputs is not None:
@@ -1248,10 +1237,7 @@ class GraphDocument(_Record):
                         ),
                     )
                 if inputs:
-                    reader = _PendingReader(inputs, auto=auto)
-                    attach.declarations[uid] = reader
-                    sources[uid] = reader.sources()
-        graph._check_cycles(sources)
+                    attach.declare(uid, _PendingReader(inputs, auto=auto))
         for uid, row in staged._entries.items():
             if row.tracked_inputs and not row.preview_unavailable:
                 accepted = records[row.revision_id].record.producer
@@ -1265,21 +1251,14 @@ class GraphDocument(_Record):
                 raise ValueError("Tool claims to use the current inputs")
         # A released workspace can already have declared readers. Use the same
         # edge replacement as a live edit, including when a recipe takes over.
-        attach.entries = staged._entries
-        attach.roots = staged._entry_roots
-        attach.stale = set(staged._stale)
         for old, request in self.pending_updates.items():
             if old in open_entries:
                 attach.requests[open_entries[old]] = request
-        for uid, parents in sources.items():
-            if uid in graph._declared:
-                if not staged.has_calculation(uid):
-                    continue
-                # Compare a recovered calculation only after all its bindings
-                # and equivalent unfiltered snapshots have been installed.
-                attach.declarations[uid] = None
+        for uid in graph._declared.keys() & staged._entries.keys():
+            if staged.has_calculation(uid):
+                attach.declare(uid, None)
                 attach.recheck.add(uid)
-            attach.index_sources(uid, None, parents)
+        attach.prepare()
         graph._unfiltered_views.update(staged._unfiltered_views)
         graph._files.update(staged._files)
         graph._revisions.update(staged._revisions)

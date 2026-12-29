@@ -22,6 +22,9 @@ from erlab._provenance._records import DeclaredInput, ToolInput
 class Scale:
     factor: int
 
+    def frame_action(self):
+        return None
+
     def input_slots(self):
         return ()
 
@@ -30,6 +33,9 @@ class Scale:
 
 
 class Add:
+    def frame_action(self):
+        return None
+
     def input_slots(self):
         return ("other",)
 
@@ -2871,15 +2877,13 @@ def test_tool_keeps_a_pending_file_separate_from_its_recorded_input(file_graph):
     key = graph.add_source("scan", original)
     source = EarlierStep(key, PendingRecipe(load))
     graph.register_tool("editor", (ToolInput("data", source, key, primary=True),), {})
-    assert list(graph.external_inputs("editor", recorded=True)) == []
-    assert list(graph.external_inputs("editor")) == [("file", load.source)]
+    assert list(graph.recorded_inputs("editor")) == []
+    assert list(graph.update_inputs("editor")) == [("file", load.source)]
     assert not reads
     xr.testing.assert_identical(graph.data(graph.current_revision("editor")), original)
     graph.reload("editor")
     assert reads == [str(path)]
-    assert list(graph.external_inputs("editor", recorded=True)) == [
-        ("file", load.source)
-    ]
+    assert list(graph.recorded_inputs("editor")) == [("file", load.source)]
     xr.testing.assert_identical(
         graph.data(graph.current_revision("editor")), xr.DataArray([1, 2])
     )
@@ -2909,8 +2913,8 @@ def test_reloading_a_calculation_advances_only_its_closed_file_input(
         assert graph.plan_update("fixed", command="reload").file_loads == ()
         graph.reload("live")
         graph.reload("fixed")
-        assert list(graph.external_inputs("live")) == [("file", load.source)]
-        assert list(graph.external_inputs("fixed")) == [("data", Pin(key))]
+        assert list(graph.update_inputs("live")) == [("file", load.source)]
+        assert list(graph.update_inputs("fixed")) == [("data", Pin(key))]
         graph.set_checkpoint_stale("live", stale=True)
         graph.refresh("live")
         xr.testing.assert_identical(
@@ -6915,7 +6919,7 @@ def test_followed_target_outlives_window_without_an_open_view(graph):
     assert not graph.is_stale("editor")
     assert graph.followers("sample") == ()
     assert graph.followed_entries("editor") == {"raw"}
-    assert list(graph.external_inputs("editor")) == [("scan", Follow("raw"))]
+    assert list(graph.update_inputs("editor")) == [("scan", Follow("raw"))]
     graph.remove_entry("sample")
     assert not graph.is_stale("editor")
     assert graph.tool_target("editor", "sample").revision_id == "new-sample"
@@ -9543,3 +9547,107 @@ def test_manual_edit_uses_displayed_input_even_when_parent_is_cancelled():
     saved = graph.tool_application("second")
     assert dict(saved.inputs) == {"data": key}
     assert graph.data(graph.current_revision("second")).name == "manual"
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_layout_separates_recorded_and_pending_operands(graph, override):
+    from erlab._provenance._graph import CapturedCheckpoint
+    from erlab._provenance._operations import ArithmeticOperation, TransposeOperation
+
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    for uid, data in (("A", scan), ("B", scan * 2), ("C", scan * 3)):
+        graph.add_source(uid, data)
+
+    def difference(other):
+        return Recipe.bind(
+            ArithmeticOperation(symbol="-"), Follow("A"), other=Follow(other)
+        )
+
+    graph.derive("result", difference("B"))
+    graph.set_recipe("result", difference("C"))
+    if override:
+        graph.replace_frames(
+            [CapturedCheckpoint("result", "manual", scan + 10)], on_commit=lambda: None
+        )
+    graph.apply_layout({"result": TransposeOperation(dims=("y", "x"))})
+    expected = scan + 10 if override else -scan
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("result")), expected.T
+    )
+    assert graph.followers("B") == ()
+    assert graph.followers("C") == ("result",)
+    assert tuple(graph.update_inputs("result")) == (
+        ("data", Follow("A")),
+        ("other", Follow("C")),
+    )
+    recorded = tuple(graph.recorded_inputs("result"))
+    assert recorded == (
+        () if override else (("data", Follow("A")), ("other", Follow("B")))
+    )
+    xr.testing.assert_identical(graph.data(graph.refresh("result")), (-2 * scan).T)
+
+
+def test_publication_checks_the_final_bindings_together(graph):
+    from dataclasses import replace
+
+    from erlab._provenance._graph import _Publication
+
+    scan = xr.DataArray([1.0, 2.0])
+    graph.add_source("scan", scan)
+    graph.derive("cut", Recipe.bind(Scale(2), Follow("scan")))
+    graph.derive("image", Recipe.bind(Scale(2), Follow("cut")))
+
+    def bind(pairs):
+        update = _Publication(graph)
+        for uid, parent in pairs:
+            entry = graph.entry(uid)
+            data = graph.data(entry.revision_id)
+            proposed = replace(entry, recipe=Recipe.bind(Scale(2), Follow(parent)))
+            update.bind(proposed, data, data)
+        update.commit()
+
+    # The first change alone would be cyclic. Both are valid together.
+    bind([("cut", "image"), ("image", "scan")])
+    assert graph.followers("image") == ("cut",)
+    assert graph.followers("scan") == ("image",)
+    assert not graph.followers("cut")
+    with pytest.raises(ValueError, match="cycle"):
+        bind([("scan", "cut"), ("image", "scan")])
+    assert graph.followers("image") == ("cut",)
+    assert graph.followers("scan") == ("image",)
+    assert not graph.live_sources("scan")
+
+
+def test_layout_rejects_rebinding_before_installation(monkeypatch):
+    from contextlib import contextmanager
+
+    from erlab._provenance._operations import RenameOperation, TransposeOperation
+
+    installs = []
+
+    @contextmanager
+    def install(updates):
+        installs.append(updates)
+        yield Installation()
+
+    graph = ProvenanceGraph(install=install)
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    graph.add_source("scan", scan)
+    graph.add_source("other", scan + 100)
+    before = graph.derive("cut", Recipe.bind(Scale(2), Follow("scan")), auto=True)
+    installs.clear()
+    record = graph._record_unary
+
+    def wrong_parent(parent, key, operation, binding, **kwargs):
+        return record(parent, key, operation, Follow("other"), **kwargs)
+
+    monkeypatch.setattr(graph, "_record_unary", wrong_parent)
+    with pytest.raises(ValueError, match="layout"):
+        graph.apply_layout(
+            {"cut": TransposeOperation(), "scan": RenameOperation(name="new")}
+        )
+    assert not installs
+    assert graph.current_revision("cut") == before
+    assert graph.entry("cut").auto
+    assert graph.followers("scan") == ("cut",)
+    assert not graph.followers("other")

@@ -52,9 +52,11 @@ from erlab._provenance._files import (
     _load_source_details_from_provenance,
     _LoadFunc,
     _LoadSourceDetails,
+    _needs_float64_cast,
     _parse_serialized_file_data_selection,
     _registered_local_callable_loader,
 )
+from erlab._provenance._records import WatchedInput
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._revision_history import history_rows
@@ -1334,16 +1336,19 @@ class _ManagedWindowNode(QtCore.QObject):
             manual
             and name_changed
             and self.is_imagetool
-            and (self.graph.declared_inputs(self.uid) or self.uid in self.graph)
+            and (
+                self.graph.needs_capture(self.uid)
+                or (
+                    self.imagetool is not None
+                    and not self.slicer_area._has_delayed_acquisition
+                )
+            )
         ):
             from erlab._provenance._operations import RenameOperation
 
-            # A hidden recorded calculation still has an accepted graph value.
-            # Obtain its view without showing it. Untracked titles stay metadata.
-            area = self.manager.get_imagetool(self.uid).slicer_area
             operation = RenameOperation(name=_normalize_dataarray_name(name))
             self.manager._operations.apply_layout(
-                [(self, operation, area.history_suppressed())]
+                [(self, operation, contextlib.nullcontext())]
             )
             return
         if self.imagetool is not None:
@@ -1372,14 +1377,7 @@ class _ManagedWindowNode(QtCore.QObject):
         ):
             self.imagetool.setWindowTitle(self.label_text)
             return
-        slicer_area._data = slicer_area._data.rename(data_name)
-        slicer_area.array_slicer.set_array(
-            slicer_area.array_slicer._obj.rename(data_name), validate=False
-        )
-        if slicer_area._accepted_filter_data is not None:
-            slicer_area._accepted_filter_data = (
-                slicer_area._accepted_filter_data.rename(data_name)
-            )
+        self._install_name(data_name)
         if record_provenance:
             self._record_data_rename_provenance(data_name)
         self._advance_snapshot_token(defer_refresh=True)
@@ -1389,6 +1387,39 @@ class _ManagedWindowNode(QtCore.QObject):
             _ManagedNodeChange.PRESENTATION | _ManagedNodeChange.DEPENDENTS
         )
         self.manager._mark_node_state_dirty(self.uid)
+
+    def _install_name(self, name: str | None) -> None:
+        self._name = name or ""
+        self._invalidate_info_text_cache()
+        self._pending_workspace_metadata_cache = None
+        if self.imagetool is None:
+            return
+        area = self.slicer_area
+        area._data = area._data.rename(name)
+        slicer = area.array_slicer
+        slicer._obj = slicer._obj.rename(name)
+        slicer._reset_property_cache("_physical_obj")
+        if area._applied_filter_data is not None:
+            area._applied_filter_data = area._applied_filter_data.rename(name)
+        if area._accepted_filter_data is not None:
+            area._accepted_filter_data = area._accepted_filter_data.rename(name)
+
+    def _stage_rename(
+        self, rollback: contextlib.ExitStack, name: str | None
+    ) -> Callable[[], None]:
+        """Keep the current pixels and defer the new title until graph commit."""
+        rollback.callback(self._install_name, _normalize_dataarray_name(self.name))
+        self._install_name(name)
+
+        def publish() -> None:
+            if self.imagetool is not None:
+                self.imagetool.setWindowTitle(self.label_text)
+            self._schedule_snapshot_token_refresh(defer_refresh=True)
+            self._notify_change(
+                _ManagedNodeChange.PRESENTATION | _ManagedNodeChange.DEPENDENTS
+            )
+
+        return publish
 
     def _record_data_rename_provenance(self, name: str | None) -> None:
         spec = self.provenance_spec
@@ -2418,7 +2449,7 @@ class _ManagedWindowNode(QtCore.QObject):
             # The graph will bind this display directly to its source.
             spec = (
                 None
-                if graph_owned and view is not None
+                if graph_owned and (view is not None or watched_source)
                 else self.provenance_for_role(data_role)
             )
             area = self.slicer_area if self.imagetool is not None else None
@@ -2445,13 +2476,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 spec,
                 backing=backing,
                 graph_owned=graph_owned,
-                watch=(self._watched_varname, self._watched_uid)
-                if watched_source
-                and isinstance(self, _ImageToolWrapper)
-                and self._watched_varname is not None
-                and self._watched_uid is not None
-                and self._watched_connected
-                else None,
                 output_alias=output_alias,
                 source_owner_uid=self.uid,
                 primary_revision_id=(
@@ -3209,7 +3233,9 @@ class _ManagedWindowNode(QtCore.QObject):
                 )
         with self._suspend_descendant_propagation(), self._suspend_snapshot_updates():
             if restored_revision_id is None:
-                self.slicer_area.replace_source_data(data, auto_compute=materialize)
+                self.slicer_area.set_data(
+                    data, auto_compute=materialize, source_replaced=True
+                )
             else:
                 self.slicer_area._replace_recorded_source(data)
             if view is not None:
@@ -3787,7 +3813,7 @@ class _ManagedWindowNode(QtCore.QObject):
             return int(QtWidgets.QDialog.DialogCode.Rejected)
 
         state = self._source_update_dialog_state()
-        sources = tuple(self.graph.external_inputs(self.uid))
+        sources = tuple(self.graph.update_inputs(self.uid))
         has_live = any(
             isinstance(source, Follow)
             and source.entry_id in self.manager._tool_graph.nodes
@@ -4002,42 +4028,21 @@ class _ImageToolWrapper(_ManagedWindowNode):
     def _load_source_input_dtype(self) -> np.dtype[typing.Any] | None:
         return self._source_input_dtype
 
-    def _watched_input_provenance_spec(
-        self,
-        *,
-        source_input_dtype: np.dtype[typing.Any] | str | None = None,
-    ) -> ToolProvenanceSpec | None:
-        varname = self._watched_varname
+    def _watched_input(self) -> WatchedInput | None:
         if (
-            not self.watched
-            or varname is None
-            or not varname.isidentifier()
-            or keyword.iskeyword(varname)
+            self._provenance_spec is not None
+            or self._source_spec is not None
+            or not self._watched_connected
+            or self._watched_varname is None
+            or self._watched_uid is None
         ):
             return None
-        seed_source = varname
-        input_dtype = (
-            self._source_input_dtype
-            if source_input_dtype is None
-            else np.dtype(source_input_dtype)
+        return WatchedInput(
+            self._watched_varname,
+            self._watched_uid,
+            _normalize_dataarray_name(self.name),
+            _needs_float64_cast(self._source_input_dtype),
         )
-        if input_dtype not in (
-            None,
-            np.dtype(np.float32),
-            np.dtype(np.float64),
-        ):
-            seed_source = f"{seed_source}.astype(np.float64)"
-        spec = script(
-            start_label=f"Start from watched variable {varname!r}",
-            seed_code=f"derived = {seed_source}",
-            active_name="derived",
-        )
-        return spec.append_final_rename(_normalize_dataarray_name(self.name))
-
-    def _watched_root_provenance_spec(self) -> ToolProvenanceSpec | None:
-        if self._provenance_spec is not None or self._source_spec is not None:
-            return None
-        return self._watched_input_provenance_spec()
 
     @property
     def provenance_spec(
@@ -4046,7 +4051,18 @@ class _ImageToolWrapper(_ManagedWindowNode):
         base_provenance = super().provenance_spec
         if base_provenance is not None:
             return base_provenance
-        return self._watched_root_provenance_spec()
+        watch = self._watched_input()
+        if (
+            watch is None
+            or not watch.variable.isidentifier()
+            or keyword.iskeyword(watch.variable)
+        ):
+            return None
+        return script(
+            start_label=f"Start from watched variable {watch.variable!r}",
+            seed_code=f"derived = {watch.expression()}",
+            active_name="derived",
+        )
 
     @property
     def label_text(self) -> str:

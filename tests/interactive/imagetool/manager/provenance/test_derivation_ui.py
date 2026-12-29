@@ -618,9 +618,7 @@ def test_manager_provenance_tooltip_elides_long_labels(
         <= manager_details_panel._MAXIMUM_DERIVATION_TOOLTIP_WIDTH
     )
     assert tooltip_reason == activation_reason
-    assert (
-        item.data(0, manager_widgets._METADATA_DERIVATION_CODE_ROLE) == row.entry.code
-    )
+    assert item.data(0, manager_widgets._METADATA_DERIVATION_ROW_ROLE) == row
 
 
 def test_manager_provenance_tooltip_keeps_short_label(qtbot) -> None:
@@ -928,7 +926,9 @@ def test_manager_provenance_read_only_rows_keep_normal_contrast(
             is True
         )
         assert (
-            load_item.data(0, manager_widgets._METADATA_DERIVATION_COPYABLE_ROLE)
+            load_item.data(
+                0, manager_widgets._METADATA_DERIVATION_ROW_ROLE
+            ).entry.copyable
             is False
         )
         assert load_item.foreground(0).style() == QtCore.Qt.BrushStyle.NoBrush
@@ -948,8 +948,8 @@ def test_manager_provenance_read_only_rows_keep_normal_contrast(
         script_operation_item = None
         for item in metadata_items(manager.metadata_derivation_list, expand=False):
             if item.data(
-                0, manager_widgets._METADATA_DERIVATION_COPYABLE_ROLE
-            ) and not item.data(
+                0, manager_widgets._METADATA_DERIVATION_ROW_ROLE
+            ).entry.copyable and not item.data(
                 0, manager_widgets._METADATA_DERIVATION_ACTIVATABLE_ROLE
             ):
                 script_operation_item = item
@@ -1070,8 +1070,8 @@ def test_manager_provenance_row_activation_ignores_noneditable_row(
         item = None
         for candidate in metadata_items(manager.metadata_derivation_list, expand=False):
             if candidate.data(
-                0, manager_widgets._METADATA_DERIVATION_COPYABLE_ROLE
-            ) and not candidate.data(
+                0, manager_widgets._METADATA_DERIVATION_ROW_ROLE
+            ).entry.copyable and not candidate.data(
                 0, manager_widgets._METADATA_DERIVATION_ACTIVATABLE_ROLE
             ):
                 item = candidate
@@ -4869,7 +4869,7 @@ def test_rejected_edge_correction_preserves_derived_window(
                 dialog.launch_mode_combo.findData("replace")
             )
             owner, method = (
-                (child.slicer_area, "replace_source_data")
+                (child.slicer_area, "set_data")
                 if failure == "install"
                 else (manager._workspace_controller, "_commit_provenance_change")
             )

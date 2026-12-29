@@ -46,6 +46,7 @@ from erlab._provenance._files import (
     _file_loader,
     _legacy_dataarray_selection,
     _load_file_source_data,
+    _needs_float64_cast,
 )
 from erlab._provenance._graph import (
     BatchCalculationError,
@@ -75,6 +76,7 @@ from erlab._provenance._records import (
     DeclaredInput,
     PendingRecipe,
     ToolInput,
+    WatchedInput,
     script_input_declarations,
 )
 from erlab._provenance._trust import (
@@ -268,6 +270,7 @@ class _ManagedOperations(QtCore.QObject):
             plan_checkpoint=self._plan_checkpoint,
             refresh_declared=self._refresh_declared,
             snapshot_token=self._snapshot_token,
+            connected_watch=self._connected_watch,
             source_state_changed=self._source_state_changed,
         )
         self.revisions.bind_graph(self.graph)
@@ -456,6 +459,19 @@ class _ManagedOperations(QtCore.QObject):
             tool._use_graph_inputs(restored=True)
             if tool.isVisible():
                 tool._flush_restore_work(run_on_show_only=True)
+
+    def _connected_watch(self, uid: str) -> tuple[str, str] | None:
+        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+
+        node = self.manager._tool_graph.nodes.get(uid)
+        if (
+            isinstance(node, _ImageToolWrapper)
+            and node._watched_connected
+            and node._watched_varname is not None
+            and node._watched_uid is not None
+        ):
+            return node._watched_varname, node._watched_uid
+        return None
 
     def _snapshot_token(self, uid: str, role: ScriptInputDataRole) -> str | None:
         node = self.manager._tool_graph.nodes.get(uid)
@@ -989,6 +1005,14 @@ class _ManagedOperations(QtCore.QObject):
                 )
         self._tokens[uid] = node.snapshot_token
 
+    @staticmethod
+    def _watch(node: _ManagedWindowNode) -> WatchedInput | None:
+        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+
+        if isinstance(node, _ImageToolWrapper) and node._watched_connected:
+            return node._watched_input()
+        return None
+
     def history_checkpoint(
         self,
         node: _ManagedWindowNode,
@@ -1004,6 +1028,7 @@ class _ManagedOperations(QtCore.QObject):
             file_load=self._legacy_file_load(node),
             display=display,
             selection=selection,
+            watch=self._watch(node),
             inputs=()
             if selection is not None
             else self.graph.resolve_inputs(self._window_inputs(node)),
@@ -1119,6 +1144,7 @@ class _ManagedOperations(QtCore.QObject):
                     source_key,
                     self.revisions.graph_checkpoint(source_key),
                     file_load=self._legacy_file_load(node),
+                    watch=self._watch(node),
                     display=display,
                     rollback=observation,
                 )
@@ -1649,7 +1675,7 @@ class _ManagedOperations(QtCore.QObject):
                 data = prepared.data
                 if commit_watch is not None:
                     data = data.rename(_normalize_dataarray_name(node.name)).compute()
-                if uid not in self.graph and not self.graph.declared_inputs(uid):
+                if not self.graph.needs_capture(uid):
                     # No calculation has read this scan. Preserve lazy acquisition.
                     self.manager.get_imagetool(uid)
                     unobserved[uid] = data
@@ -1661,7 +1687,6 @@ class _ManagedOperations(QtCore.QObject):
                     data,
                     source_owner_uid=uid,
                     graph_owned=True,
-                    watch=watch,
                 )
                 rollback.callback(self.revisions.discard_unpublished, key)
                 frames.append(
@@ -1669,6 +1694,13 @@ class _ManagedOperations(QtCore.QObject):
                         uid,
                         key,
                         self.revisions._captured_data(key),
+                        watch=WatchedInput(
+                            *watch,
+                            typing.cast("str | None", data.name),
+                            _needs_float64_cast(prepared.source_dtype),
+                        )
+                        if watch is not None
+                        else None,
                         display=self.graph.display_filter(uid)
                         if commit_watch is not None
                         else None,
@@ -1713,7 +1745,9 @@ class _ManagedOperations(QtCore.QObject):
                 views.append((node, deliver))
                 with node.slicer_area.link_sync_suppressed():
                     if isinstance(change, xr.DataArray):
-                        node.slicer_area.replace_source_data(change, auto_compute=False)
+                        node.slicer_area.set_data(
+                            change, auto_compute=False, source_replaced=True
+                        )
                         node._legacy_source_history_id = None
                         node.set_displayed_provenance(None, advance_snapshot=False)
                         node._stage_snapshot_token()
@@ -1736,8 +1770,6 @@ class _ManagedOperations(QtCore.QObject):
         ],
     ) -> None:
         """Keep the windows and their undo transactions together until publication."""
-        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
-
         snapshots: dict[str, AbstractContextManager[None]] = {}
 
         with (
@@ -1753,13 +1785,8 @@ class _ManagedOperations(QtCore.QObject):
                 if uid in operations or uid in snapshots:
                     raise ValueError("Select each window only once.")
                 if (
-                    uid not in self.graph
-                    and not self.graph.declared_inputs(uid)
-                    and (
-                        not isinstance(node, _ImageToolWrapper)
-                        or not node.watched
-                        or node.slicer_area._has_delayed_acquisition
-                    )
+                    not self.graph.needs_capture(uid)
+                    and node.slicer_area._has_delayed_acquisition
                 ):
                     snapshots[uid] = layout
                     continue
@@ -1769,6 +1796,7 @@ class _ManagedOperations(QtCore.QObject):
                 placements.callback(self._placements.pop, uid)
             self.graph.apply_layout(
                 operations,
+                read_layout=self.revisions.checkpoint_layout,
                 snapshots=tuple(snapshots),
                 install_peers=self._install_snapshots(snapshots) if snapshots else None,
             )
@@ -2131,6 +2159,7 @@ class _ManagedOperations(QtCore.QObject):
         *,
         input_role: ScriptInputDataRole,
         output_name: str | None = None,
+        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
     ) -> None:
         """Apply a pasted workflow or change layout under the accepted filter."""
         if not operations:
@@ -2141,6 +2170,7 @@ class _ManagedOperations(QtCore.QObject):
                     operations,
                     {"data": Follow(uid, input_role)},
                     uid,
+                    reviewed_entries=reviewed_entries,
                 )
             ],
             placement="replace",
@@ -2211,6 +2241,7 @@ class _ManagedOperations(QtCore.QObject):
         sources: set[str] = set()
         recipes = {}
         placements = {}
+        reviewed = {}
         batch = len(targets) > 1
         selections = {}
         auto = {}
@@ -2275,14 +2306,24 @@ class _ManagedOperations(QtCore.QObject):
                 output_name,
                 label,
                 target.input_names,
-                reviewed_entries=tuple(
-                    replace(
-                        entry,
-                        location=recipes[uid].code_location
-                        + entry.location.removeprefix("operation"),
-                    )
-                    for entry in target.reviewed_entries
-                ),
+            )
+            if target.reviewed_entries:
+                reviewed[uid] = {
+                    entry.execution_identity() for entry in target.reviewed_entries
+                }
+
+        def bind_code(uid: str, entries: tuple[CodeTrustEntry, ...]) -> None:
+            # Only a new step in this submission can acquire the approval.
+            # Existing inputs keep their own owners even for identical code.
+            if not entries or uid not in reviewed:
+                return
+            if any(
+                entry.execution_identity() not in reviewed[uid] for entry in entries
+            ):
+                raise CancelledError("The reviewed code changed.")
+            placement = self._placements[uid]
+            self._placements[uid] = replace(
+                placement, reviewed_entries=placement.reviewed_entries + entries
             )
 
         try:
@@ -2297,6 +2338,7 @@ class _ManagedOperations(QtCore.QObject):
                 self.graph.submit(
                     recipes,
                     then=following,
+                    bind_code=bind_code if reviewed else None,
                     replace_existing=placement == "replace",
                     preserve_display=preserve_display,
                     auto=auto,
@@ -2477,7 +2519,9 @@ class _ManagedOperations(QtCore.QObject):
                     uid = update.entry_id
                     if uid in added:
                         notify_after_commit(self.manager._mark_node_added, uid)
-                    elif update.source_changed or update.calculation is not None:
+                    elif (
+                        update.source_changed and update.rename is None
+                    ) or update.calculation is not None:
                         notify_after_commit(self.manager._mark_node_data_dirty, uid)
                     else:
                         notify_after_commit(self.manager._mark_node_state_dirty, uid)
@@ -2632,7 +2676,15 @@ class _ManagedOperations(QtCore.QObject):
                             rollback.callback(self._remove_uncommitted_window, uid)
                         elif update.calculation is None:
                             node = self.manager._node_for_target(uid)
-                            if node.is_imagetool:
+                            if update.rename is not None:
+                                self._install_preview(node, update, rollback)
+                                views.append(
+                                    node._stage_rename(
+                                        rollback,
+                                        update.rename.name,
+                                    )
+                                )
+                            elif node.is_imagetool:
                                 if node.imagetool is None:
                                     self.manager.get_imagetool(uid)
                                 keep_history = layout is not None or (
@@ -2672,6 +2724,7 @@ class _ManagedOperations(QtCore.QObject):
                             update.calculation is None
                             and key in self.revisions
                             and not self.revisions.has_data(key)
+                            and update.payload is not None
                         ):
                             # Revert can make an intermediate result the source again.
                             self.revisions.attach_checkpoint(key, update.data)
@@ -2822,7 +2875,10 @@ class _ManagedOperations(QtCore.QObject):
         ):
             spec = self.revisions.copy_provenance(update.revision.revision_id)
 
-        if node is not None and (
+        if update.rename is not None:
+            if node is None:
+                raise RuntimeError("The window closed before the rename")
+        elif node is not None and (
             checkpoint is not None
             or (destination is not None and destination.layout is not None)
             # Reverting the last edit reveals the original checkpoint. It
@@ -2891,7 +2947,7 @@ class _ManagedOperations(QtCore.QObject):
         if update.revision.revision_id not in self.revisions:
             self.revisions.adopt_result(
                 update.revision.revision_id,
-                update.data,
+                update.payload,
                 spec,
                 uid,
                 output_alias=alias,
@@ -2899,10 +2955,12 @@ class _ManagedOperations(QtCore.QObject):
             )
         if update.source_changed:
             node.restore_current_revision_id(update.revision.revision_id)
-        if update.display is not None or not update.source_changed:
-            self._install_display(node, update)
+        if update.rename is not None or (
+            update.display is None and update.source_changed
+        ):
+            self._bind_display(node, update)
         else:
-            node.bind_displayed_revision(update.revision.revision_id)
+            self._install_display(node, update)
         self._tokens[uid] = node.snapshot_token
 
     def _install_display(
@@ -2926,11 +2984,15 @@ class _ManagedOperations(QtCore.QObject):
                     accept=True,
                 )
         node._advance_displayed_snapshot_token(defer_refresh=True)
+        self._bind_display(node, update)
+
+    def _bind_display(self, node: _ManagedWindowNode, update: EvaluatedEntry) -> None:
+        displayed = update.display
         if displayed is None:
             key = update.revision.revision_id
         else:
             key = displayed.revision.revision_id
-            self.revisions.adopt_result(key, displayed.data, None, node.uid)
+            self.revisions.adopt_result(key, displayed.payload, None, node.uid)
         node.bind_displayed_revision(key)
 
     def input_label(self, binding: Follow | Pin | FileSource) -> str:

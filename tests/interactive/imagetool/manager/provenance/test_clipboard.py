@@ -95,6 +95,13 @@ from tests.interactive.imagetool.manager.provenance._common import (
 
 
 @pytest.fixture
+def approve_pasted_code(monkeypatch):
+    from erlab.interactive._code_trust import _ui
+
+    monkeypatch.setattr(_ui, "confirm_code_trust", lambda *_args, **_kwargs: True)
+
+
+@pytest.fixture
 def derivation_panel(qtbot, monkeypatch):
     def make_panel(
         *,
@@ -400,26 +407,9 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
 
 
 def test_manager_selected_derivation_step_payload_filters_rows() -> None:
-    class _NonLiveOperation(ToolProvenanceOperation):
-        live_applicable: typing.ClassVar[bool] = False
-
-    def item(
-        row: _ProvenanceDisplayRow,
-        *,
-        copyable: bool = True,
-        code: str | None = "derived = data",
-    ) -> QtWidgets.QTreeWidgetItem:
+    def item(row: _ProvenanceDisplayRow) -> QtWidgets.QTreeWidgetItem:
         tree_item = QtWidgets.QTreeWidgetItem()
         tree_item.setData(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE, row)
-        tree_item.setData(
-            0,
-            manager_details_panel._METADATA_DERIVATION_COPYABLE_ROLE,
-            copyable,
-        )
-        tree_item.setData(0, manager_details_panel._METADATA_DERIVATION_CODE_ROLE, code)
-        tree_item.setData(
-            0, manager_details_panel._METADATA_DERIVATION_TARGET_ROWS_ROLE, ()
-        )
         return tree_item
 
     operation_ref = _ProvenanceStepRef("operation", operation_index=0)
@@ -440,10 +430,6 @@ def test_manager_selected_derivation_step_payload_filters_rows() -> None:
     )
     non_copyable_script_row = _ProvenanceDisplayRow(
         DerivationEntry("non-copyable script", None),
-        replay_ref=operation_ref,
-    )
-    non_live_row = _ProvenanceDisplayRow(
-        DerivationEntry("non-live", None),
         replay_ref=operation_ref,
     )
     bound_row_a = _ProvenanceDisplayRow(
@@ -483,16 +469,12 @@ def test_manager_selected_derivation_step_payload_filters_rows() -> None:
             active_name="b",
         ),
         missing_operation_row: full_data(QSelAggregationOperation(dims=("x",))),
-        non_copyable_script_row: types.SimpleNamespace(
-            kind="full",
-            _operation_for_ref=lambda _ref: ScriptCodeOperation(
-                label="hidden script",
-                code="derived = data",
-                copyable=False,
+        non_copyable_script_row: script(
+            ScriptCodeOperation(
+                label="hidden script", code="derived = data", copyable=False
             ),
-        ),
-        non_live_row: types.SimpleNamespace(
-            kind="full", _operation_for_ref=lambda _ref: _NonLiveOperation()
+            start_label="Start",
+            active_name="derived",
         ),
         bound_row_a: bound_spec("shift-a"),
         bound_row_b: bound_spec("shift-b"),
@@ -519,27 +501,9 @@ def test_manager_selected_derivation_step_payload_filters_rows() -> None:
     assert controller._selected_derivation_step_payload() is None
 
     manager._metadata_node_uid = "node"
-    selected_items = [
-        item(_ProvenanceDisplayRow(DerivationEntry("start", None))),
-        item(
-            _ProvenanceDisplayRow(
-                DerivationEntry("file", None),
-                replay_ref=_ProvenanceStepRef("file_load"),
-            )
-        ),
-        item(script_row_a, copyable=False),
-        item(script_row_a, code=None),
-        item(
-            _ProvenanceDisplayRow(
-                DerivationEntry("no spec", None),
-                replay_ref=operation_ref,
-            )
-        ),
-        item(missing_operation_row),
-        item(non_copyable_script_row),
-        item(non_live_row),
-    ]
-    assert controller._selected_derivation_step_payload() is None
+    for invalid in (missing_operation_row, non_copyable_script_row):
+        selected_items = [item(script_row_a), item(invalid)]
+        assert controller._selected_derivation_step_payload() is None
 
     selected_items = [item(script_row_a), item(script_row_b)]
     assert controller._selected_derivation_step_payload() is None
@@ -989,45 +953,30 @@ def test_manager_metadata_missing_script_input_uses_neutral_label(
     assert "ImageTool 10" not in input_item.text(0)
 
 
-def test_manager_copy_selected_derivation_code_fallbacks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manager = types.SimpleNamespace(
-        _selected_derivation_code=lambda: "derived = data",
-        _provenance_revisions=_ProvenanceRevisionStore(),
-    )
-    controller = manager_details_panel._DetailsPanelController(
-        typing.cast("typing.Any", manager)
-    )
-
-    copied: list[str] = []
-    monkeypatch.setattr(
-        erlab.interactive.utils,
-        "copy_to_clipboard",
-        lambda text: copied.append(text) or text,
-    )
-    monkeypatch.setattr(
-        controller,
-        "_selected_derivation_step_payload",
-        lambda: None,
-    )
-    controller._copy_selected_derivation_code()
-    assert copied == ["derived = data"]
-
-    monkeypatch.setattr(
-        controller,
-        "_selected_derivation_step_payload",
-        lambda: manager_details_panel._ProvenanceStepsClipboardPayload(
-            spec=script(
-                QSelAggregationOperation(dims=("x",)),
-                start_label="Average data",
-                seed_code="derived = data",
-                active_name="derived",
-            ),
-        ),
-    )
-    monkeypatch.setattr(QtWidgets.QApplication, "clipboard", lambda: None)
-    controller._copy_selected_derivation_code()
+def test_copy_steps_rejects_an_unavailable_calculation(manager_context, monkeypatch):
+    scan = _provenance_paste_test_data("scan")
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(scan), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool((tools[0] * 2) + 1, manager=True, execute=False)
+        manager._set_metadata_node(manager._node_for_target(1))
+        rows = _application_rows(manager)
+        assert len(rows) == 2
+        select_metadata_rows(manager, rows)
+        editor = manager._provenance_edit_controller
+        resolve = editor._display_spec_for_row
+        monkeypatch.setattr(
+            editor,
+            "_display_spec_for_row",
+            lambda node, row: None if row.script_input_path else resolve(node, row),
+        )
+        refused = []
+        monkeypatch.setattr(editor, "_show_unavailable", refused.append)
+        clipboard = QtWidgets.QApplication.clipboard()
+        clipboard.setText("keep")
+        manager._copy_selected_derivation_code()
+        assert refused
+        assert clipboard.text() == "keep"
 
 
 def test_manager_unavailable_replay_details_skip_replayable_script_inputs() -> None:
@@ -2893,6 +2842,7 @@ def test_copied_interpolation_uses_file_backed_target_history_in_another_manager
         )
 
 
+@pytest.mark.usefixtures("approve_pasted_code")
 def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
     monkeypatch: pytest.MonkeyPatch,
     manager_context: Callable[
@@ -3072,6 +3022,7 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
         (1, "shifted", "correction", False, True),
     ],
 )
+@pytest.mark.usefixtures("approve_pasted_code")
 def test_manager_copied_primary_chain_connects_nested_outputs(
     depth: int,
     active_name: str,
@@ -3663,6 +3614,7 @@ def test_manager_copied_auxiliary_precedes_reused_bound_input(
         select_metadata_rows(manager, rows)
         code = manager._selected_derivation_code()
         assert code is not None
+        assert manager._details_panel._selected_derivation_step_payload() is None
         events: list[str] = []
         original_shift = erlab.analysis.transform.shift
 
@@ -3678,7 +3630,6 @@ def test_manager_copied_auxiliary_precedes_reused_bound_input(
         xr.testing.assert_identical(copied["derived"], expected)
         assert events == ["A", "X", "B"]
         assert ".copy(" not in code
-        assert manager._details_panel._selected_derivation_step_payload() is None
 
 
 def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
@@ -4297,6 +4248,7 @@ def test_manager_paste_structured_steps_preserves_source_binding(
         xr.testing.assert_identical(child_tool.slicer_area._data, expected(updated))
 
 
+@pytest.mark.usefixtures("approve_pasted_code")
 def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
     monkeypatch: pytest.MonkeyPatch,
     manager_context: Callable[
@@ -4440,6 +4392,7 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         assert child_node.source_spec is None
 
 
+@pytest.mark.usefixtures("approve_pasted_code")
 def test_manager_paste_script_steps_replays_from_current_output_name(
     monkeypatch: pytest.MonkeyPatch,
     manager_context: Callable[
@@ -4769,3 +4722,75 @@ def test_manager_assign_attrs_child_refreshes_from_operation(
         xr.testing.assert_identical(
             child_tool.slicer_area.displayed_data, updated.assign_attrs(attrs)
         )
+
+
+@pytest.mark.parametrize(
+    ("code", "signed"),
+    [("np.sqrt(data)", False), ("root = np.sqrt(data)\nresult = root", True)],
+)
+def test_copy_steps_keeps_python_between_native_steps(
+    manager_context, monkeypatch, tmp_path, code, signed
+):
+    from erlab._code_trust import CodeTrustReason
+    from erlab._provenance._operations import ArithmeticOperation, PythonOperation
+    from erlab.interactive._code_trust import _ui
+    from tests.interactive.imagetool.manager.provenance._common import _reopen_history
+
+    scan = xr.DataArray(np.full((3, 4), 5.0), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(scan), show=False)
+        parent = manager._node_for_target(0)
+        uid = manager._operations.submit(
+            ArithmeticOperation.from_scalar("*", 2),
+            {"data": Follow(parent.uid)},
+            then=(PythonOperation(code=code), ArithmeticOperation.from_scalar("+", 1)),
+            placement="nest",
+            destination=parent.uid,
+            output_name="derived",
+        )
+        node = manager._child_node(uid)
+        manager._set_metadata_node(node)
+        rows = _application_rows(manager)
+        assert len(rows) == 3
+        select_metadata_rows(manager, rows)
+        target = scan + 2
+        namespace, payload = _replay_selected_copy(manager, target)
+        expected = np.sqrt(target * 2) + 1
+        xr.testing.assert_identical(namespace["derived"], expected)
+        manager.tree_view.clearSelection()
+        index = manager.add_imagetool(_history_window(target), show=False)
+        if signed:
+            _reopen_history(manager, index, tmp_path / "approved.itws")
+            assert (
+                manager._workspace_state.code_trust.reason == CodeTrustReason.SIGNATURE
+            )
+            manager.tree_view.clearSelection()
+
+        def failed(title, exc, **kwargs):
+            raise exc
+
+        monkeypatch.setattr(manager._provenance_edit_controller, "_show_failed", failed)
+        reviews = []
+
+        def review(_parent, manifest, **_kwargs):
+            reviews.append([entry.code for entry in manifest.entries])
+            return len(reviews) == 2
+
+        monkeypatch.setattr(_ui, "confirm_code_trust", review)
+        before = manager._operations.graph.revision_ids
+        xr.testing.assert_identical(
+            _paste_copied_steps(manager, index, payload), target
+        )
+        assert manager._operations.graph.revision_ids == before
+        manager.tree_view.clearSelection()
+        pasted = _paste_copied_steps(manager, index, payload)
+        assert reviews == [[code], [code]]
+        xr.testing.assert_identical(pasted, expected)
+        graph = manager._operations.graph
+        source = graph.source_revision(manager._node_for_target(index).uid)
+        lineage = graph.recorded_lineage(source)
+        assert [step.producer.operation.op for step in lineage if step.producer] == [
+            "arithmetic",
+            "python",
+            "arithmetic",
+        ]

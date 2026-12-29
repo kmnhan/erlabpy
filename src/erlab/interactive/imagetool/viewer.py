@@ -19,7 +19,7 @@ import time
 import typing
 import uuid
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import numpy.typing as npt
@@ -75,6 +75,7 @@ from erlab.interactive._options.runtime import (
     initialize_plot_defaults,
 )
 from erlab.interactive.imagetool import _history, _kspace_ui
+from erlab.interactive.imagetool._colorlevels import image_display_dtype
 from erlab.interactive.imagetool._provenance._execution import (
     can_reload_with_trusted_code,
     can_reload_without_trust,
@@ -127,6 +128,7 @@ from erlab.interactive.imagetool.viewer_state import (
     PlotItemState,
     _ColorMapSettings,
     _prepare_input_data,
+    _PreparedInputData,
     _processed_ndim,
 )
 
@@ -177,8 +179,41 @@ class _PendingDisplay:
     keep_history: bool = False
 
 
-def _layout_command(command):
-    """Resolve the requested axes and start history on the accepted view."""
+def _single_input(data, parent: QtWidgets.QWidget) -> _PreparedInputData:
+    prepared = _prepare_input_data(data, parent)
+    if prepared is None:
+        raise ValueError("Opening high-dimensional data was canceled.")
+    if len(prepared) != 1:
+        raise ValueError(
+            "This object cannot be opened in a single window. Use the manager instead."
+        )
+    return prepared[0]
+
+
+def _display_source(
+    data: xr.DataArray, rad2deg: bool | Iterable[str], auto_compute: bool
+) -> xr.DataArray:
+    dtype = image_display_dtype(data.dtype)
+    if data.dtype != dtype:
+        data = data.astype(dtype)
+    if rad2deg:
+        angles = ("phi", "theta", "beta", "alpha", "chi", "xi")
+        dims = (
+            rad2deg if np.iterable(rad2deg) else [d for d in angles if d in data.dims]
+        )
+        data = data.assign_coords({d: np.rad2deg(data[d]) for d in dims})
+    if (
+        auto_compute
+        and data.chunks is not None
+        and data.nbytes * 1e-6
+        < erlab.interactive.options.model.io.dask.compute_threshold
+    ):
+        return data.compute()
+    return data
+
+
+def _manager_command(command):
+    """Run a viewer command after delivery of the previous graph change."""
 
     @functools.wraps(command)
     def request(self, *args, **kwargs):
@@ -2227,7 +2262,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         return True
 
     @QtCore.Slot()
-    @_layout_command
+    @_manager_command
     @suppress_history
     def undo(self) -> None:
         """Undo the most recent action."""
@@ -2242,7 +2277,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._emit_change(self.sigHistoryChanged)
 
     @QtCore.Slot()
-    @_layout_command
+    @_manager_command
     @suppress_history
     def redo(self) -> None:
         """Redo the most recently undone action."""
@@ -2877,19 +2912,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
             ):
                 _file_backing.verify()
             data = _guard_file_variables(data, _file_backing)
-        prepared_data = _prepare_input_data(data, self)
-        if prepared_data is None:
-            raise ValueError("Opening high-dimensional data was canceled.")
-        darr_list = [prepared.data for prepared in prepared_data]
-        if len(darr_list) > 1:
-            raise ValueError(
-                "This object cannot be opened in a single window. "
-                "Use the manager instead."
-            )
+        prepared = _single_input(data, self)
         if not preparation_operations:
-            preparation_operations = prepared_data[0].operations
+            preparation_operations = prepared.operations
         data_resource_closer = (
-            _repeatable_xarray_resource_closer(darr_list[0]) or input_resource_closer
+            _repeatable_xarray_resource_closer(prepared.data) or input_resource_closer
         )
 
         self._file_path = pathlib.Path(file_path) if file_path is not None else None
@@ -2922,8 +2949,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         else:
             n_cursors_old = 1
 
-        data = darr_list[0]
-        self._source_input_dtype = prepared_data[0].source_dtype
+        data = prepared.data
+        self._source_input_dtype = prepared.source_dtype
         call = None
         if _file_backing is not None and not rad2deg and not preparation_operations:
             resolved = _resolve_load_func(
@@ -2936,31 +2963,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
             if _file_backing is None
             else _FileInput(_file_backing, call, data.name, data.dims)
         )
-        data = data.copy(deep=False)
-
-        if data.dtype not in (np.float32, np.float64):
-            data = data.astype(np.float64)
-
-        if not rad2deg:
-            source = data
-        else:
-            if np.iterable(rad2deg):
-                conv_dims = rad2deg
-            else:
-                conv_dims = [
-                    d
-                    for d in ("phi", "theta", "beta", "alpha", "chi", "xi")
-                    if d in data.dims
-                ]
-            source = data.assign_coords({d: np.rad2deg(data[d]) for d in conv_dims})
-
-        if (
-            auto_compute
-            and source.chunks is not None
-            and (source.nbytes * 1e-6)
-            < erlab.interactive.options.model.io.dask.compute_threshold
-        ):
-            source = source.compute()
+        source = _display_source(data.copy(deep=False), rad2deg, auto_compute)
+        if data.chunks is not None and source.chunks is None:
             if self._file_path is not None:
                 self._load_preparation_operations += (ComputeOperation(),)
             if data_resource_closer is not None:
@@ -3086,7 +3090,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         def restore() -> None:
             # The controls still show the accepted state.
             with QtCore.QSignalBlocker(self), QtCore.QSignalBlocker(self.array_slicer):
-                self.replace_source_data(source, auto_compute=False)
+                self.set_data(source, auto_compute=False, source_replaced=True)
                 if view is not None and filtered is not None:
                     self._apply_filter_result(
                         filtered, view.apply, update=False, view=view, accept=True
@@ -3143,6 +3147,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._emit_change(self.sigSourceDataChanged)
         self._emit_change(self.sigSourceDataReplaced, self._tool_source_parent_data())
 
+    @_manager_command
     def replace_source_data(
         self,
         data: xr.DataArray | npt.NDArray,
@@ -3154,8 +3159,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         emit_edited: bool = False,
         _file_backing: FileVersion | None = None,
-        _restore_file_checkpoint: bool = False,
-        _keep_layout: bool = True,
     ) -> None:
         """Replace the underlying source data and notify bound child tools.
 
@@ -3163,18 +3166,25 @@ class ImageSlicerArea(QtWidgets.QWidget):
         ``emit_edited`` to indicate that the replacement should also be treated as a
         user edit for watcher propagation.
         """
-        self.set_data(
-            data,
-            rad2deg=rad2deg,
-            _file_backing=_file_backing,
-            _restore_file_checkpoint=_restore_file_checkpoint,
-            file_path=file_path,
-            load_func=load_func,
-            preparation_operations=preparation_operations,
-            auto_compute=auto_compute,
-            source_replaced=True,
-            _keep_layout=_keep_layout,
-        )
+        manager = self._manager_instance if self._in_manager else None
+        if manager is not None and file_path is None and load_func is None:
+            node = manager.node_from_slicer_area(self)
+            if node is None:
+                raise RuntimeError("The window closed before replacement")
+            prepared = _single_input(data, self)
+            source = _display_source(prepared.data, rad2deg, auto_compute)
+            manager._operations.replace_frames({node: replace(prepared, data=source)})
+        else:
+            self.set_data(
+                data,
+                rad2deg=rad2deg,
+                _file_backing=_file_backing,
+                file_path=file_path,
+                load_func=load_func,
+                preparation_operations=preparation_operations,
+                auto_compute=auto_compute,
+                source_replaced=True,
+            )
         if emit_edited:
             self._emit_change(self.sigDataEdited)
 
@@ -3188,8 +3198,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         restore_file_checkpoint: bool = False,
     ) -> None:
         """Install a recorded array with its calculation layout intact."""
-        self.replace_source_data(
+        self.set_data(
             data,
+            source_replaced=True,
             file_path=file_path,
             load_func=load_func,
             auto_compute=False,
@@ -3712,7 +3723,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             kwargs = {**kwargs, "auto_compute": False}
         accepted_filter_operation = self._accepted_filter_provenance_operation
         if accepted_filter_operation is None:
-            self.replace_source_data(data, **kwargs)
+            self.set_data(data, source_replaced=True, **kwargs)
             return
 
         view = self._replacement_filter(accepted_filter_operation, data)
@@ -4328,7 +4339,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.state = state
 
     @QtCore.Slot(int, int)
-    @_layout_command
+    @_manager_command
     @link_slicer
     @record_history
     def swap_axes(self, ax1: int, ax2: int) -> LinkSyncResult | None:

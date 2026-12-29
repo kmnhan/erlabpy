@@ -194,7 +194,7 @@ class _LineageController:
         return (
             "\n".join(
                 f"{slot}: {operations.input_label(binding)}"
-                for slot, binding in operations.graph.external_inputs(uid)
+                for slot, binding in operations.graph.update_inputs(uid)
             )
             or None
         )
@@ -1290,8 +1290,9 @@ class _LineageController:
             closed.update(
                 uid
                 for record in document.revisions.values()
-                for _, _, uid in record.origins
-                if uid is not None and uid not in loaded_targets_by_uid
+                for origin in record.origins
+                if (uid := origin.entry_id) is not None
+                and uid not in loaded_targets_by_uid
             )
         for uid in closed:
             if replace and uid not in self._manager._tool_graph.nodes:

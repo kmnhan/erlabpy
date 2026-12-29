@@ -154,8 +154,10 @@ class MetadataField(pydantic.BaseModel):
 
     def operation(self, value: typing.Any) -> ToolProvenanceOperation:
         if self.kind == "attribute":
-            return AssignAttrsOperation(attrs={self.name: value})
-        return AssignScalarCoordOperation(coord_name=self.name, value=value)
+            return AssignAttrsOperation(attrs={self.name: value}, per_frame=True)
+        return AssignScalarCoordOperation(
+            coord_name=self.name, value=value, per_frame=True
+        )
 
 
 class MetadataFieldWidth(pydantic.BaseModel):
@@ -1940,7 +1942,7 @@ class _MetadataEditorController(QtCore.QObject):
                     attrs = dict(replacement.attrs)
                     attrs.pop(edit.field.name, None)
                     replacement = (
-                        AssignAttrsOperation(attrs=attrs, group=replacement.group)
+                        replacement.model_copy(update={"attrs": attrs})
                         if attrs
                         else None
                     )
@@ -1964,8 +1966,8 @@ class _MetadataEditorController(QtCore.QObject):
                 if isinstance(replacement, AssignAttrsOperation):
                     attrs = dict(replacement.attrs)
                     attrs[edit.field.name] = edit.value
-                    replacement = AssignAttrsOperation(
-                        attrs=attrs, group=replacement.group
+                    replacement = replacement.model_copy(
+                        update={"attrs": attrs, "per_frame": True}
                     )
                 else:
                     replacement = operation.model_copy(
@@ -1980,7 +1982,9 @@ class _MetadataEditorController(QtCore.QObject):
 
         added_operations = [*added_coords]
         if added_attrs:
-            added_operations.append(AssignAttrsOperation(attrs=added_attrs))
+            added_operations.append(
+                AssignAttrsOperation(attrs=added_attrs, per_frame=True)
+            )
         if not replacements and not added_operations:
             return None
         if (

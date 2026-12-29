@@ -2846,12 +2846,29 @@ def test_window_title_observes_accepted_name(manager_context, tmp_path):
         assert set(events) == {"renamed"}
 
 
-def test_rename_hidden_recorded_source(manager_context, tmp_path):
+@pytest.mark.parametrize("filtered", [False, True])
+def test_rename_hidden_recorded_source(
+    manager_context, tmp_path, monkeypatch, filtered
+):
+    from erlab.interactive.imagetool.manager._revisions import _RevisionCheckpointSource
+
+    reads = []
+    read = _RevisionCheckpointSource.read_data
+
+    def read_data(self, **kwargs):
+        reads.append(self.group_path)
+        return read(self, **kwargs)
+
     with manager_context() as manager:
         index, scan, _ = _open_fit_scan(manager, tmp_path)
         source = manager._node_for_target(index)
         uid = source.uid
         manager._operations.observe(source)
+        expected = scan
+        if filtered:
+            operation = BoxcarFilterOperation(size={"x": 3})
+            source.slicer_area.apply_filter_operation(operation)
+            expected = operation.apply(scan)
         source.imagetool.hide()
         workspace = manager._workspace_controller
         path = tmp_path / "rename.itws"
@@ -2861,11 +2878,23 @@ def test_rename_hidden_recorded_source(manager_context, tmp_path):
         )
         node = manager._node_for_target(uid)
         assert node.imagetool is None
-        node.name = "accepted"
+        with monkeypatch.context() as patch:
+            patch.setattr(_RevisionCheckpointSource, "read_data", read_data)
+            node.name = "first"
+            node.name = "accepted"
+            manager._flush_idle_work(force=True)
+        assert node.imagetool is None
+        assert not reads
+        workspace.saving._save_workspace_document(path)
+        assert node.imagetool is None
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
         graph = manager._operations.graph
-        expected = scan.rename("accepted")
-        xr.testing.assert_identical(graph.data(graph.current_revision(uid)), expected)
-        _check_layout(manager, [uid], expected)
+        xr.testing.assert_identical(
+            graph.data(graph.source_revision(uid)), scan.rename("accepted")
+        )
+        _check_layout(manager, [uid], expected.rename("accepted"))
         assert not manager.get_imagetool(uid).isVisible()
 
 

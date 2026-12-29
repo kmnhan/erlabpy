@@ -182,7 +182,6 @@ class _ProvenanceDisplayRow:
     block_revision: str | None = None
     edit_owner_uid: str | None = None
     is_display_filter: bool = False
-    is_view_change: bool = False
     operation: ToolProvenanceOperation | None = field(
         default=None, compare=False, repr=False
     )
@@ -199,9 +198,9 @@ class _ProvenanceDisplayRow:
 
     @property
     def is_layout(self) -> bool:
-        return self.is_view_change or (
-            self.operation is not None
-            and _operation_is(self.operation, "chunk", "compute")
+        return self.operation is not None and self.operation.frame_action() in (
+            "layout",
+            "storage",
         )
 
     @property
@@ -1253,6 +1252,10 @@ class ToolProvenanceOperation(pydantic.BaseModel):
         extra="forbid",
         ser_json_inf_nan="constants",
     )
+
+    def frame_action(self) -> typing.Literal["layout", "storage", "correction"] | None:
+        """Identify a window choice to retain when the next scan arrives."""
+        return None
 
     def preview_setup(
         self, data: xr.DataArray, steps: tuple[ToolProvenanceOperation, ...]

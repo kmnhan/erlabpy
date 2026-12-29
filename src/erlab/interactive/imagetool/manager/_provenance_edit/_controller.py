@@ -49,6 +49,7 @@ from erlab._provenance._operations import (
     InterpolationFromInputOperation,
     InterpolationOperation,
     NormalizeOperation,
+    PythonOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
     SortByOperation,
@@ -60,7 +61,11 @@ from erlab._provenance._trust import (
     provenance_operation_requires_code_trust,
     script_replay_source_input_names,
 )
-from erlab.interactive._code_trust import issue_complete_execution_capability
+from erlab.interactive._code_trust import _ui as trust_ui
+from erlab.interactive._code_trust import (
+    create_manifest,
+    issue_complete_execution_capability,
+)
 from erlab.interactive.imagetool import dialogs
 from erlab.interactive.imagetool._provenance._execution import (
     file_load_source_status,
@@ -833,6 +838,17 @@ class _ProvenanceEditController:
             self._show_unavailable(paste_reason)
             return
         targets = self._paste_target_nodes()
+        # A Manager ID can resolve live inputs, but it cannot authenticate
+        # clipboard contents. Review the exact program once for all targets.
+        entries = provenance_code_trust_entries(spec, location_prefix="clipboard")
+        if entries and not trust_ui.confirm_code_trust(
+            self._manager,
+            create_manifest("erlab.clipboard", 1, entries),
+            document_name="Selection",
+            object_name="manager_paste_code_review_dialog",
+            window_title="Review Pasted Code",
+        ):
+            return
         failures: list[tuple[_ImageToolWrapper | _ManagedWindowNode, Exception]] = []
         pasted_count = 0
         for node in targets:
@@ -841,6 +857,7 @@ class _ProvenanceEditController:
                     node,
                     spec,
                     source_manager_id=source_manager_id,
+                    reviewed_entries=entries,
                 )
             except _TrustedProvenanceReplayCancelled:
                 return
@@ -1020,6 +1037,7 @@ class _ProvenanceEditController:
         spec: ToolProvenanceSpec,
         *,
         source_manager_id: str | None = None,
+        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
     ) -> None:
         live_steps = self._live_workflow_steps(spec)
         if live_steps is None and spec.replay_primary_input is not None:
@@ -1071,6 +1089,7 @@ class _ProvenanceEditController:
             node,
             operations,
             output_name=spec.active_name if live_steps is not None else None,
+            reviewed_entries=reviewed_entries,
         )
 
     def _can_paste_native(self, node: _ManagedWindowNode) -> bool:
@@ -1092,10 +1111,14 @@ class _ProvenanceEditController:
         operations: tuple[ToolProvenanceOperation, ...],
         *,
         output_name: str | None = None,
+        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
     ) -> None:
         if self._can_paste_native(node) and all(
-            not isinstance(operation, ExtensionRoutineOperation)
-            and not provenance_operation_requires_code_trust(operation)
+            isinstance(operation, PythonOperation)
+            or (
+                not isinstance(operation, ExtensionRoutineOperation)
+                and not provenance_operation_requires_code_trust(operation)
+            )
             for operation in operations
         ):
             self._manager._operations.append_operations(
@@ -1103,6 +1126,7 @@ class _ProvenanceEditController:
                 operations,
                 input_role="displayed",
                 output_name=output_name,
+                reviewed_entries=reviewed_entries,
             )
             return
         if node.image_source_uid is not None and node.displayed_source_spec is not None:

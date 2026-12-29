@@ -266,6 +266,7 @@ class AssignCoordsOperation(_CoordinateValuesOperation):
 
 class AssignScalarCoordOperation(_CoordinateDataOperation):
     op: typing.Literal["assign_scalar_coord"] = "assign_scalar_coord"
+    per_frame: bool = pydantic.Field(default=False, exclude_if=lambda value: not value)
     coord_name: ProvenanceHashable
     value: typing.Any
     add_only: bool = pydantic.Field(default=False, exclude_if=lambda value: not value)
@@ -277,6 +278,9 @@ class AssignScalarCoordOperation(_CoordinateDataOperation):
             ignored_defaults={"dim": None},
         ),
     )
+
+    def frame_action(self) -> typing.Literal["correction"] | None:
+        return "correction" if self.per_frame else None
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
@@ -428,12 +432,16 @@ class AssignCoord1DOperation(_CoordinateValuesOperation):
 
 class AssignAttrsOperation(CallOperation):
     op: typing.Literal["assign_attrs"] = "assign_attrs"
+    per_frame: bool = pydantic.Field(default=False, exclude_if=lambda value: not value)
     history_output_name: typing.ClassVar[str] = "updated"
     batch_available: typing.ClassVar[bool] = True
     console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
         ConsoleOperationPattern(dataarray_method="assign_attrs", kwargs_field="attrs"),
     )
     attrs: ProvenanceMapping = pydantic.Field(default_factory=dict)
+
+    def frame_action(self) -> typing.Literal["correction"] | None:
+        return "correction" if self.per_frame else None
 
     def invocation(self) -> Call:
         return Call.method("assign_attrs", args=(self.attrs,))

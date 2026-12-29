@@ -10,8 +10,9 @@ from dataclasses import dataclass, field, replace
 import xarray as xr
 
 from erlab._provenance._checkpoint import editable_data, readonly_data
+from erlab._provenance._model import ScriptInputDataRole  # noqa: TC001 - Pydantic field
 from erlab._provenance._settings import ExecutionSettings
-from erlab._provenance._trust import can_store_code, code_location, code_owner_id
+from erlab._provenance._trust import can_store_code, code_owner_id
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -22,7 +23,6 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._model import (
         FileReplayCall,
         ScriptInput,
-        ScriptInputDataRole,
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
@@ -252,17 +252,34 @@ class _Settings(typing.Generic[_T]):
 
 @dataclass(frozen=True, slots=True)
 class InputOrigin:
-    """The window and view used for one slot. An omitted slot is a fixed display."""
+    """The exact window selector or local data role of an accepted operand."""
 
     slot: str
-    role: ScriptInputDataRole
-    entry_id: str | None = None
+    source: Follow | ScriptInputDataRole
+    pinned: bool = False
 
     def __post_init__(self) -> None:
-        if self.role not in ("source", "displayed"):
-            raise ValueError(f"Unknown ImageTool input role {self.role!r}")
-        if self.entry_id is not None:
-            check_id(self.entry_id)
+        if isinstance(self.source, Follow):
+            check_id(self.source.entry_id)
+            if self.pinned:
+                raise ValueError("A fixed input cannot follow a window")
+        elif self.source not in ("source", "displayed"):
+            raise ValueError(f"Unknown ImageTool input role {self.source!r}")
+
+    @property
+    def role(self) -> ScriptInputDataRole:
+        return self.source.role if isinstance(self.source, Follow) else self.source
+
+    @property
+    def entry_id(self) -> str | None:
+        return self.source.entry_id if isinstance(self.source, Follow) else None
+
+    def remap(self, window: Callable[[str], str]) -> InputOrigin:
+        if not isinstance(self.source, Follow):
+            return self
+        return replace(
+            self, source=replace(self.source, entry_id=window(self.source.entry_id))
+        )
 
 
 def _fixed_origins(origins: tuple[InputOrigin, ...]) -> tuple[InputOrigin, ...]:
@@ -277,13 +294,20 @@ def _input_origins(
     recorded: tuple[InputOrigin, ...],
 ) -> tuple[InputOrigin, ...]:
     """Give a new window choice priority over a previously recorded input."""
-    if not recorded and len(inputs) == 1 and not isinstance(inputs[0][1], Follow):
+    if not recorded and len(inputs) == 1 and isinstance(inputs[0][1], EarlierStep):
         return ()
     previous = {origin.slot: origin for origin in recorded}
     origins = []
     for slot, binding in inputs:
         if isinstance(binding, Follow):
-            origins.append(InputOrigin(slot, binding.role, binding.entry_id))
+            origins.append(InputOrigin(slot, binding))
+        elif slot in previous and previous[slot].entry_id is not None:
+            # Editing an accepted calculation pins the value it read, without
+            # changing the origin of that value to the next update's window.
+            origins.append(previous[slot])
+        elif isinstance(binding, Pin):
+            role = previous[slot].role if slot in previous else "displayed"
+            origins.append(InputOrigin(slot, role, pinned=True))
         elif slot in previous:
             origins.append(previous[slot])
     return tuple(origins)
@@ -358,13 +382,6 @@ class Recipe:
     @property
     def _captured(self) -> _RecipeData:
         return self._settings.value
-
-    @property
-    def code_location(self) -> str:
-        owner = self._captured.code_owner
-        if owner is None:
-            raise ValueError("This operation has no executable code owner")
-        return code_location(owner)
 
     @property
     def operation(self) -> ToolProvenanceOperation:
@@ -631,6 +648,22 @@ class FileLoad:
     @property
     def inputs(self) -> tuple[tuple[str, str], ...]:
         return (("file", self.source.source_id),)
+
+
+@dataclass(frozen=True)
+class WatchedInput:
+    """The live variable and conversion accepted with one notebook frame."""
+
+    variable: str
+    uid: str
+    name: str | None
+    cast_float64: bool
+
+    def expression(self) -> str:
+        value = self.variable
+        if self.cast_float64:
+            value += ".astype(np.float64)"
+        return f"{value}.rename({self.name!r})"
 
 
 @dataclass(frozen=True)

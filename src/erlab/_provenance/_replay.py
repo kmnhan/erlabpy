@@ -60,6 +60,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance import FileVersion
     from erlab._provenance._document import RecordedHistory
     from erlab._provenance._operations import ScriptCodeOperation
+    from erlab._provenance._records import WatchedInput
 
 
 class ReplayGraphError(Exception):
@@ -134,6 +135,7 @@ class ReplayStore(typing.Protocol):
 
     def input_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None: ...
     def has_native_producer(self, revision_id: str) -> bool: ...
+    def watched_input(self, key: str) -> WatchedInput | None: ...
     def output_name(self, key: str) -> str: ...
     def recorded_history(self, roots: Mapping[str, str]) -> RecordedHistory: ...
 
@@ -295,7 +297,19 @@ class ReplayGraph:
             node.key
             for node in self.nodes
             if node.kind in {"caller_input", "external_input"}
+            and "watch" not in node.payload
             and (name is None or node.payload["name"] == name)
+        )
+
+    def add_watch(self, key: str, revision: str, watch: WatchedInput) -> str:
+        """Name an external frame and apply its recorded conversion for display."""
+        source = self.add_node(
+            f"watch:{revision}",
+            "external_input",
+            payload={"name": watch.variable, "watch": watch, "revision": revision},
+        )
+        return self.add_node(
+            key, "watched_input", parents=(source,), payload={"watch": watch}
         )
 
     def add_alias(self, public_name: str, key: str) -> None:
@@ -1136,6 +1150,9 @@ def _compile_script_input(
             history,
             root=key,
             selected=replay_inputs.selected.get(id(history)),
+            store=replay_inputs.store
+            if history is replay_inputs.history and display
+            else None,
             external_inputs=external_inputs,
             allow_unresolved_inputs=allow_unresolved_inputs,
         )
@@ -1146,6 +1163,13 @@ def _compile_script_input(
     ):
         # This script is a checkpoint within the same recorded calculation.
         raw_key = replay_inputs.compiled[key]
+    elif (
+        display
+        and key is not None
+        and replay_inputs.store is not None
+        and (watch := replay_inputs.store.watched_input(key)) is not None
+    ):
+        raw_key = graph.add_watch(f"frame:{key}", key, watch)
     else:
         input_spec = replay_inputs.script(script_input)
         if input_spec is None:
@@ -3550,7 +3574,7 @@ def emit_replay_code(
             aliases = [*aliases, output_alias]
     remaining_uses: Counter[str] = Counter()
     for replay_node in graph.nodes:
-        if replay_node.kind in {"operation", "script"}:
+        if replay_node.kind in {"operation", "script", "watched_input"}:
             remaining_uses.update(
                 _emitted_node_key(graph, node_by_key, key)
                 for key in replay_node.parents
@@ -3784,6 +3808,16 @@ def emit_replay_code(
                     f"{row.revision_id!r} (file {row.backing.path!r})."
                 )
             continue
+        elif node.kind == "watched_input":
+            watch = node.payload["watch"]
+            if names[node.parents[0]] != watch.variable:
+                raise ReplayGraphError(
+                    "The watched variable conflicts with another input."
+                )
+            consume(node.parents)
+            append_code(
+                f"{name} = {watch.expression()}", allowed_accesses=(watch.variable,)
+            )
         elif node.kind == "live_input":
             raise ReplayGraphError("Live inputs cannot be emitted as replay code")
         elif node.kind == "source_view":

@@ -186,9 +186,7 @@ class EntryBranch:
                 producer = replace(
                     producer,
                     origins=tuple(
-                        replace(item, entry_id=self.entry_ids[item.entry_id])
-                        if item.entry_id is not None and item.entry_id in self.entry_ids
-                        else item
+                        item.remap(lambda uid: self.entry_ids.get(uid, uid))
                         for item in producer.origins
                     ),
                     inputs=tuple(
@@ -199,6 +197,7 @@ class EntryBranch:
             copies[stored] = revisions[key] = replace(
                 stored,
                 record=replace(record, revision_id=key, producer=producer),
+                layout_input=None,
                 # Rebinding inputs in a local copy preserves the script's code owner.
                 producer_id=(
                     stored.producer_id
@@ -251,13 +250,9 @@ class EntryBranch:
                 for item in reader.inputs
             )
             copied = replace(reader, inputs=inputs)
-            if original_uid in graph:
-                # bind() installs these with the captured output below.
-                update.declarations[uid] = copied
-            else:
-                update.declare(uid, copied)
-                if graph.is_stale(original_uid):
-                    update.stale.add(uid)
+            update.declare(uid, copied)
+            if graph.is_stale(original_uid):
+                update.stale.add(uid)
         for original in self.entries:
             uid = self.entry_ids[original.entry_id]
             source, shown = original.source_revision_id, original.revision_id
@@ -289,18 +284,13 @@ class EntryBranch:
                 entry,
                 copy_payload(graph._displayed[source].payload),
                 copy_payload(graph._displayed[shown].payload),
-                None
-                if uid in update.declarations
-                else {
-                    self.entry_ids.get(parent, parent): roles
-                    for parent, roles in graph._entry_sources(original).items()
-                },
             )
             if graph.is_stale(original.entry_id):
                 update.stale.add(uid)
         for stored in revisions.values():
             if stored.links is not None:
                 update.retain_checkpoint(stored)
+        update.prepare()
         for old, uid in self.entry_ids.items():
             if (reason := graph._stale.get(old)) is not None and reason.request:
                 update.requests[uid] = reason.request

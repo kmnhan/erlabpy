@@ -2457,139 +2457,56 @@ def test_metadata_assignments_survive_watched_variable_updates(
         xr.testing.assert_identical(manager.get_imagetool(0).slicer_area.data, expected)
 
 
-def test_watched_variable_uses_binding_name_and_preserves_manual_name(
-    qtbot,
-    tmp_path: pathlib.Path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+@pytest.mark.parametrize("title", ["manual scan", ""])
+def test_watched_name_survives_updates_and_reconnect(
+    manager_context, tmp_path, monkeypatch, title
+):
     source = _batch_data("source_array")
     original = source.copy(deep=True)
-
+    copied = []
+    monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
     with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
+
+        def check(data, *, connected=True):
+            node = manager._node_for_target(0)
+            expected = data.rename(title or None)
+            assert node.name == title
+            xr.testing.assert_identical(
+                manager.get_imagetool(0).slicer_area.data, expected
+            )
+            manager._set_metadata_node(node)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    manager._details_panel, "_checkpoint_name", lambda *_: "saved"
+                )
+                manager._metadata_copy_full_action.trigger()
+            assert len(copied) == 1
+            inputs = {"scan": data} if connected else {"saved": data}
+            namespace = _exec_generated_code(copied.pop(), inputs)
+            xr.testing.assert_identical(namespace["derived"], expected)
 
         manager._data_watched_update("scan", "watched-uid", source)
-
         xr.testing.assert_identical(source, original)
         assert manager.name_of_imagetool(0) == "scan"
         xr.testing.assert_identical(
-            manager.get_imagetool(0).slicer_area.data,
-            source.rename("scan"),
+            manager.get_imagetool(0).slicer_area.data, source.rename("scan")
         )
-
-        manager.rename_imagetool(0, "manual scan")
+        manager.rename_imagetool(0, title)
+        check(source)
         replacement = _batch_data("replacement_array", offset=100.0)
         manager._data_watched_update("scan", "watched-uid", replacement)
-
-        expected = replacement.rename("manual scan")
         assert replacement.name == "replacement_array"
-        assert manager.name_of_imagetool(0) == "manual scan"
-        xr.testing.assert_identical(
-            manager.get_imagetool(0).slicer_area.data,
-            expected,
+        check(replacement)
+        workspace_path = tmp_path / "watched-name.itws"
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(workspace_path)
+        assert workspace.loading._load_workspace_file(
+            workspace_path, replace=True, associate=True, mark_dirty=False, select=False
         )
-
-        node = manager._tool_graph.root_wrappers[0]
-        provenance = node.provenance_spec
-        assert provenance is not None
-        code = provenance.display_code()
-        assert code is not None
-        namespace = _exec_generated_code(code, {"scan": replacement})
-        xr.testing.assert_identical(namespace["derived"], expected)
-
-        workspace_path = tmp_path / "watched-manual-name.itws"
-        manager._workspace_controller.saving._save_workspace_document(workspace_path)
-        assert manager._workspace_controller.loading._load_workspace_file(
-            workspace_path,
-            replace=True,
-            associate=True,
-            mark_dirty=False,
-            select=False,
-        )
-
-        restored = manager._tool_graph.root_wrappers[0]
-        assert restored.name == "manual scan"
+        check(replacement.rename(title or None), connected=False)
         reconnected = _batch_data("reconnected_array", offset=200.0)
         manager._data_watched_update("scan", "watched-uid", reconnected)
-
-        assert restored.name == "manual scan"
-        xr.testing.assert_identical(
-            manager.get_imagetool(0).slicer_area.data,
-            reconnected.rename("manual scan"),
-        )
-
-
-def test_watched_variable_preserves_empty_manual_name(
-    qtbot,
-    tmp_path: pathlib.Path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    source = _batch_data("source_array")
-
-    with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-
-        manager._data_watched_update("scan", "watched-uid", source)
-        manager.rename_imagetool(0, "")
-
-        expected = source.rename(None)
-        node = manager._tool_graph.root_wrappers[0]
-        assert node.name == ""
-        xr.testing.assert_identical(
-            manager.get_imagetool(0).slicer_area.data,
-            expected,
-        )
-        provenance = node.provenance_spec
-        assert provenance is not None
-        assert provenance.operations == (RenameOperation(name=None),)
-        code = provenance.display_code()
-        assert code is not None
-        namespace = _exec_generated_code(code, {"scan": source})
-        xr.testing.assert_identical(namespace["derived"], expected)
-
-        workspace_path = tmp_path / "watched-empty-name.itws"
-        manager._workspace_controller.saving._save_workspace_document(workspace_path)
-        assert manager._workspace_controller.loading._load_workspace_file(
-            workspace_path,
-            replace=True,
-            associate=True,
-            mark_dirty=False,
-            select=False,
-        )
-
-        restored = manager._tool_graph.root_wrappers[0]
-        assert restored.name == ""
-        restored_data = manager.get_imagetool(0).slicer_area.data
-        xr.testing.assert_identical(restored_data, expected)
-        provenance = restored.provenance_spec
-        assert provenance is not None
-        assert provenance.operations == (RenameOperation(name=None),)
-        code = provenance.display_code()
-        assert code is not None
-        namespace = _exec_generated_code(code, {"scan": source})
-        xr.testing.assert_identical(namespace["derived"], restored_data)
-
-        reconnected = _batch_data("reconnected_array", offset=100.0)
-        manager._data_watched_update("scan", "watched-uid", reconnected)
-
-        expected = reconnected.rename(None)
-        assert restored.name == ""
-        xr.testing.assert_identical(
-            manager.get_imagetool(0).slicer_area.data,
-            expected,
-        )
-        provenance = restored.provenance_spec
-        assert provenance is not None
-        code = provenance.display_code()
-        assert code is not None
-        namespace = _exec_generated_code(code, {"scan": reconnected})
-        xr.testing.assert_identical(namespace["derived"], expected)
+        check(reconnected)
 
 
 def test_watched_metadata_assignments_retain_workspace_replay_source(
@@ -13970,3 +13887,56 @@ def test_reload_recalibrated_scan_on_fixed_grid(
             fork.slicer_area.reload()
             assert graph.current_revision(fork_uid) != fork_revision
             assert fork.slicer_area.get_current_index(0) == 0
+
+
+@pytest.mark.parametrize("dtype", ["int16", "uint16", "float32"])
+def test_acquisition_edit_keeps_file_cast(
+    manager_context, tmp_path, monkeypatch, dtype
+):
+    from erlab._provenance._checkpoint import FileVersion
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    source = xr.DataArray(
+        np.full((3, 4), 2000, dtype=dtype), dims=("x", "y"), name="scan"
+    )
+    path = tmp_path / "scan.h5"
+    source.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        field = AcquisitionContextField.from_value(
+            kind="coordinate", name="hv", value=20.0
+        )
+        manager._acquisition_context.set_state(
+            AcquisitionContextState(enabled=True, fields=(field,))
+        )
+        assert manager._data_ingress.receive_data(
+            [source],
+            {
+                "_file_backing": FileVersion.capture(path),
+                "file_path": path,
+                "load_func": (
+                    xr.load_dataarray,
+                    {"engine": "h5netcdf"},
+                    FileDataSelection(kind="dataarray"),
+                ),
+            },
+            show=False,
+        ) == [True]
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 100, manager=True, execute=False)
+        edit = MetadataCellEdit(MetadataField(kind="coordinate", name="hv"), value=35.0)
+        assert manager._metadata_editor.apply_edits({0: (edit,)})
+        assert manager._operations.update(tools[1].uid)
+        expected = (
+            source.astype("float32" if dtype == "float32" else float).assign_coords(
+                hv=35.0
+            )
+            * 100
+        )
+        xr.testing.assert_identical(tools[1].data, expected)
+        assert tools[1].data.dtype == expected.dtype
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._set_metadata_node(manager._node_for_target(1))
+        manager._copy_full_derivation_code()
+        namespace = _exec_generated_code(copied.pop(), {})
+        xr.testing.assert_identical(namespace["derived"], expected)

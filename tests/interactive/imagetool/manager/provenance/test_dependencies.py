@@ -3577,13 +3577,14 @@ def test_failed_detached_replacement_preserves_source_binding(
         snapshot_before = node.snapshot_token
         dependency_refs_before = manager._operations.graph.declared_inputs(node.uid)
 
-        def fail_replacement(_data: xr.DataArray, *, auto_compute: bool) -> None:
+        def fail_replacement(_data, *, auto_compute, source_replaced):
             assert auto_compute
+            assert source_replaced
             raise RuntimeError("replacement failed")
 
         monkeypatch.setattr(
             node.slicer_area,
-            "replace_source_data",
+            "set_data",
             fail_replacement,
         )
 
@@ -9325,7 +9326,7 @@ def test_rejected_replay_of_replaced_script_keeps_history(
         inventory = current_workspace_code_trust_manifest(manager)
         before = _mixed_update_state(manager, (source, result))
         revisions = manager._provenance_revisions.revision_ids
-        install = result.slicer_area.replace_source_data
+        install = result.slicer_area.set_data
 
         def reject(*args, **kwargs):
             install(*args, **kwargs)
@@ -9334,7 +9335,7 @@ def test_rejected_replay_of_replaced_script_keeps_history(
             workspace._set_workspace_code_trust(untrusted_document_trust(inventory))
 
         with monkeypatch.context() as patch:
-            patch.setattr(result.slicer_area, "replace_source_data", reject)
+            patch.setattr(result.slicer_area, "set_data", reject)
             rejection = (
                 pytest.raises(ValueError, match="failed installation")
                 if failure == "install"
@@ -11572,3 +11573,99 @@ def test_automatic_file_layout_stays_the_same_on_reload(
                 data = tools[idx].data
                 xr.testing.assert_identical(data, expected)
                 assert data.chunks is None
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_duplicate_slice_keeps_its_own_parent_after_layout(
+    qtbot, manager_context, tmp_path, auto
+):
+    from erlab.interactive.imagetool.manager._metadata_editor import (
+        MetadataCellEdit,
+        MetadataField,
+    )
+
+    volume = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5), dims=("x", "y", "z"), coords={"hv": 20.0}
+    )
+    with manager_context() as manager:
+        manager.show()
+        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
+        manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(volume, _in_manager=True), show=False
+        )
+        parent = manager._node_for_target(0)
+        parent.slicer_area.images[0].open_in_new_window()
+        qtbot.wait_until(lambda: bool(parent._childtool_indices))
+        original = manager._child_node(parent._childtool_indices[0])
+        before = original.current_source_data()
+        original.slicer_area.transpose_main_image()
+        duplicate = manager._node_for_target(manager.duplicate_imagetool(0))
+        (uid,) = duplicate._childtool_indices
+        child = manager._child_node(uid)
+        child.slicer_area.transpose_main_image()
+        graph = manager._operations.graph
+        graph.set_auto(uid, enabled=auto)
+        edit = MetadataCellEdit(MetadataField(kind="coordinate", name="hv"), 35.0)
+        assert manager._metadata_editor.apply_edits({duplicate.index: (edit,)})
+        if auto:
+            qtbot.wait_until(lambda: not graph.is_stale(uid))
+        else:
+            assert graph.is_stale(uid)
+            assert manager._operations.update(uid)
+        expected = before.assign_coords(hv=35.0)
+        xr.testing.assert_identical(child.current_source_data(), expected)
+        xr.testing.assert_identical(original.current_source_data(), before.T)
+        assert graph.followed_entries(uid) == {duplicate.uid}
+        assert uid in graph.followers(duplicate.uid)
+        assert uid not in graph.followers(parent.uid)
+
+        workspace = manager._workspace_controller
+        path = tmp_path / "branches.itws"
+        workspace.saving._save_workspace_document(path)
+        for replace in (True, False):
+            assert workspace.loading._load_workspace_file(
+                path,
+                replace=replace,
+                associate=replace,
+                mark_dirty=not replace,
+                select=False,
+            )
+            root = manager._node_for_target(1 if replace else 3)
+            copied = manager._child_node(root._childtool_indices[0])
+            graph = manager._operations.graph
+            assert graph.followed_entries(copied.uid) == {root.uid}
+            xr.testing.assert_identical(copied.current_source_data(), expected)
+            if replace:
+                manager.get_imagetool(root.uid).slicer_area.replace_source_data(
+                    volume + 100
+                )
+            else:
+                manager._data_replace([volume + 100], [root.index])
+            assert manager._operations.update(copied.uid)
+            xr.testing.assert_identical(copied.current_source_data(), expected + 100)
+
+
+def test_hidden_rename_skips_image_reads(manager_context, request):
+    from dask.callbacks import Callback
+
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    erlab.interactive.options[option] = 0
+    scan = xr.DataArray(
+        np.arange(128**2, dtype=float).reshape(128, 128), dims=("x", "y"), name="raw"
+    ).chunk({"x": 32, "y": 32})
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        manager._operations.observe(node)
+        assert node.uid in manager._operations.graph
+        assert node.current_source_data().chunks == scan.chunks
+        manager._flush_idle_work(force=True)
+        tasks = []
+        with Callback(pretask=lambda key, *_: tasks.append(key)):
+            node.name = "cut"
+            manager._flush_idle_work(force=True)
+        assert not tasks
+        assert node.current_source_data().name == "cut"
+        assert node.current_source_data().chunks == scan.chunks

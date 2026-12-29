@@ -110,8 +110,10 @@ class AcquisitionContextField(pydantic.BaseModel):
     def operation(self) -> ToolProvenanceOperation:
         value = self.decoded_value
         if self.kind == "attribute":
-            return AssignAttrsOperation(attrs={self.name: value})
-        return AssignScalarCoordOperation(coord_name=self.name, value=value)
+            return AssignAttrsOperation(attrs={self.name: value}, per_frame=True)
+        return AssignScalarCoordOperation(
+            coord_name=self.name, value=value, per_frame=True
+        )
 
     def display_type(self) -> str:
         if self.kind == "attribute":
@@ -785,7 +787,9 @@ class _AcquisitionContextController(QtCore.QObject):
                     attrs[field.name] = desired
                 else:
                     if attrs:
-                        operations.append(AssignAttrsOperation(attrs=attrs))
+                        operations.append(
+                            AssignAttrsOperation(attrs=attrs, per_frame=True)
+                        )
                         attrs = {}
                     operations.append(operation)
                 statuses.append("replace" if present else "add")
@@ -794,7 +798,7 @@ class _AcquisitionContextController(QtCore.QObject):
         if errors:
             return ContextResolution((), tuple(statuses), tuple(errors))
         if attrs:
-            operations.append(AssignAttrsOperation(attrs=attrs))
+            operations.append(AssignAttrsOperation(attrs=attrs, per_frame=True))
         if operations:
             try:
                 processed = full_data(*operations).apply(data)

@@ -60,6 +60,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import (
         Callable,
         Collection,
+        Hashable,
         Iterable,
         Iterator,
         Mapping,
@@ -68,6 +69,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance import ProvenanceGraph
     from erlab._provenance._model import ToolProvenanceOperation
+    from erlab._provenance._records import WatchedInput
 
 
 @dataclass(frozen=True)
@@ -110,9 +112,6 @@ class _ProvenanceRevision:
     primary_checkpoint_required: bool = True
     output_alias: str | None = None
     input_labels: _InputLabels = ()
-    # Only a connected kernel can attest to the variable behind this frame.
-    # Never persist this association in a workspace.
-    watch: tuple[str, str] | None = None
     # Only a recaptured script outside the graph needs to name its original owner.
     program_id: str | None = None
 
@@ -358,7 +357,6 @@ class _ProvenanceRevisionStore:
         primary_checkpoint_required: bool = True,
         backing: FileVersion | None = None,
         graph_owned: bool = False,
-        watch: tuple[str, str] | None = None,
         output_alias: str | None = None,
         input_labels: _InputLabels = (),
         program_id: str | None = None,
@@ -399,7 +397,6 @@ class _ProvenanceRevisionStore:
             primary_revision_id=primary_revision_id,
             source_owner_uid=source_owner_uid,
             checkpoint=checkpoint,
-            watch=watch,
             primary_checkpoint_required=primary_checkpoint_required,
             output_alias=output_alias,
             input_labels=input_labels,
@@ -539,7 +536,7 @@ class _ProvenanceRevisionStore:
     def adopt_result(
         self,
         revision_id: str,
-        protected: xr.DataArray,
+        protected: xr.DataArray | None,
         spec: ToolProvenanceSpec | None,
         owner: str,
         *,
@@ -562,7 +559,8 @@ class _ProvenanceRevisionStore:
             output_alias=output_alias,
             input_labels=input_labels,
         )
-        self.attach_checkpoint(revision_id, protected)
+        if protected is not None:
+            self.attach_checkpoint(revision_id, protected)
 
     def attach_checkpoint(self, revision_id: str, protected: xr.DataArray) -> None:
         if self.has_data(revision_id):
@@ -742,6 +740,23 @@ class _ProvenanceRevisionStore:
         if payload == item.provenance_spec:
             return item.model_copy(deep=True)
         return item.model_copy(update={"provenance_spec": payload}, deep=True)
+
+    def watched_input(self, key: str) -> WatchedInput | None:
+        """Resolve a notebook reference only for the matching live frame."""
+        from erlab._provenance._recorded_code import _notebook_name
+        from erlab._provenance._replay import ReplayGraphError
+
+        graph = self.graph
+        source = self._records.get(key)
+        if graph is None or source is None or source.source_owner_uid is None:
+            return None
+        watch = graph.watched_input(source.source_owner_uid, key)
+        if watch is None or watch.variable == "derived":
+            return None
+        try:
+            return watch if _notebook_name(watch.variable) == watch.variable else None
+        except (ValueError, ReplayGraphError):
+            return None
 
     def has_native_producer(self, revision_id: str) -> bool:
         graph = self.graph
@@ -1171,6 +1186,25 @@ class _ProvenanceRevisionStore:
         if not self.has_data(revision_id):
             raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
         return CheckpointReader(revision_id, self._captured_data)
+
+    def checkpoint_layout(
+        self, key: str
+    ) -> tuple[Hashable | None, tuple[Hashable, ...]]:
+        """Read the name and dimension order without restoring calculation chunks."""
+        data = self._data.get(key)
+        if data is None:
+            checkpoint = self._records[key].checkpoint
+            if checkpoint is None or checkpoint.source is None:
+                raise ValueError("Missing saved array")
+            source = checkpoint.source
+            if source.is_revision_group:
+                from erlab.interactive.imagetool.manager._workspace._revisions import (
+                    revision_layout,
+                )
+
+                return revision_layout(source.file_path, source.group_path)
+            data = source.reader(source.file_path, source.group_path, False)
+        return data.name, data.dims
 
     def _captured_data(self, revision_id: str) -> xr.DataArray:
         record = self._records[revision_id]

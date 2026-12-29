@@ -523,6 +523,9 @@ class ComputeOperation(ArrayMethodOperation):
     history_output_name: typing.ClassVar[str] = "derived"
     method: typing.ClassVar[str] = "compute"
 
+    def frame_action(self) -> typing.Literal["storage"]:
+        return "storage"
+
     def arguments(self) -> tuple[()]:
         return ()
 
@@ -549,6 +552,9 @@ class ChunkOperation(CallOperation):
     history_output_name: typing.ClassVar[str] = "derived"
     chunks: typing.Literal["auto"] | ProvenanceMapping
     chunk_size: str | int | None = None
+
+    def frame_action(self) -> typing.Literal["storage"]:
+        return "storage"
 
     @staticmethod
     def _automatic(chunks: typing.Literal["auto"] | ProvenanceMapping) -> bool:
@@ -655,7 +661,11 @@ class TransposeOperation(ArrayMethodOperation):
     method: typing.ClassVar[str] = "transpose"
 
     op: typing.Literal["transpose"] = "transpose"
+    as_layout: bool = pydantic.Field(default=False, exclude_if=lambda value: not value)
     dims: NullableProvenanceHashableTuple = None
+
+    def frame_action(self) -> typing.Literal["layout"] | None:
+        return "layout" if self.as_layout else None
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:
@@ -749,7 +759,11 @@ class RenameOperation(ArrayMethodOperation):
     method: typing.ClassVar[str] = "rename"
 
     op: typing.Literal["rename"] = "rename"
+    as_layout: bool = pydantic.Field(default=False, exclude_if=lambda value: not value)
     name: str | None
+
+    def frame_action(self) -> typing.Literal["layout"] | None:
+        return "layout" if self.as_layout else None
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:

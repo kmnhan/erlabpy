@@ -41,7 +41,7 @@ from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     import os
-    from collections.abc import Callable, Collection, Iterable
+    from collections.abc import Callable, Collection, Hashable, Iterable
 
     import xarray as xr
 
@@ -390,6 +390,19 @@ def link_checkpoint_payloads(
     for key, source in saved_sources.items():
         writes[key] = replace(writes[key], variables_from=source)
     return {source: writes[source] for source in saved_sources.values()} | writes
+
+
+def revision_layout(
+    path: str, group: str
+) -> tuple[Hashable | None, tuple[Hashable, ...]]:
+    """Read the saved name and axes without touching any intensity values."""
+    with workspace_arrays.open_workspace_dataset(path, group, chunks={}) as ds:
+        dataset = workspace_format._restore_workspace_dataset_attrs(ds)
+        name, _ = workspace_format._revision_metadata(
+            dataset.attrs["revision_data_name"],
+            dataset.attrs[_persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR],
+        )
+        return name, dataset[_persistence_constants.ITOOL_DATA_NAME].dims
 
 
 def _read_revision_checkpoint(

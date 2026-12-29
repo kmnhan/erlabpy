@@ -887,15 +887,13 @@ class _ActionsController:
                         duplicated_window,
                         show=False,
                         source_input_ndim=node.source_input_ndim,
-                        provenance_spec=node.provenance_spec
-                        if node.watched
-                        else provenance_spec,
+                        provenance_spec=provenance_spec,
                         source_spec=node.source_spec,
                         source_binding=node.source_binding,
                         source_auto_update=node.source_auto_update,
                         replay_source_data=(
                             node.resolved_replay_source_data()
-                            if node.watched or provenance_spec is not None
+                            if provenance_spec is not None
                             else None
                         ),
                         snapshot_token=node.snapshot_token,

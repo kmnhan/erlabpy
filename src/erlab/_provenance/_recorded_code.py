@@ -13,8 +13,7 @@ from erlab._provenance._files import (
     _registered_local_callable_loader,
     _resolve_load_func,
 )
-from erlab._provenance._model import FileLoadSource, script
-from erlab._provenance._operations import ScriptCodeOperation
+from erlab._provenance._model import FileLoadSource
 from erlab._provenance._replay import (
     ReplayGraph,
     ReplayGraphError,
@@ -35,6 +34,8 @@ if typing.TYPE_CHECKING:
     from erlab._provenance import DataRevision
     from erlab._provenance._document import RecordedHistory
     from erlab._provenance._model import ToolProvenanceSpec
+    from erlab._provenance._records import WatchedInput
+    from erlab._provenance._replay import ReplayStore
 
 
 def _add_recorded_file(
@@ -81,37 +82,6 @@ def _add_recorded_file(
     )
 
 
-def _add_watched_source(
-    replay: ReplayGraph, key: str, spec: ToolProvenanceSpec
-) -> None:
-    # A live watch supplies the original array, before the ImageTool cast and
-    # rename. Mark the locally generated seed so Full Code imports NumPy if needed.
-    if not spec.start_label or not spec.seed_code:
-        raise ReplayGraphError("The watched input has no replay code.")
-    seed = ScriptCodeOperation(
-        label=spec.start_label,
-        code=spec.seed_code,
-        uses_implicit_framework_imports=True,
-    )
-    source_key = _compile_spec(
-        replay,
-        script(
-            seed,
-            *spec.operations,
-            start_label=spec.start_label,
-            active_name=spec.active_name,
-        ),
-        display=True,
-        trusted_user_code=False,
-        structured_file_replay=False,
-        external_inputs=None,
-        live_input_resolver=None,
-        allow_unresolved_inputs=False,
-        replay_inputs=_ReplayInputs(),
-    )
-    replay.add_node(key, "relay", parents=(source_key,))
-
-
 def _notebook_name(name: str) -> str:
     if not _is_valid_identifier(name):
         raise ValueError(f"Expected a Python identifier, got {name!r}")
@@ -155,6 +125,7 @@ def _compile_recorded_history(
     *,
     root: str | None = None,
     selected: Collection[str] | None = None,
+    store: ReplayStore | None = None,
     external_inputs: Mapping[str, xr.DataArray] | None,
     allow_unresolved_inputs: bool,
 ) -> str:
@@ -172,12 +143,20 @@ def _compile_recorded_history(
     # producers must not run or contribute code to the authorization request.
     roots = history.roots.keys() if selected is None else selected
     lineage = history.lineage(roots)
+    names = history.source_names(lineage)
+    watches = {}
+    if store is not None:
+        for key in tuple(names):
+            if (watch := store.watched_input(key)) is not None:
+                watches[key] = watch
+                del names[key]
     keys.update(
         _add_recorded_steps(
             replay,
             lineage,
             output=output,
-            names=history.source_names(lineage),
+            names=names,
+            watched_sources=watches,
             scripts=history.scripts,
             external_inputs=external_inputs,
             allow_unresolved_inputs=allow_unresolved_inputs,
@@ -193,7 +172,7 @@ def _add_recorded_steps(
     output: str | None,
     names: Mapping[str, str],
     scripts: Mapping[str, ToolProvenanceSpec] | None = None,
-    watched_sources: Mapping[str, ToolProvenanceSpec] | None = None,
+    watched_sources: Mapping[str, WatchedInput] | None = None,
     external_inputs: Mapping[str, xr.DataArray] | None = None,
     allow_unresolved_inputs: bool = False,
 ) -> dict[str, str]:
@@ -232,7 +211,7 @@ def _add_recorded_steps(
                     continue
             _add_recorded_file(replay, key, producer, row.backing)
         elif watched_sources and revision in watched_sources:
-            _add_watched_source(replay, key, watched_sources[revision])
+            replay.add_watch(key, revision, watched_sources[revision])
         elif scripts and (script_source := scripts.get(revision)):
             keys[revision] = _compile_spec(
                 replay,
@@ -258,7 +237,7 @@ def _emit_recorded_lineage(
     output_name: str,
     source_names: Mapping[str, str] | None = None,
     scripts: Mapping[str, ToolProvenanceSpec] | None = None,
-    watched_sources: Mapping[str, ToolProvenanceSpec] | None = None,
+    watched_sources: Mapping[str, WatchedInput] | None = None,
 ) -> str:
     """Emit the recorded inputs and parameters of a retained revision.
 

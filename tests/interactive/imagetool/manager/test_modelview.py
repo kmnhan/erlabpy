@@ -1761,7 +1761,7 @@ def test_unwatch_keeps_the_child_bound_to_the_same_imagetool(
         page = manager.metadata_provenance_page
         assert parent.uid in page.sources.text()
         source = page.sources.text()
-        bindings = tuple(manager._operations.graph.external_inputs(child_uid))
+        bindings = tuple(manager._operations.graph.update_inputs(child_uid))
         assert bindings
 
         parent.unwatch()
@@ -1769,7 +1769,7 @@ def test_unwatch_keeps_the_child_bound_to_the_same_imagetool(
 
         assert parent_rows
         assert parent.derivation_display_rows == ()
-        assert tuple(manager._operations.graph.external_inputs(child_uid)) == bindings
+        assert tuple(manager._operations.graph.update_inputs(child_uid)) == bindings
         assert child.derivation_display_rows == child_rows
         assert page.sources.text() == source
         assert manager.metadata_derivation_list.topLevelItemCount() == 0
