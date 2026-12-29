@@ -704,17 +704,21 @@ class WatchedInput:
         uid: str,
         name: str | None,
         dtype: np.dtype[typing.Any] | None,
-    ) -> WatchedInput | None:
-        """Only a fresh notebook frame can authorize a reference to its variable."""
+    ) -> WatchedInput:
+        return cls(entry_id, variable, uid, name, needs_image_cast(dtype))
+
+    def can_reference(self) -> bool:
+        """Unsafe variable names still supply frames but require a name on export."""
         from erlab._provenance._recorded_code import _notebook_name
         from erlab._provenance._replay import ReplayGraphError
 
         try:
-            if variable != "derived" and _notebook_name(variable) == variable:
-                return cls(entry_id, variable, uid, name, needs_image_cast(dtype))
+            return (
+                self.variable != "derived"
+                and _notebook_name(self.variable) == self.variable
+            )
         except (ValueError, ReplayGraphError):
-            pass
-        return None  # Ask for a name when exporting this input.
+            return False
 
     def expression(self) -> str:
         value = self.variable

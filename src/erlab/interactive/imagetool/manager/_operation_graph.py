@@ -1077,10 +1077,7 @@ class _ManagedOperations(QtCore.QObject):
         commit_watch: Callable[[], None] | None = None,
     ) -> None:
         """Give an observed source one protected frame, including its display cast."""
-        from erlab.interactive.imagetool.manager._wrapper import (
-            _ImageToolWrapper,
-            _normalize_dataarray_name,
-        )
+        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
 
         frames: list[CapturedCheckpoint] = []
         unobserved = {}
@@ -1105,13 +1102,10 @@ class _ManagedOperations(QtCore.QObject):
             for node, prepared in incoming.items():
                 uid = node.uid
                 data = prepared.data
-                if commit_watch is not None:
+                if watch is not None and watch.entry_id == uid:
                     from erlab.interactive.imagetool.viewer import _display_source
 
-                    data = _display_source(
-                        data.rename(_normalize_dataarray_name(node.name)),
-                        auto_compute=True,
-                    )
+                    data = _display_source(data.rename(watch.name), auto_compute=True)
                 if mode != "independent" and not self.graph.needs_capture(uid):
                     # No calculation has read this scan. Preserve lazy acquisition.
                     self.manager.get_imagetool(uid)
@@ -1124,7 +1118,6 @@ class _ManagedOperations(QtCore.QObject):
                     prepared if data is prepared.data else replace(prepared, data=data),
                     rollback,
                     independent=mode == "independent",
-                    keep_display=commit_watch is not None,
                 )
                 frames.append(frame)
                 if prepared.file_path is not None and (

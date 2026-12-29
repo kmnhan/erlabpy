@@ -3315,7 +3315,6 @@ class ProvenanceGraph:
         undo: ExitStack,
         *,
         independent: bool,
-        keep_display: bool,
     ) -> CapturedCheckpoint:
         """Admit a scan and its original file or selection before local view steps."""
         from erlab._provenance._files import SessionFile
@@ -3350,12 +3349,11 @@ class ProvenanceGraph:
             backing=prepared.file_backing,
             preparation=prepared.operations if load is not None else (),
             session_file=SessionFile.capture(prepared.file_path, prepared.load_func),
-            display=self.display_filter(uid) if keep_display else None,
         )
 
     def receive_watch(self, watch: WatchedInput | None) -> None:
         """Associate a notebook variable with one incoming frame."""
-        if watch is not None:
+        if watch is not None and watch.can_reference():
             self._watches[watch.entry_id] = watch
 
     def revoke_watch(self, entry_id: str) -> None:
@@ -3464,12 +3462,14 @@ class ProvenanceGraph:
             if frame.backing is not None:
                 result.files.record(frame.backing)
             result.revisions[key] = frame.stored_revision()
+            display = frame.display
             if watch is not None and watch.entry_id == uid:
                 result.revisions[key].watch = watch
+                display = self.display_filter(uid)
             result.entries[uid] = _EntryResult((key, data), (key, data))
             if steps:
                 self._apply_unary_steps(result, uid, self._frame_steps(steps, data))
-            self._restore_history_display(result, uid, frame.display)
+            self._restore_history_display(result, uid, display)
             if (
                 mode == "override"
                 and entry is not None

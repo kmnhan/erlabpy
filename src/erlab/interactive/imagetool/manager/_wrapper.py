@@ -3542,7 +3542,7 @@ class _ImageToolWrapper(_ManagedWindowNode):
 
     def incoming_watch(
         self, variable: str, uid: str, dtype: np.dtype[typing.Any] | None
-    ) -> WatchedInput | None:
+    ) -> WatchedInput:
         return WatchedInput.incoming(
             self.uid, variable, uid, _normalize_dataarray_name(self.name), dtype
         )
