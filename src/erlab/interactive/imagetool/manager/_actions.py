@@ -314,18 +314,6 @@ class _ActionsController:
             raise RuntimeError(
                 "Could not read this ImageTool's saved data from the workspace file."
             )
-        replay_source_expected = (
-            node.source_spec is not None
-            and node.image_source_uid is not None
-            and node.image_source().has_replay_source
-        )
-        replay_source_data = node.resolved_replay_source_data()
-        if replay_source_expected and replay_source_data is None:
-            raise RuntimeError(
-                "Could not read this ImageTool's saved replay source from the "
-                "workspace file."
-            )
-
         row_index = self._manager.tree_view._model._row_index(uid)
         was_expanded = row_index.isValid() and self._manager.tree_view.isExpanded(
             row_index
@@ -354,7 +342,7 @@ class _ActionsController:
                     show=False,
                     uid=uid,
                     provenance_spec=provenance_spec,
-                    replay_source_data=replay_source_data,
+                    replay_source_data=node.replay_source_data,
                     snapshot_token=snapshot_token,
                     source_snapshot_token=source_snapshot_token,
                     created_time=created_time,
@@ -890,7 +878,7 @@ class _ActionsController:
                         source_input_ndim=node.source_input_ndim,
                         provenance_spec=provenance_spec,
                         replay_source_data=(
-                            node.resolved_replay_source_data()
+                            node.replay_source_data
                             if provenance_spec is not None
                             else None
                         ),

@@ -47,11 +47,7 @@ from erlab._provenance._files import (
     _LoadSourceDetails,
     restored_loader,
 )
-from erlab._provenance._revisions import (
-    _script_input_revision_ids,
-    _spec_revision_ids,
-    requires_legacy_replay_source,
-)
+from erlab._provenance._revisions import _script_input_revision_ids, _spec_revision_ids
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._revision_history import history_rows
@@ -2308,16 +2304,6 @@ class _ManagedWindowNode(QtCore.QObject):
             if base_spec is None and (view is None or graph_owned)
             else self.manager._workspace_controller.local_provenance_change()
         ):
-            # A selected child already has an explicit parent. Resolving
-            # that parent again here would create an unrelated raw checkpoint.
-            if requires_legacy_replay_source(base_spec) and not (
-                graph_owned and self.source_spec is not None
-            ):
-                normalized = self._normalize_provenance(
-                    base_spec, self.resolved_replay_source_data(), rollback=rollback
-                )
-                if normalized != base_spec:
-                    self.set_displayed_provenance(normalized, advance_snapshot=False)
             # The graph will bind this display directly to its source.
             spec = self.provenance_for_role(data_role)
             if graph_owned:
@@ -2426,26 +2412,6 @@ class _ManagedWindowNode(QtCore.QObject):
     def replay_source_data(self) -> xr.DataArray | None:
         """Original array used to replay detached, non-self-contained provenance."""
         return self._replay_source_data
-
-    @property
-    def has_replay_source(self) -> bool:
-        """Whether replay source data is materialized or saved for deferred loading."""
-        return self._replay_source_data is not None
-
-    def resolved_replay_source_data(self) -> xr.DataArray | None:
-        """Return the original seed available for replay or detached output."""
-        if self._replay_source_data is not None:
-            return self._replay_source_data
-        if self.source_spec is not None and self.image_source_uid is not None:
-            return self.image_source().resolved_replay_source_data()
-        if self.displayed_provenance_spec is None:
-            return self.current_public_data()
-        if self.provenance_spec is None and self.imagetool is not None:
-            # An accepted display filter contributes transient displayed provenance,
-            # but persistence still retains the unfiltered source needed for replay.
-            data = self.slicer_area._persistence_data()
-            return self._finalize_script_input_data(data)
-        return None
 
     def _advance_snapshot_token(self, *, defer_refresh: bool = False) -> None:
         if self._suspend_snapshot_token_updates:
@@ -2620,8 +2586,11 @@ class _ManagedWindowNode(QtCore.QObject):
             if previous is None and provenance_spec is None
             else self.manager._workspace_controller.local_provenance_change()
         ):
-            self._provenance_spec = self._normalize_provenance(
-                provenance_spec, replay_source_data
+            store = self.manager._provenance_revisions
+            if replay_source_data is None:
+                replay_source_data = self._replay_source_data
+            self._provenance_spec = store.normalize_provenance(
+                provenance_spec, replay_source_data=replay_source_data
             )
             try:
                 if (
@@ -2821,26 +2790,6 @@ class _ManagedWindowNode(QtCore.QObject):
             provenance_spec, replay_source_data=replay_source_data
         )
         self._set_source_state("fresh")
-
-    def _normalize_provenance(
-        self,
-        provenance_spec: ToolProvenanceSpec | None,
-        replay_source_data: xr.DataArray | None,
-        *,
-        rollback: contextlib.ExitStack | None = None,
-    ) -> ToolProvenanceSpec | None:
-        store = self.manager._provenance_revisions
-        seed_id = None
-        if requires_legacy_replay_source(provenance_spec):
-            if replay_source_data is not None:
-                seed_id = store.add(replay_source_data)
-            elif self._replay_source_data is not None:
-                seed_id = store.add(self._replay_source_data)
-            if seed_id is not None and rollback is not None:
-                rollback.callback(store.discard_unpublished, seed_id)
-        return store.normalize_provenance(
-            provenance_spec, replay_source_revision_id=seed_id
-        )
 
     def _resolved_output_payload(
         self,

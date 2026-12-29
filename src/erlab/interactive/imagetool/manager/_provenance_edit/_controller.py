@@ -288,7 +288,7 @@ class _ProvenanceEditController:
         scope: typing.Literal["display", "source"] = "display",
     ) -> str | None:
         return self._manager._operations.graph.program_problem(
-            node.uid, spec, has_seed=node.has_replay_source, scope=scope
+            node.uid, spec, scope=scope
         )
 
     def can_reorder_steps(self) -> tuple[bool, str]:

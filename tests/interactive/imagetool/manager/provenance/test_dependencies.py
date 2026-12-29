@@ -8095,8 +8095,13 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
 
 
 @pytest.mark.parametrize("replace_parent", [False, True])
+@pytest.mark.parametrize(
+    ("observed", "supplied"), [(False, False), (True, False), (False, True)]
+)
 def test_manager_promote_live_child_retains_replay_source(
     replace_parent,
+    observed,
+    supplied,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -8111,9 +8116,10 @@ def test_manager_promote_live_child_retains_replay_source(
         parent_tool = itool(source, manager=False, execute=False)
         assert isinstance(parent_tool, erlab.interactive.imagetool.ImageTool)
         parent_index = manager.add_imagetool(parent_tool, show=False)
-        expected_source = (
-            manager._node_for_target(parent_index).current_public_data().copy(deep=True)
-        )
+        parent = manager._node_for_target(parent_index)
+        if observed:
+            manager._operations.observe(parent)
+        expected_source = parent.current_public_data().copy(deep=True)
 
         child_tool = itool(source_spec.apply(source), manager=False, execute=False)
         assert isinstance(child_tool, erlab.interactive.imagetool.ImageTool)
@@ -8122,6 +8128,7 @@ def test_manager_promote_live_child_retains_replay_source(
             parent_index,
             show=False,
             source_spec=source_spec,
+            provenance_spec=source_spec if supplied else None,
         )
 
         if replace_parent:
@@ -8142,6 +8149,32 @@ def test_manager_promote_live_child_retains_replay_source(
         select_tools(manager, [promoted_index])
         manager._update_info(uid=promoted.uid)
         assert manager._provenance_edit_controller.can_reorder_steps()[0]
+
+
+def test_stale_selection_without_a_recorded_input_can_only_update(manager_context):
+    """A released selection can lack the frame that produced its displayed values."""
+    original = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    incoming = original + 100
+    spec = full_data(AssignAttrsOperation(attrs={"sample": "old"}))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(incoming, manager=False, execute=False), show=False)
+        uid = manager.add_imagetool_child(
+            itool(spec.apply(original), manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=spec,
+            provenance_spec=spec,
+            source_state="stale",
+        )
+        graph = manager._operations.graph
+        node = manager._node_for_target(uid)
+        controller = manager._provenance_edit_controller
+        assert controller._program_problem(node, spec, "display")
+        with pytest.raises(RuntimeError, match="Live provenance"):
+            graph.replay_edit(uid, "display", spec)
+        xr.testing.assert_identical(node.current_source_data(), spec.apply(original))
+        assert manager._operations.update(uid)
+        xr.testing.assert_identical(node.current_source_data(), spec.apply(incoming))
 
 
 def test_manager_replace_current_sets_provenance_on_provenance_free_root(
@@ -11882,6 +11915,9 @@ def test_promote_then_close_parent_and_transfer(
             uid = manager._node_uid_from_window(tool.open_output())
         graph = manager._operations.graph
         before = manager._node_for_target(uid).current_source_data()
+        if origin == "selection":
+            manager._data_replace([scan + 100], [0])
+            assert graph.is_stale(uid)
         graph.set_auto(uid, enabled=True)
         manager.promote_child_imagetool(uid)
         sources = graph.live_sources(uid)
@@ -11902,6 +11938,15 @@ def test_promote_then_close_parent_and_transfer(
                     assert manager._operations.graph.live_sources(restored.uid) == ()
                 else:
                     assert manager._operations.graph.has_recipe(restored.uid)
+                if origin == "selection":
+                    (captured,) = restored.provenance_spec.replay_inputs
+                    assert not captured.follow_source
+                    xr.testing.assert_identical(
+                        manager._provenance_revisions.resolve_data(
+                            captured.revision_id
+                        ),
+                        scan,
+                    )
         assert auto == (origin == "native")
         assert sources == ((parent.uid,) if origin == "native" else ())
 

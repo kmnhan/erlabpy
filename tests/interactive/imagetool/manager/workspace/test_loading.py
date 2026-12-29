@@ -41,6 +41,7 @@ from erlab._provenance._model import (
     FileReplayCall,
     ScriptInput,
     ToolProvenanceSpec,
+    compose_display_provenance,
     compose_full_provenance,
     file_load,
     full_data,
@@ -3163,6 +3164,9 @@ def test_workspace_migrates_legacy_file_and_slice(
             0,
             show=False,
             source_spec=public_data(selection),
+            provenance_spec=compose_display_provenance(
+                spec, public_data(selection), parent_data=view(scan)
+            ),
             source_auto_update=False,
         )
         source.hide()
@@ -3347,7 +3351,14 @@ def test_workspace_migrates_only_fresh_explicit_parent_links(tmp_path, manager_c
 
         # This child shares the file and tree location only.
         placed = add_child(scan, provenance_spec=origin)
-        fresh = add_child(selected, source_spec=selection)
+        # A released child carried its own copy of the load and selection.
+        fresh = add_child(
+            selected,
+            source_spec=selection,
+            provenance_spec=compose_display_provenance(
+                origin, selection, parent_data=scan
+            ),
+        )
         stale = add_child(previous, source_spec=selection, source_state="stale")
         controller = manager._workspace_controller
         manifest = _save_legacy_generation(manager, older)

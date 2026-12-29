@@ -1459,7 +1459,7 @@ class _ProvenanceRevisionStore:
         record = self._records.get(key)
         return () if record is None else record.input_labels
 
-    def output_name(self, key: str) -> str:
+    def output_name(self, key: str, *, default: str = "derived") -> str:
         """Preserve the name of the source when displaying a filtered view."""
         graph = self.graph
         while graph is not None and graph.has_display_filter(key):
@@ -1471,7 +1471,7 @@ class _ProvenanceRevisionStore:
             return name
         if record is not None and (spec := record.provenance_spec) is not None:
             return spec.active_name or "derived"
-        return "derived"
+        return default
 
     def recorded_spec(self, key: str) -> ToolProvenanceSpec | None:
         """Materialize one recorded block only when a public reader needs it."""
@@ -1889,9 +1889,12 @@ class _ProvenanceRevisionStore:
         spec: ToolProvenanceSpec | None,
         *,
         replay_source_revision_id: str | None = None,
+        replay_source_data: xr.DataArray | None = None,
     ) -> ToolProvenanceSpec | None:
         if spec is None or spec._recording is not None:
             return spec
+        if replay_source_data is not None and requires_legacy_replay_source(spec):
+            replay_source_revision_id = self.add(replay_source_data)
         inputs = []
         for item in spec.replay_inputs:
             normalized = self.normalize_input(item)

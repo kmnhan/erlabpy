@@ -1742,7 +1742,7 @@ def test_manager_multi_provenance_expansion_keeps_deferred_nodes_passive(
             self.image_source_uid = None
             self.source_spec = None
             self.displayed_source_spec = None
-            self.has_replay_source = True
+            self.replay_source_data = xr.DataArray([1.0])
 
         @property
         def passive_displayed_provenance_spec(self) -> ToolProvenanceSpec:
@@ -2449,7 +2449,7 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
 
         assert manager.metadata_derivation_list.topLevelItem(0) is original_item
 
-        replay_source = root.resolved_replay_source_data()
+        replay_source = root.data_for_role("source")
         assert replay_source is not None
         xr.testing.assert_identical(replay_source, source)
 

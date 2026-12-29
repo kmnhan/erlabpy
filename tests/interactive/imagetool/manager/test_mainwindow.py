@@ -2549,7 +2549,7 @@ def test_watched_metadata_assignments_retain_workspace_replay_source(
 
         restored = manager._tool_graph.root_wrappers[0]
         assert restored.watched
-        assert not restored.has_replay_source
+        assert restored.replay_source_data is None
         assert restored.provenance_spec is not None
         graph = manager._operations.graph
         frame, _ = graph.frame_input(restored.uid)

@@ -472,6 +472,8 @@ class _ManagedOperations(QtCore.QObject):
         else:
             node.copy_revision_bindings(previous)
         self.graph.promote(node.uid)
+        # Only the old window may still own the last read of a stale input.
+        self.graph.retain_inputs(previous, ())
 
     def duplicate_branch(self, entry_ids: Mapping[str, str]) -> None:
         """Keep the exact calculation while rebinding inputs inside the copy."""

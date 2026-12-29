@@ -388,7 +388,6 @@ def _fake_edit_node(
         _suspend_snapshot_updates=contextlib.nullcontext,
         replay_source_data=None,
         persistence_provenance_spec=spec,
-        has_replay_source=False,
         source_spec=source_spec,
         displayed_provenance_spec=spec,
         passive_displayed_provenance_spec=spec,
@@ -404,7 +403,6 @@ def _fake_edit_node(
     )
     node.snapshot_token_for_role = lambda _role: node.snapshot_token
     node._window_data = lambda _role: node.current_source_data()
-    node.resolved_replay_source_data = lambda: node.replay_source_data
     node.slicer_area._display_filter_steps = lambda: (
         (node.slicer_area._accepted_filter_provenance_operation,)
         if node.slicer_area._accepted_filter_provenance_operation is not None

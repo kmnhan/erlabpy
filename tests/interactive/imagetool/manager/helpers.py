@@ -163,7 +163,9 @@ def publish_legacy_result(
             if node.uid not in manager._operations.graph
             else None
         )
-        normalized = node._normalize_provenance(spec, replay_source_data)
+        normalized = store.normalize_provenance(
+            spec, replay_source_data=replay_source_data
+        )
         key = store.add(
             data, normalized, primary_revision_id=previous, source_owner_uid=node.uid
         )

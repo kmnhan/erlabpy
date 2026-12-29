@@ -121,7 +121,7 @@ def test_manager_data_watched_update_replaces_existing_tool_source_data(
         wrapper = manager._tool_graph.root_wrappers[0]
         assert wrapper.replay_source_data is None
         xr.testing.assert_identical(
-            wrapper.resolved_replay_source_data(), test_data.rename("data")
+            wrapper.data_for_role("source"), test_data.rename("data")
         )
         wrapper.set_detached_provenance(
             full_data(QSelAggregationOperation(dims=("alpha",))),
@@ -140,7 +140,7 @@ def test_manager_data_watched_update_replaces_existing_tool_source_data(
         assert graph.watched_input(graph.current_revision(wrapper.uid)) is not None
         assert wrapper.replay_source_data is None
         xr.testing.assert_identical(
-            wrapper.resolved_replay_source_data(), updated.rename("data")
+            wrapper.data_for_role("source"), updated.rename("data")
         )
 
 
@@ -267,7 +267,7 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
         assert wrapper._watched_connected is False
         assert wrapper.replay_source_data is None
         xr.testing.assert_identical(
-            wrapper.resolved_replay_source_data(), test_data.rename("data")
+            wrapper.data_for_role("source"), test_data.rename("data")
         )
 
         with qtbot.wait_signal(manager._sigReplyData) as blocker:

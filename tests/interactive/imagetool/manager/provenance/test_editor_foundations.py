@@ -1481,7 +1481,6 @@ def test_manager_selection_provenance_edit_restores_from_high_dimensional_source
     spec = full_data(IselOperation(kwargs={"scan": 1}))
     node = _fake_edit_node(spec)
     node.replay_source_data = parent_data
-    node.has_replay_source = True
 
     controller = _fake_edit_controller(node)
     manager = controller._manager

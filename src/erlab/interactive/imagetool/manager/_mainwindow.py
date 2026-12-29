@@ -1400,7 +1400,6 @@ class ImageToolManager(_ImageToolManagerBase):
         """Unregister the wrapper. The caller handles the calculation lifetime."""
         node = self._tool_graph.unregister_node(uid)
         if node is not None:
-            self._operations.graph.retain_inputs(node, ())
             if node.workspace_link_key is not None:
                 self._invalidate_workspace_link_color_cache()
             self._cancel_managed_node_change(uid)
@@ -1410,6 +1409,7 @@ class ImageToolManager(_ImageToolManagerBase):
         node = self._unregister_node_view(uid)
         if node is None:
             return
+        self._operations.graph.retain_inputs(node, ())
         self._operations.removed(uid)
         if not self._workspace_state.closing_document:
             self._refresh_dependency_dependents(uid)

@@ -1724,7 +1724,7 @@ def test_workspace_save_preserves_watched_root_replay(
         # Reopening a workspace cannot reconnect a notebook variable.
         assert manager._operations.graph.watch(restored.uid) is None
         assert restored.provenance_spec is None
-        xr.testing.assert_identical(restored.resolved_replay_source_data(), data)
+        xr.testing.assert_identical(restored.data_for_role("source"), data)
 
         edits = (
             MetadataCellEdit(

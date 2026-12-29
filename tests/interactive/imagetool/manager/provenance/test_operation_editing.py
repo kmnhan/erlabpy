@@ -1206,7 +1206,7 @@ def test_manager_denoise_provenance_editor_restores_and_copies_parameters(
     )
     spec = full_data(operation)
     node = _fake_edit_node(spec)
-    node.has_replay_source = True
+    node.replay_source_data = xr.DataArray([1.0])
     controller = _fake_edit_controller(node)
     assert controller.can_edit_row(spec.display_rows()[1]) == (True, "")
     assert provenance_editors._dialog_class_for_operation(operation) is (
@@ -3205,8 +3205,6 @@ def test_manager_interpolation_edit_avoids_existing_input_names(
 
 @pytest.mark.parametrize("source_available", [False, True])
 def test_manager_interpolation_promotion_pins_detached_replay_source(
-    qtbot,
-    monkeypatch: pytest.MonkeyPatch,
     manager_context,
     source_available: bool,
 ) -> None:
@@ -3226,15 +3224,14 @@ def test_manager_interpolation_promotion_pins_detached_replay_source(
         publish_legacy_result(
             node, operation.apply(data), original, replay_source_data=data
         )
-        # Legacy detached recipes keep their seed outside named replay inputs.
-        node._replay_source_data = data
+        # A released detached recipe can have a separate input array.
+        if source_available:
+            node._replay_source_data = data
         graph = manager._operations.graph
         target = data.isel(eV=[0, 2, 4])
         manager.add_imagetool(itool(target, manager=False, execute=False), show=False)
         target_uid = manager._node_for_target(1).uid
         before = manager._provenance_revisions.revision_ids
-        if not source_available:
-            monkeypatch.setattr(graph, "replay_seed", lambda _uid: None)
         with contextlib.ExitStack() as undo:
 
             def change():
@@ -4087,7 +4084,7 @@ def test_manager_multi_provenance_group_guard_paths() -> None:
 
     full_data_script_group = full_data(*script_operations)
     full_data_script_node = _fake_edit_node(full_data_script_group)
-    full_data_script_node.has_replay_source = True
+    full_data_script_node.replay_source_data = xr.DataArray([1.0])
     assert not _fake_edit_controller(full_data_script_node).can_edit_row(
         full_data_script_group.display_rows()[1]
     )[0]
@@ -4108,7 +4105,7 @@ def test_manager_multi_provenance_group_guard_paths() -> None:
     )
     extension_spec = full_data(*extension_group)
     extension_node = _fake_edit_node(extension_spec)
-    extension_node.has_replay_source = True
+    extension_node.replay_source_data = xr.DataArray([1.0])
     assert not _fake_edit_controller(extension_node).can_edit_row(
         extension_spec.display_rows()[1]
     )[0]
@@ -5202,7 +5199,6 @@ def test_manager_extension_routine_editability_requires_a_ready_descriptor(
     )
     spec = full_data(operation)
     node = _fake_edit_node(spec)
-    node.has_replay_source = True
     node.replay_source_data = xr.DataArray([1.0])
     controller = _fake_edit_controller(node)
     status_calls: list[tuple[str, str, str, str]] = []
@@ -5245,7 +5241,6 @@ def test_manager_extension_routine_without_parameters_is_not_editable() -> None:
     )
     spec = full_data(operation)
     node = _fake_edit_node(spec)
-    node.has_replay_source = True
     node.replay_source_data = xr.DataArray([1.0])
     controller = _fake_edit_controller(node)
     controller._manager._extensions.__dict__.update(
@@ -5269,7 +5264,6 @@ def test_manager_extension_routine_without_descriptor_is_not_editable() -> None:
     )
     spec = full_data(operation)
     node = _fake_edit_node(spec)
-    node.has_replay_source = True
     node.replay_source_data = xr.DataArray([1.0])
     controller = _fake_edit_controller(node)
     controller._manager._extensions.__dict__.update(
@@ -5477,7 +5471,6 @@ def test_manager_extension_routine_editor_preserves_identity_and_cancel(
     )
     spec = full_data(operation)
     node = _fake_edit_node(spec)
-    node.has_replay_source = True
     node.replay_source_data = xr.DataArray([1.0])
     controller = _fake_edit_controller(node)
     controller._manager._extensions.__dict__.update(
@@ -6414,7 +6407,6 @@ def test_analysis_tool_provenance_prefixes_are_editable_and_replayable(
             np.arange(5.0),
             dims=("x",),
         )
-        node.has_replay_source = True
     controller = _fake_edit_controller(node)
 
     rows = list(spec.display_rows())

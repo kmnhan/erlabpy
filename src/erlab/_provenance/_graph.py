@@ -2550,6 +2550,8 @@ class ProvenanceGraph:
         fresh: bool,
     ) -> Iterator[ToolProvenanceSpec | None]:
         """Declare an external selection or callback before reading its source."""
+        from erlab._provenance._revisions import requires_legacy_replay_source
+
         if self.has_calculation(entry_id):
             raise ValueError("This image already has a calculation")
         if spec is None and legacy is None and output_id is None:
@@ -2559,23 +2561,39 @@ class ProvenanceGraph:
         selected = self.selection_input(Follow(source_id, output_id=output_id))
         selected = selected.with_selection(spec)
         self.declare_inputs(entry_id, (selected,), auto=auto)
-        try:
-            data = None
-            if spec is None and legacy is not None:
-                data = self.accepted_data(selected.source)
-                spec = legacy.materialize(data)
-                selected = selected.with_selection(spec)
-                self.declare_inputs(entry_id, (selected,), auto=auto)
-            if program is None and fresh and spec is not None:
-                program = self.selection_program(entry_id, spec, data=data)
-            yield program
-        except BaseException:
-            self.declare_inputs(
+        with ExitStack() as undo:
+            undo.callback(
+                self.declare_inputs,
                 entry_id,
                 previous.inputs if previous else (),
                 auto=previous_auto,
             )
-            raise
+            # A fresh selection has already consumed this frame. Retain it
+            # now, before a later replacement or promotion can change the input.
+            capture = (
+                fresh
+                and output_id is None
+                and (program is None or requires_legacy_replay_source(program))
+            )
+            if capture:
+                self._observe_inputs((source_id,), undo)
+            data = None
+            if spec is None and legacy is not None:
+                data = self.accepted_data(selected.source)
+                spec = legacy.materialize(data)
+            if spec is not None:
+                current = self.selection_input(selected.source).with_selection(spec)
+                if current != selected:
+                    self.declare_inputs(entry_id, (current,), auto=auto)
+                if capture:
+                    if program is None:
+                        program = self.selection_program(entry_id, spec, data=data)
+                    elif self.checkpoints is not None:
+                        program = self.checkpoints.normalize_provenance(
+                            program, replay_source_revision_id=current.revision_id
+                        )
+            yield program
+            undo.pop_all()
 
     def selection_program(
         self, uid: str, spec: ToolProvenanceSpec, *, data: xr.DataArray | None = None
@@ -5121,7 +5139,11 @@ class ProvenanceGraph:
         """Use an exact revision at the boundary of an external program."""
         from erlab._provenance._model import ScriptInput, script
 
-        name = "data" if self.checkpoints is None else self.checkpoints.output_name(key)
+        name = (
+            "data"
+            if self.checkpoints is None
+            else self.checkpoints.output_name(key, default="data")
+        )
         return script(
             start_label="Start from parent data",
             active_name=name,
@@ -7601,7 +7623,6 @@ class ProvenanceGraph:
         uid: str,
         spec: ToolProvenanceSpec,
         *,
-        has_seed: bool,
         scope: typing.Literal["display", "source"] = "display",
     ) -> str | None:
         """Check the same operands as replay_edit without reading array data."""
@@ -7626,13 +7647,13 @@ class ProvenanceGraph:
             if scope == "source":
                 if self.image_input(uid) is None:
                     return "The parent ImageTool source is no longer available."
-            elif not has_seed:
+            elif self.replay_seed(uid) is None:
                 return "This live provenance no longer has its parent source data."
             return None
 
         store = self.checkpoints
         external_input_names = set(script_replay_source_input_names(spec))
-        if external_input_names and not has_seed:
+        if external_input_names and self.replay_seed(uid) is None:
             return "The original replay source is no longer available."
 
         def resolve_recorded(script_input: ScriptInput) -> ResolvedReplayInput | None:
@@ -7775,23 +7796,8 @@ class ProvenanceGraph:
         )
 
     def replay_seed(self, uid: str) -> xr.DataArray | None:
-        """Get a released program's external array without inspecting its window."""
-        if self._resources is None:
-            return None
-        seen = set()
-        while uid not in seen:
-            seen.add(uid)
-            if (seed := self._resources.replay_seed(uid)) is not None:
-                return seed
-            source = self.image_input(uid)
-            if source is None:
-                if uid in self and self.has_producer(self.source_revision(uid)):
-                    return None
-                if self.initial_program(uid) is None:
-                    return self.accepted_data(Follow(uid, "source"))
-                return None
-            uid = source.entry_id
-        raise ValueError("Cycle in recorded inputs")
+        """Only an explicit saved seed can supply a released program's original data."""
+        return None if self._resources is None else self._resources.replay_seed(uid)
 
     def replay_edit(
         self,

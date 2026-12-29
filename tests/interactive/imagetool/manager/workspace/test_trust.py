@@ -4539,9 +4539,9 @@ def test_owned_capture_keeps_partial_approval_at_its_source(
                 target = manager.add_imagetool_child(imported, source, show=False)
             node = manager._node_for_target(target)
             owner = manager._node_for_target(source)
-            if copy_kind == "console":
-                # The console copy has no Python code. The referenced source
-                # revision still owns the script and its execution permission.
+            if copy_kind in {"console", "child"}:
+                # The selection and the console copy both refer to the recorded
+                # source. Only that revision owns the script and its approval.
                 graph = manager._operations.graph
                 assert graph.followed_entries(node.uid) == {owner.uid}
                 assert not provenance_code_trust_entries(
