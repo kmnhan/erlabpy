@@ -1691,6 +1691,66 @@ def test_manager_invalid_concat_edit_preserves_all_targets(
             xr.testing.assert_identical(node.current_source_data(), value)
 
 
+def test_rebinding_one_shift_keeps_the_other_use_of_a_shared_offset(
+    manager_context, monkeypatch
+):
+    data = xr.DataArray(
+        np.arange(27.0).reshape(3, 9),
+        dims=("x", "eV"),
+        coords={"x": np.arange(3), "eV": np.arange(9.0)},
+        name="scan",
+    )
+    offsets = xr.DataArray(
+        [0.0, 1.0, -1.0], dims="x", coords={"x": np.arange(3)}, name="offsets"
+    )
+    alternate = offsets + 1
+    with manager_context() as manager:
+        for value in (data, offsets, alternate):
+            manager.add_imagetool(
+                itool(value, manager=False, execute=False), show=False
+            )
+        source, first, second = (manager._node_for_target(i) for i in range(3))
+        step = ShiftFromInputOperation(along="eV", negate=False)
+        recorded = _legacy_two_input_spec(
+            manager,
+            (0, 1),
+            step,
+            active_name="shifted",
+            input_names=("data", "shift"),
+            detached_input_uid=source.uid,
+            data_role="source",
+        )
+        recorded = recorded.model_copy(update={"steps": recorded.steps * 2})
+        shift = erlab.analysis.transform.shift
+        original = shift(shift(data, offsets, along="eV"), offsets, along="eV")
+        publish_legacy_result(source, original, recorded, replay_source_data=data)
+        spec = source.provenance_spec
+        row = next(
+            row
+            for row in spec.display_rows()
+            if row.edit_ref == _ProvenanceStepRef("operation", operation_index=0)
+        )
+
+        def choose_offset(dialog):
+            dialog.shift_tool_selector.set_current_uid(second.uid)
+            return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(imagetool_dialogs.ShiftDialog, "exec", choose_offset)
+        manager._provenance_edit_controller._edit_operation_row(source, row)
+        expected = shift(shift(data, alternate, along="eV"), offsets, along="eV")
+        xr.testing.assert_identical(source.current_source_data(), expected)
+        assert manager._operations.graph.followed_entries(source.uid) == {
+            first.uid,
+            second.uid,
+        }
+        edited = source.provenance_spec
+        copied = _exec_generated_code(
+            edited.display_code(),
+            {"data": data, "shift": offsets, "shift_1": alternate},
+        )
+        xr.testing.assert_identical(copied[edited.active_name], expected)
+
+
 def test_manager_edit_bound_shift_rebinds_without_script_code(
     qtbot,
     monkeypatch: pytest.MonkeyPatch,
