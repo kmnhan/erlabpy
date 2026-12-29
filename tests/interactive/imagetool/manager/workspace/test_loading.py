@@ -6269,6 +6269,7 @@ def test_manager_workspace_replace_load_failure_uses_clean_file_backup(
         assert isinstance(root, erlab.interactive.imagetool.ImageTool)
         manager.add_imagetool(root, show=False)
 
+        original_uid = manager._node_for_target(0).uid
         current_fname = tmp_path / "current-clean.itws"
         manager._workspace_controller.saving._save_workspace_document(current_fname)
         adopt_workspace_path(manager, current_fname)
@@ -6296,6 +6297,7 @@ def test_manager_workspace_replace_load_failure_uses_clean_file_backup(
             )
 
         assert manager.workspace_path == str(current_fname.resolve())
+        assert manager._node_for_target(0).uid == original_uid
         assert manager.ntools == 1
         xarray.testing.assert_equal(manager.get_imagetool(0).slicer_area._data, data)
         assert not manager.is_workspace_modified

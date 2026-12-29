@@ -2500,11 +2500,6 @@ def test_copy_steps_then_open_another_workspace_in_the_same_manager(
     target = scan + 40
     previous = tmp_path / "previous.itws"
     with manager_context() as manager:
-        for data in (target, scan + 1000):
-            manager.add_imagetool(_history_window(data), show=False)
-        manager._workspace_controller.saving._save_workspace_document(previous)
-
-    with manager_context() as manager:
         manager.add_imagetool(_history_window(scan), show=False)
         if portable:
             path = tmp_path / "reference.nc"
@@ -2527,6 +2522,13 @@ def test_copy_steps_then_open_another_workspace_in_the_same_manager(
         copied, payload = _replay_selected_copy(manager, target, other=auxiliary)
         expected = target - auxiliary
         xr.testing.assert_identical(copied["difference"], expected)
+        # A released document can use the same window IDs as another document.
+        with manager_context() as other:
+            other.add_imagetool(_history_window(target), show=False)
+            other.add_imagetool(
+                _history_window(scan + 1000), uid=reference_id, show=False
+            )
+            other._workspace_controller.saving._save_workspace_document(previous)
         assert manager._workspace_controller.loading._load_workspace_file(
             previous, replace=True, associate=True, mark_dirty=False, select=False
         )
@@ -2547,6 +2549,54 @@ def test_copy_steps_then_open_another_workspace_in_the_same_manager(
         else:
             assert len(errors) == 1
             assert isinstance(errors[0], ValueError)
+
+
+@pytest.mark.parametrize("saved_input", [True, False], ids=["saved", "new"])
+def test_paste_after_reopening_the_original_workspace(
+    manager_context, tmp_path, monkeypatch, saved_input
+):
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "eV"))
+    path = tmp_path / "analysis.itws"
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(scan), show=False)
+        if not saved_input:
+            manager._workspace_controller.saving._save_workspace_document(path)
+        manager.add_imagetool(_history_window(scan + 10), show=False)
+        if saved_input:
+            manager._workspace_controller.saving._save_workspace_document(path)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] - tools[1], manager=True, execute=False)
+        manager._set_metadata_node(manager._node_for_target(2))
+        select_metadata_rows(manager, _application_rows(manager))
+        _, payload = _replay_selected_copy(manager, scan, other=scan + 10)
+
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        if saved_input:
+            manager.get_imagetool(1).slicer_area.replace_source_data(scan + 20)
+        else:
+            # The same position in an earlier save can hold a different scan.
+            manager.add_imagetool(_history_window(scan + 1000), show=False)
+        errors = []
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **kwargs: errors.append(exc),
+        )
+        pasted = _paste_copied_steps(manager, 0, payload)
+        graph = manager._operations.graph
+        target = manager._node_for_target(0).uid
+        if saved_input:
+            assert not errors
+            xr.testing.assert_equal(pasted, scan - (scan + 20))
+            assert graph.followed_entries(target) == {manager._node_for_target(1).uid}
+        else:
+            assert len(errors) == 1
+            assert isinstance(errors[0], ValueError)
+            xr.testing.assert_equal(pasted, scan)
+            assert not graph.followed_entries(target)
 
 
 def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
