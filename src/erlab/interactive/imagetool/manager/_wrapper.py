@@ -1962,6 +1962,9 @@ class _ManagedWindowNode(QtCore.QObject):
         flush_deferred_restore: bool,
         refresh: bool = False,
     ) -> ToolProvenanceSpec | None:
+        operations = self.manager._operations
+        if (key := operations.current_history(self)) is not None:
+            return operations.revisions.recorded_spec(key)
         tool = self.tool_window
         if tool is None:
             return None
@@ -2134,12 +2137,9 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def persistence_provenance_spec(self) -> ToolProvenanceSpec | None:
         """Return only history that the workspace graph does not supply."""
-        if self.is_imagetool:
-            graph = self.graph
-            if self.uid in graph and graph.has_producer(
-                graph.source_revision(self.uid)
-            ):
-                return None
+        graph = self.graph
+        if self.uid in graph and graph.has_producer(graph.source_revision(self.uid)):
+            return None
         if self.tool_window is not None:
             return self._tool_provenance_spec(flush_deferred_restore=False)
         return self.provenance_spec

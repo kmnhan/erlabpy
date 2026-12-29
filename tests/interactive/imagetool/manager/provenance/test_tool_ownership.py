@@ -391,6 +391,8 @@ def test_recorded_output_owns_calculation(
     owner = manager._child_node(editor)
     owner._advance_snapshot_token(defer_refresh=True)
     assert manager._operations.current_history(owner) == graph.current_revision(editor)
+    assert owner.passive_displayed_provenance_spec is not None
+    assert owner.persistence_provenance_spec is None
     manager._set_metadata_node(owner)
     assert state() == before
     with monkeypatch.context() as redraw:
