@@ -2415,6 +2415,80 @@ def test_copy_steps_keeps_unselected_branch_of_shared_calculation(
         assert graph.followed_entries(node.uid) == {right}
 
 
+def test_import_does_not_reconnect_an_input_in_an_older_branch(
+    manager_context, tmp_path, monkeypatch
+):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "eV"))
+    previous = tmp_path / "previous.itws"
+    with manager_context() as manager:
+
+        def add(data):
+            return manager._node_for_target(
+                manager.add_imagetool(_history_window(data), show=False)
+            )
+
+        original = add(scan + 1000)
+        controller = manager._workspace_controller
+        controller.saving._save_workspace_document(previous)
+        original.slicer_area.replace_source_data(scan + 10)
+        first = add(scan)
+        difference = ArithmeticOperation(symbol="-")
+        operations = manager._operations
+        result = operations.submit(
+            difference,
+            {"data": Follow(first.uid), "other": Follow(original.uid)},
+            placement="detach",
+            output_name="difference",
+        )
+        child = operations.submit(
+            ArithmeticOperation(symbol="*", scalar=2),
+            {"data": Follow(result)},
+            placement="detach",
+            output_name="doubled",
+        )
+        alternative = add(scan + 20)
+        operations.observe(alternative)
+        graph = operations.graph
+        graph.edit_application(
+            result,
+            graph.source_revision(result),
+            difference,
+            changed_inputs={"other": Follow(alternative.uid)},
+        )
+        assert graph.is_stale(child)
+        previous_uid = original.uid
+        manager.remove_imagetool(original.index)
+        assert not graph.followers(previous_uid)
+        assert controller.loading._load_workspace_file(
+            previous, replace=False, associate=False, mark_dirty=True, select=False
+        )
+        destination = add(scan + 40)
+        manager._set_metadata_node(manager._node_for_target(child))
+        # Copy the subtraction in the child's accepted history, before Update.
+        selected = []
+        for item in metadata_items(manager.metadata_derivation_list):
+            row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+            if row and row.operation == difference:
+                selected.append(item)
+        assert len(selected) == 1
+        select_metadata_items(manager, selected)
+        editor = manager._provenance_edit_controller
+        monkeypatch.setattr(editor, "_show_unavailable", pytest.fail)
+        monkeypatch.setattr(
+            editor, "_show_failed", lambda title, exc, **kwargs: pytest.fail(str(exc))
+        )
+        copied, payload = _replay_selected_copy(manager, scan + 40, other=scan + 10)
+        expected = (scan + 40) - (scan + 10)
+        xr.testing.assert_identical(copied["difference"], expected)
+        manager.tree_view.clearSelection()
+        pasted = _paste_copied_steps(manager, destination.index, payload)
+        xr.testing.assert_identical(pasted, expected)
+        assert previous_uid not in manager._tool_graph.nodes
+        assert not graph.followed_entries(destination.uid)
+
+
 def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
     scan = xr.DataArray(
         np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
