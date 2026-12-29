@@ -2334,6 +2334,10 @@ class ProvenanceGraph:
             )
         return copy.deepcopy(inputs)
 
+    def follows(self, entry_id: str, source: str) -> bool:
+        """Check for a direct live input without enumerating other readers."""
+        return bool(self._followers.get(source, {}).get(entry_id))
+
     def has_followers(self, entry_id: str) -> bool:
         return any(self._followers.get(entry_id, {}).values())
 

@@ -6951,6 +6951,7 @@ def test_manager_meshtool_output_child_qsel_copy_code_tracks_selected_output_id(
         )
 
 
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 def test_manager_fit2d_output_itools_use_distinct_output_ids(
     qtbot,
     monkeypatch,
@@ -10540,6 +10541,46 @@ def test_failed_update_through_legacy_script_retains_stale_inputs(
             output.slicer_area.displayed_data, (changed * 4).isel(x=2)
         )
         assert not any(graph.is_stale(node.uid) for node in nodes)
+
+
+def test_scan_updates_selected_inputs_without_repainting_stale_followers(
+    manager_context,
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        for scan in (data, data + 10):
+            manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] - tools[1], manager=True, execute=False)
+        output = manager._node_for_target(2)
+        select_tools(manager, [output.index])
+        manager._flush_idle_work(force=True)
+        page = manager.metadata_provenance_page
+        model = manager.tree_view._model
+        row = model._row_index(output.uid).row()
+        repaints = []
+
+        def record(top, bottom, *_args):
+            if not top.parent().isValid():
+                repaints.extend(range(top.row(), bottom.row() + 1))
+
+        def replace(index, scan):
+            tools[index].replace(scan)
+            manager._flush_idle_work(key_prefix=("snapshot-token-refresh",), force=True)
+            manager._flush_idle_work(force=True)
+
+        model.dataChanged.connect(record)
+        replace(0, data + 1)
+        assert row in repaints
+        assert output.source_state == "stale"
+        first = page.sources.text()
+        repaints.clear()
+        replace(1, data + 11)
+        assert page.sources.text() != first
+        assert output.source_state == "stale"
+        assert row not in repaints
 
 
 def test_input_details_and_dependents_follow_a_pending_rebind(

@@ -2622,11 +2622,12 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         if manager._tool_graph.nodes.get(self.uid) is not self:
             return
-        self._notify_change(
-            _ManagedNodeChange.ROW
-            | _ManagedNodeChange.INFO
-            | _ManagedNodeChange.DEPENDENTS
-        )
+        self._notify_change(_ManagedNodeChange.ROW | _ManagedNodeChange.INFO)
+        # The graph notifies each row when its status changes. The selected
+        # result also shows which inputs changed while it remained stale.
+        selected = manager._metadata_node_uid
+        if selected is not None and self.graph.follows(selected, self.uid):
+            manager._schedule_details_refresh(selected)
         manager._mark_node_state_dirty(self.uid)
 
     @property
