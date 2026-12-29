@@ -1804,7 +1804,14 @@ def test_acquisition_context_is_hidden_until_active_and_enriches_file_data(
         )
         assert manager._workspace_state.context_modified
         qtbot.wait_until(manager.acquisition_context_status_button.isVisible)
+        calls = []
+        assign = AssignAttrsOperation.apply
 
+        def record_assignment(operation, data):
+            calls.append(operation.attrs)
+            return assign(operation, data)
+
+        monkeypatch.setattr(AssignAttrsOperation, "apply", record_assignment)
         assert manager._data_ingress.receive_data(
             [source],
             {
@@ -1818,6 +1825,7 @@ def test_acquisition_context_is_hidden_until_active_and_enriches_file_data(
             },
             show=False,
         ) == [True]
+        assert calls == [{"sample": "reference"}]
         actual = manager.get_imagetool(0).slicer_area._data
         assert actual.coords["temperature"].item() == 12.0
         assert actual.coords["photon_energy"].item() == 21.2
