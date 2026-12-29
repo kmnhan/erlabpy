@@ -7269,7 +7269,7 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
     graph.derive("window", Recipe.bind(view, Follow("editor", output_id="second")))
     before = graph.current_revision("window")
     with pytest.raises(ValueError, match="callback"):
-        graph.publish_callback("window", scan + 100, None)
+        graph.publish_callback("window", "editor", "second", scan + 100, None)
     assert graph.current_revision("window") == before
     xr.testing.assert_identical(graph.data(before), scan.fillna(-1))
     branch = EntryBranch(graph, {"editor": "copy", "window": "result"})

@@ -980,13 +980,15 @@ class _ManagedOperations(QtCore.QObject):
     def submit_callback_output(
         self,
         node: _ManagedWindowNode,
+        parent: str,
+        output: str,
         data: xr.DataArray,
         spec: ToolProvenanceSpec | None,
     ) -> None:
         """Supply the extension's payload to its declared output."""
         with self.prepare_inputs() as rollback:
             self.observe(node, rollback)
-            self.graph.publish_callback(node.uid, data, spec)
+            self.graph.publish_callback(node.uid, parent, output, data, spec)
             rollback.pop_all()
 
     def _stage_revision(
@@ -1503,51 +1505,23 @@ class _ManagedOperations(QtCore.QObject):
         existing: str | None,
     ) -> str:
         """Follow the tool's accepted preview, including when the input is stale."""
-        node = self.manager._node_for_target(parent)
-        tool = node.tool_window
-        if (
-            tool is None
-            or parent not in self.graph
-            or self.graph.entry(parent).preview_unavailable
-        ):
-            raise ValueError(
-                "Run the calculation in the tool before opening its result."
-            )
-        primary = self.graph.tool_output(parent, output_id)
-        auto = False
-        if existing is not None:
-            if self.graph.has_recipe(existing) and primary == self.graph.image_input(
-                existing
-            ):
-                self.graph.reapply(existing)
-                return existing
-            # Only a released callback still needs its initial graph binding.
-            previous = self.manager._node_for_target(existing)
-            previous.require_callback_output(parent, output_id)
-            auto = previous.source_auto_update
-        steps = tool._graph_output_operations(output_id) or (
-            tool._graph_output_step(output_id),
-        )
         uid = existing or self.manager._next_node_uid()
-        with self.prepare_inputs() as rollback:
-            if existing is not None:
-                self.observe(self.manager._node_for_target(existing), rollback)
-            self._placements[uid] = _Placement(
-                parent if existing is None else None,
-                {} if existing is None else None,
-                tool._graph_output_name(output_id)
-                or self.output_name(parent, output_id=primary.output_id),
+        if existing is None:
+            tool = self.manager._node_for_target(parent).tool_window
+            if tool is None:
+                raise ValueError("Open the source tool before opening its result.")
+            keys = self.graph.tool_result_revisions(parent)
+            name = tool._graph_output_name(output_id)
+            key = keys.get(output_id, keys.get(None))
+            if not name and key is not None:
+                name = self.revisions.output_name(key)
+            self._placements[uid] = _Placement(parent, {}, name)
+        try:
+            self.graph.request_tool_output(
+                uid, parent, output_id, existing=existing is not None
             )
-            try:
-                self.graph.submit_tool_output(
-                    uid,
-                    primary,
-                    steps,
-                    replace_existing=existing is not None,
-                    auto=auto,
-                )
-                rollback.pop_all()
-            finally:
+        finally:
+            if existing is None:
                 self._placements.pop(uid, None)
         return uid
 

@@ -7052,6 +7052,41 @@ class ProvenanceGraph:
         self._check_recipe(uid, recipe)
         return recipe
 
+    def request_tool_output(
+        self, uid: str, parent: str, output: str, *, existing: bool
+    ) -> None:
+        """Reopen an accepted calculation or declare the requested result once."""
+        host = self._resources
+        editor = self._entries.get(parent)
+        if host is None or editor is None or editor.preview_unavailable:
+            raise ValueError(
+                "Run the calculation in the tool before opening its result."
+            )
+        binding = self.tool_output(parent, output)
+        if existing and self.has_recipe(uid) and self.image_input(uid) == binding:
+            self.reapply(uid)
+            return
+        with host.prepare_inputs() as undo:
+            if existing:
+                # A released output can still have its original callback binding.
+                self._callback_input(uid, parent, output)
+                host.observe_input(uid, undo)
+            steps = host.output_operations(parent, output)
+            if not steps:
+                raise ValueError("The tool has no calculation for this output.")
+            if self._entries.get(parent) is not editor:
+                raise _SupersededEvaluation(
+                    "The tool changed while opening its output."
+                )
+            self.submit_tool_output(
+                uid,
+                binding,
+                steps,
+                replace_existing=existing,
+                auto=self.auto_enabled(uid),
+            )
+            undo.pop_all()
+
     def submit_tool_output(
         self,
         entry_id: str,
@@ -7065,6 +7100,10 @@ class ProvenanceGraph:
         self._write_generation()
         if self.has_calculation(entry_id):
             raise ValueError("A tool cannot replace an existing calculation")
+        if replace_existing:
+            if binding.tool_output_id is None:
+                raise ValueError("Supply the tool output to replace")
+            self._callback_input(entry_id, binding.entry_id, binding.tool_output_id)
         key = self.current_revision(binding.entry_id)
         staged: dict[str, _StoredRevision] = {}
         recipe = self._tool_recipe(
@@ -8188,17 +8227,10 @@ class ProvenanceGraph:
         *,
         is_cancelled: Callable[[], bool] | None = None,
         automatic: bool = False,
-        checkpoint: CheckpointStep | None = None,
     ) -> str | None:
         """Update stale prerequisites. Return None while a worker is running."""
         return self._run(
-            _Update(
-                entry_id,
-                "refresh",
-                is_cancelled,
-                automatic=automatic,
-                submitted=checkpoint,
-            )
+            _Update(entry_id, "refresh", is_cancelled, automatic=automatic)
         )
 
     def reload(
@@ -9859,21 +9891,35 @@ class ProvenanceGraph:
                 host.observe_input(binding.entry_id, observed)
         return CheckpointStep(inputs, program, spec, selection, observed=observed)
 
+    def _callback_input(self, uid: str, parent: str, output: str) -> Follow:
+        selected = self.declared_selection(uid)
+        if (
+            selected is None
+            or selected.source.entry_id != parent
+            or selected.source.output_id != output
+            or self.has_recipe(uid)
+        ):
+            raise ValueError(
+                "This window no longer follows the selected callback output."
+            )
+        return selected.source
+
     def publish_callback(
-        self, uid: str, data: xr.DataArray, spec: ToolProvenanceSpec | None
+        self,
+        uid: str,
+        parent: str,
+        output: str,
+        data: xr.DataArray,
+        spec: ToolProvenanceSpec | None,
     ) -> None:
         """Accept a result supplied by an extension for its declared output."""
-        source = self.image_input(uid)
-        if source is None or source.output_id is None:
-            raise ValueError("This result is no longer linked to its tool.")
+        source = self._callback_input(uid, parent, output)
         key = self.source_revision(uid)
         program = CheckpointProgram(uid, key, self.producer_id(key), False, ())
-        self.refresh(
-            uid,
-            checkpoint=CheckpointStep(
-                (), program, None, self.selection_input(source), (data, spec)
-            ),
+        step = CheckpointStep(
+            (), program, None, self.selection_input(source), (data, spec)
         )
+        self._run(_Update(uid, "refresh", submitted=step))
 
     def _plan_input(
         self,

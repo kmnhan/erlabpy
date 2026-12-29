@@ -2610,8 +2610,9 @@ class _ManagedWindowNode(QtCore.QObject):
             raise ValueError("This tool does not accept output data from a callback.")
         if existing is not None:
             node = self.manager._node_for_target(existing)
-            node.require_callback_output(self.uid, output_id)
-            self.manager._operations.submit_callback_output(node, data, spec)
+            self.manager._operations.submit_callback_output(
+                node, self.uid, output_id, data, spec
+            )
             return existing
         window = erlab.interactive.itool(data, manager=False, execute=False)
         if not isinstance(window, ImageTool):
@@ -2624,13 +2625,6 @@ class _ManagedWindowNode(QtCore.QObject):
             provenance_spec=spec,
             output_id=output_id,
         )
-
-    def require_callback_output(self, parent_uid: str, output_id: str) -> None:
-        """Recheck an output binding after a modal prompt has processed events."""
-        if self.output_binding != (parent_uid, output_id) or self.graph.has_recipe(
-            self.uid
-        ):
-            raise ValueError("The selected window no longer follows this output.")
 
     def input_revision_ids(self) -> set[str]:
         """Return the inputs owned by this window, including a pending tool update."""
