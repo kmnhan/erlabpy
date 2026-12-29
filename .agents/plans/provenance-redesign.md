@@ -6982,6 +6982,65 @@ entries and 0.513 / 0.512 ms with 10,000. Registering 10,000 entries
 took 36.7 / 38.3 ms and retained 3.58 / 3.66 MB. Checking followers,
 ancestry and input state for one entry took 1.44 / 1.21 µs.
 
+### 78. Graph ownership and editable ImageTool history
+
+At `14127dd00`, a window can still change its dependencies, backing or
+history according to whether a reader has opened it. The Manager also
+uses its list of dialogs to decide which calculations the user can edit.
+
+**Rule.** The graph can identify the inputs that produced a result, the
+inputs an update would use, and the calculation an edit would change
+before opening a window. A reader supplies values for a known source.
+Only an explicit command can change its binding. Qt collects user choices,
+supplies adapters, schedules work and installs accepted results.
+
+1. **Regression tests first.** Send a new watched frame and a replacement
+   after setting photon energy, renaming, transposing and changing chunks.
+   Replace a connected child. Undo a linked transpose from either end
+   after an automatic update. Change storage on a pending released selection.
+   Count offscreen Dask reads. Exercise status actions. Count retained
+   corrected frames. Execute copied Python before and after a new watched
+   frame. Rename a hidden source before first use. Repeat Transpose and
+   Undo 100 times. Check the arrays, graph inputs and available actions.
+2. **Register inputs once.** Keep declared roles and accepted versions
+   through the first read. Resolve released selections, tools, programs
+   and files during attachment or import. Use the same follower index
+   for hidden and open sources. Remove Manager discovery of live links
+   from window placement, history text and the presence of an editor.
+3. **Publish changes through the graph.** Distinguish a new scan, a
+   connected override, a deliberate detach, a view edit and a successful
+   calculation. Apply current metadata corrections once to each new
+   frame. Release unused frames. Keep pending edits and automatic update
+   choices. Keep a linked edit and its inverse atomic through redraw.
+4. **Separate layout from analysis.** Compose public name and axis changes.
+   Keep the exact order consumed by an earlier calculation. Preserve
+   logical chunking independently of deferred workspace reads and HDF5
+   storage. Use the same policy for Open, Reload and derived results.
+   Compare hidden and shown parents, explicit chunks and in-memory data.
+   Keep large lazy inputs lazy.
+5. **Make every calculation editable.** Use one title and editor for
+   equivalent operations. Use the existing dialog or edit the step's
+   Python with its recorded inputs bound. Match exact native edits with
+   the operation catalog. Run user Python through the existing approval
+   and isolation path. Check every visible calculation starting from
+   publishable operations. Include missing values, negation, clipping,
+   arithmetic, reductions, multiple inputs and grouped edits.
+6. **Simplify the Qt inspector.** Show the source, current state and local
+   steps. Expand recorded inputs on demand. Use normal text, brief settings
+   and a visible edit action. Put storage and axis order under Data layout.
+   Use the graph's plan for badges, menus and automatic updates. Update
+   uses loaded inputs. Reload from disk requires a file. Remove the
+   separate next-input box, revision prefixes and synthetic routing rows.
+7. **Prove the boundary.** Start with a watched scan, a released selection
+   and a linked result. Use a small synthetic branch with a shared earlier
+   view, denoising, a Gaussian filter, curvature and a clipped negative.
+   Repeat the contract with files, console inputs, tools, multiple outputs,
+   figures and extensions. Check rollback, superseded workers, closed
+   inputs, Save, Open, Import, Duplicate and recovery. Test both Qt
+   bindings. Compare with section 77 at 64, 384 and 1,536 recorded and
+   live inputs and with a large lazy volume. Keep visibility saves local
+   and avoid reading arrays or checking code when inspecting status.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

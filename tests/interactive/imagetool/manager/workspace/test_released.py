@@ -1763,3 +1763,44 @@ def test_failed_replace_keeps_callback_settings_with_matching_window_ids(
         restored = manager._child_node(uid)
         assert restored.source_state == "stale"
         assert not restored.source_auto_update
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_pending_selection_preserves_edits_after_access_change(
+    manager_context, tmp_path, memory
+):
+    from erlab.interactive.imagetool.manager._metadata_editor import (
+        MetadataCellEdit,
+        MetadataField,
+    )
+
+    path = _released_workspace(tmp_path, "v3.30.1-filtered-selection")
+    with manager_context() as manager:
+        graph = _open(manager, path)
+        (uid,) = manager._node_for_target(0)._childtool_indices
+        child = manager._child_node(uid)
+        area = manager.get_imagetool(uid).slicer_area
+        parent = manager.get_imagetool(0).slicer_area
+        original = area.displayed_data.copy(deep=True)
+        parent.replace_source_data(parent.displayed_data + 3)
+        manager._flush_idle_work(force=True)
+        assert graph.is_stale(uid)
+        child.name = "cut"
+        area.transpose_main_image()
+        edit = MetadataCellEdit(
+            MetadataField(kind="coordinate", name="temperature"), value=20.0
+        )
+        assert manager._metadata_editor.apply_edits({uid: (edit,)})
+        area._set_chunks({str(original.dims[0]): 1})
+        if memory:
+            area.compute_act.trigger()
+        expected = original.rename("cut").T.assign_coords(temperature=20.0)
+        xr.testing.assert_identical(area.displayed_data, expected)
+        manager._workspace_controller.saving._save_workspace_document(path)
+        graph = _open(manager, path)
+        assert graph.is_stale(uid)
+        assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
+        area = manager.get_imagetool(uid).slicer_area
+        xr.testing.assert_identical(area.displayed_data, expected + 3)
+        assert area.data_chunked != memory
+        assert graph.live_sources(uid) == (manager._node_for_target(0).uid,)

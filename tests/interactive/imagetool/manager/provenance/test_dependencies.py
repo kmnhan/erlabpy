@@ -11538,3 +11538,89 @@ def test_edit_managed_shift_uses_new_offset_window(qtbot, manager_context, monke
         xr.testing.assert_identical(
             result.slicer_area.displayed_data, shift(signal, 0 * offsets, along="eV")
         )
+
+
+def test_rename_before_first_hidden_read(manager_context, tmp_path):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="raw")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        show_legacy_script_result(
+            manager,
+            scan * 2,
+            (0,),
+            operation_label="Double",
+            operation_code="derived = data_0 * 2",
+        )
+        manager.get_imagetool(0).hide()
+        result = _reopen_history(manager, 1, tmp_path / "hidden.itws")
+        graph = manager._operations.graph
+        root = manager._node_for_target(0)
+        assert root.window is None
+        root.name = "spectrum"
+        manager._flush_idle_work(force=True)
+        assert graph.is_stale(result.uid)
+        assert root.window is None
+        xr.testing.assert_identical(
+            root.data_for_role("displayed"), scan.rename("spectrum")
+        )
+
+
+@pytest.mark.parametrize("shown", [True, False])
+def test_workspace_reader_layout_is_private(manager_context, tmp_path, shown):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5), dims=("x", "y", "z"), name="raw"
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        path = tmp_path / "lazy.itws"
+        _reopen_history(manager, 0, path)
+        tools = ToolsNamespace(manager)
+        if shown:
+            manager.get_imagetool(0)
+        tools.itool(tools[0] * 2, execute=False, manager=True)
+        for _ in range(2):
+            for idx, expected in enumerate((scan, scan * 2)):
+                area = manager.get_imagetool(idx).slicer_area
+                graph = manager._operations.graph
+                bound = graph.data(
+                    graph.current_revision(manager._node_for_target(idx).uid)
+                )
+                xr.testing.assert_identical(bound, expected)
+                assert area.displayed_data.chunks is bound.chunks is None
+            _reopen_history(manager, 0, path)
+
+
+def test_automatic_file_layout_stays_the_same_on_reload(
+    manager_context, tmp_path, qtbot, monkeypatch, request
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        option = "io/dask/compute_threshold"
+        previous = erlab.interactive.options[option]
+        request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+        erlab.interactive.options[option] = 256
+        reader = _MultiFileHandler(
+            manager, [path], xr.open_dataarray, {"engine": "h5netcdf", "chunks": "auto"}
+        )
+        with qtbot.waitSignal(reader.sigFinished):
+            reader.start()
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, execute=False, manager=True)
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_choose_reload_commit",
+            lambda updates: "replace",
+        )
+        for reload in (False, True):
+            if reload:
+                assert manager._operations.update(tools[1].uid, reload=True)
+            for idx, expected in enumerate((scan, scan * 2)):
+                data = tools[idx].data
+                xr.testing.assert_identical(data, expected)
+                assert data.chunks is None

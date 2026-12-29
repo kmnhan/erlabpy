@@ -5677,3 +5677,52 @@ def test_manager_console_replacement_updates_provenance_and_descendants(
 
         manager.console._console_widget.shutdown_kernel()
         InteractiveShell.clear_instance()
+
+
+def test_console_records_scalar_missing_values(console_source, monkeypatch):
+    manager, tools, scan = console_source
+    scan = scan.where(scan > 2)
+    tools[0].replace(scan)
+    tools.itool(tools[0].fillna(0), manager=True, execute=False)
+    assert _console_application(manager, 1).operation.op == "fillna"
+    xr.testing.assert_identical(
+        _replay_console_result(monkeypatch, manager, 1), scan.fillna(0)
+    )
+
+
+@pytest.mark.parametrize("step", [0, 1])
+def test_console_edit_individual_expression(
+    console_source, monkeypatch, accept_dialog, step
+):
+    manager, tools, scan = console_source
+    tools.itool((-tools[0]).clip(min=0.0), manager=True, execute=False)
+    node = manager._node_for_target(1)
+    graph = manager._operations.graph
+    manager._set_metadata_node(node)
+    owner = manager._provenance_edit_controller
+    steps = [
+        row
+        for row in manager._details_panel._current_derivation_display_rows(node)
+        if row.application_id
+    ]
+    assert len(steps) == 2
+    row = steps[step]
+    assert owner.can_edit_row(row)[0]
+    before = graph.current_revision(node.uid)
+
+    def edit(dialog):
+        assert dialog.code_edit.toPlainText() == (
+            "-data" if step == 0 else "data.clip(min=0.0)"
+        )
+        dialog.code_edit.setPlainText(
+            "data * 3" if step == 0 else "data.clip(min=-2.0)"
+        )
+
+    accept_dialog(lambda: owner.edit_row(node, row), pre_call=edit)
+    expected = (scan * 3).clip(min=0.0) if step == 0 else (-scan).clip(min=-2.0)
+    assert graph.current_revision(node.uid) != before
+    assert graph.live_sources(node.uid) == (tools[0].uid,)
+    xr.testing.assert_identical(tools[1].data, expected)
+    xr.testing.assert_identical(
+        _replay_console_result(monkeypatch, manager, 1), expected
+    )

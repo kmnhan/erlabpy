@@ -2625,3 +2625,101 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
         assert not tool._source_refresh_deferred
         assert tool._input_state().pending is None
         qtbot.wait_until(lambda: not manager._operations.graph.has_pending_refreshes)
+
+
+@pytest.mark.parametrize("watched", [True, False])
+@pytest.mark.parametrize("layout", ["rename", "transpose", "chunk", "load"])
+def test_frame_corrections_survive_layout(manager_context, watched, layout):
+    from erlab.interactive.imagetool.manager._metadata_editor import (
+        MetadataCellEdit,
+        MetadataField,
+    )
+
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"), name="raw")
+    with manager_context() as manager:
+
+        def send(data):
+            if watched:
+                manager._data_watched_update("scan", "kernel", data)
+            else:
+                manager._data_replace([data], [0])
+            manager._flush_idle_work(force=True)
+
+        send(scan)
+        source = manager._node_for_target(0)
+        edit = MetadataCellEdit(MetadataField(kind="coordinate", name="hv"), 95.0)
+        assert manager._metadata_editor.apply_edits({0: (edit,)})
+        area = source.slicer_area
+        if layout == "rename":
+            source.name = "cut"
+        elif layout == "transpose":
+            area.transpose_main_image()
+        else:
+            area._set_chunks({"x": 2})
+            if layout == "load":
+                area.compute_act.trigger()
+        send(scan + 10)
+        expected = (scan + 10).assign_coords(hv=95.0)
+        if watched:
+            expected = expected.rename("scan")
+        if layout == "rename":
+            expected = expected.rename("cut")
+        if layout == "transpose":
+            expected = expected.T
+        xr.testing.assert_identical(area.displayed_data, expected)
+        assert area.data_chunked == (layout == "chunk")
+
+
+def test_corrected_watch_releases_unused_frames(manager_context):
+    from erlab.interactive.imagetool.manager._metadata_editor import (
+        MetadataCellEdit,
+        MetadataField,
+    )
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="raw")
+    with manager_context() as manager:
+        manager._data_watched_update("scan", "kernel", scan)
+        edit = MetadataCellEdit(MetadataField(kind="coordinate", name="hv"), 95.0)
+        assert manager._metadata_editor.apply_edits({0: (edit,)})
+        for frame in range(1, 65):
+            manager._data_watched_update("scan", "kernel", scan + frame)
+            manager._flush_idle_work(force=True)
+        revisions = manager._provenance_revisions
+        arrays = [
+            revisions.resolve_data(k)
+            for k in revisions.revision_ids
+            if revisions.has_data(k)
+        ]
+        assert len(arrays) <= 2
+        for array in arrays:
+            np.testing.assert_array_equal(array.values, scan.values + 64)
+        xr.testing.assert_identical(
+            manager.get_imagetool(0).slicer_area.displayed_data,
+            (scan + 64).rename("scan").assign_coords(hv=95.0),
+        )
+
+
+def test_watched_transpose_exports_the_public_view(manager_context, monkeypatch):
+    scan = xr.DataArray(np.arange(24).reshape(6, 4), dims=("x", "y"), name="raw")
+    with manager_context() as manager:
+        manager._data_watched_update("scan", "kernel", scan)
+        node = manager._node_for_target(0)
+        node.slicer_area.transpose_main_image()
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(
+            manager._details_panel,
+            "_checkpoint_name",
+            lambda *_: pytest.fail("Expected the watched variable"),
+        )
+        for frame in (scan, scan + 2):
+            if frame is not scan:
+                manager._data_watched_update("scan", "kernel", frame)
+            manager._flush_idle_work(force=True)
+            manager._set_metadata_node(node)
+            manager._metadata_copy_full_action.trigger()
+            assert len(copied) == 1
+            namespace = _exec_generated_code(copied.pop(), {"scan": frame})
+            shown = node.slicer_area.displayed_data
+            xr.testing.assert_identical(shown, frame.T.astype(float).rename("scan"))
+            xr.testing.assert_identical(namespace["derived"], shown)

@@ -2919,7 +2919,8 @@ def test_managed_transpose_restores_annotations_on_undo(manager_context, tmp_pat
         assert not plot._roi_list
 
 
-def test_untracked_transpose_does_not_capture_the_whole_scan(manager_context):
+@pytest.mark.parametrize("linked", [False, True])
+def test_untracked_transpose_does_not_capture_the_whole_scan(manager_context, linked):
     import dask.array as da
     from dask.callbacks import Callback
 
@@ -2927,12 +2928,19 @@ def test_untracked_transpose_does_not_capture_the_whole_scan(manager_context):
     with manager_context() as manager:
         tool = erlab.interactive.imagetool.ImageTool(scan, auto_compute=False)
         manager.add_imagetool(tool, show=False)
+        if linked:
+            manager.add_imagetool(
+                erlab.interactive.imagetool.ImageTool(scan, auto_compute=False),
+                show=False,
+            )
+            manager.link_imagetools(0, 1)
         blocks = []
         with Callback(pretask=lambda key, *_: blocks.append(key)):
             tool.slicer_area.swap_axes(0, 1)
             tool.slicer_area.undo()
         # A central slice never includes a corner block.
         assert not any(isinstance(k, tuple) and k[1:] == (0, 0, 0) for k in blocks)
+        assert tool.slicer_area.displayed_data.dims == scan.dims
         assert not manager._operations.graph.entry_ids
 
 
@@ -6500,3 +6508,94 @@ def test_accepted_filter_never_imports_plot_pixels(manager_context, tmp_path):
         area._accept_display_filter(op, reuse_preview=True)
         xr.testing.assert_allclose(_value(graph, source.uid), correct)
         xr.testing.assert_allclose(source.current_public_data(), correct)
+
+
+def test_override_of_connected_child_follows_next_scan(
+    manager_context, qtbot, tmp_path
+):
+    with manager_context() as manager:
+        index, scan, _ = _open_fit_scan(manager, tmp_path)
+        source = manager._node_for_target(index)
+        uid = _renamed_child(manager, source.uid)
+        child = manager._child_node(uid)
+        child._set_source_auto_update(True)
+        override = (scan + 10).rename("manual")
+        manager._data_replace([override], [uid])
+        manager._flush_idle_work(force=True)
+        graph = manager._operations.graph
+        xr.testing.assert_identical(child.current_public_data(), override)
+        assert graph.live_sources(uid) == (source.uid,)
+        assert graph.auto_enabled(uid)
+        manager._data_replace([scan + 3], [index])
+        manager._flush_idle_work(force=True)
+        qtbot.wait_until(lambda: graph.source_state(uid) == "fresh")
+        xr.testing.assert_identical(
+            child.current_public_data(), (scan + 3).rename("dependent")
+        )
+
+
+@pytest.mark.parametrize("undo_child", [False, True])
+def test_linked_auto_update_retains_undo(manager_context, tmp_path, qtbot, undo_child):
+    with manager_context() as manager:
+        index, scan, _ = _open_fit_scan(manager, tmp_path)
+        source = manager._node_for_target(index)
+        uid = _renamed_child(manager, source.uid)
+        child = manager._child_node(uid)
+        child._set_source_auto_update(True)
+        manager.link_imagetools(index, uid)
+        source.slicer_area.transpose_main_image()
+        manager._flush_idle_work(force=True)
+        qtbot.wait_until(lambda: child.source_state == "fresh")
+        for node in source, child:
+            assert node.slicer_area.displayed_data.dims == scan.T.dims
+        (child if undo_child else source).slicer_area.undo()
+        for node in source, child:
+            assert node.slicer_area.displayed_data.dims == scan.dims
+        source.slicer_area.redo()
+        for node in source, child:
+            assert node.slicer_area.displayed_data.dims == scan.T.dims
+
+
+def test_layout_undo_cancels_public_order_change(manager_context, tmp_path):
+    with manager_context() as manager:
+        index, scan, _ = _open_fit_scan(manager, tmp_path)
+        source = manager._node_for_target(index)
+        uid = _renamed_child(manager, source.uid)
+        graph = manager._operations.graph
+        for _ in range(100):
+            source.slicer_area.transpose_main_image()
+            assert graph.is_stale(uid)
+            source.slicer_area.undo()
+            assert not graph.is_stale(uid)
+        xr.testing.assert_identical(source.slicer_area.displayed_data, scan)
+        assert len(graph.recorded_lineage(graph.source_revision(source.uid))) == 1
+
+
+def test_calculated_child_status_action_updates_data(
+    manager_context, tmp_path, monkeypatch
+):
+    from qtpy import QtWidgets
+
+    with manager_context() as manager:
+        index, scan, _ = _open_fit_scan(manager, tmp_path)
+        source = manager._node_for_target(index)
+        uid = _renamed_child(manager, source.uid)
+        node = manager._child_node(uid)
+        source.slicer_area.replace_source_data(scan + 3)
+        manager._flush_idle_work(force=True)
+        assert node.source_state == "stale"
+
+        def accept(dialog):
+            dialog.auto_update_check.setChecked(True)
+            dialog.update_button.click()
+            return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(
+            erlab.interactive.utils._ToolSourceUpdateDialog, "exec", accept
+        )
+        node.show_source_update_dialog()
+        manager._flush_idle_work(force=True)
+        assert node.source_auto_update
+        xr.testing.assert_identical(
+            node.current_public_data(), (scan + 3).rename("dependent")
+        )
