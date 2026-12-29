@@ -85,7 +85,6 @@ from erlab.interactive._widgets import _CenteredIconToolButton
 from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.fermiedge import GoldTool
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._execution import replay_file_provenance
 from erlab.interactive.imagetool.manager import fetch, replace_data
 from erlab.interactive.imagetool.manager._acquisition_context import (
     AcquisitionContextDialog,
@@ -1756,13 +1755,18 @@ def test_saving_unchanged_default_acquisition_context_keeps_workspace_clean(
         assert not manager._workspace_state.is_modified(has_nodes=False)
 
 
+@pytest.mark.parametrize("verified", [False, True])
 def test_acquisition_context_is_hidden_until_active_and_enriches_file_data(
+    verified: bool,
     qtbot,
+    monkeypatch,
     tmp_path: pathlib.Path,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
+    from erlab._provenance._checkpoint import FileVersion
+
     source = _batch_data("scan").assign_coords(temperature=12.0)
     file_path = tmp_path / "scan.h5"
     source.to_netcdf(file_path, engine="h5netcdf")
@@ -1804,6 +1808,7 @@ def test_acquisition_context_is_hidden_until_active_and_enriches_file_data(
         assert manager._data_ingress.receive_data(
             [source],
             {
+                "_file_backing": FileVersion.capture(file_path) if verified else None,
                 "file_path": file_path,
                 "load_func": (
                     xr.load_dataarray,
@@ -1822,12 +1827,25 @@ def test_acquisition_context_is_hidden_until_active_and_enriches_file_data(
         select_tools(manager, [0])
         assert manager.metadata_editor_action.isEnabled()
 
-        provenance = manager._tool_graph.root_wrappers[0].displayed_provenance_spec
-        assert provenance is not None
-        xr.testing.assert_identical(replay_file_provenance(provenance), actual)
-        code = provenance.display_code()
-        assert code is not None
-        namespace = _exec_generated_code(code, {"data": source.copy(deep=True)})
+        root = manager._node_for_target(0)
+        graph = manager._operations.graph
+        assert len(graph.owned_file_loads(root.uid)) == 1
+        original, *_ = graph.recorded_lineage(graph.current_revision(root.uid))
+        xr.testing.assert_identical(graph.data(original.revision_id), source)
+        copied = []
+
+        def checkpoint(key, _reserved):
+            assert not verified
+            assert key == original.revision_id
+            return "scan"
+
+        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        manager._set_metadata_node(root)
+        manager._copy_full_derivation_code()
+        (code,) = copied
+        assert (str(file_path) in code) is verified
+        namespace = _exec_generated_code(code, {} if verified else {"scan": source})
         xr.testing.assert_identical(namespace["derived"], actual)
 
         manager._acquisition_context.set_state(AcquisitionContextState())
@@ -11289,7 +11307,7 @@ def test_manager_shift_dialog_child_and_manual_reload(
         reloaded = erlab.analysis.transform.shift(
             data, -updated_shift if negate else updated_shift, along="eV"
         )
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         xr.testing.assert_identical(fetch(child_uid), reloaded)
         check_copy(reloaded)
         assert child_node.reload_source_data()
@@ -11403,7 +11421,7 @@ def test_manager_shift_advances_file_only_on_reload(
         select_tools(manager, [0])
         manager._update_info()
         if auto:
-            manager.update_auto_check.click()
+            manager.metadata_provenance_page.auto_check.click()
             assert graph.entry(source.uid).auto
 
         def update_offset(shift: xr.DataArray) -> None:
@@ -11412,7 +11430,7 @@ def test_manager_shift_advances_file_only_on_reload(
             if auto:
                 qtbot.wait_until(lambda: not graph.is_stale(source.uid))
             else:
-                manager.refresh_revision_button.click()
+                manager.metadata_provenance_page.update_button.click()
                 assert not graph.is_stale(source.uid)
 
         updated = original * 10
@@ -12685,7 +12703,7 @@ def test_manager_adopts_filtered_eager_source_and_preserves_preview(
         assert target.uid not in graph
         assert graph.current_revision(source.uid) == shown_key
         check_copy(source, accepted)
-        assert manager.next_inputs_box.isHidden()
+        assert manager.metadata_provenance_page.auto_check.isHidden()
         with graph.retain(shown_key):
             area.apply_filter_operation(None)
             xr.testing.assert_identical(area.displayed_data, expected)
@@ -12950,13 +12968,14 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
         # History, editing and copying must describe the displayed application.
         node._provenance_spec = full_data(RenameOperation(name="wrong"))
         manager._set_metadata_node(node)
-        assert not manager.next_inputs_box.isHidden()
-        assert current[:8] in manager.next_inputs_text.text()
-        used_rows = manager._details_panel._current_derivation_display_rows(node)[
-            0
-        ].children
-        assert used["target"][:8] in used_rows[1].entry.label
-        assert not manager.update_auto_check.isChecked()
+        page = manager.metadata_provenance_page
+        assert not page.update_button.isHidden()
+        assert target.uid in page.sources.text()
+        assert current[:8] not in page.sources.text()
+        rows = manager._details_panel._current_derivation_display_rows(node)
+        recorded = next(row for row in rows if row.application_id == original)
+        assert recorded.children[0].revision_id == used["target"]
+        assert not manager.metadata_provenance_page.auto_check.isChecked()
 
         from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
@@ -12984,12 +13003,14 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
             return int(QtWidgets.QDialog.DialogCode.Accepted)
 
         monkeypatch.setattr(imagetool_dialogs.InterpolationDialog, "exec", inspect_edit)
+        tree = manager.metadata_derivation_list
         item = next(
-            manager.metadata_derivation_list.topLevelItem(index)
-            for index in range(manager.metadata_derivation_list.topLevelItemCount())
-            if manager.metadata_derivation_list.topLevelItem(index)
-            .text(0)
-            .startswith("Interpolate Like(")
+            item
+            for i in range(tree.topLevelItemCount())
+            if (item := tree.topLevelItem(i))
+            .data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+            .application_id
+            == original
         )
         manager.metadata_derivation_list.setCurrentItem(item)
         manager._edit_selected_derivation_step()
@@ -13002,7 +13023,7 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
             used.items()
         )
         manager._set_metadata_node(node)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         assert not graph.is_stale(uid)
         xr.testing.assert_identical(
             node.data_for_role("source"),
@@ -13078,7 +13099,7 @@ def test_manager_graph_replace_and_refresh_arithmetic(
             manager._copy_full_derivation_code()
             exec(copied[0], namespace)  # noqa: S102
         xr.testing.assert_identical(namespace["twice"], values(2.0, 4.0))
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         xr.testing.assert_identical(node.data_for_role("source"), values(22.0, 44.0))
         assert graph.revision(graph.current_revision(result)).producer.inputs == (
             ("data", b1),
@@ -13582,7 +13603,7 @@ def test_interpolation_file_reload_prefers_recorded_origin_over_viable_local_loa
         assert graph.is_stale(result.uid)
         xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
         manager._set_metadata_node(result)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         refreshed = graph.revision(graph.current_revision(result.uid))
         assert dict(refreshed.producer.inputs)["data"] == current
         xr.testing.assert_identical(

@@ -651,7 +651,8 @@ def test_automatic_named_input_refresh_uses_published_checkpoint(
             )
         else:
             assert parent.current_revision_id == original_revision
-            assert current_parent_revisions == parent_revisions
+            # The last reader has already moved off the replaced checkpoint.
+            assert current_parent_revisions == {original_revision}
             manager._workspace_controller._discard_unreachable_provenance_revisions()
             assert store.revision_ids.intersection(parent_revisions) == {
                 original_revision
@@ -879,7 +880,9 @@ def test_manager_metadata_derivation_list_has_visible_splitter(
         handle = manager.right_splitter.handle(2)
         assert handle is not None
         qtbot.wait_until(handle.isVisible, timeout=5000)
-        assert manager.metadata_derivation_list.minimumHeight() > 0
+        tree = manager.metadata_derivation_list
+        assert tree.alternatingRowColors()
+        assert tree.visualItemRect(tree.topLevelItem(0)).height() > 0
         assert (
             manager.metadata_derivation_list.maximumHeight()
             == manager_widgets._QWIDGETSIZE_MAX
@@ -4239,7 +4242,7 @@ def test_reload_destination_controls_live_file_publication(
         )
         select_tools(manager, [fork.index])
         manager._update_info()
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         xr.testing.assert_identical(
             fork.current_source_data(), changed_scan.interp_like(updated)
         )
@@ -5720,9 +5723,9 @@ def test_manager_metadata_uses_streamlined_child_derivation(
             for item in metadata_items(manager.metadata_derivation_list)
         ]
         graph = manager._operations.graph
-        assert rows[0].replay_ref.kind == "start"
+        assert parent_node.uid in manager.metadata_provenance_page.sources.text()
         assert rows[-1].block_revision == graph.source_revision(child_uid)
-        assert all(row.replay_ref.kind == "operation" for row in rows[1:])
+        assert all(row.replay_ref.kind == "operation" for row in rows)
 
         monkeypatch.setattr(
             type(parent_node),
@@ -8103,10 +8106,8 @@ def test_manager_replace_current_sets_provenance_on_provenance_free_root(
         select_tools(manager, [0])
         manager._update_info()
         derivation = metadata_derivation_texts(manager)
-        assert derivation[-2:] == [
-            "Use data from Saved",
-            'Aggregate(dims=("x",), func="mean")',
-        ]
+        assert derivation[-1] == "Aggregate"
+        assert not manager.metadata_provenance_page.sources.isHidden()
 
 
 @pytest.mark.parametrize("auto", [False, True])
@@ -8305,7 +8306,7 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
         manager._update_info()
         assert metadata_derivation_texts(manager)[-2:] == [
             "Load data from file 'scan.h5'",
-            'Aggregate(dims=("alpha",), func="mean")',
+            "Aggregate",
         ]
 
         copied: list[str] = []
@@ -10567,14 +10568,15 @@ def test_input_details_and_dependents_follow_a_pending_rebind(
                 f"ImageTool {alternate.index}"
                 in manager.dependency_input_summary_for_uid(uid)
             )
-            assert (
-                graph.current_revision(alternate.uid)[:8]
-                in manager.next_inputs_text.text()
-            )
+            page = manager.metadata_provenance_page
+            assert alternate.uid in page.sources.text()
+            assert previous.uid in page.sources.text()
+            assert graph.current_revision(alternate.uid)[:8] not in page.sources.text()
             rows = manager._details_panel._current_derivation_display_rows(output)
-            assert (
-                graph.current_revision(previous.uid)[:8]
-                in rows[0].children[1].entry.label
+            assert any(
+                child.revision_id == graph.current_revision(previous.uid)
+                for row in rows
+                for child in row.children
             )
             xr.testing.assert_equal(
                 output.data_for_role("displayed"), data - (data + 10)
@@ -10713,7 +10715,7 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
         assert not node.reloadable
         assert manager.reload_action.toolTip() == problem
         assert problem in manager.dependency_status_tooltip_for_uid(uid)
-        assert saved_grid[:8] in manager.next_inputs_text.text()
+        assert saved_grid[:8] not in manager.metadata_provenance_page.sources.text()
         assert manager.dependency_status_for_uid(uid) == "missing"
         assert manager._operations.graph.dependency_status(uid) == "missing"
         problems = []
@@ -10733,7 +10735,7 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
             == problem
         )
         assert lineage._input_resolution_plan((item,)).actions == (("refresh", uid),)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         xr.testing.assert_identical(
             node.slicer_area.displayed_data, changed.interp_like(grid)
         )
@@ -11587,6 +11589,15 @@ def test_workspace_reader_layout_is_private(manager_context, tmp_path, shown, ch
         tools.itool(tools[0] * 2, execute=False, manager=True)
         for _ in range(2):
             for idx, expected in enumerate((scan, scan * 2)):
+                node = manager._node_for_target(idx)
+                size = next(
+                    field.value
+                    for field in node.metadata_fields
+                    if field.label == "Size"
+                )
+                backing = "8 chunks" if chunked else "In memory"
+                nbytes = erlab.utils.formatting.format_nbytes(scan.nbytes)
+                assert size == f"{nbytes} · {backing}"
                 area = manager.get_imagetool(idx).slicer_area
                 graph = manager._operations.graph
                 bound = graph.data(

@@ -1076,8 +1076,8 @@ def _refresh_result(manager, index):
     manager.tree_view.clearSelection()
     select_tools(manager, [index])
     manager._update_info()
-    assert manager.refresh_revision_button.isEnabled()
-    manager.refresh_revision_button.click()
+    assert manager.metadata_provenance_page.update_button.isEnabled()
+    manager.metadata_provenance_page.update_button.click()
     manager._flush_idle_work(force=True)
 
 

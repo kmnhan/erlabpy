@@ -72,6 +72,7 @@ from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
     metadata_items,
+    select_calculations,
     select_child_tool,
     select_metadata_items,
     select_metadata_rows,
@@ -101,13 +102,12 @@ def derivation_panel(qtbot, monkeypatch):
         graph: types.SimpleNamespace | None = None,
         spec: ToolProvenanceSpec | None = None,
     ):
-        tree = manager_widgets._MetadataDerivationListWidget()
-        qtbot.addWidget(tree)
-        next_inputs = QtWidgets.QGroupBox()
-        qtbot.addWidget(next_inputs)
+        page = manager_widgets._ProvenancePage(None)
+        qtbot.addWidget(page)
+        tree = page.steps
         manager = types.SimpleNamespace(
             metadata_derivation_list=tree,
-            next_inputs_box=next_inputs,
+            metadata_provenance_page=page,
             _metadata_node_uid=None,
             _tool_graph=(
                 types.SimpleNamespace(
@@ -117,7 +117,8 @@ def derivation_panel(qtbot, monkeypatch):
                 else graph
             ),
             _provenance_edit_controller=types.SimpleNamespace(
-                can_edit_row=can_edit_row or (lambda _row: (False, ""))
+                can_edit_row=can_edit_row or (lambda _row: (False, "")),
+                uses_code_editor=lambda _row: False,
             ),
             _set_metadata_fields=lambda _fields: None,
             _update_metadata_pane=lambda: None,
@@ -134,7 +135,8 @@ def derivation_panel(qtbot, monkeypatch):
         controller = manager_details_panel._DetailsPanelController(
             typing.cast("typing.Any", manager)
         )
-        # Isolate derivation rendering from the separate notes editor.
+        # These unit tests exercise the tree independently of the summary and notes.
+        monkeypatch.setattr(controller, "_show_result", lambda _node: None)
         monkeypatch.setattr(controller, "_set_notes_node", lambda _node: None)
         return controller, tree
 
@@ -833,7 +835,8 @@ def test_metadata_derivation_tree_repopulates_with_plain_qt_items(qtbot) -> None
     manager = types.SimpleNamespace(
         metadata_derivation_list=derivation_list,
         _provenance_edit_controller=types.SimpleNamespace(
-            can_edit_row=lambda _row: (True, "")
+            can_edit_row=lambda _row: (True, ""),
+            uses_code_editor=lambda _row: False,
         ),
     )
     controller = manager_details_panel._DetailsPanelController(
@@ -932,21 +935,21 @@ def test_manager_metadata_script_input_labels_use_current_nodes(
 
     controller._set_metadata_node(node)
 
-    input_item = derivation_list.topLevelItem(1)
+    input_item = derivation_list.topLevelItem(0)
     assert input_item is not None
-    assert input_item.text(0) == "Use data_10 from ImageTool 4"
+    assert "ImageTool 4" in input_item.text(0)
     assert "ImageTool 10" not in input_item.text(0)
 
     graph.structure_generation += 1
     controller._set_metadata_node(node)
-    assert derivation_list.topLevelItem(1) is input_item
+    assert derivation_list.topLevelItem(0) is input_item
 
     current_path[0] = (7, 1)
     controller._set_metadata_node(node)
-    updated_input_item = derivation_list.topLevelItem(1)
+    updated_input_item = derivation_list.topLevelItem(0)
     assert updated_input_item is not None
     assert updated_input_item is not input_item
-    assert updated_input_item.text(0) == "Use data_10 from ImageTool 7"
+    assert "ImageTool 7" in updated_input_item.text(0)
 
 
 def test_manager_metadata_missing_script_input_uses_neutral_label(
@@ -977,7 +980,7 @@ def test_manager_metadata_missing_script_input_uses_neutral_label(
 
     controller._set_metadata_node(node)
 
-    input_item = derivation_list.topLevelItem(1)
+    input_item = derivation_list.topLevelItem(0)
     assert input_item is not None
     assert input_item.text(0) == "Missing"
     assert "ImageTool 10" not in input_item.text(0)
@@ -1414,7 +1417,7 @@ def test_manager_delete_provenance_step_preserves_later_operations(
         assert root.provenance_spec == expected_spec
         assert metadata_derivation_texts(manager) == [
             f"Load data from file {file_path.name!r}",
-            operations[1].derivation_entry().label,
+            "isel",
         ]
 
 
@@ -1682,8 +1685,8 @@ def test_copy_reopened_coordinate_steps_without_the_final_reduction(
 
 
 def _check_transposed_filter_copy(sender, target, operation, full_copy):
-    # Only the user's transpose has its own row. Copying the filter includes
-    # the two changes in axis order needed to reproduce its calculation.
+    # Copying the entire chain keeps the intervening transpose. Copying the
+    # filter alone includes only its own changes in axis order.
     display = (
         TransposeOperation(dims=target.dims),
         operation,
@@ -1691,8 +1694,8 @@ def _check_transposed_filter_copy(sender, target, operation, full_copy):
     )
     assert full_copy.operations[2:-1] == display
     rows = _application_rows(sender)
-    assert len(rows) == 4  # Thin, Transpose, Gaussian Filter, Coarsen
-    select_metadata_rows(sender, [rows[2]])
+    assert len(rows) == 3  # Thin, Gaussian Filter, Coarsen
+    select_metadata_rows(sender, [rows[1]])
     thinned = target.thin(x=2)
     replay, _ = _replay_selected_copy(sender, thinned.T)
     selected = manager_details_panel._provenance_step_clipboard_payload(
@@ -1927,7 +1930,7 @@ def test_manager_copy_paste_structured_provenance_steps(
         manager.tree_view.clearSelection()
         select_tools(manager, [source_index])
         manager._update_info()
-        select_metadata_rows(manager, [1, 2])
+        select_calculations(manager, 0, 1)
         qtbot.keyClick(
             manager.metadata_derivation_list,
             QtCore.Qt.Key.Key_C,
@@ -2022,7 +2025,7 @@ def test_manager_copied_nonuniform_steps_use_physical_inputs(
         index = manager.add_imagetool(tool, show=False, provenance_spec=spec)
         select_tools(manager, [index])
         manager._update_info()
-        select_metadata_rows(manager, [1])
+        select_calculations(manager, 0)
         manager._copy_selected_derivation_code()
 
         clipboard = QtWidgets.QApplication.clipboard()
@@ -2051,7 +2054,7 @@ def test_manager_copied_nonuniform_steps_use_physical_inputs(
         )
 
 
-@pytest.mark.parametrize("selected_rows", [(1,), (1, 2)])
+@pytest.mark.parametrize("selected_rows", [(0,), (0, 1)])
 def test_manager_copied_partial_script_steps_keep_selected_output(
     selected_rows: tuple[int, ...],
     manager_context: Callable[
@@ -2075,7 +2078,7 @@ def test_manager_copied_partial_script_steps_keep_selected_output(
         index = manager.add_imagetool(tool, show=False, provenance_spec=spec)
         select_tools(manager, [index])
         manager._update_info()
-        select_metadata_rows(manager, selected_rows)
+        select_calculations(manager, *selected_rows)
         code = manager._selected_derivation_code()
         assert code is not None
         copied = _exec_generated_code(code, {"data": data, "np": np})
@@ -4175,7 +4178,7 @@ def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
         clipboard.clear()
         select_tools(manager, [source_index])
         manager._update_info()
-        select_metadata_rows(manager, [1, 2, 3] if whole else [1, 2])
+        select_calculations(manager, *(range(3) if whole else range(2)))
         manager._copy_selected_derivation_code()
         payload = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
@@ -4214,11 +4217,10 @@ def test_manager_copy_paste_kspace_conversion_steps_remain_group_editable(
         assert len(rows) == len(expected)
         for row in rows:
             editable, reason = manager._provenance_edit_controller.can_edit_row(row)
-            assert editable == whole, reason
-            if not whole:
-                assert "complete editable momentum-conversion group" in reason
-                assert "`Set normal emission`" in reason
-                assert "`Convert to momentum`" in reason
+            assert editable, reason
+            assert (
+                manager._provenance_edit_controller.uses_code_editor(row) is not whole
+            )
 
 
 def test_manager_paste_structured_steps_preserves_source_binding(
@@ -4258,7 +4260,7 @@ def test_manager_paste_structured_steps_preserves_source_binding(
         manager.tree_view.clearSelection()
         select_tools(manager, [source_index])
         manager._update_info()
-        select_metadata_rows(manager, [1])
+        select_calculations(manager, 0)
         manager._copy_selected_derivation_code()
 
         manager.tree_view.clearSelection()
@@ -4344,7 +4346,7 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         manager.tree_view.clearSelection()
         select_tools(manager, [source_index])
         manager._update_info()
-        select_metadata_rows(manager, [1, 2])
+        select_calculations(manager, 0, 1)
         manager._copy_selected_derivation_code()
         payload = manager_details_panel._provenance_step_clipboard_payload(
             QtWidgets.QApplication.clipboard().mimeData()
@@ -4380,8 +4382,7 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         assert isinstance(replayed, xr.DataArray)
         xr.testing.assert_identical(replayed, expected)
         derivation = metadata_derivation_texts(manager)
-        assert script_operations[0].derivation_entry().label in derivation
-        assert script_operations[1].derivation_entry().label in derivation
+        assert derivation[-2:] == ["Python", "Aggregate"]
         assert not any("Paste provenance steps" in label for label in derivation)
         assert not any("derived = data" in label for label in derivation)
 
@@ -4406,7 +4407,7 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         manager.tree_view.clearSelection()
         select_tools(manager, [bad_index])
         manager._update_info()
-        select_metadata_rows(manager, [1])
+        select_calculations(manager, 0)
         manager._copy_selected_derivation_code()
 
         failures: list[tuple[str, Exception, dict[str, str]]] = []
@@ -4495,7 +4496,7 @@ def test_manager_paste_script_steps_replays_from_current_output_name(
         manager.tree_view.clearSelection()
         select_tools(manager, [source_index])
         manager._update_info()
-        select_metadata_rows(manager, [1])
+        select_calculations(manager, 0)
         manager._copy_selected_derivation_code()
 
         manager.tree_view.clearSelection()
@@ -4614,7 +4615,7 @@ def test_manager_divide_by_coord_child_refresh_and_code(
 
         assert graph.is_stale(child_uid)
         xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         assert not graph.is_stale(child_uid)
         xr.testing.assert_identical(
             child_tool.slicer_area.displayed_data,
@@ -4693,7 +4694,7 @@ def test_manager_affine_coord_child_refreshes_from_formula(
 
         assert graph.is_stale(child_uid)
         check_result(data)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         assert not graph.is_stale(child_uid)
         check_result(updated)
 

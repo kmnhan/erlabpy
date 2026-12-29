@@ -76,7 +76,7 @@ def figure_repair_case(qtbot, monkeypatch, tmp_path, manager_context, request):
     )
     data.coords["x"].attrs["units"] = "degrees"
     captured = data.copy(deep=True)
-    if difference == "values":
+    if difference in {"values", "lazy"}:
         captured.values[0, 0] = -1.0
     elif difference == "attrs":
         captured.attrs["units"] = "normalized"
@@ -96,8 +96,12 @@ def figure_repair_case(qtbot, monkeypatch, tmp_path, manager_context, request):
     with manager_context() as manager:
         sources = []
         for _ in range(2):
+            source = data.copy(deep=True)
+            if difference == "lazy":
+                source = source.chunk({"x": 3})
             index = manager.add_imagetool(
-                itool(data.copy(deep=True), manager=False, execute=False), show=False
+                itool(source, manager=False, execute=False, auto_compute=False),
+                show=False,
             )
             sources.append(manager._node_for_target(index))
         figure = FigureComposerTool.from_sources(
@@ -379,6 +383,7 @@ def test_pending_source_binding_changes_invalidate_negative_repair(
     assert repair_counts["compare"] > first["compare"]
 
 
+@pytest.mark.parametrize("figure_repair_case", ["lazy"], indirect=True)
 def test_lazy_source_metadata_and_witness_release_workspace_lock(
     figure_repair_case, repair_counts, monkeypatch
 ):
@@ -425,12 +430,7 @@ def test_lazy_source_metadata_and_witness_release_workspace_lock(
         figure_repair._WorkspaceFigureMismatch, "still_differs", witness
     )
     try:
-        for index, source in enumerate(case.sources):
-            source.set_pending_workspace_memory_payload(
-                case.path,
-                _current_workspace_payload_path(case.path, str(index)),
-                _current_workspace_payload_attrs(case.path, str(index)),
-            )
+        for source in case.sources:
             current = source.data_for_role("displayed")
             assert isinstance(current.data, da.Array)
             assert isinstance(current.coords["auxiliary"].data, da.Array)

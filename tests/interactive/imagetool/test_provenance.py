@@ -2001,7 +2001,7 @@ def test_registered_provenance_define_operation_code_api() -> None:
     structured_operation_types = [
         operation_type
         for op, operation_type in _OPERATION_TYPES.items()
-        if op != "script_code"
+        if op not in {"script_code", "python"}
     ]
     assert [
         operation_type
@@ -6267,6 +6267,7 @@ def test_current_structured_operations_round_trip_without_script_fallback() -> N
         "gold_edge",
         "interpolate_from_input",
         "script_code",
+        "python",
         "shift_from_input",
         "source_view",
     }

@@ -182,6 +182,11 @@ class _ProvenanceDisplayRow:
     block_revision: str | None = None
     edit_owner_uid: str | None = None
     is_display_filter: bool = False
+    is_layout: bool = False
+    operation: ToolProvenanceOperation | None = field(
+        default=None, compare=False, repr=False
+    )
+    recorded_input: ScriptInput | None = field(default=None, compare=False, repr=False)
     _children_factory: Callable[[], tuple[_ProvenanceDisplayRow, ...]] | None = field(
         default=None, compare=False, repr=False
     )
@@ -4290,6 +4295,33 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         else:
             return graph, output_name
 
+    def _named_input_expression(self, index: int) -> ToolProvenanceOperation | None:
+        """Recognize an assignment from a single named input without executing it."""
+        from erlab._provenance._operations import ScriptCodeOperation
+
+        if (
+            index
+            or self.primary_input
+            or self.seed_code
+            or len(self.script_inputs) != 1
+        ):
+            return None
+        operation = self.steps[0].operation
+        if not isinstance(operation, ScriptCodeOperation) or not operation.code:
+            return None
+        try:
+            body = ast.parse(operation.code).body
+        except SyntaxError:
+            return None
+        match body:
+            case [ast.Assign(targets=[ast.Name(id=name)], value=expr)] if (
+                name == self.active_name
+            ):
+                return operation_from_expression(
+                    expr, primary=self.script_inputs[0].name
+                )
+        return None
+
     def display_rows(
         self,
         *,
@@ -4411,6 +4443,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                     script_input_path=_script_input_path,
                     on_primary_chain=on_primary_chain,
                     revision_id=revision_id,
+                    recorded_input=script_input,
                     _children_factory=children_factory,
                 )
 
@@ -4460,6 +4493,8 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 rows.append(
                     _ProvenanceDisplayRow(
                         operation.derivation_entry(),
+                        operation=self._named_input_expression(operation_index)
+                        or operation,
                         edit_owner_uid=_edit_owner_uid,
                         edit_ref=(
                             None
@@ -4491,6 +4526,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         rows.extend(
             _ProvenanceDisplayRow(
                 operation.derivation_entry(),
+                operation=operation,
                 edit_owner_uid=_edit_owner_uid,
                 edit_ref=_ProvenanceStepRef(
                     "operation", operation_index=operation_index

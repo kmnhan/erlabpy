@@ -3597,7 +3597,7 @@ def test_manager_file_reload_restores_the_recorded_source_and_refreshes_its_view
         else:
             assert np.shares_memory(data.values, captured.values)
         manager._set_metadata_node(child)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         after = child.slicer_area.displayed_data
         assert not graph.is_stale(output)
         if chunked:

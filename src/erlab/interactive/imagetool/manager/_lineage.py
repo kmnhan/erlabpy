@@ -48,7 +48,6 @@ from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._revisions import (
     _remap_provenance_revision_ids,
 )
-from erlab.interactive.imagetool.manager._source_labels import script_input_source_label
 from erlab.interactive.imagetool.manager._widgets import (
     _DEPENDENCY_STATUS_BADGES,
     _DEPENDENCY_STATUS_LABELS,
@@ -195,19 +194,11 @@ class _LineageController:
 
     def dependency_input_summary_for_uid(self, uid: str) -> str | None:
         operations = self._manager._operations
-        if operations.graph.has_calculation(uid):
-            return "\n".join(operations.input_labels(uid, summary=True)) or None
-        node = self._manager._tool_graph.nodes.get(uid)
-        if node is None:
-            return None
-        script_inputs = node.dependency_inputs
-        source_label = functools.partial(
-            script_input_source_label,
-            self._manager,
-            retained_input_resolver=self._has_recorded_script_input,
-        )
         return (
-            "\n".join(f"{item.name}: {source_label(item)}" for item in script_inputs)
+            "\n".join(
+                f"{slot}: {operations.input_label(binding)}"
+                for slot, binding in operations.graph.external_inputs(uid)
+            )
             or None
         )
 

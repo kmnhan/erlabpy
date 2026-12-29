@@ -496,6 +496,20 @@ def metadata_detail_labels(manager: ImageToolManager) -> list[str]:
     return labels
 
 
+def select_calculations(manager: ImageToolManager, *indices: int) -> None:
+    """Select calculation rows independently of source links and layout."""
+    from erlab.interactive.imagetool.manager._widgets import (
+        _METADATA_DERIVATION_ROW_ROLE,
+    )
+
+    operations = [
+        item
+        for item in metadata_items(manager.metadata_derivation_list)
+        if item.data(0, _METADATA_DERIVATION_ROW_ROLE).operation is not None
+    ]
+    select_metadata_items(manager, [operations[index] for index in indices])
+
+
 def select_metadata_rows(
     manager: ImageToolManager, rows: list[int], clear: bool = True
 ) -> None:

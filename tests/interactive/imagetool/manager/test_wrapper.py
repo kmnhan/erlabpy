@@ -868,7 +868,7 @@ def test_managed_operation_shares_published_result_on_create_and_refresh(
         changed = grid.assign_coords(x=0.5 + 0.5 * grid.x)
         target.slicer_area.replace_source_data(changed)
         manager._set_metadata_node(child)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         check_published(spectrum.interp_like(changed))
         xr.testing.assert_identical(before, spectrum.interp_like(grid))
 

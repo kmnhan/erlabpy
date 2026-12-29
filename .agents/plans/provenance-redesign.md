@@ -7027,7 +7027,8 @@ supplies adapters, schedules work and installs accepted results.
    arithmetic, reductions, multiple inputs and grouped edits.
 6. **Simplify the Qt inspector.** Show the source, current state and local
    steps. Expand recorded inputs on demand. Use normal text, brief settings
-   and a visible edit action. Put storage and axis order under Data layout.
+   and a visible edit action. Show storage with Size in Details. Keep
+   dimension names and lengths in the array summary.
    Use the graph's plan for badges, menus and automatic updates. Update
    uses loaded inputs. Reload from disk requires a file. Remove the
    separate next-input box, revision prefixes and synthetic routing rows.

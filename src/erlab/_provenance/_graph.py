@@ -2384,6 +2384,41 @@ class ProvenanceGraph:
             if roles and (selector is None or selector in roles)
         )
 
+    def external_inputs(
+        self, entry_id: str, *, recorded: bool = False
+    ) -> Iterator[tuple[str, Follow | Pin | FileSource]]:
+        """List sources outside this calculation, without resolving any values.
+
+        The displayed result can still use the previous recipe after an input
+        was replaced. Follow earlier steps, keeping distinct operand slots.
+        """
+        entry = self._entries.get(entry_id)
+        if entry is None or entry_id in self._declared:
+            for item in self.declared_inputs(entry_id):
+                yield item.name or "data", item.source
+            return
+        if entry.tracked_inputs:
+            for tool_input in entry.tracked_inputs:
+                if tool_input.target:
+                    continue
+                if isinstance(tool_input.source, EarlierStep):
+                    for slot, binding, _ in self._bindings(
+                        self._revisions[tool_input.revision_id]
+                    ):
+                        if not isinstance(binding, EarlierStep):
+                            yield slot, binding
+                else:
+                    yield tool_input.name, tool_input.source
+            return
+        step = (
+            self._revisions[entry.source_revision_id]
+            if recorded or entry.recipe is None
+            else entry.recipe
+        )
+        for slot, binding, _ in self._bindings(step):
+            if not isinstance(binding, EarlierStep):
+                yield slot, binding
+
     def input_bindings(
         self, entry_id: str, *, expand: bool = True
     ) -> Iterator[tuple[str, Binding | FileSource, str | None]]:
@@ -3239,10 +3274,11 @@ class ProvenanceGraph:
         self,
         entry_id: str,
         file_load: FileLoad,
-        backing: FileVersion,
+        backing: FileVersion | None,
         *,
         file_name: Hashable | None,
         file_dims: tuple[Hashable, ...],
+        file_data: xr.DataArray | None = None,
         preparation: tuple[ToolProvenanceOperation, ...] = (),
         source: tuple[str, xr.DataArray],
         display: ToolProvenanceOperation | DisplayFilter | None,
@@ -3279,7 +3315,13 @@ class ProvenanceGraph:
         if stored is None:
             sources = self._sources(file_load)
             raw_key = uuid.uuid4().hex
-            raw = source_data.rename(file_name).transpose(*file_dims)
+            # Acquisition settings can replace existing attributes or coordinates.
+            # Only the incoming array still has their original values.
+            raw = (
+                file_data
+                if file_data is not None
+                else source_data.rename(file_name).transpose(*file_dims)
+            )
             owned = checkpoint_data(raw, backing=backing)
             stored = _StoredRevision(
                 DataRevision(raw_key, file_load, True, backing),

@@ -39,6 +39,7 @@ leading_edge,erlab.analysis.interpolate.leading_edge
 mask_with_polygon,erlab.analysis.mask.mask_with_polygon
 model_fit,erlab.analysis.fit.fit_parameter with selected uncertainties and approved parameter expressions
 normalize,erlab.analysis.transform.normalize
+python,User expression or statements with explicitly bound inputs and an isolated result
 qsel,DataArray.qsel with the recorded coordinates and bin widths
 qsel_aggregate,DataArray.qsel reducer with the selected dimensions including saved averages
 reduction,DataArray reduction method with optional named dimensions and recorded keyword options

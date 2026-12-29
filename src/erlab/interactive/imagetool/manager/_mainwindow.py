@@ -65,7 +65,7 @@ from erlab.interactive.imagetool.manager._widgets import (
     _ApplicationQuitFilter,
     _ElidedValueLabel,
     _HeightForWidthFrame,
-    _MetadataDerivationListWidget,
+    _ProvenancePage,
     _SingleImagePreview,
     _StandaloneAppSpec,
     _WarningEmitter,
@@ -963,37 +963,8 @@ class ImageToolManager(_ImageToolManagerBase):
             QtGui.QFontDatabase.SystemFont.FixedFont
         )
 
-        self.metadata_provenance_page = QtWidgets.QWidget(self.inspector_tabs)
-        self.metadata_provenance_page.setObjectName("managerProvenancePage")
-        metadata_provenance_page_layout = QtWidgets.QVBoxLayout(
-            self.metadata_provenance_page
-        )
-        metadata_provenance_page_layout.setContentsMargins(0, 0, 0, 0)
-        metadata_provenance_page_layout.setSpacing(0)
-
-        self.metadata_derivation_list = _MetadataDerivationListWidget(
-            self.metadata_provenance_page
-        )
-        self.metadata_derivation_list.setObjectName("metadata_derivation_list")
-        self.metadata_derivation_list.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Preferred,
-            QtWidgets.QSizePolicy.Policy.Expanding,
-        )
-        self.metadata_derivation_list.setSelectionMode(
-            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
-        )
-        self.metadata_derivation_list.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        self.metadata_derivation_list.setHorizontalScrollBarPolicy(
-            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.metadata_derivation_list.setVerticalScrollMode(
-            QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel
-        )
-        self.metadata_derivation_list.setTextElideMode(
-            QtCore.Qt.TextElideMode.ElideRight
-        )
-        self.metadata_derivation_list.setUniformRowHeights(True)
-        self.metadata_derivation_list.setAlternatingRowColors(False)
+        self.metadata_provenance_page = _ProvenancePage(self.inspector_tabs)
+        self.metadata_derivation_list = self.metadata_provenance_page.steps
         self.metadata_derivation_list.copy_requested.connect(
             self._copy_selected_derivation_code
         )
@@ -1007,30 +978,15 @@ class ImageToolManager(_ImageToolManagerBase):
             self._activate_selected_derivation_step
         )
         self.metadata_derivation_list.setVisible(False)
-        metadata_provenance_page_layout.addWidget(self.metadata_derivation_list, 1)
-
-        self.next_inputs_box = QtWidgets.QGroupBox(
-            "Inputs for next update", self.metadata_provenance_page
+        self.metadata_provenance_page.auto_check.toggled.connect(
+            self._details_panel._set_graph_auto
         )
-        update_layout = QtWidgets.QVBoxLayout(self.next_inputs_box)
-        self.next_inputs_text = QtWidgets.QLabel(self.next_inputs_box)
-        self.next_inputs_text.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-        self.next_inputs_text.setWordWrap(True)
-        update_layout.addWidget(self.next_inputs_text)
-        update_actions = QtWidgets.QHBoxLayout()
-        self.update_auto_check = QtWidgets.QCheckBox("Auto", self.next_inputs_box)
-        self.update_auto_check.toggled.connect(self._details_panel._set_graph_auto)
-        update_actions.addWidget(self.update_auto_check)
-        self.refresh_revision_button = QtWidgets.QPushButton(
-            "Refresh", self.next_inputs_box
+        self.metadata_provenance_page.update_button.clicked.connect(
+            self._details_panel._update_result
         )
-        self.refresh_revision_button.clicked.connect(
-            self._details_panel._refresh_revision
+        self.metadata_provenance_page.sources.linkActivated.connect(
+            self._details_panel._reveal_source
         )
-        update_actions.addWidget(self.refresh_revision_button)
-        update_layout.addLayout(update_actions)
-        self.next_inputs_box.hide()
-        metadata_provenance_page_layout.addWidget(self.next_inputs_box)
 
         self.notes_page = QtWidgets.QWidget(self.inspector_tabs)
         self.notes_page.setObjectName("managerNotesPage")
@@ -1081,6 +1037,9 @@ class ImageToolManager(_ImageToolManagerBase):
         self.inspector_tabs.addTab(self.metadata_provenance_page, "Provenance")
         self.inspector_tabs.addTab(self.notes_page, "Notes")
         self.right_splitter.addWidget(self.metadata_group)
+        self.metadata_provenance_page.fit_timer.timeout.connect(
+            self._details_panel._fit_provenance_page
+        )
         self.right_splitter.setStretchFactor(0, 2)
         self.right_splitter.setStretchFactor(1, 1)
         self.right_splitter.setStretchFactor(2, 1)
@@ -2477,7 +2436,7 @@ class ImageToolManager(_ImageToolManagerBase):
 
     def _pending_workspace_info(
         self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> tuple[str | None, int | None]:
+    ) -> tuple[str | None, str | None]:
         return self._workspace_controller.loading.pending._pending_workspace_info(node)
 
     def _pending_workspace_imagetool_preview_image(
@@ -3223,6 +3182,7 @@ class ImageToolManager(_ImageToolManagerBase):
         note: str | bytes | None = None,
         _on_commit: Callable[[], None] | None = None,
         _defer_view: bool = False,
+        _file_data: xr.DataArray | None = None,
     ) -> int:
         """Add a new ImageTool window to the manager and show it.
 
@@ -3280,6 +3240,8 @@ class ImageToolManager(_ImageToolManagerBase):
         )
         if _on_commit is not None:
             _on_commit()
+        if _file_data is not None:
+            self._operations.observe(wrapper, file_data=_file_data)
         self._register_root_wrapper(wrapper)
         wrapper.update_title()
         if _defer_view:

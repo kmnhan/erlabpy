@@ -225,7 +225,10 @@ def test_manager_pending_memory_sidebar_shows_metadata_without_materializing(
         assert "Added" not in info_text
         assert "Size " not in info_text
         fields = {field.label: field.value for field in wrapper.metadata_fields}
-        assert fields["Size"] == erlab.utils.formatting.format_nbytes(data.nbytes)
+        assert fields["Size"].startswith(
+            erlab.utils.formatting.format_nbytes(data.nbytes)
+        )
+        assert "In memory" in fields["Size"]
         assert not wrapper._workspace_reference_datasets
         assert wrapper.pending_workspace_memory_payload is not None
 
@@ -310,9 +313,10 @@ def test_pending_workspace_metadata_coord_load_failure_falls_back(
 
     with manager_context() as manager:
         pending_payloads = manager._workspace_controller.loading.pending
-        info, data_size = pending_payloads._pending_workspace_imagetool_info(node)
+        info, size = pending_payloads._pending_workspace_imagetool_info(node)
     assert info is not None
-    assert data_size == data.nbytes
+    assert size is not None
+    assert size.startswith(erlab.utils.formatting.format_nbytes(data.nbytes))
     assert "pending" in info
     assert "float64 [2]" in info
     assert "float64 [3]" in info
@@ -1240,9 +1244,10 @@ def test_pending_workspace_preview_and_metadata_reader_fallbacks(
             name="pending",
             added_time_display="Today",
         )
-        info, data_size = loader.pending._pending_workspace_imagetool_info(node)
+        info, size = loader.pending._pending_workspace_imagetool_info(node)
         assert info is not None
-        assert data_size == data.nbytes
+        assert size is not None
+        assert size.startswith(erlab.utils.formatting.format_nbytes(data.nbytes))
         assert "pending" in info
         preview = loader.pending._pending_workspace_imagetool_preview_image(node)
         assert preview is not None

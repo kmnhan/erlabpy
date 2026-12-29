@@ -1771,7 +1771,7 @@ def test_native_shift_reload_routes_keep_graph_recipe(
     offset.slicer_area.replace_source_data(updated_offsets)
     qtbot.wait_until(lambda: manager.dependency_status_for_uid(result.uid) == "changed")
     manager._set_metadata_node(result)
-    assert not manager.next_inputs_box.isHidden()
+    assert not manager.metadata_provenance_page.sources.isHidden()
 
     if route == "window":
         assert result.reload_source_data()
@@ -1802,7 +1802,7 @@ def test_native_shift_reload_routes_keep_graph_recipe(
     assert graph.is_stale(result.uid) == cancelled
     assert (graph.source_revision(result.uid) == original_revision) == cancelled
     manager._set_metadata_node(result)
-    assert not manager.next_inputs_box.isHidden()
+    assert not manager.metadata_provenance_page.sources.isHidden()
     xr.testing.assert_identical(
         result.current_source_data(),
         erlab.analysis.transform.shift(

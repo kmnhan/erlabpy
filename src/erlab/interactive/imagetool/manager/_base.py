@@ -76,6 +76,7 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._widgets import (
         _HeightForWidthFrame,
         _MetadataDerivationListWidget,
+        _ProvenancePage,
         _SingleImagePreview,
         _StandaloneAppSpec,
         _WarningNotificationHandler,
@@ -174,7 +175,7 @@ class _ImageToolManagerBase(QtWidgets.QMainWindow):
     metadata_details_widget: _HeightForWidthFrame
     metadata_details_page: QtWidgets.QWidget
     metadata_group: QtWidgets.QFrame
-    metadata_provenance_page: QtWidgets.QWidget
+    metadata_provenance_page: _ProvenancePage
     inspector_tabs: QtWidgets.QTabWidget
     notes_page: QtWidgets.QWidget
     notes_title_label: QtWidgets.QLabel

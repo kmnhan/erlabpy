@@ -120,6 +120,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 from tests.interactive.imagetool.manager.helpers import (
     metadata_items,
+    select_calculations,
     select_child_tool,
     select_metadata_items,
     select_metadata_rows,
@@ -601,7 +602,10 @@ def test_manager_provenance_tooltip_elides_long_labels(
     controller = manager_details_panel._DetailsPanelController(
         typing.cast("typing.Any", manager)
     )
-    row = _ProvenanceDisplayRow(operation.derivation_entry())
+    row = _ProvenanceDisplayRow(
+        operation.derivation_entry(),
+        edit_ref=_ProvenanceStepRef("operation", operation_index=0),
+    )
 
     item = controller._metadata_derivation_item(row)
 
@@ -625,7 +629,8 @@ def test_manager_provenance_tooltip_keeps_short_label(qtbot) -> None:
     manager = types.SimpleNamespace(
         metadata_derivation_list=derivation_list,
         _provenance_edit_controller=types.SimpleNamespace(
-            can_edit_row=lambda _row: (True, "")
+            can_edit_row=lambda _row: (True, ""),
+            uses_code_editor=lambda _row: False,
         ),
     )
     controller = manager_details_panel._DetailsPanelController(
@@ -844,7 +849,17 @@ def test_manager_provenance_nested_file_load_batch_relinks_deleted_parents(
 
         select_tools(manager, [0])
         manager._update_info()
-        select_metadata_rows(manager, [2])
+        first = next(
+            item
+            for item in metadata_items(manager.metadata_derivation_list)
+            if (
+                ref := item.data(
+                    0, manager_widgets._METADATA_DERIVATION_ROW_ROLE
+                ).replay_ref
+            )
+            and ref.kind == "file_load"
+        )
+        select_metadata_items(manager, [first])
         row = manager._selected_derivation_row()
         assert row is not None
         assert row.script_input_path == (0,)
@@ -874,7 +889,7 @@ def test_manager_provenance_nested_file_load_batch_relinks_deleted_parents(
         assert pathlib.Path(second_relinked.file_load_source.path) == new_b_path
 
 
-def test_manager_provenance_rows_dim_when_not_activatable(
+def test_manager_provenance_read_only_rows_keep_normal_contrast(
     qtbot,
     tmp_path: pathlib.Path,
     test_data,
@@ -942,11 +957,12 @@ def test_manager_provenance_rows_dim_when_not_activatable(
         assert script_operation_item is not None
         assert script_operation_item.toolTip(0)
         assert script_operation_item.flags() & QtCore.Qt.ItemFlag.ItemIsEnabled
-        assert script_operation_item.foreground(0).color() == (
-            manager.metadata_derivation_list.palette().color(
-                QtGui.QPalette.ColorGroup.Disabled,
-                QtGui.QPalette.ColorRole.Text,
-            )
+        assert (
+            script_operation_item.foreground(0).style() == QtCore.Qt.BrushStyle.NoBrush
+        )
+        assert (
+            script_operation_item.data(1, QtCore.Qt.ItemDataRole.AccessibleTextRole)
+            is None
         )
         select_metadata_items(manager, [script_operation_item])
         menu = manager._build_metadata_derivation_menu()
@@ -3151,7 +3167,7 @@ def test_manager_provenance_unresolved_script_prefix_blocks_structured_edit(
 
         select_tools(manager, [0])
         manager._update_info()
-        select_metadata_rows(manager, [2])
+        select_calculations(manager, -1)
         row = manager._selected_derivation_row()
         assert row is not None
         assert row.edit_ref is not None
@@ -3375,7 +3391,7 @@ def test_manager_provenance_script_derived_structured_step_is_editable(
             True,
             "",
         )
-        select_metadata_rows(manager, [3])
+        select_calculations(manager, -1)
 
         def _edit_aggregate(dialog: QtWidgets.QDialog) -> None:
             _set_aggregate(dialog, dims=("x",), func="sum")
@@ -3441,7 +3457,7 @@ def test_manager_provenance_active_filter_edit_accept_and_cancel(
 
         select_tools(manager, [0])
         manager._update_info()
-        select_metadata_rows(manager, [1])
+        select_calculations(manager, -1)
         row = manager._selected_derivation_row()
         assert row is not None
         assert manager._provenance_edit_controller.can_edit_row(row)[0]
@@ -3852,7 +3868,7 @@ def test_refresh_interpolation_from_a_stale_source_linked_child(
     assert graph.auto_blockers(result.uid) == {child_uid}
     source.slicer_area.replace_source_data(changed)
     manager._set_metadata_node(result)
-    manager.refresh_revision_button.click()
+    manager.metadata_provenance_page.update_button.click()
     assert child.source_state == result.source_state == "fresh"
     xr.testing.assert_identical(
         result.slicer_area.displayed_data, changed.interp_like(raw_grid)
@@ -4019,7 +4035,7 @@ def test_bound_replacement_keeps_slice(
         else:
             assert child.source_state == "stale"
             manager._set_metadata_node(child)
-            manager.refresh_revision_button.click()
+            manager.metadata_provenance_page.update_button.click()
             assert child.source_state == "fresh"
         xr.testing.assert_identical(child.slicer_area.displayed_data, expected(changed))
         # A second Paste after reopening must still know which input to read.
@@ -5460,14 +5476,17 @@ def test_failed_load_restores_chunks_for_a_stale_child(
     area._set_chunks({"x": 2})
     chunks, binding = area._data.chunks, child.source_spec
     assert chunks is not None
+    graph = manager._operations.graph
+    before = graph.current_revision(uid)
     monkeypatch.setattr(
-        child, "set_source_binding", Mock(side_effect=RuntimeError("Binding failed"))
+        graph, "change_history", Mock(side_effect=RuntimeError("Layout change failed"))
     )
     errors = Mock()
     monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", errors)
     area.compute_act.trigger()
     errors.assert_called_once()
-    assert "Binding failed" in errors.call_args.args[2]
+    assert "Layout change failed" in errors.call_args.args[2]
+    assert graph.current_revision(uid) == before
     assert area._data.chunks == chunks
     assert child.source_spec == binding
     xr.testing.assert_identical(area.displayed_data, scan)
@@ -5490,9 +5509,9 @@ def test_chunk_keeps_parent_selection_and_filter(qtbot, interpolation_tools, aut
     child.slicer_area._set_chunks({"x": 2})
     graph = manager._operations.graph
     assert graph.followed_entries(uid) == {parent.uid}
-    assert not child.has_source_binding
+    assert child.has_source_binding
     assert child.source_auto_update == auto
-    _, chunk, filtered = graph.recorded_lineage(graph.current_revision(uid))
+    *_, chunk, filtered = graph.recorded_lineage(graph.current_revision(uid))
     assert chunk.producer.operation.op == "chunk"
     assert filtered.producer.operation == normalize
     updated = scan**2
@@ -7107,7 +7126,7 @@ def test_rotational_symmetrize_replace_keeps_filtered_recipe_and_auto(
         _assert_transform_copy(manager, other, "symmetrized", refreshed, monkeypatch)
 
 
-def test_next_inputs_identifies_stale_prerequisites_and_replaced_steps(
+def test_inspector_identifies_stale_prerequisites_and_replaced_steps(
     qtbot, interpolation_tools
 ):
     manager, source, target = interpolation_tools
@@ -7117,18 +7136,20 @@ def test_next_inputs_identifies_stale_prerequisites_and_replaced_steps(
     _managed_interpolation_dialog(qtbot, parent, target).accept()
     child = manager._child_node(parent._childtool_indices[-1])
     manager._set_metadata_node(source)
-    assert manager.next_inputs_box.isHidden()
+    page = manager.metadata_provenance_page
+    assert page.auto_check.isHidden()
     changed = target.slicer_area.displayed_data.assign_coords(x=[0.25, 1.75])
     target.slicer_area.replace_source_data(changed)
     manager._set_metadata_node(child)
     assert graph.is_stale(parent.uid)
     assert graph.is_stale(child.uid)
-    assert parent.display_text in manager.next_inputs_text.text()
-    manager.update_auto_check.click()
+    assert parent.uid in page.sources.text()
+    assert not page.update_button.isHidden()
+    manager.metadata_provenance_page.auto_check.click()
     assert graph.entry(child.uid).auto
     # A stale manual prerequisite has to publish before Auto can refresh this child.
     manager._set_metadata_node(parent)
-    manager.update_auto_check.click()
+    manager.metadata_provenance_page.auto_check.click()
     qtbot.wait_until(lambda: not graph.is_stale(child.uid))
     expected = source.slicer_area.displayed_data.interp_like(changed)
     xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
@@ -7137,7 +7158,9 @@ def test_next_inputs_identifies_stale_prerequisites_and_replaced_steps(
     dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
     manager._set_metadata_node(parent)
-    assert before[:8] in manager.next_inputs_text.text()
+    assert before[:8] not in page.sources.text()
+    assert source.uid in page.sources.text()
+    assert target.uid in page.sources.text()
     assert graph.current_revision(parent.uid) != before
 
 
@@ -7170,13 +7193,15 @@ def test_copy_full_code_validates_checkpoint_names_before_copy(
     manager._metadata_copy_full_action.trigger()
     assert len(warnings) == 3
     assert not copied
-    assert suggestions == [f"source_{inputs['data'][:8]}"] * 4
+    assert suggestions == ["source"] * 4
 
     namespace = {}
 
     def accept_name(parent, title, message, *, text):
-        slot, key = next((slot, key) for slot, key in inputs.items() if key in message)
-        assert text == f"source_{key[:8]}"
+        slot = "data" if source.display_text in message else "target"
+        assert (source if slot == "data" else target).display_text in message
+        key = inputs[slot]
+        assert key[:8] not in text + message
         name = f"recorded_{slot}"
         namespace[name] = ToolsNamespace(manager).checkpoint(key)
         return name, True
@@ -7602,11 +7627,13 @@ def test_failed_refresh_preserves_the_display_until_target_is_usable(
         assert "target" in message.text().lower()
         message.accept()
 
-    accept_dialog(manager.refresh_revision_button.click, accept_call=confirm)
+    accept_dialog(
+        manager.metadata_provenance_page.update_button.click, accept_call=confirm
+    )
     assert graph.is_stale(node.uid)
     assert graph.current_revision(node.uid) == original
     xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
-    manager.update_auto_check.click()
+    manager.metadata_provenance_page.auto_check.click()
     qtbot.wait_until(lambda: node.source_state == "unavailable")
     assert graph.current_revision(node.uid) == original
     xr.testing.assert_identical(node.slicer_area.displayed_data, displayed)
@@ -7957,7 +7984,7 @@ def test_filtered_interpolation_refresh_clear_and_copy(
     area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
     initial = graph.current_revision(child.uid)
     assert graph.has_recipe(child.uid)
-    assert not manager.next_inputs_box.isHidden()
+    assert not manager.metadata_provenance_page.sources.isHidden()
     assert graph.source_revision(child.uid) != initial
     namespace = {}
 
@@ -7978,7 +8005,7 @@ def test_filtered_interpolation_refresh_clear_and_copy(
     with graph.retain(initial):
         source.slicer_area.replace_source_data((raw * 2).rename(raw.name))
         assert graph.is_stale(child.uid)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         current = (raw * 2).rename(raw.name).interp_like(grid)
         np.testing.assert_allclose(area.displayed_data, current - current.min("x"))
         xr.testing.assert_identical(graph.data(initial), namespace["interpolated"])
@@ -7987,7 +8014,7 @@ def test_filtered_interpolation_refresh_clear_and_copy(
         area.apply_filter_operation(None)
         assert graph.has_recipe(child.uid)
         assert graph.entry(child.uid).auto
-        assert not manager.next_inputs_box.isHidden()
+        assert not manager.metadata_provenance_page.sources.isHidden()
         xr.testing.assert_identical(area.displayed_data, current)
         assert graph.current_revision(child.uid) == graph.source_revision(child.uid)
 
@@ -8042,7 +8069,7 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     assert graph.current_revision(result.uid) == revision
 
     manager._set_metadata_node(result)
-    assert not manager.next_inputs_box.isHidden()
+    assert not manager.metadata_provenance_page.sources.isHidden()
     console = ToolsNamespace(manager)
     namespace = {}
     copied = []
@@ -8075,12 +8102,12 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     )
 
     if redo:
-        manager.update_auto_check.click()
+        manager.metadata_provenance_page.auto_check.click()
     changed = (3 * raw).rename(raw.name)
     source.slicer_area.replace_source_data(changed)
     if not redo:
         assert graph.is_stale(result.uid)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
     qtbot.waitUntil(lambda: not graph.is_stale(result.uid))
     refreshed = changed.interp_like(grid)
     xr.testing.assert_identical(
@@ -8187,7 +8214,7 @@ def test_authored_edit_of_filtered_stale_interpolation(
             assert not area.has_active_filter
             assert graph.current_revision(child.uid) == current
         check_display(expected)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         assert not graph.is_stale(child.uid)
         refreshed = expected_source(changed)
         if edit != "assign":
@@ -8295,9 +8322,10 @@ def test_edit_submitted_operation_with_its_regular_dialog(
         output_name="minimum",
     )
     consumer = manager._node_for_target(consumer_uid)
+    (branch, *_) = consumer.derivation_display_rows
     inherited = next(
         row
-        for row in consumer.derivation_display_rows
+        for row in branch.materialized_children()
         if row.edit_owner_uid == result.uid
     )
     assert not editor._can_edit_row(consumer, inherited)[0]
@@ -8581,7 +8609,7 @@ def test_paste_preserves_live_interpolation(
         _exec_generated_code(copied.pop(), namespace)["interpolated"], expected
     )
 
-    manager.refresh_revision_button.click()
+    manager.metadata_provenance_page.update_button.click()
     updated = new_source.interp_like(target)
     if filtered:
         updated = operation.apply(updated)
@@ -8712,7 +8740,7 @@ def test_graph_updates_through_aggregate(
             assert graph.auto_blockers(downstream_uid) == {aggregate_uid}
 
             manager._set_metadata_node(downstream)
-            manager.refresh_revision_button.click()
+            manager.metadata_provenance_page.update_button.click()
 
         assert (
             upstream.source_state

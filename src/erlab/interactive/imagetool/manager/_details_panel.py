@@ -15,7 +15,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab._provenance import Application, FileLoad
+from erlab._provenance import Application, FileLoad, FileSource, Follow, Pin
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -29,7 +29,16 @@ from erlab._provenance._model import (
     parse_tool_provenance_spec,
     strip_partial_operation_groups,
 )
-from erlab._provenance._operations import ScriptCodeOperation
+from erlab._provenance._operations import (
+    ArithmeticOperation,
+    ClipOperation,
+    DenoiseOperation,
+    FillNaOperation,
+    GaussianFilterOperation,
+    ImageDerivativeOperation,
+    PythonOperation,
+    ScriptCodeOperation,
+)
 from erlab._provenance._recorded_code import _emit_recorded_lineage, _notebook_name
 from erlab._provenance._replay import (
     ReplayGraphError,
@@ -46,13 +55,16 @@ from erlab.interactive.imagetool.manager._widgets import (
     _METADATA_DERIVATION_ACTIVATABLE_ROLE,
     _METADATA_DERIVATION_CODE_ROLE,
     _METADATA_DERIVATION_COPYABLE_ROLE,
+    _METADATA_DERIVATION_INPUT_ROLE,
+    _METADATA_DERIVATION_NUMBER_ROLE,
     _METADATA_DERIVATION_ROW_ROLE,
+    _METADATA_DERIVATION_SETTINGS_ROLE,
     _METADATA_DERIVATION_TARGET_ROWS_ROLE,
-    _QWIDGETSIZE_MAX,
     _ElidedValueLabel,
     _LoadSourceDetailsDialog,
 )
 from erlab.interactive.imagetool.manager._wrapper import (
+    _axis_label,
     _ImageToolWrapper,
     _ManagedWindowNode,
     _MetadataField,
@@ -105,6 +117,53 @@ class _ProvenanceStepsClipboardPayload:
     @property
     def operations(self) -> tuple[ToolProvenanceOperation, ...]:
         return tuple(step.operation for step in self.steps)
+
+
+def _step_summary(row: _ProvenanceDisplayRow) -> tuple[str, str]:
+    """Keep exact parameters in the tooltip and the editor."""
+    op = row.operation
+    if isinstance(op, ArithmeticOperation):
+        if op.unary and op.symbol == "-":
+            return "Negate", "−data"
+        return "Arithmetic", op.derivation_label()
+    if isinstance(op, ClipOperation):
+        return "Clip", " · ".join(
+            f"{name} {value:g}"
+            for name, value in (("Minimum", op.min), ("Maximum", op.max))
+            if value is not None
+        )
+    if isinstance(op, FillNaOperation):
+        return "Fill missing values", f"Fill value {op.value:g}"
+    if isinstance(op, DenoiseOperation):
+        size = (op.resize, op.resize) if isinstance(op.resize, int) else op.resize
+        detail = f"{size[0]} × {size[1]}"
+        if op.tta:
+            detail += " · Average over 8 directions"
+        return "Denoise", detail
+    if isinstance(op, GaussianFilterOperation):
+        return "Gaussian filter", " · ".join(
+            f"\N{GREEK SMALL LETTER SIGMA}(E) = {float(value) * 1000:.4g} meV"
+            if dim == "eV"
+            else f"\N{GREEK SMALL LETTER SIGMA}({_axis_label(dim)}) = {value:.4g}"
+            for dim, value in op.sigma.items()
+        )
+    if isinstance(op, ImageDerivativeOperation) and op.method == "curvature1d":
+        return (
+            "1D curvature",
+            f"Along {_axis_label(op.kwargs['along'])} · a₀ = {op.kwargs['a0']:g}",
+        )
+    if isinstance(op, PythonOperation | ScriptCodeOperation) and op.code:
+        return "Python", op.code.strip().splitlines()[0]
+    if row.recorded_input is not None and row.has_children:
+        label = row.entry.label.partition(" from ")[2]
+        if not label or label == "Saved":
+            return "Saved input", ""
+        return "Show steps used from " + label, ""
+    if op is not None:
+        name, _, settings = row.entry.label.partition("(")
+        if settings.endswith(")"):
+            return name, settings[:-1]
+    return row.entry.label, ""
 
 
 def _provenance_step_clipboard_payload(
@@ -347,26 +406,87 @@ class _DetailsPanelController:
 
     def _set_graph_auto(self, enabled: bool) -> None:
         uid = self._manager._metadata_node_uid
-        if uid is not None and self._manager._operations.graph.has_recipe(uid):
+        if uid is not None:
             self._manager._node_for_target(uid)._set_source_auto_update(enabled)
 
-    def _refresh_revision(self) -> None:
+    def _update_result(self) -> None:
         uid = self._manager._metadata_node_uid
-        if uid is not None and self._manager._operations.graph.has_recipe(uid):
-            self._manager._operations.update(uid)
+        if uid is not None:
+            self._manager._lineage_controller._refresh_source_chain_to_uid(uid)
 
-    def _show_next_inputs(self, uid: str) -> None:
-        graph = self._manager._operations.graph
-        active = graph.has_recipe(uid)
-        self._manager.next_inputs_box.setVisible(active)
-        if active:
-            lines = self._manager._operations.input_labels(uid)
-            self._manager.next_inputs_text.setText("\n".join(lines))
-            with QtCore.QSignalBlocker(self._manager.update_auto_check):
-                self._manager.update_auto_check.setChecked(graph.entry(uid).auto)
+    def _reveal_source(self, uid: str) -> None:
+        self._manager.reveal_nodes((uid,))
+
+    def _source_links(
+        self, inputs: tuple[tuple[str, Follow | FileSource | Pin], ...]
+    ) -> str:
+        operations = self._manager._operations
+        links = []
+        for slot, binding in inputs:
+            text = html.escape(operations.input_label(binding))
+            if (
+                isinstance(binding, Follow)
+                and (node := self._manager._tool_graph.nodes.get(binding.entry_id))
+                is not None
+            ):
+                if node.is_imagetool and node.name:
+                    text = (
+                        text.removeprefix("ImageTool ") + " · " + html.escape(node.name)
+                    )
+                text = f'<a href="{html.escape(node.uid)}">{text}</a>'
+            if len(inputs) > 1:
+                text = f"{html.escape(slot)} · {text}"
+            links.append(text)
+        return "<br>".join(links)
+
+    def _show_result(self, node: _ManagedWindowNode) -> None:
+        uid = node.uid
+        operations = self._manager._operations
+        graph = operations.graph
+        page = self._manager.metadata_provenance_page
+        page.summary.show()
+        page.title.set_full_text(node.display_text.replace(": ", " · ", 1))
+        sources = tuple(graph.external_inputs(uid))
+        state = graph.source_state(uid)
+        pending = state != "fresh"
+        used = tuple(graph.external_inputs(uid, recorded=True)) if pending else sources
+        text = self._source_links(used)
+        if text:
+            text = ("Source" if len(used) == 1 else "Sources") + "  " + text
+        if sources != used and sources:
+            text += "<br>On update  " + self._source_links(sources)
+        page.sources.setText(text)
+        page.sources.setVisible(bool(text))
+
+        status = graph.dependency_status(uid)
+        live = [
+            source
+            for _, source in sources
+            if isinstance(source, Follow)
+            and source.entry_id in self._manager._tool_graph.nodes
+        ]
+        label = operations.input_label(live[0]) if len(live) == 1 else ""
+        if state == "unavailable":
+            message = "Update unavailable"
+        elif status == "changed" and label:
+            message = f"{label} changed"
+        elif pending:
+            message = "Update available"
+        elif status == "missing":
+            message = "Input closed"
+        else:
+            message = "Up to date" if sources else ""
+        page.set_status(message, pending or status == "missing")
+        page.update_button.setVisible(pending and state != "unavailable")
+        page.auto_check.setVisible(bool(live))
+        page.auto_check.setText(
+            f"Update when {label} changes" if label else "Update when inputs change"
+        )
+        with QtCore.QSignalBlocker(page.auto_check):
+            page.auto_check.setChecked(graph.auto_enabled(uid))
 
     def _clear_metadata(self) -> None:
-        self._manager.next_inputs_box.hide()
+        self._manager.metadata_provenance_page.clear_summary()
         self._manager._metadata_full_code_available = False
         self._manager._metadata_node_uid = None
         self._metadata_derivation_spec = None
@@ -380,7 +500,7 @@ class _DetailsPanelController:
         self._manager._update_metadata_pane()
 
     def _set_metadata_node(self, node: _ImageToolWrapper | _ManagedWindowNode) -> None:
-        self._show_next_inputs(node.uid)
+        self._show_result(node)
         same_node = self._manager._metadata_node_uid == node.uid
         self._metadata_multi_node_uids = ()
         self._set_notes_node(node)
@@ -418,8 +538,12 @@ class _DetailsPanelController:
 
             with QtCore.QSignalBlocker(self._manager.metadata_derivation_list):
                 self._manager.metadata_derivation_list._clear_contents_safely()
+                number = 0
                 for row in self._current_derivation_display_rows(node):
                     item = self._metadata_derivation_item(row)
+                    if row.operation is not None:
+                        number += 1
+                        item.setData(0, _METADATA_DERIVATION_NUMBER_ROLE, number)
                     self._manager.metadata_derivation_list.addTopLevelItem(item)
                     self._restore_metadata_derivation_item_state(
                         item,
@@ -549,7 +673,7 @@ class _DetailsPanelController:
         self,
         nodes: list[_ImageToolWrapper | _ManagedWindowNode],
     ) -> None:
-        self._manager.next_inputs_box.hide()
+        self._manager.metadata_provenance_page.clear_summary()
         node_uids = tuple(node.uid for node in nodes)
         same_selection = self._metadata_multi_node_uids == node_uids
         self._manager._metadata_full_code_available = False
@@ -669,6 +793,8 @@ class _DetailsPanelController:
         spec: ToolProvenanceSpec | None,
         row: _ProvenanceDisplayRow,
     ) -> ScriptInput | None:
+        if row.recorded_input is not None:
+            return row.recorded_input
         ref = row.replay_ref
         if (
             spec is None
@@ -731,23 +857,36 @@ class _DetailsPanelController:
             for row in node.derivation_display_rows
         ]
 
-        graph = self._manager._operations.graph
-        if graph.has_recipe(node.uid):
-            producer = graph.revision(graph.source_revision(node.uid)).producer
-            if isinstance(producer, Application):
-                rows.insert(
-                    0,
-                    _ProvenanceDisplayRow(
-                        DerivationEntry("Inputs used", None),
-                        children=tuple(
-                            _ProvenanceDisplayRow(
-                                DerivationEntry(f"{slot} · {revision[:8]}", None)
-                            )
-                            for slot, revision in producer.inputs
-                        ),
-                    ),
-                )
-        return rows
+        return [row for row in rows if self._show_step(row, len(rows))]
+
+    def _show_step(self, row: _ProvenanceDisplayRow, count: int) -> bool:
+        if row.is_layout:
+            return False
+        item = row.recorded_input
+        if (
+            item is not None
+            and item.follow_source
+            and item.node_uid in self._manager._tool_graph.nodes
+        ):
+            store = self._manager._provenance_revisions
+            if item.revision_id is not None and store.has_native_producer(
+                item.revision_id
+            ):
+                return True
+            program = store.input_producer(item)
+            if (
+                program is not None
+                and not program.operations
+                and not program.file_load_source
+                and not program.replay_inputs
+                and (not program.seed_code or _direct_replay_source_name(program))
+            ):
+                return False
+            if not row.has_children:
+                return count == 1
+        if row.replay_ref is not None and row.replay_ref.kind == "start":
+            return row.entry.code is not None or count == 1 or row.scope == "source"
+        return True
 
     @staticmethod
     def _flatten_derivation_rows(
@@ -770,7 +909,11 @@ class _DetailsPanelController:
         target_rows: tuple[tuple[str, _ProvenanceDisplayRow], ...] = (),
     ) -> QtWidgets.QTreeWidgetItem:
         entry = row.entry
-        item = QtWidgets.QTreeWidgetItem([entry.label])
+        title, settings = _step_summary(row)
+        item = QtWidgets.QTreeWidgetItem([title])
+        item.setData(0, _METADATA_DERIVATION_INPUT_ROLE, row.recorded_input is not None)
+        item.setData(0, _METADATA_DERIVATION_SETTINGS_ROLE, settings)
+        item.setData(0, QtCore.Qt.ItemDataRole.AccessibleDescriptionRole, settings)
         if target_rows:
             can_activate, activation_reason = (
                 self._manager._provenance_edit_controller.can_edit_rows(target_rows)
@@ -786,14 +929,17 @@ class _DetailsPanelController:
                 _MAXIMUM_DERIVATION_TOOLTIP_WIDTH,
             )
         ]
-        if not can_activate and activation_reason:
+        if can_activate:
+            code = self._manager._provenance_edit_controller.uses_code_editor(row)
+            item.setData(
+                1,
+                QtCore.Qt.ItemDataRole.AccessibleTextRole,
+                "Edit code…" if code else "Edit…",
+            )
+        elif row.has_children and row.recorded_input is not None:
+            tooltip_lines.append("Expand to see the steps that produced this input.")
+        elif activation_reason and row.edit_ref is not None:
             tooltip_lines.extend(("", activation_reason))
-        if (
-            not entry.copyable
-            and entry.code is None
-            and not entry.label.startswith("Start from ")
-        ):
-            tooltip_lines.extend(("", "Replay code is unavailable for this step."))
         item.setToolTip(0, "\n".join(tooltip_lines))
         item.setData(0, _METADATA_DERIVATION_CODE_ROLE, entry.code)
         item.setData(0, _METADATA_DERIVATION_COPYABLE_ROLE, entry.copyable)
@@ -802,14 +948,6 @@ class _DetailsPanelController:
         item.setData(0, _METADATA_DERIVATION_TARGET_ROWS_ROLE, target_rows)
         if row is _MULTI_PROVENANCE_DIFFERENCE_ROW:
             item.setDisabled(True)
-        if not can_activate:
-            item.setForeground(
-                0,
-                self._manager.metadata_derivation_list.palette().color(
-                    QtGui.QPalette.ColorGroup.Disabled,
-                    QtGui.QPalette.ColorRole.Text,
-                ),
-            )
         if row.has_children or any(
             target_row.has_children for _uid, target_row in target_rows
         ):
@@ -909,7 +1047,10 @@ class _DetailsPanelController:
                     expanded_rows=expanded_rows,
                 )
             return
-        for child_row in row.materialized_children():
+        nested = row.materialized_children()
+        for child_row in nested:
+            if not self._show_step(child_row, len(nested)):
+                continue
             current_row = self._current_derivation_display_row(
                 child_row,
                 self._metadata_derivation_spec,
@@ -1168,7 +1309,11 @@ class _DetailsPanelController:
         has_details = bool(self._manager._metadata_detail_labels)
         derivation_count = self._manager.metadata_derivation_list.topLevelItemCount()
         has_note_target = self._manager._notes_node_uid is not None
-        has_metadata = has_details or derivation_count > 0 or has_note_target
+        has_history = (
+            derivation_count > 0
+            or not self._manager.metadata_provenance_page.summary.isHidden()
+        )
+        has_metadata = has_details or has_history or has_note_target
 
         self._manager.metadata_group.setVisible(has_metadata)
         self._manager.metadata_details_widget.setVisible(has_details)
@@ -1184,9 +1329,7 @@ class _DetailsPanelController:
         self._manager.inspector_tabs.setTabEnabled(
             details_index, has_details or not has_metadata
         )
-        self._manager.inspector_tabs.setTabEnabled(
-            provenance_index, derivation_count > 0
-        )
+        self._manager.inspector_tabs.setTabEnabled(provenance_index, has_history)
         self._manager.inspector_tabs.setTabEnabled(notes_index, has_note_target)
         if current_widget is self._manager.metadata_details_page and not has_details:
             if derivation_count > 0:
@@ -1196,8 +1339,7 @@ class _DetailsPanelController:
             elif has_note_target:
                 self._manager.inspector_tabs.setCurrentWidget(self._manager.notes_page)
         elif (
-            current_widget is self._manager.metadata_provenance_page
-            and derivation_count == 0
+            current_widget is self._manager.metadata_provenance_page and not has_history
         ):
             if has_details:
                 self._manager.inspector_tabs.setCurrentWidget(
@@ -1215,23 +1357,42 @@ class _DetailsPanelController:
                     self._manager.metadata_provenance_page
                 )
 
-        if derivation_count == 0:
-            self._manager.metadata_derivation_list.setMinimumHeight(0)
-            self._manager.metadata_derivation_list.setMaximumHeight(0)
-        else:
-            row_height = self._manager.metadata_derivation_list.sizeHintForRow(0)
-            if row_height <= 0:
-                row_height = self._manager.fontMetrics().height() + 8
-            visible_rows = min(derivation_count, 4)
-            frame = self._manager.metadata_derivation_list.frameWidth() * 2
-            height = visible_rows * row_height + frame + 4
-            self._manager.metadata_derivation_list.setMinimumHeight(height)
-            self._manager.metadata_derivation_list.setMaximumHeight(_QWIDGETSIZE_MAX)
-
+        self._fit_provenance_page()
         self._manager.metadata_details_widget.updateGeometry()
         self._manager.metadata_derivation_list.updateGeometry()
         self._manager.metadata_details_widget.sync_height_for_width()
         self._manager.metadata_group.updateGeometry()
+
+    def _fit_provenance_page(self) -> None:
+        """Keep local steps visible when a workspace restores a small inspector."""
+        page = self._manager.metadata_provenance_page
+        tabs = self._manager.inspector_tabs
+        if tabs.currentWidget() is not page:
+            return
+        splitter = self._manager.right_splitter
+        sizes = splitter.sizes()
+        if len(sizes) != 3 or not sizes[2]:
+            return
+        tree = page.steps
+        metrics = tree.fontMetrics()
+        height = sum(
+            metrics.height()
+            * (2 if item.data(0, _METADATA_DERIVATION_SETTINGS_ROLE) else 1)
+            + (10 if item.data(0, _METADATA_DERIVATION_INPUT_ROLE) else 23)
+            for i in range(min(5, tree.topLevelItemCount()))
+            if (item := tree.topLevelItem(i)) is not None
+        )
+        bar = tabs.tabBar()
+        height += (
+            bar.sizeHint().height() if bar is not None else 0
+        ) + page.summary.sizeHint().height()
+        height += page.auto_check.sizeHint().height() + 60
+        total = sum(sizes)
+        needed = min(height, total * 3 // 5)
+        if needed > sizes[2]:
+            remaining = total - needed
+            first = remaining * sizes[0] // max(1, sizes[0] + sizes[1])
+            splitter.setSizes([first, remaining - first, needed])
 
     def _selected_derivation_items(self) -> list[QtWidgets.QTreeWidgetItem]:
         tree = self._manager.metadata_derivation_list
@@ -1372,10 +1533,38 @@ class _DetailsPanelController:
         except ReplayGraphError:
             return None
 
+    def _connecting_layouts(
+        self,
+        node: _ManagedWindowNode,
+        first: str | None,
+        last: str,
+    ) -> list[_ProvenanceDisplayRow]:
+        graph = self._manager._operations.graph
+        if first is None or first == last:
+            return []
+        inputs = graph.history_inputs(last)
+        if not inputs or inputs[0][1] == first:
+            return []
+        layouts = {
+            row.block_revision: row
+            for row in node.derivation_display_rows
+            if row.is_layout
+        }
+        chain = []
+        while inputs and inputs[0][1] != first:
+            current = inputs[0][1]
+            if current not in layouts:
+                return []
+            chain.append(layouts[current])
+            inputs = graph.history_inputs(current)
+        return chain[::-1] if inputs else []
+
     def _selected_derivation_steps(
         self,
     ) -> list[tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]]:
-        selected = []
+        selected: list[
+            tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]
+        ] = []
         selected_refs: dict[
             tuple[str, str, tuple[int, ...], _ProvenanceStepRef, str | None],
             ToolProvenanceSpec,
@@ -1432,9 +1621,21 @@ class _DetailsPanelController:
                     )
                 continue
             selected_refs[identity] = spec
+            if selected and selected[-1][0] == uid and row.block_revision is not None:
+                # Keep a hidden layout only when it connects two selected steps.
+                previous = selected[-1][2]
+                first = previous.block_revision or previous.revision_id
+                for layout in self._connecting_layouts(node, first, row.block_revision):
+                    editor = self._manager._provenance_edit_controller
+                    layout_spec = editor._display_spec_for_row(node, layout)
+                    if layout_spec is None or layout.replay_ref is None:
+                        raise ReplayGraphError("The recorded layout is unavailable.")
+                    index = typing.cast("int", layout.replay_ref.operation_index)
+                    selected.append(
+                        (uid, layout_spec, layout, layout_spec.steps[index])
+                    )
             if row.is_display_filter:
-                # Replay both axis changes with the filter. The user's own
-                # transpose is a separate selection in the source history.
+                # Replay both axis changes with the filter.
                 for index, step in enumerate(spec.steps):
                     replay = replace(
                         row, replay_ref=replace(ref, operation_index=index)
@@ -1676,9 +1877,11 @@ class _DetailsPanelController:
         rows = self._flatten_derivation_rows(
             self._current_derivation_display_rows(node)
         )
-        for row in rows[1:]:
+        for row in rows:
             entry = row.entry
-            if entry.code is not None:
+            if entry.code is not None or (
+                row.replay_ref and row.replay_ref.kind == "start"
+            ):
                 continue
             label = " ".join(entry.label.split())
             if label in replayable_input_labels:
@@ -1817,19 +2020,24 @@ class _DetailsPanelController:
         if isinstance(source, _ImageToolWrapper) and source.watched:
             suggested = None
         if suggested is None:
-            suggested = f"source_{key[:8]}"
+            suggested = "source"
+            suffix = 1
+            while suggested in reserved:
+                suffix += 1
+                suggested = f"source_{suffix}"
         if self._manager._provenance_revisions.can_resolve(key):
-            hint = f"Retrieve it in the Manager console with tools.checkpoint({key!r})."
+            hint = "Use the variable that holds the recorded input in your notebook."
         else:
             hint = (
                 "The standalone result did not include this input. "
                 "Supply the original array in your notebook."
             )
+        label = source.display_text if source is not None else "the recorded input"
         while True:
             name, accepted = QtWidgets.QInputDialog.getText(
                 self._manager,
                 "Copy Full Code",
-                f"Notebook variable for revision {key[:8]}. {hint}",
+                f"Notebook variable for {label}. {hint}",
                 text=suggested,
             )
             if not accepted:

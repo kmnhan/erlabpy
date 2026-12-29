@@ -15,6 +15,12 @@ from erlab._provenance._model import (
     _ProvenanceStepRef,
     recipe,
 )
+from erlab._provenance._operations import (
+    ChunkOperation,
+    ComputeOperation,
+    RenameOperation,
+    TransposeOperation,
+)
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
@@ -86,7 +92,7 @@ def history_rows(
     key: str,
     source_label: Callable[[ScriptInput], str],
 ) -> list[_ProvenanceDisplayRow]:
-    """Walk recorded primary inputs once. Expand other inputs only on request."""
+    """Walk local calculations. Read the input history only on expansion."""
     graph = operations.graph
     store = operations.revisions
     owned = graph.editable_history(uid)
@@ -112,11 +118,7 @@ def history_rows(
         label = source_label(item)
         children = None
         parent = item.revision_id
-        if (
-            index
-            and parent is not None
-            and (parent in owned or store.has_input_producer(item))
-        ):
+        if parent is not None and (parent in owned or store.has_input_producer(item)):
             children = functools.partial(
                 branch, parent, (*path, index), False, owner_for(item, owner)
             )
@@ -130,7 +132,9 @@ def history_rows(
             script_input_path=path,
             on_primary_chain=primary,
             revision_id=parent,
+            recorded_input=item,
             block_revision=block,
+            edit_owner_uid=owner,
             _children_factory=children,
         )
 
@@ -158,18 +162,24 @@ def history_rows(
                 )
             group = []
             for index, operation in visible:
+                layout = isinstance(operation, ComputeOperation | ChunkOperation) or (
+                    isinstance(operation, TransposeOperation | RenameOperation)
+                    and operands[0].data_role == "source"
+                )
                 ref = _ProvenanceStepRef("operation", operation_index=index)
                 revision = ids[index]
                 editable = owner is None and owned.get(revision) == "operation"
                 group.append(
                     _ProvenanceDisplayRow(
                         operation.derivation_entry(),
+                        operation=operation,
                         edit_ref=ref,
                         replay_ref=ref,
                         application_id=revision if editable else None,
                         block_revision=current,
                         edit_owner_uid=owner,
                         is_display_filter=filtered,
+                        is_layout=layout,
                         script_input_path=path,
                         on_primary_chain=primary,
                         children=tuple(
@@ -182,12 +192,14 @@ def history_rows(
                 )
             groups.append((current, group))
             source = operands[0]
-            owner = owner_for(source, owner)
+            if source.follow_source and source.revision_id not in owned:
+                rows.append(input_row(source, 0, path, current, primary, owner))
+                break
             path = (*path, 0)
             current = steps[0].inputs[0][1]
 
         file = owned.get(current) == "file" and owner is None
-        spec = store.copy_provenance(current)
+        spec = None if rows else store.copy_provenance(current)
         if spec is not None:
             rows = spec.display_rows(
                 source_label_resolver=source_label,
@@ -203,11 +215,11 @@ def history_rows(
                 )
             if rows and path:
                 rows[-1] = replace(rows[-1], revision_id=current)
-        elif source is not None:
+        elif source is not None and not rows:
             rows.append(input_row(source, 0, path[:-1], groups[-1][0], primary, owner))
         for result, group in reversed(groups):
             rows.extend(group)
-            if rows and (result != key or not primary):
+            if group and (result != key or not primary):
                 rows[-1] = replace(rows[-1], revision_id=result)
         return tuple(rows)
 

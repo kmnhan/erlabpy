@@ -50,6 +50,9 @@ _METADATA_DERIVATION_COPYABLE_ROLE = _METADATA_DERIVATION_CODE_ROLE + 1
 _METADATA_DERIVATION_ROW_ROLE = _METADATA_DERIVATION_CODE_ROLE + 2
 _METADATA_DERIVATION_ACTIVATABLE_ROLE = _METADATA_DERIVATION_CODE_ROLE + 3
 _METADATA_DERIVATION_TARGET_ROWS_ROLE = _METADATA_DERIVATION_CODE_ROLE + 4
+_METADATA_DERIVATION_SETTINGS_ROLE = _METADATA_DERIVATION_CODE_ROLE + 5
+_METADATA_DERIVATION_NUMBER_ROLE = _METADATA_DERIVATION_CODE_ROLE + 6
+_METADATA_DERIVATION_INPUT_ROLE = _METADATA_DERIVATION_CODE_ROLE + 7
 _QWIDGETSIZE_MAX = 16777215
 _MANAGER_SETTINGS_PATH_ENV_VAR = "ERLAB_IMAGETOOL_MANAGER_SETTINGS_PATH"
 _RECENT_WORKSPACES_SETTINGS_KEY = "recent_workspaces"
@@ -139,6 +142,120 @@ class _WarningEmitter(QtCore.QObject):
     warning_received = QtCore.Signal(str, int, str, str)
 
 
+class _HistoryDelegate(QtWidgets.QStyledItemDelegate):
+    """Leave selection, focus and tree decoration to the platform style."""
+
+    def __init__(self, tree: QtWidgets.QTreeWidget) -> None:
+        super().__init__(tree)
+        # Ask the native button for its size and style without creating one
+        # widget and layout for each step in a long history.
+        self._button = QtWidgets.QPushButton(tree)
+        self._button.setAutoDefault(False)
+        self._button.hide()
+
+    def sizeHint(self, option, index):
+        if index.column() and (
+            label := index.data(QtCore.Qt.ItemDataRole.AccessibleTextRole)
+        ):
+            self._button.setText(label)
+            return self._button.sizeHint() + QtCore.QSize(9, 4)
+        size = super().sizeHint(option, index)
+        if index.column() == 0:
+            height = option.fontMetrics.height()
+            if index.data(_METADATA_DERIVATION_SETTINGS_ROLE):
+                height = 2 * height + 3
+            size.setHeight(
+                height
+                + (
+                    10
+                    if index.parent().isValid()
+                    or index.data(_METADATA_DERIVATION_INPUT_ROLE)
+                    else 18
+                )
+            )
+        return size
+
+    def paint(self, painter, option, index):
+        if painter is None:
+            return
+        if index.column():
+            super().paint(painter, option, index)
+            if label := index.data(QtCore.Qt.ItemDataRole.AccessibleTextRole):
+                self._button.setText(label)
+                button = QtWidgets.QStyleOptionButton()
+                self._button.initStyleOption(button)
+                button.rect = QtWidgets.QStyle.alignedRect(
+                    option.direction,
+                    QtCore.Qt.AlignmentFlag.AlignRight
+                    | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                    self._button.sizeHint(),
+                    option.rect.adjusted(2, 0, -7, 0),
+                )
+                self._button.style().drawControl(
+                    QtWidgets.QStyle.ControlElement.CE_PushButton,
+                    button,
+                    painter,
+                    self._button,
+                )
+            return
+        if not index.data(_METADATA_DERIVATION_NUMBER_ROLE) and not index.data(
+            _METADATA_DERIVATION_SETTINGS_ROLE
+        ):
+            super().paint(painter, option, index)
+            return
+        opt = QtWidgets.QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        style = (
+            opt.widget.style()
+            if opt.widget is not None
+            else QtWidgets.QApplication.style()
+        )
+        if style is None:
+            return
+        title, opt.text = opt.text, ""
+        style.drawControl(
+            QtWidgets.QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget
+        )
+        selected = opt.state & QtWidgets.QStyle.StateFlag.State_Selected
+        color = opt.palette.highlightedText() if selected else opt.palette.text()
+        rect = opt.rect.adjusted(2, 0, -5, 0)
+        detail = index.data(_METADATA_DERIVATION_SETTINGS_ROLE)
+        offset = opt.fontMetrics.height() + 3 if detail else 0
+        align = QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft
+        painter.save()
+        try:
+            painter.setPen(color.color())
+            if number := index.data(_METADATA_DERIVATION_NUMBER_ROLE):
+                painter.setOpacity(0.82)
+                painter.drawText(rect, align, str(number))
+                rect.adjust(
+                    opt.fontMetrics.horizontalAdvance(str(number)) + 12, 0, 0, 0
+                )
+            font = QtGui.QFont(opt.font)
+            font.setWeight(QtGui.QFont.Weight.DemiBold)
+            painter.setOpacity(1)
+            painter.setFont(font)
+            painter.drawText(
+                rect.adjusted(0, 0, 0, -offset),
+                align,
+                painter.fontMetrics().elidedText(
+                    title, QtCore.Qt.TextElideMode.ElideRight, max(0, rect.width())
+                ),
+            )
+            if detail:
+                painter.setOpacity(0.82)
+                painter.setFont(opt.font)
+                painter.drawText(
+                    rect.adjusted(0, offset, 0, 0),
+                    align,
+                    opt.fontMetrics.elidedText(
+                        detail, QtCore.Qt.TextElideMode.ElideRight, max(0, rect.width())
+                    ),
+                )
+        finally:
+            painter.restore()
+
+
 class _MetadataDerivationListWidget(QtWidgets.QTreeWidget):
     copy_requested = QtCore.Signal()
     paste_requested = QtCore.Signal()
@@ -149,14 +266,33 @@ class _MetadataDerivationListWidget(QtWidgets.QTreeWidget):
         self._item_children_populator: (
             Callable[[QtWidgets.QTreeWidgetItem], None] | None
         ) = None
-        self.setColumnCount(1)
+        self.setColumnCount(2)
         self.setHeaderHidden(True)
         self.setRootIsDecorated(True)
+        self.setIndentation(14)
+        self.setAlternatingRowColors(True)
+        self.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.setItemDelegate(_HistoryDelegate(self))
+        header = self.header()
+        if header is not None:
+            header.setStretchLastSection(False)
+            header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(
+                1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents
+            )
         self.setItemsExpandable(True)
         self.setExpandsOnDoubleClick(False)
         self.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.context_menu_requested)
         self.itemExpanded.connect(self._populate_item_children)
+
+        self.itemClicked.connect(self._activate_action)
+
+    def _activate_action(self, item: QtWidgets.QTreeWidgetItem, column: int) -> None:
+        if column == 1 and item.data(1, QtCore.Qt.ItemDataRole.AccessibleTextRole):
+            self.itemActivated.emit(item, column)
 
     def set_item_children_populator(
         self,
@@ -311,6 +447,89 @@ class _ElidedValueLabel(QtWidgets.QLabel):
         if self.indent() > 0:
             padding += self.indent()
         return self.fontMetrics().horizontalAdvance("m" * self._SIZE_HINT_EMS) + padding
+
+
+class _ProvenancePage(QtWidgets.QWidget):
+    """Show the selected result, its inputs and its editable steps."""
+
+    def __init__(self, parent: QtWidgets.QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("managerProvenancePage")
+        self.fit_timer = QtCore.QTimer(self)
+        self.fit_timer.setSingleShot(True)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(7, 10, 7, 6)
+        layout.setSpacing(8)
+        self.summary = QtWidgets.QWidget(self)
+        summary = QtWidgets.QVBoxLayout(self.summary)
+        summary.setContentsMargins(0, 0, 0, 0)
+        summary.setSpacing(8)
+        title_bar = QtWidgets.QHBoxLayout()
+        self.title = _ElidedValueLabel(parent=self.summary)
+        font = self.title.font()
+        font.setWeight(QtGui.QFont.Weight.DemiBold)
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() * 1.1)
+        self.title.setFont(font)
+        title_bar.addWidget(self.title, 1)
+        self.status = _ElidedValueLabel(parent=self.summary)
+        title_bar.addWidget(self.status, 1)
+        self.status.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        self.update_button = QtWidgets.QPushButton("Update", self.summary)
+        self.update_button.setToolTip(
+            "Recalculate with the current inputs in the Manager."
+        )
+        summary.addLayout(title_bar)
+        source_bar = QtWidgets.QHBoxLayout()
+        self.sources = QtWidgets.QLabel(self.summary)
+        self.sources.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.sources.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextBrowserInteraction
+        )
+        self.sources.setWordWrap(True)
+        self.sources.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred
+        )
+        source_bar.addWidget(self.sources, 1)
+        source_bar.addWidget(self.update_button)
+        summary.addLayout(source_bar)
+        layout.addWidget(self.summary)
+        self.steps = _MetadataDerivationListWidget(self)
+        self.steps.setObjectName("metadata_derivation_list")
+        self.steps.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.steps.setFrameShape(QtWidgets.QFrame.Shape.StyledPanel)
+        self.steps.setHorizontalScrollBarPolicy(
+            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.steps.setVerticalScrollMode(
+            QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+        layout.addWidget(self.steps, 1)
+
+        self.auto_check = QtWidgets.QCheckBox(self)
+        self.auto_check.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred
+        )
+        layout.addWidget(self.auto_check)
+        self.clear_summary()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.fit_timer.start(0)
+
+    def set_status(self, message: str, changed: bool) -> None:
+        self.status.set_full_text(
+            ("●  " if changed else "✓  ") + message if message else ""
+        )
+        self.status.setVisible(bool(message))
+
+    def clear_summary(self) -> None:
+        self.summary.hide()
+        self.auto_check.hide()
 
 
 class _LoadSourceDetailsDialog(QtWidgets.QDialog):

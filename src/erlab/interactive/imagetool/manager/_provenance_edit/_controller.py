@@ -77,6 +77,7 @@ from erlab.interactive.imagetool.manager._operation_graph import (
 from erlab.interactive.imagetool.manager._provenance_edit._editors import (
     _NATIVE_TERMINAL_CURRENT_DATA_EDITORS,
     _ConcatOperationEditDialog,
+    _dialog_class_for_operation,
     _dialog_match_for_operation_ref,
     _edited_step_operation,
     _OperationDialogMatch,
@@ -1280,6 +1281,25 @@ class _ProvenanceEditController:
                 return True, ""
             return False, "This live row needs a parent source to replay."
         return True, ""
+
+    @staticmethod
+    def uses_code_editor(row: _ProvenanceDisplayRow) -> bool:
+        operation = row.operation
+        if isinstance(operation, ScriptCodeOperation):
+            return True
+        return (
+            operation is not None
+            and operation.group is None
+            and not isinstance(
+                operation,
+                ShiftFromInputOperation
+                | InterpolationOperation
+                | InterpolationFromInputOperation
+                | ConcatOperation
+                | ExtensionRoutineOperation,
+            )
+            and _dialog_class_for_operation(operation) is None
+        )
 
     def can_edit_row(
         self,

@@ -2293,9 +2293,6 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             watched_connected=False,
             source_input_ndim=root_data.ndim,
             provenance_spec=root_provenance,
-            source_spec=full_data(RenameOperation(name="root-live")),
-            source_auto_update=True,
-            source_state="fresh",
         )
         manager.rename_imagetool(0, "root-renamed")
 
@@ -2554,7 +2551,6 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             "itool_title",
             "itool_name",
             "itool_window_state",
-            "itool_provenance_spec",
             "manager_node_uid",
             "manager_node_kind",
             "manager_node_snapshot_token",
@@ -2567,9 +2563,12 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             "manager_node_watched_source_label",
             "manager_node_watched_source_uid",
             "manager_node_watched_connected",
+        } <= set(root_payload)
+        assert not {
+            "itool_provenance_spec",
             "manager_node_live_source_spec",
             "manager_node_source_auto_update",
-        } <= set(root_payload)
+        }.intersection(root_payload)
         assert "manager_node_provenance_spec" not in root_payload
         assert root_payload["manager_node_watched_connected"] is False
         assert root_payload["manager_node_source_input_ndim"] == root_data.ndim
@@ -6155,7 +6154,7 @@ def test_workspace_replacement_owns_interpolation_history_and_pending_auto(
             child = manager._node_for_target(child_uid)
             assert child.source_auto_update
             manager._set_metadata_node(child)
-            assert not manager.next_inputs_box.isHidden()
+            assert not manager.metadata_provenance_page.sources.isHidden()
             assert child.current_revision_id == child_source
             assert (
                 child.revision_id_for_role("displayed", owner="graph") == child_revision

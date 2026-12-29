@@ -1277,6 +1277,7 @@ class _ProvenanceRevisionStore:
         if (
             record.checkpoint is not None
             and (previous := record.checkpoint.source) is not None
+            and previous.in_memory != source.in_memory
         ):
             source = replace(source, in_memory=previous.in_memory)
         self._set_record(replace(record, checkpoint=_RevisionCheckpoint(source)))

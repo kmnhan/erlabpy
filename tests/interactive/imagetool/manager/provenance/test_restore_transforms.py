@@ -1663,7 +1663,7 @@ def test_manager_workspace_loads_legacy_321_provenance_payload(
         assert metadata_detail_map(manager)["File"] == str(file_path)
         assert metadata_derivation_texts(manager) == [
             "Load data from file 'scan.h5'",
-            'Aggregate(dims=("alpha",), func="mean")',
+            "Aggregate",
         ]
 
 
@@ -1799,8 +1799,11 @@ def test_manager_nonuniform_transform_children_refresh_from_public_data(
         select_child_tool(manager, child_uid)
         manager._update_info(uid=child_uid)
         derivation = metadata_derivation_texts(manager)
-        assert "Use data from ImageTool 0" in derivation
-        assert sum("Coarsen" in row for row in derivation) == 1
+        assert (
+            manager._node_for_target(0).uid
+            in manager.metadata_provenance_page.sources.text()
+        )
+        assert derivation == ["Coarsen"]
 
         copied = []
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
@@ -1821,7 +1824,7 @@ def test_manager_nonuniform_transform_children_refresh_from_public_data(
 
         assert graph.is_stale(child_uid)
         xr.testing.assert_identical(child_tool.slicer_area.displayed_data, expected)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         assert not graph.is_stale(child_uid)
         xr.testing.assert_identical(
             child_tool.slicer_area.displayed_data,
@@ -1979,23 +1982,14 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         select_child_tool(manager, child_uid)
         manager._update_info(uid=child_uid)
         derivation = metadata_derivation_texts(manager)
-        assert derivation[0] == "Inputs used"
-        assert "Use data from ImageTool 0" in derivation
-        rows = [i for i, label in enumerate(derivation) if "Aggregate" in label]
-        assert len(rows) == 2
-        assert all("dims=" in derivation[i] for i in rows)
+        assert (
+            manager._node_for_target(0).uid
+            in manager.metadata_provenance_page.sources.text()
+        )
+        assert derivation == ["Aggregate", "Aggregate"]
+        rows = [0, 1]
         manager.metadata_derivation_list.setFocus()
         clipboard = QtWidgets.QApplication.clipboard()
-        select_metadata_rows(manager, [0])
-        clipboard.clear()
-        qtbot.keyClick(
-            manager.metadata_derivation_list,
-            QtCore.Qt.Key.Key_C,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
-        )
-        assert copied == []
-        assert clipboard.text() == ""
-
         select_metadata_rows(manager, rows)
         qtbot.keyClick(
             manager.metadata_derivation_list,
@@ -2036,7 +2030,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
             replace_data(0, updated)
 
         assert graph.is_stale(child_uid)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         assert not graph.is_stale(child_uid)
         xr.testing.assert_identical(
             child_tool.slicer_area._data.rename(None),
@@ -2077,7 +2071,10 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         select_tools(manager, [1])
         manager._update_info()
         detached_derivation = metadata_derivation_texts(manager)
-        assert "Use data from ImageTool 0" in detached_derivation
+        assert (
+            manager._node_for_target(0).uid
+            in manager.metadata_provenance_page.sources.text()
+        )
         assert [label for label in detached_derivation if "Aggregate" in label] == [
             derivation[i] for i in rows
         ]
@@ -2132,7 +2129,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         manager._metadata_copy_full_action.trigger()
         detached_namespace = _exec_generated_code(copied.pop(), inputs)
         xr.testing.assert_identical(detached_namespace["aggregated"], detached_before)
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         assert not graph.is_stale(detached.uid)
         xr.testing.assert_identical(
             detached_tool.slicer_area.displayed_data,

@@ -4253,7 +4253,7 @@ def test_incomplete_update_preserves_result(
             lambda *args, **kwargs: None,
         )
         manager._set_metadata_node(manager._node_for_target(next(iter(results))))
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
     else:
         assert not manager._node_for_target(editor)._update_from_parent_source()
         assert tool._source_refresh_deferred
@@ -4343,7 +4343,7 @@ def test_refresh_nested_fit_from_graph(calculation, qtbot, tmp_path, monkeypatch
             follower,
         )
         manager._set_metadata_node(manager._node_for_target(follower))
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
     qtbot.wait_until(
         lambda: (
             not graph.is_stale(follower)
@@ -4465,7 +4465,7 @@ def test_manual_failure_after_worker_reports_once(calculation, qtbot, monkeypatc
         lambda *args, **kw: errors.append(args),
     )
     manager._set_metadata_node(manager._node_for_target(last))
-    manager.refresh_revision_button.click()
+    manager.metadata_provenance_page.update_button.click()
     qtbot.wait_until(
         lambda: bool(errors) or graph.auto_error(last) is not None, timeout=20000
     )
@@ -5118,8 +5118,8 @@ def test_refresh_through_hidden_tool(calculation, qtbot, tmp_path, monkeypatch, 
     )
     if not auto:
         manager._set_metadata_node(manager._node_for_target(follower))
-        assert manager.refresh_revision_button.isEnabled()
-        manager.refresh_revision_button.click()
+        assert manager.metadata_provenance_page.update_button.isEnabled()
+        manager.metadata_provenance_page.update_button.click()
     assert not errors
     qtbot.wait_until(lambda: not graph.is_stale(follower), timeout=5000)
     assert graph.current_revision(output) != original

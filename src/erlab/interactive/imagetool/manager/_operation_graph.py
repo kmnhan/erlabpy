@@ -1007,6 +1007,7 @@ class _ManagedOperations(QtCore.QObject):
         rollback: ExitStack | None = None,
         *,
         displayed_data: xr.DataArray | None = None,
+        file_data: xr.DataArray | None = None,
     ) -> None:
         """Bind a legacy displayed value once to its captured revision."""
         uid = node.uid
@@ -1049,7 +1050,9 @@ class _ManagedOperations(QtCore.QObject):
                 if recorded and review is None
                 else nullcontext()
             ):
-                self._adopt_observed(node, displayed_data, observation)
+                self._adopt_observed(
+                    node, displayed_data, observation, file_data=file_data
+                )
             if review is not None and review.required and uid in self.graph:
                 key = self.graph.source_revision(uid)
                 if not self.graph.has_producer(key):
@@ -1061,23 +1064,31 @@ class _ManagedOperations(QtCore.QObject):
         node: _ManagedWindowNode,
         displayed_data: xr.DataArray | None,
         observation: ExitStack | None,
+        *,
+        file_data: xr.DataArray | None = None,
     ) -> None:
         uid = node.uid
         source_key, display = self._checkpoint_source(node, displayed_data, observation)
         area = node.slicer_area if node.imagetool is not None else None
-        if (
-            area is not None
-            and (origin := area._file_input) is not None
-            and origin.call is not None
-        ):
+        origin = area._file_input if area is not None else None
+        file = None
+        if origin is not None and origin.call is not None:
+            file = FileLoad(self.graph.file_source(origin.backing.path), origin.call)
+        elif file_data is not None and node.imagetool is not None:
+            spec = node.imagetool._provenance_spec
+            if spec is not None and spec.kind == "file":
+                file = self.legacy_file_origin(spec)
+        if area is not None and file is not None:
+            accepted = self.revisions._captured_data(source_key)
             self.graph.adopt_file_view(
                 uid,
-                FileLoad(self.graph.file_source(origin.backing.path), origin.call),
-                origin.backing,
-                file_name=origin.name,
-                file_dims=origin.dims,
+                file,
+                None if origin is None else origin.backing,
+                file_name=origin.name if origin else accepted.name,
+                file_dims=origin.dims if origin else accepted.dims,
                 preparation=area._load_preparation_operations,
-                source=(source_key, self.revisions._captured_data(source_key)),
+                file_data=file_data,
+                source=(source_key, accepted),
                 display=display,
                 rollback=observation,
             )
@@ -1665,6 +1676,7 @@ class _ManagedOperations(QtCore.QObject):
 
         def publish() -> None:
             for node, deliver in views:
+                node.release_inactive_graph_bindings()
                 notify_after_commit(deliver)
                 notify_after_commit(
                     node._schedule_snapshot_token_refresh, defer_refresh=True
@@ -2903,40 +2915,30 @@ class _ManagedOperations(QtCore.QObject):
             self.revisions.adopt_result(key, displayed.data, None, node.uid)
         node.bind_displayed_revision(key)
 
-    def input_labels(self, uid: str, *, summary: bool = False) -> Iterator[str]:
-        """Show the direct inputs for Refresh or the sources behind those steps."""
-        graph = self.graph
-        for slot, binding, revision in graph.input_bindings(uid, expand=summary):
-            if isinstance(binding, FileSource):
-                label = pathlib.Path(binding.path).name
-            elif isinstance(binding, EarlierStep):
-                if summary:
-                    continue
-                label = f"Rebuild step {binding.revision_id[:8]}"
-            elif isinstance(binding, Pin):
-                label = f"Fixed revision {binding.revision_id[:8]}"
-            elif binding.entry_id not in graph:
-                label = "Closed window"
-                if revision is not None:
-                    label += f" · saved {revision[:8]}"
-                if graph.can_reload_closed(binding):
-                    label += " · Reload reads from disk"
-            else:
-                source = self.manager._node_for_target(binding.entry_id)
-                label = source.display_text
-                if (
-                    summary
-                    and source.is_imagetool
-                    and (path := self.manager._tool_graph.node_path(source))
-                ):
-                    label = "ImageTool " + ".".join(map(str, path))
-                if binding.selector != "displayed":
-                    label += f" ({binding.selector})"
-                if revision is None:
-                    label = f"After updating {label}"
-                elif not summary:
-                    label += f" · {revision[:8]}"
-            yield f"{slot}: {label}"
+    def input_label(self, binding: Follow | Pin | FileSource) -> str:
+        """Name the visible source, including a retained input of a closed window."""
+        if isinstance(binding, FileSource):
+            return pathlib.Path(binding.path).name
+        if isinstance(binding, Pin):
+            return "Saved input"
+        source = self.manager._tool_graph.nodes.get(binding.entry_id)
+        if source is None:
+            recorded = self.graph.retained_input(binding, reload=False)
+            if recorded is None:
+                return "Missing input"
+            paths = self.revisions.file_paths(recorded.revision_id, primary_only=True)
+            if path := next(paths, None):
+                return f"{pathlib.Path(path).name} · closed"
+            return "Closed window · saved input"
+        if source.is_imagetool and (
+            indices := self.manager._tool_graph.node_path(source)
+        ):
+            label = "ImageTool " + ".".join(map(str, indices))
+        else:
+            label = source.type_badge_text or source.name or "Tool"
+        if binding.selector != "displayed":
+            label += f" ({binding.selector})"
+        return label
 
     def reload_paths(self, uid: str) -> Iterator[str]:
         """Find files that Reload reads, including through older named inputs."""

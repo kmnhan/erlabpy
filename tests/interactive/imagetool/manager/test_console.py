@@ -1392,7 +1392,7 @@ def test_console_copy_uses_saved_scan_after_file_changes(
         copied = []
 
         def name_scan(parent, title, prompt, **kwargs):
-            assert f"tools.checkpoint({key!r})" in prompt
+            assert key[:8] not in prompt
             return "original", next(replies)
 
         monkeypatch.setattr(QtWidgets.QInputDialog, "getText", name_scan)
@@ -3445,7 +3445,7 @@ def test_manager_concat_preserves_three_input_order(
         replayed = _exec_generated_code(copied.pop(), namespace)
         xr.testing.assert_identical(replayed["derived"], expected)
 
-        manager.refresh_revision_button.click()
+        manager.metadata_provenance_page.update_button.click()
         refreshed = xr.concat([inputs[0] + 10, *inputs[1:]], dim="scan")
         xr.testing.assert_identical(node.current_source_data(), refreshed)
 
@@ -5688,6 +5688,57 @@ def test_console_records_scalar_missing_values(console_source, monkeypatch):
     xr.testing.assert_identical(
         _replay_console_result(monkeypatch, manager, 1), scan.fillna(0)
     )
+
+
+def test_console_inspector_local_steps_and_recorded_source(
+    console_source, qtbot, accept_dialog
+):
+    manager, tools, scan = console_source
+    tools.itool(tools[0].fillna(0), manager=True, execute=False)
+    tools.itool((-tools[1]).clip(min=0.0), manager=True, execute=False)
+    parent = manager._node_for_target(1)
+    child = manager._node_for_target(2)
+    graph = manager._operations.graph
+    manager.show()
+    select_tools(manager, [2])
+    manager._set_metadata_node(child)
+    page = manager.metadata_provenance_page
+    manager.inspector_tabs.setCurrentWidget(page)
+    tree = manager.metadata_derivation_list
+    assert page.update_button.isHidden()
+    assert not page.auto_check.isHidden()
+    assert graph.current_revision(parent.uid)[:8] not in page.sources.text()
+    assert tree.topLevelItemCount() == 3
+    earlier, negate, clip = (tree.topLevelItem(i) for i in range(3))
+    assert earlier.childCount() == 0
+    assert [negate.text(0), clip.text(0)] == ["Negate", "Clip"]
+    assert clip.data(1, QtCore.Qt.ItemDataRole.AccessibleTextRole) == "Edit code…"
+    earlier.setExpanded(True)
+    assert earlier.childCount() == 1
+    assert earlier.child(0).text(0) == "Fill missing values"
+    earlier.setExpanded(False)
+
+    def edit(dialog):
+        assert dialog.code_edit.toPlainText() == "data.clip(min=0.0)"
+        dialog.code_edit.setPlainText("data.clip(min=-2)")
+
+    qtbot.wait_until(tree.isVisible)
+    tree.scrollToItem(clip)
+    index = tree.indexFromItem(clip, 1)
+    qtbot.wait_until(
+        lambda: tree.viewport().rect().contains(tree.visualRect(index).center())
+    )
+    action = tree.visualRect(index)
+    accept_dialog(
+        lambda: qtbot.mouseClick(
+            tree.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=action.center()
+        ),
+        pre_call=edit,
+    )
+    xr.testing.assert_identical(tools[2].data, (-scan).clip(min=-2))
+    assert graph.live_sources(child.uid) == (parent.uid,)
+    page.sources.linkActivated.emit(parent.uid)
+    assert manager._selected_imagetool_targets() == [1]
 
 
 @pytest.mark.parametrize("step", [0, 1])

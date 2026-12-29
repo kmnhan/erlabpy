@@ -2,7 +2,6 @@ import functools
 import json
 import pathlib
 import threading
-import types
 import typing
 from collections.abc import Callable
 
@@ -13,9 +12,7 @@ import xarray as xr
 import erlab
 import erlab.interactive.imagetool._highdim as imagetool_highdim
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
-import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
-from erlab._provenance import ProvenanceGraph
 from erlab._provenance._model import FileDataSelection, ScriptInput, full_data
 from erlab._provenance._operations import QSelAggregationOperation, RenameOperation
 from erlab.interactive import _persistence_constants
@@ -371,7 +368,8 @@ def test_watched_and_file_inputs_after_workspace_transfer(
         summary = manager.dependency_input_summary_for_uid(target.uid)
         assert f"ImageTool {source.index}" in summary
         if closed:
-            assert used["data"][:8] in summary
+            assert used["data"][:8] not in summary
+            assert path.name in summary
         current = graph.current_revision(source.uid)
         assert used["other"] != current
         assert dict(graph.next_inputs(target.uid))["other"] == current
@@ -1054,7 +1052,7 @@ def test_manager_watched_root_child_imagetool_copy_code_uses_variable_name(
         manager._data_watched_update("my_data", "kernel-0", updated)
         assert graph.is_stale(child_uid)
         check_copy(my_data=updated, saved=ToolsNamespace(manager).checkpoint(key))
-        assert prompts == [f"source_{key[:8]}"]
+        assert prompts == ["source"]
 
         prompts.clear()
         graph.refresh(child_uid)
@@ -1069,7 +1067,7 @@ def test_manager_watched_root_child_imagetool_copy_code_uses_variable_name(
         check_copy(saved=saved)
         root.set_watched_binding("other", "kernel-0")
         check_copy(saved=saved)
-        assert prompts == [f"source_{key[:8]}"] * 2
+        assert prompts == ["source"] * 2
 
 
 def test_watched_layout_history_uses_original_variable(manager_context, monkeypatch):
@@ -1946,22 +1944,16 @@ def test_manager_workspace_roundtrip_watched_1d_root_preserves_copy_code_cleanup
         _assert_modelfit_code_replays_source(copied[-1], "my_1d", data)
 
 
-def test_manager_dependency_summary_coalesces_matching_input_name_and_label() -> None:
-    """Avoid repeating an input's name when its label is identical."""
-    source = ScriptInput(
-        name="data",
-        label="data",
-        node_uid="closed-parent",
-    )
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-        _tool_graph=types.SimpleNamespace(
-            nodes={"derived": types.SimpleNamespace(dependency_inputs=(source,))}
-        ),
-    )
-    controller = manager_lineage._LineageController(typing.cast("typing.Any", manager))
+def test_manager_dependency_summary_names_missing_input(manager_context):
+    from erlab._provenance._records import DeclaredInput, Follow
 
-    assert controller.dependency_input_summary_for_uid("derived") == ("data: Missing")
+    with manager_context() as manager:
+        manager._operations.graph.declare_inputs(
+            "derived", (DeclaredInput(Follow("closed-parent"), name="data"),)
+        )
+        assert (
+            manager.dependency_input_summary_for_uid("derived") == "data: Missing input"
+        )
 
 
 def test_manager_dntool_uses_completed_results_after_reopen(

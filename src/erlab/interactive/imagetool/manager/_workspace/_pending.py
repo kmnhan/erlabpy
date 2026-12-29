@@ -40,6 +40,7 @@ from erlab.interactive.imagetool.manager._widgets import _curve_preview_data
 from erlab.interactive.imagetool.manager._wrapper import (
     _ImageToolWrapper,
     _ManagedWindowNode,
+    _size_description,
 )
 from erlab.interactive.imagetool.viewer_state import _ColorMapSettings
 from erlab.utils import _netcdf
@@ -455,7 +456,7 @@ class _PendingWorkspacePayloads:
 
     def _pending_workspace_imagetool_info(
         self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> tuple[str | None, int | None]:
+    ) -> tuple[str | None, str | None]:
         pending = node.pending_workspace_memory_payload
         if pending is None:
             return None, None
@@ -475,12 +476,16 @@ class _PendingWorkspacePayloads:
                 attrs = node.pending_workspace_payload_attrs
                 if attrs is None:
                     attrs = ds.attrs
+                chunks = None
+                if (layout := attrs.get("itool_chunks")) is not None:
+                    chunks = _serialization.calculation_chunk_layouts(layout).get(
+                        _persistence_constants.ITOOL_DATA_NAME
+                    )
                 data = _serialization.restore_legacy_nonuniform_data(
                     data, str(attrs.get("erlab_version", "0.0.0"))
                 )
                 data = self._pending_workspace_data_with_saved_dim_order(data, attrs)
                 data = erlab.utils.array.sort_coord_order(data)
-                data_size = data.nbytes
                 try:
                     metadata_data = self._pending_workspace_data_with_loaded_coords(
                         data
@@ -501,7 +506,7 @@ class _PendingWorkspacePayloads:
                     )
                 return (
                     erlab.interactive.utils._apply_qt_accent_color(text),
-                    data_size,
+                    _size_description(data, chunks),
                 )
             finally:
                 ds.close()
@@ -536,7 +541,7 @@ class _PendingWorkspacePayloads:
 
     def _pending_workspace_info(
         self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> tuple[str | None, int | None]:
+    ) -> tuple[str | None, str | None]:
         match node.pending_workspace_payload_kind:
             case "imagetool":
                 return self._pending_workspace_imagetool_info(node)

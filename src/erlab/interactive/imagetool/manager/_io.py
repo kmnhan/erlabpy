@@ -304,17 +304,16 @@ class _DataIngressController:
                 context_data, context_operations, context_resolution = (
                     self._manager._acquisition_context.apply_to_file_data(source_data)
                 )
-            preparation_operations = (
-                *preparation_operations,
-                *context_operations,
-            )
             image_tool: ImageTool | None = None
             try:
                 image_tool = ImageTool(
                     context_data,
                     **kwargs,
                     load_func=this_load_func,
-                    preparation_operations=preparation_operations,
+                    preparation_operations=(
+                        *preparation_operations,
+                        *context_operations,
+                    ),
                 )
                 if _extension_publication is not None:
                     _extension_publication.require_current_for_publication()
@@ -338,6 +337,14 @@ class _DataIngressController:
                     ),
                     source_input_ndim=source_input_ndim,
                     source_input_dtype=source_input_dtype,
+                    _file_data=(
+                        source_data
+                        if context_operations
+                        and not preparation_operations
+                        and not kwargs.get("rad2deg")
+                        and kwargs.get("file_path") is not None
+                        else None
+                    ),
                 )
                 if _extension_publication is not None:
                     _extension_publication.record_publication()

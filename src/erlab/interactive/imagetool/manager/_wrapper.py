@@ -295,6 +295,20 @@ class _NodeProvenanceOwnerSnapshot:
     node_revision_ids_by_role: dict[ScriptInputDataRole, tuple[str, str]]
 
 
+def _axis_label(axis: object) -> str:
+    return {"alpha": "α", "beta": "β", "eV": "E", "hv": "hν"}.get(str(axis), str(axis))
+
+
+def _size_description(
+    data: xr.DataArray, chunks: Sequence[Sequence[int]] | None
+) -> str:
+    size = erlab.utils.formatting.format_nbytes(data.nbytes)
+    if chunks is None:
+        return f"{size} · In memory"
+    count = math.prod(map(len, chunks))
+    return f"{size} · {count} {'chunk' if count == 1 else 'chunks'}"
+
+
 def _format_chunk_summary(data: xr.DataArray) -> str:
     chunks = data.chunks
     if chunks is None:
@@ -434,7 +448,7 @@ class _ManagedWindowNode(QtCore.QObject):
             tuple[
                 tuple[typing.Literal["imagetool", "tool"], tuple[pathlib.Path, str]],
                 str,
-                int | None,
+                str | None,
             ]
             | None
         ) = None
@@ -1457,23 +1471,22 @@ class _ManagedWindowNode(QtCore.QObject):
     def _invalidate_info_text_cache(self) -> None:
         self._info_text_cache = None
 
-    def _pending_workspace_info(self) -> tuple[str | None, int | None]:
+    def _pending_workspace_info(self) -> tuple[str | None, str | None]:
         pending = self._pending_workspace_payload
         kind = self._pending_workspace_payload_kind
         if pending is None or kind is None:
             return None, None
         cache_key = (kind, pending)
-        if (
-            self._pending_workspace_metadata_cache is not None
-            and self._pending_workspace_metadata_cache[0] == cache_key
-        ):
-            return (
-                self._pending_workspace_metadata_cache[1],
-                self._pending_workspace_metadata_cache[2],
-            )
+        cache = self._pending_workspace_metadata_cache
+        if cache is not None and cache[0] == cache_key:
+            return cache[1:]
         text, data_size = self.manager._pending_workspace_info(self)
         if text is not None:
-            self._pending_workspace_metadata_cache = (cache_key, text, data_size)
+            self._pending_workspace_metadata_cache = (
+                cache_key,
+                text,
+                data_size,
+            )
         return text, data_size
 
     @property
@@ -1633,16 +1646,16 @@ class _ManagedWindowNode(QtCore.QObject):
         ]
 
         data = self._metadata_data()
-        data_size = data.nbytes if data is not None else None
-        if data_size is None and self.pending_workspace_memory_payload is not None:
-            _, data_size = self._pending_workspace_info()
-        if data_size is not None:
-            fields.append(
-                _MetadataField(
-                    "Size",
-                    erlab.utils.formatting.format_nbytes(data_size),
-                )
+        if data is not None:
+            size = (
+                _size_description(data, data.chunks)
+                if self.is_imagetool
+                else erlab.utils.formatting.format_nbytes(data.nbytes)
             )
+        else:
+            _, size = self._pending_workspace_info()
+        if size is not None:
+            fields.append(_MetadataField("Size", size, wrap=True))
         fields.append(
             _MetadataField(
                 "Added",
