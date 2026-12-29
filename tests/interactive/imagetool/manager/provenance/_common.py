@@ -14,7 +14,7 @@ import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.utils
-from erlab._provenance._execution import ReplayResult
+from erlab._provenance._execution import InputPlan, ReplayResult
 from erlab._provenance._files import _register_local_callable_loader
 from erlab._provenance._model import (
     FileLoadSource,
@@ -32,7 +32,6 @@ from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.dialogs import SelectionDialog
-from erlab.interactive.imagetool.manager._lineage import _InputResolutionPlan
 from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
@@ -295,7 +294,7 @@ def _fake_edit_controller(
         *,
         target_node_uid: str | None = None,
         **kwargs: typing.Any,
-    ) -> _InputResolutionPlan:
+    ) -> InputPlan:
         reason = (
             None
             if script_input_unavailable_reason is None
@@ -303,15 +302,12 @@ def _fake_edit_controller(
                 inputs, target_node_uid=target_node_uid, **kwargs
             )
         )
-        return _InputResolutionPlan(
-            target_node_uid, tuple(inputs), (), frozenset(), reason, {}
-        )
+        return InputPlan(target_node_uid, tuple(inputs), (), frozenset(), reason, {})
 
     lineage_controller = types.SimpleNamespace(
         _has_recorded_script_input=lambda item: (
             item.revision_id is not None and revisions.has_data(item.revision_id)
         ),
-        _input_resolution_plan=input_resolution_plan,
         _rebuild_script_provenance=lambda spec, **_kwargs: ReplayResult(
             data=xr.DataArray([1.0], dims=("x",)),
             provenance_spec=spec,
@@ -361,6 +357,8 @@ def _fake_edit_controller(
         _workspace_ui_refresh_context=contextlib.nullcontext,
         _sigDataReplaced=types.SimpleNamespace(emit=lambda: None),
     )
+    if script_input_unavailable_reason is not None:
+        manager._operations.graph.plan_inputs = input_resolution_plan
     return provenance_edit_controller._ProvenanceEditController(
         typing.cast("typing.Any", manager)
     )

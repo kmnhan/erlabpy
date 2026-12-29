@@ -2404,10 +2404,8 @@ def _reject_manager_input_resolution(monkeypatch, manager):
 
     lineage = manager._lineage_controller
     for name in (
-        "_checkpoint_resolver",
         "_refresh_tool_inputs",
         "_rebuild_tool_inputs",
-        "_input_resolution_plan",
     ):
         monkeypatch.setattr(lineage, name, unexpected)
 

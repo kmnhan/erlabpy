@@ -877,7 +877,7 @@ def test_released_slice_reload_after_restoring_file(
                 source = manager._node_for_target(0)
                 (uid,) = source._childtool_indices
                 assert graph.followed_entries(uid) == {source.uid}
-                assert missing.name in manager._operations.reload_problem(uid)
+                assert missing.name in manager._operations.graph.reload_problem(uid)
                 assert source.imagetool is None
                 assert manager._child_node(uid).imagetool is None
             if path == original:
@@ -890,7 +890,7 @@ def test_released_slice_reload_after_restoring_file(
         xr.testing.assert_identical(graph.data(before[1]), scan.isel(z=1))
         changed = scan.copy(data=scan.values * 2).assign_coords(x=np.arange(5.0) * 2)
         changed.to_netcdf(missing, engine="h5netcdf")
-        assert manager._operations.reload_problem(uid) is None
+        assert manager._operations.graph.reload_problem(uid) is None
         choices = iter(("cancel", "replace"))
         monkeypatch.setattr(
             manager._lineage_controller,

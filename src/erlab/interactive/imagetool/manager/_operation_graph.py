@@ -1026,6 +1026,22 @@ class _ManagedOperations(QtCore.QObject):
                 failure_message(exc),
             )
 
+    def initial_program(self, uid: str) -> ToolProvenanceSpec | None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return None if node is None else node.persistence_provenance_spec
+
+    def extension_problem(self, uid: str) -> str | None:
+        return self.manager._extensions.unavailable_reason_for_node(uid)
+
+    def file_problem(self, spec: ToolProvenanceSpec, label: str) -> str | None:
+        return self.manager._lineage_controller._file_load_source_unavailable_reason(
+            spec, label
+        )
+
+    def editor_inputs(self, uid: str) -> tuple[ScriptInput, ...] | None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return None if node is None or node.is_imagetool else node.tool_script_inputs
+
     def observe_input(self, uid: str, undo: ExitStack) -> None:
         self.observe(self.manager._node_for_target(uid), undo)
 
@@ -2653,57 +2669,6 @@ class _ManagedOperations(QtCore.QObject):
             label += f" ({binding.selector})"
         return label
 
-    def reload_scope(self, uid: str) -> Iterator[Follow | str]:
-        """Resolve file names for imported programs in the graph's reload plan."""
-        graph = self.graph
-
-        def skip_recorded(item: ScriptInput) -> bool:
-            # A fixed input keeps its saved value. A live one uses the graph.
-            return not item.follow_source or (
-                item.node_uid is not None
-                and (
-                    graph.has_source(item.node_uid)
-                    or item.node_uid in self.manager._tool_graph.nodes
-                )
-            )
-
-        for source in graph.reload_sources(uid):
-            if isinstance(source, FileSource):
-                yield source.path
-            elif isinstance(source, EarlierStep):
-                yield from self.revisions.file_paths(
-                    source.revision_id, skip_producer=skip_recorded
-                )
-            else:
-                yield source
-                if graph.has_recipe(source.entry_id):
-                    continue
-                node = self.manager._tool_graph.nodes.get(source.entry_id)
-                if (
-                    node is not None
-                    and node.is_imagetool
-                    and not node.has_source_binding
-                ):
-                    yield from self.revisions.file_paths(
-                        node.persistence_provenance_spec, skip_producer=skip_recorded
-                    )
-
-    def reload_paths(self, uid: str) -> Iterator[str]:
-        return (item for item in self.reload_scope(uid) if isinstance(item, str))
-
-    def has_reload_file(self, uid: str) -> bool:
-        return next(self.reload_paths(uid), None) is not None
-
-    def reload_problem(self, uid: str) -> str | None:
-        has_file = False
-        for path in self.reload_paths(uid):
-            has_file = True
-            if not pathlib.Path(path).is_file():
-                return f"Restore the missing file {path!r}, then reload."
-        if not has_file and self.graph.tracked_inputs(uid):
-            return "This tool has no reloadable source. Reopen the source data."
-        return None
-
     @staticmethod
     def _result_window(
         update: EvaluatedEntry, options: Mapping[str, typing.Any]
@@ -2767,7 +2732,7 @@ class _ManagedOperations(QtCore.QObject):
                             self.manager._node_for_target(target), observations
                         )
                 if reload:
-                    problem = self.reload_problem(uid)
+                    problem = self.graph.reload_problem(uid)
                     if problem is not None:
                         erlab.interactive.utils._show_reload_unavailable_dialog(
                             self.manager, problem

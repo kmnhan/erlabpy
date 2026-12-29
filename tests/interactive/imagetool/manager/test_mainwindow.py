@@ -2005,11 +2005,11 @@ def test_replacement_drops_previous_file_origin(manager_context, tmp_path):
         root = manager._node_for_target(0)
         operations = manager._operations
         operations.observe(root)
-        assert tuple(operations.reload_paths(root.uid)) == (str(path),)
+        assert tuple(operations.graph.reload_paths(root.uid)) == (str(path),)
 
         replacement = _batch_data("manual", offset=100.0)
         replace_data(0, replacement)
-        assert not tuple(operations.reload_paths(root.uid))
+        assert not tuple(operations.graph.reload_paths(root.uid))
         assert root.displayed_provenance_spec is None
         graph = operations.graph
         xr.testing.assert_identical(
@@ -9780,16 +9780,11 @@ def test_manager_reload_multi_selected_children_dedupes_file_ancestor(
             source_auto_update=False,
         )
 
-        root_node = manager._tool_graph.root_wrappers[0]
-        root_area = root_node.slicer_area
-        original_reload = root_area._reload_local
-        reload_calls: list[int] = []
+        from unittest.mock import Mock
 
-        def _track_reload() -> bool:
-            reload_calls.append(root_node.index)
-            return original_reload()
-
-        monkeypatch.setattr(root_area, "_reload_local", _track_reload)
+        graph = manager._operations.graph
+        read = Mock(wraps=graph._read_file)
+        monkeypatch.setattr(graph, "_read_file", read)
 
         updated = source + 100.0
         updated.to_netcdf(file_path, engine="h5netcdf")
@@ -9802,7 +9797,8 @@ def test_manager_reload_multi_selected_children_dedupes_file_ancestor(
 
         manager.reload_selected()
 
-        assert reload_calls == [0]
+        read.assert_called_once()
+        assert pathlib.Path(read.call_args.args[0].path) == file_path
         qtbot.wait_until(
             lambda: (
                 manager._child_node(first_uid).source_state == "fresh"
@@ -9861,12 +9857,10 @@ def test_manager_reload_mixed_child_selection_requires_all_children_eligible(
         )
         unbound_uid = manager.add_imagetool_child(unbound_tool, 0, show=False)
 
-        root_node = manager._tool_graph.root_wrappers[0]
-        reload_calls: list[int] = []
         monkeypatch.setattr(
-            root_node.slicer_area,
-            "_reload_local",
-            lambda: reload_calls.append(root_node.index) or True,
+            manager._operations.graph,
+            "_read_file",
+            lambda *_: pytest.fail("Invalid selections must not read the file"),
         )
 
         updated = source + 100.0
@@ -9881,7 +9875,6 @@ def test_manager_reload_mixed_child_selection_requires_all_children_eligible(
         manager.reload_selected()
 
         assert unavailable_reasons
-        assert reload_calls == []
         xr.testing.assert_identical(fetch(0), source)
         xr.testing.assert_identical(fetch(eligible_uid), source.isel(x=slice(0, 2)))
 
@@ -9933,34 +9926,50 @@ def test_manager_selected_reload_candidates_handle_stale_selection(
 
 def test_manager_reload_selected_skips_child_refresh_when_parent_reload_fails(
     monkeypatch,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
+    manager_context,
+    tmp_path,
 ) -> None:
-    with manager_context() as manager, monkeypatch.context() as reload_failure:
-        node = types.SimpleNamespace(
-            uid="root",
-            tool_script_inputs=(),
-            is_imagetool=False,
-            imagetool=None,
-            provenance_spec=None,
-            tool_window=None,
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    source = tmp_path / "scan.h5"
+    data.to_netcdf(source, engine="h5netcdf")
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(
+                data,
+                manager=False,
+                execute=False,
+                file_path=source,
+                load_func=(
+                    xr.load_dataarray,
+                    {"engine": "h5netcdf"},
+                    FileDataSelection(kind="dataarray"),
+                ),
+            ),
+            show=False,
         )
-        refreshed: list[str] = []
-        reload_failure.setattr(
-            manager._lineage_controller,
-            "_selected_reload_candidates",
-            lambda _targets: ([0], {0: ["child"]}, None),
+        child = manager.add_imagetool_child(
+            itool(data[:2], manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=selection(IselOperation(kwargs={"x": slice(0, 2)})),
         )
-        reload_failure.setattr(manager, "_node_for_target", lambda _target: node)
-        reload_failure.setattr(
-            manager._lineage_controller,
-            "_refresh_source_chain_to_uid",
-            refreshed.append,
-        )
-        manager.reload_selected()
+        failures = []
+        operations = manager._operations
+        monkeypatch.setattr(operations, "_update_failed", failures.append)
 
-        assert refreshed == []
+        def fail_read(*args):
+            raise OSError("failed to read the new scan")
+
+        monkeypatch.setattr(operations.graph, "_read_file", fail_read)
+        select_child_tool(manager, child)
+        manager.reload_selected()
+        assert len(failures) == 1
+        xr.testing.assert_identical(
+            manager._node_for_target(0).current_public_data(), data
+        )
+        xr.testing.assert_identical(
+            manager._node_for_target(child).current_public_data(), data[:2]
+        )
 
 
 def test_manager_full_data_childtool_updates_follow_transposed_view(

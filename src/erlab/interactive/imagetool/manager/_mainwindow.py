@@ -98,7 +98,6 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
-    from erlab._provenance._execution import ReplayResult
     from erlab._provenance._files import _LoadSourceDetails
     from erlab._provenance._graph import DependencyStatus
     from erlab._provenance._model import (
@@ -108,7 +107,6 @@ if typing.TYPE_CHECKING:
         _ProvenanceDisplayRow,
     )
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
-    from erlab._provenance._replay import ResolvedReplayInput
     from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.interactive._figurecomposer import (
         FigureAxesSelectionState,
@@ -2634,41 +2632,6 @@ class ImageToolManager(_ImageToolManagerBase):
             node,
             detached_input_uid=detached_input_uid,
             data_role=data_role,
-        )
-
-    def _resolve_live_script_input_for_reload(
-        self,
-        script_input: ScriptInput,
-        *,
-        target_node_uid: str | None = None,
-    ) -> ResolvedReplayInput | None:
-        return self._lineage_controller._resolve_live_script_input_for_reload(
-            script_input,
-            target_node_uid=target_node_uid,
-        )
-
-    def _script_input_unavailable_reason(
-        self,
-        script_input: ScriptInput,
-        *,
-        target_node_uid: str | None = None,
-    ) -> str | None:
-        return self._lineage_controller._script_input_unavailable_reason(
-            script_input,
-            target_node_uid=target_node_uid,
-        )
-
-    def _rebuild_script_provenance(
-        self,
-        spec: ToolProvenanceSpec,
-        *,
-        target_node_uid: str | None = None,
-        authorization: object | None = None,
-    ) -> ReplayResult:
-        return self._lineage_controller._rebuild_script_provenance(
-            spec,
-            target_node_uid=target_node_uid,
-            authorization=authorization,
         )
 
     def _authorize_provenance_execution(

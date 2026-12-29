@@ -2538,7 +2538,7 @@ class _DetailsPanelController:
         paths = (
             [
                 next(
-                    self._manager._operations.reload_paths(
+                    self._manager._operations.graph.reload_paths(
                         self._manager._node_for_target(target).uid
                     ),
                     None,

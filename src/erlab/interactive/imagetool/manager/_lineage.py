@@ -15,13 +15,12 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.slicer
-from erlab._provenance import EarlierStep, Follow, Pin
+from erlab._provenance import Follow
 from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._execution import (
+    InputPlan,
     ReplayResult,
     _memoized_live_input_resolver,
-    _script_replay_validation,
-    can_reload_without_trust,
     file_load_source_status,
     program_input,
     rebuild_script_inputs,
@@ -32,7 +31,6 @@ from erlab._provenance._model import (
     ScriptInput,
     ScriptInputDataRole,
     ToolProvenanceSpec,
-    has_file_load_source,
     rebase_script_input_node_uids,
     rebase_script_inputs_node_uids,
     to_replay_provenance_spec,
@@ -71,17 +69,6 @@ if typing.TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-
-_InputResolutionAction = tuple[typing.Literal["reload", "refresh", "apply"], str]
-
-
-class _InputResolutionPlan(typing.NamedTuple):
-    target_uid: str | None
-    script_inputs: tuple[ScriptInput, ...]
-    actions: tuple[_InputResolutionAction, ...]
-    live_uids: frozenset[str]
-    unavailable_reason: str | None
-    retained: Mapping[Follow | EarlierStep, Pin | EarlierStep]
 
 
 class _LineageController:
@@ -200,12 +187,7 @@ class _LineageController:
     def _dependency_reload_problem(
         self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> str | None:
-        operations = self._manager._operations
-        if operations.graph.has_calculation(node.uid):
-            return operations.reload_problem(node.uid)
-        if not self._node_can_reload_script_inputs(node):
-            return "The recorded provenance is not complete enough to replay."
-        return None
+        return self._manager._operations.graph.reload_problem(node.uid)
 
     def _file_load_source_unavailable_reason(
         self,
@@ -453,7 +435,7 @@ class _LineageController:
         *,
         target_node_uid: str | None = None,
         prefer_recorded_revisions: bool = False,
-        plan: _InputResolutionPlan | None = None,
+        plan: InputPlan | None = None,
         staged: Mapping[Binding, tuple[str, xr.DataArray]] | None = None,
     ) -> LiveInputResolver:
         def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
@@ -476,315 +458,13 @@ class _LineageController:
 
         return typing.cast("LiveInputResolver", _memoized_live_input_resolver(resolve))
 
-    def _input_resolution_plan(
-        self,
-        script_inputs: Sequence[ScriptInput],
-        *,
-        target_node_uid: str | None = None,
-        allow_recorded: bool = True,
-        mode: typing.Literal["replay", "recorded", "refresh", "reload"] = "replay",
-        reload_node: _ImageToolWrapper | _ManagedWindowNode | None = None,
-    ) -> _InputResolutionPlan:
-        root_inputs = tuple(script_inputs)
-        retained: dict[Follow | EarlierStep, Pin | EarlierStep] = {}
-        actions: list[_InputResolutionAction] = []
-        live_uids: set[str] = set()
-
-        def add_action(
-            kind: typing.Literal["reload", "refresh", "apply"], uid: str
-        ) -> None:
-            if (action := (kind, uid)) not in actions:
-                actions.append(action)
-
-        def provenance_runnable(
-            spec: ToolProvenanceSpec,
-            target_uid: str | None,
-        ) -> bool:
-
-            def resolve(item: ScriptInput):
-                if (
-                    (item.follow_source and item.node_uid in live_uids)
-                    or self._can_use_checkpoint(item, mode == "recorded")
-                    or (
-                        item.follow_source
-                        and self._live_script_input_node(
-                            item, target_node_uid=target_uid
-                        )
-                        is not None
-                    )
-                ):
-                    return ResolvedReplayInput(typing.cast("xr.DataArray", None), item)
-                return None
-
-            validation = _script_replay_validation(
-                spec,
-                live_input_resolver=resolve,
-                input_store=self._manager._provenance_revisions,
-            )
-            return validation.permissive_replayable
-
-        def plan_inputs(
-            inputs: Sequence[ScriptInput],
-            target_uid: str | None,
-            force: bool,
-            visiting: frozenset[str],
-        ) -> str | None:
-            for script_input in inputs:
-                reason = plan_input(
-                    script_input,
-                    target_uid,
-                    force,
-                    visiting,
-                )
-                if reason is not None:
-                    return reason
-            return None
-
-        def plan_node(
-            node: _ImageToolWrapper | _ManagedWindowNode,
-            force: bool,
-            visiting: frozenset[str],
-        ) -> str | None:
-            if not node.is_imagetool and node.tool_window is None:
-                return "This tool cannot be reloaded directly."
-            if node.uid in visiting:
-                return "The named inputs contain a dependency cycle."
-            visiting = visiting | {node.uid}
-
-            extension_reason = self._manager._extensions.unavailable_reason_for_node(
-                node.uid
-            )
-            if extension_reason is not None:
-                return extension_reason
-
-            operations = self._manager._operations
-            if operations.graph.has_calculation(node.uid):
-                if force or node is reload_node:
-                    if problem := operations.reload_problem(node.uid):
-                        return problem
-                    add_action("reload", node.uid)
-                else:
-                    add_action("refresh", node.uid)
-                return None
-
-            tool = node.tool_window
-            if tool is not None:
-                inputs = tool.script_inputs
-                if not inputs:
-                    return "This tool does not have recorded source inputs."
-                if reason := plan_inputs(
-                    inputs,
-                    node.uid,
-                    force,
-                    visiting,
-                ):
-                    return reason
-                add_action("apply", node.uid)
-                return None
-
-            if node.imagetool is None:
-                if node.pending_workspace_memory_payload is None:
-                    return "This ImageTool window is not open."
-                spec = node.provenance_spec
-                script_inputs = (
-                    spec.replay_inputs
-                    if spec is not None and spec.kind == "script"
-                    else ()
-                )
-                if script_inputs and (
-                    reason := plan_inputs(
-                        script_inputs,
-                        node.uid,
-                        False,
-                        visiting,
-                    )
-                ):
-                    return reason
-                reason = self._pending_imagetool_reload_unavailable_reason(
-                    node,
-                    resolved_live_uids=(
-                        frozenset(live_uids) if script_inputs else None
-                    ),
-                )
-                if reason is None:
-                    add_action("reload", node.uid)
-                return reason
-            spec = node.provenance_spec
-            if node.slicer_area._direct_reloadable():
-                add_action("reload", node.uid)
-                return None
-            if spec is not None and spec.kind == "script" and spec.replay_inputs:
-                if reason := plan_inputs(
-                    spec.replay_inputs,
-                    node.uid,
-                    False,
-                    visiting,
-                ):
-                    return reason
-                if not provenance_runnable(spec, node.uid):
-                    return "This result contains code that cannot be replayed."
-                add_action("reload", node.uid)
-                return None
-            if node.slicer_area._provenance_reloadable():
-                add_action("reload", node.uid)
-                return None
-            if (
-                spec is not None
-                and (spec.kind == "file" or has_file_load_source(spec))
-                and (
-                    reason := self._file_load_source_unavailable_reason(
-                        spec, "This result"
-                    )
-                )
-            ):
-                return reason
-            if spec is not None and spec.kind == "script" and not spec.replay_inputs:
-                return "This result has no recorded inputs."
-            return node.slicer_area._local_reload_unavailable_reason()
-
-        def check_files(key: str, label: str) -> str | None:
-            for path in self._manager._provenance_revisions.file_paths(key):
-                if not pathlib.Path(path).exists():
-                    return f"The source file for {label} is not available:\n{path}"
-            return None
-
-        def plan_input(
-            script_input: ScriptInput,
-            target_uid: str | None,
-            force: bool,
-            visiting: frozenset[str],
-        ) -> str | None:
-            if (
-                mode in ("refresh", "reload")
-                and target_node_uid is not None
-                and (binding := script_input_binding(script_input)) is not None
-                and (
-                    choice := self._manager._operations.graph.retained_input(
-                        binding, reload=mode == "reload"
-                    )
-                )
-                is not None
-            ):
-                retained[binding] = choice
-                if mode == "refresh" or isinstance(choice, Pin):
-                    return None
-                return check_files(choice.revision_id, script_input.label)
-            if (
-                script_input.revision_id is not None
-                and self._manager._provenance_revisions.can_resolve(
-                    script_input.revision_id
-                )
-                and (
-                    mode == "recorded"
-                    or not script_input.follow_source
-                    or (
-                        not self._manager._provenance_revisions.has_input_producer(
-                            script_input
-                        )
-                        and self._manager._tool_graph.nodes.get(
-                            script_input.node_uid or ""
-                        )
-                        is None
-                    )
-                )
-            ):
-                return None
-            source_uid = script_input.node_uid if script_input.follow_source else None
-            if source_uid is not None and source_uid == target_uid:
-                return "The named inputs contain a dependency cycle."
-            if (
-                source_uid is not None
-                and self._live_script_input_node(
-                    script_input, target_node_uid=target_uid
-                )
-                is not None
-                and not force
-            ):
-                live_uids.add(typing.cast("str", script_input.node_uid))
-                return None
-            if not allow_recorded:
-                return f"{script_input.label} is not available in this Manager."
-
-            source = (
-                None
-                if source_uid is None
-                else self._manager._tool_graph.nodes.get(source_uid)
-            )
-            if source is not None:
-                graph = self._manager._operations.graph
-                boundary = self._manager._tool_graph.nodes.get(
-                    graph.reload_target(source.uid)
-                )
-                if boundary is not None:
-                    action_count = len(actions)
-                    previous_live_uids = set(live_uids)
-                    reason = plan_node(boundary, force, visiting)
-                    if reason is None:
-                        if boundary.uid != source.uid:
-                            add_action("refresh", source.uid)
-                        live_uids.add(source.uid)
-                        return None
-                    if force:
-                        return reason
-                    del actions[action_count:]
-                    live_uids.intersection_update(previous_live_uids)
-                elif force:
-                    return f"{script_input.label} is not connected to a reload source."
-
-            store = self._manager._provenance_revisions
-            key = script_input.producer_revision_id
-            if key is not None and store.has_native_producer(key):
-                return check_files(key, script_input.label)
-            spec = store.input_producer(script_input)
-            if spec is None:
-                return f"{script_input.label} has no recorded reload source."
-            if spec.kind == "file" or has_file_load_source(spec):
-                if reason := self._file_load_source_unavailable_reason(
-                    spec, script_input.label
-                ):
-                    return reason
-                if spec.kind == "file":
-                    return None
-            if spec.kind != "script":
-                return f"{script_input.label} has no replayable recorded provenance."
-            reason = plan_inputs(
-                spec.replay_inputs,
-                target_uid,
-                False,
-                visiting,
-            )
-            if reason is not None:
-                return reason
-            if not provenance_runnable(spec, target_uid):
-                return f"{script_input.label} contains code that cannot be replayed."
-            return None
-
-        unavailable_reason = (
-            plan_inputs(
-                root_inputs,
-                target_node_uid,
-                mode == "reload",
-                frozenset(),
-            )
-            if reload_node is None
-            else plan_node(reload_node, mode == "reload", frozenset())
-        )
-        return _InputResolutionPlan(
-            target_node_uid,
-            root_inputs,
-            tuple(actions),
-            frozenset(live_uids),
-            unavailable_reason,
-            retained,
-        )
-
     def _execute_input_resolution_plan(
         self,
-        plan: _InputResolutionPlan,
+        plan: InputPlan,
         *,
         allow_recorded: bool = True,
         reloaded_uids: set[str],
-    ) -> _InputResolutionPlan | typing.Literal["deferred", "failed"]:
+    ) -> InputPlan | typing.Literal["deferred", "failed"]:
         if plan.unavailable_reason is not None:
             return "failed"
         deferred: set[str] = set()
@@ -855,7 +535,7 @@ class _LineageController:
             return plan
         # Upstream commands can change a window's availability. The original
         # request still determines which closed files to read.
-        checked = self._input_resolution_plan(
+        checked = self._manager._operations.graph.plan_inputs(
             plan.script_inputs,
             target_node_uid=target_uid,
             mode="refresh",
@@ -867,7 +547,7 @@ class _LineageController:
 
     def _rebuild_tool_inputs(
         self,
-        plan: _InputResolutionPlan,
+        plan: InputPlan,
         uid: str,
         *,
         allow_recorded: bool,
@@ -946,7 +626,7 @@ class _LineageController:
             if tool._source_refresh_deferred:
                 return defer_refresh()
 
-            plan = self._input_resolution_plan(
+            plan = self._manager._operations.graph.plan_inputs(
                 inputs,
                 target_node_uid=target_uid,
                 allow_recorded=allow_recorded,
@@ -1008,7 +688,7 @@ class _LineageController:
         target_node_uid: str | None = None,
         prefer_recorded_revisions: bool = False,
     ) -> str | None:
-        return self._input_resolution_plan(
+        return self._manager._operations.graph.plan_inputs(
             (script_input,),
             target_node_uid=target_node_uid,
             mode="recorded" if prefer_recorded_revisions else "replay",
@@ -1081,104 +761,10 @@ class _LineageController:
             files=files,
         )
 
-    @staticmethod
-    def _has_script_inputs(node: _ManagedWindowNode) -> bool:
-        if not node.is_imagetool:
-            return False
-        spec = node.provenance_spec
-        return spec is not None and spec.kind == "script" and bool(spec.replay_inputs)
-
-    def _node_can_reload_script_inputs(
-        self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> bool:
-        return (
-            self._has_script_inputs(node)
-            and self._manager._extensions.unavailable_reason_for_node(node.uid) is None
-            and self._node_reload_unavailable_reason(node) is None
-        )
-
     def _node_reload_unavailable_reason(
         self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> str | None:
-        if not node.is_imagetool:
-            return "This tool cannot be reloaded directly."
-        return self._input_resolution_plan(
-            (),
-            target_node_uid=node.uid,
-            reload_node=node,
-        ).unavailable_reason
-
-    def _pending_imagetool_reload_unavailable_reason(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        *,
-        resolved_live_uids: frozenset[str] | None = None,
-    ) -> str | None:
-        spec = node.provenance_spec
-        extension_reason = self._manager._extensions.unavailable_reason_for_node(
-            node.uid
-        )
-        if extension_reason is not None:
-            return extension_reason
-        if spec is not None:
-            if can_reload_without_trust(
-                spec,
-                extension_status_resolver=self._manager._extensions.capability_status,
-            ):
-                return None
-            if spec.kind == "file" or has_file_load_source(spec):
-                reason = self._file_load_source_unavailable_reason(spec, "This result")
-                if reason is not None:
-                    return reason
-        if spec is not None and spec.kind == "script":
-            if spec.replay_inputs and resolved_live_uids is None:
-                plan = self._input_resolution_plan(
-                    spec.replay_inputs,
-                    target_node_uid=node.uid,
-                )
-                if plan.unavailable_reason is not None:
-                    return plan.unavailable_reason
-                resolved_live_uids = plan.live_uids
-
-            store = self._manager._provenance_revisions
-
-            def resolve_live(item: ScriptInput):
-                if (
-                    item.node_uid in (resolved_live_uids or ())
-                    or (
-                        self._has_recorded_script_input(item)
-                        and (
-                            not item.follow_source or not store.has_input_producer(item)
-                        )
-                    )
-                    or (
-                        resolved_live_uids is None
-                        and self._live_script_input_node(
-                            item,
-                            target_node_uid=node.uid,
-                        )
-                        is not None
-                    )
-                ):
-                    return ResolvedReplayInput(typing.cast("xr.DataArray", None), item)
-                return None
-
-            validation = _script_replay_validation(
-                spec,
-                live_input_resolver=resolve_live,
-                input_store=self._manager._provenance_revisions,
-            )
-            if validation.permissive_replayable:
-                return None
-            return "The recorded script steps cannot be reloaded."
-        details = node._load_source_details()
-        if details is None:
-            return "This data does not have a reloadable source."
-        if not details.path.exists():
-            return f"The source file is not available:\n{details.path}"
-        if details.load_code is None:
-            return "The source file does not have loader information."
-        return None
+        return self._manager._operations.graph.reload_problem(node.uid)
 
     def _provenance_source_uids(self, nodes: Iterable[_ManagedWindowNode]) -> set[str]:
         """Find source windows, including closed windows in a recorded input."""
@@ -1398,7 +984,7 @@ class _LineageController:
         windows: dict[str, None] = {}
         for uid in uids:
             found = False
-            for source in self._manager._operations.reload_scope(uid):
+            for source in self._manager._operations.graph.reload_scope(uid):
                 if isinstance(source, Follow):
                     windows[source.entry_id] = None
                 else:
@@ -1523,7 +1109,7 @@ class _LineageController:
         operations = self._manager._operations
         uid = self._manager._node_for_target(target).uid
         return (
-            operations.reload_problem(uid)
+            operations.graph.reload_problem(uid)
             if operations.graph.has_calculation(uid)
             else None
         )
@@ -1534,7 +1120,7 @@ class _LineageController:
         except KeyError:
             return "The selected item is no longer available. Select an open item."
         if self._manager._operations.graph.has_calculation(node.uid):
-            return self._manager._operations.reload_problem(node.uid)
+            return self._manager._operations.graph.reload_problem(node.uid)
         if isinstance(target, str):
             if (boundary := self._reload_target_for_child(target)) is not None:
                 return self._graph_reload_problem(boundary)
@@ -1550,16 +1136,6 @@ class _LineageController:
             () if self._manager._node_for_target(reload_target).uid == uid else (uid,),
         )
 
-    def _stageable_selection(self, uid: str, roots: Collection[str]) -> bool:
-        """Keep a selected chain of older slices in the source transaction."""
-        graph = self._manager._operations.graph
-        while uid not in roots:
-            operand = graph.declared_selection(uid)
-            if operand is None or operand.source.output_id is not None:
-                return False
-            uid = operand.source.entry_id
-        return True
-
     def _reload_target(
         self,
         target: int | str,
@@ -1574,21 +1150,7 @@ class _LineageController:
         reloaded_uids = set() if reloaded_uids is None else reloaded_uids
         if node.uid in reloaded_uids:
             reloaded = True
-        elif self._manager._operations.graph.has_calculation(
-            node.uid
-        ) or self._has_script_inputs(node):
-            roots = {node.uid, *additional}
-            selections = [
-                uid for uid in target_uids if self._stageable_selection(uid, roots)
-            ]
-            reloaded = self._manager._operations.update(
-                node.uid,
-                reload=True,
-                reloaded_uids=reloaded_uids,
-                additional=(*additional, *selections),
-                also_open=also_open,
-            )
-        elif node.tool_script_inputs:
+        elif self._manager._operations.graph.needs_editor(node.uid):
             reloaded = self._refresh_tool_inputs(
                 node.uid,
                 allow_recorded=True,
@@ -1596,16 +1158,18 @@ class _LineageController:
                 force_live_reload=True,
                 reloaded_uids=reloaded_uids,
             )
-        elif node.is_imagetool:
-            try:
-                image = self._manager.get_imagetool(node.uid)
-            except (KeyError, ValueError):
-                return False
-            reloaded = image.slicer_area._reload_local()
-            if reloaded:
-                reloaded_uids.add(node.uid)
         else:
-            return False
+            operations = self._manager._operations
+            group = operations.graph.reload_selections(
+                (node.uid, *additional), target_uids
+            )
+            reloaded = operations.update(
+                node.uid,
+                reload=True,
+                reloaded_uids=reloaded_uids,
+                additional=(*additional, *group),
+                also_open=also_open,
+            )
         if not reloaded:
             tool = node.tool_window
             if (
@@ -1761,14 +1325,8 @@ class _LineageController:
             for target in reload_targets
         }
         graph = self._manager._operations.graph
-        scripts = {
-            uid
-            for uid in selected
-            if not graph.has_calculation(uid)
-            and self._has_script_inputs(self._manager._node_for_target(uid))
-        }
         try:
-            groups = graph.plan_reloads(selected, scripts=scripts)
+            groups = graph.plan_reloads(selected)
         except CycleError:
             erlab.interactive.utils._show_reload_unavailable_dialog(
                 self._manager,

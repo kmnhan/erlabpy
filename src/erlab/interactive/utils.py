@@ -5429,7 +5429,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @QtCore.Slot()
     def _show_reload_action(self) -> None:
         if (node := self._managed_node) is not None:
-            available = node.manager._operations.has_reload_file(node.uid)
+            available = node.manager._operations.graph.has_reload_file(node.uid)
             self.reload_data_action.setText("&Reload from disk…")
             self.reload_data_action.setEnabled(available)
             self.reload_data_action.setToolTip(

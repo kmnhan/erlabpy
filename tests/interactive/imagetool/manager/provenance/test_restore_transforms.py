@@ -1470,7 +1470,7 @@ def test_manager_recorded_input_edit_uses_captured_data_and_open_input_is_indepe
         parent.slicer_area.replace_source_data(correction + 0.1)
         parent._set_source_state("stale")
         pinned_input = spec.script_inputs[1].model_copy(update={"follow_source": False})
-        plan = manager._lineage_controller._input_resolution_plan(
+        plan = manager._operations.graph.plan_inputs(
             (pinned_input,), target_node_uid=node.uid, mode="reload"
         )
         assert plan.unavailable_reason is None
@@ -2174,7 +2174,7 @@ def test_reload_reads_a_deferred_result_once_before_publication(
     import dask.array as da
     from dask import delayed
 
-    from erlab._provenance._execution import ReplayResult
+    from erlab._provenance import _execution
 
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
 
@@ -2212,9 +2212,9 @@ def test_reload_reads_a_deferred_result_once_before_publication(
         original_snapshot = node.snapshot_token
         staged = store.stage()
         staged.add(data)
-        result = ReplayResult(output, spec, staged)
+        result = _execution.ReplayResult(output, spec, staged)
         monkeypatch.setattr(
-            manager._lineage_controller, "_evaluate_checkpoint", lambda *args: result
+            _execution, "replay_program", lambda *args, **kwargs: result
         )
         initial = store.revision_ids
         failures = []

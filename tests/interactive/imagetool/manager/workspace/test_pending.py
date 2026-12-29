@@ -1955,115 +1955,41 @@ def test_pending_workspace_actions_and_color_branches(
                 manager.get_imagetool("pending")
 
 
-def test_pending_workspace_reload_reason_branches(
-    monkeypatch,
-    tmp_path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+def test_pending_reload_checks_files_without_reading_the_array(
+    tmp_path, manager_context
+):
+    path = tmp_path / "scan.h5"
+    data = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    data.to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
-        controller = manager._lineage_controller
-        monkeypatch.setattr(
-            manager_lineage,
-            "can_reload_without_trust",
-            lambda _spec, *, extension_status_resolver: False,
-        )
-        monkeypatch.setattr(
-            manager_lineage, "has_file_load_source", lambda _spec: False
-        )
-        file_spec = types.SimpleNamespace(kind="file")
-        monkeypatch.setattr(
-            controller,
-            "_file_load_source_unavailable_reason",
-            lambda _spec, _label: "missing file",
-        )
-        assert (
-            controller._pending_imagetool_reload_unavailable_reason(
-                types.SimpleNamespace(
-                    uid="pending",
-                    provenance_spec=file_spec,
-                    _load_source_details=lambda: None,
-                )
-            )
-            == "missing file"
-        )
-
-        script_spec = types.SimpleNamespace(kind="script", replay_inputs=())
-        monkeypatch.setattr(
-            manager_lineage,
-            "_script_replay_validation",
-            lambda _spec, **_kwargs: types.SimpleNamespace(
-                permissive_replayable=False,
+        root = itool(
+            data,
+            manager=False,
+            execute=False,
+            file_path=path,
+            load_func=(
+                xr.load_dataarray,
+                {"engine": "h5netcdf"},
+                FileDataSelection(kind="dataarray"),
             ),
         )
-        replay_reason = controller._pending_imagetool_reload_unavailable_reason(
-            types.SimpleNamespace(
-                uid="pending",
-                provenance_spec=script_spec,
-                _load_source_details=lambda: None,
-            )
+        manager.add_imagetool(root, show=False)
+        root.hide()
+        document = tmp_path / "pending.itws"
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(document)
+        assert workspace.loading._load_workspace_file(
+            document, replace=True, associate=True, mark_dirty=False, select=False
         )
-        assert replay_reason == "The recorded script steps cannot be reloaded."
-
-        monkeypatch.setattr(
-            manager_lineage,
-            "_script_replay_validation",
-            lambda _spec, **_kwargs: types.SimpleNamespace(
-                permissive_replayable=True,
-            ),
-        )
-        assert (
-            controller._pending_imagetool_reload_unavailable_reason(
-                types.SimpleNamespace(
-                    provenance_spec=script_spec,
-                    uid="pending",
-                    _load_source_details=lambda: None,
-                )
-            )
-            is None
-        )
-
-        missing_path = tmp_path / "missing.h5"
-        missing_reason = controller._pending_imagetool_reload_unavailable_reason(
-            types.SimpleNamespace(
-                uid="pending",
-                provenance_spec=None,
-                _load_source_details=lambda: types.SimpleNamespace(
-                    path=missing_path,
-                    load_code=None,
-                ),
-            )
-        )
-        assert missing_reason is not None
-
-        existing_path = tmp_path / "scan.h5"
-        existing_path.write_bytes(b"")
-        assert (
-            controller._pending_imagetool_reload_unavailable_reason(
-                types.SimpleNamespace(
-                    uid="pending",
-                    provenance_spec=None,
-                    _load_source_details=lambda: types.SimpleNamespace(
-                        path=existing_path,
-                        load_code="data = load()",
-                    ),
-                )
-            )
-            is None
-        )
-        missing_loader_reason = controller._pending_imagetool_reload_unavailable_reason(
-            types.SimpleNamespace(
-                uid="pending",
-                provenance_spec=None,
-                _load_source_details=lambda: types.SimpleNamespace(
-                    path=existing_path,
-                    load_code=None,
-                ),
-            )
-        )
-        assert missing_loader_reason is not None
-        assert missing_loader_reason != missing_reason
+        node = manager._tool_graph.root_wrappers[0]
+        assert node.pending_workspace_memory_payload is not None
+        graph = manager._operations.graph
+        assert graph.reload_problem(node.uid) is None
+        path.unlink()
+        problem = graph.reload_problem(node.uid)
+        assert problem is not None
+        assert str(path) in problem
+        assert node.pending_workspace_memory_payload is not None
 
 
 def test_pending_workspace_provenance_edit_materialization_failures(
@@ -3094,7 +3020,6 @@ def test_manager_figure_operation_materializes_hidden_memory_payload(
 
 def test_manager_reload_selected_materializes_hidden_memory_payload(
     qtbot,
-    monkeypatch,
     tmp_path,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -3108,7 +3033,19 @@ def test_manager_reload_selected_materializes_hidden_memory_payload(
             name="saved",
         )
 
-        root = itool(data, manager=False, execute=False)
+        path = tmp_path / "scan.h5"
+        data.to_netcdf(path, engine="h5netcdf")
+        root = itool(
+            data,
+            manager=False,
+            execute=False,
+            file_path=path,
+            load_func=(
+                xr.load_dataarray,
+                {"engine": "h5netcdf"},
+                FileDataSelection(kind="dataarray"),
+            ),
+        )
         assert isinstance(root, erlab.interactive.imagetool.ImageTool)
         manager.add_imagetool(root, show=False)
         root.hide()
@@ -3121,28 +3058,16 @@ def test_manager_reload_selected_materializes_hidden_memory_payload(
 
         wrapper = manager._tool_graph.root_wrappers[0]
         assert wrapper.pending_workspace_memory_payload is not None
-        reloaded_values: list[np.ndarray] = []
-
-        def _reload(area):
-            reloaded_values.append(np.asarray(area._data.values).copy())
-            return True
-
-        monkeypatch.setattr(
-            imagetool_viewer.ImageSlicerArea,
-            "_reload_local",
-            _reload,
-        )
-        monkeypatch.setattr(
-            manager._lineage_controller,
-            "_selected_reload_candidates",
-            lambda _targets: ([0], {}, None),
-        )
-
-        manager.reload_selected()
+        updated = data + 120
+        updated.to_netcdf(path, engine="h5netcdf")
+        assert manager._lineage_controller.reload_selected(disk_targets=(0,))
 
         assert wrapper.pending_workspace_memory_payload is None
-        assert len(reloaded_values) == 1
-        np.testing.assert_array_equal(reloaded_values[0], data.values)
+        xr.testing.assert_identical(wrapper.current_public_data(), updated)
+        graph = manager._operations.graph
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(wrapper.uid)), updated
+        )
 
 
 def test_manager_active_filter_edit_materializes_hidden_memory_payload(

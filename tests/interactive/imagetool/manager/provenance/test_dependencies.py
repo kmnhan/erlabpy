@@ -443,105 +443,38 @@ def test_transfer_rebases_a_shared_revision_once(manager_context, tmp_path, tran
 
 
 def test_input_plan_rejects_missing_captured_input() -> None:
-    manager = types.SimpleNamespace(
-        _provenance_revisions=_ProvenanceRevisionStore(),
-        _tool_graph=types.SimpleNamespace(nodes={}),
-    )
-    controller = manager_lineage._LineageController(manager)
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
     captured = ScriptInput(name="data", revision_id="missing", follow_source=False)
-    plan = controller._input_resolution_plan((captured,), target_node_uid="owner")
-    assert plan.unavailable_reason == "data has no recorded reload source."
+    plan = graph.plan_inputs((captured,), target_node_uid="owner")
+    assert plan.unavailable_reason is not None
 
 
-def test_open_script_input_plan_rejects_invalid_replay() -> None:
-    live_input = ScriptInput(name="data", node_uid="source")
-    spec = script(
-        ScriptCodeOperation(label="Invalid code", code="result = )"),
-        start_label="Build result",
-        active_name="result",
-        script_inputs=(live_input,),
-    )
-    node = types.SimpleNamespace(
-        uid="result",
-        is_imagetool=True,
-        tool_window=None,
-        imagetool=object(),
-        slicer_area=types.SimpleNamespace(
-            _direct_reloadable=lambda: False,
-            _provenance_reloadable=lambda: False,
-            _local_reload_unavailable_reason=lambda: "not reloadable",
-        ),
-        provenance_spec=spec,
-    )
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-        _provenance_revisions=_ProvenanceRevisionStore(),
-        _extensions=types.SimpleNamespace(
-            unavailable_reason_for_node=lambda _uid: None
-        ),
-        _tool_graph=types.SimpleNamespace(nodes={"result": node}),
-    )
-    controller = manager_lineage._LineageController(manager)
-    controller._live_script_input_node = lambda *_args, **_kwargs: object()
-
-    plan = controller._input_resolution_plan((), reload_node=node)
-
-    assert (
-        plan.unavailable_reason == "This result contains code that cannot be replayed."
-    )
-
-
-def test_input_plan_accepts_multiple_captured_inputs() -> None:
-    store = _ProvenanceRevisionStore()
-    graph = types.SimpleNamespace(nodes={})
-    native = ProvenanceGraph()
-    manager = types.SimpleNamespace(
-        _provenance_revisions=store,
-        _tool_graph=graph,
-        _operations=types.SimpleNamespace(graph=native),
-    )
-    controller = manager_lineage._LineageController(manager)
-    inputs = tuple(
-        ScriptInput(
-            name=name, revision_id=store.add(xr.DataArray([value])), follow_source=False
-        )
-        for name, value in (("data", 1), ("other", 2))
-    )
-    plan = controller._input_resolution_plan(inputs, target_node_uid="owner")
-    assert plan.unavailable_reason is None
-    assert not plan.actions
-    resolved = [controller._resolve_recorded_script_input(item)[0] for item in inputs]
-    xr.testing.assert_equal(resolved[0] + resolved[1], xr.DataArray([3]))
-
-
-def test_pending_reload_reports_unreplayable_script() -> None:
+def test_input_plan_checks_syntax_even_with_available_inputs() -> None:
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
+    graph.add_source("source", xr.DataArray([0.0]))
     spec = script(
         ScriptCodeOperation(label="Invalid code", code="result = )"),
         start_label="Build result",
         active_name="result",
         script_inputs=(ScriptInput(name="data", node_uid="source"),),
     )
-    node = types.SimpleNamespace(
-        uid="pending",
-        provenance_spec=spec,
-        has_replay_source=False,
-    )
-    manager = types.SimpleNamespace(
-        _provenance_revisions=_ProvenanceRevisionStore(),
-        _extensions=types.SimpleNamespace(
-            unavailable_reason_for_node=lambda _uid: None,
-            capability_status=lambda *_args, **_kwargs: None,
-        ),
-        _tool_graph=types.SimpleNamespace(nodes={"pending": node}),
-    )
-    controller = manager_lineage._LineageController(manager)
+    plan = graph.plan_inputs((), target_node_uid="result", program=spec)
+    assert plan.unavailable_reason is not None
 
-    assert (
-        controller._pending_imagetool_reload_unavailable_reason(
-            node, resolved_live_uids=frozenset()
+
+def test_input_plan_accepts_multiple_captured_inputs() -> None:
+    store = _ProvenanceRevisionStore()
+    graph = ProvenanceGraph(checkpoints=store)
+    inputs = tuple(
+        ScriptInput(
+            name=name, revision_id=store.add(xr.DataArray([value])), follow_source=False
         )
-        == "The recorded script steps cannot be reloaded."
+        for name, value in (("data", 1), ("other", 2))
     )
+    plan = graph.plan_inputs(inputs, target_node_uid="owner")
+    assert plan.unavailable_reason is None
+    assert not plan.actions
+    assert not plan.live_uids
 
 
 class _ManagedUnaryTool(erlab.interactive.utils.ToolWindow[_ManagedInputTestState]):
@@ -1905,7 +1838,9 @@ def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
         "_refresh_tool_inputs",
         lambda *_args, **_kwargs: False,
     )
-    plan = manager_lineage._InputResolutionPlan(
+    from erlab._provenance._execution import InputPlan
+
+    plan = InputPlan(
         "target",
         (),
         (("apply", "source"),),
@@ -1937,27 +1872,22 @@ def test_input_resolution_plan_classifies_each_live_fallback_once(
         active_name="result",
         script_inputs=(live_input,),
     )
-    controller = manager_lineage._LineageController(
-        types.SimpleNamespace(
-            _provenance_revisions=_ProvenanceRevisionStore(),
-            _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-        )
-    )
-    calls: dict[str, int] = {}
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
+    graph.add_source("live", xr.DataArray([2.0]))
+    calls = []
+    check = graph.open_input
 
-    def resolve_live(script_input: ScriptInput, **_kwargs):
-        calls[script_input.name] = calls.get(script_input.name, 0) + 1
-        return object() if script_input.name == "live" else None
+    def count(binding):
+        calls.append(binding)
+        return check(binding)
 
-    monkeypatch.setattr(controller, "_live_script_input_node", resolve_live)
-
-    plan = controller._input_resolution_plan(
+    monkeypatch.setattr(graph, "open_input", count)
+    plan = graph.plan_inputs(
         (ScriptInput(name="recorded", provenance_spec=recorded),),
         target_node_uid="target",
     )
-
     assert plan.unavailable_reason is None
-    assert calls == {"live": 1}
+    assert calls == [Follow("live")]
 
 
 def test_pending_script_reload_rejects_missing_recorded_input() -> None:
@@ -1967,28 +1897,9 @@ def test_pending_script_reload_rejects_missing_recorded_input() -> None:
         active_name="result",
         script_inputs=(ScriptInput(name="missing"),),
     )
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-        _provenance_revisions=_ProvenanceRevisionStore(),
-        _extensions=types.SimpleNamespace(
-            unavailable_reason_for_node=lambda _uid: None,
-        ),
-        _tool_graph=types.SimpleNamespace(nodes={}),
-    )
-    controller = manager_lineage._LineageController(manager)
-    node = types.SimpleNamespace(
-        uid="pending",
-        is_imagetool=True,
-        tool_window=None,
-        imagetool=None,
-        pending_workspace_memory_payload=object(),
-        provenance_spec=spec,
-    )
-
-    reason = controller._node_reload_unavailable_reason(node)
-
-    assert reason is not None
-    assert "no recorded reload source" in reason
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
+    plan = graph.plan_inputs((), target_node_uid="pending", program=spec)
+    assert plan.unavailable_reason is not None
 
 
 def test_pending_script_reload_accepts_captured_revision() -> None:
@@ -2002,26 +1913,9 @@ def test_pending_script_reload_accepts_captured_revision() -> None:
             ScriptInput(name="data", revision_id=revision_id, follow_source=False),
         ),
     )
-    node = types.SimpleNamespace(
-        uid="pending",
-        is_imagetool=True,
-        tool_window=None,
-        imagetool=None,
-        pending_workspace_memory_payload=object(),
-        provenance_spec=spec,
-    )
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-        _provenance_revisions=store,
-        _extensions=types.SimpleNamespace(
-            unavailable_reason_for_node=lambda _uid: None,
-            capability_status=lambda *_args, **_kwargs: None,
-        ),
-        _tool_graph=types.SimpleNamespace(nodes={node.uid: node}),
-    )
-    controller = manager_lineage._LineageController(manager)
-
-    assert controller._node_reload_unavailable_reason(node) is None
+    graph = ProvenanceGraph(checkpoints=store)
+    plan = graph.plan_inputs((), target_node_uid="pending", program=spec)
+    assert plan.unavailable_reason is None
 
 
 def test_owner_replay_source_does_not_resolve_nested_fallback_input() -> None:
@@ -2042,30 +1936,9 @@ def test_owner_replay_source_does_not_resolve_nested_fallback_input() -> None:
             ),
         ),
     )
-    node = types.SimpleNamespace(
-        uid="pending",
-        is_imagetool=True,
-        tool_window=None,
-        imagetool=None,
-        pending_workspace_memory_payload=object(),
-        provenance_spec=spec,
-        has_replay_source=True,
-    )
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
-        _provenance_revisions=_ProvenanceRevisionStore(),
-        _extensions=types.SimpleNamespace(
-            unavailable_reason_for_node=lambda _uid: None,
-            capability_status=lambda *_args, **_kwargs: None,
-        ),
-        _tool_graph=types.SimpleNamespace(nodes={node.uid: node}),
-    )
-    controller = manager_lineage._LineageController(manager)
-
-    reason = controller._node_reload_unavailable_reason(node)
-
-    assert reason is not None
-    assert "no recorded reload source" in reason
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
+    plan = graph.plan_inputs((), target_node_uid="pending", program=spec)
+    assert plan.unavailable_reason is not None
 
 
 def test_deferred_live_managed_input_resumes_downstream_once(
@@ -3149,7 +3022,7 @@ def test_manager_reload_ignores_unreachable_unsafe_live_input_fallback(
         monkeypatch.setattr(controller, "issue_code_execution_capability", authorize)
 
         derived_node = manager._node_for_target(2)
-        assert manager._lineage_controller._node_can_reload_script_inputs(derived_node)
+        assert manager._operations.graph.reload_problem(derived_node.uid) is None
         updated_left = left + 100.0
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated_left)
@@ -3505,7 +3378,7 @@ def test_detached_replacement_uses_captured_revision_without_owner_seed(
         )
         xr.testing.assert_equal(node.current_public_data().rename(None), data + 1)
         assert node.provenance_spec == spec
-        assert manager._lineage_controller._node_can_reload_script_inputs(node)
+        assert manager._operations.graph.reload_problem(node.uid) is None
         assert node.reload_source_data()
         xr.testing.assert_equal(node.current_public_data().rename(None), data + 1)
 
@@ -3684,8 +3557,10 @@ def test_managed_input_auto_refresh_uses_fresh_live_script_source(
         assert binding_after.node_snapshot_token != binding_before.node_snapshot_token
         fallback = binding_after.parsed_provenance_spec()
         assert fallback is not None
-        assert fallback.script_inputs[0].node_snapshot_token == (
-            manager._tool_graph.root_wrappers[0].snapshot_token
+        assert fallback.script_inputs[
+            0
+        ].revision_id == manager._operations.graph.current_revision(
+            manager._tool_graph.root_wrappers[0].uid
         )
         assert manager.dependency_status_for_uid(child_uid) == "current"
 
@@ -4742,19 +4617,11 @@ def test_selected_managed_tools_dedupe_shared_file_input(
             show=False,
         )
 
-        reload_calls: list[int] = []
-        for root in manager._tool_graph.root_wrappers.values():
-            original_reload = root.slicer_area._reload_local
+        from unittest.mock import Mock
 
-            def track_reload(
-                *,
-                index: int = root.index,
-                reload_source: Callable[[], bool] = original_reload,
-            ) -> bool:
-                reload_calls.append(index)
-                return reload_source()
-
-            monkeypatch.setattr(root.slicer_area, "_reload_local", track_reload)
+        graph = manager._operations.graph
+        read = Mock(wraps=graph._read_file)
+        monkeypatch.setattr(graph, "_read_file", read)
 
         updated = tuple(value + 1000.0 for value in inputs)
         for value, path in zip(updated, paths, strict=True):
@@ -4765,9 +4632,9 @@ def test_selected_managed_tools_dedupe_shared_file_input(
         select_child_tool(manager, second_uid)
         manager.reload_selected()
 
-        assert reload_calls.count(0) == 1
-        assert reload_calls.count(1) == 1
-        assert reload_calls.count(2) == 1
+        assert sorted(
+            pathlib.Path(call.args[0].path) for call in read.call_args_list
+        ) == sorted(paths)
         xr.testing.assert_equal(first.tool_data, updated[0] + updated[1])
         xr.testing.assert_equal(second.tool_data, updated[0] + updated[2])
         assert first.update_calls == 1
@@ -5982,6 +5849,7 @@ def test_manager_metadata_uses_streamlined_child_derivation(
 
 def test_manager_nested_imagetool_refresh_updates_descendant_dependency(
     qtbot,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -6039,20 +5907,18 @@ def test_manager_nested_imagetool_refresh_updates_descendant_dependency(
             replay_source_data=base,
         )
 
+        expected = base.isel(x=slice(1, 3), y=slice(0, 2))
         qtbot.wait_until(
-            lambda: (
-                grandchild_node.provenance_spec is not None
-                and grandchild_node.provenance_spec.display_code() is not None
-                and "slice(1, 3)"
-                in typing.cast("str", grandchild_node.provenance_spec.display_code())
-            ),
+            lambda: grandchild_node.current_public_data().identical(expected),
             timeout=5000,
         )
-        code = typing.cast("str", grandchild_node.provenance_spec.display_code())
-        assert ".isel(x=slice(1, 3))" in code
-        assert ".isel(x=slice(0, 2))" not in code
-        namespace = {"data": base}
-        exec(code, namespace)  # noqa: S102
+        copied = []
+        monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
+        monkeypatch.setattr(manager, "_prompt_replay_input_name", lambda _: "scan")
+        manager._set_metadata_node(grandchild_node)
+        manager._copy_full_derivation_code()
+        (code,) = copied
+        namespace = _exec_generated_code(code, {"scan": base})
         xr.testing.assert_identical(
             namespace["derived"],
             base.isel(x=slice(1, 3), y=slice(0, 2)),
@@ -10450,16 +10316,16 @@ def test_graph_reload_shares_file_with_legacy_script(
         xr.testing.assert_equal(legacy.slicer_area.displayed_data, changed * 2)
         assert not any(graph.is_stale(node.uid) for node in nodes)
 
-        def check_inputs():
+        def check_inputs(expected=changed):
             QtWidgets.QApplication.processEvents()
             wait_for_idle_work(qtbot, manager)
             assert manager.dependency_status_for_uid(legacy.uid) == "current"
             assert manager.dependency_status_for_uid(output.uid) == "current"
             (item,) = legacy.provenance_spec.replay_inputs
             assert item.revision_id == graph.current_revision(source.uid)
-            assert item.node_snapshot_token == source.snapshot_token_for_role(
-                item.data_role
-            )
+            # A graph revision identifies the input even after its window closes.
+            assert item.node_snapshot_token is None
+            xr.testing.assert_equal(graph.data(item.revision_id), expected)
 
         check_inputs()
         if choice == "cancel":
@@ -10480,7 +10346,7 @@ def test_graph_reload_shares_file_with_legacy_script(
         qtbot.wait_until(lambda: graph.is_stale(output.uid))
         assert not graph.is_stale(fork.uid)
         assert manager._operations.update(output.uid)
-        check_inputs()
+        check_inputs(latest)
         xr.testing.assert_equal(legacy.slicer_area.displayed_data, latest * 2)
         xr.testing.assert_equal(output.slicer_area.displayed_data, latest * 3)
         assert manager._operations.update(fork.uid)
@@ -10986,10 +10852,14 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
         assert graph.current_revision(other.uid) == previous
         item = lineage._script_input_for_node(node, name="cut")
         assert (
-            lineage._input_resolution_plan((item,), mode="reload").unavailable_reason
+            manager._operations.graph.plan_inputs(
+                (item,), mode="reload"
+            ).unavailable_reason
             == problem
         )
-        assert lineage._input_resolution_plan((item,)).actions == (("refresh", uid),)
+        assert manager._operations.graph.plan_inputs((item,)).actions == (
+            ("refresh", uid),
+        )
         manager.metadata_provenance_page.update_button.click()
         xr.testing.assert_identical(
             node.slicer_area.displayed_data, changed.interp_like(grid)

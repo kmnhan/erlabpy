@@ -307,7 +307,7 @@ def test_shared_revision_reload_and_standalone_export(
 
         latest.to_netcdf(path, engine="h5netcdf")
         lineage = manager._lineage_controller
-        assert lineage._input_resolution_plan(edges).unavailable_reason is None
+        assert manager._operations.graph.plan_inputs(edges).unavailable_reason is None
         recorded = lineage._rebuild_script_provenance(
             spec, prefer_recorded_revisions=True
         )
@@ -8729,7 +8729,7 @@ def test_graph_updates_through_aggregate(
             replacement = tmp_path / "replacement.h5"
             changed.to_netcdf(replacement, engine="h5netcdf")
             path.unlink()
-            assert manager._operations.reload_problem(downstream_uid) is not None
+            assert manager._operations.graph.reload_problem(downstream_uid) is not None
             replacement.replace(path)
             accept_dialog(downstream.slicer_area.reload_act.trigger)
         else:

@@ -30,6 +30,7 @@ from erlab._provenance._model import (
     parse_tool_provenance_spec,
 )
 from erlab._provenance._records import (
+    EarlierStep,
     Follow,
     Pin,
     apply_operation,
@@ -94,6 +95,10 @@ class ReplayResult:
 class ReplayResources(typing.Protocol):
     """Physical inputs and approval locations for recorded programs."""
 
+    def initial_program(self, uid: str) -> ToolProvenanceSpec | None: ...
+    def extension_problem(self, uid: str) -> str | None: ...
+    def file_problem(self, spec: ToolProvenanceSpec, label: str) -> str | None: ...
+    def editor_inputs(self, uid: str) -> tuple[ScriptInput, ...] | None: ...
     def observe_input(self, uid: str, undo: ExitStack) -> None: ...
     def output_operations(
         self, uid: str, output: str
@@ -990,3 +995,173 @@ def replay_program(
         ),
     )
     return ReplayResult(data, rebuilt_spec, revisions)
+
+
+_InputResolutionAction = tuple[typing.Literal["reload", "refresh", "apply"], str]
+
+
+class InputPlan(typing.NamedTuple):
+    target_uid: str | None
+    script_inputs: tuple[ScriptInput, ...]
+    actions: tuple[_InputResolutionAction, ...]
+    live_uids: frozenset[str]
+    unavailable_reason: str | None
+    retained: Mapping[Follow | EarlierStep, Pin | EarlierStep]
+
+
+def plan_inputs(
+    graph: ProvenanceGraph,
+    store: _ProvenanceRevisionStore,
+    script_inputs: Sequence[ScriptInput],
+    *,
+    target_node_uid: str | None = None,
+    allow_recorded: bool = True,
+    mode: typing.Literal["replay", "recorded", "refresh", "reload"] = "replay",
+    program: ToolProvenanceSpec | None = None,
+) -> InputPlan:
+    """Find live and held inputs at an external boundary without reading arrays.
+
+    The normal evaluation plans every native branch. Only an opaque editor
+    can require another action before its output is available.
+    """
+    retained: dict[Follow | EarlierStep, Pin | EarlierStep] = {}
+    actions: dict[_InputResolutionAction, None] = {}
+    live: set[str] = set()
+    visited: set[str] = set()
+    visiting = set() if target_node_uid is None else {target_node_uid}
+
+    def saved(item: ScriptInput) -> bool:
+        return any(
+            key is not None and store.can_resolve(key)
+            for key in (item.resolved_revision_id, item.revision_id)
+        )
+
+    def check_program(spec: ToolProvenanceSpec, label: str) -> str | None:
+        if spec.kind == "file" or has_file_load_source(spec):
+            if problem := graph.file_problem(spec, label):
+                return problem
+            if spec.kind == "file":
+                return None
+        if spec.kind != "script":
+            return f"{label} has no replayable recorded provenance."
+        for item in spec.replay_inputs:
+            if problem := check(item, False):
+                return problem
+
+        def resolved(item: ScriptInput) -> ResolvedReplayInput | None:
+            if (item.follow_source and item.node_uid in live) or (
+                saved(item)
+                and (
+                    mode == "recorded"
+                    or not item.follow_source
+                    or not store.has_input_producer(item)
+                )
+            ):
+                return ResolvedReplayInput(typing.cast("xr.DataArray", None), item)
+            return None
+
+        if not _script_replay_validation(
+            spec,
+            live_input_resolver=resolved,
+            input_store=store,
+        ).permissive_replayable:
+            return f"{label} contains code that cannot be replayed."
+        return None
+
+    def window(uid: str, reload: bool) -> str | None:
+        if uid in visiting:
+            return "The named inputs contain a dependency cycle."
+        visiting.add(uid)
+        try:
+            boundary = graph.reload_target(uid)
+            if boundary != uid:
+                if problem := window(boundary, reload):
+                    return problem
+                actions["refresh", uid] = None
+            elif (inputs := graph.editor_inputs(uid)) is not None:
+                if not inputs:
+                    return "This tool does not have recorded source inputs."
+                for item in inputs:
+                    if problem := check(item, reload):
+                        return problem
+                actions["apply", uid] = None
+            else:
+                # Native inputs share one evaluation. Only an editor whose update
+                # can outlive that evaluation needs a separate request first.
+                for editor in graph.blocking_editors(uid):
+                    if editor not in live and (problem := window(editor, False)):
+                        return problem
+                if reload:
+                    if problem := graph.reload_problem(uid):
+                        return problem
+                    actions["reload", uid] = None
+                else:
+                    actions["refresh", uid] = None
+            live.add(uid)
+        finally:
+            visiting.remove(uid)
+        return None
+
+    def check_files(key: str, label: str) -> str | None:
+        for path in store.file_paths(key):
+            if not pathlib.Path(path).is_file():
+                return f"The source file for {label} is not available:\n{path}"
+        return None
+
+    def check(item: ScriptInput, force: bool) -> str | None:
+        binding = script_input_binding(item)
+        if (
+            binding is not None
+            and mode in ("refresh", "reload")
+            and (held := graph.retained_input(binding, reload=mode == "reload"))
+            is not None
+        ):
+            retained[binding] = held
+            if mode == "reload" and not isinstance(held, Pin):
+                return check_files(held.revision_id, item.label)
+            return None
+        if (mode == "recorded" or not item.follow_source) and saved(item):
+            return None
+        if isinstance(binding, Follow):
+            uid = binding.entry_id
+            if uid in visiting:
+                return "The named inputs contain a dependency cycle."
+            if uid in live and not force:
+                return None
+            if graph.open_input(binding):
+                if not force and graph.input_ready(uid):
+                    live.add(uid)
+                    return None
+                if allow_recorded:
+                    return window(uid, force)
+        if not store.has_input_producer(item) and saved(item):
+            return None
+        if not allow_recorded:
+            return f"{item.label} is not available in this Manager."
+        key = item.producer_revision_id
+        if key is not None:
+            if key in visited:
+                return None
+            visited.add(key)
+            if store.has_native_producer(key):
+                return check_files(key, item.label)
+        producer = store.input_producer(item)
+        if producer is None:
+            return f"{item.label} has no recorded reload source."
+        return check_program(producer, item.label)
+
+    if program is not None:
+        problem = check_program(program, "This result")
+    else:
+        problem = None
+        for item in script_inputs:
+            if problem := check(item, mode == "reload"):
+                break
+    return InputPlan(
+        target_node_uid,
+        tuple(script_inputs),
+        tuple(actions),
+        frozenset(live),
+        problem,
+        retained,
+    )

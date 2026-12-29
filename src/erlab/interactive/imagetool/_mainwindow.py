@@ -1107,7 +1107,7 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
         action = self.slicer_area.reload_act
         if managed := self.slicer_area._managed_reload_target():
             manager, target = managed
-            has_file = manager._operations.has_reload_file(
+            has_file = manager._operations.graph.has_reload_file(
                 manager._node_for_target(target).uid
             )
             action.setText("&Reload from disk…")

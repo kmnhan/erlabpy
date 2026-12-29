@@ -78,7 +78,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import SelectedSteps, _ToolOperand
-    from erlab._provenance._execution import ReplayResources
+    from erlab._provenance._execution import InputPlan, ReplayResources
     from erlab._provenance._model import (
         FileReplayCall,
         ScriptInput,
@@ -6577,12 +6577,110 @@ class ProvenanceGraph:
             sources = self._source_dependencies(pending, missing_only=True)
             yield from TopologicalSorter(sources).static_order()
 
-    def plan_reloads(
-        self, targets: Collection[str], *, scripts: Collection[str] = ()
-    ) -> tuple[_ReloadGroup, ...]:
+    def open_input(self, source: Follow) -> bool:
+        """Check whether the named input is still open, without reading it."""
+        uid = source.entry_id
+        return uid in self or (
+            self._snapshot_token is not None
+            and self._snapshot_token(uid, source.role) is not None
+        )
+
+    def input_ready(self, uid: str) -> bool:
+        return self.source_state(uid) == "fresh" and (
+            self.has_recipe(uid)
+            or self.dependency_status(uid) not in {"missing", "changed"}
+        )
+
+    def editor_inputs(self, uid: str) -> tuple[ScriptInput, ...] | None:
+        if self.has_calculation(uid) or self._resources is None:
+            return None
+        return self._resources.editor_inputs(uid)
+
+    def initial_program(self, uid: str) -> ToolProvenanceSpec | None:
+        """Request a program from its window only before the first graph read."""
+        if uid in self:
+            key = self.source_revision(uid)
+            if self.checkpoints is None or self.has_producer(key):
+                return None
+            record = self.checkpoints.get(key)
+            return None if record is None else record.provenance_spec
+        if self._resources is None:
+            return None
+        return self._resources.initial_program(uid)
+
+    def plan_inputs(
+        self,
+        script_inputs: Sequence[ScriptInput],
+        *,
+        target_node_uid: str | None = None,
+        allow_recorded: bool = True,
+        mode: typing.Literal["replay", "recorded", "refresh", "reload"] = "replay",
+        program: ToolProvenanceSpec | None = None,
+    ) -> InputPlan:
+        from erlab._provenance._execution import plan_inputs
+
+        if self.checkpoints is None:
+            raise ValueError("No input store for this program")
+        return plan_inputs(
+            self,
+            self.checkpoints,
+            script_inputs,
+            target_node_uid=target_node_uid,
+            allow_recorded=allow_recorded,
+            mode=mode,
+            program=program,
+        )
+
+    def file_problem(self, spec: ToolProvenanceSpec, label: str) -> str | None:
+        if self._resources is not None:
+            return self._resources.file_problem(spec, label)
+        source = spec.file_load_source
+        if source is None or not pathlib.Path(source.path).is_file():
+            return f"The source file for {label} is not available."
+        return None
+
+    def needs_editor(self, uid: str) -> bool:
+        """Only a tool without a graph calculation can own an opaque result."""
+        return not self.has_calculation(uid) and (
+            uid not in self
+            if self._resources is None
+            else self._resources.editor_inputs(uid) is not None
+        )
+
+    def blocking_editors(self, uid: str) -> Iterator[str]:
+        """Find deferred callbacks upstream of a stale input."""
+        pending = [uid]
+        visited = {uid}
+        while pending:
+            for parent in self.auto_blockers(pending.pop()):
+                if parent in visited:
+                    continue
+                visited.add(parent)
+                if self.needs_editor(parent):
+                    yield parent
+                else:
+                    pending.append(parent)
+
+    def reload_selections(
+        self, roots: Collection[str], targets: Sequence[str]
+    ) -> tuple[str, ...]:
+        """Include selected slices in the transaction that updates their source."""
+        staged = []
+        for target in targets:
+            uid = target
+            while uid not in roots:
+                operand = self.declared_selection(uid)
+                if operand is None or operand.source.output_id is not None:
+                    break
+                uid = operand.source.entry_id
+            else:
+                staged.append(target)
+        return tuple(staged)
+
+    def plan_reloads(self, targets: Collection[str]) -> tuple[_ReloadGroup, ...]:
         """Order selected sources before results and group shared calculations."""
         selected = set(targets)
-        native = {uid for uid in targets if self.has_calculation(uid) or uid in scripts}
+        native = {uid for uid in targets if not self.needs_editor(uid)}
         sources = self._source_dependencies(targets)
 
         # Collapse unselected paths to their nearest selected prerequisites.
@@ -6658,6 +6756,81 @@ class ProvenanceGraph:
             )
             for root, group in groups.items()
         )
+
+    def reload_scope(self, uid: str) -> Iterator[Follow | str]:
+        """Resolve file names for imported programs in the graph's reload plan."""
+        store = self.checkpoints
+
+        def skip_recorded(item: ScriptInput) -> bool:
+            # A fixed input keeps its saved value. A live one uses the graph.
+            return not item.follow_source or (
+                item.node_uid is not None
+                and (
+                    self.has_source(item.node_uid)
+                    or self.open_input(Follow(item.node_uid, item.data_role))
+                )
+            )
+
+        for source in self.reload_sources(uid):
+            if isinstance(source, FileSource):
+                yield source.path
+            elif isinstance(source, EarlierStep):
+                if store is not None:
+                    yield from store.file_paths(
+                        source.revision_id, skip_producer=skip_recorded
+                    )
+            else:
+                yield source
+                if (
+                    store is None
+                    or self.has_recipe(source.entry_id)
+                    or self.declared_selection(source.entry_id) is not None
+                ):
+                    continue
+                yield from store.file_paths(
+                    self.initial_program(source.entry_id), skip_producer=skip_recorded
+                )
+
+    def reload_paths(self, uid: str) -> Iterator[str]:
+        return (item for item in self.reload_scope(uid) if isinstance(item, str))
+
+    def has_reload_file(self, uid: str) -> bool:
+        return next(self.reload_paths(uid), None) is not None
+
+    def reload_problem(self, uid: str) -> str | None:
+        if self._resources is not None and (
+            problem := self._resources.extension_problem(uid)
+        ):
+            return problem
+        if not self.has_calculation(uid):
+            if (selection := self.declared_selection(uid)) is not None:
+                return self.reload_problem(selection.source.entry_id)
+            if (inputs := self.editor_inputs(uid)) is not None:
+                if not inputs:
+                    return "This tool does not have recorded source inputs."
+                return self.plan_inputs(
+                    inputs, target_node_uid=uid, mode="reload"
+                ).unavailable_reason
+            spec = self.initial_program(uid)
+            if spec is None:
+                return "This data does not have a reloadable source."
+            if (
+                spec.kind == "script"
+                and not spec.replay_inputs
+                and spec.file_load_source is None
+            ):
+                return "This result has no recorded inputs."
+            return self.plan_inputs(
+                (), target_node_uid=uid, program=spec
+            ).unavailable_reason
+        has_file = False
+        for path in self.reload_paths(uid):
+            has_file = True
+            if not pathlib.Path(path).is_file():
+                return f"Restore the missing file {path!r}, then reload."
+        if not has_file and self.tracked_inputs(uid):
+            return "This tool has no reloadable source. Reopen the source data."
+        return None
 
     def reload_sources(
         self, entry_id: str
@@ -7828,7 +8001,11 @@ class ProvenanceGraph:
                 revision_id=key,
                 graph_owned=True,
                 source_owner_uid=owners.get(key, store.owner(result.previous[key])),
-                program_id=stored.producer_id,
+                program_id=(
+                    stored.producer_id
+                    if program.spec is not None and program.spec.kind == "script"
+                    else None
+                ),
             )
             undo.callback(store.discard_unpublished, key)
             store.attach_checkpoint(key, data)

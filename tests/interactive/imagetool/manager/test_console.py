@@ -4445,7 +4445,7 @@ def test_manager_reload_script_inputs_rebuilds_live_nested_input(
         rebuilt_input = rebuilt_spec.script_inputs[0]
         nested_wrapper = manager._tool_graph.root_wrappers[2]
         assert rebuilt_input.node_uid == nested_wrapper.uid
-        assert rebuilt_input.node_snapshot_token == nested_wrapper.snapshot_token
+        assert rebuilt_input.node_snapshot_token is None
         assert rebuilt_input.revision_id == manager._operations.graph.current_revision(
             nested_wrapper.uid
         )
@@ -4924,7 +4924,7 @@ def test_manager_reload_script_inputs_missing_parent_uses_captured_input(
 
         assert not manager.reload_action.isVisible()
         assert manager.source_update_action.isVisible()
-        assert manager._lineage_controller._node_can_reload_script_inputs(wrapper)
+        assert manager._operations.graph.reload_problem(wrapper.uid) is None
         manager.reload_selected()
 
         xr.testing.assert_identical(manager.get_imagetool(2).slicer_area.data, original)
@@ -5277,73 +5277,16 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
         assert "Current dims" in details
         assert "Reloaded dims" in details
 
-        lineage = manager._lineage_controller
-        non_imagetool_node = types.SimpleNamespace(is_imagetool=False)
-        assert lineage._node_reload_unavailable_reason(non_imagetool_node)
-        closed_imagetool_node = types.SimpleNamespace(
-            uid="closed",
-            is_imagetool=True,
-            imagetool=None,
-            tool_window=None,
-            pending_workspace_memory_payload=None,
+        graph = manager._operations.graph
+        assert graph.reload_problem("closed")
+        assert graph.plan_inputs((), program=file_spec).unavailable_reason is None
+        external = script(
+            ScriptCodeOperation(label="Use file", code="derived = valid_file"),
+            start_label="Run script",
+            active_name="derived",
+            script_inputs=(valid_file_input,),
         )
-        assert lineage._node_reload_unavailable_reason(closed_imagetool_node)
-        pending_memory_node = types.SimpleNamespace(
-            uid="pending-memory",
-            is_imagetool=True,
-            imagetool=None,
-            tool_window=None,
-            pending_workspace_memory_payload=(
-                tmp_path / "workspace.itws",
-                "0/imagetool",
-            ),
-            provenance_spec=full_data(),
-            _load_source_details=lambda: None,
-        )
-        assert lineage._node_reload_unavailable_reason(pending_memory_node)
-        pending_file_node = types.SimpleNamespace(
-            uid="pending-file",
-            is_imagetool=True,
-            imagetool=None,
-            tool_window=None,
-            pending_workspace_memory_payload=(
-                tmp_path / "workspace.itws",
-                "0/imagetool",
-            ),
-            provenance_spec=file_spec,
-        )
-        assert lineage._node_reload_unavailable_reason(pending_file_node) is None
-        script_no_inputs_node = types.SimpleNamespace(
-            uid="script-no-inputs",
-            is_imagetool=True,
-            imagetool=object(),
-            tool_window=None,
-            slicer_area=types.SimpleNamespace(
-                _direct_reloadable=lambda: False,
-                _provenance_reloadable=lambda: False,
-                _local_reload_unavailable_reason=lambda: "local reason",
-            ),
-            provenance_spec=script(
-                ScriptCodeOperation(label="Use input", code="derived = data"),
-                start_label="Run script",
-                active_name="derived",
-            ),
-        )
-        assert lineage._node_reload_unavailable_reason(script_no_inputs_node)
-        script_file_input_node = types.SimpleNamespace(
-            uid="script-file-input",
-            is_imagetool=True,
-            imagetool=object(),
-            tool_window=None,
-            slicer_area=script_no_inputs_node.slicer_area,
-            provenance_spec=script(
-                ScriptCodeOperation(label="Use file", code="derived = valid_file"),
-                start_label="Run script",
-                active_name="derived",
-                script_inputs=(valid_file_input,),
-            ),
-        )
-        assert lineage._node_reload_unavailable_reason(script_file_input_node) is None
+        assert graph.plan_inputs((), program=external).unavailable_reason is None
 
         with monkeypatch.context() as patch:
             patch.setattr(
@@ -5504,7 +5447,7 @@ def test_manager_reload_raw_self_replacement_uses_captured_input(
         manager.tree_view.deselect_all()
         select_tools(manager, [0])
         manager._update_actions()
-        assert manager._lineage_controller._node_can_reload_script_inputs(wrapper)
+        assert manager._operations.graph.reload_problem(wrapper.uid) is None
         assert not manager.reload_action.isVisible()
 
         manager.reload_selected()

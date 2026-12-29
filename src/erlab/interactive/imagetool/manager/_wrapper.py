@@ -3319,16 +3319,7 @@ class _ManagedWindowNode(QtCore.QObject):
         return False
 
     def reload_unavailable_reason(self) -> str | None:
-        if self.graph.has_calculation(self.uid):
-            return self.manager._operations.reload_problem(self.uid)
-        tool = self.tool_window
-        if tool is None:
-            return "The selected tool is no longer available. Select an open item."
-        return self.manager._lineage_controller._input_resolution_plan(
-            tool.script_inputs,
-            target_node_uid=self.uid,
-            mode="reload",
-        ).unavailable_reason
+        return self.graph.reload_problem(self.uid)
 
     @QtCore.Slot()
     def _handle_tool_info_changed(self) -> None:
@@ -3494,7 +3485,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if (
             state == "fresh"
             and not has_live
-            and self.manager._operations.has_reload_file(self.uid)
+            and self.manager._operations.graph.has_reload_file(self.uid)
         ):
             target = self.index if isinstance(self, _ImageToolWrapper) else self.uid
             accepted = self.manager._lineage_controller.reload_selected(

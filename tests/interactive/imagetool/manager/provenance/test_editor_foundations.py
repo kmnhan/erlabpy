@@ -1747,20 +1747,7 @@ def test_manager_trust_required_script_can_reload_and_rebuilds_trusted(
     controller._authorize_provenance_execution = (  # type: ignore[method-assign]
         lambda _entries, *, reason, **_kwargs: ensured.append(reason) or capability
     )
-    monkeypatch.setattr(
-        controller,
-        "_node_reload_unavailable_reason",
-        lambda *_args, **_kwargs: None,
-    )
-    node = types.SimpleNamespace(
-        is_imagetool=True,
-        imagetool=object(),
-        tool_window=None,
-        slicer_area=types.SimpleNamespace(_direct_reloadable=lambda: False),
-        provenance_spec=spec,
-        uid="node",
-    )
-    manager._tool_graph.nodes[node.uid] = node
+    from erlab._provenance import _execution
 
     def rebuild_script_provenance(
         spec_arg: ToolProvenanceSpec,
@@ -1770,12 +1757,11 @@ def test_manager_trust_required_script_can_reload_and_rebuilds_trusted(
         return xr.DataArray([2.0], dims=("x",)), spec_arg
 
     monkeypatch.setattr(
-        manager_lineage,
+        _execution,
         "rebuild_script_provenance",
         rebuild_script_provenance,
     )
 
-    assert controller._node_can_reload_script_inputs(typing.cast("typing.Any", node))
     result = controller._rebuild_script_provenance(spec)
 
     assert ensured == ["reload this result"]

@@ -642,7 +642,7 @@ class _ProvenanceEditController:
             live_input_resolver=resolve_recorded,
         ):
             return "This provenance contains recorded code that cannot be replayed."
-        return self._manager._lineage_controller._input_resolution_plan(
+        return self._manager._operations.graph.plan_inputs(
             spec.replay_inputs,
             target_node_uid=node.uid,
             mode="recorded",
