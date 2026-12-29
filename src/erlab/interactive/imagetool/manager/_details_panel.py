@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import html
-import itertools
 import json
 import logging
 import traceback
@@ -15,20 +13,14 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab._provenance import Application, FileLoad, FileSource, Follow, Pin
-from erlab._provenance._document import SelectedSteps
+from erlab._provenance import FileSource, Follow, Pin
+from erlab._provenance._document import CopiedSteps, SelectedSteps
 from erlab._provenance._model import (
     DerivationEntry,
-    ReplayStep,
     ScriptInput,
-    ToolProvenanceOperation,
     ToolProvenanceSpec,
     _direct_replay_source_name,
     _ProvenanceDisplayRow,
-    _ProvenanceStepRef,
-    parse_script_inputs,
-    parse_tool_provenance_spec,
-    strip_partial_operation_groups,
 )
 from erlab._provenance._operations import (
     ArithmeticOperation,
@@ -40,7 +32,11 @@ from erlab._provenance._operations import (
     PythonOperation,
     ScriptCodeOperation,
 )
-from erlab._provenance._recorded_code import _emit_recorded_lineage, _notebook_name
+from erlab._provenance._recorded_code import (
+    _notebook_name,
+    exported_program_code,
+    recorded_code,
+)
 from erlab._provenance._replay import (
     ReplayGraphError,
     SelectedProvenanceScope,
@@ -48,7 +44,6 @@ from erlab._provenance._replay import (
     emit_replay_code,
     script_inputs_code,
     selected_provenance_code,
-    selected_steps_spec,
 )
 from erlab.interactive._widgets import _CenteredIconToolButton
 from erlab.interactive.imagetool.manager._source_labels import (
@@ -78,7 +73,6 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterable
 
     from erlab._provenance._files import _LoadSourceDetails
-    from erlab._provenance._records import DataRevision
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
@@ -87,47 +81,13 @@ logger = logging.getLogger(__name__)
 _TOOL_PREVIEW_UPDATE_DELAY_MS = 250
 _PROVENANCE_STEPS_CLIPBOARD_MIME = "application/x-erlab-imagetool-provenance-steps+json"
 _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE = "erlab.imagetool.provenance.steps"
-_PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION = 4
+_PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION = CopiedSteps.version
 _MAXIMUM_WRAPPED_METADATA_LINES = 4
 _MAXIMUM_DERIVATION_TOOLTIP_WIDTH = 720
 _MULTI_PROVENANCE_DIFFERENCE_LABEL = "Steps differ across selected ImageTools"
 _MULTI_PROVENANCE_DIFFERENCE_ROW = _ProvenanceDisplayRow(
     DerivationEntry(_MULTI_PROVENANCE_DIFFERENCE_LABEL, None, False)
 )
-
-
-@dataclasses.dataclass(frozen=True)
-class _ProvenanceStepsClipboardPayload:
-    spec: ToolProvenanceSpec | SelectedSteps
-    source_manager_id: str | None = None
-
-    @property
-    def steps(self) -> tuple[ReplayStep, ...]:
-        if isinstance(self.spec, SelectedSteps):
-            raise TypeError("A graph selection contains applications.")
-        primary = next(
-            (
-                item
-                for item in self.spec.replay_inputs
-                if item.name == self.spec.replay_primary_input
-            ),
-            None,
-        )
-        nested = None if primary is None else primary.resolved_provenance_spec()
-        return (
-            () if nested is None else _ProvenanceStepsClipboardPayload(nested).steps
-        ) + self.spec.steps
-
-    @property
-    def operations(self) -> tuple[ToolProvenanceOperation, ...]:
-        if isinstance(self.spec, SelectedSteps):
-            return tuple(
-                row.producer.operation
-                for row in self.spec.lineage()
-                if isinstance(row.producer, Application)
-                and not row.producer.is_source_view
-            )
-        return tuple(step.operation for step in self.steps)
 
 
 def _step_summary(row: _ProvenanceDisplayRow) -> tuple[str, str]:
@@ -179,7 +139,7 @@ def _step_summary(row: _ProvenanceDisplayRow) -> tuple[str, str]:
 
 def _provenance_step_clipboard_payload(
     mime_data: QtCore.QMimeData | None,
-) -> _ProvenanceStepsClipboardPayload | None:
+) -> CopiedSteps | None:
     if mime_data is None:
         return None
     payload_text: str | None = None
@@ -202,86 +162,7 @@ def _provenance_step_clipboard_payload(
             return None
         if payload.get("type") != _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE:
             return None
-        version = payload.get("version")
-        if version not in {1, 2, 3, _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION}:
-            return None
-        if version in {3, _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION}:
-            source_manager_id = payload.get("source_manager_id")
-            if source_manager_id is not None and not isinstance(source_manager_id, str):
-                return None
-            if (
-                version == _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION
-                and "selection" in payload
-            ):
-                selection = SelectedSteps.model_validate(payload["selection"])
-                selection.lineage()
-                return _ProvenanceStepsClipboardPayload(selection, source_manager_id)
-            spec = parse_tool_provenance_spec(payload.get("provenance_spec"))
-            if spec is None or spec.kind != "script":
-                return None
-            result = _ProvenanceStepsClipboardPayload(spec, source_manager_id)
-            return result if result.steps else None
-        if version == 1:
-            operations_payload = payload.get("operations")
-            if not isinstance(operations_payload, list):
-                return None
-            raw_steps = [{"operation": operation} for operation in operations_payload]
-            primary_input = None
-            script_inputs = ()
-            source_manager_id = None
-        else:
-            raw_steps = payload.get("steps")
-            raw_inputs = payload.get("script_inputs", [])
-            if not isinstance(raw_steps, list) or not isinstance(raw_inputs, list):
-                return None
-            primary_input = payload.get("primary_input")
-            if primary_input is not None and not isinstance(primary_input, str):
-                return None
-            if primary_input is not None:
-                ScriptInput(name=primary_input)
-            script_inputs = parse_script_inputs(raw_inputs)
-            names = {item.name for item in script_inputs}
-            if len(names) != len(script_inputs) or primary_input in names:
-                return None
-            source_manager_id = payload.get("source_manager_id")
-            if source_manager_id is not None and not isinstance(source_manager_id, str):
-                return None
-        active_name = payload.get("active_name")
-        if not isinstance(active_name, str) or not active_name:
-            active_name = "derived"
-        spec = parse_tool_provenance_spec(
-            {
-                "kind": "script",
-                "start_label": "Apply selected provenance steps",
-                "active_name": active_name,
-                "primary_input": primary_input,
-                "script_inputs": (
-                    *((ScriptInput(name=primary_input),) if primary_input else ()),
-                    *script_inputs,
-                ),
-                "steps": raw_steps,
-            }
-        )
-        if spec is None or not spec.steps:
-            return None
-        if version == 1:
-            operations = strip_partial_operation_groups(spec.operations)
-            spec = spec.model_copy(
-                update={
-                    "steps": tuple(
-                        ReplayStep(operation=operation) for operation in operations
-                    )
-                }
-            )
-        else:
-            available_names = names | ({primary_input} if primary_input else set())
-            if any(
-                name not in available_names
-                for step in spec.steps
-                for name in step.input_bindings.values()
-            ):
-                return None
-        return _ProvenanceStepsClipboardPayload(spec, source_manager_id)
+        return CopiedSteps.from_payload(payload)
     except (
         TypeError,
         ValueError,
@@ -1451,131 +1332,22 @@ class _DetailsPanelController:
         *,
         portable: bool = False,
     ) -> SelectedSteps | list[SelectedProvenanceScope]:
-        selected_rows = list(self._selected_operation_rows())
-        if selected_rows and all(
-            row.block_revision is not None for _, row in selected_rows
-        ):
-            revisions = self._manager._provenance_revisions
-            try:
-                return SelectedSteps.capture(
-                    self._manager._operations.graph,
-                    (
-                        (row.block_revision, row.replay_ref.operation_index)
-                        for _, row in selected_rows
-                    ),
-                    output_name=revisions.output_name,
-                    input_names=lambda key: {
-                        slot: label.name for slot, label in revisions.input_labels(key)
-                    },
-                    portable=revisions.recorded_history if portable else None,
+        rows = []
+        for uid, row in self._selected_operation_rows():
+            if (
+                uid is None
+                or (node := self._manager._tool_graph.nodes.get(uid)) is None
+            ):
+                raise ReplayGraphError("The source window is no longer available.")
+            spec = None
+            if row.block_revision is None:
+                spec = self._manager._provenance_edit_controller._display_spec_for_row(
+                    node, row
                 )
-            except (ValueError, KeyError) as exc:
-                raise ReplayGraphError(str(exc)) from exc
-        groups = [
-            tuple(group)
-            for _key, group in itertools.groupby(
-                self._selected_derivation_steps(),
-                key=lambda entry: (
-                    entry[0],
-                    entry[2].scope,
-                    entry[2].script_input_path,
-                    entry[2].block_revision,
-                ),
-            )
-        ]
-        selected: list[SelectedProvenanceScope] = []
-        for group_index, rows in enumerate(groups):
-            spec = rows[0][1]
-            if any(entry[1] != spec for entry in rows[1:]):
-                raise ReplayGraphError(
-                    "Selected rows refer to different provenance scopes"
-                )
-            prefix = spec._prefix_before_ref(
-                typing.cast("_ProvenanceStepRef", rows[0][2].replay_ref)
-            )
-            source_name = (
-                _direct_replay_source_name(prefix) if not prefix.operations else None
-            )
-            input_name = source_name or prefix.active_name or "data"
-            output_name = (
-                spec._prefix_through_ref(
-                    typing.cast("_ProvenanceStepRef", rows[-1][2].replay_ref)
-                ).active_name
-                or "derived"
-            )
-            operations = strip_partial_operation_groups(
-                tuple(step.operation for _uid, _spec, _row, step in rows)
-            )
-            selected_spec = selected_steps_spec(
-                tuple(
-                    entry[3].model_copy(update={"operation": operation})
-                    for entry, operation in zip(rows, operations, strict=True)
-                ),
-                input_name=input_name,
-                output_name=output_name,
-                input_alias=prefix.active_name if source_name is not None else None,
-                script_inputs=spec.replay_inputs,
-            )
-
-            uid, _original, row, _step = rows[0]
-            input_scopes: dict[str, int] = {}
-            for index in range(group_index - 1, -1, -1):
-                previous_uid, _previous_spec, previous_row, _previous_step = groups[
-                    index
-                ][0]
-                if previous_uid != uid or previous_row.scope != row.scope:
-                    continue
-                path = previous_row.script_input_path
-                if path[: len(row.script_input_path)] != row.script_input_path:
-                    continue
-                relative_path = path[len(row.script_input_path) :]
-                input_name = selected_spec.replay_primary_input
-                current: ToolProvenanceSpec | None = spec
-                primary_chain = True
-                for depth, input_index in enumerate(relative_path):
-                    if current is None or input_index >= len(current.replay_inputs):
-                        primary_chain = False
-                        break
-                    item = current.replay_inputs[input_index]
-                    if depth == 0:
-                        input_name = item.name
-                    else:
-                        primary_input = (
-                            current.replay_primary_input
-                            or _direct_replay_source_name(current)
-                        )
-                        if item.name != primary_input:
-                            primary_chain = False
-                            break
-                    if depth + 1 < len(relative_path):
-                        current = self._manager._provenance_revisions.input_history(
-                            item
-                        )
-                if (
-                    primary_chain
-                    and input_name is not None
-                    and input_name not in input_scopes
-                    and any(
-                        item.name == input_name for item in selected_spec.replay_inputs
-                    )
-                ):
-                    input_scopes[input_name] = index
-                    if len(input_scopes) == len(selected_spec.replay_inputs):
-                        break
-            # Paste replaces the primary input. Code still needs its recorded
-            # identity when several selected branches call their input "data".
-            primary_revision = next(
-                (
-                    item.resolved_revision_id or item.revision_id
-                    for item in prefix.replay_inputs
-                    if item.name == selected_spec.replay_primary_input
-                ),
-                None,
-            )
-            selected.append(
-                SelectedProvenanceScope(selected_spec, input_scopes, primary_revision)
-            )
-        return selected
+            rows.append((uid, row, spec))
+        return self._manager._provenance_revisions.selected_steps(
+            rows, portable=portable
+        )
 
     def _selected_derivation_code(self) -> str | None:
         try:
@@ -1594,144 +1366,18 @@ class _DetailsPanelController:
         except ReplayGraphError:
             return None
 
-    def _selected_derivation_steps(
-        self,
-    ) -> list[tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]]:
-        selected: list[
-            tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]
-        ] = []
-        selected_refs: dict[
-            tuple[
-                str, str, tuple[int, ...], _ProvenanceStepRef, str | None, str | None
-            ],
-            ToolProvenanceSpec,
-        ] = {}
-        for uid, row in self._selected_operation_rows():
-            ref = typing.cast("_ProvenanceStepRef", row.replay_ref)
-            if (
-                uid is None
-                or (node := self._manager._tool_graph.nodes.get(uid)) is None
-            ):
-                raise ReplayGraphError("The source window is no longer available.")
-            spec = self._manager._provenance_edit_controller._display_spec_for_row(
-                node, row
-            )
-            if spec is None or (operation := spec._operation_for_ref(ref)) is None:
-                raise ReplayGraphError(
-                    "The selected step has changed. Select it again."
-                )
-            entry = operation.derivation_entry()
-            if not entry.copyable or not entry.code:
-                raise ReplayGraphError(
-                    f"Cannot copy the selected step {entry.label!r}."
-                )
-            identity = (
-                uid,
-                row.scope,
-                row.script_input_path,
-                ref,
-                row.revision_id,
-                row.block_revision,
-            )
-            if identity in selected_refs:
-                if selected_refs[identity] != spec:
-                    raise ReplayGraphError(
-                        "Selected rows refer to different provenance scopes"
-                    )
-                continue
-            selected_refs[identity] = spec
-            if selected and selected[-1][0] == uid and row.block_revision is not None:
-                # Keep a hidden layout only when it connects two selected steps.
-                previous = selected[-1][2]
-                first = previous.block_revision or previous.revision_id
-                if first is not None and first != row.block_revision:
-                    operations = self._manager._operations
-                    layouts = operations.graph.layouts_between(
-                        first, row.block_revision
-                    )
-                    for depth, key in enumerate(layouts):
-                        layout = operations.revisions.recorded_spec(key)
-                        if layout is None:
-                            raise ReplayGraphError(
-                                "The recorded layout is unavailable."
-                            )
-                        link = replace(
-                            row,
-                            block_revision=key,
-                            revision_id=key,
-                            script_input_path=(
-                                *row.script_input_path,
-                                *((0,) * (len(layouts) - depth)),
-                            ),
-                            replay_ref=replace(ref, operation_index=0),
-                        )
-                        selected.append((uid, layout, link, layout.steps[0]))
-            if row.is_display_filter:
-                # Replay both axis changes with the filter.
-                for index, step in enumerate(spec.steps):
-                    replay = replace(
-                        row, replay_ref=replace(ref, operation_index=index)
-                    )
-                    selected.append((uid, spec, replay, step))
-                continue
-            step = (
-                spec.steps[typing.cast("int", ref.operation_index)]
-                if spec.kind in {"script", "file"}
-                else ReplayStep(operation=operation)
-            )
-            selected.append((uid, spec, row, step))
-        return selected
-
     def _selected_derivation_step_payload(
         self,
         scopes: SelectedSteps | list[SelectedProvenanceScope] | None = None,
-    ) -> _ProvenanceStepsClipboardPayload | None:
+    ) -> CopiedSteps | None:
         if scopes is None:
             try:
                 scopes = self._selected_derivation_scopes()
             except ReplayGraphError:
                 return None
-        if isinstance(scopes, SelectedSteps):
-            return _ProvenanceStepsClipboardPayload(
-                scopes, self._manager._manager_record.internal_id
-            )
-        if not scopes or any(
-            scope.input_scopes != {scope.spec.replay_primary_input: index - 1}
-            for index, scope in enumerate(scopes)
-            if index
-        ):
-            return None
-        spec = scopes[0].spec
-        for scope in scopes[1:]:
-            local = scope.spec
-            spec = local.with_replay_inputs(
-                tuple(
-                    item.model_copy(
-                        update={
-                            "node_uid": None,
-                            "node_snapshot_token": None,
-                            "revision_id": None,
-                            "resolved_revision_id": None,
-                            "source_spec": None,
-                            "provenance_spec": spec.model_dump(mode="json"),
-                        }
-                    )
-                    if item.name == local.replay_primary_input
-                    else item
-                    for item in local.replay_inputs
-                )
-            )
-        payload = _ProvenanceStepsClipboardPayload(
-            spec, self._manager._manager_record.internal_id
+        return CopiedSteps.from_selection(
+            scopes, self._manager._manager_record.internal_id
         )
-        if any(
-            not step.operation.live_applicable
-            and not isinstance(step.operation, ScriptCodeOperation)
-            and not step.input_bindings
-            for step in payload.steps
-        ):
-            return None
-        return payload
 
     def _selected_derivation_row(
         self,
@@ -2029,17 +1675,13 @@ class _DetailsPanelController:
         )
         dialog.exec()
 
-    def _checkpoint_origin(
-        self, key: str
-    ) -> tuple[_ManagedWindowNode | None, ToolProvenanceSpec | None]:
-        record = self._manager._provenance_revisions.get(key)
-        if record is None or record.source_owner_uid is None:
-            return None, None
-        owner = self._manager._tool_graph.nodes.get(record.source_owner_uid)
-        return owner, record.provenance_spec
-
     def _checkpoint_name(self, key: str, reserved: set[str]) -> str | None:
-        source, _ = self._checkpoint_origin(key)
+        record = self._manager._provenance_revisions.get(key)
+        source = (
+            None
+            if record is None or record.source_owner_uid is None
+            else self._manager._tool_graph.nodes.get(record.source_owner_uid)
+        )
 
         def available_name(value: str) -> str | None:
             try:
@@ -2082,25 +1724,6 @@ class _DetailsPanelController:
                 "Choose a distinct Python variable name.",
             )
 
-    def _recorded_input_name(self, row: DataRevision, reserved: set[str]) -> str | None:
-        """Offer the original file input only if its data survive independently."""
-        key = row.revision_id
-        graph = self._manager._operations.graph
-        if row.backing is not None and not (
-            graph.has_revision(key)
-            and graph.revision(key).backing == row.backing
-            and graph.has_independent_checkpoint(key)
-        ):
-            QtWidgets.QMessageBox.warning(
-                self._manager,
-                "Copy Full Code",
-                f"Input {row.backing.path!r} has changed or is unavailable. "
-                "Restore the original file, or reload its source from disk "
-                "and update this result.",
-            )
-            return None
-        return self._checkpoint_name(key, reserved)
-
     def _copy_full_derivation_code(self) -> None:
         node = (
             None
@@ -2118,111 +1741,35 @@ class _DetailsPanelController:
             native.has_recorded_derivation(node.uid)
             or native.watch(node.uid) is not None
         ):
-            key = native.current_revision(node.uid)
-            output_name = self._manager._operations.output_name(node.uid)
-            with native.retain(key):
-                store = self._manager._provenance_revisions
-                history = store.recorded_history({key: output_name})
-                lineage = history.lineage()
-                names = {}
-                watched_sources = {}
-                reserved = {output_name, "era", "xr", "np"}
-                for revision in lineage:
-                    if isinstance(revision.producer, Application):
-                        continue
-                    if isinstance(revision.producer, FileLoad) and revision.backing:
-                        with contextlib.suppress(OSError):
-                            revision.backing.verify()
-                            continue
-                    if revision.producer is None:
-                        watched = store.watched_input(revision.revision_id)
-                        if watched is not None and watched.variable not in reserved:
-                            watched_sources[revision.revision_id] = watched
-                            reserved.add(watched.variable)
-                            continue
-                        if history.has_recorded_script_inputs(revision.revision_id):
-                            continue
-                    checkpoint_name = self._recorded_input_name(revision, reserved)
-                    if checkpoint_name is None:
-                        return
-                    names[revision.revision_id] = checkpoint_name
-                    reserved.add(checkpoint_name)
-                # A prompt for another input can process a watch update.
-                if names and any(
-                    store.watched_input(revision_id) != binding
-                    for revision_id, binding in watched_sources.items()
-                ):
-                    QtWidgets.QMessageBox.warning(
-                        self._manager,
-                        "Copy Full Code",
-                        "The watched data changed. Copy Full Code again to "
-                        "select the recorded input.",
-                    )
-                    return
-                try:
-                    code = _emit_recorded_lineage(
-                        lineage,
-                        output_name=output_name,
-                        source_names=names,
-                        scripts=history.scripts,
-                        watched_sources=watched_sources,
-                    )
-                except ReplayGraphError as exc:
-                    QtWidgets.QMessageBox.warning(
-                        self._manager, "Copy Full Code", str(exc)
-                    )
-                    return
-            if code:
-                erlab.interactive.utils.copy_to_clipboard(code)
-            return
-        compiled = node._derivation_replay_graph()
-        if compiled is None:
-            self._show_unavailable_replay_code_dialog(node)
-            return
-        graph, output_name = compiled
-        source_input_keys = graph.required_input_keys("data")
-        if len(source_input_keys) > 1:
-            self._show_unavailable_replay_code_dialog(node)
-            return
-        input_name_overrides: dict[str, str] = {}
-        load_code: str | None = None
-        if source_input_keys:
-            source_input_key = source_input_keys[0]
-            load_source = self._manager._load_source_for_replay(node)
-            if load_source is None:
-                source_name = self._manager._prompt_replay_input_name(node)
-                if source_name is None:
-                    return
-            else:
-                source_name, load_code = load_source
-            input_name_overrides[source_input_key] = source_name
-        reserved = {
-            output_name,
-            "era",
-            "xr",
-            "np",
-            *graph.reserved_names,
-            *input_name_overrides.values(),
-        }
-        for step in graph.nodes:
-            if (row := step.payload.get("checkpoint")) is None:
-                continue
-            name = self._recorded_input_name(row, reserved)
-            if name is None:
+            try:
+                code = recorded_code(
+                    native,
+                    node.uid,
+                    self._manager._operations.output_name(node.uid),
+                    self._checkpoint_name,
+                )
+            except ReplayGraphError as exc:
+                QtWidgets.QMessageBox.warning(self._manager, "Copy Full Code", str(exc))
                 return
-            input_name_overrides[step.key] = name
-            reserved.add(name)
-        try:
-            code = emit_replay_code(
-                graph,
-                output_name=output_name,
-                input_name_overrides=input_name_overrides,
-            )
-        except ReplayGraphError:
-            self._show_unavailable_replay_code_dialog(node)
-            return
-        if load_code is not None:
-            code = "\n\n".join(part for part in (load_code, code) if part)
+        else:
+            compiled = node._derivation_replay_graph()
+            if compiled is None:
+                self._show_unavailable_replay_code_dialog(node)
+                return
+
+            def source() -> tuple[str, str | None] | None:
+                if (load := self._load_source_for_replay(node)) is not None:
+                    return load
+                name = self._manager._prompt_replay_input_name(node)
+                return None if name is None else (name, None)
+
+            try:
+                code = exported_program_code(
+                    native, *compiled, self._checkpoint_name, source
+                )
+            except ReplayGraphError:
+                self._show_unavailable_replay_code_dialog(node)
+                return
         if code:
             erlab.interactive.utils.copy_to_clipboard(code)
 

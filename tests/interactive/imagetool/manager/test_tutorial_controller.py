@@ -281,7 +281,7 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
     class _DetailsPanel:
         @staticmethod
         def _selected_derivation_step_payload():
-            return _details_panel._ProvenanceStepsClipboardPayload(
+            return _details_panel.CopiedSteps(
                 spec=erlab.interactive.imagetool.provenance.script(
                     *expected,
                     start_label="Apply selected provenance steps",

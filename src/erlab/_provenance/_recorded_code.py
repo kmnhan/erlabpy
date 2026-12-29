@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import pathlib
 import typing
 import unicodedata
@@ -26,11 +27,11 @@ from erlab._provenance._replay import (
 from erlab.utils.misc import _is_valid_identifier
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     import xarray as xr
 
-    from erlab._provenance import DataRevision
+    from erlab._provenance import DataRevision, ProvenanceGraph
     from erlab._provenance._document import RecordedHistory
     from erlab._provenance._model import ToolProvenanceSpec
     from erlab._provenance._records import WatchedInput
@@ -239,6 +240,121 @@ def _add_recorded_steps(
                 f"Supply a notebook name for checkpointed revision {revision!r}."
             )
     return keys
+
+
+def _input_name(
+    graph: ProvenanceGraph,
+    row: DataRevision,
+    reserved: set[str],
+    ask: Callable[[str, set[str]], str | None],
+) -> str | None:
+    """Offer a changed file as a notebook input only if a checkpoint survives."""
+    key = row.revision_id
+    if row.backing is not None and not (
+        graph.has_revision(key)
+        and graph.revision(key).backing == row.backing
+        and graph.has_independent_checkpoint(key)
+    ):
+        raise ReplayGraphError(
+            f"Input {row.backing.path!r} has changed or is unavailable. "
+            "Restore the original file, or reload its source from disk "
+            "and update this result."
+        )
+    return ask(key, reserved)
+
+
+def recorded_code(
+    graph: ProvenanceGraph,
+    uid: str,
+    output_name: str,
+    ask: Callable[[str, set[str]], str | None],
+) -> str | None:
+    """Bind the recorded sources before emitting a single retained calculation."""
+    store = graph.checkpoints
+    if store is None:
+        raise ReplayGraphError("The recorded inputs are no longer available.")
+    key = graph.current_revision(uid)
+    with graph.retain(key):
+        history = store.recorded_history({key: output_name})
+        lineage = history.lineage()
+        names = {}
+        watched_sources = {}
+        reserved = {output_name, "era", "xr", "np"}
+        for revision in lineage:
+            if isinstance(revision.producer, Application):
+                continue
+            if isinstance(revision.producer, FileLoad) and revision.backing:
+                with contextlib.suppress(OSError):
+                    revision.backing.verify()
+                    continue
+            if revision.producer is None:
+                watched = store.watched_input(revision.revision_id)
+                if watched is not None and watched.variable not in reserved:
+                    watched_sources[revision.revision_id] = watched
+                    reserved.add(watched.variable)
+                    continue
+                if history.has_recorded_script_inputs(revision.revision_id):
+                    continue
+            checkpoint_name = _input_name(graph, revision, reserved, ask)
+            if checkpoint_name is None:
+                return None
+            names[revision.revision_id] = checkpoint_name
+            reserved.add(checkpoint_name)
+        # A prompt for another input can process a watch update.
+        if names and any(
+            store.watched_input(revision_id) != binding
+            for revision_id, binding in watched_sources.items()
+        ):
+            raise ReplayGraphError(
+                "The watched data changed. Copy Full Code again to select "
+                "the recorded input."
+            )
+        return _emit_recorded_lineage(
+            lineage,
+            output_name=output_name,
+            source_names=names,
+            scripts=history.scripts,
+            watched_sources=watched_sources,
+        )
+
+
+def exported_program_code(
+    graph: ProvenanceGraph,
+    program: ReplayGraph,
+    output_name: str,
+    ask: Callable[[str, set[str]], str | None],
+    source: Callable[[], tuple[str, str | None] | None],
+) -> str | None:
+    """Resolve the external inputs of an authored program or explicit tool export."""
+    keys = program.required_input_keys("data")
+    if len(keys) > 1:
+        raise ReplayGraphError("The program requires more than one external array.")
+    names: dict[str, str] = {}
+    load_code = None
+    if keys:
+        if (selected := source()) is None:
+            return None
+        names[keys[0]], load_code = selected
+    reserved = {
+        output_name,
+        "era",
+        "xr",
+        "np",
+        *program.reserved_names,
+        *names.values(),
+    }
+    for step in program.nodes:
+        if (row := step.payload.get("checkpoint")) is None:
+            continue
+        name = _input_name(graph, row, reserved, ask)
+        if name is None:
+            return None
+        names[step.key] = name
+        reserved.add(name)
+    code = emit_replay_code(
+        program, output_name=output_name, input_name_overrides=names
+    )
+    return "\n\n".join(part for part in (load_code, code) if part)
 
 
 def _emit_recorded_lineage(

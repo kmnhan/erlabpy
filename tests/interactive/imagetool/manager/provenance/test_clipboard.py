@@ -59,7 +59,7 @@ from erlab._provenance._operations import (
     ThinOperation,
     TransposeOperation,
 )
-from erlab._provenance._records import script_input_declarations
+from erlab._provenance._records import DeclaredInput, script_input_declarations
 from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import replace_data
@@ -487,6 +487,7 @@ def test_manager_selected_derivation_step_payload_filters_rows() -> None:
         _tool_graph=types.SimpleNamespace(nodes={"node": object()}),
         _selected_derivation_items=lambda: selected_items,
         _provenance_edit_controller=edit_controller,
+        _provenance_revisions=_ProvenanceRevisionStore(),
         _manager_record=types.SimpleNamespace(internal_id="manager"),
     )
     controller = manager_details_panel._DetailsPanelController(
@@ -1246,9 +1247,14 @@ def test_manager_can_delete_row_reports_unavailable_branches(
         source_display_spec=source_live_spec,
     )
     controller = _fake_edit_controller(source_bound)
+    # A window link cannot authorize an edit without the recorded source.
+    assert not controller.can_delete_row(live_row)[0]
+    controller._manager._operations.graph.declare_inputs(
+        source_bound.uid,
+        (DeclaredInput(Follow("parent")).with_selection(source_live_spec),),
+    )
     deletable, reason = controller.can_delete_row(live_row)
-    assert deletable
-    assert reason == ""
+    assert deletable, reason
 
     controller = _fake_edit_controller(_fake_edit_node(source_live_spec))
     deletable, reason = controller.can_delete_row(source_live_spec.display_rows()[1])
@@ -3317,7 +3323,6 @@ def test_manager_copied_branches_keep_display_order(
             ):
                 rows.append(index)
         select_metadata_rows(manager, rows)
-        assert len(manager._details_panel._selected_derivation_steps()) == 3
         code = manager._selected_derivation_code()
         assert code is not None
         events: list[str] = []
@@ -3404,7 +3409,6 @@ def test_manager_copied_nested_scopes_preserve_outputs_across_generated_aliases(
             ):
                 rows.append(index)
         select_metadata_rows(manager, rows)
-        assert len(manager._details_panel._selected_derivation_steps()) == 4
         code = manager._selected_derivation_code()
         assert code is not None
         namespace = _exec_generated_code(code, {"source": source, "offsets": offsets})

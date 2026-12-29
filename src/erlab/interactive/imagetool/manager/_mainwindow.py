@@ -1973,11 +1973,6 @@ class ImageToolManager(_ImageToolManagerBase):
     ) -> None:
         self._details_panel._show_load_source_details(details, node_uid=node_uid)
 
-    def _load_source_for_replay(
-        self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> tuple[str, str] | None:
-        return self._details_panel._load_source_for_replay(node)
-
     def _prompt_replay_input_name(
         self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> str | None:

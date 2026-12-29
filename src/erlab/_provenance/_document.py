@@ -7,7 +7,7 @@ import typing
 import uuid
 from collections import defaultdict
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from graphlib import TopologicalSorter
 
 import pydantic
@@ -32,7 +32,9 @@ from erlab._provenance._model import (
     ScriptInputDataRole,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
+    parse_script_inputs,
     parse_tool_provenance_operation,
+    parse_tool_provenance_spec,
     restamp_operation_groups,
     strip_partial_operation_groups,
 )
@@ -62,7 +64,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._code_trust import CodeTrustEntry
-    from erlab._provenance._replay import ReplayStore
+    from erlab._provenance._replay import ReplayStore, SelectedProvenanceScope
 
 
 class _Record(pydantic.BaseModel):
@@ -897,6 +899,165 @@ class SelectedSteps(_Record):
                 row.producer.operation, row.producer.code_owner
             )
         )
+
+
+@dataclass(frozen=True)
+class CopiedSteps:
+    """A native selection or an authored program carried by the clipboard."""
+
+    version: typing.ClassVar[int] = 4
+    spec: ToolProvenanceSpec | SelectedSteps
+    source_manager_id: str | None = None
+
+    @property
+    def steps(self) -> tuple[ReplayStep, ...]:
+        if isinstance(self.spec, SelectedSteps):
+            raise TypeError("A graph selection contains applications.")
+        current: ToolProvenanceSpec | None = self.spec
+        groups = []
+        while current is not None:
+            groups.append(current.steps)
+            primary = current.replay_primary_input
+            item = next((x for x in current.replay_inputs if x.name == primary), None)
+            current = None if item is None else item.resolved_provenance_spec()
+        return tuple(step for steps in reversed(groups) for step in steps)
+
+    @property
+    def operations(self) -> tuple[ToolProvenanceOperation, ...]:
+        if isinstance(self.spec, SelectedSteps):
+            return tuple(
+                row.producer.operation
+                for row in self.spec.lineage()
+                if isinstance(row.producer, Application)
+                and not row.producer.is_source_view
+            )
+        return tuple(step.operation for step in self.steps)
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, typing.Any]) -> CopiedSteps | None:
+        """Read applications directly. Normalize released step lists on admission."""
+        version = payload.get("version")
+        if type(version) is not int or version not in {1, 2, 3, cls.version}:
+            return None
+        if version in {3, cls.version}:
+            source_manager_id = payload.get("source_manager_id")
+            if source_manager_id is not None and not isinstance(source_manager_id, str):
+                return None
+            if version == cls.version and "selection" in payload:
+                selection = SelectedSteps.model_validate(payload["selection"])
+                selection.lineage()
+                return cls(selection, source_manager_id)
+            spec = parse_tool_provenance_spec(payload.get("provenance_spec"))
+            if spec is None or spec.kind != "script":
+                return None
+            result = cls(spec, source_manager_id)
+            return result if result.steps else None
+        if version == 1:
+            operations_payload = payload.get("operations")
+            if not isinstance(operations_payload, list):
+                return None
+            raw_steps = [{"operation": operation} for operation in operations_payload]
+            primary_input = None
+            script_inputs = ()
+            source_manager_id = None
+        else:
+            raw_steps = payload.get("steps")
+            raw_inputs = payload.get("script_inputs", [])
+            if not isinstance(raw_steps, list) or not isinstance(raw_inputs, list):
+                return None
+            primary_input = payload.get("primary_input")
+            if primary_input is not None and not isinstance(primary_input, str):
+                return None
+            if primary_input is not None:
+                ScriptInput(name=primary_input)
+            script_inputs = parse_script_inputs(raw_inputs)
+            names = {item.name for item in script_inputs}
+            if len(names) != len(script_inputs) or primary_input in names:
+                return None
+            source_manager_id = payload.get("source_manager_id")
+            if source_manager_id is not None and not isinstance(source_manager_id, str):
+                return None
+        active_name = payload.get("active_name")
+        if not isinstance(active_name, str) or not active_name:
+            active_name = "derived"
+        spec = parse_tool_provenance_spec(
+            {
+                "kind": "script",
+                "start_label": "Apply selected provenance steps",
+                "active_name": active_name,
+                "primary_input": primary_input,
+                "script_inputs": (
+                    *((ScriptInput(name=primary_input),) if primary_input else ()),
+                    *script_inputs,
+                ),
+                "steps": raw_steps,
+            }
+        )
+        if spec is None or not spec.steps:
+            return None
+        if version == 1:
+            operations = strip_partial_operation_groups(spec.operations)
+            spec = spec.model_copy(
+                update={
+                    "steps": tuple(
+                        ReplayStep(operation=operation) for operation in operations
+                    )
+                }
+            )
+        else:
+            available_names = names | ({primary_input} if primary_input else set())
+            if any(
+                name not in available_names
+                for step in spec.steps
+                for name in step.input_bindings.values()
+            ):
+                return None
+        return cls(spec, source_manager_id)
+
+    @classmethod
+    def from_selection(
+        cls, scopes: SelectedSteps | list[SelectedProvenanceScope], manager_id: str
+    ) -> CopiedSteps | None:
+        """Keep a copied program pasteable only for a single primary chain."""
+        from erlab._provenance._operations import ScriptCodeOperation
+
+        if isinstance(scopes, SelectedSteps):
+            return cls(scopes, manager_id)
+        if not scopes or any(
+            scope.input_scopes != {scope.spec.replay_primary_input: index - 1}
+            for index, scope in enumerate(scopes)
+            if index
+        ):
+            return None
+        spec = scopes[0].spec
+        for scope in scopes[1:]:
+            local = scope.spec
+            spec = local.with_replay_inputs(
+                tuple(
+                    item.model_copy(
+                        update={
+                            "node_uid": None,
+                            "node_snapshot_token": None,
+                            "revision_id": None,
+                            "resolved_revision_id": None,
+                            "source_spec": None,
+                            "provenance_spec": spec.model_dump(mode="json"),
+                        }
+                    )
+                    if item.name == local.replay_primary_input
+                    else item
+                    for item in local.replay_inputs
+                )
+            )
+        payload = cls(spec, manager_id)
+        if any(
+            not step.operation.live_applicable
+            and not isinstance(step.operation, ScriptCodeOperation)
+            and not step.input_bindings
+            for step in payload.steps
+        ):
+            return None
+        return payload
 
 
 def bind_pasted_program(
