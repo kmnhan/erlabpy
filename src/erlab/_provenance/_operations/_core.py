@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ast
+import keyword
+import textwrap
 import typing
 from dataclasses import dataclass
 
@@ -20,9 +23,106 @@ from erlab._provenance._model import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Hashable, Iterator, Mapping
+    from collections.abc import Collection, Hashable, Iterator, Mapping
 
     import xarray as xr
+
+
+class PythonOperation(ToolProvenanceOperation):
+    """A user expression or block with explicit, ordered graph operands."""
+
+    op: typing.Literal["python"] = "python"
+    code: str
+    slots: tuple[str, ...] = ()
+    history_output_name: typing.ClassVar[str] = "derived"
+
+    @pydantic.model_validator(mode="after")
+    def _validate_code(self) -> typing.Self:
+        names = ("data", "result", *self.slots)
+        if len(set(names)) != len(names) or any(
+            not name.isidentifier() or keyword.iskeyword(name) for name in self.slots
+        ):
+            raise ValueError("Expected distinct input names")
+        try:
+            body = ast.parse(self.code).body
+        except SyntaxError as exc:
+            raise ValueError(str(exc)) from exc
+        if not body:
+            raise ValueError("Enter an expression or assign the output to result.")
+        return self
+
+    def input_slots(self) -> tuple[str, ...]:
+        return self.slots
+
+    def _statements(self) -> str:
+        body = ast.parse(self.code).body
+        if len(body) == 1 and isinstance(body[0], ast.Expr):
+            return f"result = ({ast.unparse(body[0].value)})"
+        return self.code
+
+    def apply(
+        self, data: xr.DataArray, *, authorization: object | None = None
+    ) -> xr.DataArray:
+        return self.apply_with_inputs(data, {}, authorization=authorization)
+
+    def apply_with_inputs(
+        self,
+        data: xr.DataArray,
+        inputs: Mapping[str, xr.DataArray],
+        *,
+        authorization: object | None = None,
+    ) -> xr.DataArray:
+        from erlab._code_trust import execution_capability_allows
+        from erlab._provenance._replay import _run_script
+        from erlab._provenance._settings import ExecutionSettings
+        from erlab._provenance._trust import provenance_operation_code_trust_entries
+        from erlab.extensions._routine import run_stored_python
+
+        if not execution_capability_allows(
+            authorization, provenance_operation_code_trust_entries(self)
+        ):
+            raise PermissionError("This Python step requires approval.")
+        if set(inputs) != set(self.slots):
+            raise ValueError("The Python step needs its recorded inputs.")
+        return run_stored_python(
+            ExecutionSettings(),
+            _run_script,
+            (self._statements(),),
+            "result",
+            {"data": data, **inputs},
+            {},
+            True,
+        )
+
+    def derivation_label(self) -> str:
+        return "Python"
+
+    def derivation_entry(self) -> DerivationEntry:
+        return DerivationEntry(self.derivation_label(), self.code)
+
+    def _statement_replay_code_with_inputs(
+        self,
+        input_name: str,
+        inputs: Mapping[str, str],
+        *,
+        output_name: str,
+        source_name: str | None = None,
+        reserved_names: Collection[str] = (),
+    ) -> str:
+        # Keep statements local to this step. A name assigned by the user
+        # must not replace another recorded value in the exported notebook.
+        parameters = ", ".join(("data", *self.slots))
+        operands = (input_name, *(inputs[key] for key in self.slots))
+        args = ", ".join(f"{value}.copy(deep=True)" for value in operands)
+        function = "apply_step"
+        while function in (*reserved_names, *operands, output_name):
+            function += "_"
+        return (
+            f"def {function}({parameters}):\n"
+            f"{textwrap.indent(self._statements(), '    ')}\n"
+            "    return result\n\n"
+            f"{output_name} = {function}({args})"
+        )
 
 
 class ScriptCodeOperation(ToolProvenanceOperation):

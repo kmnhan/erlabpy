@@ -103,23 +103,38 @@ def _model_entries(operation, location_prefix):
     )
 
 
-_FIT_INSPECTORS = {
+def _python_entries(operation, location_prefix):
+    return (
+        create_entry(
+            feature="erlab.provenance.script-code",
+            location=location_prefix,
+            code=operation.code,
+            context={
+                "binding_names": ["data", *operation.slots],
+                "active_name": "result",
+            },
+        ),
+    )
+
+
+_CODE_INSPECTORS = {
+    "python": _python_entries,
     "fit_rows": _row_entries,
     "correct_with_edge": _edge_entries,
     "model_fit": _model_entries,
 }
 
 
-def can_store_fit_code(operation: ToolProvenanceOperation) -> bool:
+def can_store_code(operation: ToolProvenanceOperation) -> bool:
     """Use the same operations for assigning owners and inspecting code."""
-    return getattr(operation, "op", None) in _FIT_INSPECTORS
+    return getattr(operation, "op", None) in _CODE_INSPECTORS
 
 
 def code_owner_id(
     operation: ToolProvenanceOperation, owner: str | None = None
 ) -> str | None:
-    """Allocate an owner only for calculations that can contain executable fits."""
-    if can_store_fit_code(operation):
+    """Allocate an owner only for calculations that can contain user code."""
+    if can_store_code(operation):
         return owner or uuid.uuid4().hex
     return None
 
@@ -133,8 +148,8 @@ def provenance_operation_code_trust_entries(
     *,
     location_prefix: str = "operation",
 ):
-    """Return executable lmfit content stored by one operation."""
-    inspect = _FIT_INSPECTORS.get(getattr(operation, "op", ""))
+    """Return the executable content stored by one operation."""
+    inspect = _CODE_INSPECTORS.get(getattr(operation, "op", ""))
     return () if inspect is None else inspect(operation, location_prefix)
 
 
@@ -159,7 +174,7 @@ def selection_code_trust_entries(item: ToolInput | _ToolOperand):
 
 
 def provenance_operation_requires_code_trust(operation: typing.Any) -> bool:
-    """Return whether one operation can reach an lmfit code boundary."""
+    """Return whether one operation can execute user code."""
     return bool(provenance_operation_code_trust_entries(operation))
 
 

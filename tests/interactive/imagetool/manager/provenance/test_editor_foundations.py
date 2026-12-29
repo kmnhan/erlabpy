@@ -1,11 +1,9 @@
 import contextlib
 import dataclasses
-import gc
 import pathlib
 import types
 import typing
 import warnings
-import weakref
 from collections.abc import Sequence
 
 import numpy as np
@@ -1200,7 +1198,18 @@ def test_manager_provenance_operation_editor_contract_is_valid() -> None:
     provenance_editors._validate_operation_editor_contract()
 
 
-def test_manager_provenance_editor_contract_cache_tracks_derived_state() -> None:
+def test_calculation_without_dialog_or_code_cannot_enter_history(monkeypatch):
+    from erlab._provenance import _model
+
+    class MissingEditor(ToolProvenanceOperation):
+        history_output_name = "result"
+
+    monkeypatch.setitem(_model._OPERATION_TYPES, "no_editor", MissingEditor)
+    with pytest.raises(RuntimeError, match="MissingEditor"):
+        provenance_editors._validate_operation_editor_contract()
+
+
+def test_manager_provenance_editor_contract_checks_grouped_dialogs() -> None:
     class _MutableScriptDialog(imagetool_dialogs.DataTransformDialog):
         __module__ = imagetool_dialogs.__name__
         operation_types = (ScriptCodeOperation,)
@@ -1223,29 +1232,6 @@ def test_manager_provenance_editor_contract_cache_tracks_derived_state() -> None
         "_MutableScriptDialog declares ScriptCodeOperation as a grouped editor" in error
         for error in grouped_errors
     )
-
-
-def test_manager_provenance_editor_contract_cache_does_not_retain_dialogs() -> None:
-    def validate_transient_dialog() -> weakref.ReferenceType[type[object]]:
-        class _TransientScriptDialog(imagetool_dialogs.DataTransformDialog):
-            __module__ = imagetool_dialogs.__name__
-            operation_types = (ScriptCodeOperation,)
-
-            def restore_transform_operation(
-                self,
-                operation: ToolProvenanceOperation,
-            ) -> None:
-                del operation
-
-        dialog_ref = weakref.ref(_TransientScriptDialog)
-        provenance_editors._operation_editor_contract_errors()
-        _TransientScriptDialog.operation_types = ()
-        return dialog_ref
-
-    dialog_ref = validate_transient_dialog()
-    gc.collect()
-
-    assert dialog_ref() is None
 
 
 def test_manager_provenance_editor_contract_rejects_group_without_matcher() -> None:
@@ -2012,21 +1998,9 @@ def test_manager_edit_script_code_row_replaces_code(
     controller = _fake_edit_controller(_fake_edit_node(spec))
     candidates: list[ToolProvenanceSpec] = []
 
-    class FakeDialog:
-        def __init__(
-            self,
-            operation: ScriptCodeOperation,
-            _parent: QtWidgets.QWidget,
-        ) -> None:
-            assert operation.code == "derived = data_0 + 1"
-
-        def exec(self) -> int:
-            return int(QtWidgets.QDialog.DialogCode.Accepted)
-
-        def code(self) -> str:
-            return "derived = data_0 + 2"
-
-    monkeypatch.setattr(provenance_edit_controller, "_ScriptCodeEditDialog", FakeDialog)
+    monkeypatch.setattr(
+        controller, "_edited_code", lambda operation: "derived = data_0 + 2"
+    )
     monkeypatch.setattr(
         controller,
         "_validate_and_replace",
@@ -2064,17 +2038,9 @@ def test_manager_edit_nested_script_code_row_replaces_nested_code(
     controller = _fake_edit_controller(_fake_edit_node(spec))
     candidates: list[ToolProvenanceSpec] = []
 
-    class FakeDialog:
-        def __init__(self, *_args: typing.Any) -> None:
-            pass
-
-        def exec(self) -> int:
-            return int(QtWidgets.QDialog.DialogCode.Accepted)
-
-        def code(self) -> str:
-            return "derived = data + 3"
-
-    monkeypatch.setattr(provenance_edit_controller, "_ScriptCodeEditDialog", FakeDialog)
+    monkeypatch.setattr(
+        controller, "_edited_code", lambda operation: "derived = data + 3"
+    )
     monkeypatch.setattr(
         controller,
         "_validate_and_replace",
@@ -2100,20 +2066,16 @@ def test_manager_edit_script_code_trust_cancel_does_not_show_error(
     controller = _fake_edit_controller(_fake_edit_node(spec))
     failures: list[object] = []
 
-    class FakeDialog:
-        def __init__(self, *_args: typing.Any) -> None:
-            pass
-
-        def exec(self) -> int:
-            return int(QtWidgets.QDialog.DialogCode.Accepted)
-
-        def code(self) -> str:
-            return "import os\nderived = data_0 + int(os.path.exists(os.devnull))"
-
     def cancel_validate(*_args: typing.Any, **_kwargs: typing.Any) -> None:
         raise manager_widgets._TrustedProvenanceReplayCancelled
 
-    monkeypatch.setattr(provenance_edit_controller, "_ScriptCodeEditDialog", FakeDialog)
+    monkeypatch.setattr(
+        controller,
+        "_edited_code",
+        lambda operation: (
+            "import os\nderived = data_0 + int(os.path.exists(os.devnull))"
+        ),
+    )
     monkeypatch.setattr(controller, "_validate_and_replace", cancel_validate)
     monkeypatch.setattr(controller, "_show_failed", lambda *args: failures.append(args))
 

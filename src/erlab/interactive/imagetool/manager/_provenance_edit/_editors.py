@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import dataclasses
 import typing
-import weakref
 
 from qtpy import QtCore, QtWidgets
 
@@ -17,6 +16,7 @@ from erlab._provenance._operations import (
     DivideByCoordOperation,
     GaussianFilterOperation,
     NormalizeOperation,
+    PythonOperation,
     ScriptCodeOperation,
     SortByOperation,
 )
@@ -83,10 +83,35 @@ _NATIVE_TERMINAL_CURRENT_DATA_EDITORS: tuple[
 )
 
 
+def _step_code(operation: ToolProvenanceOperation) -> str:
+    """Use the step's own public names, independent of tree order or placement."""
+    if isinstance(operation, PythonOperation):
+        return operation.code
+    slots = {slot: slot for slot in operation.input_slots()}
+    try:
+        return operation.replay_code("data", output_name=None, bound_inputs=slots)
+    except NotImplementedError:
+        return operation.replay_code("data", output_name="result", bound_inputs=slots)
+
+
+def _edited_step_operation(
+    operation: ToolProvenanceOperation, code: str
+) -> ToolProvenanceOperation:
+    from erlab._provenance._model import operation_from_expression
+
+    body = ast.parse(code).body
+    slots = operation.input_slots()
+    if len(body) == 1 and isinstance(body[0], ast.Expr):
+        native = operation_from_expression(body[0].value, slots=slots)
+        if native is not None and native.input_slots() == slots:
+            return native
+    return PythonOperation(code=code, slots=slots)
+
+
 class _ScriptCodeEditDialog(QtWidgets.QDialog):
     def __init__(
         self,
-        operation: ScriptCodeOperation,
+        operation: ToolProvenanceOperation,
         parent: QtWidgets.QWidget,
     ) -> None:
         super().__init__(parent)
@@ -95,9 +120,22 @@ class _ScriptCodeEditDialog(QtWidgets.QDialog):
         self.setModal(True)
         layout = QtWidgets.QVBoxLayout(self)
 
+        if isinstance(operation, ScriptCodeOperation):
+            code = operation.code or ""
+        else:
+            code = _step_code(operation)
+            names = ", ".join(("data", *operation.input_slots()))
+            label = QtWidgets.QLabel(
+                f"Use {names} as input. Enter an expression or assign the "
+                "output to result.",
+                self,
+            )
+            label.setWordWrap(True)
+            layout.addWidget(label)
         self.code_edit = erlab.interactive.utils.PythonCodeEditor(self)
         self.code_edit.setObjectName("managerProvenanceScriptCodeEditor")
-        self.code_edit.setPlainText(operation.code or "")
+        self.code_edit.setPlainText(code)
+        self.original = self.code_edit.toPlainText()
         self.code_edit.setPlaceholderText("# Write Python code here")
         self.code_edit.setMinimumHeight(260)
         self.code_edit.setLineWrapMode(QtWidgets.QTextEdit.LineWrapMode.NoWrap)
@@ -319,60 +357,23 @@ def _operation_editor_contract_states() -> tuple[_OperationEditorContractState, 
     return tuple(states)
 
 
-def _operation_editor_contract_fingerprint(
-    states: tuple[_OperationEditorContractState, ...],
-) -> tuple[tuple[object, ...], ...]:
-    return tuple(
-        (
-            weakref.ref(state.dialog_cls),
-            state.dialog_cls.__module__,
-            state.dialog_cls.__name__,
-            state.dialog_cls.__qualname__,
-            tuple(
-                (
-                    weakref.ref(operation_type),
-                    operation_type.__module__,
-                    operation_type.__name__,
-                    operation_type.__qualname__,
-                )
-                for operation_type in state.operation_types
-            ),
-            state.kind,
-            state.supports_restore,
-            state.grouped,
-            state.group_kind,
-            state.overrides_group_matcher,
-        )
-        for state in states
+def _operation_editor_contract_errors() -> list[str]:
+    """Check both published calculations and registered dialogs outside the UI path."""
+    from erlab._provenance._model import (
+        _OPERATION_TYPES,
+        ToolProvenanceOperation,
+        _ensure_operation_catalog_loaded,
     )
 
-
-# Keep only weak class identities so runtime dialog classes remain collectible.
-_operation_editor_contract_cache: (
-    tuple[tuple[tuple[object, ...], ...], tuple[str, ...]] | None
-) = None
-
-
-def _operation_editor_contract_errors() -> list[str]:
-    global _operation_editor_contract_cache
-
+    _ensure_operation_catalog_loaded()
     states = _operation_editor_contract_states()
-    fingerprint = _operation_editor_contract_fingerprint(states)
-    cached = _operation_editor_contract_cache
-    if cached is None or cached[0] != fingerprint:
-        errors = tuple(_compute_operation_editor_contract_errors(states))
-        _operation_editor_contract_cache = (fingerprint, errors)
-    else:
-        errors = cached[1]
-    return list(errors)
-
-
-def _compute_operation_editor_contract_errors(
-    states: tuple[_OperationEditorContractState, ...],
-) -> list[str]:
-    operation_types = {
-        operation_type for state in states for operation_type in state.operation_types
+    declared = {kind for state in states for kind in state.operation_types}
+    published = {
+        kind
+        for kind in _OPERATION_TYPES.values()
+        if kind.history_output_name is not None
     }
+    operation_types = published | declared
 
     errors: list[str] = []
     group_editors: dict[str, str] = {}
@@ -433,7 +434,21 @@ def _compute_operation_editor_contract_errors(
             "grouped editor but does not override operation_group_for_edit"
             for dialog_cls in broken_grouped
         )
-        if not standalone and not grouped and not broken_grouped:
+        if standalone or grouped or broken_grouped:
+            continue
+        # Fail an incomplete dialog declaration even when the calculation
+        # could use the general code editor instead.
+        if operation_type in declared or not any(
+            getattr(operation_type, method)
+            is not getattr(ToolProvenanceOperation, method)
+            for method in (
+                "expression_code",
+                "expression_code_with_inputs",
+                "statement_code",
+                "statement_code_with_inputs",
+                "_statement_replay_code_with_inputs",
+            )
+        ):
             errors.append(f"{operation_type.__name__} has no provenance editor")
     return errors
 
@@ -449,7 +464,6 @@ def _validate_operation_editor_contract() -> None:
 def _dialog_class_for_operation(
     operation: ToolProvenanceOperation,
 ) -> type[dialogs._DataManipulationDialog] | None:
-    _validate_operation_editor_contract()
     return _standalone_editor_dialog_class_for_operation_type(type(operation))
 
 
@@ -472,7 +486,6 @@ def _dialog_match_for_operation_ref(
     # An assignment can also belong to a conversion. Give the group editor
     # only the ordered members of this block. It can reject the calculation,
     # but cannot extend it to adjacent steps or select a subset.
-    _validate_operation_editor_contract()
     block = spec._operation_block_ref(ref)
     if block is None:
         return None

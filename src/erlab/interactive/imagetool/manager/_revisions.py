@@ -75,9 +75,15 @@ class _RevisionCheckpointSource:
     # Released checkpoints have no calculation layout. A hard link or
     # Save As preserves the original physical object, including this omission.
     legacy_layout: bool = False
+    in_memory: bool = False
 
     def read_data(self, *, load_data: bool = False) -> xr.DataArray:
-        return self.reader(self.file_path, self.group_path, load_data)
+        data = self.reader(self.file_path, self.group_path, load_data or self.in_memory)
+        if self.in_memory and data.chunks is not None:
+            # A hidden memory window can share its checkpoint with a deferred
+            # reader. Do not expose the reader's chunks to an operation.
+            return data.compute()
+        return data
 
 
 @dataclass(frozen=True)
@@ -99,6 +105,9 @@ class _ProvenanceRevision:
     primary_checkpoint_required: bool = True
     output_alias: str | None = None
     input_labels: _InputLabels = ()
+    # Only a connected kernel can attest to the variable behind this frame.
+    # Never persist this association in a workspace.
+    watch: tuple[str, str] | None = None
     # Only a recaptured script outside the graph needs to name its original owner.
     program_id: str | None = None
 
@@ -344,6 +353,7 @@ class _ProvenanceRevisionStore:
         primary_checkpoint_required: bool = True,
         backing: FileVersion | None = None,
         graph_owned: bool = False,
+        watch: tuple[str, str] | None = None,
         output_alias: str | None = None,
         input_labels: _InputLabels = (),
         program_id: str | None = None,
@@ -384,6 +394,7 @@ class _ProvenanceRevisionStore:
             primary_revision_id=primary_revision_id,
             source_owner_uid=source_owner_uid,
             checkpoint=checkpoint,
+            watch=watch,
             primary_checkpoint_required=primary_checkpoint_required,
             output_alias=output_alias,
             input_labels=input_labels,
@@ -1180,8 +1191,14 @@ class _ProvenanceRevisionStore:
         checkpoint = self._records[revision_id].checkpoint
         if checkpoint is None:
             raise ValueError(f"Revision {revision_id!r} has no data checkpoint")
-        if checkpoint.source is not None and checkpoint.source.is_revision_group:
-            raise ValueError("File-backed checkpoints must use their saved group")
+        if (source := checkpoint.source) is not None:
+            if source.is_revision_group:
+                raise ValueError("File-backed checkpoints must use their saved group")
+            # A migrated checkpoint can hard-link the existing signal. Borrow
+            # its lazy wrapper without turning a metadata save into a data read.
+            return _copy_checkpoint_metadata(
+                source.reader(source.file_path, source.group_path, False)
+            )
         return _copy_checkpoint_metadata(self._captured_data(revision_id))
 
     def _reachable_ids(
@@ -1257,6 +1274,11 @@ class _ProvenanceRevisionStore:
         record = self._records[revision_id]
         if record.checkpoint is None and not restore:
             raise ValueError("Cannot bind a revision without a data checkpoint")
+        if (
+            record.checkpoint is not None
+            and (previous := record.checkpoint.source) is not None
+        ):
+            source = replace(source, in_memory=previous.in_memory)
         self._set_record(replace(record, checkpoint=_RevisionCheckpoint(source)))
         self._data.pop(revision_id, None)
 

@@ -13,6 +13,7 @@ from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 
+import xarray as xr
 from qtpy import QtCore
 
 import erlab
@@ -26,6 +27,7 @@ from erlab._provenance import (
     FileSource,
     FileVersion,
     Follow,
+    HistoryChange,
     Pin,
     ProvenanceGraph,
     Recipe,
@@ -59,12 +61,12 @@ from erlab._provenance._model import (
     FileLoadSource,
     FileReplayCall,
     failure_message,
-    operation_context,
 )
 from erlab._provenance._operations import (
     ChunkOperation,
     ComputeOperation,
     ExtensionRoutineOperation,
+    PythonOperation,
     RenameOperation,
     TransposeOperation,
 )
@@ -76,6 +78,8 @@ from erlab._provenance._records import (
     script_input_declarations,
 )
 from erlab._provenance._trust import (
+    calculation_code_trust_entries,
+    code_owner_id,
     provenance_code_trust_entries,
     provenance_operation_requires_code_trust,
     selection_code_trust_entries,
@@ -100,8 +104,6 @@ if typing.TYPE_CHECKING:
     )
     from contextlib import AbstractContextManager
 
-    import xarray as xr
-
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument, RecordedHistory
@@ -117,6 +119,7 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
+    from erlab.interactive.imagetool.viewer_state import _PreparedInputData
 
 
 def _layout_input(revision: DataRevision) -> str | None:
@@ -520,9 +523,10 @@ class _ManagedOperations(QtCore.QObject):
             )
         ):
             source = Follow(node.parent_uid, output_id=node.legacy_output_id)
-            if self.graph.image_input(node.uid) == source:
-                return self.graph.declared_inputs(node.uid)
-            return (self.graph.selection_input(source),)
+            selected = self.graph.declared_selection(node.uid)
+            if selected is None or selected.source != source:
+                selected = self.graph.selection_input(source)
+            return (selected.with_selection(node.source_spec),)
         return script_input_declarations(
             node.dependency_inputs,
             requires_live=not node.is_imagetool,
@@ -1072,20 +1076,15 @@ class _ManagedOperations(QtCore.QObject):
                 origin.backing,
                 file_name=origin.name,
                 file_dims=origin.dims,
+                preparation=area._load_preparation_operations,
                 source=(source_key, self.revisions._captured_data(source_key)),
                 display=display,
                 rollback=observation,
             )
         elif not self._adopt_recording(node, source_key, display, observation):
             with ExitStack() as rollback:
-                if node.is_imagetool and not node.has_source_binding:
-                    inputs = (
-                        self.graph.declared_inputs(uid)
-                        if uid not in self.graph
-                        and uid in self.manager._tool_graph.nodes
-                        else self.graph.resolve_inputs(self._window_inputs(node))
-                    )
-                    self.observe_inputs(inputs, rollback)
+                if node.is_imagetool and self.graph.declared_selection(uid) is None:
+                    self.observe_inputs(self.graph.declared_inputs(uid), rollback)
                 self.graph.adopt_checkpoint(
                     uid,
                     source_key,
@@ -1156,8 +1155,7 @@ class _ManagedOperations(QtCore.QObject):
 
         if not node.is_imagetool or node.output_id is not None:
             return None
-        if node.has_source_binding:
-            (parent,) = self.graph.declared_inputs(node.uid)
+        if (parent := self.graph.declared_selection(node.uid)) is not None:
             return ((None, parent.source),)
         if spec is None:
             return None
@@ -1193,8 +1191,9 @@ class _ManagedOperations(QtCore.QObject):
         supplied: tuple[xr.DataArray, ToolProvenanceSpec | None] | None = None,
     ) -> CheckpointStep:
         """Read an extension result once and retain its editor's exact snapshot."""
-        parent = node.image_source()
-        source = Follow(parent.uid, output_id=node.legacy_output_id)
+        source = self.graph.image_input(node.uid)
+        if source is None or source.output_id is None:
+            raise ValueError("This result is no longer linked to its tool.")
         snapshot = self.graph.selection_input(source)
         execution = self.manager._extensions.execution
         validate_sources: Callable[[], None] | None = None
@@ -1276,8 +1275,9 @@ class _ManagedOperations(QtCore.QObject):
             node = self.manager._tool_graph.nodes.get(program.entry_id)
             if node is None:
                 raise ValueError("An input window closed. Try the update again.")
-            if node.legacy_output_id is not None:
-                parent = node.image_source()
+            operand = self.graph.declared_selection(node.uid)
+            if operand is not None and operand.source.output_id is not None:
+                parent = self.manager._node_for_target(operand.source.entry_id)
                 if (
                     resources is None
                     or not parent.materialize_pending_workspace_payload()
@@ -1288,7 +1288,7 @@ class _ManagedOperations(QtCore.QObject):
                     return None
                 if not tool._uses_graph():
                     return self._callback_step(node, resources)
-                output_id = node.legacy_output_id
+                output_id = operand.source.output_id
                 return self.graph.plan_tool_output(
                     node.uid,
                     self.graph.tool_output(parent.uid, output_id),
@@ -1585,6 +1585,116 @@ class _ManagedOperations(QtCore.QObject):
     def installing(self, uid: str) -> bool:
         return uid in self._installing
 
+    def replace_frames(
+        self,
+        incoming: Mapping[_ManagedWindowNode, _PreparedInputData],
+        *,
+        watch: tuple[str, str] | None = None,
+        commit_watch: Callable[[], None] | None = None,
+    ) -> None:
+        """Give an observed source one protected frame, including its display cast."""
+        from erlab.interactive.imagetool._colorlevels import image_display_dtype
+        from erlab.interactive.imagetool.manager._wrapper import (
+            _ImageToolWrapper,
+            _normalize_dataarray_name,
+        )
+
+        frames: list[CapturedCheckpoint] = []
+        unobserved = {}
+
+        def commit() -> None:
+            if commit_watch is not None:
+                commit_watch()
+            for node, prepared in incoming.items():
+                if isinstance(node, _ImageToolWrapper):
+                    node.set_source_input_ndim(prepared.source_ndim)
+                    node.set_source_input_dtype(prepared.source_dtype)
+            for frame in frames:
+                self.graph.on_release(
+                    frame.revision_id, self.revisions.release_graph_result
+                )
+
+        with self.manager._workspace_controller.defer_saves(), ExitStack() as rollback:
+            for node, prepared in incoming.items():
+                uid = node.uid
+                data = prepared.data
+                if commit_watch is not None:
+                    data = data.rename(_normalize_dataarray_name(node.name)).compute()
+                if uid not in self.graph and not self.graph.declared_inputs(uid):
+                    # No calculation has read this scan. Preserve lazy acquisition.
+                    self.manager.get_imagetool(uid)
+                    unobserved[uid] = data
+                    continue
+                self.observe(node, rollback)
+                data = data.astype(image_display_dtype(data.dtype), copy=False)
+                data = self.graph.prepare_frame(uid, data)
+                key = self.revisions.add(
+                    data,
+                    source_owner_uid=uid,
+                    graph_owned=True,
+                    watch=watch,
+                )
+                rollback.callback(self.revisions.discard_unpublished, key)
+                frames.append(
+                    CapturedCheckpoint(
+                        uid,
+                        key,
+                        self.revisions._captured_data(key),
+                        display=self.graph.display_filter(uid)
+                        if commit_watch is not None
+                        else None,
+                    )
+                )
+            self.graph.replace_frames(
+                frames,
+                on_commit=commit,
+                snapshots=tuple(unobserved),
+                install_peers=self._install_snapshots(unobserved)
+                if unobserved
+                else None,
+            )
+            rollback.pop_all()
+
+    @contextmanager
+    def _install_snapshots(
+        self,
+        changes: Mapping[str, AbstractContextManager[None] | xr.DataArray],
+    ) -> Iterator[Installation]:
+        """Stage untouched windows in the same transaction as calculated results."""
+        views: list[tuple[_ManagedWindowNode, Callable[[], None]]] = []
+
+        def publish() -> None:
+            for node, deliver in views:
+                notify_after_commit(deliver)
+                notify_after_commit(
+                    node._schedule_snapshot_token_refresh, defer_refresh=True
+                )
+                if isinstance(changes[node.uid], xr.DataArray):
+                    notify_after_commit(self.manager._mark_node_data_dirty, node.uid)
+
+        with ExitStack() as restore, ExitStack() as stages:
+            for uid, change in changes.items():
+                node = self.manager._node_for_target(uid)
+                deliver = stages.enter_context(
+                    node._stage_data_installation(
+                        restore, keep_history=not isinstance(change, xr.DataArray)
+                    )
+                )
+                views.append((node, deliver))
+                with node.slicer_area.link_sync_suppressed():
+                    if isinstance(change, xr.DataArray):
+                        node.slicer_area.replace_source_data(change, auto_compute=False)
+                        node._legacy_source_history_id = None
+                        node.set_displayed_provenance(None, advance_snapshot=False)
+                        node._stage_snapshot_token()
+                    else:
+                        # The viewer can change axes without reading a whole scan.
+                        with change:
+                            node._stage_snapshot_token()
+            yield Installation(after_commit=publish)
+            stages.close()
+            restore.pop_all()
+
     def apply_layout(
         self,
         edits: Sequence[
@@ -1596,19 +1706,42 @@ class _ManagedOperations(QtCore.QObject):
         ],
     ) -> None:
         """Keep the windows and their undo transactions together until publication."""
-        with self.prepare_inputs() as rollback, ExitStack() as placements:
+        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+
+        snapshots: dict[str, AbstractContextManager[None]] = {}
+
+        with (
+            self.manager._workspace_controller.defer_saves(),
+            self.prepare_inputs() as rollback,
+            ExitStack() as placements,
+        ):
             operations = {}
             for node, operation, layout in edits:
                 uid = node.uid
                 if self.manager._tool_graph.nodes.get(uid) is not node:
                     raise RuntimeError("The destination window closed before the edit")
-                if uid in operations:
+                if uid in operations or uid in snapshots:
                     raise ValueError("Select each window only once.")
+                if (
+                    uid not in self.graph
+                    and not self.graph.declared_inputs(uid)
+                    and (
+                        not isinstance(node, _ImageToolWrapper)
+                        or not node.watched
+                        or node.slicer_area._has_delayed_acquisition
+                    )
+                ):
+                    snapshots[uid] = layout
+                    continue
                 self.observe(node, rollback)
                 operations[uid] = operation
                 self._placements[uid] = _Placement(None, None, None, layout=layout)
                 placements.callback(self._placements.pop, uid)
-            self.graph.apply_layout(operations)
+            self.graph.apply_layout(
+                operations,
+                snapshots=tuple(snapshots),
+                install_peers=self._install_snapshots(snapshots) if snapshots else None,
+            )
             rollback.pop_all()
 
     @contextmanager
@@ -1638,50 +1771,23 @@ class _ManagedOperations(QtCore.QObject):
                 review.decision
             )
 
-    def _uses_legacy_refresh(self, node: _ManagedWindowNode) -> bool:
-        if self.graph.has_recipe(node.uid):
-            return False
-        if node.has_source_binding:
-            return node.source_state != "fresh" or self.parent_selection(node) is None
-        # A script with named inputs can supply the previous graph step.
-        # A watched variable can also have a script just for export.
-        spec = node._provenance_spec
-        if spec is None:
-            return False
-        return (spec.kind == "script" and not spec.replay_inputs) or (
-            spec.kind == "file" and self._legacy_file_load(node) is None
-        )
-
     def change_calculation_layout(
         self, node: _ManagedWindowNode, operation: ChunkOperation | ComputeOperation
     ) -> None:
-        """Change the source layout before reapplying the accepted display filter."""
-        if self._uses_legacy_refresh(node):
-            area = node.slicer_area
-            spec = node.provenance_spec
-            extended = None if spec is None else spec.append_operations(operation)
-            with operation_context(operation):
-                data = operation.apply(area._data)
-            rollback = ExitStack()
-            with (
-                self.manager._workspace_controller.defer_saves(),
-                node._stage_data_installation(rollback) as publish,
-                rollback,
-            ):
-                area._install_calculation_layout(data)
-                if node.source_spec is not None:
-                    node.set_source_binding(
-                        node.source_spec.append_operations(operation),
-                        provenance_spec=extended,
-                        auto_update=node.source_auto_update,
-                        state=None,
-                    )
-                elif extended is not None:
-                    node.set_displayed_provenance(extended)
-                rollback.pop_all()
-            publish()
-            return
-        self.append_operations(node.uid, (operation,), input_role="source")
+        """Change the accepted source without accepting pending inputs."""
+        with self.prepare_inputs() as rollback:
+            self.observe(node, rollback)
+            self.graph.change_history(
+                (
+                    HistoryChange(
+                        node.uid,
+                        self.graph.source_revision(node.uid),
+                        "amend",
+                        append=(operation,),
+                    ),
+                )
+            )
+            rollback.pop_all()
 
     def layout_origin(self, key: str) -> str:
         """Trace a source back through changes that keep all values and axes."""
@@ -1914,6 +2020,33 @@ class _ManagedOperations(QtCore.QObject):
                 self._placements.pop(uid, None)
         return uid
 
+    def edit_steps(
+        self,
+        changes: Sequence[HistoryChange],
+        *,
+        files: FileReads | None = None,
+        install_peers: AbstractContextManager[Installation] | None = None,
+    ) -> None:
+        """Scope approval to the exact Python entered for each edited calculation."""
+        edits = []
+        with ExitStack() as pending:
+            for change in changes:
+                if isinstance(change.operation, PythonOperation):
+                    owner = code_owner_id(change.operation)
+                    uid = change.entry_id
+                    self._placements[uid] = _Placement(
+                        None,
+                        None,
+                        None,
+                        reviewed_entries=calculation_code_trust_entries(
+                            change.operation, owner
+                        ),
+                    )
+                    pending.callback(self._placements.pop, uid)
+                    change = replace(change, code_owner=owner)
+                edits.append(change)
+            self.graph.change_history(edits, files=files, install_peers=install_peers)
+
     def capture_displayed(self, node: _ManagedWindowNode) -> CapturedInput:
         """Read a displayed revision and its label together before running a command."""
         self.observe(node)
@@ -1985,23 +2118,23 @@ class _ManagedOperations(QtCore.QObject):
             preserve_display=input_role == "source",
         )
 
-    @staticmethod
     def parent_selection(
+        self,
         node: _ManagedWindowNode,
     ) -> tuple[str, tuple[ToolProvenanceOperation, ...]] | None:
         """Keep editor callbacks and operations that need approval with their owner."""
-        spec = node.source_spec
+        selected = self.graph.declared_selection(node.uid)
         if (
-            spec is None
-            or (source := node.image_source_uid) is None
+            selected is None
+            or selected.source_kind is None
             or any(
                 isinstance(step, ExtensionRoutineOperation)
                 or provenance_operation_requires_code_trust(step)
-                for step in spec.operations
+                for step in selected.selection
             )
         ):
             return None
-        return source, spec.operations
+        return selected.source.entry_id, selected.selection
 
     def submit(
         self,
@@ -2069,8 +2202,7 @@ class _ManagedOperations(QtCore.QObject):
                 node = self.manager._node_for_target(destination)
                 if (
                     destination in inputs
-                    and node.has_source_binding
-                    and not self.graph.has_recipe(destination)
+                    and self.graph.declared_selection(destination) is not None
                 ):
                     selection = self.parent_selection(node)
                     if selection is None:
@@ -2473,11 +2605,17 @@ class _ManagedOperations(QtCore.QObject):
                             if node.is_imagetool:
                                 if node.imagetool is None:
                                     self.manager.get_imagetool(uid)
+                                keep_history = layout is not None or (
+                                    placement is None
+                                    and node.slicer_area._can_keep_axis_history(
+                                        update.data
+                                    )
+                                )
                                 views.append(
                                     blockers.enter_context(
                                         node._stage_data_installation(
                                             rollback,
-                                            keep_history=layout is not None,
+                                            keep_history=keep_history,
                                         )
                                     )
                                 )

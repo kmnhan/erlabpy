@@ -413,7 +413,7 @@ class _PendingWorkspacePayloads:
             attrs = ds.attrs
         if (
             data_role == "displayed"
-            and (layout := attrs.get("itool_filter_chunks")) is not None
+            and (layout := attrs.get("itool_chunks")) is not None
         ):
             ds = _serialization.restore_calculation_chunks(ds, layout)
         data = ds[_persistence_constants.ITOOL_DATA_NAME].rename(name)

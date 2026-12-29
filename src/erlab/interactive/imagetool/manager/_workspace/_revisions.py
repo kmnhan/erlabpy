@@ -146,6 +146,7 @@ def capture_legacy_source(
             read_source,
             node.manager._workspace_controller._workspace_document_access(path),
             is_revision_group=False,
+            in_memory=True,
         ),
     )
 
@@ -301,7 +302,10 @@ def revision_object_writes(
         dataset.attrs["revision_data_name"] = json.dumps(
             _serialization.encode_attr_value(data.name)
         )
-        dataset.attrs["revision_chunks"] = _serialization.calculation_chunks(dataset)
+        dataset.attrs["revision_chunks"] = _serialization.calculation_chunks(
+            dataset,
+            in_memory=checkpoint.source is not None and checkpoint.source.in_memory,
+        )
         dataset.attrs[_persistence_constants.WORKSPACE_REVISION_COORDINATES_ATTR] = (
             json.dumps([_serialization.encode_attr_key(name) for name in data.coords])
         )
@@ -556,6 +560,17 @@ def _read_revision_records(
     legacy = document is None
     if document is not None and store.graph is not None:
         document.check_shared_revisions(store.graph)
+    # The window and its current source are two references to the same array.
+    # Earlier revisions retain their own recorded layouts.
+    memory_sources = {
+        document.entries[uid].source
+        for item in manifest.get("nodes", ())
+        if document is not None
+        and isinstance(item, Mapping)
+        and item.get("data_backing") == "memory"
+        and isinstance((uid := item.get("uid")), str)
+        and uid in document.entries
+    }
     parse_history = parse_legacy_history if legacy else parse_tool_provenance_spec
     records: dict[str, _ProvenanceRevision] = {}
     for entry in entries:
@@ -575,6 +590,7 @@ def _read_revision_records(
                 _read_revision_checkpoint,
                 None if source_access is None else source_access(path),
                 legacy_layout=legacy or entry.get("legacy_layout", False),
+                in_memory=revision_id in memory_sources,
             )
         primary = entry.get("primary_revision_id")
         if primary is not None and not isinstance(primary, str):

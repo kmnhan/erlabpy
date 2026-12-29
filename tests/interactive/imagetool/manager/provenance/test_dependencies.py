@@ -11566,14 +11566,19 @@ def test_rename_before_first_hidden_read(manager_context, tmp_path):
 
 
 @pytest.mark.parametrize("shown", [True, False])
-def test_workspace_reader_layout_is_private(manager_context, tmp_path, shown):
+@pytest.mark.parametrize("chunked", [True, False])
+def test_workspace_reader_layout_is_private(manager_context, tmp_path, shown, chunked):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
     scan = xr.DataArray(
         np.arange(60.0).reshape(3, 4, 5), dims=("x", "y", "z"), name="raw"
     )
+    if chunked:
+        scan = scan.chunk({"x": (1, 2), "y": (1, 3), "z": (3, 2)})
     with manager_context() as manager:
-        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(scan, auto_compute=False), show=False
+        )
         path = tmp_path / "lazy.itws"
         _reopen_history(manager, 0, path)
         tools = ToolsNamespace(manager)
@@ -11588,7 +11593,7 @@ def test_workspace_reader_layout_is_private(manager_context, tmp_path, shown):
                     graph.current_revision(manager._node_for_target(idx).uid)
                 )
                 xr.testing.assert_identical(bound, expected)
-                assert area.displayed_data.chunks is bound.chunks is None
+                assert area.displayed_data.chunks == bound.chunks == scan.chunks
             _reopen_history(manager, 0, path)
 
 

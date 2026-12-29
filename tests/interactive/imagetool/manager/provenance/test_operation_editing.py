@@ -429,7 +429,7 @@ def test_manager_metadata_history_shares_protected_values(
         qtbot.addWidget(tool)
         node = manager._node_for_target(0)
         store = manager._provenance_revisions
-        revisions = []
+        graph = manager._operations.graph
         expected = original
         for value in (20.0, 30.0):
             assert manager._metadata_editor.apply_edits(
@@ -452,27 +452,21 @@ def test_manager_metadata_history_shares_protected_values(
             xr.testing.assert_identical(node.current_public_data(), expected)
             checkpoint = store._data[node.current_revision_id]
             xr.testing.assert_identical(checkpoint, expected)
-            revisions.append((node.current_revision_id, expected))
-        assert len(store.revision_ids) == 3
-        source_revision_id = node.provenance_spec.replay_inputs[0].revision_id
-        captured = store._data[source_revision_id]
-        for revision_id, _expected in revisions:
-            checkpoint = store._data[revision_id]
+            source_revision_id, steps = graph.frame_input(node.uid)
+            assert len(steps) == 2
+            captured = store._data[source_revision_id]
             assert np.shares_memory(checkpoint.data, captured.data)
             assert np.shares_memory(checkpoint.data, tool.slicer_area.data.data)
             checkpoint.attrs["nested"]["value"] = 2
             assert captured.attrs["nested"]["value"] == 1
             checkpoint.attrs["nested"]["value"] = 1
+            xr.testing.assert_identical(graph.data(node.current_revision_id), expected)
+        revision_id = node.current_revision_id
         source.values[...] = -1.0
         with pytest.raises(ValueError, match="read-only"):
             tool.slicer_area.data.values[...] = -1.0
         xr.testing.assert_identical(store.resolve_data(source_revision_id), original)
-        for revision_id, expected in revisions:
-            record = store.get(revision_id)
-            replayed = manager._provenance_edit_controller._replay_candidate_result(
-                node, "display", record.provenance_spec
-            ).data
-            xr.testing.assert_identical(replayed, expected)
+        xr.testing.assert_identical(graph.data(revision_id), expected)
 
         controller = manager._workspace_controller
         path = tmp_path / "metadata.itws"
@@ -482,8 +476,7 @@ def test_manager_metadata_history_shares_protected_values(
         )
         restored = manager._provenance_revisions
         xr.testing.assert_identical(restored.resolve_data(source_revision_id), original)
-        for revision_id, expected in revisions:
-            xr.testing.assert_identical(restored.resolve_data(revision_id), expected)
+        xr.testing.assert_identical(restored.resolve_data(revision_id), expected)
 
 
 def test_metadata_on_a_calculation_preserves_refresh_and_revert(

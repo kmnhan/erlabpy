@@ -2172,6 +2172,19 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._apply_history_entry(entry, undo=undo)
         self._emit_change(self.sigHistoryChanged)
 
+    def _can_keep_axis_history(self, data: xr.DataArray) -> bool:
+        """Keep linked Undo and Redo when the same grid receives a new result."""
+        return (
+            self._data.sizes == data.sizes
+            and tuple(self._persistence_data().dims) == data.dims
+            and any(
+                entry.transaction_id is not None
+                and ("slice", "dims") in entry.changed_paths
+                for stack in (self._prev_states, self._next_states)
+                for entry in stack
+            )
+        )
+
     def _restore_layout(self, entry: _history.HistoryEntry, *, undo: bool) -> bool:
         """Apply the inverse of a managed axis change to its original peers."""
         from erlab._provenance._operations import TransposeOperation
@@ -2179,8 +2192,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         manager = self._manager_instance if self._in_manager else None
         if (
             manager is None
-            or (target := manager.node_from_slicer_area(self)) is None
-            or target.uid not in manager._operations.graph
+            or manager.node_from_slicer_area(self) is None
             or entry.before_state["slice"]["dims"] == entry.after_state["slice"]["dims"]
             or (
                 "stack_dim" not in self._data.dims
@@ -2949,6 +2961,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
             < erlab.interactive.options.model.io.dask.compute_threshold
         ):
             source = source.compute()
+            if self._file_path is not None:
+                self._load_preparation_operations += (ComputeOperation(),)
             if data_resource_closer is not None:
                 data_resource_closer()
                 data_resource_closer = None
@@ -4377,13 +4391,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         manager = self._manager_instance if self._in_manager else None
         if (
             manager is None
-            or (source := manager.node_from_slicer_area(self)) is None
-            or (
-                source.uid not in manager._operations.graph
-                and not source.has_source_binding
-                and not self.is_linked
-                and not self._managed_link_sync_enabled(color=False)
-            )
+            or manager.node_from_slicer_area(self) is None
             or any(
                 self.array_slicer.physical_dims[i] not in self._data.dims
                 for i in (ax1, ax2)

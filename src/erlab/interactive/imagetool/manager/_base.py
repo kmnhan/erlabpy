@@ -499,7 +499,7 @@ class _ImageToolManagerBase(QtWidgets.QMainWindow):
             node = self._child_node(uid)
         except KeyError:
             return None
-        return uid if node.has_source_binding else None
+        return uid if node.graph.dependency_status(uid) is not None else None
 
     @property
     def _reindex_lock(self) -> threading.Lock:

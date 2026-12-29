@@ -1001,11 +1001,14 @@ class FillNaOperation(ArrayMethodOperation):
 
     op: typing.Literal["fillna"] = "fillna"
     method: typing.ClassVar[str] = "fillna"
-    value: float = 0.0
+    console_patterns: typing.ClassVar[tuple[ConsoleOperationPattern, ...]] = (
+        ConsoleOperationPattern(dataarray_method="fillna", fields=("value",)),
+    )
+    value: pydantic.StrictInt | pydantic.StrictFloat = 0.0
 
     @pydantic.field_validator("value")
     @classmethod
-    def _validate_fill_value(cls, value: float) -> float:
+    def _validate_fill_value(cls, value: float) -> int | float:
         if not np.isfinite(value):
             raise ValueError("fill value must be finite")
         return value

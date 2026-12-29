@@ -104,11 +104,11 @@ def decode_tool_data_references(
     return references
 
 
-def calculation_chunks(dataset: xr.Dataset) -> str:
+def calculation_chunks(dataset: xr.Dataset, *, in_memory: bool = False) -> str:
     """Record each calculation array's chunks independently of HDF5 storage."""
     return json.dumps(
         [
-            (encode_attr_key(name), variable.chunks)
+            (encode_attr_key(name), None if in_memory else variable.chunks)
             for name, variable in dataset.variables.items()
         ]
     )

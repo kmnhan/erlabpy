@@ -1778,7 +1778,7 @@ class _DetailsPanelController:
         return owner, record.provenance_spec
 
     def _watched_checkpoint(self, key: str) -> tuple[str, ToolProvenanceSpec] | None:
-        source, recorded = self._checkpoint_origin(key)
+        source, _ = self._checkpoint_origin(key)
         if (
             not isinstance(source, _ImageToolWrapper)
             or not source._watched_connected
@@ -1792,17 +1792,14 @@ class _DetailsPanelController:
         except (ValueError, ReplayGraphError):
             return None
         # Build the input from the live binding. Never emit saved script text.
-        current = source.current_revision_id
-        if key in source.active_revision_ids():
-            spec = source._watched_root_provenance_spec()
-        elif (
-            current is not None
-            and self._manager._operations.layout_origin(current) == key
-        ):
-            spec = source._watched_input_provenance_spec()
-        else:
+        graph = self._manager._operations.graph
+        if source.uid not in graph or key != graph.frame_input(source.uid)[0]:
             return None
-        if spec is None or spec != recorded or name == spec.active_name:
+        spec = source._watched_input_provenance_spec()
+        if spec is None or name == spec.active_name:
+            return None
+        record = self._manager._provenance_revisions.get(key)
+        if record is None or record.watch != (name, source._watched_uid):
             return None
         return name, spec
 

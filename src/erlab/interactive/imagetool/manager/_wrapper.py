@@ -42,7 +42,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
-from erlab._provenance._checkpoint import checkpoint_data, has_deferred_variables
+from erlab._provenance._checkpoint import checkpoint_data
 from erlab._provenance._files import (
     _default_load_source_name,
     _deserialize_loader_kwargs,
@@ -1319,13 +1319,7 @@ class _ManagedWindowNode(QtCore.QObject):
             manual
             and name_changed
             and self.is_imagetool
-            and (
-                self.graph.declared_inputs(self.uid)
-                or (
-                    self.uid in self.graph
-                    and not self.manager._operations._uses_legacy_refresh(self)
-                )
-            )
+            and (self.graph.declared_inputs(self.uid) or self.uid in self.graph)
         ):
             from erlab._provenance._operations import RenameOperation
 
@@ -1346,6 +1340,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self._pending_workspace_preview_cache = None
         self._pending_workspace_curve_cache = None
         if name_changed:
+            if manual and self.is_imagetool:
+                self._advance_snapshot_token(defer_refresh=True)
             self._notify_change(
                 _ManagedNodeChange.PRESENTATION | _ManagedNodeChange.DEPENDENTS
             )
@@ -2435,6 +2431,13 @@ class _ManagedWindowNode(QtCore.QObject):
                 spec,
                 backing=backing,
                 graph_owned=graph_owned,
+                watch=(self._watched_varname, self._watched_uid)
+                if watched_source
+                and isinstance(self, _ImageToolWrapper)
+                and self._watched_varname is not None
+                and self._watched_uid is not None
+                and self._watched_connected
+                else None,
                 output_alias=output_alias,
                 source_owner_uid=self.uid,
                 primary_revision_id=(
@@ -2486,11 +2489,14 @@ class _ManagedWindowNode(QtCore.QObject):
         """Return the live array represented by a script-input data role."""
         if self.pending_workspace_memory_payload is not None:
             loader = self.manager._workspace_controller.loading
-            return loader._workspace_tool_reference_source_data(
+            data = loader._workspace_tool_reference_source_data(
                 self.uid,
                 data_role=data_role,
                 owner_node=self if owner_node is None else owner_node,
             )
+            # This payload represents an in-memory window. Its deferred HDF5
+            # reader must not determine the layout of a calculation.
+            return data.compute() if data.chunks is not None else data
         if (
             self.pending_workspace_payload is not None
             and not self.materialize_pending_workspace_payload()
@@ -2522,6 +2528,10 @@ class _ManagedWindowNode(QtCore.QObject):
             isinstance(self, _ImageToolWrapper)
             and self.watched
             and self._provenance_spec is None
+            and not (
+                self.uid in self.graph
+                and self.graph.has_producer(self.graph.source_revision(self.uid))
+            )
             and (
                 self.imagetool is not None or self.pending_workspace_payload is not None
             )
@@ -2537,6 +2547,7 @@ class _ManagedWindowNode(QtCore.QObject):
             isinstance(self, _ImageToolWrapper)
             and self.watched
             and self._provenance_spec is None
+            and self.has_replay_source
         ):
             if not self.materialize_pending_workspace_payload():
                 return None
@@ -3289,60 +3300,22 @@ class _ManagedWindowNode(QtCore.QObject):
                 key_prefix=("snapshot-token-refresh", self.uid), force=True
             )
 
-    def replace_external_data(
-        self,
-        data: xr.DataArray,
-        provenance: ToolProvenanceSpec | None,
-        *,
-        replay_source: xr.DataArray | None,
-        source_ndim: int,
-        source_dtype: np.dtype[typing.Any],
-        detach: bool = False,
-    ) -> None:
-        """Install an incoming scan before notifying its dependents."""
+    def detach_array(self, data: xr.DataArray) -> None:
+        """Start a new history when the console supplies an independent array."""
 
         def commit_input() -> None:
             if isinstance(self, _ImageToolWrapper):
-                self.set_source_input_ndim(source_ndim)
-                self.set_source_input_dtype(source_dtype)
-            if detach or not self.has_source_binding:
-                # Keep the old bindings until the new tokens release unused inputs.
-                self._legacy_source_history_id = None
+                self.set_source_input_ndim(data.ndim)
+                self.set_source_input_dtype(data.dtype)
 
-        if detach or (provenance is not None and not self.has_source_binding):
-            self.replace_with_detached_data(
-                checkpoint_data(data) if detach else data,
-                provenance,
-                replay_source_data=replay_source,
-                new_source=True,
-                on_commit=commit_input,
-                materialize=False,
-            )
-            return
-
-        # A tracked input already needs a checkpoint. Read delayed values
-        # before plotting so the viewer cannot fetch a different frame.
-        area = self.manager.get_imagetool(self.uid).slicer_area
-        capture = self.uid in self.graph and has_deferred_variables(data)
-        area.set_data(checkpoint_data(data) if capture else data)
-        commit_input()
-        if not self.has_source_binding and self._provenance_spec is not None:
-            self.set_displayed_provenance(None, advance_snapshot=False)
-        if not capture:
-            area._notify_source_replaced()
-            return
-
-        # Share the protected public layout after ImageTool has applied casts
-        # and axis changes. A second checkpoint would copy all the chunks.
-        key = uuid.uuid4().hex
-        self.manager._provenance_revisions.adopt_result(
-            key, self.data_for_role("displayed"), self.provenance_spec, self.uid
+        self.replace_with_detached_data(
+            checkpoint_data(data),
+            None,
+            replay_source_data=None,
+            new_source=True,
+            on_commit=commit_input,
+            materialize=False,
         )
-        self._stage_snapshot_token()
-        self.bind_graph_source(key)
-        self._publish_snapshot_token(defer_refresh=True)
-        with self._suspend_snapshot_updates():
-            area._notify_source_replaced()
 
     def replace_with_detached_data(
         self,
@@ -3853,7 +3826,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def show_source_update_dialog(
         self, *, parent: QtWidgets.QWidget | None = None
     ) -> int:
-        if not self.has_source_binding:
+        if self.graph.dependency_status(self.uid) is None:
             return int(QtWidgets.QDialog.DialogCode.Rejected)
 
         dialog = erlab.interactive.utils._ToolSourceUpdateDialog(

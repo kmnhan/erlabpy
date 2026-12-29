@@ -733,14 +733,7 @@ class ToolNamespace(_ConsoleDataHandleBase):
         else:
             if not isinstance(value, xr.DataArray):
                 raise TypeError("Supply a console result or an xarray.DataArray.")
-            self._wrapper.replace_external_data(
-                value,
-                None,
-                replay_source=None,
-                source_ndim=value.ndim,
-                source_dtype=value.dtype,
-                detach=True,
-            )
+            self._wrapper.detach_array(value)
             manager._operations.observe(self._wrapper)
         area.sigDataEdited.emit()
 

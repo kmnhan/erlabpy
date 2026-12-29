@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import html
 import logging
 import pathlib
@@ -15,7 +14,6 @@ import erlab
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import Follow, _kspace_memory
-from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._graph import (
     BatchCalculationError,
     DisplayFilter,
@@ -25,12 +23,9 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
-    compose_full_provenance,
-    full_data,
 )
 from erlab.interactive._file_loaders import builtin_file_loader_for_id
 from erlab.interactive.imagetool import _kspace_ui
-from erlab.interactive.imagetool._colorlevels import image_display_dtype
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._dialogs import (
     _BatchOperationDialog,
@@ -51,7 +46,6 @@ from erlab.interactive.imagetool.manager._window_layout import (
 from erlab.interactive.imagetool.manager._wrapper import (
     _ImageToolWrapper,
     _ManagedWindowNode,
-    _normalize_dataarray_name,
 )
 
 if typing.TYPE_CHECKING:
@@ -66,13 +60,6 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.viewer_state import _PreparedInputData
 
 logger = logging.getLogger(__name__)
-
-
-@dataclasses.dataclass(frozen=True)
-class _Replacement:
-    data: xr.DataArray
-    provenance: ToolProvenanceSpec | None = None
-    replay_source: xr.DataArray | None = None
 
 
 class _DuplicateMaterializationError(RuntimeError):
@@ -1151,38 +1138,6 @@ class _ActionsController:
             ),
         )
 
-    def _prepare_replacement(
-        self, target: int | str, source: xr.DataArray, *, watched: bool = False
-    ) -> _Replacement:
-        """Use one frame for the displayed values and the input to metadata edits."""
-        operations = self._manager._metadata_editor.preserved_assignments(target)
-        if not operations and not watched:
-            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(source)
-            return _Replacement(source)
-
-        # A live child keeps its parent binding and needs no detached replay input.
-        node = self._manager._node_for_target(target)
-        if watched or not node.has_source_binding:
-            source = source.compute()
-        display = source.astype(image_display_dtype(source.dtype), copy=False)
-        if not operations:
-            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(display)
-            return _Replacement(display)
-
-        if not node.has_source_binding:
-            display = protected_data(display)
-        spec = full_data(*operations)
-        processed = spec.apply(display).rename(display.name)
-        erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(processed)
-        if isinstance(node, _ImageToolWrapper):
-            base = node._watched_input_provenance_spec(source_input_dtype=source.dtype)
-            if base is not None:
-                # The watched variable's script includes the display cast.
-                return _Replacement(
-                    processed, compose_full_provenance(base, spec), source
-                )
-        return _Replacement(processed, spec, display)
-
     def _data_replace(
         self, data_list: list[xr.DataArray], indices: list[int | str]
     ) -> None:
@@ -1194,39 +1149,32 @@ class _ActionsController:
         if prepared_data is None:
             return
 
-        plans: list[tuple[int | str, _PreparedInputData, _Replacement | None]] = []
+        frames: dict[_ManagedWindowNode, _PreparedInputData] = {}
+        new: list[tuple[int, _PreparedInputData]] = []
         planned_next_idx = self._manager.next_idx
         for prepared, idx in zip(prepared_data, indices, strict=True):
             darr = prepared.data
             if isinstance(idx, int) and idx < 0:
                 # Negative index counts from the end
                 idx = sorted(self._manager._tool_graph.root_wrappers.keys())[idx]
-            add_new = isinstance(idx, int) and idx == planned_next_idx
-            if add_new:
-                erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(darr)
-                plans.append((idx, prepared, None))
+            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(darr)
+            if isinstance(idx, int) and idx == planned_next_idx:
+                new.append((idx, prepared))
                 planned_next_idx += 1
-                continue
-            plans.append((idx, prepared, self._prepare_replacement(idx, darr)))
-
-        data_changed = False
-        for idx, prepared, replacement in plans:
-            if replacement is None:
-                # If not yet created, add new tool.
-                if idx != self._manager.next_idx:
-                    break
-                if self._manager._data_ingress.receive_data([prepared.data], {}) != [
-                    True
-                ]:
-                    break
             else:
-                self._manager._node_for_target(idx).replace_external_data(
-                    replacement.data,
-                    replacement.provenance,
-                    replay_source=replacement.replay_source,
-                    source_ndim=prepared.source_ndim,
-                    source_dtype=prepared.source_dtype,
-                )
+                node = self._manager._node_for_target(idx)
+                if node in frames:
+                    raise ValueError("Supply one replacement per window.")
+                frames[node] = prepared
+
+        if frames:
+            self._manager._operations.replace_frames(frames)
+        data_changed = bool(frames)
+        for index, prepared in new:
+            if index != self._manager.next_idx:
+                break
+            if self._manager._data_ingress.receive_data([prepared.data], {}) != [True]:
+                break
             data_changed = True
         if data_changed:
             self._manager._sigDataReplaced.emit()
@@ -1318,11 +1266,6 @@ class _ActionsController:
             if prepared_data is None:  # pragma: no cover - no dialog is shown here
                 return
             prepared = prepared_data[0]
-            replacement = self._prepare_replacement(
-                idx,
-                prepared.data.rename(_normalize_dataarray_name(wrapper.name)),
-                watched=True,
-            )
 
             def commit_watch() -> None:
                 wrapper.set_watched_binding(
@@ -1344,17 +1287,9 @@ class _ActionsController:
                         or wrapper._watched_source_uid,
                     ),
                 )
-                wrapper.set_source_input_ndim(prepared.source_ndim)
-                wrapper.set_source_input_dtype(prepared.source_dtype)
 
-            wrapper.replace_with_detached_data(
-                replacement.data,
-                replacement.provenance,
-                replay_source_data=replacement.replay_source,
-                preserve_filter=True,
-                new_source=True,
-                on_commit=commit_watch,
-                materialize=False,
+            self._manager._operations.replace_frames(
+                {wrapper: prepared}, watch=(varname, uid), commit_watch=commit_watch
             )
         except Exception as exc:
             # The notebook variable can no longer reproduce this checkpoint.

@@ -1983,9 +1983,17 @@ class _MetadataEditorController(QtCore.QObject):
             added_operations.append(AssignAttrsOperation(attrs=added_attrs))
         if not replacements and not added_operations:
             return None
-        if not isinstance(spec, str) and not replacements and node.has_source_binding:
-            # An assignment edits the accepted image. It can run before the first
-            # read of a selection or a tool whose original settings are unknown.
+        if (
+            not isinstance(spec, str)
+            and not replacements
+            and (
+                scope == "source"
+                or not operation_refs
+                or (spec is not None and spec.kind == "script")
+            )
+        ):
+            # New assignments always edit the accepted image. The graph keeps
+            # the raw frame for editing and applies the correction on replacement.
             operations.observe(node, observations)
             spec = operations.graph.source_revision(node.uid)
         if isinstance(spec, str):
@@ -2105,43 +2113,3 @@ class _MetadataEditorController(QtCore.QObject):
             return False
         self.manager._sigDataReplaced.emit()
         return True
-
-    def preserved_assignments(
-        self, target: int | str
-    ) -> tuple[ToolProvenanceOperation, ...]:
-        node = self.manager._node_for_target(target)
-        current = node.current_public_data()
-        _, _, operation_refs = self.assignment_history(node)
-        fields: list[MetadataField] = []
-        for _ref, operation in operation_refs:
-            if isinstance(operation, AssignScalarCoordOperation) and isinstance(
-                operation.coord_name, str
-            ):
-                field = MetadataField(kind="coordinate", name=operation.coord_name)
-                if field not in fields:
-                    fields.append(field)
-            elif isinstance(operation, AssignAttrsOperation):
-                for name in operation.attrs:
-                    if isinstance(name, str):
-                        field = MetadataField(kind="attribute", name=name)
-                        if field not in fields:
-                            fields.append(field)
-        matches = self.matching_assignments(operation_refs, current, fields)
-        by_ref: dict[_AssignmentRef, list[MetadataField]] = {}
-        for field, (ref, _operation) in matches.items():
-            by_ref.setdefault(ref, []).append(field)
-        operations: list[ToolProvenanceOperation] = []
-        for ref, operation in operation_refs:
-            matched = by_ref.get(ref)
-            if not matched:
-                continue
-            if isinstance(operation, AssignAttrsOperation):
-                attrs: dict[Hashable, typing.Any] = {
-                    field.name: operation.attrs[field.name] for field in matched
-                }
-                operations.append(
-                    AssignAttrsOperation(attrs=attrs, group=operation.group)
-                )
-            else:
-                operations.append(operation)
-        return tuple(operations)

@@ -78,6 +78,7 @@ from erlab.interactive.imagetool.manager._provenance_edit._editors import (
     _NATIVE_TERMINAL_CURRENT_DATA_EDITORS,
     _ConcatOperationEditDialog,
     _dialog_match_for_operation_ref,
+    _edited_step_operation,
     _OperationDialogMatch,
     _ScriptCodeEditDialog,
     _uneditable_operation_reason,
@@ -1054,7 +1055,7 @@ class _ProvenanceEditController:
         """Keep an existing recipe or take the plain window as a new origin."""
         if self._manager._operations.graph.has_recipe(node.uid):
             return True
-        if node.has_source_binding:
+        if self._manager._operations.graph.declared_selection(node.uid) is not None:
             return self._manager._operations.parent_selection(node) is not None
         spec = node.passive_displayed_provenance_spec
         return (
@@ -1429,6 +1430,12 @@ class _ProvenanceEditController:
             return True, ""
         dialog_match = _dialog_match_for_operation_ref(spec, row.edit_ref)
         if dialog_match is None:
+            if (
+                row.application_id is not None
+                and operation.group is None
+                and not row.is_display_filter
+            ):
+                return True, ""
             reason = _uneditable_operation_reason(operation)
             return False, reason or "No editing dialog is available for this step."
         if self._operation_action_block(spec, row.edit_ref, action="edit") is None:
@@ -2322,7 +2329,7 @@ class _ProvenanceEditController:
                 operations.observe_inputs(
                     operations.graph.resolve_inputs(bindings), observations
                 )
-            operations.graph.change_history(
+            operations.edit_steps(
                 changes,
                 files=files,
                 install_peers=self._install_history_peers(edits, approval, publication),
@@ -3212,7 +3219,10 @@ class _ProvenanceEditController:
             return (replacement,)
         dialog_match = _dialog_match_for_operation_ref(spec, ref)
         if dialog_match is None:
-            raise RuntimeError("No editing dialog is available for this step")
+            if row.application_id is None:
+                raise RuntimeError("No editing dialog is available for this step")
+            replacement = self._edited_bound_operation(operation)
+            return None if replacement is None else (replacement,)
         replacements = self._edited_native_operations(
             node,
             row,
@@ -3287,7 +3297,14 @@ class _ProvenanceEditController:
             return
         dialog_match = _dialog_match_for_operation_ref(spec, ref)
         if dialog_match is None:
-            raise RuntimeError("No editing dialog is available for this step")
+            if row.application_id is None:
+                raise RuntimeError("No editing dialog is available for this step")
+            replacement = self._edited_bound_operation(operation)
+            if replacement is not None:
+                self._manager._operations.edit_steps(
+                    (HistoryChange(node.uid, row.application_id, "edit", replacement),)
+                )
+            return
         active: DisplayFilter | ToolProvenanceOperation | None = None
         if row.application_id is not None:
             active = graph.display_filter_for_edit(node.uid, row.application_id)
@@ -3723,14 +3740,27 @@ class _ProvenanceEditController:
         if shift_uid is not None:
             dialog.shift_tool_selector.set_current_uid(shift_uid)
 
-    def _edited_script_code_operation(
-        self,
-        operation: ScriptCodeOperation,
-    ) -> ScriptCodeOperation | None:
+    def _edited_code(self, operation: ToolProvenanceOperation) -> str | None:
         dialog = _ScriptCodeEditDialog(operation, self._manager)
-        if dialog.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
-            return None
-        return operation.model_copy(update={"code": dialog.code()})
+        try:
+            if dialog.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+                return None
+            code = dialog.code()
+            return code if code != dialog.original else None
+        finally:
+            dialog.deleteLater()
+
+    def _edited_bound_operation(
+        self, operation: ToolProvenanceOperation
+    ) -> ToolProvenanceOperation | None:
+        code = self._edited_code(operation)
+        return None if code is None else _edited_step_operation(operation, code)
+
+    def _edited_script_code_operation(
+        self, operation: ScriptCodeOperation
+    ) -> ScriptCodeOperation | None:
+        code = self._edited_code(operation)
+        return None if code is None else operation.model_copy(update={"code": code})
 
     def _edited_concat_operation(
         self,
@@ -4446,7 +4476,10 @@ class _ProvenanceEditController:
             if scope == "source" and (parent := node.image_source_uid) is not None:
                 parent_data = node.image_source().current_source_data()
                 graph = self._manager._operations.graph
-                selection = graph.selection_input(Follow(parent)), parent_data
+                selection = (
+                    graph.selection_input(Follow(parent)).with_selection(spec),
+                    parent_data,
+                )
             else:
                 parent_data = node.resolved_replay_source_data()
             if parent_data is None:

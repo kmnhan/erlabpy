@@ -2106,15 +2106,21 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
             replace_data(child_uid, manual)
         xr.testing.assert_identical(fetch(child_uid), manual)
 
-        assert not graph.has_recipe(child_uid)
+        # Supplying a frame overrides the values, not the live calculation.
+        assert graph.has_recipe(child_uid)
+        assert graph.followed_entries(child_uid) == {parent.uid}
         assert child_node.parent_uid == parent.uid
         updated2 = data.copy(deep=True)
         updated2.data = np.asarray(updated2.data) * 3
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated2)
 
-        assert not graph.is_stale(child_uid)
+        assert graph.is_stale(child_uid)
         xr.testing.assert_identical(fetch(child_uid), manual)
+        assert manager._operations.update(child_uid)
+        xr.testing.assert_identical(
+            fetch(child_uid), updated2.qsel.mean("x").qsel.mean("y")
+        )
         assert graph.is_stale(detached.uid)
         assert graph.is_stale(duplicated_detached.uid)
         xr.testing.assert_identical(detached_tool.slicer_area._data, detached_before)
@@ -2147,13 +2153,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
         select_child_tool(manager, child_uid)
         manager._update_info()
         assert metadata_detail_map(manager) == {}
-        # Both windows now contain replacement data with no calculation steps.
-        assert metadata_derivation_texts(manager) == []
-        assert manager._build_metadata_derivation_menu() is None
-
-        # Only the detached result still has the two Aggregate steps.
-        select_tools(manager, [1])
-        manager._update_info()
+        # The source and the updated child have no common edit target.
         assert manager.metadata_derivation_list.topLevelItemCount() == 1
         assert manager.metadata_derivation_list.topLevelItem(0).isDisabled()
         menu = manager._build_metadata_derivation_menu()

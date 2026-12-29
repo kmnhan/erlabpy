@@ -825,6 +825,76 @@ def _operation_from_self_assignment_call(
     )
 
 
+def operation_from_expression(
+    expression: ast.expr,
+    *,
+    primary: str = "data",
+    slots: tuple[str, ...] = (),
+) -> ToolProvenanceOperation | None:
+    """Match a single public call or operator without evaluating Python."""
+    from erlab._provenance._operations import ArithmeticOperation
+
+    def operand(node: ast.expr, name: str) -> bool:
+        return isinstance(node, ast.Name) and node.id == name
+
+    if isinstance(expression, ast.Call) and not slots:
+        if (
+            operand(expression.func, "abs")
+            and not expression.keywords
+            and len(expression.args) == 1
+            and operand(expression.args[0], primary)
+        ):
+            return ArithmeticOperation(symbol="abs", unary=True)
+        return _operation_from_self_assignment_call(primary, expression)
+    if (
+        isinstance(expression, ast.UnaryOp)
+        and not slots
+        and operand(expression.operand, primary)
+    ):
+        unary = {ast.UAdd: "+", ast.USub: "-", ast.Invert: "~"}.get(type(expression.op))
+        return ArithmeticOperation(symbol=unary, unary=True) if unary else None
+    if isinstance(expression, ast.BinOp):
+        left, right = expression.left, expression.right
+        symbol = {
+            ast.Add: "+",
+            ast.Sub: "-",
+            ast.Mult: "*",
+            ast.Div: "/",
+            ast.FloorDiv: "//",
+            ast.Mod: "%",
+            ast.Pow: "**",
+            ast.MatMult: "@",
+            ast.BitAnd: "&",
+            ast.BitOr: "|",
+            ast.BitXor: "^",
+        }.get(type(expression.op))
+    elif isinstance(expression, ast.Compare) and len(expression.ops) == 1:
+        left, right = expression.left, expression.comparators[0]
+        symbol = {
+            ast.Lt: "<",
+            ast.LtE: "<=",
+            ast.Gt: ">",
+            ast.GtE: ">=",
+            ast.Eq: "==",
+            ast.NotEq: "!=",
+        }.get(type(expression.ops[0]))
+    else:
+        return None
+    if symbol is None:
+        return None
+    if slots == ("other",) and operand(left, primary) and operand(right, "other"):
+        return ArithmeticOperation(symbol=symbol)
+    if slots:
+        return None
+    if operand(left, primary):
+        return ArithmeticOperation.from_scalar(symbol, _literal_node_value(right))
+    if operand(right, primary):
+        return ArithmeticOperation.from_scalar(
+            symbol, _literal_node_value(left), reflected=True
+        )
+    return None
+
+
 def _structured_operation_from_script_code(
     operation: ToolProvenanceOperation,
     *,

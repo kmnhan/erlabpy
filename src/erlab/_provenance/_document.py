@@ -51,7 +51,7 @@ from erlab._provenance._records import (
     check_output_id,
     validate_tool_selection,
 )
-from erlab._provenance._trust import can_store_fit_code
+from erlab._provenance._trust import can_store_code
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -92,7 +92,7 @@ class _Call(_Record):
 
     @pydantic.model_validator(mode="after")
     def _check_owner(self) -> typing.Self:
-        if can_store_fit_code(self.operation) != (self.code_owner is not None):
+        if can_store_code(self.operation) != (self.code_owner is not None):
             raise ValueError("Invalid calculation code owner")
         return self
 

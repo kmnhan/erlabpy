@@ -5,13 +5,13 @@ from __future__ import annotations
 import copy
 import keyword
 import typing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import xarray as xr
 
 from erlab._provenance._checkpoint import editable_data, readonly_data
 from erlab._provenance._settings import ExecutionSettings
-from erlab._provenance._trust import can_store_fit_code, code_location, code_owner_id
+from erlab._provenance._trust import can_store_code, code_location, code_owner_id
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -91,6 +91,20 @@ class DeclaredInput:
     snapshot_token: str | None = None
     name: str | None = None
     requires_live: bool = False
+    # A released ImageTool can supply the calculation before either array
+    # is read. Keep the same operation types as a tool's selected input.
+    selection: tuple[ToolProvenanceOperation, ...] = field(default=(), hash=False)
+    source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
+
+    def with_selection(self, spec: ToolProvenanceSpec | None) -> DeclaredInput:
+        if spec is None:
+            return self
+        if spec.kind not in ("full_data", "public_data", "selection"):
+            raise ValueError("A live image selection needs a single parent")
+        validate_tool_selection(spec.operations)
+        return replace(
+            self, selection=copy.deepcopy(spec.operations), source_kind=spec.kind
+        )
 
 
 @dataclass(frozen=True)
@@ -684,7 +698,7 @@ class ToolInput:
             )
         if self.code_owners:
             for step, owner in zip(self.selection, self.code_owners, strict=True):
-                if can_store_fit_code(step) != (owner is not None):
+                if can_store_code(step) != (owner is not None):
                     raise ValueError("Invalid selection code owner")
                 if owner is not None:
                     check_id(owner)

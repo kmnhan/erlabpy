@@ -2119,12 +2119,9 @@ def test_metadata_assignments_survive_live_replacement_and_update_provenance(
         assert node.replay_source_data is None
         provenance = node.displayed_provenance_spec
         assert provenance is not None
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(
-                provenance.replay_inputs[0].revision_id
-            ),
-            replacement,
-        )
+        graph = manager._operations.graph
+        frame, _ = graph.frame_input(node.uid)
+        xr.testing.assert_identical(graph.data(frame), replacement)
         replayed = manager._provenance_edit_controller._replay_candidate_result(
             node, "display", provenance
         ).data
@@ -2139,12 +2136,8 @@ def test_metadata_assignments_survive_live_replacement_and_update_provenance(
         with pytest.raises(ValueError, match="angle"):
             replace_data(0, incompatible)
         xr.testing.assert_identical(manager.get_imagetool(0).slicer_area.data, before)
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(
-                provenance.replay_inputs[0].revision_id
-            ),
-            replacement,
-        )
+        assert graph.frame_input(node.uid)[0] == frame
+        xr.testing.assert_identical(graph.data(frame), replacement)
 
 
 def test_metadata_editor_rejects_unreplayable_live_provenance_atomically(
@@ -2298,6 +2291,41 @@ def test_multi_target_replacement_preflights_preserved_metadata_atomically(
         )
 
 
+def test_replacement_failure_keeps_observed_and_unobserved_windows(
+    manager_context, monkeypatch, qtbot
+):
+    first, second = _batch_data("first"), _batch_data("second")
+    with manager_context() as manager:
+        _add_batch_tools(qtbot, manager, first, second)
+        edit = MetadataCellEdit(MetadataField(kind="coordinate", name="hv"), 95.0)
+        assert manager._metadata_editor.apply_edits({0: (edit,)})
+        observed, pending = (manager._node_for_target(i) for i in (0, 1))
+        graph = manager._operations.graph
+        key = graph.current_revision(observed.uid)
+        assert pending.uid not in graph
+        token = pending.snapshot_token
+        published = []
+        for node in (observed, pending):
+            node.slicer_area.sigSourceDataReplaced.connect(published.append)
+        install = pending.slicer_area.set_data
+
+        def reject(data, *args, **kwargs):
+            if data.name == "rejected":
+                raise ValueError("Installation failed")
+            install(data, *args, **kwargs)
+
+        monkeypatch.setattr(pending.slicer_area, "set_data", reject)
+        with pytest.raises(ValueError, match="Installation failed"):
+            manager._data_replace([first + 1, second.rename("rejected")], [0, 1])
+        assert not published
+        assert graph.current_revision(observed.uid) == key
+        assert pending.snapshot_token == token
+        xr.testing.assert_identical(
+            observed.current_public_data(), first.assign_coords(hv=95.0)
+        )
+        xr.testing.assert_identical(pending.current_public_data(), second)
+
+
 def test_multi_target_replacement_adds_consecutive_new_indices(
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -2399,8 +2427,7 @@ def test_metadata_assignments_survive_watched_variable_updates(
         node = manager._tool_graph.root_wrappers[0]
         provenance = node.displayed_provenance_spec
         assert provenance is not None
-        code = provenance.display_code()
-        assert code is not None
+        code = copy_full_code_for_uid(monkeypatch, manager, node.uid)
         namespace = _exec_generated_code(code, {"scan": replacement})
         xr.testing.assert_identical(namespace["derived"], actual)
 
@@ -2569,12 +2596,9 @@ def test_watched_metadata_assignments_retain_workspace_replay_source(
 
         node = manager._tool_graph.root_wrappers[0]
         assert node.replay_source_data is None
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(
-                node.provenance_spec.replay_inputs[0].revision_id
-            ),
-            source,
-        )
+        graph = manager._operations.graph
+        frame, _ = graph.frame_input(node.uid)
+        xr.testing.assert_identical(graph.data(frame), source)
         select_tools(manager, [0])
         manager._update_info(uid=node.uid)
         assert manager._provenance_edit_controller.can_reorder_steps()[0]
@@ -2593,12 +2617,9 @@ def test_watched_metadata_assignments_retain_workspace_replay_source(
         assert restored.watched
         assert not restored.has_replay_source
         assert restored.provenance_spec is not None
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(
-                restored.provenance_spec.replay_inputs[0].revision_id
-            ),
-            source,
-        )
+        graph = manager._operations.graph
+        frame, _ = graph.frame_input(restored.uid)
+        xr.testing.assert_identical(graph.data(frame), source)
         xr.testing.assert_identical(
             manager._provenance_edit_controller._replay_candidate_result(
                 restored, "display", restored.provenance_spec

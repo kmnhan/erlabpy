@@ -1769,12 +1769,20 @@ class _LineageController:
         authorize: ExecutionAuthorizer,
     ) -> _ProvenanceReplayResult:
         """Replay an older ImageTool against the graph's proposed input revisions."""
-        if node is not None and node.has_source_binding:
-            parent = node.image_source()
-            _, raw = inputs[Follow(parent.uid)]
+        graph = self._manager._operations.graph
+        if (
+            node is not None
+            and (selection := graph.declared_selection(node.uid)) is not None
+        ):
+            parent = self._manager._node_for_target(selection.source.entry_id)
+            _, raw = inputs[selection.source]
             data = parent._finalize_script_input_data(editable_data(raw))
-            source = node.source_spec
-            if source is None and node.source_binding is not None:
+            source = None
+            if selection.source_kind is not None:
+                source = ToolProvenanceSpec(
+                    kind=selection.source_kind, source_operations=selection.selection
+                )
+            elif node.source_binding is not None:
                 source = node.source_binding.materialize(data)
             if source is None:
                 raise ValueError(
@@ -1882,9 +1890,13 @@ class _LineageController:
         inputs: Mapping[Binding, tuple[str, xr.DataArray]],
     ) -> ToolProvenanceSpec | None:
         """Bind the description to the inputs installed in this command."""
-        if node is not None and node.has_source_binding:
-            parent = node.image_source()
-            _, raw = inputs[Follow(parent.uid)]
+        graph = self._manager._operations.graph
+        if (
+            node is not None
+            and (selection := graph.declared_selection(node.uid)) is not None
+        ):
+            parent = self._manager._node_for_target(selection.source.entry_id)
+            _, raw = inputs[selection.source]
             data = parent._finalize_script_input_data(raw)
             if node.source_binding is not None:
                 node._materialized_source_spec(data)

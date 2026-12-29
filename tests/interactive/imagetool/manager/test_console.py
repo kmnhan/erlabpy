@@ -5718,11 +5718,142 @@ def test_console_edit_individual_expression(
             "data * 3" if step == 0 else "data.clip(min=-2.0)"
         )
 
-    accept_dialog(lambda: owner.edit_row(node, row), pre_call=edit)
+    accept_dialog(lambda: owner.edit_row(row), pre_call=edit)
     expected = (scan * 3).clip(min=0.0) if step == 0 else (-scan).clip(min=-2.0)
     assert graph.current_revision(node.uid) != before
+    assert [
+        graph.revision(key).producer.operation.op
+        for key in graph.reorderable_steps(node.uid)
+    ] == ["arithmetic", "clip"]
     assert graph.live_sources(node.uid) == (tools[0].uid,)
     xr.testing.assert_identical(tools[1].data, expected)
     xr.testing.assert_identical(
         _replay_console_result(monkeypatch, manager, 1), expected
     )
+
+
+def test_edit_code_binds_both_recorded_inputs(
+    console_source, accept_dialog, monkeypatch, tmp_path
+):
+    import os
+
+    manager, tools, scan = console_source
+    other = scan * 2
+    manager.add_imagetool(itool(other, manager=False, execute=False), show=False)
+    tools.itool((tools[0] + tools[1]).clip(min=0), manager=True, execute=False)
+    node = manager._node_for_target(2)
+    manager._set_metadata_node(node)
+    graph = manager._operations.graph
+
+    def first_step(graph, uid):
+        clip = graph.revision(graph.source_revision(uid)).producer
+        return clip.inputs[0][1]
+
+    step = first_step(graph, node.uid)
+    original = graph.revision(step).producer
+    row = next(
+        row for row in node.derivation_display_rows if row.application_id == step
+    )
+    editor = manager._provenance_edit_controller
+    assert editor.can_edit_row(row)[0]
+    errors = []
+    monkeypatch.setattr(editor, "_show_failed", lambda title, exc: errors.append(exc))
+    code = "import os\nresult = (other - data / 2).assign_attrs(worker=os.getpid())"
+
+    def edit(text):
+        accept_dialog(
+            lambda: editor.edit_row(row),
+            pre_call=lambda dialog: dialog.code_edit.setPlainText(text),
+        )
+
+    before = graph.current_revision(node.uid)
+    edit("data.missing_method()")
+    assert errors
+    assert graph.current_revision(node.uid) == before
+    xr.testing.assert_identical(tools[2].data, (scan + other).clip(min=0))
+    edit(code)
+    assert len(errors) == 1, errors[-1]
+    saved = graph.revision(first_step(graph, node.uid)).producer
+    assert saved.inputs == original.inputs
+    assert saved.operation.code == code
+    assert saved.code_owner
+    assert tools[2].data.attrs["worker"] != os.getpid()
+    expected = (other - scan / 2).clip(min=0)
+    xr.testing.assert_equal(tools[2].data, expected)
+    xr.testing.assert_equal(_replay_console_result(monkeypatch, manager, 2), expected)
+    with pytest.raises(PermissionError):
+        saved.apply({key: graph.data(key) for _, key in saved.inputs})
+
+    path = tmp_path / "code.itws"
+    manager._workspace_controller.saving._save_workspace_document(path)
+    assert manager._workspace_controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    graph = manager._operations.graph
+    restored = manager._node_for_target(2)
+    assert graph.followed_entries(restored.uid) == {
+        manager._node_for_target(i).uid for i in (0, 1)
+    }
+    assert (
+        graph.revision(first_step(graph, restored.uid)).producer.operation.code == code
+    )
+    manager._data_replace([scan * 3], [0])
+    assert manager._operations.update(restored.uid)
+    xr.testing.assert_equal(
+        restored.current_public_data(), (other - scan * 1.5).clip(min=0)
+    )
+
+
+def test_unchanged_python_editor_does_not_replay(
+    console_source, monkeypatch, accept_dialog
+):
+    manager, tools, _ = console_source
+    tools.itool(tools[0].mean("alpha"), manager=True, execute=False)
+    node = manager._node_for_target(1)
+    manager._set_metadata_node(node)
+    graph = manager._operations.graph
+    key = graph.current_revision(node.uid)
+    row = next(row for row in node.derivation_display_rows if row.application_id == key)
+    editor = manager._provenance_edit_controller
+    assert editor.can_edit_row(row)[0]
+
+    def fail(*args, **kwargs):
+        pytest.fail("An unchanged step should not resolve or evaluate any input.")
+
+    monkeypatch.setattr(graph, "change_history", fail)
+    monkeypatch.setattr(graph, "data", fail)
+    monkeypatch.setattr(
+        manager._workspace_controller, "issue_code_execution_capability", fail
+    )
+    accept_dialog(lambda: editor.edit_row(row))
+    assert graph.current_revision(node.uid) == key
+
+
+def test_edit_shared_expression_uses_each_selected_owners_input(
+    console_source, monkeypatch, accept_dialog
+):
+    manager, tools, scan = console_source
+    manager.add_imagetool(itool(scan + 2, manager=False, execute=False), show=False)
+    for index in (0, 1):
+        tools.itool(-tools[index], manager=True, execute=False)
+    select_tools(manager, [2, 3])
+    graph = manager._operations.graph
+    targets = []
+    for index in (2, 3):
+        node = manager._node_for_target(index)
+        key = graph.current_revision(node.uid)
+        row = next(r for r in node.derivation_display_rows if r.application_id == key)
+        targets.append((node.uid, row))
+    editor = manager._provenance_edit_controller
+    assert editor.can_edit_rows(targets)[0]
+    errors = []
+    monkeypatch.setattr(editor, "_show_failed", lambda title, exc: errors.append(exc))
+    accept_dialog(
+        lambda: editor.edit_rows(targets),
+        pre_call=lambda dialog: dialog.code_edit.setPlainText("data**2 + 7"),
+    )
+    assert not errors
+    for index, data in enumerate((scan, scan + 2)):
+        xr.testing.assert_equal(tools[index + 2].data, data**2 + 7)
+        uid = targets[index][0]
+        assert graph.followed_entries(uid) == {manager._node_for_target(index).uid}

@@ -1163,7 +1163,7 @@ def test_itool_dataset_metadata_fields_roundtrip(qtbot, tmp_path: pathlib.Path) 
         "itool_window_state",
         "erlab_version",
         "itool_provenance_spec",
-        "itool_filter_chunks",
+        "itool_chunks",
     }
     assert ds.attrs["itool_title"] == "saved scan"
     assert ds.attrs["itool_name"] == "scan"

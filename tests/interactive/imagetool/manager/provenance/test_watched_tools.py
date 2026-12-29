@@ -2712,14 +2712,15 @@ def test_watched_transpose_exports_the_public_view(manager_context, monkeypatch)
             "_checkpoint_name",
             lambda *_: pytest.fail("Expected the watched variable"),
         )
-        for frame in (scan, scan + 2):
+        for name, frame in (("scan", scan), ("incoming", scan + 2)):
             if frame is not scan:
-                manager._data_watched_update("scan", "kernel", frame)
+                manager._data_watched_update(name, "kernel", frame)
+            node.name = "cut"
             manager._flush_idle_work(force=True)
             manager._set_metadata_node(node)
             manager._metadata_copy_full_action.trigger()
             assert len(copied) == 1
-            namespace = _exec_generated_code(copied.pop(), {"scan": frame})
+            namespace = _exec_generated_code(copied.pop(), {name: frame})
             shown = node.slicer_area.displayed_data
-            xr.testing.assert_identical(shown, frame.T.astype(float).rename("scan"))
+            xr.testing.assert_identical(shown, frame.T.astype(float).rename("cut"))
             xr.testing.assert_identical(namespace["derived"], shown)
