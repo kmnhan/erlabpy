@@ -4641,9 +4641,7 @@ def test_signed_tool_input_refresh_publishes_trust_when_applied(
         controller._set_workspace_code_trust(signed)
         before = manager._provenance_revisions.revision_ids
 
-        updated = manager._lineage_controller._refresh_tool_inputs(
-            uid, allow_recorded=True
-        )
+        updated = manager._operations.update(uid)
         assert updated is (outcome == "synchronous")
         if outcome != "synchronous":
             assert manager._workspace_state.code_trust == signed

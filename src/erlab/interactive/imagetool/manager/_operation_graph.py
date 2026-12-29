@@ -84,6 +84,7 @@ from erlab._provenance._trust import (
     provenance_operation_requires_code_trust,
     selection_code_trust_entries,
 )
+from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._source_labels import window_source_label
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
@@ -101,6 +102,7 @@ if typing.TYPE_CHECKING:
         EvaluatedCalculation,
         FilterPreview,
         ToolRequest,
+        _ReloadGroup,
     )
     from erlab._provenance._model import (
         ScriptInput,
@@ -294,8 +296,7 @@ class _ManagedOperations(QtCore.QObject):
 
     def _refresh_declared(self, uid: str) -> None:
         """Supply a deferred editor or checkpoint when the graph schedules Auto."""
-        node = self.manager._node_for_target(uid)
-        node._update_from_parent_source(automatic=True)
+        self.update(uid, automatic=True)
 
     def _schedule_update(self, callback: Callable[[], None]) -> None:
         def run() -> None:
@@ -1045,6 +1046,14 @@ class _ManagedOperations(QtCore.QObject):
         node = self.manager._tool_graph.nodes.get(uid)
         tool = None if node is None else node.tool_window
         return tool is not None and tool._source_refresh_deferred
+
+    def holds_checkpoint(self, uid: str, key: str) -> bool:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return (
+            node is not None
+            and not self.manager._workspace_state.loading_depth
+            and node.current_revision_id == key
+        )
 
     def observe_input(self, uid: str, undo: ExitStack) -> None:
         self.observe(self.manager._node_for_target(uid), undo)
@@ -2659,35 +2668,61 @@ class _ManagedOperations(QtCore.QObject):
             protected_data(update.data), **kwargs
         )
 
-    def _reload(
+    def window_loaded(self, uid: str) -> bool:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return node is not None and node.window is not None
+
+    def open_window(self, uid: str) -> bool:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return (
+            node is not None
+            and node.materialize_pending_workspace_payload()
+            and node.window is not None
+        )
+
+    def apply_editor_inputs(
         self,
         uid: str,
-        reloaded_uids: set[str] | None,
-        additional: Sequence[str],
-        also_open: Sequence[str],
+        resolved: dict[str, xr.DataArray],
+        refreshed: tuple[ScriptInput, ...],
+        commit: Callable[[ProvenanceGraph | None], None],
     ) -> bool:
+        node = self.manager._child_node(uid)
+        tool = node.tool_window
+        if tool is None or self.manager._operations is not self:
+            return False
 
-        def choose_destination(
-            updates: Mapping[str, xr.DataArray], targets: tuple[str, ...]
-        ) -> typing.Literal["replace"] | dict[str, str] | None:
-            match self.manager._lineage_controller._choose_reload_commit(updates):
-                case "replace":
-                    return "replace"
-                case "new":
-                    return {key: self.manager._next_node_uid() for key in targets}
-                case _:
-                    return None
-
-        return (
-            self.graph.reload(
-                uid,
-                choose_destination=choose_destination,
-                reloaded_uids=reloaded_uids,
-                additional=additional,
-                also_open=also_open,
+        def accept() -> None:
+            commit(
+                node.graph
+                if self.manager._tool_graph.nodes.get(uid) is node
+                and node.tool_window is tool
+                else None
             )
-            is not None
+
+        updated = tool._apply_inputs(
+            resolved,
+            refreshed,
+            on_commit=accept,
+            publication_context=self.manager._workspace_controller.local_provenance_change,
         )
+        node._sync_input_readers()
+        node._notify_change(_ManagedNodeChange.ROW)
+        return updated
+
+    def show_reload_problem(self, problem: str) -> None:
+        erlab.interactive.utils._show_reload_unavailable_dialog(self.manager, problem)
+
+    def choose_destination(
+        self, updates: Mapping[str, xr.DataArray], targets: tuple[str, ...]
+    ) -> typing.Literal["replace"] | dict[str, str] | None:
+        match self.manager._lineage_controller._choose_reload_commit(updates):
+            case "replace":
+                return "replace"
+            case "new":
+                return {key: self.manager._next_node_uid() for key in targets}
+            case _:
+                return None
 
     def update(
         self,
@@ -2695,29 +2730,24 @@ class _ManagedOperations(QtCore.QObject):
         *,
         reload: bool = False,
         reloaded_uids: set[str] | None = None,
-        additional: Sequence[str] = (),
-        also_open: Sequence[str] = (),
         automatic: bool = False,
+        if_needed: bool = False,
+        group: _ReloadGroup | None = None,
+        continuations: tuple[str, ...] = (),
     ) -> bool:
+        if uid not in self.manager._tool_graph.nodes:
+            return False
         try:
-            with self.prepare_inputs() as observations:
-                for target in (uid, *additional):
-                    if target not in self.graph:
-                        self.observe(
-                            self.manager._node_for_target(target), observations
-                        )
-                if reload:
-                    problem = self.graph.reload_problem(uid)
-                    if problem is not None:
-                        erlab.interactive.utils._show_reload_unavailable_dialog(
-                            self.manager, problem
-                        )
-                        return False
-                    if not self._reload(uid, reloaded_uids, additional, also_open):
-                        return False
-                else:
-                    if self.graph.refresh(uid, automatic=automatic) is None:
-                        return False
+            if not self.graph.request_update(
+                uid,
+                reload=reload,
+                reloaded_uids=reloaded_uids,
+                automatic=automatic,
+                if_needed=if_needed,
+                group=group,
+                continuations=continuations,
+            ):
+                return False
         except (CancelledError, _TrustedProvenanceReplayCancelled):
             return False
         except Exception as exc:

@@ -30,12 +30,10 @@ from erlab._provenance._model import (
     rebase_script_input_node_uids,
     rebase_script_inputs_node_uids,
 )
-from erlab._provenance._replay import ReplayGraphError
 from erlab._provenance._revisions import _remap_provenance_revision_ids
 from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import execution_capability_allows
-from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._widgets import (
     _DEPENDENCY_STATUS_LABELS,
     _DEPENDENCY_STATUS_TOOLTIPS,
@@ -54,7 +52,6 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._checkpoint import FileReads
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._execution import ExecutionAuthorizer
-    from erlab._provenance._graph import _ReloadGroup
     from erlab._provenance._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
@@ -65,7 +62,6 @@ logger = logging.getLogger(__name__)
 class _LineageController:
     def __init__(self, manager: ImageToolManager) -> None:
         self._manager = manager
-        self._tool_input_refresh_uids: set[str] = set()
         self._remove_confirmation_dialog: QtWidgets.QMessageBox | None = None
         self._remove_confirmation_finished_callback: Callable[[int], None] | None = None
 
@@ -316,131 +312,6 @@ class _LineageController:
     def _has_recorded_script_input(self, script_input: ScriptInput) -> bool:
         return self._manager._provenance_revisions.has_input_value(script_input)
 
-    def _request_input(
-        self, kind: str, uid: str, target: str, reloaded: set[str]
-    ) -> bool:
-        """Dispatch the graph's next request, which can open a deferred editor."""
-        if kind == "reload":
-            self._reload_target(uid, reloaded_uids=reloaded)
-            return uid in reloaded
-        if kind == "refresh":
-            return self._refresh_source_chain_to_uid(uid)
-        return self._refresh_tool_inputs(
-            uid,
-            allow_recorded=True,
-            continuation_uids=() if target == uid else (target,),
-            reloaded_uids=reloaded,
-        )
-
-    def _refresh_tool_inputs(
-        self,
-        target_uid: str,
-        *,
-        allow_recorded: bool,
-        continuation_uids: Sequence[str] = (),
-        force_live_reload: bool = False,
-        reloaded_uids: set[str] | None = None,
-    ) -> bool:
-        graph = self._manager._operations.graph
-        reloaded_uids = set() if reloaded_uids is None else reloaded_uids
-        if target_uid in reloaded_uids:
-            return True
-        if graph.has_calculation(target_uid):
-            return self._manager._operations.update(
-                target_uid, reload=force_live_reload, reloaded_uids=reloaded_uids
-            )
-        if target_uid in self._tool_input_refresh_uids:
-            return False
-        self._tool_input_refresh_uids.add(target_uid)
-        try:
-            node = self._manager._child_node(target_uid)
-            tool = node.tool_window
-            inputs = graph.editor_inputs(target_uid)
-
-            def fail_refresh() -> bool:
-                graph.discard_source_refreshes((target_uid,), failed=True)
-                return False
-
-            def defer_refresh() -> bool:
-                for continuation_uid in continuation_uids:
-                    graph.queue_source_refresh(
-                        target_uid,
-                        continuation_uid,
-                    )
-                return False
-
-            if tool is None or not inputs:
-                return fail_refresh()
-            if tool._source_refresh_deferred:
-                return defer_refresh()
-
-            plan = self._manager._operations.graph.plan_inputs(
-                inputs,
-                target_node_uid=target_uid,
-                allow_recorded=allow_recorded,
-                mode="reload" if force_live_reload else "refresh",
-            )
-            plan = plan.prepare(
-                graph,
-                self._request_input,
-                allow_recorded=allow_recorded,
-                reloaded_uids=reloaded_uids,
-            )
-            if plan == "deferred":
-                return defer_refresh()
-            if plan == "failed":
-                return fail_refresh()
-            try:
-                resolved, refreshed_inputs, commit = graph.read_editor_inputs(
-                    plan,
-                    authorize=self._provenance_execution_authorizer(
-                        reason="reload this tool input"
-                    ),
-                    allow_recorded=allow_recorded,
-                    reloaded_uids=reloaded_uids if force_live_reload else None,
-                )
-
-                def accept() -> None:
-                    commit(
-                        node.graph
-                        if self._manager._tool_graph.nodes.get(target_uid) is node
-                        and node.tool_window is tool
-                        else None
-                    )
-
-                updated = tool._apply_inputs(
-                    resolved,
-                    refreshed_inputs,
-                    on_commit=accept,
-                    publication_context=(
-                        self._manager._workspace_controller.local_provenance_change
-                    ),
-                )
-            except _TrustedProvenanceReplayCancelled:
-                return fail_refresh()
-            except Exception as exc:
-                if not isinstance(exc, ReplayGraphError):
-                    logger.exception(
-                        "Failed to update %s from named Manager inputs", tool.tool_name
-                    )
-                node._set_source_state("unavailable")
-                return fail_refresh()
-
-            node._sync_input_readers()
-            if updated:
-                self._resume_pending_source_refreshes(target_uid)
-            elif tool.source_state != "fresh":
-                if tool._source_refresh_deferred:
-                    defer_refresh()
-                else:
-                    fail_refresh()
-            node._notify_change(_ManagedNodeChange.ROW)
-            if updated:
-                reloaded_uids.add(target_uid)
-            return updated
-        finally:
-            self._tool_input_refresh_uids.discard(target_uid)
-
     def _script_input_unavailable_reason(
         self,
         script_input: ScriptInput,
@@ -519,8 +390,7 @@ class _LineageController:
         sources: set[str] = set()
         graph = self._manager._operations.graph
         for node in nodes:
-            if graph.has_calculation(node.uid):
-                sources.update(graph.followed_entries(node.uid))
+            sources.update(graph.followed_entries(node.uid))
             # A figure can still refresh an embedded snapshot even when its
             # source is absent from the graph and the tool data references.
             if node.tool_window is not None:
@@ -787,46 +657,10 @@ class _LineageController:
             uid
         ) is None and self._reload_target(uid)
 
-    def _reload_target(
-        self,
-        target: int | str,
-        target_uids: Sequence[str] = (),
-        *,
-        reloaded_uids: set[str] | None = None,
-    ) -> bool:
+    def _reload_target(self, target: int | str) -> bool:
         uid = self._manager._node_for_target(target).uid
-        success, _ = self._manager._operations.graph.request_reloads(
-            (uid,),
-            self._launch_reload,
-            self._refresh_source_chain_to_uid,
-            reloaded=reloaded_uids,
-            continuations=target_uids,
-        )
+        success, _ = self._manager._operations.graph.request_reloads((uid,))
         return success
-
-    def _launch_reload(
-        self, group: _ReloadGroup, children: tuple[str, ...], reloaded: set[str]
-    ) -> bool:
-        operations = self._manager._operations
-        uid = group.entries[0]
-        if operations.graph.needs_editor(uid):
-            return self._refresh_tool_inputs(
-                uid,
-                allow_recorded=True,
-                continuation_uids=children,
-                force_live_reload=True,
-                reloaded_uids=reloaded,
-            )
-        return operations.update(
-            uid,
-            reload=True,
-            reloaded_uids=reloaded,
-            additional=(
-                *group.entries[1:],
-                *operations.graph.reload_selections(group.entries, children),
-            ),
-            also_open=group.also_open,
-        )
 
     def show_selected_source_updates(self) -> None:
         """Offer the same update as the status badge on a result or tool."""
@@ -835,14 +669,7 @@ class _LineageController:
 
     def _refresh_source_chain_to_uid(self, uid: str) -> bool:
         """Let one graph request plan all prerequisites of a manual update."""
-        graph = self._manager._operations.graph
-        if not graph.has_calculation(uid) and graph.source_state(uid) == "fresh":
-            return uid in self._manager._tool_graph.nodes
-        return self._request_update(uid)
-
-    def _request_update(self, uid: str) -> bool:
-        node = self._manager._tool_graph.nodes.get(uid)
-        return node is not None and node._update_from_parent_source()
+        return self._manager._operations.update(uid, if_needed=True)
 
     def _resume_pending_source_refreshes(
         self,
@@ -851,7 +678,9 @@ class _LineageController:
         require_self_refresh: bool = False,
     ) -> bool:
         return self._manager._operations.graph.resume_source_refreshes(
-            uid, self._request_update, require_self_refresh=require_self_refresh
+            uid,
+            self._manager._operations.update,
+            require_self_refresh=require_self_refresh,
         )
 
     def show_selected(self) -> None:
@@ -901,9 +730,7 @@ class _LineageController:
         if disk_targets is not None and not self.confirm_disk_reload(uids):
             return False
         try:
-            _, skipped = self._manager._operations.graph.request_reloads(
-                uids, self._launch_reload, self._refresh_source_chain_to_uid
-            )
+            _, skipped = self._manager._operations.graph.request_reloads(uids)
         except CycleError:
             erlab.interactive.utils._show_reload_unavailable_dialog(
                 self._manager,

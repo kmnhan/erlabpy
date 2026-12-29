@@ -685,7 +685,7 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
         # The next reload must respect both direct pins and pins in a
         # saved input, regardless of how the workspace represented them.
         (data + 400).to_netcdf(path, engine="h5netcdf", mode="w")
-        assert manager._lineage_controller._reload_target(node.index, ())
+        assert manager._lineage_controller._reload_target(node.index)
         xr.testing.assert_identical(
             node.slicer_area._data,
             (data + (400 if pin_at is None else 200)).isel(x=slice(1, 3)),

@@ -2177,10 +2177,10 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
 
         source._set_source_auto_update(False)
         if manual_reload:
-            assert not manager._lineage_controller._reload_target(
-                source_uid,
-                (target_uid,),
+            success, _ = manager._operations.graph.request_reloads(
+                (source_uid,), continuations=(target_uid,)
             )
+            assert not success
 
         source.finish_deferred_update()
 
@@ -2930,8 +2930,8 @@ def test_managed_input_reload_uses_live_data_without_code_authorization(
             state="stale",
         )
         monkeypatch.setattr(
-            manager._lineage_controller,
-            "_authorize_provenance_execution",
+            manager._workspace_controller,
+            "issue_code_execution_capability",
             lambda *_args, **_kwargs: pytest.fail(
                 "live managed input requested code authorization"
             ),
@@ -4772,11 +4772,10 @@ def test_managed_input_reload_cancellation_preserves_state(
 
         def _cancel_trust(*_args, **_kwargs) -> None:
             asked.append(True)
-            raise manager_widgets._TrustedProvenanceReplayCancelled
 
         monkeypatch.setattr(
-            manager._lineage_controller,
-            "_authorize_provenance_execution",
+            manager._workspace_controller,
+            "issue_code_execution_capability",
             _cancel_trust,
         )
 
@@ -11336,9 +11335,7 @@ def test_rebuilt_tool_input_captures_follow_adoption(
         tool.set_script_inputs((binding,), primary_input="data")
         store = manager._provenance_revisions
         initial = store.revision_ids
-        refreshed = manager._lineage_controller._refresh_tool_inputs(
-            uid, allow_recorded=True
-        )
+        refreshed = manager._operations.update(uid)
         assert refreshed is (outcome == "accept")
         if outcome == "accept":
             captured = tool.script_inputs[0].revision_id
@@ -11411,9 +11408,7 @@ def test_pending_displayed_inputs_own_checkpoints_through_collection_and_save(
         source.slicer_area.apply_filter_operation(
             GaussianFilterOperation(sigma={"x": 0.5}), emit_edited=True
         )
-        assert not manager._lineage_controller._refresh_tool_inputs(
-            target_uid, allow_recorded=True
-        )
+        assert not manager._operations.update(target_uid)
         transaction = tool._input_state().pending
         assert transaction is not None
         captured = transaction.script_inputs[0].revision_id
@@ -11493,9 +11488,7 @@ def test_failed_workspace_import_keeps_existing_accepted_input_transaction(
             (ScriptInput(name="data", data_role="source", provenance_spec=fallback),),
             primary_input="data",
         )
-        assert not manager._lineage_controller._refresh_tool_inputs(
-            uid, allow_recorded=True
-        )
+        assert not manager._operations.update(uid)
         transaction = tool._input_state().pending
         assert transaction is not None
         captured = transaction.script_inputs[0].revision_id

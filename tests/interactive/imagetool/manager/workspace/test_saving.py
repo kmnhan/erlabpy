@@ -1361,9 +1361,10 @@ def test_manager_workspace_captures_lazy_input_before_source_changes(
         )
 
 
+@pytest.mark.parametrize("reopen_first", [False, True])
 @pytest.mark.parametrize("released", [False, True])
 def test_manager_reload_retains_exact_pinned_input_and_shares_current_checkpoint(
-    tmp_path, test_data, manager_context, monkeypatch, released
+    tmp_path, test_data, manager_context, monkeypatch, released, reopen_first
 ):
     path = tmp_path / "refreshed.itws"
     source = tmp_path / "scan.h5"
@@ -1400,6 +1401,16 @@ def test_manager_reload_retains_exact_pinned_input_and_shares_current_checkpoint
                 active_name="derived",
             ),
         )
+        # A reader can be saved before the first reload of its input.
+        if reopen_first:
+            manager._workspace_controller.saving._save_workspace_document(path)
+            assert manager._workspace_controller.loading._load_workspace_file(
+                path, replace=True, associate=True, mark_dirty=False, select=False
+            )
+            registry = manager._provenance_revisions
+            xr.testing.assert_identical(registry.resolve_data(first), expected)
+            manager.get_imagetool(0)
+            node = manager._node_for_target(0)
         slicer = node.slicer_area
         revisions = []
         for increment in (10, 20, 30):

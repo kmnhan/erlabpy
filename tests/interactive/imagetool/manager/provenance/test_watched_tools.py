@@ -2372,9 +2372,7 @@ def test_manager_dntool_source_refresh_is_responsive_and_atomic(
         parent.slicer_area.replace_source_data(updated)
         qtbot.wait_until(lambda: tool.source_state == "stale")
         try:
-            assert not manager._lineage_controller._refresh_tool_inputs(
-                uid, allow_recorded=True
-            )
+            assert not manager._operations.update(uid)
             qtbot.wait_until(entered.is_set)
             assert tool._source_refresh_deferred
             assert manager._operations.graph.pending_request(uid) is not None
@@ -2469,9 +2467,7 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
         qtbot.wait_until(lambda: tool.source_state == "stale")
         latest = data + 200
         try:
-            assert not manager._lineage_controller._refresh_tool_inputs(
-                uid, allow_recorded=True
-            )
+            assert not manager._operations.update(uid)
             qtbot.wait_until(entered.is_set)
             graph = manager._operations.graph
             request = graph.pending_request(uid)

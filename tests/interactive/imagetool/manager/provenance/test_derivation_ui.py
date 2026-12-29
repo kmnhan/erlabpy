@@ -4095,7 +4095,7 @@ def test_bound_replacement_rejects_unconfirmed_history(
         assert child.source_state == "fresh"
         return
     assert child.source_state == "stale"
-    assert child._update_from_parent_source()
+    assert child.manager._operations.update(child.uid)
     xr.testing.assert_identical(child.current_source_data(), changed)
 
 

@@ -3106,7 +3106,7 @@ def test_manager_workspace_roundtrip_recursive_nested_imagetools(
             replace_data(0, updated)
 
         qtbot.wait_until(lambda: loaded_child.source_state == "stale", timeout=5000)
-        assert loaded_child._update_from_parent_source() is True
+        assert loaded_child.manager._operations.update(loaded_child.uid) is True
         xr.testing.assert_identical(
             manager.get_imagetool(child_uid).slicer_area._data.rename(None),
             updated.qsel.mean("x").rename(None),

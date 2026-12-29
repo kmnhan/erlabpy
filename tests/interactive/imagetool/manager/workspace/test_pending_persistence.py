@@ -1823,8 +1823,8 @@ def test_legacy_toolwindow_reload_applies_source_spec_once(
         assert fallback == compose_full_provenance(parent_provenance, source_spec)
 
         monkeypatch.setattr(
-            manager._lineage_controller,
-            "_authorize_provenance_execution",
+            manager._workspace_controller,
+            "issue_code_execution_capability",
             lambda *_args, **_kwargs: pytest.fail(
                 "file fallback must not request code authorization"
             ),
@@ -1835,17 +1835,11 @@ def test_legacy_toolwindow_reload_applies_source_spec_once(
             auto_update=child.tool_window.source_auto_update,
             state="stale",
         )
-        assert manager._lineage_controller._refresh_tool_inputs(
-            child_uid,
-            allow_recorded=True,
-        )
+        assert manager._operations.update(child_uid)
 
         xr.testing.assert_identical(child.tool_window.tool_data, resolved)
         assert child.tool_window.script_inputs[0].parsed_source_spec() == source_spec
-        assert manager._lineage_controller._refresh_tool_inputs(
-            child_uid,
-            allow_recorded=True,
-        )
+        assert manager._operations.update(child_uid)
         xr.testing.assert_identical(child.tool_window.tool_data, resolved)
 
 

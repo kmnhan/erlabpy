@@ -770,7 +770,7 @@ def test_recorded_restore_reuses_checkpoint_without_orphan(
         xr.testing.assert_identical(node.current_public_data(), original)
         child = manager._node_for_target(child_uid)
         assert child.source_state == "stale"
-        assert child._update_from_parent_source()
+        assert child.manager._operations.update(child.uid)
         xr.testing.assert_identical(
             child.current_public_data(), original.qsel.mean("x")
         )

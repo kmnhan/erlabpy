@@ -665,7 +665,7 @@ def test_reverting_filter_preserves_an_independent_invalidation(calculation, tmp
     controller._drain_workspace_deferred_events()
     assert graph.is_stale(editor)
     assert all(graph.is_stale(uid) for uid in results)
-    assert manager._node_for_target(editor)._update_from_parent_source()
+    assert manager._operations.update(editor)
     assert not graph.is_stale(editor)
 
 
@@ -724,7 +724,7 @@ def test_completed_refit_publishes_inputs_once(calculation, qtbot, monkeypatch):
         BoxcarFilterOperation(size={tool.tool_data.dims[0]: 3}), emit_edited=True
     )
     manager._workspace_controller._drain_workspace_deferred_events()
-    assert not manager._node_for_target(editor)._update_from_parent_source()
+    assert not manager._operations.update(editor)
     qtbot.wait_until(lambda: not tool._source_refresh_deferred, timeout=20000)
     assert graph.current_revision(editor) != before
     assert published == [
@@ -752,7 +752,7 @@ def test_reverted_refit_restores_the_accepted_scan(calculation, monkeypatch, tmp
     )
     controller = manager._workspace_controller
     controller._drain_workspace_deferred_events()
-    assert not manager._node_for_target(editor)._update_from_parent_source()
+    assert not manager._operations.update(editor)
     assert tool._source_refresh_deferred
     # A callback without this worker's request cannot complete the pending fit.
     tool.finalize_source_refresh()
@@ -1843,9 +1843,7 @@ def test_new_input_without_a_result_survives_reopen(calculation, qtbot, tmp_path
     source_uid = source.uid
     source.slicer_area.replace_source_data(source.current_public_data() * 2)
     controller._drain_workspace_deferred_events()
-    assert manager._lineage_controller._refresh_tool_inputs(
-        editor, allow_recorded=False
-    )
+    assert manager._operations.update(editor, automatic=True)
 
     def check():
         graph = manager._operations.graph
@@ -2402,7 +2400,6 @@ def _reject_manager_input_resolution(monkeypatch, manager):
     def unexpected(*args, **kwargs):
         pytest.fail("The Manager tried to resolve the inputs of a graph calculation")
 
-    monkeypatch.setattr(manager._lineage_controller, "_refresh_tool_inputs", unexpected)
     monkeypatch.setattr(manager._operations.graph, "read_editor_inputs", unexpected)
 
 
@@ -4282,7 +4279,7 @@ def test_incomplete_update_preserves_result(
         manager._set_metadata_node(manager._node_for_target(next(iter(results))))
         manager.metadata_provenance_page.update_button.click()
     else:
-        assert not manager._node_for_target(editor)._update_from_parent_source()
+        assert not manager._operations.update(editor)
         assert tool._source_refresh_deferred
         if isinstance(tool, Fit2DTool):
             accepted = graph.tool_application(editor)

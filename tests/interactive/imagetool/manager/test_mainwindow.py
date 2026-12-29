@@ -9980,10 +9980,7 @@ def test_manager_full_data_childtool_updates_follow_transposed_view(
             itool(replaced, manager=True, replace=0)
 
         qtbot.wait_until(lambda: child.source_state == "stale", timeout=5000)
-        assert manager._lineage_controller._refresh_tool_inputs(
-            child_uid,
-            allow_recorded=False,
-        )
+        assert manager._operations.update(child_uid, automatic=True)
         xarray.testing.assert_identical(child.tool_data, parent_tool.slicer_area.data)
 
         child.set_script_inputs(
@@ -10070,7 +10067,7 @@ def test_manager_legacy_selection_child_keeps_source_spec_after_coordinate_shift
             replace_data(0, shifted)
 
         qtbot.wait_until(lambda: loaded_child.source_state == "stale", timeout=5000)
-        assert loaded_child._update_from_parent_source() is True
+        assert loaded_child.manager._operations.update(loaded_child.uid) is True
         child_data = manager.get_imagetool(child_uid).slicer_area._data.rename(None)
         xarray.testing.assert_identical(
             child_data,

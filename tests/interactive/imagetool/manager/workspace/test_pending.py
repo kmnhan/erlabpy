@@ -2764,10 +2764,7 @@ def test_pending_workspace_toolwindow_restores_named_input_dependencies(
         assert restored.source_state == "stale"
         assert restored.primary_input == "data"
 
-        assert manager._lineage_controller._refresh_tool_inputs(
-            child_uid,
-            allow_recorded=False,
-        )
+        assert manager._operations.update(child_uid, automatic=True)
         assert restored.source_state == "fresh"
         xr.testing.assert_identical(restored.tool_data, data)
         xr.testing.assert_identical(restored._last_inputs["weights"], updated_weights)

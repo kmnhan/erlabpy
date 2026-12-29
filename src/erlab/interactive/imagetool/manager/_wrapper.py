@@ -3362,53 +3362,6 @@ class _ManagedWindowNode(QtCore.QObject):
         self.manager._mark_node_data_dirty(self.uid)
         self._notify_change(_ManagedNodeChange.ROW | _ManagedNodeChange.INFO)
 
-    def _update_from_parent_source(self, *, automatic: bool = False) -> bool:
-        """Supply missing windows for a graph update or a callback-only tool."""
-        operations = self.manager._operations
-        graph = operations.graph
-        if graph.has_calculation(self.uid):
-            return operations.update(self.uid, automatic=automatic)
-        if not graph.declared_inputs(self.uid):
-            return False
-        if self.window is None and self.pending_workspace_payload is None:
-            if not automatic and not graph.auto_blockers(self.uid):
-                self._set_source_state("unavailable")
-            return False
-        if (
-            self.is_imagetool
-            and self.has_source_binding
-            and not (parent := self.image_source()).is_imagetool
-        ):
-            if not parent.materialize_pending_workspace_payload():
-                self._set_source_state("unavailable")
-                return False
-            if graph.has_calculation(parent.uid):
-                if graph.entry(parent.uid).preview_unavailable:
-                    self._set_source_state("unavailable")
-                    return False
-            else:
-                if self.output_id is not None and automatic and self.imagetool is None:
-                    return False
-                if parent.uid in graph.auto_blockers(
-                    self.uid
-                ) and not self.manager._lineage_controller._refresh_tool_inputs(
-                    parent.uid, allow_recorded=True, continuation_uids=(self.uid,)
-                ):
-                    return False
-        if not self.materialize_pending_workspace_payload():
-            self._set_source_state("unavailable")
-            return False
-        if self.tool_window is not None:
-            if graph.has_calculation(self.uid):
-                return operations.update(self.uid, automatic=automatic)
-            if automatic and self.tool_window._source_refresh_deferred:
-                graph.queue_source_refresh(self.uid, self.uid, automatic=True)
-                return False
-            return self.manager._lineage_controller._refresh_tool_inputs(
-                self.uid, allow_recorded=not automatic
-            )
-        return operations.update(self.uid, automatic=automatic)
-
     def _source_update_dialog_state(
         self,
     ) -> _source_state_type | typing.Literal["missing_result"]:

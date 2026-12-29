@@ -2131,6 +2131,7 @@ class ProvenanceGraph:
         # Only windows without a calculation need a declaration. All readers
         # share the same reverse edges, including while a workspace is hidden.
         self._declared: dict[str, _PendingReader] = {}
+        self._updating_editors: set[str] = set()
         self._pending_refreshes: dict[str, dict[str, bool]] = {}
         self.checkpoints = checkpoints
         if checkpoints is not None:
@@ -2204,27 +2205,7 @@ class ProvenanceGraph:
             if publication is not None and key in publication.visible:
                 pending[key] = publication.visible[key]
                 continue
-            if key in pending:
-                continue
-            if key not in self._revisions:
-                # A reader may pin a released file before its window enters
-                # the graph. Keep the very same revision when the file first
-                # becomes a live source. No file or array read is required.
-                store = self.checkpoints
-                if publication is not None or store is None or not store.has_data(key):
-                    continue
-                row = store.get(key)
-                if row is None or row.provenance_spec is None:
-                    continue
-                load = self.checkpoint_file(row.provenance_spec)
-                if load is None:
-                    continue
-                data = store.graph_checkpoint(key)
-                stored = CapturedCheckpoint(
-                    row.source_owner_uid or key, key, data, load
-                ).stored_revision()
-                self._revisions[key] = stored
-                pending[key] = hold(key, data)
+            if key not in self._revisions or key in pending:
                 continue
             payload = self._checkpoint_payload(key)
             if payload is None:
@@ -2234,7 +2215,25 @@ class ProvenanceGraph:
 
     def retain_inputs(self, owner: object, keys: Iterable[str]) -> None:
         """Replace one reader's operands only after acquiring all the new values."""
-        self._set_reader_inputs(owner, self._reader_inputs(keys))
+        # A reader can pin the current file before the first Reload. Admit
+        # that open source once. A closed file belongs to its saved program.
+        store, host = self.checkpoints, self._resources
+        roots = tuple(keys)
+        with ExitStack() as undo:
+            if store is not None and host is not None:
+                for key in roots:
+                    if key in self._revisions or (row := store.get(key)) is None:
+                        continue
+                    uid = row.source_owner_uid
+                    if (
+                        uid is not None
+                        and uid not in self
+                        and host.holds_checkpoint(uid, key)
+                        and self.checkpoint_file(row.provenance_spec) is not None
+                    ):
+                        host.observe_input(uid, undo)
+            self._set_reader_inputs(owner, self._reader_inputs(roots))
+            undo.pop_all()
 
     def _set_reader_inputs(
         self, owner: object, pending: dict[str, _VisibleRevision]
@@ -6756,16 +6755,186 @@ class ProvenanceGraph:
                 else:
                     pending.append(parent)
 
+    def request_update(
+        self,
+        uid: str,
+        *,
+        reload: bool,
+        automatic: bool,
+        if_needed: bool,
+        group: _ReloadGroup | None,
+        continuations: tuple[str, ...],
+        reloaded_uids: set[str] | None,
+    ) -> bool:
+        """Use the accepted calculation or the entry's initial declaration."""
+        host = self._resources
+        if host is None:
+            raise RuntimeError("An interactive update requires an active workspace")
+        if not self.has_calculation(uid):
+            if if_needed and self.source_state(uid) == "fresh":
+                return True
+            # A selection can read a callback's data or one of its outputs.
+            source = self.image_input(uid)
+            if source is not None:
+                parent = source.entry_id
+                if self.needs_editor(parent):
+                    if (
+                        source.output_id is not None
+                        and automatic
+                        and not host.window_loaded(uid)
+                    ):
+                        return False
+                    if not host.open_window(parent):
+                        self.set_checkpoint_stale(uid, stale=True, unavailable=True)
+                        return False
+                    if parent in self.auto_blockers(uid) and not host.update(
+                        parent, continuations=(uid,)
+                    ):
+                        return False
+                if parent in self and self.entry(parent).preview_unavailable:
+                    self.set_checkpoint_stale(uid, stale=True, unavailable=True)
+                    return False
+            if (not reload or self.needs_editor(uid)) and not host.open_window(uid):
+                if not automatic and not self.auto_blockers(uid):
+                    self.set_checkpoint_stale(uid, stale=True, unavailable=True)
+                return False
+            if self.needs_editor(uid):
+                if automatic and host.editor_busy(uid):
+                    self.queue_source_refresh(uid, uid, automatic=True)
+                    return False
+                return self._refresh_editor(
+                    uid,
+                    reload=reload,
+                    allow_recorded=not automatic,
+                    continuations=continuations,
+                    reloaded=set() if reloaded_uids is None else reloaded_uids,
+                )
+
+        additional: tuple[str, ...] = ()
+        if group is not None:
+            additional = (
+                *group.entries[1:],
+                *self.reload_selections(group.entries, continuations),
+            )
+        with host.prepare_inputs() as observations:
+            for target in (uid, *additional):
+                if target not in self:
+                    host.observe_input(target, observations)
+            if not reload:
+                return self.refresh(uid, automatic=automatic) is not None
+            if (problem := self.reload_problem(uid)) is not None:
+                host.show_reload_problem(problem)
+                return False
+            return (
+                self.reload(
+                    uid,
+                    choose_destination=host.choose_destination,
+                    reloaded_uids=reloaded_uids,
+                    additional=additional,
+                    also_open=() if group is None else group.also_open,
+                )
+                is not None
+            )
+
+    def _request_input(
+        self, kind: str, uid: str, target: str, reloaded: set[str]
+    ) -> bool:
+        if kind == "reload":
+            self.request_reloads((uid,), reloaded=reloaded)
+            return uid in reloaded
+        host = self._resources
+        if host is None:
+            return False
+        if kind == "refresh":
+            return host.update(uid, if_needed=True)
+        return host.update(
+            uid,
+            reloaded_uids=reloaded,
+            continuations=() if target == uid else (target,),
+        )
+
+    def _refresh_editor(
+        self,
+        uid: str,
+        *,
+        reload: bool,
+        allow_recorded: bool,
+        continuations: tuple[str, ...],
+        reloaded: set[str],
+    ) -> bool:
+        """Resolve an extension's declared inputs and queue any deferred work."""
+        host = self._resources
+        if uid in reloaded:
+            return True
+        if host is None or uid in self._updating_editors:
+            return False
+        self._updating_editors.add(uid)
+        try:
+            inputs = self.editor_inputs(uid)
+            plan: InputPlan | typing.Literal["deferred", "failed"]
+            if not inputs:
+                plan = "failed"
+            elif host.editor_busy(uid):
+                plan = "deferred"
+            else:
+                plan = self.plan_inputs(
+                    inputs,
+                    target_node_uid=uid,
+                    allow_recorded=allow_recorded,
+                    mode="reload" if reload else "refresh",
+                ).prepare(
+                    self,
+                    self._request_input,
+                    allow_recorded=allow_recorded,
+                    reloaded_uids=reloaded,
+                )
+            if plan != "deferred" and plan != "failed":
+                try:
+                    values, refreshed, commit = self.read_editor_inputs(
+                        plan,
+                        allow_recorded=allow_recorded,
+                        reloaded_uids=reloaded if reload else None,
+                    )
+                    accepted = host.apply_editor_inputs(uid, values, refreshed, commit)
+                except CancelledError:
+                    self.discard_source_refreshes((uid,), failed=True)
+                    return False
+                except Exception as exc:
+                    from erlab._provenance._replay import ReplayGraphError
+
+                    if not isinstance(exc, ReplayGraphError):
+                        logging.getLogger(__name__).exception(
+                            "Could not update tool inputs"
+                        )
+                    self.set_checkpoint_stale(uid, stale=True, unavailable=True)
+                    self.discard_source_refreshes((uid,), failed=True)
+                    return False
+                if accepted:
+                    self.resume_source_refreshes(uid, host.update)
+                    reloaded.add(uid)
+                    return True
+                if self.source_state(uid) == "fresh":
+                    return False
+            if plan == "deferred" or host.editor_busy(uid):
+                for continuation in continuations:
+                    self.queue_source_refresh(uid, continuation)
+            else:
+                self.discard_source_refreshes((uid,), failed=True)
+            return False
+        finally:
+            self._updating_editors.discard(uid)
+
     def request_reloads(
         self,
         targets: Sequence[str],
-        launch: Callable[[_ReloadGroup, tuple[str, ...], set[str]], bool],
-        refresh: Callable[[str], bool],
         *,
         reloaded: set[str] | None = None,
         continuations: Sequence[str] = (),
     ) -> tuple[bool, bool]:
         """Report success and whether any dependents had to wait."""
+        host = self._resources
+        if host is None:
+            raise RuntimeError("An interactive reload requires an active workspace")
         selected: dict[str, list[str]] = {}
         for uid in targets:
             root = self.reload_target(uid)
@@ -6785,7 +6954,9 @@ class ProvenanceGraph:
                 continue
             uid = group.entries[0]
             waiting = tuple(child for key in group.entries for child in selected[key])
-            if uid not in done and not launch(group, waiting, done):
+            if uid not in done and not host.update(
+                uid, reload=True, group=group, continuations=waiting, reloaded_uids=done
+            ):
                 success = False
                 if self.deferred_editor(uid) is not None:
                     for child in waiting:
@@ -6797,7 +6968,7 @@ class ProvenanceGraph:
                 continue
             for child in waiting:
                 if child not in done:
-                    success &= refresh(child)
+                    success &= host.update(child, if_needed=True)
         return success and not skipped, skipped
 
     def reload_selections(
@@ -8484,7 +8655,6 @@ class ProvenanceGraph:
         self,
         plan: InputPlan,
         *,
-        authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None],
         allow_recorded: bool,
         reloaded_uids: set[str] | None,
     ) -> tuple[
@@ -8515,7 +8685,7 @@ class ProvenanceGraph:
             extension_loader_executor=None
             if self._resources is None
             else self._resources.replay_loader,
-            authorize=authorize,
+            authorize=self._approval,
             allow_recorded=allow_recorded,
             _capture_input_revision=functools.partial(
                 store.capture_rebuilt_input, revisions, source_owner_uid=uid
