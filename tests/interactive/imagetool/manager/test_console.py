@@ -1767,6 +1767,8 @@ def test_manager_console_child_window_divide_uses_public_nonuniform_dims(
     "calculate",
     [
         lambda scan: (-scan).clip(min=-3),
+        lambda scan: abs(5 - scan),
+        lambda scan: scan[{"alpha": slice(1, 4)}][..., ::2].T.compute(),
         lambda scan: (-scan).isel(alpha=slice(1, None)).clip(min=-3),
         lambda scan: (-scan) ** 2,
         lambda scan: 2.0 ** (-scan),
@@ -2287,6 +2289,9 @@ def test_manager_console_unsupported_calls_require_snapshot(console_source):
         lambda a: a.shift(alpha=1),
         lambda a: a.roll(alpha=1),
         lambda a: a.coarsen(alpha=2).mean(skipna=True),
+        lambda a: a + xr.ones_like(scan),
+        lambda a: np.add(a, np.array([1.0])),
+        lambda a: a.assign_coords(first=a.alpha, second=a.eV),
     ):
         with pytest.raises(TypeError, match="snapshot"):
             calculate(tools[0])
@@ -2297,8 +2302,49 @@ def test_manager_console_unsupported_calls_require_snapshot(console_source):
         np.add.reduce(tools[0])
     with pytest.raises(TypeError, match="snapshot"):
         tools.itool(tools[0] + 1, manager=True, rad2deg=True)
+    with pytest.raises(TypeError, match="snapshot"):
+        tools.itool([tools[0], tools[0] + 1], manager=True)
+    with pytest.raises(TypeError, match="snapshot"):
+        tools.apply(xr.concat, [tools[0], scan], dim="source")
     assert manager.ntools == 1
     xr.testing.assert_identical(tools[0].data, scan)
+
+
+def test_console_invalid_indexing_does_not_change_source(console_source):
+    manager, tools, scan = console_source
+    source = tools[0]
+    mask = source > 0
+    graph = manager._operations.graph
+    before = graph.current_revision(source.uid)
+    with pytest.raises(IndexError):
+        _ = source[..., ...]
+    with pytest.raises(IndexError):
+        _ = source[:, :, :]
+    with pytest.raises(TypeError, match="snapshot"):
+        _ = source[mask]
+    assert graph.current_revision(source.uid) == before
+    xr.testing.assert_identical(source.data, scan)
+
+
+def test_console_apply_replaces_last_window_and_replays_shift(
+    console_source, monkeypatch
+):
+    manager, tools, scan = console_source
+    manager.add_imagetool(itool(scan + 1, manager=False, execute=False), show=False)
+    target = tools[1].uid
+    step = float(scan.eV[1] - scan.eV[0]) / 2
+    options = {"along": "eV", "mode": "grid-constant"}
+    shift = erlab.analysis.transform.shift
+    result = tools.apply(shift, tools[0], step, **options)
+    tools.apply(itool, tools.apply(np.negative, result), manager=True, replace=[-1])
+    expected = -shift(scan, step, **options)
+    assert manager.ntools == 2
+    assert tools[1].uid == target
+    assert manager._operations.graph.followed_entries(target) == {tools[0].uid}
+    xr.testing.assert_identical(tools[1].data, expected)
+    xr.testing.assert_identical(
+        _replay_console_result(monkeypatch, manager, 1), expected
+    )
 
 
 @pytest.mark.parametrize("options", [{}, {"join": "inner", "combine_attrs": "drop"}])
@@ -5838,6 +5884,26 @@ def test_edit_code_binds_both_recorded_inputs(
         restored.current_public_data(), (other - scan * 1.5).clip(min=0)
     )
 
+    manager._set_metadata_node(restored)
+    current = first_step(graph, restored.uid)
+    used = graph.revision(current).producer.inputs
+    row = next(
+        r for r in restored.derivation_display_rows if r.application_id == current
+    )
+
+    def use_native_expression(dialog):
+        assert dialog.code() == code
+        dialog.code_edit.setPlainText("result = data - other")
+
+    accept_dialog(lambda: editor.edit_row(row), pre_call=use_native_expression)
+    native = graph.revision(first_step(graph, restored.uid)).producer
+    assert native.operation == ArithmeticOperation(symbol="-")
+    assert native.inputs == used
+    assert not native.code_owner
+    xr.testing.assert_equal(
+        restored.current_public_data(), (scan * 3 - other).clip(min=0)
+    )
+
 
 def test_unchanged_python_editor_does_not_replay(
     console_source, monkeypatch, accept_dialog
@@ -5928,6 +5994,30 @@ def test_root_update_uses_loaded_input(console_source, qtbot, accept_dialog, rou
     qtbot.wait_until(lambda: not graph.is_stale(result.uid))
     xr.testing.assert_identical(tools[1].data, -(scan + 5))
     assert graph.auto_enabled(result.uid) == (route == "auto")
+
+
+def test_closed_console_source_keeps_its_data_without_update_controls(
+    console_source, accept_dialog, monkeypatch
+):
+    manager, tools, scan = console_source
+    tools.itool(-tools[0], manager=True, execute=False)
+    result = manager._node_for_target(1)
+    manager.remove_imagetool(0)
+    manager._flush_idle_work(force=True)
+    assert manager.dependency_status_for_uid(result.uid) == "missing"
+
+    def close(dialog):
+        assert dialog.auto_update_check.isHidden()
+        assert dialog.save_button.isHidden()
+        assert dialog.update_button.isHidden()
+        dialog.cancel_button.click()
+
+    accept_dialog(result.show_source_update_dialog, accept_call=close)
+    warnings = _record_reload_unavailable_dialog(monkeypatch)
+    assert not manager._lineage_controller.confirm_disk_reload([result.uid])
+    assert len(warnings) == 1
+    xr.testing.assert_identical(result.current_public_data(), -scan)
+    xr.testing.assert_identical(_replay_console_result(monkeypatch, manager, 1), -scan)
 
 
 def test_result_update_and_file_reload_are_distinct(
@@ -6055,7 +6145,7 @@ def test_edit_saved_console_expression_before_denoising(
         coords={"alpha": np.arange(8.0), "eV": np.arange(8.0)},
     )
     scan[2, 3] = np.nan
-    denoise = DenoiseOperation(resize=(8, 8), tta=False, num_threads=1)
+    denoise = DenoiseOperation(resize=(8, 8), tta=True, num_threads=1)
     smooth = GaussianFilterOperation(sigma={"alpha": 1.1, "eV": 0.6})
     curve = ImageDerivativeOperation(
         method="curvature1d", kwargs={"along": "alpha", "a0": 1.0}

@@ -3274,6 +3274,20 @@ def test_better_axis_item_preserves_negative_axis_scale_si_prefix(qtbot) -> None
     ]
 
 
+def test_standalone_tool_reload_uses_its_own_input_resolver(qtbot):
+    original = xr.DataArray([1.0, 2.0], dims="x")
+    tool = _PersistentTool(original)
+    qtbot.addWidget(tool)
+    inputs = (ScriptInput(name="data"),)
+    tool.set_script_inputs(inputs, primary_input="data")
+    tool._set_input_resolver(lambda: ({"data": original + 3}, inputs))
+    tool._tool_file_menu.aboutToShow.emit()
+    assert tool.reload_data_action.isEnabled()
+    tool.reload_data_action.trigger()
+    xr.testing.assert_identical(tool.tool_data, original + 3)
+    assert tool.source_state == "fresh"
+
+
 def test_tool_window_reload_refresh_ignores_deleted_file_menu(qtbot) -> None:
     tool = erlab.interactive.utils.ToolWindow()
     qtbot.addWidget(tool)

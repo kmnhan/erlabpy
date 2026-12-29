@@ -35,6 +35,7 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._operations import (
     AffineCoordOperation,
+    ArithmeticOperation,
     AssignAttrsOperation,
     AssignScalarCoordOperation,
     ConcatOperation,
@@ -53,6 +54,7 @@ from erlab._provenance._operations import (
     LeadingEdgeOperation,
     ModelFitOperation,
     NormalizeOperation,
+    PythonOperation,
     QSelAggregationOperation,
     QSelOperation,
     RemoveMeshOperation,
@@ -65,7 +67,10 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
-from erlab._provenance._trust import provenance_code_trust_entries
+from erlab._provenance._trust import (
+    provenance_code_trust_entries,
+    provenance_operation_code_trust_entries,
+)
 from erlab.interactive._fit1d import Fit1DTool
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive._mesh import MeshTool
@@ -98,6 +103,7 @@ from tests.interactive.imagetool.manager.helpers import (
 )
 from tests.interactive.imagetool.manager.provenance._common import (
     _add_file_replay_tool,
+    _authorize_execution,
     _authorize_local_edit,
     _fake_edit_controller,
     _fake_edit_node,
@@ -4450,6 +4456,75 @@ def test_manager_multi_operation_editor_rejects_stale_anchor() -> None:
             node,
             dataclasses.replace(row, edit_ref=missing_ref, replay_ref=missing_ref),
         )
+
+
+@pytest.mark.parametrize(
+    ("code", "slots"),
+    [
+        ("abs(data)", ()),
+        ("-data", ()),
+        ("result = 10 - data", ()),
+        ("data <= 0", ()),
+        ("data - other", ("other",)),
+        ("result = data > other", ("other",)),
+    ],
+)
+def test_edited_arithmetic_uses_native_operands(code, slots):
+    data = xr.DataArray([-1.0, 2.0], dims="x")
+    inputs = dict.fromkeys(slots, data * 2)
+    original = PythonOperation(code="data", slots=slots)
+    edited = provenance_editors._edited_step_operation(original, code)
+    assert isinstance(edited, ArithmeticOperation)
+    assert edited.input_slots() == slots
+    assert not provenance_operation_code_trust_entries(edited)
+    statement = code if code.startswith("result") else f"result = {code}"
+    expected = _exec_generated_code(statement, {"data": data, **inputs})["result"]
+    xr.testing.assert_identical(edited.apply_with_inputs(data, inputs), expected)
+
+
+@pytest.mark.parametrize(
+    "code", ["other - data", "data ** 2", "data if other is None else other"]
+)
+def test_python_edit_keeps_input_order_and_approval(code):
+    original = ArithmeticOperation(symbol="+")
+    edited = provenance_editors._edited_step_operation(original, code)
+    assert isinstance(edited, PythonOperation)
+    assert provenance_editors._step_code(edited) == code
+    assert edited.input_slots() == ("other",)
+    entries = provenance_operation_code_trust_entries(edited)
+    assert entries
+    with pytest.raises(PermissionError):
+        edited.apply_with_inputs(xr.DataArray(1), {"other": xr.DataArray(2)})
+    with pytest.raises(ValueError, match="recorded inputs"):
+        edited.apply_with_inputs(
+            xr.DataArray(1), {}, authorization=_authorize_execution(entries)
+        )
+
+
+def test_exported_python_edit_isolates_writes_and_local_names():
+    step = PythonOperation(
+        code="data[0] = 0\nother[1] = 0\nresult = data + other", slots=("other",)
+    )
+    left = xr.DataArray([1, 2])
+    right = xr.DataArray([3, 4])
+    code = step.replay_code(
+        "apply_step", output_name="combined", bound_inputs={"other": "apply_step_"}
+    )
+    namespace = _exec_generated_code(code, {"apply_step": left, "apply_step_": right})
+    xr.testing.assert_identical(namespace["combined"], xr.DataArray([3, 2]))
+    xr.testing.assert_identical(namespace["apply_step"], xr.DataArray([1, 2]))
+    xr.testing.assert_identical(namespace["apply_step_"], xr.DataArray([3, 4]))
+
+
+@pytest.mark.parametrize(
+    ("code", "slots"),
+    [("data +", ()), ("# comment", ()), ("data", ("data",)), ("data", ("class",))],
+)
+def test_python_edit_rejects_unusable_saved_step(code, slots):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        PythonOperation(code=code, slots=slots)
 
 
 @pytest.mark.parametrize("schema7", [False, True], ids=["current", "released"])
