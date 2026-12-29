@@ -1002,7 +1002,7 @@ class _Evaluation:
 
     def fork(
         self, destinations: Mapping[str, str], existing: Mapping[str, _StoredRevision]
-    ) -> dict[str, Recipe | FileLoad | None]:
+    ) -> None:
         """Retain shared prerequisites within the independently opened results."""
         self.entries = {
             new: replace(self.entries[old], forked_from=old)
@@ -1050,10 +1050,6 @@ class _Evaluation:
                 stored.record,
                 producer=replace(producer, origins=stored.recipe._captured.origins),
             )
-        return {
-            uid: self.revisions[output.source[0]].recipe
-            for uid, output in self.entries.items()
-        }
 
 
 @dataclass(frozen=True)
@@ -3011,7 +3007,7 @@ class ProvenanceGraph:
         """Install new scans or override a connected result until its next update."""
         generation = self._write_generation()
         result = _Evaluation()
-        replacements: dict[str, Recipe | FileLoad | None] = {}
+        replacements: set[str] = set()
         for frame in frames:
             uid, key, data = frame.entry_id, frame.revision_id, frame.data
             if uid in result.entries or not isinstance(data, xr.DataArray):
@@ -3065,7 +3061,7 @@ class ProvenanceGraph:
                     result.retained_recipes[uid] = entry.recipe
             else:
                 # A replacement of a file or detached array starts a new history.
-                replacements[uid] = frame.file_load
+                replacements.add(uid)
 
         def check_current() -> None:
             if self._generation != generation:
@@ -3073,9 +3069,8 @@ class ProvenanceGraph:
 
         self._publish(
             result,
-            recipes=replacements,
+            targets=replacements,
             auto=dict.fromkeys(replacements, False),
-            historical=set(),
             check_current=check_current,
             on_commit=on_commit,
             snapshots=snapshots,
@@ -4386,7 +4381,7 @@ class ProvenanceGraph:
 
         self._publish(
             result,
-            recipes={entry_id: root},
+            targets=(entry_id,),
             historical={entry_id} if historical else set(),
             check_current=check_current,
         )
@@ -4478,8 +4473,7 @@ class ProvenanceGraph:
             check_current()
         self._publish(
             result,
-            recipes=recipes,
-            historical=set(),
+            targets=plans.keys(),
             check_current=check_current,
             auto=auto,
         )
@@ -4598,8 +4592,6 @@ class ProvenanceGraph:
 
         self._publish(
             result,
-            recipes={},
-            historical=set(),
             check_current=check_current,
             install_peers=install_peers,
             snapshots=snapshots,
@@ -5357,7 +5349,7 @@ class ProvenanceGraph:
 
         self._publish(
             result,
-            recipes={entry_id: recipe},
+            targets=(entry_id,),
             historical={entry_id} if stale else set(),
             check_current=check_current,
         )
@@ -5446,11 +5438,11 @@ class ProvenanceGraph:
         }
         result = _Evaluation(files=files if files is not None else FileReads())
         plans = []
-        recipes: dict[str, Recipe | FileLoad | None] = {}
+        targets: set[str] = set()
         historical = set()
         for change in changes:
             uid = change.entry_id
-            if uid in recipes:
+            if uid in targets:
                 raise ValueError("Select one history step per ImageTool.")
             entry = self._entries[uid]
             view = self._revisions[entry.revision_id].display_filter
@@ -5469,11 +5461,9 @@ class ProvenanceGraph:
             source = EarlierStep(entry.source_revision_id)
             if isinstance(edits, _RetainedCalculation):
                 plan, evaluated, stale = self._retain_history(uid, edits)
-                recipe = edits.recipe
                 if edits.revision_id == entry.source_revision_id:
                     stale |= self.is_stale(uid)
             else:
-                recipe = edits[source].next
                 plan = self._plan(
                     Follow(uid), recipe=edits[source].recorded, edits=edits
                 )
@@ -5489,12 +5479,12 @@ class ProvenanceGraph:
                 self._restore_history_display(evaluated, uid, view)
             if uid in self._declared:
                 # An amendment edits the saved result without consuming a new input.
-                evaluated.retained_recipes[uid] = recipe = None
+                evaluated.retained_recipes[uid] = None
                 stale = False
             if stale:
                 historical.add(uid)
             result.include(evaluated)
-            recipes[uid] = recipe
+            targets.add(uid)
             plans.append(plan)
 
         def check_current() -> None:
@@ -5510,7 +5500,7 @@ class ProvenanceGraph:
 
         self._publish(
             result,
-            recipes=recipes,
+            targets=targets,
             historical=historical,
             check_current=check_current,
             checkpoints=checkpoints,
@@ -6194,8 +6184,7 @@ class ProvenanceGraph:
         plan = self._plan(Follow(entry_id), recipe=entry.recipe, mode="reapply")
         self._publish(
             self._evaluate(plan),
-            recipes={entry_id: entry.recipe},
-            historical=set(),
+            targets=(entry_id,),
             check_current=lambda: self._check_current(plan),
         )
         return self.current_revision(entry_id)
@@ -6868,7 +6857,7 @@ class ProvenanceGraph:
         command, plan, result = pending.command, pending.plan, pending.result
         uid = command.entry_id
         destination = uid
-        forks: dict[str, Recipe | FileLoad | None] = {}
+        forks: tuple[str, ...] = ()
         paused = False
 
         def check_current() -> None:
@@ -6903,14 +6892,15 @@ class ProvenanceGraph:
                 )
                 check_current()
             if targets:
-                forks = result.fork(targets, self._revisions)
-                destination = targets.get(uid, next(iter(targets.values())))
+                result.fork(targets, self._revisions)
+                forks = tuple(result.entries)
+                destination = targets.get(uid, forks[0])
 
             plan.check_checkpoints()
             if result.entries:
                 self._publish(
                     result,
-                    recipes=forks,
+                    targets=forks,
                     historical={uid}
                     if command.submitted is not None
                     and (accepted := result.entries[uid].calculation) is not None
@@ -7267,9 +7257,9 @@ class ProvenanceGraph:
         self,
         result: _Evaluation,
         *,
-        recipes: dict[str, Recipe | FileLoad | None],
-        historical: set[str],
         check_current: Callable[[], None],
+        targets: Collection[str] = (),
+        historical: Collection[str] = (),
         checkpoints: Sequence[CapturedCheckpoint] = (),
         install_peers: AbstractContextManager[Installation] | None = None,
         snapshots: tuple[str, ...] = (),
@@ -7362,11 +7352,12 @@ class ProvenanceGraph:
             update.prepare()
             # Two selected rows can read different roles of the same parent.
             # Compare their actual operands once all proposed entries are bound.
-            update.recheck.update(recipes.keys() - historical)
             update.stale.update(historical)
-            update.auto.update(
-                uid for uid in recipes if not update.entries[uid].preview_unavailable
-            )
+            for uid in targets:
+                if uid not in historical:
+                    update.recheck.add(uid)
+                if not update.entries[uid].preview_unavailable:
+                    update.auto.add(uid)
             # Filters and checkpoint reads can run application code. Check the
             # complete proposal before handing any window to the installer.
             check_current()
@@ -7565,8 +7556,6 @@ class ProvenanceGraph:
             plan.check_checkpoints()
             self._publish(
                 result,
-                recipes={},
-                historical=set(),
                 check_current=lambda: self._check_current(plan),
             )
             if reloaded_uids is not None:
