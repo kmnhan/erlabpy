@@ -341,6 +341,25 @@ def test_frame_batch_rejects_duplicate_windows_and_revisions(graph, target, key)
     assert graph.current_revision("b") == "existing"
 
 
+@pytest.mark.parametrize("variable", ["scan", "np"])
+def test_watched_frame_uses_the_accepted_filter(graph, variable):
+    from erlab._provenance._graph import CapturedCheckpoint
+    from erlab._provenance._records import WatchedInput
+
+    graph.add_source("scan", xr.DataArray(1.0))
+    graph.set_display_operation("scan", Scale(2))
+    frame = xr.DataArray(3.0)
+    graph.replace_frames(
+        [CapturedCheckpoint("scan", "incoming", frame)],
+        watch=WatchedInput.incoming("scan", variable, "kernel", None, frame.dtype),
+        on_commit=lambda: None,
+    )
+
+    assert graph.data(graph.source_revision("scan")).item() == 3
+    assert graph.data(graph.current_revision("scan")).item() == 6
+    assert (graph.watched_input("incoming") is not None) == (variable == "scan")
+
+
 def test_new_scan_supersedes_entire_frame_batch_during_filtering(graph):
     from erlab._provenance._graph import CapturedCheckpoint
 
