@@ -2489,6 +2489,66 @@ def test_import_does_not_reconnect_an_input_in_an_older_branch(
         assert not graph.followed_entries(destination.uid)
 
 
+@pytest.mark.parametrize("portable", [True, False], ids=["file", "memory"])
+def test_copy_steps_then_open_another_workspace_in_the_same_manager(
+    manager_context, tmp_path, qtbot, monkeypatch, portable
+):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "eV"))
+    auxiliary = scan + 10
+    target = scan + 40
+    previous = tmp_path / "previous.itws"
+    with manager_context() as manager:
+        for data in (target, scan + 1000):
+            manager.add_imagetool(_history_window(data), show=False)
+        manager._workspace_controller.saving._save_workspace_document(previous)
+
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(scan), show=False)
+        if portable:
+            path = tmp_path / "reference.nc"
+            auxiliary.to_netcdf(path, engine="h5netcdf")
+            open_netcdf_scans(qtbot, manager, [path])
+        else:
+            manager.add_imagetool(_history_window(auxiliary), show=False)
+        reference_id = manager._node_for_target(1).uid
+        result = manager._operations.submit(
+            ArithmeticOperation(symbol="-"),
+            {
+                "data": Follow(manager._node_for_target(0).uid),
+                "other": Follow(reference_id),
+            },
+            placement="detach",
+            output_name="difference",
+        )
+        manager._set_metadata_node(manager._node_for_target(result))
+        select_metadata_rows(manager, _application_rows(manager))
+        copied, payload = _replay_selected_copy(manager, target, other=auxiliary)
+        expected = target - auxiliary
+        xr.testing.assert_identical(copied["difference"], expected)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            previous, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._node_for_target(1).uid == reference_id
+        errors = []
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **kwargs: errors.append(exc),
+        )
+        pasted = _paste_copied_steps(manager, 0, payload)
+        xr.testing.assert_equal(pasted, expected if portable else target)
+        assert not manager._operations.graph.followed_entries(
+            manager._node_for_target(0).uid
+        )
+        if portable:
+            assert not errors
+        else:
+            assert len(errors) == 1
+            assert isinstance(errors[0], ValueError)
+
+
 def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
     scan = xr.DataArray(
         np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
