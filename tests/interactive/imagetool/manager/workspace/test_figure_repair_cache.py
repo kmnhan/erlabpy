@@ -34,6 +34,8 @@ from tests.interactive.imagetool.manager.helpers import adopt_workspace_path
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
+    _request_workspace_save_and_wait,
+    _wait_for_workspace_cleanup,
 )
 
 
@@ -192,6 +194,46 @@ def repair_counts(monkeypatch, figure_repair_case):
         figure_repair_case.saver, "_workspace_figure_arrays_identical", compare
     )
     return counts
+
+
+def test_visibility_reuses_a_saved_historical_figure(
+    qtbot, figure_repair_case, monkeypatch
+):
+    case = figure_repair_case
+    manager = case.manager
+    controller = manager._workspace_controller
+    figure_path = f"figures/{case.node.uid}"
+    assert controller.loading._load_workspace_file(
+        case.path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    source = manager._node_for_target(0)
+    source.show()
+    assert _request_workspace_save_and_wait(qtbot, manager)
+    _wait_for_workspace_cleanup(qtbot, controller)
+
+    # The full save already checked whether the figure could share this source.
+    # Showing or hiding the window cannot change the saved comparison.
+    def unexpected_full_save(*args, **kwargs):
+        pytest.fail("Visibility caused a full workspace save")
+
+    with monkeypatch.context() as context:
+        context.setattr(
+            case.saver, "_workspace_generation_save_snapshot", unexpected_full_save
+        )
+        for change in (source.hide, source.show):
+            change()
+            qtbot.wait_until(lambda: manager.is_workspace_modified)
+            assert _request_workspace_save_and_wait(qtbot, manager)
+            _wait_for_workspace_cleanup(qtbot, controller)
+
+    # A new source can match the historical data. Check again on the next save.
+    source.slicer_area.replace_source_data(case.captured.copy(deep=True))
+    assert _request_workspace_save_and_wait(qtbot, manager)
+    _wait_for_workspace_cleanup(qtbot, controller)
+    attrs = _current_workspace_payload_attrs(case.path, figure_path)
+    refs = FigureComposerTool._saved_tool_data_references_from_metadata(attrs)
+    assert refs[_persistence_constants.SAVED_TOOL_DATA_NAME]["node_uid"] == source.uid
+    assert "second" not in refs
 
 
 def test_unchanged_historical_figure_skips_decode_and_compare(

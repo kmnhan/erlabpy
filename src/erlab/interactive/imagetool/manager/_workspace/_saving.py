@@ -1709,7 +1709,13 @@ class _WorkspaceSaver:
             tool_attrs = typing.cast("Mapping[str, typing.Any]", attrs)
             if (
                 _persistence_constants.TOOL_INPUT_PROVENANCE_SPEC_ATTR in tool_attrs
-                or figure_source_storage.embedded_workspace_sources(tool_attrs)
+                # On open, the first full save must check for duplicate figure
+                # data. It leaves historical arrays embedded. A display edit
+                # cannot change those arrays or their saved sources.
+                or (
+                    graph_version is None
+                    and figure_source_storage.embedded_workspace_sources(tool_attrs)
+                )
             ):
                 return
             tool = node.tool_window
