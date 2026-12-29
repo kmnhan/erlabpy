@@ -4996,16 +4996,15 @@ def test_checkpoint_revert_retains_partial_approval_at_its_owner(
         monkeypatch.setattr(editor, "_show_unavailable", pytest.fail)
         select_tools(manager, list(range(3, 3 + len(targets))))
         manager._update_info()
-        with patch.object(
-            editor, "_replay_candidate_result", wraps=editor._replay_candidate_result
-        ) as replay:
+        graph = manager._operations.graph
+        with patch.object(graph, "replay_edit", wraps=graph.replay_edit) as replay:
             editor.revert_rows(rows)
 
         # One target can use its checkpoint. Only the other needs approval
         # to run the calculation. A refusal must leave both windows alone.
         if restore_kind == "mixed":
             replay.assert_called_once()
-            assert replay.call_args.args[0] is targets[1]
+            assert replay.call_args.args[0] == targets[1].uid
         else:
             replay.assert_not_called()
         if restore_kind == "mixed_unapproved":

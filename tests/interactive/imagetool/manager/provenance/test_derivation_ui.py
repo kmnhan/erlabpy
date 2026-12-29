@@ -2918,14 +2918,15 @@ def test_manager_provenance_reorder_dialog_is_transactional(
 
         controller = manager._provenance_edit_controller
         replay_calls = 0
-        original_replay = controller._replay_candidate_result
+        graph = manager._operations.graph
+        original_replay = graph.replay_edit
 
         def _count_replay(*args, **kwargs):
             nonlocal replay_calls
             replay_calls += 1
             return original_replay(*args, **kwargs)
 
-        monkeypatch.setattr(controller, "_replay_candidate_result", _count_replay)
+        monkeypatch.setattr(graph, "replay_edit", _count_replay)
         before_spec = root.provenance_spec
         before_data = root.slicer_area._data.copy(deep=True)
 

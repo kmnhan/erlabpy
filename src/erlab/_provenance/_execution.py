@@ -7,7 +7,6 @@ import pathlib
 import typing
 from collections import Counter
 from collections.abc import Callable, Sequence
-from concurrent.futures import CancelledError
 from dataclasses import dataclass
 
 import numpy as np
@@ -88,6 +87,7 @@ class ReplayResult:
     provenance_spec: ToolProvenanceSpec
     revisions: _ProvenanceRevisionStore | None = None
     selection: tuple[DeclaredInput, xr.DataArray] | None = None
+    seed: xr.DataArray | None = None
 
     def commit_revisions(self, store: _ProvenanceRevisionStore) -> None:
         if self.revisions is not None:
@@ -128,6 +128,9 @@ class ReplayResources(typing.Protocol):
         group: _ReloadGroup | None = None,
         continuations: tuple[str, ...] = (),
     ) -> bool: ...
+    def validate_image(self, data: xr.DataArray) -> None: ...
+    def capture_source(self, uid: str, undo: ExitStack) -> str: ...
+    def input_ndim(self, uid: str) -> int | None: ...
     def replay_seed(self, uid: str) -> xr.DataArray | None: ...
     def initial_data(self, uid: str, role: ScriptInputDataRole) -> xr.DataArray: ...
     def reader_revision(self, uid: str, role: ScriptInputDataRole) -> str: ...
@@ -1083,7 +1086,7 @@ def replay_program(
         )
         capability = authorize(located)
         if not execution_capability_allows(capability, entries):
-            raise CancelledError("The calculation requires approval")
+            raise ReplayGraphError("Recorded Python code is not trusted")
         return capability
 
     revisions = store.stage()

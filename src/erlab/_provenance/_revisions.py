@@ -36,9 +36,12 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
     _normalize_legacy_script_input,
+    compose_full_provenance,
+    full_data,
     operation_group_range,
     parse_tool_provenance_spec,
     recipe,
+    script,
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
@@ -64,7 +67,7 @@ if typing.TYPE_CHECKING:
     )
 
     from erlab._provenance import ProvenanceGraph
-    from erlab._provenance._model import ToolProvenanceOperation
+    from erlab._provenance._model import ToolProvenanceOperation, _ProvenanceStepRef
     from erlab._provenance._records import WatchedInput
 
 
@@ -206,6 +209,22 @@ class _BoundProvenanceRevision:
 
     revision: _ProvenanceRevision
     provenance_spec: ToolProvenanceSpec | None
+    pinned_input: ScriptInput | None = None
+
+    @property
+    def restore_program(self) -> ToolProvenanceSpec:
+        if self.pinned_input is None:
+            return self.provenance_spec or full_data()
+        return script(
+            start_label="Use saved input",
+            active_name=self.pinned_input.name,
+            root_input=ScriptInput(
+                name=self.pinned_input.name,
+                label=self.pinned_input.label,
+                revision_id=self.revision_id,
+                follow_source=False,
+            ),
+        )
 
     @property
     def revision_id(self) -> str:
@@ -784,6 +803,164 @@ class _ProvenanceRevisionStore:
         if not _same_bound_provenance(record.provenance_spec, provenance_spec):
             raise ValueError("The bound recipe does not match the captured revision")
         return _BoundProvenanceRevision(record, copy.deepcopy(provenance_spec))
+
+    def history_owner(
+        self, root: ToolProvenanceSpec | None, path: tuple[int, ...]
+    ) -> ScriptInput | None:
+        """Follow a nested source only when each parent follows it."""
+        if root is None or not path:
+            return None
+        parent = root
+        follow_source = True
+        for depth, index in enumerate(path):
+            if not 0 <= index < len(parent.replay_inputs):
+                return None
+            owner = parent.replay_inputs[index]
+            follow_source = follow_source and owner.follow_source
+            if depth == len(path) - 1:
+                return owner.model_copy(update={"follow_source": follow_source})
+            nested = self.input_history(owner)
+            if nested is None:
+                return None
+            parent = nested
+        return None  # pragma: no cover - an empty path returns above.
+
+    def _for_restore(
+        self, recorded: _BoundProvenanceRevision, owner: ScriptInput | None
+    ) -> _BoundProvenanceRevision:
+        spec = recorded.provenance_spec
+        pinned_recipe = (
+            spec is not None
+            and spec.kind == "script"
+            and spec.seed_code is None
+            and spec.file_load_source is None
+            and bool(spec.replay_inputs)
+            and all(
+                not item.follow_source
+                and item.revision_id is not None
+                and self.has_data(item.revision_id)
+                and (
+                    item.source_spec is None
+                    or (
+                        item.resolved_revision_id is not None
+                        and self.has_data(item.resolved_revision_id)
+                    )
+                )
+                for item in spec.replay_inputs
+            )
+        )
+        if owner is not None and not owner.follow_source and not pinned_recipe:
+            return replace(recorded, pinned_input=owner)
+        return recorded
+
+    def history_revision(
+        self,
+        spec: ToolProvenanceSpec,
+        ref: _ProvenanceStepRef,
+        key: str | None,
+        current: str | None,
+        owner: ScriptInput | None,
+    ) -> _BoundProvenanceRevision | None:
+        """Match the selected step to a saved value in this input's history."""
+        try:
+            if ref.kind == "script_input":
+                index = ref.script_input_index
+                if index is None:
+                    return None
+                candidate = self.input_history(spec.replay_inputs[index])
+            else:
+                candidate = spec._prefix_through_ref(ref)
+            if key is not None and self.has_data(key):
+                return self._for_restore(self.bind(key, candidate), owner)
+        except (IndexError, ValueError):
+            return None
+        if candidate is None or ref.kind == "script_input":
+            return None
+        pending = [current]
+        if owner is not None:
+            pending.extend((owner.revision_id, owner.resolved_revision_id))
+        visited: set[str] = set()
+        while pending:
+            revision_id = pending.pop()
+            if revision_id is None or revision_id in visited:
+                continue
+            visited.add(revision_id)
+            record = self.get(revision_id)
+            if record is None:
+                continue
+            if self.has_data(revision_id):
+                bound_spec: ToolProvenanceSpec | None = candidate
+                if (
+                    record.provenance_spec is None
+                    and candidate.kind in {"full_data", "public_data", "selection"}
+                    and not candidate.operations
+                ):
+                    bound_spec = None
+                try:
+                    return self._for_restore(self.bind(revision_id, bound_spec), owner)
+                except ValueError:
+                    pass
+            pending.append(record.primary_revision_id)
+        return None
+
+    def restore_selection(
+        self,
+        candidate: ToolProvenanceSpec,
+        owner: ScriptInput | None,
+    ) -> tuple[ToolProvenanceSpec, _BoundProvenanceRevision | None]:
+        """Keep the exact recorded input when reverting inside a selection."""
+        if owner is None or owner.revision_id is None:
+            return candidate, None
+        source = owner.parsed_source_spec()
+        graph = self.graph
+        if source is None or not (
+            self.has_data(owner.revision_id)
+            or (
+                graph is not None
+                and graph.has_revision(owner.revision_id)
+                and graph.has_independent_checkpoint(owner.revision_id)
+            )
+        ):
+            return candidate, None
+        raw_input = owner.model_copy(
+            update={
+                "source_spec": None,
+                "resolved_revision_id": None,
+                "fallback_role": "raw",
+                "provenance_spec": None,
+            }
+        )
+        # Compare the selection with the history shown in the editor. A native
+        # scan has no second program in the checkpoint self.
+        raw = (
+            owner.parsed_provenance_spec()
+            if owner.fallback_role == "raw" and owner.provenance_spec is not None
+            else self.input_history(raw_input)
+        )
+        for end in range(1, len(source.operations) + 1):
+            relative = source.model_copy(
+                update={"source_operations": source.operations[:end]}
+            )
+            # The referenced checkpoint owns its program. Only the relative
+            # selection belongs to this window.
+            restored = script(
+                start_label=candidate.start_label or "Restore saved input",
+                active_name=candidate.active_name or "derived",
+                root_input=raw_input,
+                steps=ReplayStep.from_source_spec(relative),
+            )
+            if not (
+                _same_bound_provenance(
+                    compose_full_provenance(raw, relative), candidate
+                )
+                or _same_bound_provenance(restored, candidate)
+            ):
+                continue
+            return restored, self.bind(
+                owner.revision_id,
+                None if self.has_native_producer(owner.revision_id) else raw,
+            )
+        return candidate, None
 
     def normalize_input(self, item: ScriptInput) -> ScriptInput:
         """Normalize a released input and its nested fallback."""

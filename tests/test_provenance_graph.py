@@ -50,6 +50,22 @@ class Add:
         return data + inputs["other"]
 
 
+def _restore_frame(graph, uid, key, data, source=None, revision=None):
+    from erlab._provenance._model import ScriptInput, script
+
+    store = graph.checkpoints
+    spec = None
+    if source is not None:
+        spec = script(
+            start_label="Recorded input",
+            active_name="data",
+            root_input=ScriptInput(name="data", node_uid=source, revision_id=revision),
+        )
+    if key not in store:
+        store.add(data, spec, revision_id=key)
+    return graph.prepare_restore(uid, store.bind(key, spec))
+
+
 def _replace_source(graph, uid, key, data):
     from erlab._provenance._graph import CapturedCheckpoint
 
@@ -2328,17 +2344,17 @@ def test_reader_attached_during_installation_observes_the_change(
     assert graph.is_stale("reader")
 
 
-def test_new_selection_supersedes_an_incoming_edit(graph, monkeypatch):
+def test_new_selection_supersedes_an_incoming_edit(monkeypatch):
     from contextlib import contextmanager
 
-    from erlab._provenance._graph import CapturedCheckpoint
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
 
     first = graph.add_source("first", xr.DataArray(1))
     other = graph.add_source("other", xr.DataArray(1))
     old = graph.add_source("cut", xr.DataArray(1))
     selected = DeclaredInput(Follow("first"), first)
     graph.declare_inputs("cut", (selected,))
-    edit = CapturedCheckpoint("cut", "edited", xr.DataArray(2), selection=selected)
+    edit = _restore_frame(graph, "cut", "edited", xr.DataArray(1), "first", first)
 
     @contextmanager
     def install(_updates):
@@ -2347,25 +2363,20 @@ def test_new_selection_supersedes_an_incoming_edit(graph, monkeypatch):
 
     monkeypatch.setattr(graph, "_install", install)
     with pytest.raises(RuntimeError, match="changed"):
-        graph.change_history([], checkpoints=(edit,))
+        graph.change_history([], programs=(edit,))
     assert graph.followed_entries("cut") == {"other"}
     assert not graph.followers("first")
     assert graph.current_revision("cut") == old
 
 
-def test_new_reader_cannot_complete_a_cycle_during_installation(graph, monkeypatch):
+def test_new_reader_cannot_complete_a_cycle_during_installation(monkeypatch):
     from contextlib import contextmanager
 
-    from erlab._provenance._graph import CapturedCheckpoint
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
 
     raw = graph.add_source("scan", xr.DataArray(1))
     other = graph.add_source("other", xr.DataArray(2))
-    edit = CapturedCheckpoint(
-        "scan",
-        "edited",
-        xr.DataArray(2),
-        inputs=(DeclaredInput(Follow("other"), other),),
-    )
+    edit = _restore_frame(graph, "scan", "edited", xr.DataArray(2), "other", other)
 
     @contextmanager
     def install(_updates):
@@ -2374,7 +2385,7 @@ def test_new_reader_cannot_complete_a_cycle_during_installation(graph, monkeypat
 
     monkeypatch.setattr(graph, "_install", install)
     with pytest.raises(ValueError, match="cycle"):
-        graph.change_history([], checkpoints=(edit,))
+        graph.change_history([], programs=(edit,))
     assert graph.followers("scan") == ("other",)
     assert not graph.followers("other")
     assert graph.current_revision("scan") == raw
@@ -8328,7 +8339,7 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     from contextlib import contextmanager
 
     from erlab._provenance import HistoryChange
-    from erlab._provenance._graph import CapturedCheckpoint, CheckpointInputs
+    from erlab._provenance._graph import CheckpointInputs
 
     stale = []
     inputs = {}
@@ -8351,8 +8362,8 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     # Two imported windows can restore the same saved checkpoint together.
     shared = xr.DataArray(8)
     peers = (
-        CapturedCheckpoint("external", "new", shared),
-        CapturedCheckpoint("first", "new", shared),
+        _restore_frame(graph, "external", "new", shared),
+        _restore_frame(graph, "first", "new", shared),
     )
 
     @contextmanager
@@ -8382,14 +8393,14 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
 
     change = HistoryChange("native", initial, "edit", Scale(4))
     with pytest.raises(ValueError, match="rejected"):
-        graph.change_history([change], checkpoints=peers, install_peers=install(False))
+        graph.change_history([change], programs=peers, install_peers=install(False))
     assert events == ["review", "undo"]
     assert not stale
     assert graph.workspace_version == before
     assert graph.revision_ids == revisions
     assert not graph.is_stale("dependent")
 
-    graph.change_history([change], checkpoints=peers, install_peers=install(True))
+    graph.change_history([change], programs=peers, install_peers=install(True))
     assert events == ["review", "undo", "review", "bind", ("published", True)]
     assert stale == ["dependent"]
     assert graph.workspace_version[0] == before[0] + 1
@@ -9196,35 +9207,33 @@ def test_a_host_checkpoint_cannot_overwrite_a_calculation(graph):
     assert graph.data(graph.refresh("cut")).item() == 6
 
 
-def test_installing_a_checkpoint_does_not_complete_a_pending_selection(graph):
+def test_installing_a_checkpoint_does_not_complete_a_pending_selection():
 
-    from erlab._provenance._graph import CapturedCheckpoint
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
 
     raw = graph.add_source("scan", xr.DataArray(1))
     inputs = (DeclaredInput(Follow("scan"), revision_id=raw),)
     graph.declare_inputs("cut", inputs)
     graph.adopt_checkpoint("cut", "first", xr.DataArray(1))
     graph.set_checkpoint_stale("cut", stale=True)
-    peer = CapturedCheckpoint("cut", "restored", xr.DataArray(1), inputs=inputs)
-    graph.change_history([], checkpoints=(peer,))
+    peer = _restore_frame(graph, "cut", "restored", xr.DataArray(1), "scan", raw)
+    graph.change_history([], programs=(peer,))
     assert graph.source_state("cut") == "stale"
     assert graph.dependency_status("cut") == "current"
 
 
-def test_checkpoints_cannot_create_a_cycle_together(graph):
+def test_checkpoints_cannot_create_a_cycle_together():
 
-    from erlab._provenance._graph import CapturedCheckpoint
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
 
     left = graph.add_source("left", xr.DataArray(1))
     right = graph.add_source("right", xr.DataArray(2))
     peers = tuple(
-        CapturedCheckpoint(
-            uid, f"{uid}-new", xr.DataArray(3), inputs=(DeclaredInput(Follow(other)),)
-        )
+        _restore_frame(graph, uid, f"{uid}-new", xr.DataArray(3), other)
         for uid, other in (("left", "right"), ("right", "left"))
     )
     with pytest.raises(ValueError, match="cycle"):
-        graph.change_history([], checkpoints=peers)
+        graph.change_history([], programs=peers)
     assert graph.current_revision("left") == left
     assert graph.current_revision("right") == right
     assert not graph.followers("left")
@@ -9234,7 +9243,7 @@ def test_checkpoints_cannot_create_a_cycle_together(graph):
 @pytest.mark.parametrize("child_first", [False, True])
 def test_batch_checkpoint_uses_the_matching_revision_in_either_order(child_first):
     from erlab._provenance import EarlierStep
-    from erlab._provenance._graph import CapturedCheckpoint, CheckpointInputs
+    from erlab._provenance._graph import CheckpointInputs
 
     def inputs(key, _revisions):
         if key == "mean":
@@ -9251,11 +9260,11 @@ def test_batch_checkpoint_uses_the_matching_revision_in_either_order(child_first
     graph.add_source("scan", xr.DataArray(1))
     graph.add_source("result", xr.DataArray(1))
     peers = (
-        CapturedCheckpoint("scan", "raw", xr.DataArray(3)),
-        CapturedCheckpoint("result", "mean", xr.DataArray(3)),
-        CapturedCheckpoint("derived", "scaled", xr.DataArray(6)),
+        _restore_frame(graph, "scan", "raw", xr.DataArray(3)),
+        _restore_frame(graph, "result", "mean", xr.DataArray(3)),
+        _restore_frame(graph, "derived", "scaled", xr.DataArray(6)),
     )
-    graph.change_history([], checkpoints=peers[::-1] if child_first else peers)
+    graph.change_history([], programs=peers[::-1] if child_first else peers)
 
     assert set(graph.followers("scan")) == {"result", "derived"}
     assert not graph.is_stale("result")
@@ -9270,7 +9279,6 @@ def test_batch_checkpoint_uses_the_matching_revision_in_either_order(child_first
 
 def test_mixed_edit_can_reverse_a_dependency_in_one_publication(graph):
     from erlab._provenance import HistoryChange
-    from erlab._provenance._graph import CapturedCheckpoint
 
     graph.add_source("scan", xr.DataArray(1))
     cut = graph.derive("cut", Recipe.bind(Scale(2), Follow("scan")))
@@ -9278,8 +9286,11 @@ def test_mixed_edit_can_reverse_a_dependency_in_one_publication(graph):
     change = HistoryChange(
         "cut", cut, "edit", Scale(4), changed_inputs={"data": Follow("parent")}
     )
-    peer = CapturedCheckpoint("parent", "new", xr.DataArray(7))
-    graph.change_history([change], checkpoints=(peer,))
+    graph.add_source("other", xr.DataArray(1))
+    peer = HistoryChange(
+        "parent", original, "edit", Scale(7), changed_inputs={"data": Follow("other")}
+    )
+    graph.change_history([change, peer])
 
     assert graph.followers("parent") == ("cut",)
     assert not graph.followers("cut")
@@ -9296,23 +9307,20 @@ def test_invalid_mixed_edit_never_reaches_the_window_installer():
     from contextlib import contextmanager
 
     from erlab._provenance import HistoryChange
-    from erlab._provenance._graph import CapturedCheckpoint
 
     @contextmanager
     def install(updates=()):
         pytest.fail("The final bindings must be valid before installation.")
         yield Installation()
 
-    graph = ProvenanceGraph()
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
     scan = graph.add_source("scan", xr.DataArray(1))
     cut = graph.derive("cut", Recipe.bind(Scale(2), Follow("scan")))
     graph._install = install
     change = HistoryChange("cut", cut, "edit", Scale(3))
-    peer = CapturedCheckpoint(
-        "scan", "new", xr.DataArray(2), inputs=(DeclaredInput(Follow("cut")),)
-    )
+    peer = _restore_frame(graph, "scan", "new", xr.DataArray(2), "cut")
     with pytest.raises(ValueError, match="cycle"):
-        graph.change_history([change], checkpoints=(peer,), install_peers=install())
+        graph.change_history([change], programs=(peer,), install_peers=install())
     assert graph.current_revision("scan") == scan
     assert graph.current_revision("cut") == cut
     assert graph.followers("scan") == ("cut",)

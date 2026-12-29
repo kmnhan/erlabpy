@@ -375,6 +375,7 @@ def _fake_edit_node(
         image_source_uid=image_source_uid,
         has_source_binding=image_source_uid is not None,
         snapshot_token=f"{uid}-snapshot",
+        snapshot_token_for_role=lambda _role: f"{uid}-snapshot",
         tool_window=None,
         _derivation_display_rows_cache=None,
         _provenance_revision=0,

@@ -1480,13 +1480,7 @@ def test_manager_provenance_nested_file_load_batch_replaces_one_root_candidate(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append(candidate)
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0], dims=("x",)),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
     monkeypatch.setattr(
@@ -1599,13 +1593,7 @@ def test_manager_provenance_file_load_batch_replaces_nested_peer_root(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append((edit_node.uid, candidate))
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0], dims=("x",)),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
     monkeypatch.setattr(controller, "_publish_history", lambda *_: None)
@@ -1663,13 +1651,7 @@ def test_manager_provenance_file_edit_preserves_script_steps(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append(candidate)
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0]),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
     monkeypatch.setattr(controller, "_publish_history", lambda *_: None)
@@ -1741,14 +1723,14 @@ def test_manager_provenance_spreadsheet_failure_is_recoverable_on_demand(
             return ()
 
     validation_attempts = 0
-    applied: list[provenance_edit_controller._ValidatedProvenanceEdit] = []
+    applied: list[types.SimpleNamespace] = []
 
     def validate(
         edit_node: object,
         scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> provenance_edit_controller._ValidatedProvenanceEdit:
+    ) -> types.SimpleNamespace:
         nonlocal validation_attempts
         validation_attempts += 1
         if validation_attempts == 1:
@@ -1759,13 +1741,7 @@ def test_manager_provenance_spreadsheet_failure_is_recoverable_on_demand(
                 "validating spreadsheet replay",
                 source_error,
             ) from source_error
-        return provenance_edit_controller._ValidatedProvenanceEdit(
-            node=typing.cast("typing.Any", edit_node),
-            scope=scope,
-            data=xr.DataArray([1.0], dims=("x",)),
-            spec=candidate,
-            filter_operation=None,
-        )
+        return types.SimpleNamespace(node=edit_node, spec=candidate)
 
     monkeypatch.setattr(provenance_edit_controller, "_FileLoadEditDialog", _Dialog)
     monkeypatch.setattr(controller, "_validated_edit", validate)
@@ -2152,17 +2128,11 @@ def test_manager_provenance_file_load_batch_partial_failure_decision(
         candidate: ToolProvenanceSpec,
         *,
         where: str,
-    ) -> provenance_edit_controller._ValidatedProvenanceEdit:
+    ) -> types.SimpleNamespace:
         del where
         if node.uid == "failed":
             raise RuntimeError("peer failed")
-        return provenance_edit_controller._ValidatedProvenanceEdit(
-            node=typing.cast("typing.Any", node),
-            scope=scope,
-            data=xr.DataArray([1.0], dims=("x",)),
-            spec=candidate,
-            filter_operation=None,
-        )
+        return types.SimpleNamespace(node=node, spec=candidate)
 
     applied: list[str] = []
     monkeypatch.setattr(controller, "_validated_edit", _validated_edit)
@@ -2970,13 +2940,7 @@ def test_manager_provenance_missing_nested_repair_relinks_nonmatching_inputs(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append(candidate)
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0], dims=("x",)),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
     monkeypatch.setattr(
@@ -3104,7 +3068,7 @@ def test_manager_provenance_missing_nested_repair_partial_selection_fails(
         _scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> provenance_edit_controller._ValidatedProvenanceEdit:
+    ) -> types.SimpleNamespace:
         validated.append(candidate)
         second_candidate = candidate.script_inputs[1].parsed_provenance_spec()
         assert second_candidate is not None
@@ -3301,13 +3265,7 @@ def test_manager_provenance_missing_source_repair_relinks_repair_root_candidate(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append(candidate)
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0], dims=("x",)),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
     monkeypatch.setattr(controller, "_publish_history", lambda *_: None)

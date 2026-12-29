@@ -7852,7 +7852,7 @@ def test_managed_imagetool_materializes_selection_before_display(
         assert not node.has_source_binding
         assert node.source_spec is None
         assert node._resolved_output_payload() is None
-        assert not node._update_from_parent_source()
+        assert not manager._operations.update(node.uid)
 
 
 def test_managed_imagetool_defers_output_without_a_window(manager_context) -> None:
@@ -7892,16 +7892,17 @@ def test_managed_imagetool_defers_output_without_a_window(manager_context) -> No
         xr.testing.assert_identical(payload[0], data + 1)
 
         tool.set_script_inputs(tool.script_inputs, primary_input="data", state="stale")
-        assert not node._update_from_parent_source()
+        # Auto waits for an output window before refreshing its inputs.
+        assert not manager._operations.update(node.uid, automatic=True)
         assert node.source_state == "stale"
         tool.set_script_inputs(tool.script_inputs, primary_input="data", state="fresh")
         tool.output_data = None
-        assert not node._update_from_parent_source()
+        assert not manager._operations.update(node.uid)
         assert node.source_state == "unavailable"
 
         tool.output_data = data + 2
         node.set_source_binding(None, output_id="out", auto_update=True)
-        assert not node._update_from_parent_source()
+        assert not manager._operations.update(node.uid)
         assert node.source_state == "unavailable"
 
         for auto_update in (False, True):

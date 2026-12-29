@@ -80,6 +80,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._document import SelectedSteps, _ToolOperand
     from erlab._provenance._execution import InputPlan, ReplayResources, ReplayResult
     from erlab._provenance._files import SessionFile
+    from erlab._provenance._metadata import MetadataCellEdit
     from erlab._provenance._model import (
         FileReplayCall,
         ScriptInput,
@@ -95,7 +96,10 @@ if typing.TYPE_CHECKING:
     )
     from erlab._provenance._operations._rows import CompletedFits
     from erlab._provenance._records import RoutineSource
-    from erlab._provenance._revisions import _ProvenanceRevisionStore
+    from erlab._provenance._revisions import (
+        _BoundProvenanceRevision,
+        _ProvenanceRevisionStore,
+    )
 
 
 DependencyStatus = typing.Literal["current", "changed", "missing"]
@@ -1117,6 +1121,23 @@ class _RetainedCalculation:
 
     revision_id: str
     recipe: Recipe | FileLoad | None
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class PreparedEdit:
+    """A graph evaluation held while the user reviews the other selected edits."""
+
+    _target: DeclaredInput
+    _store: _ProvenanceRevisionStore
+    _result: ReplayResult
+    _files: FileReads
+    _filter: ToolProvenanceOperation | None = None
+    _record: _BoundProvenanceRevision | None = None
+    _metadata: tuple[ToolProvenanceOperation, ...] = ()
+
+    @property
+    def entry_id(self) -> str:
+        return self._target.source.entry_id
 
 
 @dataclass(frozen=True)
@@ -6098,20 +6119,206 @@ class ProvenanceGraph:
         except CycleError as exc:
             raise ValueError("Updating these inputs would create a cycle") from exc
 
+    def prepare_restore(
+        self, uid: str, record: _BoundProvenanceRevision
+    ) -> PreparedEdit:
+        """Restore a saved result without executing its program."""
+        from erlab._provenance._execution import ReplayResult
+
+        store = self.checkpoints
+        if store is None:
+            raise ValueError("No input store for this program")
+        target = self.selection_input(Follow(uid))
+        bound = store.bind(record.revision_id, record.provenance_spec)
+        if record.pinned_input is not None:
+            bound = replace(bound, pinned_input=record.pinned_input)
+        data = store._captured_data(bound.revision_id)
+        if self._resources is not None:
+            self._resources.validate_image(data)
+        replay = ReplayResult(data, bound.restore_program)
+        return PreparedEdit(target, store, replay, FileReads(), _record=bound)
+
+    def prepare_metadata(
+        self, uid: str, edits: Sequence[MetadataCellEdit], undo: ExitStack
+    ) -> HistoryChange | PreparedEdit | None:
+        """Use the accepted values for both assignment lookup and publication."""
+        from erlab._provenance._execution import ReplayResult
+        from erlab._provenance._metadata import plan_assignments
+        from erlab._provenance._revisions import requires_legacy_replay_source
+
+        if uid not in self and self._resources is not None:
+            self._resources.observe_input(uid, undo)
+        current = self.checkpoint_snapshot(self.current_revision(uid))
+        plan = plan_assignments(self, uid, current, edits)
+        if plan is None or isinstance(plan, HistoryChange):
+            return plan
+        scope, candidate, patch = plan
+        view = self.display_filter(uid)
+        if patch and view is None and not requires_legacy_replay_source(candidate):
+            if self.checkpoints is None:
+                raise ValueError("No input store for this program")
+            return PreparedEdit(
+                self.selection_input(Follow(uid)),
+                self.checkpoints,
+                ReplayResult(current, candidate),
+                FileReads(),
+                _metadata=patch,
+            )
+        return self.prepare_edit(
+            uid, scope, candidate, display=None if view is None else view.operation
+        )
+
+    def prepare_edit(
+        self,
+        uid: str,
+        scope: typing.Literal["source", "display"],
+        spec: ToolProvenanceSpec,
+        *,
+        authorization: object | None = None,
+        display: ToolProvenanceOperation | None = None,
+    ) -> PreparedEdit:
+        """Read one proposal. Keep the target version from before the first read."""
+        store = self.checkpoints
+        if store is None:
+            raise ValueError("No input store for this program")
+        target = self.selection_input(Follow(uid))
+        files = FileReads()
+        if (
+            display is not None
+            and self._resources is not None
+            and not self._resources.open_window(uid)
+        ):
+            raise RuntimeError("Could not read this ImageTool from the workspace.")
+        replay = self.replay_edit(
+            uid, scope, spec, authorization=authorization, files=files
+        )
+        if self._resources is not None:
+            with operation_context("validating the replayed ImageTool data"):
+                self._resources.validate_image(replay.data)
+        return PreparedEdit(target, store, replay, files, display)
+
+    def _stage_edit(self, edit: PreparedEdit, undo: ExitStack) -> CapturedCheckpoint:
+        """Bind a validated program and its operands before installing any windows."""
+        from erlab._provenance._model import (
+            compose_display_provenance,
+            full_data,
+            mark_promoted_1d_source,
+        )
+        from erlab._provenance._operations import ChunkOperation
+        from erlab._provenance._revisions import _same_bound_provenance
+
+        store = self.checkpoints
+        host = self._resources
+        uid = edit.entry_id
+        if edit._target.revision_id is not None or self._snapshot_token is None:
+            current = self.current_revision(uid) if uid in self else None
+            changed = current != edit._target.revision_id
+        else:
+            changed = any(self._input_version_changes(edit._target))
+        if store is None or store is not edit._store or changed:
+            raise _SupersededEvaluation("The history target changed during the edit")
+        if host is not None and not host.open_window(uid):
+            raise RuntimeError("Could not read this ImageTool from the workspace.")
+        record = edit._record
+        result = edit._result
+        spec: ToolProvenanceSpec | None = result.provenance_spec
+        selected = None
+        if record is not None and _same_bound_provenance(
+            spec, record.provenance_spec or full_data()
+        ):
+            key = record.revision_id
+            spec = record.provenance_spec
+            if spec is not None and spec != record.revision.provenance_spec:
+                key = store.checkpoint_for_owner(key, owner=uid, provenance_spec=spec)
+                undo.callback(store.discard_unpublished, key)
+        else:
+            if result.revisions is not None:
+                result.commit_revisions(store)
+                for key in result.revisions.revision_ids:
+                    undo.callback(store.discard_unpublished, key)
+            previous = self.source_revision(uid) if uid in self else None
+            if previous is None and host is not None:
+                previous = host.capture_source(uid, undo)
+            seed = None
+            if result.selection is not None:
+                selected, parent = result.selection
+                if any(self._input_version_changes(selected)):
+                    raise _SupersededEvaluation("The selection's input changed")
+                source = selected.source
+                root = self._reader_key(source.entry_id, source.role)
+                spec = compose_display_provenance(
+                    self._program_root(root), spec, parent_data=parent
+                )
+            elif result.seed is not None:
+                seed = store.add(result.seed)
+                undo.callback(store.discard_unpublished, seed)
+            spec = store.normalize_provenance(spec, replay_source_revision_id=seed)
+            if edit._metadata and previous is not None:
+                key = store.add_metadata_edit(
+                    previous, result.data, edit._metadata, spec, source_owner_uid=uid
+                )
+            else:
+                data = image_data(result.data)
+                if host is not None and host.input_ndim(uid) == 1:
+                    data = mark_promoted_1d_source(data)
+                if data.chunks is not None and not ChunkOperation.is_final_step(spec):
+                    data = data.compute()
+                key = store.add(
+                    data,
+                    spec,
+                    primary_revision_id=previous if uid not in self else None,
+                    primary_checkpoint_required=selected is None,
+                    source_owner_uid=uid,
+                )
+            undo.callback(store.discard_unpublished, key)
+
+        data = store._captured_data(key)
+        inputs = ()
+        load = None
+        if selected is None and spec is not None:
+            load = self.checkpoint_file(spec)
+            inputs = self.program_inputs(spec.replay_inputs)
+            if host is not None:
+                for source_id in self.unbound_inputs(
+                    ref.source.entry_id for ref in inputs
+                ):
+                    if self.open_input(Follow(source_id)):
+                        host.observe_input(source_id, undo)
+        view = None
+        if edit._filter is not None:
+            current = self.display_filter(uid)
+            view = (
+                DisplayFilter(edit._filter, data.dims)
+                if current is None
+                else replace(current, operation=edit._filter).for_dims(data.dims)
+            )
+        return CapturedCheckpoint(
+            uid,
+            key,
+            data,
+            file_load=load,
+            display=view,
+            selection=selected,
+            auto=selected is not None and self.auto_enabled(uid),
+            inputs=inputs,
+        )
+
     def change_history(
         self,
         changes: Sequence[HistoryChange],
         *,
         files: FileReads | None = None,
-        checkpoints: Sequence[CapturedCheckpoint] = (),
+        programs: Sequence[PreparedEdit] = (),
         install_peers: AbstractContextManager[Installation] | None = None,
     ) -> None:
         """Evaluate the whole selection, then install all of its results together."""
         generation = self._write_generation()
         previous = {
-            item.entry_id: self._entries.get(item.entry_id) for item in checkpoints
+            item.entry_id: self._entries.get(item.entry_id) for item in programs
         }
         result = _Evaluation(files=files if files is not None else FileReads())
+        for program in programs:
+            result.files.include(program._files)
         plans = []
         targets: set[str] = set()
         historical = set()
@@ -6173,14 +6380,17 @@ class ProvenanceGraph:
                         "A history target changed during the edit"
                     )
 
-        self._publish(
-            result,
-            targets=targets,
-            historical=historical,
-            check_current=check_current,
-            checkpoints=checkpoints,
-            install_peers=install_peers,
-        )
+        with ExitStack() as undo:
+            checkpoints = tuple(self._stage_edit(item, undo) for item in programs)
+            self._publish(
+                result,
+                targets=targets,
+                historical=historical,
+                check_current=check_current,
+                checkpoints=checkpoints,
+                install_peers=install_peers,
+            )
+            undo.pop_all()
 
     def source_state(
         self, entry_id: str
@@ -6996,6 +7206,7 @@ class ProvenanceGraph:
                 ),
                 spec,
                 selection=selection,
+                seed=parent_data if selection is None else None,
             )
         if spec.kind != "script":
             raise RuntimeError("Unsupported provenance kind")
@@ -7011,7 +7222,7 @@ class ProvenanceGraph:
                 extension_loader_executor=loader,
                 authorize=allow,
             )
-            return ReplayResult(data, spec)
+            return ReplayResult(data, spec, seed=seed)
         return self.replay_program(
             spec,
             target_node_uid=uid,

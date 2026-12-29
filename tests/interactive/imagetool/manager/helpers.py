@@ -149,28 +149,27 @@ def publish_legacy_result(
     spec: ToolProvenanceSpec,
     *,
     replay_source_data: xr.DataArray | None,
-    metadata_operations=(),
 ) -> None:
     """Publish an already evaluated step from a released workspace."""
-    from erlab.interactive.imagetool.manager._provenance_edit._controller import (
-        _ValidatedProvenanceEdit,
-    )
-
-    edit = _ValidatedProvenanceEdit(
-        node,
-        "display",
-        data,
-        spec,
-        None,
-        replay_source_data=replay_source_data,
-        metadata_operations=metadata_operations,
-    )
     manager = node.manager
+    store = manager._provenance_revisions
     with (
         manager._extensions.execution.capture_replay_sources() as sources,
         contextlib.ExitStack() as approval,
     ):
         approval.enter_context(manager._workspace_controller.local_provenance_change())
+        previous = (
+            node.revision_id_for_role("source")
+            if node.uid not in manager._operations.graph
+            else None
+        )
+        normalized = node._normalize_provenance(spec, replay_source_data)
+        key = store.add(
+            data, normalized, primary_revision_id=previous, source_owner_uid=node.uid
+        )
+        edit = manager._operations.graph.prepare_restore(
+            node.uid, store.bind(key, normalized)
+        )
         manager._provenance_edit_controller._publish_history(
             (), (edit,), sources, approval
         )

@@ -633,8 +633,10 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
                         "provenance_spec": fallback.model_dump(mode="json"),
                     }
                 )
-            node.set_displayed_provenance(
-                current.model_copy(update={"script_inputs": (source,)})
+            manager._provenance_edit_controller._validate_and_replace(
+                node,
+                "display",
+                current.model_copy(update={"script_inputs": (source,)}),
             )
             (data + 250).to_netcdf(path, engine="h5netcdf", mode="w")
             assert manager._lineage_controller._reload_target(target)
@@ -973,7 +975,6 @@ def test_relative_restore_keeps_only_its_own_parameter_expression_approval(
             node=node,
             scope="display",
             resolve_inputs=True,
-            prefer_recorded_revisions=True,
         )
         assert runtime
         relocated = controller._approved_recorded_revision_entries((candidate,))

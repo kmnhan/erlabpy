@@ -523,6 +523,27 @@ def test_metadata_evaluates_each_assignment_once(
         )
 
 
+def test_metadata_replaces_the_accepted_assignment_when_the_window_is_behind(
+    manager_context, monkeypatch
+):
+    scan = _provenance_paste_test_data("scan")
+    field = MetadataField(kind="attribute", name="sample")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        for sample in ("Au", "Ag"):
+            assert manager._metadata_editor.apply_edits(
+                {0: (MetadataCellEdit(field, sample),)}
+            )
+            monkeypatch.setattr(node, "current_public_data", lambda: scan)
+        _, assignments = graph.frame_input(node.uid)
+        assert [step.attrs for step in assignments] == [{"sample": "Ag"}]
+        xr.testing.assert_identical(
+            graph.data(graph.current_revision(node.uid)), scan.assign_attrs(sample="Ag")
+        )
+
+
 def test_history_edit_cannot_replace_a_later_frame(manager_context, tmp_path):
     from erlab._provenance._graph import _SupersededEvaluation
 
@@ -811,7 +832,6 @@ def test_recorded_restore_reuses_checkpoint_without_orphan(
             operation.apply(original),
             full_data(operation),
             replay_source_data=original,
-            metadata_operations=(operation,),
         )
         source_spec = public_data(QSelAggregationOperation(dims=("x",)))
         child_tool = erlab.interactive.imagetool.ImageTool(
@@ -3255,7 +3275,7 @@ def test_parent_read_or_replacement_during_selection_edit(
     with manager_context() as manager:
         scan, parent, node = _selection_for_edit(manager)
         controller = manager._provenance_edit_controller
-        replay = controller._replay_candidate_result
+        replay = manager._operations.graph.replay_edit
 
         def read_during_edit(*args, **kwargs):
             result = replay(*args, **kwargs)
@@ -3265,7 +3285,7 @@ def test_parent_read_or_replacement_during_selection_edit(
                 manager._operations.observe(parent)
             return result
 
-        monkeypatch.setattr(controller, "_replay_candidate_result", read_during_edit)
+        monkeypatch.setattr(manager._operations.graph, "replay_edit", read_during_edit)
         edited = full_data(IselOperation(kwargs={"x": slice(2, 6)}))
         if not replace:
             controller._validate_and_replace(node, "source", edited)
@@ -5130,50 +5150,48 @@ def test_manager_terminal_current_data_edit_opens_without_replay(
         assert captured["ascending"] is False
 
 
-def test_manager_terminal_current_data_edit_accept_still_replays_for_validation(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-) -> None:
+@pytest.mark.parametrize(
+    ("operation", "dialog"),
+    [
+        (
+            NormalizeOperation(dims=("x",), mode="minmax", denominator_rtol=1e-7),
+            imagetool_dialogs.NormalizeDialog,
+        ),
+        (
+            AffineCoordOperation(coord_name="eV", scale=2.0, offset=0.5),
+            imagetool_dialogs.AssignCoordsDialog,
+        ),
+    ],
+)
+def test_accepting_a_dialog_seeded_from_the_current_image_validates_the_file(
+    monkeypatch, tmp_path, operation, dialog
+):
+    from unittest.mock import patch
+
     base = _native_current_seed_data()
-    operation = NormalizeOperation(
-        dims=("x",),
-        mode="minmax",
-        denominator_rtol=1e-7,
-    )
-    current = operation.apply(base)
-    spec = _manager_replay_file_spec(tmp_path / "source.h5", operation)
+    path = tmp_path / "source.h5"
+    base.to_netcdf(path, engine="h5netcdf")
+    spec = _manager_replay_file_spec(path, operation)
     node = _fake_edit_node(spec)
+    current = operation.apply(base)
     node.current_source_data = lambda: current
     controller = _fake_edit_controller(node)
-    replayed: list[ToolProvenanceSpec] = []
-    replaced: list[ToolProvenanceSpec] = []
-
-    def replay_candidate_result(
-        _node: typing.Any,
-        _scope: typing.Literal["display", "source"],
-        candidate: ToolProvenanceSpec,
-        **_kwargs: typing.Any,
-    ) -> ReplayResult:
-        replayed.append(candidate)
-        return ReplayResult(current, candidate)
-
-    monkeypatch.setattr(controller, "_replay_candidate_result", replay_candidate_result)
+    graph = controller._manager._operations.graph
     monkeypatch.setattr(
-        controller,
-        "_publish_history",
-        lambda _changes, edits, *_: replaced.extend(edit.spec for edit in edits),
+        dialog, "exec", lambda _: int(QtWidgets.QDialog.DialogCode.Accepted)
     )
     monkeypatch.setattr(
-        imagetool_dialogs.NormalizeDialog,
-        "exec",
-        lambda _dialog: int(QtWidgets.QDialog.DialogCode.Accepted),
+        controller, "_show_failed", lambda *args, **kw: pytest.fail(str(args))
     )
-
-    row = spec.display_rows()[1]
-    controller.edit_row(row)
-
-    assert replayed == [spec]
-    assert replaced == [spec]
+    with (
+        patch.object(graph, "replay_edit", wraps=graph.replay_edit) as replay,
+        patch.object(controller, "_publish_history") as publish,
+    ):
+        controller.edit_row(spec.display_rows()[1])
+    replay.assert_called_once()
+    assert replay.call_args.args == (node.uid, "display", spec)
+    publish.assert_called_once()
+    assert [edit.entry_id for edit in publish.call_args.args[1]] == [node.uid]
 
 
 @pytest.mark.parametrize(
@@ -5356,14 +5374,10 @@ def scale(data: xr.DataArray, scale: float) -> xr.DataArray:
         )
         # The closed window cannot accept a filter. Reject it before
         # acquiring the extension or preparing a new checkpoint.
-        edit = provenance_edit_controller._ValidatedProvenanceEdit(
-            child, "source", data, spec, operation
-        )
-        with (
-            contextlib.ExitStack() as rollback,
-            pytest.raises(RuntimeError, match="ImageTool"),
-        ):
-            controller._prepare_checkpoint(edit, rollback)
+        with pytest.raises(RuntimeError, match="ImageTool"):
+            manager._operations.graph.prepare_edit(
+                child.uid, "source", spec, display=operation
+            )
         assert not calls
         result = controller._replay_candidate_result(child, "source", spec)
         lookup = (operation.script_name, operation.source_hash, "scale")
@@ -5693,56 +5707,6 @@ def test_manager_affine_coord_edit_opens_without_replay(
     assert captured["offset_coord_sign"] == -1
     np.testing.assert_allclose(captured["reference_coord"], base.y.values)
     np.testing.assert_allclose(captured["dialog_coord"], base.y.values)
-
-
-def test_manager_affine_coord_edit_accept_still_replays_for_validation(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-) -> None:
-    base = xr.DataArray(
-        np.arange(6, dtype=float).reshape((2, 3)),
-        dims=("x", "y"),
-        coords={"x": [0.0, 1.0], "y": [10.0, 20.0, 30.0]},
-    )
-    operation = AffineCoordOperation(
-        coord_name="y",
-        scale=2.0,
-        offset=0.5,
-    )
-    current = operation.apply(base)
-    spec = _manager_replay_file_spec(tmp_path / "source.h5", operation)
-    node = _fake_edit_node(spec)
-    node.current_source_data = lambda: current
-    controller = _fake_edit_controller(node)
-    replayed: list[ToolProvenanceSpec] = []
-    replaced: list[ToolProvenanceSpec] = []
-
-    def replay_candidate_result(
-        _node: typing.Any,
-        _scope: typing.Literal["display", "source"],
-        candidate: ToolProvenanceSpec,
-        **_kwargs: typing.Any,
-    ) -> ReplayResult:
-        replayed.append(candidate)
-        return ReplayResult(current, candidate)
-
-    monkeypatch.setattr(controller, "_replay_candidate_result", replay_candidate_result)
-    monkeypatch.setattr(
-        controller,
-        "_publish_history",
-        lambda _changes, edits, *_: replaced.extend(edit.spec for edit in edits),
-    )
-    monkeypatch.setattr(
-        imagetool_dialogs.AssignCoordsDialog,
-        "exec",
-        lambda _dialog: int(QtWidgets.QDialog.DialogCode.Accepted),
-    )
-
-    row = spec.display_rows()[1]
-    controller.edit_row(row)
-
-    assert replayed == [spec]
-    assert replaced == [spec]
 
 
 @pytest.mark.parametrize(
@@ -6214,49 +6178,6 @@ def test_manager_provenance_slice_selection_rows_remain_editable(
     assert controller.can_edit_row(row) == (True, "")
 
 
-def test_manager_provenance_validation_preserves_active_filter_with_one_replay(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    controller = _fake_edit_controller(_fake_edit_node(full_data()))
-    data = xr.DataArray([1.0, 2.0], dims=("x",))
-    candidate = full_data()
-    base_candidate = full_data()
-    filter_operation = NormalizeOperation(dims=("x",), mode="area")
-    replayed_specs: list[ToolProvenanceSpec] = []
-
-    def _replay_candidate_result(
-        _node: typing.Any,
-        _scope: typing.Literal["display", "source"],
-        spec: ToolProvenanceSpec,
-        **_kwargs: typing.Any,
-    ) -> ReplayResult:
-        replayed_specs.append(spec)
-        return ReplayResult(data, spec)
-
-    monkeypatch.setattr(
-        controller,
-        "_replay_candidate_result",
-        _replay_candidate_result,
-    )
-    monkeypatch.setattr(
-        controller,
-        "_split_active_filter",
-        lambda _node, _spec, **_kwargs: (base_candidate, filter_operation),
-    )
-
-    edit = controller._validated_edit(
-        typing.cast("typing.Any", _fake_edit_node(full_data())),
-        "display",
-        candidate,
-        where="validating edited filter",
-    )
-
-    assert replayed_specs == [base_candidate]
-    assert edit.data is data
-    assert edit.spec == base_candidate
-    assert edit.filter_operation == filter_operation
-
-
 def test_manager_provenance_validation_rejects_highdim_reorder_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6283,14 +6204,8 @@ def test_manager_provenance_validation_rejects_highdim_reorder_result(
         active_name="derived",
     )
     reordered = original.model_copy(update={"steps": tuple(reversed(original.steps))})
-    node = types.SimpleNamespace(
-        uid="node",
-        imagetool=None,
-        displayed_provenance_spec=original,
-        displayed_source_spec=None,
-        image_source_uid=None,
-        resolved_replay_source_data=lambda: source,
-    )
+    node = _fake_edit_node(original)
+    node.replay_source_data = source
     controller = _fake_edit_controller(node)
     applied_edits: list[typing.Any] = []
     monkeypatch.setattr(
@@ -6299,16 +6214,14 @@ def test_manager_provenance_validation_rejects_highdim_reorder_result(
         lambda _changes, edits, *_: applied_edits.extend(edits),
     )
 
-    with pytest.raises(
-        provenance_edit_controller._ProvenanceReplayFailure,
-        match="validating the replayed ImageTool data",
-    ):
+    with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure) as failure:
         controller._validate_and_replace(
             typing.cast("typing.Any", node),
             "display",
             reordered,
             where="validating the reordered provenance",
         )
+    assert isinstance(failure.value.cause, ValueError)
     assert applied_edits == []
 
 

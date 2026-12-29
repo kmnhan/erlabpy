@@ -16,12 +16,11 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab._provenance import Application, FileLoad, HistoryChange
-from erlab._provenance._checkpoint import FileReads
+from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._document import SelectedSteps
 from erlab._provenance._execution import ReplayResult, file_load_source_status
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import CapturedCheckpoint, DisplayFilter
+from erlab._provenance._graph import DisplayFilter, PreparedEdit
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -32,18 +31,15 @@ from erlab._provenance._model import (
     _ProvenanceOperationBlockRef,
     _ProvenanceReorderSection,
     _ProvenanceStepRef,
-    compose_full_provenance,
     failure_message,
     full_data,
     operation_context,
-    require_live_source_spec,
     restamp_operation_groups,
     script,
 )
 from erlab._provenance._operations import (
     AffineCoordOperation,
     BoxcarFilterOperation,
-    ChunkOperation,
     ConcatOperation,
     DivideByCoordOperation,
     ExtensionRoutineOperation,
@@ -107,6 +103,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
+    from erlab._provenance._checkpoint import FileReads
     from erlab._provenance._revisions import _BoundProvenanceRevision
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive.imagetool.manager._extensions._execution import (
@@ -117,20 +114,6 @@ if typing.TYPE_CHECKING:
         _ImageToolWrapper,
         _ManagedWindowNode,
     )
-
-
-@dataclasses.dataclass(frozen=True)
-class _ValidatedProvenanceEdit:
-    node: _ImageToolWrapper | _ManagedWindowNode
-    scope: typing.Literal["display", "source"]
-    data: xr.DataArray
-    spec: ToolProvenanceSpec
-    filter_operation: ToolProvenanceOperation | None
-    files: FileReads = dataclasses.field(default_factory=FileReads)
-    recorded_revision: _BoundProvenanceRevision | None = None
-    replay_result: ReplayResult | None = None
-    replay_source_data: xr.DataArray | None = None
-    metadata_operations: tuple[ToolProvenanceOperation, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -206,78 +189,23 @@ class _ProvenanceEditController:
         self._manager = manager
 
     def _input_owning_row(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        row: _ProvenanceDisplayRow,
+        self, node: _ImageToolWrapper | _ManagedWindowNode, row: _ProvenanceDisplayRow
     ) -> ScriptInput | None:
         if not row.script_input_path:
             return None
-        root = self._root_display_spec_for_row(node, row, passive=True)
-        if root is None:
-            return None
-        parent = root
-        follow_source = True
-        for depth, index in enumerate(row.script_input_path):
-            if not 0 <= index < len(parent.replay_inputs):
-                return None
-            owner = parent.replay_inputs[index]
-            follow_source = follow_source and owner.follow_source
-            if depth == len(row.script_input_path) - 1:
-                return owner.model_copy(update={"follow_source": follow_source})
-            nested = self._manager._provenance_revisions.input_history(owner)
-            if nested is None:
-                return None
-            parent = nested
-        return None  # pragma: no cover - an empty path returns above.
+        return self._manager._provenance_revisions.history_owner(
+            self._root_display_spec_for_row(node, row, passive=True),
+            row.script_input_path,
+        )
 
+    @staticmethod
     def _checkpoint_revert_candidate(
-        self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         row: _ProvenanceDisplayRow,
         recorded: _BoundProvenanceRevision,
     ) -> _ProvenanceCandidate:
-        spec = recorded.provenance_spec
-        owner = self._input_owning_row(node, row)
-        store = self._manager._provenance_revisions
-        pinned_recipe = (
-            spec is not None
-            and spec.kind == "script"
-            and spec.seed_code is None
-            and spec.file_load_source is None
-            and bool(spec.replay_inputs)
-            and all(
-                not item.follow_source
-                and item.revision_id is not None
-                and store.has_data(item.revision_id)
-                and (
-                    item.source_spec is None
-                    or (
-                        item.resolved_revision_id is not None
-                        and store.has_data(item.resolved_revision_id)
-                    )
-                )
-                for item in spec.replay_inputs
-            )
-        )
-        if owner is not None and not owner.follow_source and not pinned_recipe:
-            spec = script(
-                start_label="Use saved input",
-                active_name=owner.name,
-                root_input=owner.model_copy(
-                    update={
-                        "revision_id": recorded.revision_id,
-                        "resolved_revision_id": None,
-                        "source_spec": None,
-                        "fallback_role": "raw",
-                        "provenance_spec": None,
-                    }
-                ),
-            )
         return _ProvenanceCandidate(
-            node=node,
-            scope=row.scope,
-            spec=spec or full_data(),
-            recorded_revision=recorded,
+            node, row.scope, recorded.restore_program, recorded_revision=recorded
         )
 
     def _recorded_revision_for_row(
@@ -287,53 +215,16 @@ class _ProvenanceEditController:
     ) -> _BoundProvenanceRevision | None:
         if not row.on_primary_chain or row.replay_ref is None:
             return None
-        store = self._manager._provenance_revisions
         spec = self._display_spec_for_row(node, row, passive=True)
         if spec is None:
             return None
-        try:
-            if row.replay_ref.kind == "script_input":
-                index = row.replay_ref.script_input_index
-                if index is None:
-                    return None
-                candidate = self._manager._provenance_revisions.input_history(
-                    spec.replay_inputs[index]
-                )
-            else:
-                candidate = spec._prefix_through_ref(row.replay_ref)
-            if row.revision_id is not None and store.has_data(row.revision_id):
-                return store.bind(row.revision_id, candidate)
-        except (IndexError, ValueError):
-            return None
-        if candidate is None or row.replay_ref.kind == "script_input":
-            return None
-        owner = self._input_owning_row(node, row)
-        pending = [node.current_revision_id]
-        if owner is not None:
-            pending.extend((owner.revision_id, owner.resolved_revision_id))
-        visited: set[str] = set()
-        while pending:
-            revision_id = pending.pop()
-            if revision_id is None or revision_id in visited:
-                continue
-            visited.add(revision_id)
-            record = store.get(revision_id)
-            if record is None:
-                continue
-            if store.has_data(revision_id):
-                bound_spec: ToolProvenanceSpec | None = candidate
-                if (
-                    record.provenance_spec is None
-                    and candidate.kind in {"full_data", "public_data", "selection"}
-                    and not candidate.operations
-                ):
-                    bound_spec = None
-                try:
-                    return store.bind(revision_id, bound_spec)
-                except ValueError:
-                    pass
-            pending.append(record.primary_revision_id)
-        return None
+        return self._manager._provenance_revisions.history_revision(
+            spec,
+            row.replay_ref,
+            row.revision_id,
+            node.current_revision_id,
+            self._input_owning_row(node, row),
+        )
 
     def _revert_candidate(
         self,
@@ -347,65 +238,12 @@ class _ProvenanceEditController:
                 scope=row.scope,
                 spec=self._root_candidate_for_row(node, row, candidate),
             )
-        unchanged = _ProvenanceCandidate(node=node, scope=row.scope, spec=candidate)
-        owner = self._input_owning_row(node, row)
-        if owner is None or owner.revision_id is None:
-            return unchanged
-        store = self._manager._provenance_revisions
-        source = owner.parsed_source_spec()
-        graph = self._manager._operations.graph
-        if source is None or not (
-            store.has_data(owner.revision_id)
-            or (
-                graph.has_revision(owner.revision_id)
-                and graph.has_independent_checkpoint(owner.revision_id)
-            )
-        ):
-            return unchanged
-        raw_input = owner.model_copy(
-            update={
-                "source_spec": None,
-                "resolved_revision_id": None,
-                "fallback_role": "raw",
-                "provenance_spec": None,
-            }
+        restored, bound = self._manager._provenance_revisions.restore_selection(
+            candidate, self._input_owning_row(node, row)
         )
-        # Compare the selection with the history shown in the editor. A native
-        # scan has no second program in the checkpoint store.
-        raw = (
-            owner.parsed_provenance_spec()
-            if owner.fallback_role == "raw" and owner.provenance_spec is not None
-            else store.input_history(raw_input)
+        return _ProvenanceCandidate(
+            node, row.scope, restored, restored_input_revision=bound
         )
-        for end in range(1, len(source.operations) + 1):
-            relative = source.model_copy(
-                update={"source_operations": source.operations[:end]}
-            )
-            # The referenced checkpoint owns its program. Only the relative
-            # selection belongs to this window.
-            restored = script(
-                start_label=candidate.start_label or "Restore saved input",
-                active_name=candidate.active_name or "derived",
-                root_input=raw_input,
-                steps=ReplayStep.from_source_spec(relative),
-            )
-            if not (
-                _same_bound_provenance(
-                    compose_full_provenance(raw, relative), candidate
-                )
-                or _same_bound_provenance(restored, candidate)
-            ):
-                continue
-            return _ProvenanceCandidate(
-                node=node,
-                scope=row.scope,
-                spec=restored,
-                restored_input_revision=store.bind(
-                    owner.revision_id,
-                    None if store.has_native_producer(owner.revision_id) else raw,
-                ),
-            )
-        return unchanged
 
     def current_input_owner(self, row: _ProvenanceDisplayRow) -> str | None:
         """Only navigate to a live source if its accepted input still matches."""
@@ -1914,20 +1752,9 @@ class _ProvenanceEditController:
                 for candidate in candidates:
                     record = candidate.recorded_revision
                     if record is not None:
-                        data = self._manager._provenance_revisions.resolve_data(
-                            record.revision_id
-                        )
-                        erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
-                            data
-                        )
                         edits.append(
-                            _ValidatedProvenanceEdit(
-                                node=candidate.node,
-                                scope=candidate.scope,
-                                data=data,
-                                spec=candidate.spec,
-                                filter_operation=None,
-                                recorded_revision=record,
+                            self._manager._operations.graph.prepare_restore(
+                                candidate.node.uid, record
                             )
                         )
                         continue
@@ -1956,23 +1783,17 @@ class _ProvenanceEditController:
     def _publish_history(
         self,
         changes: Sequence[HistoryChange],
-        edits: Sequence[_ValidatedProvenanceEdit],
+        edits: Sequence[PreparedEdit],
         publication: _ReplaySourceCapture,
         approval: contextlib.ExitStack,
     ) -> None:
         publication.require_current_for_publication()
-        files = FileReads()
-        for edit in edits:
-            files.include(edit.files)
         workspace = self._manager._workspace_controller
         with (
             workspace.defer_saves(),
             self._manager._workspace_ui_refresh_context(),
             contextlib.ExitStack() as rollback,
         ):
-            checkpoints = tuple(
-                self._prepare_checkpoint(edit, rollback) for edit in edits
-            )
 
             def review() -> None:
                 publication.require_current_for_publication()
@@ -1982,9 +1803,7 @@ class _ProvenanceEditController:
                 )
                 approval.close()
 
-            self._manager._operations.edit_steps(
-                changes, files=files, checkpoints=checkpoints, review=review
-            )
+            self._manager._operations.edit_steps(changes, programs=edits, review=review)
             rollback.pop_all()
             publication.publish()
 
@@ -3743,7 +3562,8 @@ class _ProvenanceEditController:
         if edited_entries and scope == "source" and node.image_source_uid is not None:
             parent = node.image_source()
             displayed_candidate = parent.derive_provenance(
-                candidate, parent.current_source_data()
+                candidate,
+                self._manager._operations.graph.accepted_data(Follow(parent.uid)),
             )
             current_display_entries = self._provenance_code_entries(
                 node.displayed_provenance_spec,
@@ -3805,7 +3625,7 @@ class _ProvenanceEditController:
         retain_active_filter: bool = True,
         active_filter_ref: _ProvenanceStepRef | None = None,
         filter_operation: ToolProvenanceOperation | None = None,
-    ) -> _ValidatedProvenanceEdit:
+    ) -> PreparedEdit:
         base_candidate = candidate
         if retain_active_filter and filter_operation is None:
             base_candidate, filter_operation = self._split_active_filter(
@@ -3814,111 +3634,18 @@ class _ProvenanceEditController:
                 active_filter_ref=active_filter_ref,
             )
         try:
-            files = FileReads()
-            replay_result = self._replay_candidate_result(
-                node,
-                scope,
-                base_candidate,
-                authorization=authorization,
-                files=files,
-            )
-            source_data = replay_result.data
-            base_candidate = replay_result.provenance_spec
+            with self._report_replay_errors(base_candidate):
+                return self._manager._operations.graph.prepare_edit(
+                    node.uid,
+                    scope,
+                    base_candidate,
+                    authorization=authorization,
+                    display=filter_operation,
+                )
         except _TrustedProvenanceReplayCancelled:
             raise
         except Exception as exc:
             raise _ProvenanceReplayFailure(where, exc) from exc
-        try:
-            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(source_data)
-        except Exception as exc:
-            raise _ProvenanceReplayFailure(
-                f"{where}: validating the replayed ImageTool data",
-                exc,
-            ) from exc
-        return _ValidatedProvenanceEdit(
-            node=node,
-            scope=scope,
-            data=source_data,
-            spec=base_candidate,
-            replay_result=replay_result,
-            files=files,
-            replay_source_data=(
-                node.resolved_replay_source_data() if scope == "display" else None
-            ),
-            filter_operation=filter_operation,
-        )
-
-    def _prepare_checkpoint(
-        self, edit: _ValidatedProvenanceEdit, rollback: contextlib.ExitStack
-    ) -> CapturedCheckpoint:
-        """Capture a released recipe without installing it to discover its inputs."""
-        node = edit.node
-        if not node.materialize_pending_workspace_payload() or node.imagetool is None:
-            raise RuntimeError("Could not read this ImageTool from the workspace.")
-        store = self._manager._provenance_revisions
-        operations = self._manager._operations
-        record = edit.recorded_revision
-        if record is not None:
-            original = record.provenance_spec
-            if _same_bound_provenance(edit.spec, original or full_data()):
-                key = record.revision_id
-                if original is not None and original != record.revision.provenance_spec:
-                    key = store.checkpoint_for_owner(
-                        key, owner=node.uid, provenance_spec=original
-                    )
-                    rollback.callback(store.discard_unpublished, key)
-                return operations.history_checkpoint(
-                    node, key, original, None, None, rollback
-                )
-
-        replay = edit.replay_result
-        if replay is not None and replay.revisions is not None:
-            replay.commit_revisions(store)
-            for key in replay.revisions.revision_ids:
-                rollback.callback(store.discard_unpublished, key)
-        rollback.callback(
-            node.restore_revision_bindings, node.snapshot_revision_bindings()
-        )
-        previous = node.revision_id_for_role("source", rollback=rollback)
-        selected = None
-        spec = edit.spec
-        if edit.scope == "source":
-            live_spec = require_live_source_spec(spec)
-            if live_spec is None or replay is None or replay.selection is None:
-                raise RuntimeError("Source-bound edits need live source provenance")
-            selected, parent_data = replay.selection
-            spec = node.image_source().derive_provenance(live_spec, parent_data)
-        elif edit.metadata_operations:
-            spec = node.normalize_detached_transform_provenance(spec)
-        normalized = node._normalize_provenance(
-            spec, edit.replay_source_data, rollback=rollback
-        )
-        data = node._finalize_script_input_data(edit.data)
-        if edit.metadata_operations:
-            key = store.add_metadata_edit(
-                previous,
-                data,
-                edit.metadata_operations,
-                normalized,
-                source_owner_uid=node.uid,
-            )
-        else:
-            from erlab.interactive.imagetool.viewer import _display_source
-
-            data = _display_source(data, auto_compute=False)
-            if data.chunks is not None and not ChunkOperation.is_final_step(normalized):
-                data = data.compute()
-            key = store.add(
-                data,
-                normalized,
-                primary_revision_id=previous if node.tracks_source_history else None,
-                primary_checkpoint_required=selected is None,
-                source_owner_uid=node.uid,
-            )
-        rollback.callback(store.discard_unpublished, key)
-        return operations.history_checkpoint(
-            node, key, normalized, edit.filter_operation, selected, rollback
-        )
 
     def _file_load_batch_peers(
         self,
@@ -3992,6 +3719,18 @@ class _ProvenanceEditController:
         authorization: object | None = None,
         files: FileReads | None = None,
     ) -> ReplayResult:
+        with self._report_replay_errors(spec):
+            return self._manager._operations.graph.replay_edit(
+                node.uid,
+                scope,
+                spec,
+                authorization=authorization,
+                files=files,
+            )
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _report_replay_errors(spec: ToolProvenanceSpec):
         load_source = spec.file_load_source
         if spec.kind == "file" and load_source is not None:
             source_path = pathlib.Path(load_source.path)
@@ -4000,9 +3739,7 @@ class _ProvenanceEditController:
         with warnings.catch_warnings(record=True) as replay_warnings:
             warnings.simplefilter("always")
             try:
-                return self._manager._operations.graph.replay_edit(
-                    node.uid, scope, spec, authorization=authorization, files=files
-                )
+                yield
             except CancelledError as exc:
                 raise _TrustedProvenanceReplayCancelled from exc
             except Exception as exc:

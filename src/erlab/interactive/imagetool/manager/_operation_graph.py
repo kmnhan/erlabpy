@@ -30,7 +30,7 @@ from erlab._provenance import (
     Pin,
     ProvenanceGraph,
 )
-from erlab._provenance._checkpoint import FileReads, protected_data, same_input
+from erlab._provenance._checkpoint import protected_data, same_input
 from erlab._provenance._document import SelectedSteps, detached_script
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
@@ -47,6 +47,7 @@ from erlab._provenance._graph import (
     BatchCalculationError,
     CapturedCheckpoint,
     Installation,
+    PreparedEdit,
     SourceLayout,
     notify_after_commit,
     recorded_group,
@@ -65,12 +66,6 @@ from erlab._provenance._operations import (
     PythonOperation,
     RenameOperation,
     TransposeOperation,
-)
-from erlab._provenance._records import (
-    DeclaredInput,
-    ToolInput,
-    WatchedInput,
-    script_input_declarations,
 )
 from erlab._provenance._revisions import (
     _InputLabel,
@@ -109,6 +104,7 @@ if typing.TYPE_CHECKING:
         ScriptInputDataRole,
         ToolProvenanceOperation,
     )
+    from erlab._provenance._records import DeclaredInput, ToolInput, WatchedInput
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
@@ -805,40 +801,21 @@ class _ManagedOperations(QtCore.QObject):
                 )
         self._tokens[uid] = node.snapshot_token
 
-    def history_checkpoint(
-        self,
-        node: _ManagedWindowNode,
-        key: str,
-        spec: ToolProvenanceSpec | None,
-        filter_operation: ToolProvenanceOperation | None,
-        selection: DeclaredInput | None,
-        rollback: ExitStack,
-    ) -> CapturedCheckpoint:
-        """Supply an imported value and its operands before installing any window."""
-        data = self.revisions._captured_data(key)
-        inputs = ()
-        load = None
-        if selection is None and spec is not None:
-            load = self.graph.checkpoint_file(spec)
-            inputs = self.graph.resolve_inputs(
-                script_input_declarations(
-                    spec.replay_inputs,
-                    input_provenance_resolver=self.revisions.input_producer,
-                )
-            )
-            self.observe_inputs(inputs, rollback)
-        return CapturedCheckpoint(
-            node.uid,
-            key,
-            data,
-            file_load=load,
-            display=None
-            if filter_operation is None
-            else node.slicer_area._replacement_filter(filter_operation, data),
-            selection=selection,
-            auto=node.source_auto_update if selection is not None else False,
-            inputs=inputs,
-        )
+    @staticmethod
+    def validate_image(data: xr.DataArray) -> None:
+        erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(data)
+
+    def capture_source(self, uid: str, undo: ExitStack) -> str:
+        """Retain an external window's first saved source for Revert."""
+        node = self.manager._node_for_target(uid)
+        undo.callback(node.restore_revision_bindings, node.snapshot_revision_bindings())
+        return node.revision_id_for_role("source", rollback=undo)
+
+    def input_ndim(self, uid: str) -> int | None:
+        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+
+        node = self.manager._node_for_target(uid)
+        return node.source_input_ndim if isinstance(node, _ImageToolWrapper) else None
 
     def observe_inputs(
         self, refs: tuple[DeclaredInput, ...], rollback: ExitStack
@@ -1778,8 +1755,7 @@ class _ManagedOperations(QtCore.QObject):
         self,
         changes: Sequence[HistoryChange],
         *,
-        files: FileReads | None = None,
-        checkpoints: Sequence[CapturedCheckpoint] = (),
+        programs: Sequence[PreparedEdit] = (),
         review: Callable[[], None] | None = None,
     ) -> None:
         """Scope approval to the exact Python entered for each edited calculation."""
@@ -1802,15 +1778,16 @@ class _ManagedOperations(QtCore.QObject):
                 edits.append(change)
 
             def bind() -> None:
-                for item in checkpoints:
-                    self._retain_host_revision(item.revision_id, item.entry_id)
+                for item in programs:
+                    self._retain_host_revision(
+                        self.graph.source_revision(item.entry_id), item.entry_id
+                    )
 
             self.graph.change_history(
                 edits,
-                files=files,
-                checkpoints=checkpoints,
+                programs=programs,
                 install_peers=nullcontext(Installation(review=review, bind=bind))
-                if checkpoints or review is not None
+                if programs or review is not None
                 else None,
             )
 
