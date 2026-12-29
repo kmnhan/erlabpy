@@ -57,9 +57,6 @@ from erlab.interactive.imagetool.manager._widgets import (
 from erlab.interactive.imagetool.manager._workspace._format import (
     _require_itws_workspace_path,
 )
-from erlab.interactive.imagetool.manager._workspace._migration import (
-    recover_legacy_graph,
-)
 from erlab.interactive.imagetool.manager._workspace._state import _WorkspaceScriptState
 
 if typing.TYPE_CHECKING:
@@ -2194,7 +2191,9 @@ class _WorkspaceLoader:
                         _persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR
                     ) and operations.graph.declared_inputs(node.uid):
                         operations.graph.set_auto(node.uid, enabled=True)
-            recover_legacy_graph(operations, nodes.values(), legacy_payloads or {})
+            workspace_revisions.recover_legacy_graph(
+                operations, nodes.values(), legacy_payloads or {}
+            )
             for node in nodes.values():
                 operations.attach_tool(node)
             return

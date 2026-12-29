@@ -10,7 +10,7 @@ from graphlib import CycleError, TopologicalSorter
 
 from erlab._provenance._checkpoint import _immutable_values
 from erlab._provenance._code import _validate_active_name
-from erlab._provenance._migration import parse_legacy_history
+from erlab._provenance._migration import LegacyGraph, parse_legacy_history
 from erlab._provenance._model import parse_tool_provenance_spec
 from erlab._provenance._revisions import (
     _imported_input_labels,
@@ -46,6 +46,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._graph import ProvenanceGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
+    from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
 
@@ -147,6 +148,61 @@ def capture_legacy_source(
             in_memory=True,
         ),
     )
+
+
+def recover_legacy_graph(
+    operations: _ManagedOperations,
+    incoming: Iterable[_ManagedWindowNode],
+    payloads: Mapping[str, LegacyPayload],
+) -> None:
+    """Supply the saved ImageTool payloads without opening hidden windows."""
+    rows = {node.uid: node for node in incoming}
+    migration = LegacyGraph(operations.graph)
+    images = {
+        uid: node.current_revision_id for uid, node in rows.items() if node.is_imagetool
+    }
+    filtered = set()
+    pending_filters = {}
+    for uid in tuple(images):
+        node = rows[uid]
+        if node.pending_workspace_memory_payload is not None:
+            pending = _PendingWorkspacePayloads._pending_workspace_state(node)
+            if pending is None:
+                del images[uid]
+                continue
+            if pending[1].get("filter_operation") is not None:
+                pending_filters[uid] = pending
+                filtered.add(uid)
+        elif node.recorded_display_filter is not None:
+            filtered.add(uid)
+
+    for uid, key in migration.recover_inputs(rows, images, filtered).items():
+        rows[uid].restore_current_revision_id(key, history=False)
+        images[uid] = key
+    # Capture both arrays before discarding the released display settings.
+    for uid in filtered:
+        del images[uid]
+        operations.observe(rows[uid])
+        if uid in pending_filters:
+            attrs, state = pending_filters[uid]
+            for field in workspace_format._FILTER_FIELDS:
+                state.pop(field, None)
+            attrs["itool_state"] = json.dumps(state)
+            rows[uid].update_pending_workspace_payload_attrs(attrs)
+
+    document = migration.recover(
+        images, capture=lambda uid: capture_legacy_source(rows[uid], payloads.get(uid))
+    )
+    if document is not None:
+        operations.restore_document(
+            document,
+            rows,
+            {},
+            {},
+            checkpoint_ids=(
+                key for key in document.revisions if operations.revisions.has_data(key)
+            ),
+        )
 
 
 def retained_revision_ids(
