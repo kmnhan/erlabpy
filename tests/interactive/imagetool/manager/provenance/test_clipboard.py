@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 import numpy as np
 import pytest
 import xarray as xr
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
@@ -108,6 +108,7 @@ def derivation_panel(qtbot, monkeypatch):
         manager = types.SimpleNamespace(
             metadata_derivation_list=tree,
             metadata_provenance_page=page,
+            _metadata_copy_full_action=QtGui.QAction(page),
             _metadata_node_uid=None,
             _tool_graph=(
                 types.SimpleNamespace(
