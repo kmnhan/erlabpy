@@ -2408,6 +2408,16 @@ class ProvenanceGraph:
             )
         )
 
+    def review_targets(self, targets: Iterable[str]) -> Callable[[], None]:
+        """Guard the original targets while approval can admit another frame."""
+        versions = tuple(self.selection_input(Follow(uid)) for uid in targets)
+
+        def require_current() -> None:
+            if any(not self.current_input(item) for item in versions):
+                raise _SupersededEvaluation("A history target changed during the edit")
+
+        return require_current
+
     def edit_versions(
         self, uid: str, spec: ToolProvenanceSpec | None, scope: str
     ) -> tuple[DeclaredInput, ...]:
@@ -5050,6 +5060,7 @@ class ProvenanceGraph:
         uid: str,
         spec: SelectedSteps | ToolProvenanceSpec,
         *,
+        undo: ExitStack,
         local: bool,
         label: str,
     ) -> SelectedSteps | ToolProvenanceSpec:
@@ -5059,6 +5070,7 @@ class ProvenanceGraph:
 
         if isinstance(spec, SelectedSteps):
             return spec
+        self._observe_inputs((uid,), undo)
         name = "derived"
         if uid in self and self.checkpoints is not None:
             name = self.checkpoints.output_name(self.current_revision(uid))
@@ -5109,7 +5121,7 @@ class ProvenanceGraph:
         selection: SelectedSteps,
         *,
         local: bool,
-        observe: Callable[[str], None],
+        undo: ExitStack,
         bind_code: Callable[[str, tuple[CodeTrustEntry, ...]], None],
     ) -> None:
         """Replace the selected primary operand and bind all other slots by origin."""
@@ -5137,8 +5149,7 @@ class ProvenanceGraph:
                         and not self.has_source(origin.entry_id)
                     ):
                         sources.add(origin.entry_id)
-        for uid in sources:
-            observe(uid)
+        self._observe_inputs(sources, undo)
         operations = dict(
             zip(
                 steps,

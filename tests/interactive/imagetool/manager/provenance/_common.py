@@ -403,7 +403,7 @@ def _fake_edit_node(
         ),
     )
     node.snapshot_token_for_role = lambda _role: node.snapshot_token
-    node.data_for_role = lambda _role: node.current_source_data()
+    node._window_data = lambda _role: node.current_source_data()
     node.resolved_replay_source_data = lambda: node.replay_source_data
     node.slicer_area._display_filter_steps = lambda: (
         (node.slicer_area._accepted_filter_provenance_operation,)

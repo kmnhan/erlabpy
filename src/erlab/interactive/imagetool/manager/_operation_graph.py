@@ -1578,40 +1578,34 @@ class _ManagedOperations(QtCore.QObject):
         node: _ManagedWindowNode,
         selection: SelectedSteps,
         *,
+        undo: ExitStack,
         local: bool,
         reviewed_entries: tuple[CodeTrustEntry, ...],
     ) -> None:
-        with self.prepare_inputs() as rollback:
-
-            def observe(uid: str) -> None:
-                if (window := self.manager._tool_graph.nodes.get(uid)) is not None:
-                    self.observe(window, rollback)
-
-            root = selection.selected[-1]
-            self._placements[node.uid] = _Placement(
-                None,
-                {},
-                selection.output_name,
-                input_names=selection.history.input_names.get(root),
+        root = selection.selected[-1]
+        self._placements[node.uid] = _Placement(
+            None,
+            {},
+            selection.output_name,
+            input_names=selection.history.input_names.get(root),
+        )
+        try:
+            self.graph.paste(
+                node.uid,
+                selection,
+                local=local,
+                undo=undo,
+                bind_code=functools.partial(
+                    self._bind_review,
+                    {
+                        node.uid: {
+                            entry.execution_identity() for entry in reviewed_entries
+                        }
+                    },
+                ),
             )
-            try:
-                self.graph.paste(
-                    node.uid,
-                    selection,
-                    local=local,
-                    observe=observe,
-                    bind_code=functools.partial(
-                        self._bind_review,
-                        {
-                            node.uid: {
-                                entry.execution_identity() for entry in reviewed_entries
-                            }
-                        },
-                    ),
-                )
-                rollback.pop_all()
-            finally:
-                self._placements.pop(node.uid, None)
+        finally:
+            self._placements.pop(node.uid, None)
 
     def submit(
         self,

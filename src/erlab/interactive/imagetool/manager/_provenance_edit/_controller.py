@@ -513,21 +513,32 @@ class _ProvenanceEditController:
     ) -> None:
         local = source_manager_id == self._manager._manager_record.internal_id
         operations = self._manager._operations
-        bound = operations.graph.bind_paste(
-            node.uid,
-            spec,
-            local=local,
-            label=self._manager._lineage_controller._input_label_for_node(node),
-        )
-        if isinstance(bound, SelectedSteps):
-            operations.paste(
-                node, bound, local=local, reviewed_entries=reviewed_entries
+        with operations.prepare_inputs() as undo:
+            bound = operations.graph.bind_paste(
+                node.uid,
+                spec,
+                undo=undo,
+                local=local,
+                label=self._manager._lineage_controller._input_label_for_node(node),
             )
-            return
-        self._apply_candidates(
-            (_ProvenanceCandidate(node, "display", bound, retain_active_filter=False),),
-            where="validating the pasted program",
-        )
+            if isinstance(bound, SelectedSteps):
+                operations.paste(
+                    node,
+                    bound,
+                    undo=undo,
+                    local=local,
+                    reviewed_entries=reviewed_entries,
+                )
+            else:
+                self._apply_candidates(
+                    (
+                        _ProvenanceCandidate(
+                            node, "display", bound, retain_active_filter=False
+                        ),
+                    ),
+                    where="validating the pasted program",
+                )
+            undo.pop_all()
 
     def can_delete_row(
         self,
@@ -1503,6 +1514,11 @@ class _ProvenanceEditController:
         sessions: Sequence[_ProvenanceRowSession] = (),
         native_changes: Sequence[HistoryChange] = (),
     ) -> None:
+        graph = self._manager._operations.graph
+        require_current = graph.review_targets(
+            [item.node.uid for item in candidates]
+            + [item.entry_id for item in native_changes]
+        )
         with (
             self._manager._extensions.execution.capture_replay_sources()
         ) as publication:
@@ -1540,6 +1556,7 @@ class _ProvenanceEditController:
                 )
                 if entries and authorization is None:
                     raise _TrustedProvenanceReplayCancelled
+                require_current()
                 edits = []
                 for candidate in candidates:
                     record = candidate.recorded_revision
@@ -1568,6 +1585,7 @@ class _ProvenanceEditController:
                 if sessions and (stale_reason := self._row_sessions_current(sessions)):
                     self._show_unavailable(stale_reason)
                     raise _TrustedProvenanceReplayCancelled
+                require_current()
                 self._publish_history(native_changes, edits, publication, approval)
         if sessions:
             self._manager._sigDataReplaced.emit()
