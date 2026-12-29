@@ -7007,6 +7007,10 @@ supplies adapters, schedules work and installs accepted results.
    and files during attachment or import. Use the same follower index
    for hidden and open sources. Remove Manager discovery of live links
    from window placement, history text and the presence of an editor.
+   A tool must follow a live input directly. Reject a hidden live link
+   during registration or restore. A closed file can still supply an
+   earlier step. Show a pending file as the next source until Reload
+   accepts it as the recorded input.
 3. **Publish changes through the graph.** Distinguish a new scan, a
    connected override, a deliberate detach, a view edit and a successful
    calculation. Apply current metadata corrections once to each new

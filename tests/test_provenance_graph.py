@@ -251,6 +251,47 @@ def test_replace_rejects_unrecorded_live_inputs(graph):
     assert graph.data("previous").item() == 3
 
 
+@pytest.mark.parametrize(
+    ("target", "key"), [("a", "next-b"), ("b", "next-a"), ("b", "existing")]
+)
+def test_frame_batch_rejects_duplicate_windows_and_revisions(graph, target, key):
+    from erlab._provenance._graph import CapturedCheckpoint
+
+    initial = graph.add_source("a", xr.DataArray(1))
+    graph.adopt_checkpoint("b", "existing", xr.DataArray(2))
+    frames = [
+        CapturedCheckpoint("a", "next-a", xr.DataArray(3)),
+        CapturedCheckpoint(target, key, xr.DataArray(4)),
+    ]
+    before = graph.revision_ids
+    with pytest.raises(ValueError, match=r"one array per window|new ImageTool frame"):
+        graph.replace_frames(frames, on_commit=lambda: pytest.fail("Invalid batch"))
+    assert graph.revision_ids == before
+    assert graph.current_revision("a") == initial
+    assert graph.current_revision("b") == "existing"
+
+
+def test_new_scan_supersedes_entire_frame_batch_during_filtering(graph):
+    from erlab._provenance._graph import CapturedCheckpoint
+
+    class ReceiveScan(Scale):
+        def apply(self, data):
+            graph.adopt_checkpoint("a", "latest", xr.DataArray(5))
+            return super().apply(data)
+
+    graph.add_source("a", xr.DataArray(1))
+    original = graph.add_source("b", xr.DataArray(2))
+    frames = [
+        CapturedCheckpoint("a", "next-a", xr.DataArray(3)),
+        CapturedCheckpoint("b", "next-b", xr.DataArray(4), display=ReceiveScan(2)),
+    ]
+    with pytest.raises(RuntimeError, match="changed during replacement"):
+        graph.replace_frames(frames, on_commit=lambda: pytest.fail("Superseded batch"))
+    assert graph.current_revision("a") == "latest"
+    assert graph.current_revision("b") == original
+    assert not graph.revision_ids.intersection({"next-a", "next-b"})
+
+
 def test_published_replacement_owns_earlier_display_and_keeps_live_inputs(graph):
     graph.add_source("scan", xr.DataArray(1))
     graph.add_source("offset", xr.DataArray(4))
@@ -2673,7 +2714,7 @@ def test_request_does_not_expose_mutable_selection_parameters(graph):
     )
 
 
-@pytest.mark.parametrize("change", ["selection", "role", "revision"])
+@pytest.mark.parametrize("change", ["selection", "role", "revision", "hidden"])
 def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._operations import IselOperation, RenameOperation
@@ -2681,6 +2722,10 @@ def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
     raw = xr.DataArray([1.0, 2.0, 3.0], dims="x", name="scan")
     key = graph.add_source("scan", raw)
     other = graph.add_source("other", raw * 2)
+    if change == "hidden":
+        key = graph.replace(
+            "scan", Recipe.bind(RenameOperation(name="data"), Follow("other"))
+        )
     selection = (IselOperation(kwargs={"x": slice(1, None)}),)
     graph.register_tool(
         "editor", (ToolInput("data", Follow("scan"), key, selection, primary=True),), {}
@@ -2695,6 +2740,8 @@ def test_restore_rejects_tool_inputs_that_disagree_with_the_run(graph, change):
             update={"operation": IselOperation(kwargs={"x": slice(None, -1)})}
         )
         item = item.model_copy(update={"steps": (altered,)})
+    elif change == "hidden":
+        item = item.model_copy(update={"binding": ("earlier", key, None)})
     elif change == "role":
         item = item.model_copy(update={"binding": ("follow", "scan", "source")})
     else:
@@ -2815,12 +2862,42 @@ def test_graph_replays_a_selected_preview_without_an_editor():
     )
 
 
-def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph):
+def test_tool_keeps_a_pending_file_separate_from_its_recorded_input(file_graph):
+    from erlab._provenance import EarlierStep
+    from erlab._provenance._records import PendingRecipe
+
+    graph, path, load, reads = file_graph
+    original = xr.DataArray([5, 6])
+    key = graph.add_source("scan", original)
+    source = EarlierStep(key, PendingRecipe(load))
+    graph.register_tool("editor", (ToolInput("data", source, key, primary=True),), {})
+    assert list(graph.external_inputs("editor", recorded=True)) == []
+    assert list(graph.external_inputs("editor")) == [("file", load.source)]
+    assert not reads
+    xr.testing.assert_identical(graph.data(graph.current_revision("editor")), original)
+    graph.reload("editor")
+    assert reads == [str(path)]
+    assert list(graph.external_inputs("editor", recorded=True)) == [
+        ("file", load.source)
+    ]
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("editor")), xr.DataArray([1, 2])
+    )
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_reloading_a_calculation_advances_only_its_closed_file_input(
+    file_graph, renamed
+):
     from erlab._provenance import Pin
     from erlab._provenance._operations import RenameOperation
 
     graph, path, load, reads = file_graph
     key = graph.derive("scan", load)
+    if renamed:
+        key = graph.replace(
+            "scan", Recipe.bind(RenameOperation(name="data"), Follow("scan"))
+        )
     for uid, binding in (("live", Follow("scan")), ("fixed", Pin(key))):
         graph.register_tool(uid, (ToolInput("data", binding, key, primary=True),), {})
         graph.apply_tool(uid, RenameOperation(name="preview"))
@@ -2832,6 +2909,8 @@ def test_reloading_a_calculation_advances_only_its_closed_file_input(file_graph)
         assert graph.plan_update("fixed", command="reload").file_loads == ()
         graph.reload("live")
         graph.reload("fixed")
+        assert list(graph.external_inputs("live")) == [("file", load.source)]
+        assert list(graph.external_inputs("fixed")) == [("data", Pin(key))]
         graph.set_checkpoint_stale("live", stale=True)
         graph.refresh("live")
         xr.testing.assert_identical(
@@ -6794,6 +6873,23 @@ def _reference_with_target(graph):
     )
 
 
+def test_tool_cannot_hide_a_live_operand_inside_an_earlier_step(graph):
+    from erlab._provenance import EarlierStep
+
+    graph.add_source("raw", xr.DataArray(3))
+    total = graph.derive("total", Recipe.bind(Scale(2), Follow("raw")))
+    scaled = graph.derive("scaled", Recipe.bind(Scale(3), EarlierStep(total)))
+    before = graph.followers("raw")
+    with pytest.raises(ValueError, match="live source"):
+        graph.register_tool(
+            "editor",
+            (ToolInput("data", EarlierStep(scaled), scaled, primary=True),),
+            {},
+        )
+    assert not graph.has_source("editor")
+    assert graph.followers("raw") == before
+
+
 def test_request_reads_only_calculation_operands(graph, monkeypatch):
     _reference_with_target(graph)
     read = graph.read_operand
@@ -6819,6 +6915,7 @@ def test_followed_target_outlives_window_without_an_open_view(graph):
     assert not graph.is_stale("editor")
     assert graph.followers("sample") == ()
     assert graph.followed_entries("editor") == {"raw"}
+    assert list(graph.external_inputs("editor")) == [("scan", Follow("raw"))]
     graph.remove_entry("sample")
     assert not graph.is_stale("editor")
     assert graph.tool_target("editor", "sample").revision_id == "new-sample"
@@ -8344,6 +8441,23 @@ def test_observation_cannot_accept_a_new_input(requested):
     graph.set_display_operation("scan", None)
     assert graph.source_state("cut") == ("stale" if requested else "fresh")
     assert graph.dependency_status("cut") == "current"
+
+
+def test_undo_layout_restores_filtered_revision_and_freshness(graph):
+    from erlab._provenance._operations import TransposeOperation
+
+    scan = xr.DataArray(np.arange(6).reshape(2, 3), dims=("x", "y"))
+    graph.add_source("scan", scan)
+    graph.set_display_operation("scan", Scale(2))
+    accepted = graph.current_revision("scan")
+    graph.derive("result", Recipe.bind(Scale(3), Follow("scan")))
+    graph.apply_layout({"scan": TransposeOperation()})
+    assert graph.is_stale("result")
+    xr.testing.assert_identical(graph.data(graph.current_revision("scan")), scan.T * 2)
+    graph.apply_layout({"scan": TransposeOperation()})
+    assert graph.current_revision("scan") == accepted
+    assert not graph.is_stale("result")
+    xr.testing.assert_identical(graph.data(accepted), scan * 2)
 
 
 def test_layout_keeps_the_pending_recipe_and_accepted_filter(graph):

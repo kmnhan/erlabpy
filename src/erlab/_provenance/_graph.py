@@ -2445,9 +2445,12 @@ class ProvenanceGraph:
                 if tool_input.target:
                     continue
                 if isinstance(tool_input.source, EarlierStep):
-                    for slot, binding, _, _ in self._bindings(
+                    branch = (
                         self._revisions[tool_input.revision_id]
-                    ):
+                        if recorded
+                        else tool_input.source
+                    )
+                    for slot, binding, _, _ in self._bindings(branch):
                         if not isinstance(binding, EarlierStep):
                             yield slot, binding
                 else:
@@ -2501,7 +2504,7 @@ class ProvenanceGraph:
 
     def _bindings(
         self,
-        recipe: Recipe | FileLoad | _StoredRevision | None,
+        recipe: Recipe | FileLoad | _StoredRevision | EarlierStep | None,
         *,
         expand: bool = True,
         staged: Mapping[str, _StoredRevision] | None = None,
@@ -2513,6 +2516,18 @@ class ProvenanceGraph:
         seen: set[EarlierStep] = set()
         while pending:
             step = pending.pop()
+            if isinstance(step, EarlierStep):
+                if step.pending is not None:
+                    step = step.pending.recipe
+                else:
+                    key = step.revision_id
+                    step = (
+                        None if staged is None else staged.get(key)
+                    ) or self._revisions[key]
+                    if not step.replayable:
+                        raise ValueError(
+                            "A source revision has no earlier producing step"
+                        )
             if isinstance(step, FileLoad):
                 yield "file", step.source, None, None
                 continue
@@ -2541,23 +2556,12 @@ class ProvenanceGraph:
                     (slot, binding, None, None)
                     for slot, binding in step._captured.inputs
                 )
-            earlier: list[Recipe | FileLoad | _StoredRevision] = []
+            earlier: list[EarlierStep] = []
             for slot, binding, used, token in inputs:
                 yield slot, binding, used, token
                 if expand and isinstance(binding, EarlierStep) and binding not in seen:
                     seen.add(binding)
-                    if binding.pending is not None:
-                        earlier.append(binding.pending.recipe)
-                    else:
-                        key = binding.revision_id
-                        stored = (
-                            None if staged is None else staged.get(key)
-                        ) or self._revisions[key]
-                        if not stored.replayable:
-                            raise ValueError(
-                                "A source revision has no earlier producing step"
-                            )
-                        earlier.append(stored)
+                    earlier.append(binding)
             pending.extend(reversed(earlier))
 
     def next_inputs(
@@ -3216,7 +3220,7 @@ class ProvenanceGraph:
     def _bind_tool(
         self, update: _Publication, entry: ImageToolEntry, data: _Payload
     ) -> None:
-        sources = self._tool_sources(entry.tracked_inputs)
+        sources = self._tool_sources(entry.tracked_inputs, staged=update.revisions)
         self.check_sources(entry.entry_id, sources)
         update.bind(entry, data, data, sources)
 
@@ -5981,7 +5985,12 @@ class ProvenanceGraph:
                 sources.setdefault(source.entry_id, set()).add(source.selector)
         return sources
 
-    def _tool_sources(self, inputs: tuple[ToolInput, ...]) -> dict[str, set[str]]:
+    def _tool_sources(
+        self,
+        inputs: tuple[ToolInput, ...],
+        *,
+        staged: Mapping[str, _StoredRevision] | None = None,
+    ) -> dict[str, set[str]]:
         sources: dict[str, set[str]] = {}
         if len({item.name for item in inputs}) != len(inputs):
             raise ValueError("Duplicate tool input")
@@ -5996,6 +6005,13 @@ class ProvenanceGraph:
                 self._bound_revision(source)
                 if not item.target:
                     sources.setdefault(source.entry_id, set()).add(source.role)
+            elif isinstance(source, EarlierStep) and any(
+                isinstance(binding, Follow)
+                for _, binding, _, _ in self._bindings(source, staged=staged)
+            ):
+                # A tool can own a closed file branch. A live operand needs its
+                # own role and accepted revision for invalidation and refresh.
+                raise ValueError("A tool input must refer directly to its live source")
         return sources
 
     def _resolved_target(self, item: ToolInput) -> ToolInput:
