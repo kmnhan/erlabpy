@@ -65,7 +65,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from erlab._provenance._graph import DisplayFilter, ProvenanceGraph
-    from erlab._provenance._model import ToolOutputEdit, ToolProvenanceOperation
+    from erlab._provenance._model import ToolOutputEdit
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab._provenance._replay import ReplayGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -2299,7 +2299,7 @@ class _ManagedWindowNode(QtCore.QObject):
         self._legacy_source_history_id, self._revision_ids_by_role = previous
 
     @property
-    def recorded_display_filter(self) -> DisplayFilter | ToolProvenanceOperation | None:
+    def recorded_display_filter(self) -> DisplayFilter | None:
         if self.imagetool is not None:
             return self.slicer_area._recorded_filter
         if self.pending_workspace_memory_payload is not None:

@@ -191,6 +191,48 @@ class DisplayFilter:
             )
         object.__setattr__(self, "operation", recorded_operation(self.operation))
 
+    @classmethod
+    def from_workspace(
+        cls, payload: object, input_dims: object
+    ) -> DisplayFilter | None:
+        """Read a saved filter without opening an image."""
+        from erlab._provenance._model import parse_tool_provenance_operation
+        from erlab._provenance._operations import TransposeOperation
+
+        if payload is None:
+            return None
+        if not isinstance(payload, dict):
+            raise TypeError("Invalid pending filter operation")
+        dims = (
+            ()
+            if input_dims is None
+            else TransposeOperation.model_validate({"dims": input_dims}).dims
+        )
+        return cls(parse_tool_provenance_operation(payload), dims or ())
+
+    @classmethod
+    def restore_image(
+        cls, data: xr.DataArray, payload: object, input_dims: object
+    ) -> xr.DataArray:
+        """Prepare a saved image for a reader before its window opens."""
+        data = image_data(data)
+        saved = cls.from_workspace(payload, input_dims)
+        if saved is None:
+            return data
+        result = saved.for_dims(data.dims).apply(data)
+        cls.validate_result(data, result)
+        if result.dims != data.dims:
+            result = result.transpose(*data.dims)
+        return image_data(result)
+
+    @staticmethod
+    def validate_result(source: xr.DataArray, result: xr.DataArray) -> None:
+        """Keep the dimensions and sizes of a filtered image."""
+        if source.sizes != result.sizes:
+            if source.ndim != result.ndim or set(source.dims) != set(result.dims):
+                raise ValueError("DataArray dimensions do not match")
+            raise ValueError("DataArray shape does not match")
+
     def for_dims(self, dims: tuple[Hashable, ...]) -> DisplayFilter:
         """Keep the filter's order only when the new input has the same axes."""
         return (
@@ -4404,11 +4446,13 @@ class ProvenanceGraph:
     def _apply_display_steps(
         self, steps: Sequence[_StoredRevision], data: xr.DataArray
     ) -> xr.DataArray:
+        source = data
         for step in steps:
             application = typing.cast("Application", step.record.producer)
             data = application.apply(
                 {application.inputs[0][1]: data}, routine_source=self._routine_source
             )
+        DisplayFilter.validate_result(source, data)
         return steps[-1].prepare_image(protected_data(data))
 
     def _prepare_filter(

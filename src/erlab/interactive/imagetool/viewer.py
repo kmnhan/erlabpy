@@ -1596,15 +1596,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         dims: tuple[Hashable, ...],
     ) -> xr.DataArray:
         """Validate a filter result and align it with the requested data layout."""
-        if source_data.ndim != filtered.ndim:
-            raise ValueError("DataArray dimensions do not match")
-        if set(source_data.dims) != set(filtered.dims):
-            raise ValueError("DataArray dimensions do not match")
-
-        expected_source_shape = tuple(source_data.sizes[dim] for dim in filtered.dims)
-        if filtered.shape != expected_source_shape:
-            raise ValueError("DataArray shape does not match")
-
+        DisplayFilter.validate_result(source_data, filtered)
         filtered = self._data_aligned_to_dims(filtered, dims)
         expected_shape = self._expected_layout_shape(source_data, dims)
         if filtered.shape != expected_shape:

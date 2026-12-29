@@ -24,13 +24,7 @@ import erlab.interactive.imagetool.manager._workspace._format as workspace_forma
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
 from erlab._provenance._graph import DisplayFilter
-from erlab._provenance._model import (
-    ScriptInputDataRole,
-    mark_promoted_1d_source,
-    parse_tool_provenance_operation,
-)
-from erlab._provenance._operations import TransposeOperation
-from erlab._provenance._trust import provenance_operation_requires_code_trust
+from erlab._provenance._model import ScriptInputDataRole, mark_promoted_1d_source
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._colorlevels import resolve_image_levels
@@ -53,7 +47,6 @@ if typing.TYPE_CHECKING:
     import h5py
     import xarray as xr
 
-    from erlab._provenance._model import ToolProvenanceOperation
     from erlab.interactive.imagetool.manager._workspace._controller import (
         _WorkspaceController,
     )
@@ -282,9 +275,7 @@ class _PendingWorkspacePayloads:
 
         return inspect
 
-    def recorded_display_filter(
-        self, node: _ManagedWindowNode
-    ) -> DisplayFilter | ToolProvenanceOperation | None:
+    def recorded_display_filter(self, node: _ManagedWindowNode) -> DisplayFilter | None:
         """Read the accepted filter without opening its ImageTool."""
         graph = self._manager._operations.graph
         if node.uid in graph:
@@ -295,51 +286,9 @@ class _PendingWorkspacePayloads:
                 node, owner_node=node
             )
             attrs = workspace_format._restore_workspace_serialized_attrs(opened.attrs)
-        return self._parse_saved_filter(
+        return DisplayFilter.from_workspace(
             *self._saved_display_filter(attrs.get("itool_state"))
         )
-
-    @staticmethod
-    def _parse_saved_filter(
-        filter_payload: object, input_dims: object
-    ) -> DisplayFilter | ToolProvenanceOperation | None:
-        if filter_payload is None:
-            return None
-        if not isinstance(filter_payload, dict):
-            raise TypeError("Invalid pending filter operation")
-        operation = parse_tool_provenance_operation(filter_payload)
-        if provenance_operation_requires_code_trust(operation):
-            raise TypeError(
-                "Operations that can execute stored Python cannot be used as display "
-                "filters"
-            )
-        if input_dims is not None and (
-            dims := TransposeOperation.model_validate({"dims": input_dims}).dims
-        ):
-            return DisplayFilter(operation, dims)
-        return operation
-
-    @classmethod
-    def _apply_pending_workspace_filter(
-        cls,
-        data: xr.DataArray,
-        filter_payload: object,
-        input_dims: object = None,
-    ) -> xr.DataArray:
-        filter_ = cls._parse_saved_filter(filter_payload, input_dims)
-        if filter_ is None:
-            return data
-        source_shape = tuple(data.sizes[dim] for dim in data.dims)
-        filtered = filter_.apply(data)
-        if filtered.ndim != data.ndim or set(filtered.dims) != set(data.dims):
-            raise ValueError("Pending filter changed data dimensions")
-        expected_shape = tuple(data.sizes[dim] for dim in filtered.dims)
-        if filtered.shape != expected_shape:
-            raise ValueError("Pending filter changed data shape")
-        data = filtered.transpose(*data.dims, transpose_coords=True)
-        if data.shape != source_shape:
-            raise ValueError("Pending filter result is misaligned")
-        return data
 
     def _pending_workspace_lazy_source_data(
         self,
@@ -422,10 +371,12 @@ class _PendingWorkspacePayloads:
             data, str(attrs.get("erlab_version", "0.0.0"))
         )
         data = cls._pending_workspace_data_with_saved_dim_order(data, attrs)
-        if data_role == "displayed":
-            data = cls._apply_pending_workspace_filter(
-                data, *cls._saved_display_filter(attrs.get("itool_state"))
-            )
+        saved = (
+            cls._saved_display_filter(attrs.get("itool_state"))
+            if data_role == "displayed"
+            else (None, None)
+        )
+        data = DisplayFilter.restore_image(data, *saved)
         if source_input_ndim == 1:
             data = mark_promoted_1d_source(data)
         return data.copy(deep=False)
