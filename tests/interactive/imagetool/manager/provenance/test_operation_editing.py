@@ -5946,7 +5946,7 @@ def test_manager_affine_coord_edit_falls_back_to_replay(
 
 @pytest.mark.parametrize(
     "case",
-    ["nonterminal", "current-source-unavailable", "leading-edge-missing-dim"],
+    ["nonterminal", "nested", "current-source-unavailable", "leading-edge-missing-dim"],
 )
 def test_manager_terminal_current_data_edit_falls_back_to_replay(
     monkeypatch: pytest.MonkeyPatch,
@@ -5966,10 +5966,10 @@ def test_manager_terminal_current_data_edit_falls_back_to_replay(
             "x",
         )
         dialog_cls = imagetool_dialogs.NormalizeDialog
-    elif case == "current-source-unavailable":
+    elif case in ("nested", "current-source-unavailable"):
         operation = NormalizeOperation(dims=("x",), mode="minmax")
         operations = (operation,)
-        current_data = None
+        current_data = replay_data + 10 if case == "nested" else None
         dialog_cls = imagetool_dialogs.NormalizeDialog
     else:
         operation = LeadingEdgeOperation(
@@ -6009,6 +6009,8 @@ def test_manager_terminal_current_data_edit_falls_back_to_replay(
     )
 
     row = spec.display_rows()[1]
+    if case == "nested":
+        row = dataclasses.replace(row, script_input_path=(0,))
     assert row.edit_ref is not None
     dialog_match = provenance_editors._dialog_match_for_operation_ref(
         spec,
