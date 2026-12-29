@@ -54,6 +54,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._checkpoint import FileReads
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._execution import ExecutionAuthorizer
+    from erlab._provenance._graph import _ReloadGroup
     from erlab._provenance._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
@@ -173,11 +174,6 @@ class _LineageController:
             )
             or None
         )
-
-    def _dependency_reload_problem(
-        self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> str | None:
-        return self._manager._operations.graph.reload_problem(node.uid)
 
     def _file_load_source_unavailable_reason(
         self,
@@ -403,10 +399,19 @@ class _LineageController:
                     allow_recorded=allow_recorded,
                     reloaded_uids=reloaded_uids if force_live_reload else None,
                 )
+
+                def accept() -> None:
+                    commit(
+                        node.graph
+                        if self._manager._tool_graph.nodes.get(target_uid) is node
+                        and node.tool_window is tool
+                        else None
+                    )
+
                 updated = tool._apply_inputs(
                     resolved,
                     refreshed_inputs,
-                    on_commit=commit,
+                    on_commit=accept,
                     publication_context=(
                         self._manager._workspace_controller.local_provenance_change
                     ),
@@ -507,11 +512,6 @@ class _LineageController:
             authorize=authorize_program,
             files=files,
         )
-
-    def _node_reload_unavailable_reason(
-        self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> str | None:
-        return self._manager._operations.graph.reload_problem(node.uid)
 
     def _provenance_source_uids(self, nodes: Iterable[_ManagedWindowNode]) -> set[str]:
         """Find source windows, including closed windows in a recorded input."""
@@ -775,113 +775,17 @@ class _LineageController:
             )
         )
 
-    def _selected_reload_candidates(
-        self, targets: Sequence[int | str] | None = None
-    ) -> tuple[list[int | str], dict[int | str, list[str]], str | None] | None:
-        if targets is None:
-            targets = (
-                *self._manager.tree_view.selected_imagetool_indices,
-                *self._manager.tree_view.selected_childtool_uids,
-            )
-        selected_roots = [target for target in targets if isinstance(target, int)]
-        selected_children = [target for target in targets if isinstance(target, str)]
-        if not selected_roots and not selected_children:
-            return None
-
-        reload_targets: list[int | str] = []
-        seen_targets: set[int | str] = set()
-        child_targets: dict[int | str, list[str]] = {}
-
-        def _add_reload_target(target: int | str) -> None:
-            if target in seen_targets:
-                return
-            seen_targets.add(target)
-            reload_targets.append(target)
-
-        for index in selected_roots:
-            unavailable_reason = self._reload_unavailable_reason_for_target(index)
-            if unavailable_reason is not None:
-                return [], {}, unavailable_reason
-            _add_reload_target(index)
-
-        for uid in selected_children:
-            reload_target = self._reload_target_for_child(uid)
-            if reload_target is None:
-                return [], {}, self._reload_unavailable_reason_for_child(uid)
-            if problem := self._graph_reload_problem(reload_target):
-                return [], {}, problem
-            _add_reload_target(reload_target)
-            if reload_target != uid:
-                child_targets.setdefault(reload_target, []).append(uid)
-
-        return reload_targets, child_targets, None
-
-    def _reload_target_for_child(self, uid: str) -> int | str | None:
-        graph = self._manager._operations.graph
-        target = graph.reload_target(uid)
-        node = self._manager._tool_graph.nodes.get(target)
-        if node is None:
-            return None
-        if graph.has_calculation(target):
-            return node.index if isinstance(node, _ImageToolWrapper) else target
-        if not node.is_imagetool:
-            return target if node.can_reload_source_data() else None
-        if self._node_reload_unavailable_reason(node) is not None:
-            return None
-        return node.index if isinstance(node, _ImageToolWrapper) else target
-
-    def _reload_unavailable_reason_for_child(self, uid: str) -> str:
-        try:
-            self._manager._node_for_target(uid)
-        except KeyError:
-            return "The selected tool is no longer available. Select an open item."
-        graph = self._manager._operations.graph
-        if not graph.declared_inputs(uid) and not graph.has_calculation(uid):
-            return (
-                "This tool does not have a recorded source input. Reopen or "
-                "recreate it from reloadable ImageTool data to enable reload."
-            )
-        boundary = self._manager._tool_graph.nodes.get(graph.reload_target(uid))
-        if boundary is not None and not boundary.is_imagetool:
-            return boundary.reload_unavailable_reason() or (
-                "One or more named inputs cannot be reloaded. Restore or reopen "
-                "the missing inputs, then try again."
-            )
-        return (
-            "This tool cannot reload because its source chain has no reloadable "
-            "ImageTool. Restore or reopen the source data, then try again."
-        )
-
-    def _graph_reload_problem(self, target: int | str) -> str | None:
-        operations = self._manager._operations
-        uid = self._manager._node_for_target(target).uid
-        return (
-            operations.graph.reload_problem(uid)
-            if operations.graph.has_calculation(uid)
-            else None
-        )
-
     def _reload_unavailable_reason_for_target(self, target: int | str) -> str | None:
         try:
-            node = self._manager._node_for_target(target)
+            uid = self._manager._node_for_target(target).uid
         except KeyError:
             return "The selected item is no longer available. Select an open item."
-        if self._manager._operations.graph.has_calculation(node.uid):
-            return self._manager._operations.graph.reload_problem(node.uid)
-        if isinstance(target, str):
-            if (boundary := self._reload_target_for_child(target)) is not None:
-                return self._graph_reload_problem(boundary)
-            return self._reload_unavailable_reason_for_child(target)
-        return self._node_reload_unavailable_reason(node)
+        return self._manager._operations.graph.reload_problem(uid)
 
     def _reload_source_chain_for_child(self, uid: str) -> bool:
-        reload_target = self._reload_target_for_child(uid)
-        if reload_target is None:
-            return False
-        return self._reload_target(
-            reload_target,
-            () if self._manager._node_for_target(reload_target).uid == uid else (uid,),
-        )
+        return self._reload_unavailable_reason_for_target(
+            uid
+        ) is None and self._reload_target(uid)
 
     def _reload_target(
         self,
@@ -889,55 +793,40 @@ class _LineageController:
         target_uids: Sequence[str] = (),
         *,
         reloaded_uids: set[str] | None = None,
-        additional: Sequence[str] = (),
-        also_open: Sequence[str] = (),
     ) -> bool:
-        """Reload the selected sources together, then resume dependent tools."""
-        node = self._manager._node_for_target(target)
-        reloaded_uids = set() if reloaded_uids is None else reloaded_uids
-        if node.uid in reloaded_uids:
-            reloaded = True
-        elif self._manager._operations.graph.needs_editor(node.uid):
-            reloaded = self._refresh_tool_inputs(
-                node.uid,
+        uid = self._manager._node_for_target(target).uid
+        success, _ = self._manager._operations.graph.request_reloads(
+            (uid,),
+            self._launch_reload,
+            self._refresh_source_chain_to_uid,
+            reloaded=reloaded_uids,
+            continuations=target_uids,
+        )
+        return success
+
+    def _launch_reload(
+        self, group: _ReloadGroup, children: tuple[str, ...], reloaded: set[str]
+    ) -> bool:
+        operations = self._manager._operations
+        uid = group.entries[0]
+        if operations.graph.needs_editor(uid):
+            return self._refresh_tool_inputs(
+                uid,
                 allow_recorded=True,
-                continuation_uids=target_uids,
+                continuation_uids=children,
                 force_live_reload=True,
-                reloaded_uids=reloaded_uids,
+                reloaded_uids=reloaded,
             )
-        else:
-            operations = self._manager._operations
-            group = operations.graph.reload_selections(
-                (node.uid, *additional), target_uids
-            )
-            reloaded = operations.update(
-                node.uid,
-                reload=True,
-                reloaded_uids=reloaded_uids,
-                additional=(*additional, *group),
-                also_open=also_open,
-            )
-        if not reloaded:
-            tool = node.tool_window
-            if (
-                tool is not None
-                and tool.source_state == "stale"
-                and tool._source_refresh_deferred
-            ):
-                for target_uid in target_uids:
-                    self._manager._operations.graph.queue_source_refresh(
-                        node.uid,
-                        target_uid,
-                    )
-            return False
-        if node.uid not in reloaded_uids:
-            # A successful fork did not update the source for these continuations.
-            return not target_uids
-        refreshed = True
-        for target_uid in target_uids:
-            if target_uid not in reloaded_uids:
-                refreshed &= self._refresh_source_chain_to_uid(target_uid)
-        return refreshed
+        return operations.update(
+            uid,
+            reload=True,
+            reloaded_uids=reloaded,
+            additional=(
+                *group.entries[1:],
+                *operations.graph.reload_selections(group.entries, children),
+            ),
+            also_open=group.also_open,
+        )
 
     def show_selected_source_updates(self) -> None:
         """Offer the same update as the status badge on a result or tool."""
@@ -946,15 +835,14 @@ class _LineageController:
 
     def _refresh_source_chain_to_uid(self, uid: str) -> bool:
         """Let one graph request plan all prerequisites of a manual update."""
-        node = self._manager._tool_graph.nodes.get(uid)
-        if node is None:
-            return False
         graph = self._manager._operations.graph
-        if graph.has_calculation(uid):
-            return self._manager._operations.update(uid)
-        if node.source_state == "fresh":
-            return True
-        return node._update_from_parent_source()
+        if not graph.has_calculation(uid) and graph.source_state(uid) == "fresh":
+            return uid in self._manager._tool_graph.nodes
+        return self._request_update(uid)
+
+    def _request_update(self, uid: str) -> bool:
+        node = self._manager._tool_graph.nodes.get(uid)
+        return node is not None and node._update_from_parent_source()
 
     def _resume_pending_source_refreshes(
         self,
@@ -962,67 +850,9 @@ class _LineageController:
         *,
         require_self_refresh: bool = False,
     ) -> bool:
-        graph = self._manager._operations.graph
-        target_intents = graph.pop_source_refreshes(uid)
-        # Undo can restore the accepted inputs while an Auto job is running.
-        # Only that automatic rerun is obsolete. Keep manual requests.
-        if (
-            target_intents.get(uid)
-            and graph.has_calculation(uid)
-            and not graph.is_stale(uid)
-        ):
-            del target_intents[uid]
-        target_uids = set(target_intents)
-        if require_self_refresh and uid not in target_uids:
-            graph.discard_source_refreshes(target_uids)
-            return False
-        self_refresh = uid in target_uids
-        if self_refresh:
-            target_uids.remove(uid)
-            source = self._manager._tool_graph.nodes.get(uid)
-            if (
-                target_intents[uid]
-                and all(target_intents.values())
-                and source is not None
-                and source.tool_window is not None
-                and not source.tool_window.source_auto_update
-            ):
-                source._set_source_state("stale")
-                return False
-            refreshed = bool(
-                source is not None
-                and source.tool_script_inputs
-                and self._refresh_tool_inputs(uid, allow_recorded=True)
-            )
-            if not refreshed:
-                if (
-                    source is not None
-                    and source.tool_window is not None
-                    and source.tool_window._source_refresh_deferred
-                ):
-                    for target_uid in target_uids:
-                        graph.queue_source_refresh(
-                            uid, target_uid, automatic=target_intents[target_uid]
-                        )
-                    return True
-                graph.discard_source_refreshes(target_uids)
-                return False
-        for target_uid in target_uids:
-            target = self._manager._tool_graph.nodes.get(target_uid)
-            if target is None:
-                continue
-            if target.tool_script_inputs:
-                if target.source_state == "fresh" and graph.dependency_status(
-                    target_uid
-                ) not in {"changed", "missing"}:
-                    continue
-                self._refresh_tool_inputs(
-                    target_uid,
-                    allow_recorded=True,
-                )
-            else:
-                self._refresh_source_chain_to_uid(target_uid)
-        return self_refresh
+        return self._manager._operations.graph.resume_source_refreshes(
+            uid, self._request_update, require_self_refresh=require_self_refresh
+        )
 
     def show_selected(self) -> None:
         """Show selected windows."""
@@ -1051,29 +881,29 @@ class _LineageController:
         self, *, disk_targets: Sequence[int | str] | None = None
     ) -> bool:
         """Report whether the user accepted a reload with a valid plan."""
-        selected_reload_candidates = self._selected_reload_candidates(disk_targets)
-        if selected_reload_candidates is None:
-            return False
-
-        reload_targets, child_targets, unavailable_reason = selected_reload_candidates
-        if unavailable_reason is not None:
-            erlab.interactive.utils._show_reload_unavailable_dialog(
-                self._manager,
-                unavailable_reason,
+        targets: Sequence[int | str] = (
+            disk_targets
+            if disk_targets is not None
+            else (
+                *self._manager.tree_view.selected_imagetool_indices,
+                *self._manager.tree_view.selected_childtool_uids,
             )
+        )
+        if not targets:
             return False
-
-        if disk_targets is not None and not self.confirm_disk_reload(
-            tuple(self._manager._node_for_target(target).uid for target in disk_targets)
-        ):
+        for target in targets:
+            if problem := self._reload_unavailable_reason_for_target(target):
+                erlab.interactive.utils._show_reload_unavailable_dialog(
+                    self._manager, problem
+                )
+                return False
+        uids = tuple(self._manager._node_for_target(target).uid for target in targets)
+        if disk_targets is not None and not self.confirm_disk_reload(uids):
             return False
-        selected = {
-            self._manager._node_for_target(target).uid: target
-            for target in reload_targets
-        }
-        graph = self._manager._operations.graph
         try:
-            groups = graph.plan_reloads(selected)
+            _, skipped = self._manager._operations.graph.request_reloads(
+                uids, self._launch_reload, self._refresh_source_chain_to_uid
+            )
         except CycleError:
             erlab.interactive.utils._show_reload_unavailable_dialog(
                 self._manager,
@@ -1081,31 +911,6 @@ class _LineageController:
                 "before reloading.",
             )
             return False
-
-        reloaded_uids: set[str] = set()
-        unchanged: set[str] = set()
-        skipped = False
-        for group in groups:
-            if not unchanged.isdisjoint(group.prerequisites):
-                unchanged.update(group.entries)
-                skipped = True
-                continue
-            uid = group.entries[0]
-            children = [
-                child
-                for key in group.entries
-                for child in child_targets.get(selected[key], ())
-            ]
-            self._reload_target(
-                selected[uid],
-                children,
-                reloaded_uids=reloaded_uids,
-                additional=group.entries[1:],
-                also_open=group.also_open,
-            )
-            if uid not in reloaded_uids:
-                unchanged.update(group.entries)
-                skipped |= bool(children)
         if skipped:
             self._manager._status_bar.showMessage(
                 "Some selected results still use their previous data. "

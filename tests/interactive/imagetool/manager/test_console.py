@@ -5297,27 +5297,6 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
                 lambda _target: (_ for _ in ()).throw(KeyError("missing")),
             )
             assert manager._reload_unavailable_reason_for_target(0)
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                manager, "_node_for_target", lambda uid: types.SimpleNamespace(uid=uid)
-            )
-            patch.setattr(
-                manager._lineage_controller,
-                "_reload_target_for_child",
-                lambda _uid: 0,
-            )
-            assert manager._reload_unavailable_reason_for_target("child") is None
-            patch.setattr(
-                manager._lineage_controller,
-                "_reload_target_for_child",
-                lambda _uid: None,
-            )
-            patch.setattr(
-                manager._lineage_controller,
-                "_reload_unavailable_reason_for_child",
-                lambda _uid: "child reason",
-            )
-            assert manager._reload_unavailable_reason_for_target("child")
 
         old_parent_uid = "saved-parent"
         derived_wrapper.set_displayed_provenance(

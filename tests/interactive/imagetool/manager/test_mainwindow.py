@@ -8810,7 +8810,7 @@ def test_managed_child_imagetool_file_menu_reload_uses_own_file_source(
         )
         assert isinstance(child_tool, erlab.interactive.imagetool.ImageTool)
         child_uid = manager.add_imagetool_child(child_tool, 0, show=False)
-        assert manager._reload_target_for_child(child_uid) == child_uid
+        assert manager._operations.graph.reload_target(child_uid) == child_uid
         assert child_tool.slicer_area._reload_unavailable_reason() is None
 
         child_menu_bar = typing.cast(
@@ -9885,43 +9885,15 @@ def test_manager_selected_reload_candidates_handle_stale_selection(
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
 ) -> None:
-    with manager_context() as manager, monkeypatch.context() as stale_selection:
-        stale_selection.setattr(
-            type(manager.tree_view),
-            "selected_imagetool_indices",
-            property(lambda _view: []),
-        )
-        stale_selection.setattr(
+    with manager_context() as manager:
+        reasons = _record_reload_unavailable_dialog(monkeypatch)
+        monkeypatch.setattr(
             type(manager.tree_view),
             "selected_childtool_uids",
             property(lambda _view: ["stale-child"]),
         )
-        stale_selection.setattr(
-            manager,
-            "_child_node",
-            lambda _uid: (_ for _ in ()).throw(KeyError("missing")),
-        )
-
-        candidates = manager._lineage_controller._selected_reload_candidates()
-        assert candidates is not None
-        assert candidates[2] is not None
-
-        child_node = types.SimpleNamespace(
-            uid="stale-child",
-            has_source_binding=True,
-            tool_script_inputs=(),
-            is_imagetool=False,
-        )
-        stale_selection.setattr(manager, "_child_node", lambda _uid: child_node)
-        stale_selection.setattr(
-            manager,
-            "_parent_node",
-            lambda _node: (_ for _ in ()).throw(KeyError("missing-parent")),
-        )
-
-        candidates = manager._lineage_controller._selected_reload_candidates()
-        assert candidates is not None
-        assert candidates[2] is not None
+        assert not manager._lineage_controller.reload_selected()
+        assert reasons
 
 
 def test_manager_reload_selected_skips_child_refresh_when_parent_reload_fails(

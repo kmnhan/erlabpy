@@ -807,9 +807,7 @@ def test_manager_pending_memory_reload_unavailable_does_not_materialize(
         )
 
         select_tools(manager, [0])
-        reload_candidates = manager._lineage_controller._selected_reload_candidates()
-        assert reload_candidates is not None
-        assert reload_candidates[2] is not None
+        assert manager._operations.graph.reload_problem(wrapper.uid) is not None
         manager._update_actions()
 
         assert not manager.reload_action.isVisible()
@@ -866,8 +864,7 @@ def test_manager_pending_memory_file_source_reload_available_without_materializi
         )
 
         select_tools(manager, [0])
-        reload_candidates = manager._lineage_controller._selected_reload_candidates()
-        assert reload_candidates == ([0], {}, None)
+        assert manager._operations.graph.reload_problem(wrapper.uid) is None
         manager._update_actions()
 
         assert manager.reload_action.isVisible()
@@ -939,10 +936,9 @@ def test_manager_pending_memory_child_routes_reload_to_file_source_parent(
         )
 
         select_child_tool(manager, child_uid)
-        assert manager._lineage_controller._selected_reload_candidates() == (
-            [0],
-            {0: [child_uid]},
-            None,
+        assert (
+            manager._operations.graph.reload_target(child_uid)
+            == manager._node_for_target(0).uid
         )
         manager._update_actions()
 

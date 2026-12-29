@@ -387,7 +387,8 @@ def _save_legacy_generation(
         plan = snapshot.generation_plan
         manifest = plan.manifest
         graph = manifest.pop("operation_graph")
-        assert not graph["revisions"]
+        assert not graph["recipes"]
+        assert all(row["calculation"] is None for row in graph["revisions"].values())
         # Released writers stored live selections in the image attributes.
         for entry in workspace_format._iter_workspace_manifest_node_entries(manifest):
             node = manager._node_for_target(entry["uid"])

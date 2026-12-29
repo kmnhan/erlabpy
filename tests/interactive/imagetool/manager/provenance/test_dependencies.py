@@ -1719,7 +1719,7 @@ def test_managed_input_ancestor_refreshes_descendant_from_current_inputs(
             timeout=5000,
         )
 
-        assert manager._reload_target_for_child(descendant_uid) is None
+        assert manager._operations.graph.reload_problem(descendant_uid) is not None
         assert manager._lineage_controller._refresh_source_chain_to_uid(descendant_uid)
         xr.testing.assert_equal(parent.tool_data, updated_data + weights)
         xr.testing.assert_equal(descendant.tool_data, updated_data + weights)
@@ -1732,7 +1732,7 @@ def test_managed_input_ancestor_refreshes_descendant_from_current_inputs(
             timeout=5000,
         )
         assert descendant_node.graph.reload_target(descendant_uid) == descendant_uid
-        assert manager._reload_target_for_child(descendant_uid) is None
+        assert manager._operations.graph.reload_problem(descendant_uid) is not None
 
 
 @pytest.mark.parametrize("reload_mode", ["direct", "selected"])
@@ -4661,7 +4661,7 @@ def test_managed_multi_input_reload_rejects_mixed_file_and_raw_sources(
         updated_data.to_netcdf(file_path, engine="h5netcdf")
 
         assert child_node.reload_unavailable_reason() is not None
-        assert not child_node.can_reload_source_data()
+        assert child_node.reload_unavailable_reason() is not None
         assert not child_node.reload_source_data()
         xr.testing.assert_identical(fetch(0), data)
         xr.testing.assert_identical(tool.tool_data, data + weights)
@@ -10803,7 +10803,7 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
         manager._update_actions()
         manager._set_metadata_node(node)
         lineage = manager._lineage_controller
-        problem = lineage._dependency_reload_problem(node)
+        problem = graph.reload_problem(node.uid)
         assert problem is not None
         assert path.name in problem
         assert node.slicer_area._reload_unavailable_reason() == problem
@@ -10843,7 +10843,7 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
         new_grid = grid.assign_coords(x=[0.5, 1.5])
         new_grid.to_netcdf(path, engine="h5netcdf")
         assert node.reloadable
-        assert lineage._dependency_reload_problem(node) is None
+        assert graph.reload_problem(node.uid) is None
         monkeypatch.setattr(
             lineage, "_prompt_incompatible_reload_commit", lambda _: "replace"
         )

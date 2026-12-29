@@ -2271,6 +2271,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self._revision_ids_by_role["displayed"] = (self.snapshot_token, revision_id)
 
     def active_revision_ids(self) -> Iterator[str]:
+        if self._legacy_source_history_id is not None:
+            yield self._legacy_source_history_id
         for role, (token, revision_id) in self._revision_ids_by_role.items():
             if token == self.snapshot_token_for_role(role):
                 yield revision_id
@@ -2323,16 +2325,8 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> str:
         """Capture an exact input independently of this window's lifetime."""
         graph_owned = owner == "graph"
-        if (
-            not graph_owned
-            and self.is_imagetool
-            and self.uid not in self.graph
-            and not self.manager._workspace_state.loading_depth
-            and not self.manager._operations.installing(self.uid)
-        ):
-            # A reader can outlive the first Reload. Admit the exact value before
-            # giving out its ID so the graph can retain it for that reader.
-            self.manager._operations.observe(self, rollback)
+        if not graph_owned and self.is_imagetool:
+            self.manager._operations.observe_source(self, capture_delayed=True)
         record_source = owner == "window" and data_role == "source"
         token = self.snapshot_token_for_role(data_role)
         cached = self._revision_ids_by_role.get(data_role)
@@ -2652,8 +2646,6 @@ class _ManagedWindowNode(QtCore.QObject):
             ids.update(_spec_revision_ids(self._provenance_spec))
         elif not self.graph.has_calculation(self.uid):
             ids.update(_script_input_revision_ids(self.active_tool_script_inputs))
-        if self._legacy_source_history_id is not None:
-            ids.add(self._legacy_source_history_id)
         return ids
 
     def _sync_input_readers(self) -> None:
@@ -3093,7 +3085,7 @@ class _ManagedWindowNode(QtCore.QObject):
         tool_window = self.tool_window
         if tool_window is None:
             return
-        if tool_window.source_state == "fresh":
+        if self.graph.source_state(uid) == "fresh":
             manager._lineage_controller._resume_pending_source_refreshes(self.uid)
 
     @QtCore.Slot(bool)
@@ -3295,11 +3287,6 @@ class _ManagedWindowNode(QtCore.QObject):
     def reload_source_data(self) -> bool:
         """Reload this node through its one applicable framework path."""
         return self.manager._lineage_controller._reload_target(self.uid)
-
-    def can_reload_source_data(self) -> bool:
-        if self.tool_window is not None:
-            return self.reload_unavailable_reason() is None
-        return False
 
     def reload_unavailable_reason(self) -> str | None:
         return self.graph.reload_problem(self.uid)

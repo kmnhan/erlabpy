@@ -529,13 +529,6 @@ class _ManagedOperations(QtCore.QObject):
         for entry in branch.entries:
             self._bind_graph_entry(nodes[entry_ids[entry.entry_id]])
 
-    def _legacy_file_load(self, node: _ManagedWindowNode) -> FileLoad | None:
-        """Use a plain file record for Reload without claiming a verified version."""
-        spec = node.provenance_spec
-        if spec is None or spec.kind != "file" or spec.steps or node.has_source_binding:
-            return None
-        return self.graph.legacy_file_origin(spec)
-
     def attach_tool(
         self,
         node: _ManagedWindowNode,
@@ -830,8 +823,7 @@ class _ManagedOperations(QtCore.QObject):
         inputs = ()
         load = None
         if selection is None and spec is not None:
-            if spec.kind == "file" and not spec.steps:
-                load = self.graph.legacy_file_origin(spec)
+            load = self.graph.checkpoint_file(spec)
             inputs = self.graph.resolve_inputs(
                 script_input_declarations(
                     spec.replay_inputs,
@@ -965,7 +957,9 @@ class _ManagedOperations(QtCore.QObject):
                     uid,
                     source_key,
                     self.revisions.graph_checkpoint(source_key),
-                    file_load=self._legacy_file_load(node),
+                    file_load=None
+                    if node.has_source_binding
+                    else self.graph.checkpoint_file(node.provenance_spec),
                     auto=node.source_auto_update,
                     display=display,
                     rollback=observation,

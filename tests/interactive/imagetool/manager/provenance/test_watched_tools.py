@@ -315,7 +315,7 @@ def test_watched_and_file_inputs_after_workspace_transfer(
             assert (manager.dependency_status_badge_for_uid(node.uid) is not None) == (
                 status != "current"
             )
-            assert manager._lineage_controller._dependency_reload_problem(node) is None
+            assert manager._operations.graph.reload_problem(node.uid) is None
             manager.tree_view.clearSelection()
             select_tools(manager, [node.index])
             manager._update_actions()

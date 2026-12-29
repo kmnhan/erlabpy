@@ -99,6 +99,7 @@ from tests.interactive.imagetool.manager.workspace._support import (
     _rich_workspace_attr_value,
     _save_legacy_generation,
     _wait_for_workspace_cleanup,
+    _workspace_test_file_spec,
     _write_transaction_test_workspace,
     add_source_childtool,
     assert_numpy_backed,
@@ -1360,8 +1361,9 @@ def test_manager_workspace_captures_lazy_input_before_source_changes(
         )
 
 
+@pytest.mark.parametrize("released", [False, True])
 def test_manager_reload_retains_exact_pinned_input_and_shares_current_checkpoint(
-    qtbot, tmp_path, test_data, manager_context, monkeypatch
+    tmp_path, test_data, manager_context, monkeypatch, released
 ):
     path = tmp_path / "refreshed.itws"
     source = tmp_path / "scan.h5"
@@ -1371,13 +1373,16 @@ def test_manager_reload_retains_exact_pinned_input_and_shares_current_checkpoint
             erlab.interactive.imagetool.ImageTool(
                 test_data,
                 _in_manager=True,
-                file_path=source,
-                load_func=(
+                file_path=None if released else source,
+                load_func=None
+                if released
+                else (
                     xr.load_dataarray,
                     {"engine": "h5netcdf"},
                     FileDataSelection(kind="dataarray"),
                 ),
             ),
+            provenance_spec=_workspace_test_file_spec(source) if released else None,
             show=False,
         )
         node = manager._node_for_target(target)

@@ -2204,7 +2204,27 @@ class ProvenanceGraph:
             if publication is not None and key in publication.visible:
                 pending[key] = publication.visible[key]
                 continue
-            if key not in self._revisions or key in pending:
+            if key in pending:
+                continue
+            if key not in self._revisions:
+                # A reader may pin a released file before its window enters
+                # the graph. Keep the very same revision when the file first
+                # becomes a live source. No file or array read is required.
+                store = self.checkpoints
+                if publication is not None or store is None or not store.has_data(key):
+                    continue
+                row = store.get(key)
+                if row is None or row.provenance_spec is None:
+                    continue
+                load = self.checkpoint_file(row.provenance_spec)
+                if load is None:
+                    continue
+                data = store.graph_checkpoint(key)
+                stored = CapturedCheckpoint(
+                    row.source_owner_uid or key, key, data, load
+                ).stored_revision()
+                self._revisions[key] = stored
+                pending[key] = hold(key, data)
                 continue
             payload = self._checkpoint_payload(key)
             if payload is None:
@@ -4457,6 +4477,11 @@ class ProvenanceGraph:
         self._auto_pending.pop(entry_id, None)
         self._auto_errors.pop(entry_id, None)
         update.commit()
+
+    def checkpoint_file(self, spec: ToolProvenanceSpec | None) -> FileLoad | None:
+        if spec is None or spec.kind != "file" or spec.steps:
+            return None
+        return self.legacy_file_origin(spec)
 
     def legacy_file_origin(self, spec: ToolProvenanceSpec) -> FileLoad | None:
         """Recover a structured load from a released file record."""
@@ -6731,6 +6756,50 @@ class ProvenanceGraph:
                 else:
                     pending.append(parent)
 
+    def request_reloads(
+        self,
+        targets: Sequence[str],
+        launch: Callable[[_ReloadGroup, tuple[str, ...], set[str]], bool],
+        refresh: Callable[[str], bool],
+        *,
+        reloaded: set[str] | None = None,
+        continuations: Sequence[str] = (),
+    ) -> tuple[bool, bool]:
+        """Report success and whether any dependents had to wait."""
+        selected: dict[str, list[str]] = {}
+        for uid in targets:
+            root = self.reload_target(uid)
+            children = selected.setdefault(root, [])
+            if uid != root:
+                children.append(uid)
+        if continuations:
+            selected[next(iter(selected))].extend(continuations)
+
+        done = set() if reloaded is None else reloaded
+        unchanged: set[str] = set()
+        success, skipped = True, False
+        for group in self.plan_reloads(selected):
+            if not unchanged.isdisjoint(group.prerequisites):
+                unchanged.update(group.entries)
+                skipped = True
+                continue
+            uid = group.entries[0]
+            waiting = tuple(child for key in group.entries for child in selected[key])
+            if uid not in done and not launch(group, waiting, done):
+                success = False
+                if self.deferred_editor(uid) is not None:
+                    for child in waiting:
+                        self.queue_source_refresh(uid, child)
+            if uid not in done:
+                # Opening a new result did not update any of the original sources.
+                unchanged.update(group.entries)
+                skipped |= bool(waiting)
+                continue
+            for child in waiting:
+                if child not in done:
+                    success &= refresh(child)
+        return success and not skipped, skipped
+
     def reload_selections(
         self, roots: Collection[str], targets: Sequence[str]
     ) -> tuple[str, ...]:
@@ -7327,6 +7396,39 @@ class ProvenanceGraph:
     def pop_source_refreshes(self, blocker_uid: str) -> dict[str, bool]:
         """Take the waiting results and whether each request came from Auto."""
         return self._pending_refreshes.pop(blocker_uid, {})
+
+    def resume_source_refreshes(
+        self,
+        uid: str,
+        request: Callable[[str], bool],
+        *,
+        require_self_refresh: bool = False,
+    ) -> bool:
+        """Resume the manual requests and any Auto requests that are still needed."""
+        pending = self.pop_source_refreshes(uid)
+        automatic = pending.pop(uid, None)
+        if automatic and self.has_calculation(uid) and not self.is_stale(uid):
+            automatic = None  # Undo restored the accepted inputs.
+        if automatic is None and require_self_refresh:
+            self.discard_source_refreshes(pending)
+            return False
+        if automatic is not None:
+            if automatic and all(pending.values()) and not self.auto_enabled(uid):
+                if not self.has_calculation(uid):
+                    self.set_checkpoint_stale(uid, stale=True)
+                return False
+            if not request(uid):
+                if self.deferred_editor(uid) is not None:
+                    for target, auto in pending.items():
+                        self.queue_source_refresh(uid, target, automatic=auto)
+                    return True
+                self.discard_source_refreshes(pending)
+                return False
+        for target in pending:
+            if self.needs_editor(target) and self.input_ready(target):
+                continue
+            request(target)
+        return automatic is not None
 
     def source_refresh_queued(self, blocker_uid: str, target_uid: str) -> bool:
         return target_uid in self._pending_refreshes.get(blocker_uid, ())
@@ -8385,7 +8487,11 @@ class ProvenanceGraph:
         authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None],
         allow_recorded: bool,
         reloaded_uids: set[str] | None,
-    ) -> tuple[dict[str, xr.DataArray], tuple[ScriptInput, ...], Callable[[], None]]:
+    ) -> tuple[
+        dict[str, xr.DataArray],
+        tuple[ScriptInput, ...],
+        Callable[[ProvenanceGraph | None], None],
+    ]:
         """Stage inputs for an opaque callback until it accepts them."""
         from erlab._provenance._execution import reader_resolver, rebuild_script_inputs
 
@@ -8416,12 +8522,18 @@ class ProvenanceGraph:
             ),
         )
 
-        def commit() -> None:
-            if store.graph is not self:
+        def commit(current: ProvenanceGraph | None) -> None:
+            # A surviving editor can have moved to a replacement store. A
+            # prepared graph publication, however, belongs to the original graph.
+            if (
+                current is None
+                or current.checkpoints is None
+                or (publish is not None and current is not self)
+            ):
                 raise ValueError("The workspace changed during the update.")
             if publish is not None:
                 publish()
-            store.merge(revisions)
+            current.checkpoints.merge(revisions)
 
         return values, refreshed, commit
 
