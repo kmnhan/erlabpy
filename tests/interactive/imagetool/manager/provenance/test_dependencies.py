@@ -5968,16 +5968,10 @@ def test_manager_metadata_uses_streamlined_child_derivation(
             "current_source_data",
             original_current_source_data,
         )
-        inputs = {}
-
-        def checkpoint(key, _reserved):
-            inputs["scan"] = manager._operations.graph.data(key)
-            return "scan"
-
-        monkeypatch.setattr(manager._details_panel, "_checkpoint_name", checkpoint)
         copied = copy_full_code_for_uid(monkeypatch, manager, child_uid)
-        xr.testing.assert_identical(inputs["scan"], parent_tool.slicer_area.data)
-        namespace = _exec_generated_code(copied, inputs)
+        namespace = _exec_generated_code(
+            copied, {"source_data": parent_tool.slicer_area.data.copy(deep=True)}
+        )
         result = namespace["result"]
         assert isinstance(result, xr.DataArray)
         xr.testing.assert_identical(result, manager.get_childtool(child_uid).result)

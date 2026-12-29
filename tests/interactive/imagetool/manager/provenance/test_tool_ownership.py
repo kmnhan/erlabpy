@@ -6243,6 +6243,28 @@ def _signed_script_input(manager, scan, path):
     return index
 
 
+def test_update_uses_the_admitted_program_without_a_window_cache(
+    manager_context, tmp_path
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    with manager_context() as manager:
+        scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+        index = _signed_script_input(manager, scan, tmp_path / "program.itws")
+        manager.get_imagetool(index)
+        node = manager._node_for_target(index)
+        graph = manager._operations.graph
+        tools = ToolsNamespace(manager)
+        tools[0].replace(scan + 10)
+        assert manager._operations.update(node.uid)
+        xr.testing.assert_identical(node.current_public_data(), scan + 9)
+        node._provenance_spec = None
+        tools[0].replace(scan + 20)
+        graph.refresh(node.uid)
+        xr.testing.assert_identical(node.current_public_data(), scan + 19)
+        assert graph.dependency_status(node.uid) == "current"
+
+
 @pytest.mark.parametrize("action", ["close", "reject"])
 def test_program_keeps_its_revision_when_an_output_closes_or_fails(
     manager_context, monkeypatch, tmp_path, action
