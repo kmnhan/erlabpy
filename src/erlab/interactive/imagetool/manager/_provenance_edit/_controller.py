@@ -87,6 +87,7 @@ if typing.TYPE_CHECKING:
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
     from erlab._provenance._checkpoint import FileReads
+    from erlab._provenance._records import DeclaredInput
     from erlab._provenance._revisions import _BoundProvenanceRevision
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive.imagetool.manager._extensions._execution import (
@@ -105,16 +106,7 @@ class _ProvenanceReorderSession:
     scope: typing.Literal["display", "source", "graph"]
     spec: ToolProvenanceSpec
     sections: tuple[_ProvenanceReorderSection, ...]
-    node_snapshot_token: str
-    parent_snapshot_token: str | None
-    dependency_snapshot_tokens: tuple[
-        tuple[
-            str,
-            typing.Literal["source", "displayed"],
-            str | None,
-        ],
-        ...,
-    ]
+    versions: tuple[DeclaredInput, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -123,16 +115,7 @@ class _ProvenanceRowSession:
     row: _ProvenanceDisplayRow
     root_spec: ToolProvenanceSpec
     provenance_revision: int
-    node_snapshot_token: str
-    parent_snapshot_token: str | None
-    dependency_snapshot_tokens: tuple[
-        tuple[
-            str,
-            typing.Literal["source", "displayed"],
-            str | None,
-        ],
-        ...,
-    ]
+    versions: tuple[DeclaredInput, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -310,42 +293,6 @@ class _ProvenanceEditController:
             return "source", node.displayed_source_spec
         return "display", node.displayed_provenance_spec
 
-    def _dependency_snapshot_tokens(
-        self,
-        spec: ToolProvenanceSpec,
-    ) -> tuple[
-        tuple[
-            str,
-            typing.Literal["source", "displayed"],
-            str | None,
-        ],
-        ...,
-    ]:
-        tokens: list[
-            tuple[
-                str,
-                typing.Literal["source", "displayed"],
-                str | None,
-            ]
-        ] = []
-        seen: set[tuple[str, typing.Literal["source", "displayed"]]] = set()
-        inputs = self._manager._operations.graph.program_inputs(
-            spec.replay_inputs, recorded=True
-        )
-        for ref in inputs:
-            key = (ref.source.entry_id, ref.source.role)
-            if key in seen:
-                continue
-            seen.add(key)
-            dependency = self._manager._tool_graph.nodes.get(ref.source.entry_id)
-            token = (
-                None
-                if dependency is None
-                else dependency.snapshot_token_for_role(ref.source.role)
-            )
-            tokens.append((ref.source.entry_id, ref.source.role, token))
-        return tuple(tokens)
-
     def _reorder_sections(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
@@ -477,17 +424,14 @@ class _ProvenanceEditController:
             self._show_unavailable("No provenance spec is available.")
             return
         sections = self._reorder_sections(node, spec, scope)
-        parent_snapshot_token = None
-        if scope == "source":
-            parent_snapshot_token = node.image_source().snapshot_token
         session = _ProvenanceReorderSession(
             node_uid=node.uid,
             scope=scope,
             spec=spec,
             sections=sections,
-            node_snapshot_token=node.snapshot_token,
-            parent_snapshot_token=parent_snapshot_token,
-            dependency_snapshot_tokens=self._dependency_snapshot_tokens(spec),
+            versions=self._manager._operations.graph.edit_versions(
+                node.uid, spec, scope
+            ),
         )
         dialog = _ProvenanceReorderDialog(
             sections=sections,
@@ -509,16 +453,10 @@ class _ProvenanceEditController:
         scope, spec = self._reorder_target(node)
         if scope != session.scope or spec != session.spec:
             return None, "The provenance changed while the reorder dialog was open."
-        if node.snapshot_token != session.node_snapshot_token:
-            return None, "The ImageTool data changed while the dialog was open."
-        if session.scope == "source":
-            parent = node.image_source()
-            if parent.snapshot_token != session.parent_snapshot_token:
-                return (
-                    None,
-                    "The parent ImageTool data changed while the dialog was open.",
-                )
-        if self._dependency_snapshot_tokens(spec) != session.dependency_snapshot_tokens:
+        if (
+            self._manager._operations.graph.edit_versions(node.uid, spec, scope)
+            != session.versions
+        ):
             return None, "A provenance input changed while the dialog was open."
         if self._reorder_sections(node, spec, scope) != session.sections:
             return (
@@ -1431,23 +1369,14 @@ class _ProvenanceEditController:
                 raise RuntimeError(
                     f"No provenance spec is available for {node.display_text}."
                 )
-            parent_snapshot_token = None
-            if row.scope == "source":
-                if node.image_source_uid is None:
-                    raise RuntimeError(
-                        f"{node.display_text} does not have a parent ImageTool."
-                    )
-                parent_snapshot_token = node.image_source().snapshot_token
             sessions.append(
                 _ProvenanceRowSession(
                     node=node,
                     row=row,
                     root_spec=root_spec,
                     provenance_revision=node.provenance_revision,
-                    node_snapshot_token=node.snapshot_token,
-                    parent_snapshot_token=parent_snapshot_token,
-                    dependency_snapshot_tokens=self._dependency_snapshot_tokens(
-                        root_spec
+                    versions=self._manager._operations.graph.edit_versions(
+                        node.uid, root_spec, row.scope
                     ),
                 )
             )
@@ -1493,17 +1422,11 @@ class _ProvenanceEditController:
             )
             if root_spec != session.root_spec:
                 return "Provenance changed while the dialog was open."
-            if node.snapshot_token != session.node_snapshot_token:
-                return "ImageTool data changed while the dialog was open."
-            if session.row.scope == "source":
-                if node.image_source_uid is None:
-                    return "A parent ImageTool is no longer available."
-                parent = node.image_source()
-                if parent.snapshot_token != session.parent_snapshot_token:
-                    return "Parent ImageTool data changed while the dialog was open."
             if (
-                self._dependency_snapshot_tokens(root_spec)
-                != session.dependency_snapshot_tokens
+                self._manager._operations.graph.edit_versions(
+                    node.uid, root_spec, session.row.scope
+                )
+                != session.versions
             ):
                 return "A provenance input changed while the dialog was open."
             display_spec = self._session_display_spec(session)

@@ -2121,7 +2121,10 @@ def test_history_actions_use_captured_inputs_after_source_changes(
                 source.slicer_area.replace_source_data(data + 100, emit_edited=True)
             select_tools(manager, [target])
             manager._update_info()
-            assert controller._dependency_snapshot_tokens(spec) == ()
+            assert (
+                len(manager._operations.graph.edit_versions(node.uid, spec, "display"))
+                == 1
+            )
 
         monkeypatch.setattr(
             controller,
@@ -2219,7 +2222,9 @@ def test_history_replay_plan_resolves_nested_captured_inputs(
         node = manager._node_for_target(target)
         controller = manager._provenance_edit_controller
         assert controller.can_reorder_steps() == (True, "")
-        assert controller._dependency_snapshot_tokens(spec) == ()
+        assert (
+            len(manager._operations.graph.edit_versions(node.uid, spec, "display")) == 1
+        )
         assert (
             lineage._script_input_unavailable_reason(
                 outer, target_node_uid=node.uid, prefer_recorded_revisions=True
@@ -2271,10 +2276,12 @@ def test_manager_provenance_reorder_controller_tracks_dependencies_and_targets(
             ScriptInput(name="missing_input", node_uid="missing"),
         ),
     )
-    assert controller._dependency_snapshot_tokens(spec) == (
-        (parent.uid, "source", parent.source_snapshot_token),
-        ("missing", "displayed", None),
-    )
+    versions = manager._operations.graph.edit_versions(child.uid, spec, "display")
+    assert [item.source for item in versions] == [
+        Follow(child.uid),
+        Follow(parent.uid, "source"),
+        Follow("missing"),
+    ]
 
     manager.tree_view.clearSelection()
     manager._update_info()
@@ -2543,24 +2550,28 @@ def test_manager_provenance_reorder_session_rejects_each_stale_input(
         scope=scope,
         spec=spec,
         sections=controller._reorder_sections(child, spec, scope),
-        node_snapshot_token=child.snapshot_token,
-        parent_snapshot_token=parent.snapshot_token,
-        dependency_snapshot_tokens=controller._dependency_snapshot_tokens(spec),
+        versions=manager._operations.graph.edit_versions(child.uid, spec, scope),
     )
     assert session.sections
     assert controller._reorder_session_current(session) == (child, "")
     for change in (
         {"node_uid": "removed"},
         {"spec": full_data(*spec.operations, RenameOperation(name="other"))},
-        {"node_snapshot_token": "previous"},
-        {"parent_snapshot_token": "previous"},
-        {"dependency_snapshot_tokens": (("removed", "displayed", "previous"),)},
+        {"versions": ()},
         {"sections": ()},
     ):
         stale = dataclasses.replace(session, **change)
         node, reason = controller._reorder_session_current(stale)
         assert node is None, change
         assert reason, change
+
+    manager._set_metadata_node(child)
+    row = dataclasses.replace(spec.display_rows()[-1], scope="source")
+    sessions = controller._row_sessions(((child.uid, row),))
+    assert controller._row_sessions_current(sessions) == ""
+    parent.slicer_area.replace_source_data(parent.current_public_data() + 1)
+    assert controller._row_sessions_current(sessions)
+    assert controller._reorder_session_current(session)[0] is None
 
 
 def test_manager_provenance_reorder_cancelled_replay_restores_dialog(

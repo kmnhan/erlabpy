@@ -2384,6 +2384,21 @@ class ProvenanceGraph:
             )
         )
 
+    def edit_versions(
+        self, uid: str, spec: ToolProvenanceSpec, scope: str
+    ) -> tuple[DeclaredInput, ...]:
+        """Identify just the live values an open history dialog depends on."""
+        inputs = {Follow(uid): None}
+        if scope == "source":
+            source = self.image_input(uid)
+            if source is None:
+                raise RuntimeError("The selection has no parent ImageTool.")
+            inputs[source] = None
+        if spec.replay_inputs:
+            for item in self.program_inputs(spec.replay_inputs, recorded=True):
+                inputs[item.source] = None
+        return tuple(self.selection_input(source) for source in inputs)
+
     def resolve_inputs(
         self, inputs: tuple[DeclaredInput | EarlierStep, ...]
     ) -> tuple[DeclaredInput, ...]:

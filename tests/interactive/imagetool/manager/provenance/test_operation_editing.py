@@ -4410,22 +4410,8 @@ def test_manager_multi_provenance_session_capture_validates_targets() -> None:
     with pytest.raises(RuntimeError):
         child_controller._row_sessions((("child", source_row),))
 
-    parent = types.SimpleNamespace(snapshot_token=uuid.uuid4().hex)
-    parent_snapshot = parent.snapshot_token
-    child.image_source_uid = "parent"
-    child_controller = _fake_edit_controller(
-        parent=parent,
-        nodes={"child": child},
-        metadata_uid=None,
-        selected_targets=("child",),
-    )
-    sessions = child_controller._row_sessions((("child", source_row),))
-    assert sessions[0].parent_snapshot_token == parent_snapshot
 
-
-def test_manager_multi_provenance_session_stale_guards(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_manager_multi_provenance_session_stale_guards() -> None:
     operation = NormalizeOperation(dims=("x",), mode="area")
     spec = _manager_provenance_file_spec(pathlib.Path("scan.h5")).append_replay_stage(
         full_data(operation)
@@ -4459,16 +4445,8 @@ def test_manager_multi_provenance_session_stale_guards(
 
     second.snapshot_token = uuid.uuid4().hex
     assert controller._row_sessions_current(sessions)
-    second.snapshot_token = sessions[1].node_snapshot_token
-
-    dependency_tokens = controller._dependency_snapshot_tokens
-    monkeypatch.setattr(
-        controller,
-        "_dependency_snapshot_tokens",
-        lambda _spec: (("dependency", "displayed", "changed"),),
-    )
-    assert controller._row_sessions_current(sessions)
-    monkeypatch.setattr(controller, "_dependency_snapshot_tokens", dependency_tokens)
+    second.snapshot_token = sessions[1].versions[0].snapshot_token
+    assert controller._row_sessions_current(sessions) == ""
 
     controller._manager._selected_imagetool_targets = lambda: ("first",)
     invalid_path_row = dataclasses.replace(rows[0], script_input_path=(99,))
@@ -4489,37 +4467,6 @@ def test_manager_multi_provenance_session_stale_guards(
         row=invalid_ref_row,
     )
     assert controller._row_sessions_current((invalid_ref_session,))
-
-
-def test_manager_multi_provenance_source_session_stale_guards() -> None:
-    spec = full_data(NormalizeOperation(dims=("x",), mode="area"))
-    row = dataclasses.replace(spec.display_rows()[-1], scope="source")
-    parent = types.SimpleNamespace(snapshot_token=uuid.uuid4().hex)
-    child = _fake_edit_node(
-        spec,
-        uid="child",
-        source_display_spec=spec,
-        image_source_uid="parent",
-    )
-    controller = _fake_edit_controller(
-        parent=parent,
-        nodes={"child": child},
-        metadata_uid="child",
-        selected_targets=("child",),
-    )
-    sessions = controller._row_sessions((("child", row),))
-    assert controller._row_sessions_current(sessions) == ""
-
-    controller._manager._metadata_node_uid = None
-    assert controller._row_sessions_current(sessions)
-    controller._manager._metadata_node_uid = "child"
-
-    child.image_source_uid = None
-    assert controller._row_sessions_current(sessions)
-    child.image_source_uid = "parent"
-
-    parent.snapshot_token = uuid.uuid4().hex
-    assert controller._row_sessions_current(sessions)
 
 
 def test_manager_multi_provenance_nested_session_spec_replacement() -> None:
