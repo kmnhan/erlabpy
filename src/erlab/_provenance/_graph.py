@@ -304,19 +304,24 @@ class SourceLayout:
     name: Hashable | None
     dims: tuple[Hashable, ...]
     displayed: str | None = None
+    # A reader can still hold the view from before a replayed layout was folded.
+    source: str | None = None
 
     def changes(
-        self, name: Hashable | None, dims: tuple[Hashable, ...]
+        self,
+        name: Hashable | None,
+        dims: tuple[Hashable, ...],
+        previous: Collection[type[ToolProvenanceOperation]] = (),
     ) -> tuple[ToolProvenanceOperation, ...]:
         """Describe the complete layout relative to this input."""
         from erlab._provenance._operations import RenameOperation, TransposeOperation
 
         steps: list[ToolProvenanceOperation] = []
-        if name != self.name:
+        if name != self.name or RenameOperation in previous:
             steps.append(
                 RenameOperation(name=typing.cast("str | None", name), as_layout=True)
             )
-        if dims != self.dims:
+        if dims != self.dims or TransposeOperation in previous:
             steps.append(TransposeOperation(dims=dims, as_layout=True))
         return tuple(steps)
 
@@ -335,8 +340,8 @@ class _StoredRevision:
     # The first transpose already records the input order of a three-step view.
     display_layout: tuple[Hashable, ...] | typing.Literal["transposed"] | None = None
 
-    # Only for composing adjacent view commands. Calculations and workspace
-    # reads start a new sequence with their own accepted input.
+    # Only used to restore an exact identity on Undo. The operations themselves
+    # describe the layout after replay, Duplicate and workspace reads.
     layout_input: SourceLayout | None = None
 
     # Reports contain numeric arrays or the opaque bytes of a saved fit.
@@ -360,32 +365,6 @@ class _StoredRevision:
         if self.replayable:
             return EarlierStep(self.record.revision_id)
         return Pin(self.record.revision_id)
-
-    def layout_base(
-        self, recipe: Recipe | FileLoad | None, *, declared: bool
-    ) -> tuple[_StoredRevision, Recipe | FileLoad | None]:
-        """Peel off adjacent view changes without crossing a pending edit."""
-        stored = self
-        while stored.layout_input is not None and (recipe is stored.recipe or declared):
-            # Layout steps have a single local parent. A pending edit belongs
-            # to that same parent, even after Duplicate or a connected override.
-            parent = stored.parents[0]
-            applied = typing.cast("Application", stored.record.producer)
-            binding = typing.cast("Recipe", stored.recipe)._captured.inputs[0][1]
-            if (
-                not isinstance(binding, Pin | EarlierStep)
-                or binding.revision_id != parent.record.revision_id
-                or applied.inputs != (("data", binding.revision_id),)
-            ):
-                raise ValueError("A layout change cannot select another input.")
-            if isinstance(binding, EarlierStep):
-                recipe = (
-                    parent.recipe if binding.pending is None else binding.pending.recipe
-                )
-            else:
-                recipe = None
-            stored = parent
-        return stored, recipe
 
     def display_applications(self) -> tuple[Application, ...]:
         if self.display_layout is None:
@@ -2663,7 +2642,10 @@ class ProvenanceGraph:
                     if isinstance(origin.source, Follow):
                         yield origin.slot, origin.source, used, None
                     elif origin.pinned:
-                        yield origin.slot, Pin(used), used, None
+                        # A view can pin its own raw frame for replay. It did
+                        # not acquire a separate input when the axes changed.
+                        if producer.operation.frame_action() != "layout":
+                            yield origin.slot, Pin(used), used, None
                     else:
                         earlier.append(used)
             else:
@@ -2688,14 +2670,16 @@ class ProvenanceGraph:
                 if tool.target:
                     continue
                 if isinstance(tool.source, EarlierStep):
-                    for slot, binding, _, _ in self._bindings(tool.source):
+                    for slot, binding, _, _ in self._bindings(
+                        tool.source, external=True
+                    ):
                         if not isinstance(binding, EarlierStep):
                             yield slot, binding
                 else:
                     yield tool.name, tool.source
             return
         step = entry.recipe or self._revisions[entry.source_revision_id]
-        for slot, binding, _, _ in self._bindings(step):
+        for slot, binding, _, _ in self._bindings(step, external=True):
             if not isinstance(binding, EarlierStep):
                 yield slot, binding
 
@@ -2741,6 +2725,7 @@ class ProvenanceGraph:
         recipe: Recipe | FileLoad | _StoredRevision | EarlierStep | None,
         *,
         expand: bool = True,
+        external: bool = False,
         staged: Mapping[str, _StoredRevision] | None = None,
     ) -> Iterator[tuple[str, Binding | FileSource, str | None, str | None]]:
         """Expand earlier steps of both native and named calculations once."""
@@ -2792,6 +2777,13 @@ class ProvenanceGraph:
                 )
             earlier: list[EarlierStep] = []
             for slot, binding, used, token in inputs:
+                if external and isinstance(binding, Pin):
+                    plan = step.recipe if isinstance(step, _StoredRevision) else step
+                    if (
+                        isinstance(plan, Recipe)
+                        and plan._captured.operation.frame_action() == "layout"
+                    ):
+                        continue
                 yield slot, binding, used, token
                 if expand and isinstance(binding, EarlierStep) and binding not in seen:
                     seen.add(binding)
@@ -3054,13 +3046,8 @@ class ProvenanceGraph:
                     entry.recipe is None
                     and self._revisions[entry.source_revision_id].links
                 ):
-                    from erlab._provenance._model import _SourceViewOperation
-
-                    # A saved program lives on its revision. Keep it as an
-                    # earlier calculation when the frame takes its place.
-                    result.retained_recipes[uid] = Recipe.bind(
-                        _SourceViewOperation(source_kind="full_data"),
-                        EarlierStep(entry.source_revision_id),
+                    result.retained_recipes[uid] = self._program_view(
+                        EarlierStep(entry.source_revision_id)
                     )
                 else:
                     result.retained_recipes[uid] = entry.recipe
@@ -3774,6 +3761,13 @@ class ProvenanceGraph:
             visible = _VisibleRevision(self._revisions[key], data)
             self._register_visible(key, visible)
         return visible
+
+    @staticmethod
+    def _program_view(source: EarlierStep) -> Recipe:
+        """Keep a saved program on its own revision across a manual override."""
+        from erlab._provenance._model import _SourceViewOperation
+
+        return Recipe.bind(_SourceViewOperation(source_kind="full_data"), source)
 
     def _previous_step(
         self, revision_id: str, recipe: Recipe | FileLoad | None
@@ -4496,6 +4490,43 @@ class ProvenanceGraph:
             for key in self.reorderable_steps(uid)
         )
 
+    def _layout_base(
+        self,
+        entry: ImageToolEntry,
+    ) -> tuple[
+        _StoredRevision, Recipe | FileLoad | None, set[type[ToolProvenanceOperation]]
+    ]:
+        """Unwrap the same local layout on the accepted and next calculations."""
+        stored = self._revisions[entry.source_revision_id]
+        recipe = entry.recipe
+        steps = set()
+        while (
+            isinstance(applied := stored.record.producer, Application)
+            and applied.operation.frame_action() == "layout"
+            and applied.origin("data").entry_id is None
+        ):
+            parent = applied.inputs[0][1]
+            if entry.entry_id not in self._declared:
+                # A manual frame and the calculation it temporarily replaces
+                # can have the same layout on different input arrays.
+                if (
+                    not isinstance(recipe, Recipe)
+                    or recipe._captured.operation != applied.operation
+                ):
+                    break
+                binding = recipe._captured.inputs[0][1]
+                if isinstance(binding, EarlierStep):
+                    recipe = self._earlier_recipe(binding)
+                    if recipe is None and binding.revision_id != parent:
+                        recipe = self._program_view(binding)
+                elif isinstance(binding, Pin) and binding.revision_id == parent:
+                    recipe = None
+                else:
+                    break
+            steps.add(type(applied.operation))
+            stored = self._revisions[parent]
+        return stored, recipe, steps
+
     def apply_layout(
         self,
         edits: Mapping[str, RenameOperation | TransposeOperation],
@@ -4518,10 +4549,11 @@ class ProvenanceGraph:
             source = self._displayed[previous]
             rename = operation if isinstance(operation, RenameOperation) else None
 
-            stored, recipe = source.stored.layout_base(
-                entry.recipe, declared=uid in self._declared
-            )
-            base = source.stored.layout_input if stored is not source.stored else None
+            stored, recipe, previous_steps = self._layout_base(entry)
+            # A later input edit invalidates an Undo identity. Its pending
+            # calculation can still have the same name and dimension order.
+            unchanged = entry.recipe is source.stored.recipe or uid in self._declared
+            base = source.stored.layout_input if unchanged and previous_steps else None
             if (
                 rename is not None
                 and read_layout is not None
@@ -4530,27 +4562,35 @@ class ProvenanceGraph:
                 changed: _Payload = _RenamedCheckpoint(saved, rename.name)
                 if base is None:
                     reader = typing.cast("CheckpointReader", saved.payload)
-                    base = SourceLayout(
-                        *read_layout(reader.key),
-                        displayed=entry.revision_id
-                        if entry.revision_id != previous
-                        else None,
-                    )
-                name, dims = rename.name, base.dims
+                    old_name, old_dims = read_layout(reader.key)
+                else:
+                    old_name, old_dims = base.name, base.dims
+                name, dims = rename.name, old_dims
             else:
                 data = source.data
-                if base is None:
-                    base = SourceLayout(
-                        data.name,
-                        data.dims,
-                        entry.revision_id if entry.revision_id != previous else None,
-                    )
+                old_name, old_dims = data.name, data.dims
                 changed = protected_data(operation.apply(data))
                 name, dims = changed.name, changed.dims
-            # Build the final view directly on the accepted input. Returning to
-            # its name and order also restores its identity for existing readers.
-            steps = base.changes(name, dims)
-            original = stored
+            if base is None:
+                base = SourceLayout(
+                    old_name,
+                    old_dims,
+                    entry.revision_id if entry.revision_id != previous else None,
+                    previous if previous_steps else None,
+                )
+            # The input before a replayed layout can be unavailable. Keep
+            # the latest explicit name and order without reading that array.
+            if base.source is None:
+                previous_steps.clear()
+            elif (
+                unchanged
+                and name == base.name
+                and dims == base.dims
+                and (original := self._revisions.get(base.source)) is not None
+            ):
+                stored, recipe = original, original.recipe
+                previous_steps.clear()
+            steps = base.changes(name, dims, previous_steps)
             key = stored.record.revision_id
             binding = self._previous_step(key, recipe)
             for step in steps:
@@ -4558,13 +4598,15 @@ class ProvenanceGraph:
                 stored = result.revisions[key] = self._record_unary(
                     stored, key, step, binding, data_role="source"
                 )
-                stored.layout_input = base
+                bound = stored.recipe
+                if not isinstance(bound, Recipe) or bound._captured.inputs != (
+                    ("data", binding),
+                ):
+                    raise ValueError("A layout change cannot select another input.")
+                if base.source is None or unchanged:
+                    stored.layout_input = base
                 binding = EarlierStep(key)
-            if steps:
-                parent, retained = stored.layout_base(stored.recipe, declared=False)
-                if parent is not original or retained is not recipe:
-                    raise ValueError("A layout change cannot replace a calculation.")
-            else:
+            if not steps:
                 result.revisions[key] = stored
             raw = shown = key, changed
             if view := self._revisions[entry.revision_id].display_filter:

@@ -5737,6 +5737,9 @@ def test_mutating_repeated_operand_preserves_source_and_sibling(graph, route):
         notes: list[str] = field(compare=False)
 
     class EditNotes:
+        def frame_action(self):
+            return None
+
         def input_slots(self):
             return ("other",)
 
@@ -8614,11 +8617,19 @@ def test_observation_cannot_accept_a_new_input(requested):
     assert graph.dependency_status("cut") == "current"
 
 
-def test_undo_layout_restores_filtered_revision_and_freshness(graph):
+@pytest.mark.parametrize("after_frame", [False, True])
+def test_undo_layout_restores_filtered_revision_and_freshness(graph, after_frame):
+    from erlab._provenance._graph import CapturedCheckpoint
     from erlab._provenance._operations import TransposeOperation
 
     scan = xr.DataArray(np.arange(6).reshape(2, 3), dims=("x", "y"))
     graph.add_source("scan", scan)
+    if after_frame:
+        graph.apply_layout({"scan": TransposeOperation()})
+        graph.replace_frames(
+            [CapturedCheckpoint("scan", "frame", scan)], on_commit=lambda: None
+        )
+        scan = scan.T
     graph.set_display_operation("scan", Scale(2))
     accepted = graph.current_revision("scan")
     graph.derive("result", Recipe.bind(Scale(3), Follow("scan")))
@@ -8629,6 +8640,86 @@ def test_undo_layout_restores_filtered_revision_and_freshness(graph):
     assert graph.current_revision("scan") == accepted
     assert not graph.is_stale("result")
     xr.testing.assert_identical(graph.data(accepted), scan * 2)
+
+
+@pytest.mark.parametrize(
+    "change", ["scan", "refresh", "override", "reopen", "duplicate"]
+)
+def test_new_frames_keep_only_the_effective_layout(graph, change):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._graph import CapturedCheckpoint
+    from erlab._provenance._operations import (
+        ArithmeticOperation,
+        RenameOperation,
+        TransposeOperation,
+    )
+
+    scan = xr.DataArray(np.arange(6).reshape(2, 3), dims=("x", "y"), name="raw")
+    source, result = "scan", "result"
+    graph.add_source(source, scan)
+    if change == "scan":
+        result = source
+    else:
+        graph.derive(
+            result,
+            Recipe.bind(
+                ArithmeticOperation(symbol="+"), Follow(source), other=Follow(source)
+            ),
+        )
+
+    sizes = []
+    for i in range(8):
+        name = f"cut_{i}"
+        graph.apply_layout({result: RenameOperation(name=name)})
+        graph.apply_layout({result: TransposeOperation()})
+        if change in {"scan", "override"}:
+            expected = scan + i
+            graph.replace_frames(
+                [CapturedCheckpoint(result, f"frame{i}", expected)],
+                on_commit=lambda: None,
+            )
+        elif change == "refresh":
+            graph.adopt_checkpoint(source, f"frame{i}", scan + i)
+            graph.refresh(result)
+            expected = (scan + i) * 2
+        elif change == "reopen":
+            saved = GraphDocument.capture(graph).model_dump_json()
+            restored = ProvenanceGraph()
+            GraphDocument.model_validate_json(saved).restore(
+                restored,
+                open_entries={source: source, result: result},
+                entry_ids={},
+                revision_ids={},
+                checkpoint_ids=graph.checkpoint_ids,
+                checkpoint=graph.data,
+            )
+            graph = restored
+            expected = scan * 2
+        else:
+            copied = {source: f"scan{i}", result: f"result{i}"}
+            EntryBranch(graph, copied).attach({})
+            graph.remove_entry(result)
+            graph.remove_entry(source)
+            source, result = copied[source], copied[result]
+            expected = scan * 2
+        shown = graph.data(graph.current_revision(result))
+        xr.testing.assert_identical(
+            shown, (expected if i % 2 else expected.T).rename(name)
+        )
+        assert len(graph.frame_input(result)[1]) <= 2
+        if change in {"scan", "override"}:
+            assert not list(graph.recorded_inputs(result))
+            if change == "scan":
+                assert not list(graph.update_inputs(result))
+        sizes.append(len(GraphDocument.capture(graph).revisions))
+
+    assert sizes[-2:] == sizes[2:4]
+    if change != "scan":
+        graph.adopt_checkpoint(source, "new", scan + 10)
+        xr.testing.assert_identical(
+            graph.data(graph.refresh(result)), ((scan + 10) * 2).rename(name)
+        )
 
 
 def test_layout_keeps_the_pending_recipe_and_accepted_filter(graph):
@@ -9577,7 +9668,7 @@ def test_workspace_rejects_inconsistent_display_filter(graph, damage):
 
 def test_workspace_preserves_recorded_operands_when_the_live_input_changes(graph):
     from erlab._provenance._document import GraphDocument
-    from erlab._provenance._operations import ArithmeticOperation
+    from erlab._provenance._operations import ArithmeticOperation, RenameOperation
     from erlab._provenance._records import Pin
 
     data = xr.DataArray([1, 2], dims="x")
@@ -9585,6 +9676,11 @@ def test_workspace_preserves_recorded_operands_when_the_live_input_changes(graph
     key = graph.add_source("reference", data * 2)
     operation = ArithmeticOperation(symbol="-")
     result = graph.derive("out", Recipe.bind(operation, Follow("scan"), other=Pin(key)))
+    graph.apply_layout({"out": RenameOperation(name="difference")})
+    assert list(graph.update_inputs("out")) == [
+        ("data", Follow("scan")),
+        ("other", Pin(key)),
+    ]
     graph.set_recipe(
         "out", Recipe.bind(operation, Follow("scan"), other=Follow("reference"))
     )
@@ -9838,7 +9934,7 @@ def test_manual_edit_uses_displayed_input_even_when_parent_is_cancelled():
     assert graph.data(graph.current_revision("second")).name == "manual"
 
 
-@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("override", [None, "before", "after"])
 def test_layout_separates_recorded_and_pending_operands(graph, override):
     from erlab._provenance._graph import CapturedCheckpoint
     from erlab._provenance._operations import ArithmeticOperation, TransposeOperation
@@ -9854,11 +9950,16 @@ def test_layout_separates_recorded_and_pending_operands(graph, override):
 
     graph.derive("result", difference("B"))
     graph.set_recipe("result", difference("C"))
-    if override:
-        graph.replace_frames(
-            [CapturedCheckpoint("result", "manual", scan + 10)], on_commit=lambda: None
-        )
+    manual = CapturedCheckpoint("result", "manual", scan + 10)
+    if override == "before":
+        graph.replace_frames([manual], on_commit=lambda: None)
+    accepted = graph.current_revision("result")
     graph.apply_layout({"result": TransposeOperation(dims=("y", "x"))})
+    graph.apply_layout({"result": TransposeOperation(dims=scan.dims)})
+    assert graph.current_revision("result") == accepted
+    graph.apply_layout({"result": TransposeOperation(dims=("y", "x"))})
+    if override == "after":
+        graph.replace_frames([manual], on_commit=lambda: None)
     expected = scan + 10 if override else -scan
     xr.testing.assert_identical(
         graph.data(graph.current_revision("result")), expected.T

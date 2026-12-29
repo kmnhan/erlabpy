@@ -3757,8 +3757,9 @@ def test_hidden_program_uses_an_earlier_calculation_without_its_window(
             )
 
 
+@pytest.mark.parametrize("transpose", [False, True])
 def test_replacing_a_script_result_only_changes_the_displayed_scan(
-    manager_context, tmp_path
+    manager_context, tmp_path, transpose
 ):
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     with manager_context() as manager:
@@ -3771,17 +3772,26 @@ def test_replacing_a_script_result_only_changes_the_displayed_scan(
             operation_code="derived = data_0 * 2",
         )
         node = manager._node_for_target(index)
+        if transpose:
+            node.slicer_area.transpose_main_image()
         node._set_source_auto_update(True)
         manual = scan + 10
         manager._data_replace([manual], [index])
         manager._flush_idle_work(force=True)
+
+        # Further view changes must still use the original program on Update.
+        node.slicer_area.transpose_main_image()
+        assert len(manager._operations.graph.frame_input(node.uid)[1]) <= 1
+        node.slicer_area.transpose_main_image()
 
         for reopen in (False, True):
             if reopen:
                 node = _reopen_history(manager, index, tmp_path / "manual.itws")
                 manager._flush_idle_work(force=True)
             graph = manager._operations.graph
-            xr.testing.assert_identical(node.current_public_data(), manual)
+            xr.testing.assert_identical(
+                node.current_public_data(), manual.T if transpose else manual
+            )
             assert not list(graph.recorded_inputs(node.uid))
             assert tuple(graph.update_inputs(node.uid)) == (
                 ("data_0", Follow(manager._node_for_target(0).uid)),
@@ -3790,7 +3800,10 @@ def test_replacing_a_script_result_only_changes_the_displayed_scan(
 
         manager._data_replace([scan + 3], [0])
         manager._flush_idle_work(force=True)
-        xr.testing.assert_identical(node.current_public_data(), (scan + 3) * 2)
+        expected = (scan + 3) * 2
+        xr.testing.assert_identical(
+            node.current_public_data(), expected.T if transpose else expected
+        )
 
 
 def test_hidden_programs_follow_the_full_chain_before_first_use(
