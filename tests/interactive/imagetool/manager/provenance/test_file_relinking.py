@@ -1629,7 +1629,15 @@ def test_manager_provenance_file_edit_preserves_script_steps(
         file_load_source=old_file.file_load_source,
     )
     node = _fake_edit_node(script_spec)
-    controller = _fake_edit_controller(node)
+    other = _fake_edit_node(script_spec, uid="peer")
+    controller = _fake_edit_controller(node, nodes={"node": node, "peer": other})
+    peer = provenance_edit_files._FileLoadBatchPeer(
+        node=typing.cast("typing.Any", other),
+        scope="display",
+        spec=script_spec,
+        original_path=tmp_path / "old.h5",
+        loader_summary="xarray.load_dataarray",
+    )
 
     class _Dialog:
         def __init__(self, *_args: typing.Any, **_kwargs: typing.Any) -> None:
@@ -1642,7 +1650,11 @@ def test_manager_provenance_file_edit_preserves_script_steps(
             return replacement
 
         def selected_batch_peers(self):
-            return ()
+            return (peer,)
+
+        def peer_provenance_spec(self, target):
+            assert target is peer
+            return replacement
 
     validated: list[ToolProvenanceSpec] = []
     monkeypatch.setattr(provenance_edit_controller, "_FileLoadEditDialog", _Dialog)
@@ -1661,11 +1673,14 @@ def test_manager_provenance_file_edit_preserves_script_steps(
         "display",
         script_spec,
         where="validating script file load",
+        batch_peers=(peer,),
     )
 
-    assert validated[0].kind == "script"
-    assert validated[0].steps == script_spec.steps
-    assert validated[0].file_load_source == replacement.file_load_source
+    assert len(validated) == 2
+    for candidate in validated:
+        assert candidate.kind == "script"
+        assert candidate.steps == script_spec.steps
+        assert candidate.file_load_source == replacement.file_load_source
 
 
 @pytest.mark.parametrize(
