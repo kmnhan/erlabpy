@@ -2240,8 +2240,8 @@ def test_file_details_edits_only_the_interpolation_file_load_owner(
 def test_batch_file_edit_uses_one_version_for_native_and_replayed_inputs(
     qtbot, manager_context, monkeypatch, tmp_path, replace_during
 ):
+    from erlab._provenance import _execution
     from erlab.interactive._code_trust._api import untrusted_document_trust
-    from erlab.interactive.imagetool._provenance import _execution
 
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
     old, target, new = (tmp_path / f"{name}.nc" for name in ("old", "target", "new"))

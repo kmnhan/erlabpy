@@ -37,6 +37,7 @@ from erlab._provenance._model import (
     require_live_source_spec,
 )
 from erlab._provenance._operations import ImageToolSelectionSourceBinding
+from erlab._provenance._revisions import requires_legacy_replay_source
 from erlab.extensions._models import _script_name_key
 from erlab.interactive import _persistence_constants, _qt_state
 from erlab.interactive._code_trust import untrusted_document_trust
@@ -49,7 +50,6 @@ from erlab.interactive.imagetool.manager._dialogs import (
 from erlab.interactive.imagetool.manager._extensions._models import (
     _WorkspaceScriptRequirement,
 )
-from erlab.interactive.imagetool.manager._revisions import requires_legacy_replay_source
 from erlab.interactive.imagetool.manager._widgets import (
     _WORKSPACE_REBIND_KEEP_CHUNKS,
     _strip_workspace_modified_placeholder,
@@ -76,8 +76,8 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance._checkpoint import FileVersion
     from erlab._provenance._document import GraphDocument
+    from erlab._provenance._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.manager._workspace._controller import (
         _WorkspaceController,

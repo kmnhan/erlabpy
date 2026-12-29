@@ -41,13 +41,12 @@ from erlab._provenance._checkpoint import (
 from erlab._provenance._document import SelectedSteps, detached_script
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
-    _SUPPORTED_CALLABLE_LOADERS,
     _capture_loader_file,
     _file_loader,
-    _legacy_dataarray_selection,
     _load_file_source_data,
     _load_provenance_from_file_details,
     _resolve_load_func,
+    native_file_call,
 )
 from erlab._provenance._graph import (
     BatchCalculationError,
@@ -60,7 +59,6 @@ from erlab._provenance._graph import (
     recorded_group,
 )
 from erlab._provenance._model import (
-    FileDataSelection,
     FileLoadSource,
     FileReplayCall,
     ReplayStep,
@@ -78,10 +76,14 @@ from erlab._provenance._operations import (
 from erlab._provenance._records import (
     Binding,
     DeclaredInput,
-    PendingRecipe,
     ToolInput,
     WatchedInput,
     script_input_declarations,
+)
+from erlab._provenance._revisions import (
+    _InputLabel,
+    _InputLabels,
+    _ProvenanceRevisionStore,
 )
 from erlab._provenance._trust import (
     calculation_code_trust_entries,
@@ -90,11 +92,6 @@ from erlab._provenance._trust import (
     provenance_operation_requires_code_trust,
     selection_code_trust_entries,
 )
-from erlab.interactive.imagetool.manager._revision_history import (
-    _InputLabel,
-    _InputLabels,
-)
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._source_labels import window_source_label
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
@@ -141,28 +138,6 @@ def _layout_input(revision: DataRevision) -> str | None:
     ):
         return producer.inputs[0][1]
     return None
-
-
-# A File Load edit keeps the recorded array or named variable selection.
-_FILE_LOADERS_BY_SELECTION = {
-    kind: {
-        target: loader
-        for target, loader in _SUPPORTED_CALLABLE_LOADERS.items()
-        if target.endswith(suffix)
-    }
-    for kind, suffix in (
-        ("dataarray", "_dataarray"),
-        ("dataset_variable", "_dataset"),
-        ("datatree_variable", "_datatree"),
-    )
-}
-
-
-def _file_loaders_for_selection(
-    selection: FileDataSelection,
-) -> Mapping[str, Callable[..., typing.Any]]:
-    """Return the graph readers that can keep this selection unchanged."""
-    return _FILE_LOADERS_BY_SELECTION.get(selection.kind, {})
 
 
 def _read_file(
@@ -264,8 +239,7 @@ class _ManagedOperations(QtCore.QObject):
         self.graph = ProvenanceGraph(
             read_file=_read_file,
             install=self._install,
-            release_checkpoint=self.revisions.release_checkpoint,
-            checkpoint_inputs=self.revisions.checkpoint_inputs,
+            checkpoints=self.revisions,
             schedule_update=self._schedule_update,
             schedule_tool=self._schedule_tool,
             update_failed=self._update_failed,
@@ -280,7 +254,6 @@ class _ManagedOperations(QtCore.QObject):
             snapshot_token=self._snapshot_token,
             source_state_changed=self._source_state_changed,
         )
-        self.revisions.bind_graph(self.graph)
         self._input_review: _InputReview | None = None
         self._tokens: dict[str, str] = {}
         self._placements: dict[str, _Placement] = {}
@@ -583,29 +556,7 @@ class _ManagedOperations(QtCore.QObject):
         spec = node.provenance_spec
         if spec is None or spec.kind != "file" or spec.steps or node.has_source_binding:
             return None
-        return self.legacy_file_origin(spec)
-
-    def legacy_file_origin(self, spec: ToolProvenanceSpec) -> FileLoad | None:
-        """Use only a structured, unambiguous single-array selection."""
-        source = spec.file_load_source
-        if source is None or not source.path or (call := source.replay_call) is None:
-            return None
-        return self._file_origin(source.path, call)
-
-    def _file_origin(self, path: str, call: FileReplayCall) -> FileLoad | None:
-        target = call.target.replace(":", ".")
-        if call.kind != "callable":
-            return None
-        if call.selection.kind == "parsed_index":
-            selection = _legacy_dataarray_selection(
-                _SUPPORTED_CALLABLE_LOADERS.get(target), call.selection
-            )
-            if selection is None:
-                return None
-            call = call.model_copy(update={"selection": selection})
-        if target not in _file_loaders_for_selection(call.selection):
-            return None
-        return FileLoad(self.graph.file_source(path), call)
+        return self.graph.legacy_file_origin(spec)
 
     def attach_tool(
         self,
@@ -667,55 +618,6 @@ class _ManagedOperations(QtCore.QObject):
         if self.graph.pending_request(node.uid) is not None:
             tool._show_graph_progress(True)
 
-    @staticmethod
-    def _declared_operand(
-        item: ScriptInput,
-        source: Binding,
-        key: str,
-        *,
-        primary: bool,
-        views: tuple[tuple[str, str], ...],
-        label: str,
-    ) -> ToolInput:
-        transform = item.parsed_source_spec()
-        kind = None if transform is None else transform.kind
-        if kind == "script" or kind == "file":
-            raise ValueError("A tool input requires a live selection")
-        return ToolInput(
-            item.name,
-            source,
-            key,
-            () if transform is None else transform.operations,
-            primary=primary,
-            views=views,
-            fixed_role=item.data_role
-            if not isinstance(source, Follow)
-            else "displayed",
-            label=label,
-            source_kind=kind,
-        )
-
-    def _released_operand_source(
-        self, item: ScriptInput, key: str, rollback: ExitStack
-    ) -> Binding:
-        """Recover a live source or a closed file from a released declaration."""
-        if item.follow_source and item.node_uid is not None:
-            parent = self.manager._tool_graph.nodes.get(item.node_uid)
-            if parent is not None and item.node_uid not in self.graph:
-                self.observe(parent, rollback)
-            if self.graph.has_source(item.node_uid):
-                return Follow(item.node_uid, item.data_role)
-            record = self.revisions.get(key)
-            spec = None if record is None else record.provenance_spec
-            if (
-                spec is not None
-                and spec.kind == "file"
-                and not spec.steps
-                and (load := self.legacy_file_origin(spec)) is not None
-            ):
-                return EarlierStep(key, PendingRecipe(load))
-        return Pin(key)
-
     @contextmanager
     def displayed_operand(
         self, node: _ManagedWindowNode, token: str
@@ -741,64 +643,30 @@ class _ManagedOperations(QtCore.QObject):
         rollback: ExitStack,
     ) -> tuple[ToolInput, ...]:
         """Declare the operands. The graph will resolve them during admission."""
-        views: dict[str, list[tuple[str, str]]] = {}
-        for view in tool._image_output_definitions():
-            for slot, name in tool._graph_output_inputs(view).items():
-                views.setdefault(name, []).append((view, slot))
-        arrays = dict(tool._calculation_inputs())
-        declared = {item.name: item for item in tool.script_inputs}
-        if not declared.keys() <= arrays.keys() or not views.keys() <= arrays.keys():
-            raise ValueError("Missing calculation input")
-        tracked = []
-        for name, value in arrays.items():
-            item = declared.get(name)
-            primary = name == tool.primary_input
-            slots = tuple(views.get(name, ()))
-            source: Binding
-            if input_nodes is not None and item is not None:
-                parent = input_nodes[name]
-                if parent.uid not in self.graph:
-                    self.observe(parent, rollback)
-                key = (
-                    self.graph.source_revision(parent.uid)
-                    if item.data_role == "source"
-                    else self.graph.current_revision(parent.uid)
-                )
-                source = (
-                    Follow(parent.uid, item.data_role)
-                    if item.follow_source
-                    else Pin(key)
-                )
-                label = self.manager._lineage_controller._input_label_for_node(parent)
-            elif (
-                item is not None
-                and (key := item.revision_id) is not None
-                and (self.graph.has_revision(key) or self.revisions.has_data(key))
-            ):
-                source = self._released_operand_source(item, key, rollback)
-                label = item.label
-            else:
-                # An additional constructor argument or a released array without
-                # a recoverable source is a fixed operand, including fit weights.
-                key = self.revisions.add(value, source_owner_uid=uid, graph_owned=True)
-                rollback.callback(self.revisions.discard_unpublished, key)
-                tracked.append(
-                    ToolInput(
-                        name,
-                        Pin(key),
-                        key,
-                        primary=primary,
-                        views=slots,
-                        fixed_role="displayed" if item is None else item.data_role,
-                        label=name if item is None else item.label,
-                    )
-                )
-                continue
-            operand = self._declared_operand(
-                item, source, key, primary=primary, views=slots, label=label
-            )
-            tracked.append(operand)
-        return tuple(tracked)
+
+        def observe(parent_uid: str) -> str | None:
+            parent = self.manager._tool_graph.nodes.get(parent_uid)
+            if parent is None:
+                return None
+            if parent_uid not in self.graph:
+                self.observe(parent, rollback)
+            return self.manager._lineage_controller._input_label_for_node(parent)
+
+        return self.graph.bind_tool_inputs(
+            uid,
+            tool._calculation_inputs(),
+            tool.script_inputs,
+            primary=tool.primary_input,
+            outputs={
+                view: tool._graph_output_inputs(view)
+                for view in tool._image_output_definitions()
+            },
+            targets=None
+            if input_nodes is None
+            else {name: node.uid for name, node in input_nodes.items()},
+            observe=observe,
+            rollback=rollback,
+        )
 
     @staticmethod
     def _bind_new_inputs(
@@ -844,7 +712,7 @@ class _ManagedOperations(QtCore.QObject):
         try:
             with self.prepare_inputs() as rollback:
                 self.observe_inputs(
-                    self.graph.resolve_inputs((EarlierStep(revision_id),)), rollback
+                    self.graph.revision_dependencies(revision_id), rollback
                 )
                 self.graph.open_recorded(uid, revision_id)
                 rollback.pop_all()
@@ -878,11 +746,7 @@ class _ManagedOperations(QtCore.QObject):
         for row in lineage:
             producer = row.producer
             if isinstance(producer, FileLoad):
-                call = producer.call
-                if (
-                    call.kind != "callable"
-                    or call.target not in _file_loaders_for_selection(call.selection)
-                ):
+                if native_file_call(producer.call) is None:
                     return False
             elif isinstance(producer, Application) and (
                 isinstance(producer.operation, ExtensionRoutineOperation)
@@ -989,7 +853,7 @@ class _ManagedOperations(QtCore.QObject):
         load = None
         if selection is None and spec is not None:
             if spec.kind == "file" and not spec.steps:
-                load = self.legacy_file_origin(spec)
+                load = self.graph.legacy_file_origin(spec)
             inputs = self.graph.resolve_inputs(
                 script_input_declarations(
                     spec.replay_inputs,
@@ -1094,7 +958,7 @@ class _ManagedOperations(QtCore.QObject):
         elif file_data is not None and node.imagetool is not None:
             spec = node.imagetool._provenance_spec
             if spec is not None and spec.kind == "file":
-                file = self.legacy_file_origin(spec)
+                file = self.graph.legacy_file_origin(spec)
         if area is not None and (
             file is not None
             or (
@@ -1639,7 +1503,7 @@ class _ManagedOperations(QtCore.QObject):
                 radian_coords=prepared.radian_coords,
             )
             if resolved is not None:
-                load = self._file_origin(str(path), resolved.replay_call())
+                load = self.graph.file_origin(str(path), resolved.replay_call())
                 if load is not None and not prepared.operations:
                     return load, None
 
@@ -1834,6 +1698,10 @@ class _ManagedOperations(QtCore.QObject):
         ],
     ) -> None:
         """Keep the windows and their undo transactions together until publication."""
+        from erlab.interactive.imagetool.manager._workspace._revisions import (
+            revision_layout,
+        )
+
         snapshots: dict[str, AbstractContextManager[None] | RenameOperation] = {}
 
         with (
@@ -1861,7 +1729,9 @@ class _ManagedOperations(QtCore.QObject):
                 placements.callback(self._placements.pop, uid)
             self.graph.apply_layout(
                 operations,
-                read_layout=self.revisions.checkpoint_layout,
+                read_layout=functools.partial(
+                    self.revisions.checkpoint_layout, read_layout=revision_layout
+                ),
                 snapshots=tuple(snapshots),
                 install_peers=self._install_snapshots(snapshots) if snapshots else None,
             )

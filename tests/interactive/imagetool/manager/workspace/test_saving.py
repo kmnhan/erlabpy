@@ -52,6 +52,7 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     ThinOperation,
 )
+from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import FigureComposerTool, FigureSourceState
 from erlab.interactive._options.schema import AppOptions
@@ -66,7 +67,6 @@ from erlab.interactive.imagetool.manager._metadata_editor import (
     MetadataField,
 )
 from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._workspace import (
     _controller as workspace_controller,
 )
@@ -1046,7 +1046,7 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
 def test_workspace_reuses_graph_history_on_import_and_resave(
     manager_context, tmp_path, grouped, monkeypatch
 ) -> None:
-    from erlab.interactive.imagetool.manager import _revisions
+    from erlab._provenance import _revisions
     from erlab.interactive.imagetool.manager._workspace._revisions import (
         retained_revision_ids,
     )

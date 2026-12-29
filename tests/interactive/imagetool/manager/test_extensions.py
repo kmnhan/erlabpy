@@ -29,6 +29,12 @@ import erlab.interactive.imagetool.manager._extensions._dialogs as extension_dia
 import erlab.interactive.imagetool.manager._extensions._execution as extension_execution
 import erlab.interactive.imagetool.manager._io as manager_io
 from erlab._provenance import Follow, ProvenanceGraph, Recipe
+from erlab._provenance._execution import (
+    can_reload_with_trusted_code,
+    can_reload_without_trust,
+    file_load_source_status,
+    replay_file_provenance,
+)
 from erlab._provenance._files import (
     _load_source_details_from_provenance,
     _resolve_load_func,
@@ -56,12 +62,6 @@ from erlab._provenance._replay import (
 from erlab._provenance._settings import ExecutionSettings
 from erlab.extensions._models import _script_name_key
 from erlab.extensions._routine import _detached_routine_output, _readonly_array
-from erlab.interactive.imagetool._provenance._execution import (
-    can_reload_with_trusted_code,
-    can_reload_without_trust,
-    file_load_source_status,
-    replay_file_provenance,
-)
 from erlab.interactive.imagetool.manager._extensions import (
     _controller as extension_controller,
 )

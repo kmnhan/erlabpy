@@ -19,6 +19,7 @@ import erlab.interactive.imagetool.manager._workspace._saving as workspace_savin
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.utils
 from erlab._provenance._model import FileDataSelection
+from erlab._provenance._revisions import _RevisionCheckpointSource
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import (
     FigureComposerTool,
@@ -29,7 +30,6 @@ from erlab.interactive._figurecomposer import (
 )
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager._figurecomposer import _collection
-from erlab.interactive.imagetool.manager._revisions import _RevisionCheckpointSource
 from tests.interactive.imagetool.manager.figurecomposer._common import (
     _materialized_figure_tool,
     _restored_figure_composer_from_netcdf,

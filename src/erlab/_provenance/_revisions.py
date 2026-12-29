@@ -38,6 +38,7 @@ from erlab._provenance._model import (
     _normalize_legacy_script_input,
     operation_group_range,
     parse_tool_provenance_spec,
+    recipe,
 )
 from erlab._provenance._operations import (
     AssignAttrsOperation,
@@ -49,11 +50,6 @@ from erlab._provenance._trust import (
     provenance_requires_code_trust,
     remap_script_input_provenance,
     script_replay_source_input_names,
-)
-from erlab.interactive.imagetool.manager._revision_history import (
-    _InputLabel,
-    _InputLabels,
-    describe_applications,
 )
 
 if typing.TYPE_CHECKING:
@@ -70,6 +66,65 @@ if typing.TYPE_CHECKING:
     from erlab._provenance import ProvenanceGraph
     from erlab._provenance._model import ToolProvenanceOperation
     from erlab._provenance._records import WatchedInput
+
+
+class _InputLabel(typing.NamedTuple):
+    """Presentation of a recorded input. The graph owns its identity and role."""
+
+    name: str
+    label: str
+    snapshot: str | None
+
+
+_InputLabels: typing.TypeAlias = tuple[tuple[str, _InputLabel], ...]
+
+
+def application_inputs(
+    application: Application, labels: _InputLabels
+) -> tuple[ScriptInput, ...]:
+    """Name the ordered operands of this application."""
+    names = dict(labels)
+    inputs = []
+    for origin, parent in application.recorded_inputs():
+        slot = origin.slot
+        label = names.get(slot) or _InputLabel(slot, slot, None)
+        item = ScriptInput(
+            name=label.name,
+            label=label.label,
+            node_uid=origin.entry_id,
+            node_snapshot_token=label.snapshot,
+            revision_id=parent,
+            resolved_revision_id=parent,
+            follow_source=origin.entry_id is not None,
+            data_role=origin.role,
+        )
+        inputs.append(item)
+    return tuple(inputs)
+
+
+def describe_applications(
+    applications: tuple[Application, ...],
+    name: str,
+    labels: _InputLabels,
+) -> ToolProvenanceSpec:
+    """Adapt one recorded block for a public script reader."""
+    application = applications[0]
+    inputs = application_inputs(application, labels)
+    bindings = {
+        slot: item.name
+        for (slot, _), item in zip(application.inputs[1:], inputs[1:], strict=True)
+    }
+    return recipe(
+        ReplayStep(
+            operation=application.operation,
+            input_bindings=bindings,
+        ),
+        *(ReplayStep(operation=member.operation) for member in applications[1:]),
+        start_label=applications[-1].operation.derivation_label(),
+        active_name=name,
+        script_inputs=inputs,
+        primary_input=inputs[0].name,
+    )
 
 
 @dataclass(frozen=True)
@@ -1186,9 +1241,11 @@ class _ProvenanceRevisionStore:
         return CheckpointReader(revision_id, self._captured_data)
 
     def checkpoint_layout(
-        self, key: str
+        self,
+        key: str,
+        read_layout: Callable[[str, str], tuple[Hashable | None, tuple[Hashable, ...]]],
     ) -> tuple[Hashable | None, tuple[Hashable, ...]]:
-        """Read the name and dimension order without restoring calculation chunks."""
+        """Read the name and axes without restoring calculation chunks."""
         data = self._data.get(key)
         if data is None:
             checkpoint = self._records[key].checkpoint
@@ -1196,11 +1253,7 @@ class _ProvenanceRevisionStore:
                 raise ValueError("Missing saved array")
             source = checkpoint.source
             if source.is_revision_group:
-                from erlab.interactive.imagetool.manager._workspace._revisions import (
-                    revision_layout,
-                )
-
-                return revision_layout(source.file_path, source.group_path)
+                return read_layout(source.file_path, source.group_path)
             data = source.reader(source.file_path, source.group_path, False)
         return data.name, data.dims
 

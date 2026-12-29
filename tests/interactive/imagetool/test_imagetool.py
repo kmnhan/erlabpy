@@ -25,16 +25,20 @@ from numpy.testing import assert_almost_equal
 from qtpy import QtCore, QtGui, QtTest, QtWidgets
 
 import erlab
+import erlab._provenance._execution as provenance_execution
 import erlab._provenance._files as imagetool_load_source
 import erlab.interactive.imagetool._highdim as imagetool_highdim
 import erlab.interactive.imagetool._itool as itool_mod
 import erlab.interactive.imagetool._mainwindow as imagetool_mainwindow
-import erlab.interactive.imagetool._provenance._execution as provenance_execution
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._server as imagetool_manager_server
 import erlab.interactive.imagetool.viewer as imagetool_viewer
 import erlab.interactive.imagetool.viewer_linking as imagetool_viewer_linking
 import erlab.interactive.imagetool.viewer_state as imagetool_viewer_state
+from erlab._provenance._execution import (
+    replay_file_provenance,
+    replay_script_provenance,
+)
 from erlab._provenance._files import _register_local_callable_loader
 from erlab._provenance._model import (
     FileDataSelection,
@@ -110,10 +114,6 @@ from erlab.interactive.imagetool._figurecomposer_adapter import (
     _plain_value,
     _PlotOperationBuilder,
     build_figure_composer_operation,
-)
-from erlab.interactive.imagetool._provenance._execution import (
-    replay_file_provenance,
-    replay_script_provenance,
 )
 from erlab.interactive.imagetool._viewer_dialogs import (
     _AssociatedCoordsDialog,

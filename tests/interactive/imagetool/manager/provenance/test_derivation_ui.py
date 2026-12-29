@@ -17,6 +17,10 @@ import erlab.interactive.imagetool.manager._mainwindow as manager_mainwindow
 import erlab.interactive.imagetool.manager._source_labels as manager_source_labels
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 from erlab._provenance import Follow
+from erlab._provenance._execution import (
+    replay_file_provenance,
+    replay_script_provenance,
+)
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -71,12 +75,9 @@ from erlab._provenance._operations import (
     ThinOperation,
     UniformInterpolationOperation,
 )
+from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab._provenance._trust import script_replay_source_input_names
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._execution import (
-    replay_file_provenance,
-    replay_script_provenance,
-)
 from erlab.interactive.imagetool.dialogs import (
     AggregateDialog,
     AssignAttrsDialog,
@@ -115,7 +116,6 @@ from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
     _ProvenanceReorderListModel,
     _ProvenanceReorderListView,
 )
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._widgets import (
     _TrustedProvenanceReplayCancelled,
 )

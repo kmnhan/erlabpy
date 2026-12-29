@@ -30,6 +30,7 @@ import erlab.interactive.imagetool.manager._workspace._trust as workspace_trust
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
 from erlab._code_trust import CodeTrustReason
+from erlab._provenance._revisions import _remap_provenance_revision_ids
 from erlab._provenance._trust import provenance_spec_normalizer
 from erlab.interactive import _persistence_constants, _shortcut_sequences
 from erlab.interactive._code_trust import (
@@ -56,9 +57,6 @@ from erlab.interactive._code_trust import (
 from erlab.interactive._code_trust._application import save_document_trust
 from erlab.interactive._code_trust._ui import confirm_code_trust
 from erlab.interactive.imagetool.manager import _desktop
-from erlab.interactive.imagetool.manager._revisions import (
-    _remap_provenance_revision_ids,
-)
 from erlab.interactive.imagetool.manager._widgets import (
     _RECENT_WORKSPACES_SETTINGS_KEY,
     _WORKSPACE_SAVE_SHORTCUT_OBJECT_NAME,

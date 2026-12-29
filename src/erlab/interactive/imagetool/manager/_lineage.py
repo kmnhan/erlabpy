@@ -17,6 +17,15 @@ import erlab.interactive._figurecomposer._source_storage as figure_source_storag
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import EarlierStep, Follow, Pin
 from erlab._provenance._checkpoint import FileReads, editable_data
+from erlab._provenance._execution import (
+    _memoized_live_input_resolver,
+    _script_replay_validation,
+    can_reload_without_trust,
+    file_load_source_status,
+    rebuild_script_inputs,
+    rebuild_script_provenance,
+    replay_file_provenance,
+)
 from erlab._provenance._model import (
     ScriptInput,
     ScriptInputDataRole,
@@ -32,22 +41,11 @@ from erlab._provenance._replay import (
     ReplayGraphError,
     ResolvedReplayInput,
 )
+from erlab._provenance._revisions import _remap_provenance_revision_ids
 from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import execution_capability_allows
-from erlab.interactive.imagetool._provenance._execution import (
-    _memoized_live_input_resolver,
-    _script_replay_validation,
-    can_reload_without_trust,
-    file_load_source_status,
-    rebuild_script_inputs,
-    rebuild_script_provenance,
-    replay_file_provenance,
-)
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
-from erlab.interactive.imagetool.manager._revisions import (
-    _remap_provenance_revision_ids,
-)
 from erlab.interactive.imagetool.manager._widgets import (
     _DEPENDENCY_STATUS_LABELS,
     _DEPENDENCY_STATUS_TOOLTIPS,
@@ -65,11 +63,11 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._provenance._document import GraphDocument
+    from erlab._provenance._execution import ExecutionAuthorizer
     from erlab._provenance._graph import CheckpointProgram
     from erlab._provenance._records import Binding
-    from erlab.interactive.imagetool._provenance._execution import ExecutionAuthorizer
+    from erlab._provenance._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevision
 
 
 logger = logging.getLogger(__name__)

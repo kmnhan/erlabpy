@@ -40,6 +40,15 @@ from erlab._provenance._code import (
     _validate_active_name,
     _validate_script_replay_code,
 )
+from erlab._provenance._execution import (
+    can_reload_with_trusted_code,
+    can_reload_without_trust,
+    execute_replay_graph,
+    file_load_source_status,
+    replay_file_provenance,
+    replay_script_provenance,
+    script_provenance_replayable,
+)
 from erlab._provenance._files import (
     _load_file_source_data,
     _load_provenance_from_file_details,
@@ -200,15 +209,6 @@ from erlab.interactive._code_trust import (
     new_document_trust,
 )
 from erlab.interactive._code_trust._api import _document_trust_after_save
-from erlab.interactive.imagetool._provenance._execution import (
-    can_reload_with_trusted_code,
-    can_reload_without_trust,
-    execute_replay_graph,
-    file_load_source_status,
-    replay_file_provenance,
-    replay_script_provenance,
-    script_provenance_replayable,
-)
 
 
 def _authorize_execution(entries: tuple[typing.Any, ...]) -> object:
@@ -483,7 +483,7 @@ def test_script_replay_keeps_unused_aliases_lazy() -> None:
         "import xarray as xr\n"
         "from erlab.interactive._code_trust import "
         "issue_execution_capability, new_document_trust\n"
-        "from erlab.interactive.imagetool._provenance._execution import "
+        "from erlab._provenance._execution import "
         "replay_script_provenance\n"
         "from erlab._provenance._model import "
         "ScriptInput, script\n"

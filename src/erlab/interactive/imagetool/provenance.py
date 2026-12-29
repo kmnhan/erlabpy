@@ -35,6 +35,10 @@ __all__ = [
     "strip_operation_groups",
 ]
 
+from erlab._provenance._execution import (
+    replay_file_provenance,
+    replay_script_provenance,
+)
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -58,8 +62,4 @@ from erlab._provenance._model import (
     selection,
     stamp_operation_group,
     strip_operation_groups,
-)
-from erlab.interactive.imagetool._provenance._execution import (
-    replay_file_provenance,
-    replay_script_provenance,
 )

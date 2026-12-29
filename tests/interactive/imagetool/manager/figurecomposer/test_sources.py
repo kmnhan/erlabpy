@@ -20,6 +20,7 @@ import erlab.interactive._figurecomposer._ui._figure_window as figure_window_ui
 import erlab.interactive._stylesheets
 import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.plotting as eplt
+from erlab._provenance._execution import execute_replay_graph
 from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
@@ -70,7 +71,6 @@ from erlab.interactive._figurecomposer._ui import (
 from erlab.interactive._figurecomposer._ui import (
     _toolbar_dialogs as figurecomposer_toolbar_dialogs,
 )
-from erlab.interactive.imagetool._provenance._execution import execute_replay_graph
 from tests.interactive.imagetool.manager.figurecomposer._common import (
     _activate_combo_index,
     _clear_clipboard,

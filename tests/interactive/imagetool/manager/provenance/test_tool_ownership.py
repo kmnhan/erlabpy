@@ -2854,7 +2854,7 @@ def test_window_title_observes_accepted_name(manager_context, tmp_path):
 def test_rename_hidden_recorded_source(
     manager_context, tmp_path, monkeypatch, filtered
 ):
-    from erlab.interactive.imagetool.manager._revisions import _RevisionCheckpointSource
+    from erlab._provenance._revisions import _RevisionCheckpointSource
 
     reads = []
     read = _RevisionCheckpointSource.read_data

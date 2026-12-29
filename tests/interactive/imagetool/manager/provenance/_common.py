@@ -27,6 +27,7 @@ from erlab._provenance._model import (
     full_data,
     recipe,
 )
+from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.dialogs import SelectionDialog
@@ -35,7 +36,6 @@ from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperati
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._widgets import _ProvenanceReplayResult
 from tests.interactive.imagetool.manager.helpers import (
     legacy_script_inputs,

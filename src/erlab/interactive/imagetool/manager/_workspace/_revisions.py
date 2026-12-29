@@ -12,21 +12,19 @@ from erlab._provenance._checkpoint import _immutable_values
 from erlab._provenance._code import _validate_active_name
 from erlab._provenance._migration import parse_legacy_history
 from erlab._provenance._model import parse_tool_provenance_spec
-from erlab._provenance._trust import provenance_requires_code_trust
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool import _serialization
-from erlab.interactive.imagetool.manager._revision_history import (
+from erlab._provenance._revisions import (
+    _imported_input_labels,
     _InputLabel,
     _InputLabels,
-)
-from erlab.interactive.imagetool.manager._revisions import (
-    _imported_input_labels,
     _ProvenanceRevision,
     _ProvenanceRevisionStore,
     _RevisionCheckpoint,
     _RevisionCheckpointSource,
     _transform_output_alias,
 )
+from erlab._provenance._trust import provenance_requires_code_trust
+from erlab.interactive import _persistence_constants
+from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
 from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
 from erlab.interactive.imagetool.manager._workspace._pending import (

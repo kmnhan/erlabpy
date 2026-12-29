@@ -66,6 +66,7 @@ from erlab._provenance._operations import (
     ThinOperation,
     UniformInterpolationOperation,
 )
+from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._code_trust import (
     issue_complete_execution_capability,
@@ -81,7 +82,6 @@ from erlab.interactive.imagetool.manager._provenance_edit import (
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _files as provenance_edit_files,
 )
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from tests.interactive.imagetool.manager.provenance._common import (
     _fake_edit_controller,
     _fake_edit_node,

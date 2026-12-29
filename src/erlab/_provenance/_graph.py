@@ -80,6 +80,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._document import SelectedSteps, _ToolOperand
     from erlab._provenance._model import (
         FileReplayCall,
+        ScriptInput,
         ScriptInputDataRole,
         ToolOutputEdit,
         ToolProvenanceOperation,
@@ -92,6 +93,7 @@ if typing.TYPE_CHECKING:
     )
     from erlab._provenance._operations._rows import CompletedFits
     from erlab._provenance._records import RoutineSource
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
 
 
 DependencyStatus = typing.Literal["current", "changed", "missing"]
@@ -1528,16 +1530,16 @@ class _Publication:
         programs: dict[str, CheckpointInputs] | None = None,
     ) -> None:
         """Keep a script's inputs even when the script no longer has a window."""
-        describe = self._incoming._checkpoint_inputs
+        store = self._incoming.checkpoints
         if (
-            describe is None
+            store is None
             or stored.record.producer is not None
             or stored in self.graph._readers
         ):
             return
         records = self.graph._revisions
         keys = ChainMap(self.revisions, records).keys()
-        operands = describe(stored.record.revision_id, keys)
+        operands = store.checkpoint_inputs(stored.record.revision_id, keys)
         if reader is not None and reader.selection is not None:
             # The script is for export. Its data must remain available, but
             # the selection already owns the live input for Refresh.
@@ -1563,7 +1565,7 @@ class _Publication:
                         or self.graph.has_source(source.entry_id)
                     ):
                         continue
-                    saved = describe(key, keys)
+                    saved = store.checkpoint_inputs(key, keys)
                     if saved.read is None or saved.links is None:
                         continue
                     payload = CheckpointReader(key, saved.read)
@@ -1698,7 +1700,7 @@ class _Publication:
         """Validate final bindings together before exposing or installing changes."""
         if self._prepared:
             raise RuntimeError("The publication is already prepared")
-        if self.roots and self._incoming._checkpoint_inputs is not None:
+        if self.roots and self._incoming.checkpoints is not None:
             self._bind_programs()
         self.check_bindings()
         self._prepared = True
@@ -2034,10 +2036,8 @@ class ProvenanceGraph:
         | None = None,
         snapshot_token: Callable[[str, ScriptInputDataRole], str | None] | None = None,
         refresh_declared: Callable[[str], None] | None = None,
-        checkpoint_inputs: Callable[[str, Collection[str]], CheckpointInputs]
-        | None = None,
+        checkpoints: _ProvenanceRevisionStore | None = None,
         source_state_changed: Callable[[str], None] | None = None,
-        release_checkpoint: Callable[[str], None] | None = None,
         install: Callable[
             [tuple[EvaluatedEntry, ...]],
             AbstractContextManager[Installation],
@@ -2092,9 +2092,10 @@ class ProvenanceGraph:
         # share the same reverse edges, including while a workspace is hidden.
         self._declared: dict[str, _PendingReader] = {}
         self._pending_refreshes: dict[str, dict[str, bool]] = {}
-        self._checkpoint_inputs = checkpoint_inputs
+        self.checkpoints = checkpoints
+        if checkpoints is not None:
+            checkpoints.bind_graph(self)
         self._source_state_changed = source_state_changed
-        self._release_checkpoint = release_checkpoint
         self._schedule_update = schedule_update
         self._auto_pending: dict[str, None] = {}
         self._auto_scheduled = False
@@ -2233,6 +2234,10 @@ class ProvenanceGraph:
         if callable(visible.payload):
             visible = _VisibleRevision(visible.stored, visible.data)
         return CapturedInput(entry_id, role, visible, self._generation, presentation)
+
+    def revision_dependencies(self, key: str) -> tuple[DeclaredInput, ...]:
+        """Return the inputs needed to open an accepted revision."""
+        return self.resolve_inputs((EarlierStep(key),))
 
     def resolve_inputs(
         self, inputs: tuple[DeclaredInput | EarlierStep, ...]
@@ -2608,6 +2613,17 @@ class ProvenanceGraph:
                 and token != item.snapshot_token
             )
         return uid not in self._entries and uid not in self._declared, False
+
+    def current_input_owner(self, item: ScriptInput) -> str | None:
+        """Find a recorded input's live owner only for the exact accepted frame."""
+        if not item.follow_source or item.node_uid is None:
+            return None
+        version = DeclaredInput(
+            Follow(item.node_uid, item.data_role),
+            item.revision_id,
+            item.node_snapshot_token,
+        )
+        return item.node_uid if self.current_input(version) else None
 
     def current_input(self, item: DeclaredInput) -> bool:
         """Check whether a window still supplies the exact version a reader used."""
@@ -3341,12 +3357,14 @@ class ProvenanceGraph:
                 )
                 if row.backing is not None:
                     recipe = producer
-            elif not final and self._checkpoint_inputs is not None:
+            elif not final and self.checkpoints is not None:
                 # A saved script can refer to earlier steps without any of
                 # their arrays. Retain those records without evaluating them.
                 parents = tuple(
                     staged[p]
-                    for p in self._checkpoint_inputs(current, staged.keys()).revisions
+                    for p in self.checkpoints.checkpoint_inputs(
+                        current, staged.keys()
+                    ).revisions
                 )
             staged[current] = _StoredRevision(
                 DataRevision(current, producer, final, row.backing),
@@ -3683,6 +3701,87 @@ class ProvenanceGraph:
             for uid in self._recipe_followers(entry_id):
                 self._stage_tool_output(update, uid, bindings, bind_targets)
 
+    def bind_tool_inputs(
+        self,
+        uid: str,
+        arrays: Mapping[str, xr.DataArray],
+        inputs: Sequence[ScriptInput],
+        *,
+        primary: str | None,
+        outputs: Mapping[str, Mapping[str, str]],
+        targets: Mapping[str, str] | None,
+        observe: Callable[[str], str | None],
+        rollback: ExitStack,
+    ) -> tuple[ToolInput, ...]:
+        """Bind selected windows, released operands and fixed constructor arguments."""
+        store = self.checkpoints
+        if store is None:
+            raise ValueError("A tool needs a checkpoint store")
+        views: dict[str, list[tuple[str, str]]] = {}
+        for view, bindings in outputs.items():
+            for slot, name in bindings.items():
+                views.setdefault(name, []).append((view, slot))
+        declared = {item.name: item for item in inputs}
+        if not declared.keys() <= arrays.keys() or not views.keys() <= arrays.keys():
+            raise ValueError("Missing calculation input")
+        tracked = []
+        for name, value in arrays.items():
+            source: Binding
+            item = declared.get(name)
+            label = name if item is None else item.label
+            transform = None if item is None else item.parsed_source_spec()
+            if item is not None and targets is not None:
+                parent = targets[name]
+                label = observe(parent) or label
+                live = Follow(parent, item.data_role)
+                key = self._bound_revision(live)
+                source = live if item.follow_source else Pin(key)
+            elif (
+                item is not None
+                and (key := item.revision_id) is not None
+                and (self.has_revision(key) or store.has_data(key))
+            ):
+                # A released operand may have lost its window. Only a recorded
+                # file with a known selection can then supply a newer scan.
+                source = Pin(key)
+                if item.follow_source and item.node_uid is not None:
+                    observe(item.node_uid)
+                    if self.has_source(item.node_uid):
+                        source = Follow(item.node_uid, item.data_role)
+                    elif (
+                        (record := store.get(key)) is not None
+                        and (spec := record.provenance_spec) is not None
+                        and spec.kind == "file"
+                        and not spec.steps
+                        and (load := self.legacy_file_origin(spec)) is not None
+                    ):
+                        source = EarlierStep(key, PendingRecipe(load))
+            else:
+                key = store.add(value, source_owner_uid=uid, graph_owned=True)
+                rollback.callback(store.discard_unpublished, key)
+                source = Pin(key)
+                # The constructor already holds the selected values.
+                transform = None
+            kind = None if transform is None else transform.kind
+            if kind == "script" or kind == "file":
+                raise ValueError("A tool input requires a live selection")
+            tracked.append(
+                ToolInput(
+                    name,
+                    source,
+                    key,
+                    () if transform is None else transform.operations,
+                    primary=name == primary,
+                    views=tuple(views.get(name, ())),
+                    fixed_role=item.data_role
+                    if item is not None and not isinstance(source, Follow)
+                    else "displayed",
+                    label=label,
+                    source_kind=kind,
+                )
+            )
+        return tuple(tracked)
+
     def register_tool(
         self,
         entry_id: str,
@@ -3896,7 +3995,7 @@ class ProvenanceGraph:
 
     def _register_visible(self, key: str, visible: _VisibleRevision) -> None:
         self._displayed[key] = visible
-        if self._release_checkpoint is None or visible.stored.record.checkpointed:
+        if self.checkpoints is None or visible.stored.record.checkpointed:
             return
         # A copy can still read the original checkpoint after the source
         # closes. Release the array with its last reader.
@@ -3905,7 +4004,7 @@ class ProvenanceGraph:
             if visible.payload.key != key:
                 return
             owner = visible.payload
-        weakref.finalize(owner, self._release_checkpoint, key).atexit = False
+        weakref.finalize(owner, self.checkpoints.release_checkpoint, key).atexit = False
 
     def _hold_visible(self, key: str, data: _Payload) -> _VisibleRevision:
         visible = self._displayed.get(key)
@@ -4308,6 +4407,19 @@ class ProvenanceGraph:
         self._auto_pending.pop(entry_id, None)
         self._auto_errors.pop(entry_id, None)
         update.commit()
+
+    def legacy_file_origin(self, spec: ToolProvenanceSpec) -> FileLoad | None:
+        """Recover a structured load from a released file record."""
+        source = spec.file_load_source
+        if source is None or not source.path or source.replay_call is None:
+            return None
+        return self.file_origin(source.path, source.replay_call)
+
+    def file_origin(self, path: str, call: FileReplayCall) -> FileLoad | None:
+        from erlab._provenance._files import native_file_call
+
+        native = native_file_call(call)
+        return None if native is None else FileLoad(self.file_source(path), native)
 
     def file_source(self, path: str) -> FileSource:
         self._write_generation()
@@ -5337,6 +5449,11 @@ class ProvenanceGraph:
         self, entry_id: str, revision_id: str, path: str, call: FileReplayCall
     ) -> HistoryChange | None:
         """Prepare an edit to the file load owned by this result."""
+        from erlab._provenance._files import native_file_call
+
+        if (native := native_file_call(call)) is None:
+            raise ValueError("The selected loader cannot replay this file selection.")
+        call = native
         if revision_id not in self._owned_file_load_ids(
             entry_id, self._editable_steps(entry_id)
         ):

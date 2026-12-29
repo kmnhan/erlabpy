@@ -39,9 +39,9 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._files import _LoadSourceDetails
     from erlab._provenance._model import ToolProvenanceSpec
     from erlab._provenance._records import DeclaredInput
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
     from erlab.interactive.imagetool.manager import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 
 logger = logging.getLogger(__name__)
 

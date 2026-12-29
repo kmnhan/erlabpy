@@ -28,6 +28,7 @@ from erlab._provenance import (
     Pin,
     ProvenanceGraph,
 )
+from erlab._provenance._execution import rebuild_script_inputs
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -55,12 +56,12 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
 )
 from erlab._provenance._records import script_input_declarations
+from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive import _persistence_constants
 from erlab.interactive._fit2d import Fit2DTool
 from erlab.interactive.derivative import DerivativeTool
 from erlab.interactive.fermiedge import GoldTool
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
 from erlab.interactive.imagetool.dialogs import (
     InterpolationDialog,
     ROIMaskDialog,
@@ -75,7 +76,6 @@ from erlab.interactive.imagetool.manager._modelview import (
     _NODE_UID_ROLE,
     _ImageToolWrapperItemDelegate,
 )
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     child_status_badge,
@@ -352,9 +352,7 @@ def test_duplicated_subtree_history_keeps_duplicated_source(
 
 
 def test_import_skips_loader_metadata_when_rebinding_inputs(monkeypatch, tmp_path):
-    from erlab.interactive.imagetool.manager._revisions import (
-        _remap_provenance_revision_ids,
-    )
+    from erlab._provenance._revisions import _remap_provenance_revision_ids
 
     scan = ScriptInput(
         name="scan",

@@ -13,11 +13,11 @@ from erlab._provenance._graph import is_unary_group
 from erlab._provenance._migration import LegacyGraph, LegacyInput
 from erlab._provenance._model import ReplayStep, _SourceViewOperation
 from erlab._provenance._operations import ExtensionRoutineOperation
+from erlab._provenance._revisions import _imported_input_labels
 from erlab._provenance._trust import (
     provenance_operation_requires_code_trust,
     provenance_requires_code_trust,
 )
-from erlab.interactive.imagetool.manager._revisions import _imported_input_labels
 from erlab.interactive.imagetool.manager._workspace import _format, _revisions
 from erlab.interactive.imagetool.manager._workspace._pending import (
     _PendingWorkspacePayloads,
@@ -31,8 +31,8 @@ if typing.TYPE_CHECKING:
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
 
 
@@ -316,7 +316,7 @@ def recover_legacy_graph(
             primary = "data"
             steps = ReplayStep.from_source_spec(node.source_spec)
         elif spec.kind == "file" and not spec.replay_inputs:
-            load = operations.legacy_file_origin(spec)
+            load = operations.graph.legacy_file_origin(spec)
             if load is None or (raw := revisions.file_input(uid, spec)) is None:
                 continue
             graph.checkpoint(raw, load)

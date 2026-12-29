@@ -8,76 +8,17 @@ from dataclasses import replace
 
 from erlab._provenance._model import (
     DerivationEntry,
-    ReplayStep,
     ScriptInput,
     ToolProvenanceSpec,
     _ProvenanceDisplayRow,
     _ProvenanceStepRef,
-    recipe,
 )
+from erlab._provenance._revisions import application_inputs
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
 
-    from erlab._provenance import Application
     from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
-
-
-class _InputLabel(typing.NamedTuple):
-    """Presentation of a recorded input. The graph owns its identity and role."""
-
-    name: str
-    label: str
-    snapshot: str | None
-
-
-_InputLabels: typing.TypeAlias = tuple[tuple[str, _InputLabel], ...]
-
-
-def _inputs(application: Application, labels: _InputLabels) -> tuple[ScriptInput, ...]:
-    """Name the ordered operands of this application."""
-    names = dict(labels)
-    inputs = []
-    for origin, parent in application.recorded_inputs():
-        slot = origin.slot
-        label = names.get(slot) or _InputLabel(slot, slot, None)
-        item = ScriptInput(
-            name=label.name,
-            label=label.label,
-            node_uid=origin.entry_id,
-            node_snapshot_token=label.snapshot,
-            revision_id=parent,
-            resolved_revision_id=parent,
-            follow_source=origin.entry_id is not None,
-            data_role=origin.role,
-        )
-        inputs.append(item)
-    return tuple(inputs)
-
-
-def describe_applications(
-    applications: tuple[Application, ...],
-    name: str,
-    labels: _InputLabels,
-) -> ToolProvenanceSpec:
-    """Adapt one recorded block for a public script reader."""
-    application = applications[0]
-    inputs = _inputs(application, labels)
-    bindings = {
-        slot: item.name
-        for (slot, _), item in zip(application.inputs[1:], inputs[1:], strict=True)
-    }
-    return recipe(
-        ReplayStep(
-            operation=application.operation,
-            input_bindings=bindings,
-        ),
-        *(ReplayStep(operation=member.operation) for member in applications[1:]),
-        start_label=applications[-1].operation.derivation_label(),
-        active_name=name,
-        script_inputs=inputs,
-        primary_input=inputs[0].name,
-    )
 
 
 def history_rows(
@@ -143,7 +84,7 @@ def history_rows(
         source = None
         while (block := graph.history_block(current)) is not None:
             steps, _ = block
-            operands = _inputs(steps[0], store.input_labels(current))
+            operands = application_inputs(steps[0], store.input_labels(current))
             # Every subsequent member consumes the previous member's result.
             ids = (*(step.inputs[0][1] for step in steps[1:]), current)
             filtered = graph.has_display_filter(current)

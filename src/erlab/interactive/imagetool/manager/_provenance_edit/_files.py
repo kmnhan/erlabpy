@@ -14,6 +14,7 @@ import erlab.interactive.utils
 from erlab._provenance._files import (
     _deserialize_loader_kwargs,
     _extension_loader_identity,
+    _file_loaders_for_selection,
     _load_provenance_from_file_details,
     _loader_callable_text,
     _migrate_legacy_file_data_selection,
@@ -29,9 +30,6 @@ from erlab._provenance._model import (
 from erlab.extensions import LoaderDescriptor
 from erlab.extensions._models import _script_name_key
 from erlab.interactive.imagetool.manager._dialogs import _LoaderOptionsWidget
-from erlab.interactive.imagetool.manager._operation_graph import (
-    _file_loaders_for_selection,
-)
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence

@@ -17,7 +17,7 @@ import pyqtgraph as pg
 import xarray as xr
 from xarray.backends.h5netcdf_ import H5NetCDFArrayWrapper
 
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+from erlab._provenance._revisions import _ProvenanceRevisionStore
 
 NATIVE = find_spec("erlab._provenance") is not None
 

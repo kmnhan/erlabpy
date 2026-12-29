@@ -19,6 +19,12 @@ import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._document import SelectedSteps, bind_pasted_program
+from erlab._provenance._execution import (
+    file_load_source_status,
+    replay_file_provenance,
+    replay_script_provenance,
+    script_provenance_replayable,
+)
 from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import CapturedCheckpoint, DisplayFilter
 from erlab._provenance._model import (
@@ -54,8 +60,9 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     SortByOperation,
 )
-from erlab._provenance._records import DeclaredInput, script_input_declarations
+from erlab._provenance._records import script_input_declarations
 from erlab._provenance._replay import ResolvedReplayInput
+from erlab._provenance._revisions import _same_bound_provenance
 from erlab._provenance._trust import (
     provenance_code_trust_entries,
     script_replay_source_input_names,
@@ -66,17 +73,8 @@ from erlab.interactive._code_trust import (
     issue_complete_execution_capability,
 )
 from erlab.interactive.imagetool import dialogs
-from erlab.interactive.imagetool._provenance._execution import (
-    file_load_source_status,
-    replay_file_provenance,
-    replay_script_provenance,
-    script_provenance_replayable,
-)
 from erlab.interactive.imagetool.manager._extensions._dialogs import (
     _ExtensionParameterDialog,
-)
-from erlab.interactive.imagetool.manager._operation_graph import (
-    _file_loaders_for_selection,
 )
 from erlab.interactive.imagetool.manager._provenance_edit._editors import (
     _NATIVE_TERMINAL_CURRENT_DATA_EDITORS,
@@ -105,7 +103,6 @@ from erlab.interactive.imagetool.manager._provenance_edit._files import (
 from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
     _ProvenanceReorderDialog,
 )
-from erlab.interactive.imagetool.manager._revisions import _same_bound_provenance
 from erlab.interactive.imagetool.manager._widgets import (
     _ProvenanceReplayResult,
     _TrustedProvenanceReplayCancelled,
@@ -118,12 +115,12 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
+    from erlab._provenance._revisions import _BoundProvenanceRevision
     from erlab.extensions import RoutineDescriptor
     from erlab.interactive.imagetool.manager._extensions._execution import (
         _ReplaySourceCapture,
     )
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import _BoundProvenanceRevision
     from erlab.interactive.imagetool.manager._wrapper import (
         _ImageToolWrapper,
         _ManagedWindowNode,
@@ -421,20 +418,10 @@ class _ProvenanceEditController:
     def current_input_owner(self, row: _ProvenanceDisplayRow) -> str | None:
         """Only navigate to a live source if its accepted input still matches."""
         item = row.recorded_input
-        if item is None or not item.follow_source or item.node_uid is None:
+        if item is None:
             return None
-        if item.node_uid not in self._manager._tool_graph.nodes:
-            return None
-        version = DeclaredInput(
-            Follow(item.node_uid, item.data_role),
-            item.revision_id,
-            item.node_snapshot_token,
-        )
-        return (
-            item.node_uid
-            if self._manager._operations.graph.current_input(version)
-            else None
-        )
+        owner = self._manager._operations.graph.current_input_owner(item)
+        return owner if owner in self._manager._tool_graph.nodes else None
 
     def _row_input(self, row: _ProvenanceDisplayRow | None) -> ScriptInput | None:
         if row is None or self._metadata_node() is None:
@@ -2761,14 +2748,8 @@ class _ProvenanceEditController:
         source = candidate.file_load_source
         if source is None or source.replay_call is None:
             raise RuntimeError("Selected loader cannot be replayed")
-        call = source.replay_call
-        target = call.target.replace(":", ".")
-        if call.kind != "callable" or target not in _file_loaders_for_selection(
-            call.selection
-        ):
-            raise ValueError("The selected loader cannot replay this file selection.")
         return self._manager._operations.graph.file_load_change(
-            node.uid, revision_id, source.path, call
+            node.uid, revision_id, source.path, source.replay_call
         )
 
     def _edit_file_load_spec(

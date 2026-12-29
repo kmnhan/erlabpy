@@ -316,6 +316,43 @@ def _legacy_dataarray_selection(
     return None
 
 
+# A File Load edit keeps the recorded array or named variable selection.
+_FILE_LOADERS_BY_SELECTION = {
+    kind: {
+        target: loader
+        for target, loader in _SUPPORTED_CALLABLE_LOADERS.items()
+        if target.endswith(suffix)
+    }
+    for kind, suffix in (
+        ("dataarray", "_dataarray"),
+        ("dataset_variable", "_dataset"),
+        ("datatree_variable", "_datatree"),
+    )
+}
+
+
+def _file_loaders_for_selection(
+    selection: FileDataSelection,
+) -> Mapping[str, Callable[..., typing.Any]]:
+    """Return the graph readers that can keep this selection unchanged."""
+    return _FILE_LOADERS_BY_SELECTION.get(selection.kind, {})
+
+
+def native_file_call(call: FileReplayCall) -> FileReplayCall | None:
+    """Keep only a built-in reader with an unambiguous array selection."""
+    if call.kind != "callable":
+        return None
+    target = call.target.replace(":", ".")
+    if call.selection.kind == "parsed_index":
+        selection = _legacy_dataarray_selection(
+            _SUPPORTED_CALLABLE_LOADERS.get(target), call.selection
+        )
+        if selection is None:
+            return None
+        call = call.model_copy(update={"selection": selection})
+    return call if target in _file_loaders_for_selection(call.selection) else None
+
+
 def _with_migrated_file_source(
     saved: ToolProvenanceSpec,
     migrated: ToolProvenanceSpec,

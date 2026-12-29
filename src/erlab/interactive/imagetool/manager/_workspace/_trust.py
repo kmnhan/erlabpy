@@ -47,9 +47,9 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry, CodeTrustManifest
     from erlab._provenance._model import ScriptInput
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
     from erlab.interactive.utils import ToolWindow
 
     _Program = ToolProvenanceSpec | Mapping[str, typing.Any] | None

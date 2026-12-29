@@ -9,9 +9,9 @@ import xarray as xr
 
 import erlab
 from erlab._provenance._operations import BoxcarFilterOperation, ThinOperation
+from erlab._provenance._revisions import _RevisionCheckpointSource
 from erlab.interactive import _persistence_constants
 from erlab.interactive._mesh import MeshTool
-from erlab.interactive.imagetool.manager._revisions import _RevisionCheckpointSource
 from erlab.interactive.imagetool.manager._workspace._arrays import (
     _WorkspaceDatasetSharing,
 )
@@ -393,7 +393,7 @@ def test_replace_after_close_keeps_the_last_input(
         if read_first:
             _ = tools[1] + 1
         with monkeypatch.context() as patch:
-            from erlab.interactive.imagetool.manager import _revisions
+            from erlab._provenance import _revisions
 
             patch.setattr(
                 _revisions._RevisionCheckpointSource, "read_data", _reject_read

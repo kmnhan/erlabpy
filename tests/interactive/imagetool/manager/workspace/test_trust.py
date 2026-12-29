@@ -1158,7 +1158,7 @@ def test_replay_review_uses_the_recorded_fit_only():
     from erlab._provenance import ProvenanceGraph
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._records import Application, DataRevision
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
 
     graph = ProvenanceGraph()
     store = _ProvenanceRevisionStore()
@@ -2090,7 +2090,7 @@ def test_legacy_selection_does_not_relocate_stored_python(tmp_path, manager_cont
 def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
     qtbot, tmp_path, monkeypatch, manager_context, retain_snapshot
 ) -> None:
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.interactive.imagetool.manager._workspace import (
         _revisions as workspace_revisions,
     )
@@ -2236,7 +2236,7 @@ def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
 def test_fit_provenance_approval_releases_old_workspace_after_save_as(
     qtbot, tmp_path, monkeypatch, manager_context, retain_snapshot
 ) -> None:
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.interactive.imagetool.manager._workspace import (
         _revisions as workspace_revisions,
     )

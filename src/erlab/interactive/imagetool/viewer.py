@@ -38,6 +38,13 @@ from erlab._provenance._checkpoint import (
     image_data,
     protected_data,
 )
+from erlab._provenance._execution import (
+    can_reload_with_trusted_code,
+    can_reload_without_trust,
+    file_load_source_status,
+    replay_file_provenance,
+    replay_script_provenance,
+)
 from erlab._provenance._files import (
     _capture_loader_file,
     _convert_angles,
@@ -82,13 +89,6 @@ from erlab.interactive._options.runtime import (
     initialize_plot_defaults,
 )
 from erlab.interactive.imagetool import _history, _kspace_ui
-from erlab.interactive.imagetool._provenance._execution import (
-    can_reload_with_trusted_code,
-    can_reload_without_trust,
-    file_load_source_status,
-    replay_file_provenance,
-    replay_script_provenance,
-)
 from erlab.interactive.imagetool._viewer_dialogs import (
     _AssociatedCoordsDialog,
     _CursorColorCoordDialog,

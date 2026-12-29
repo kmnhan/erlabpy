@@ -5401,9 +5401,7 @@ def exported_scan(qtbot, manager_context, tmp_path):
 def test_standalone_history_loads_scan_after_source_window_closes(
     exported_scan, qtbot, monkeypatch
 ) -> None:
-    from erlab.interactive.imagetool._provenance._execution import (
-        replay_script_provenance,
-    )
+    from erlab._provenance._execution import replay_script_provenance
 
     tool, path, scan = exported_scan
     expected = scan.isel(x=slice(None, None, 2))
@@ -5439,7 +5437,7 @@ def test_standalone_history_loads_scan_after_source_window_closes(
 
 
 def test_attaching_a_script_keeps_the_recorded_input_and_code_approval(exported_scan):
-    from erlab.interactive.imagetool._provenance._execution import (
+    from erlab._provenance._execution import (
         can_reload_with_trusted_code,
         can_reload_without_trust,
     )

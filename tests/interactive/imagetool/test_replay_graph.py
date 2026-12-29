@@ -16,7 +16,7 @@ import xarray as xr
 
 import erlab
 import erlab.extensions._api as extension_api
-from erlab._provenance import _replay
+from erlab._provenance import _execution, _replay
 from erlab._provenance._code import (
     _SCRIPT_REPLAY_ALLOWED_BUILTINS,
     _code_uses_name,
@@ -25,6 +25,13 @@ from erlab._provenance._code import (
     _replace_code_identifiers,
     _simplify_display_code,
     _symbol_table_dependencies,
+)
+from erlab._provenance._execution import (
+    execute_replay_graph,
+    rebuild_script_inputs,
+    rebuild_script_provenance,
+    replay_script_provenance,
+    script_provenance_replayable,
 )
 from erlab._provenance._files import _register_local_callable_loader
 from erlab._provenance._model import (
@@ -119,14 +126,6 @@ from erlab._provenance._trust import (
     provenance_requires_code_trust,
 )
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
-from erlab.interactive.imagetool._provenance import _execution
-from erlab.interactive.imagetool._provenance._execution import (
-    execute_replay_graph,
-    rebuild_script_inputs,
-    rebuild_script_provenance,
-    replay_script_provenance,
-    script_provenance_replayable,
-)
 
 
 def _authorize_execution(entries: tuple[typing.Any, ...]) -> object:
@@ -6701,7 +6700,7 @@ def test_gold_operations_replay_and_code_fit_once_on_reference(
 ) -> None:
     from unittest.mock import patch
 
-    from erlab.interactive.imagetool._provenance import _execution
+    from erlab._provenance import _execution
 
     reference = gold.isel(alpha=slice(0, 12)).rename(alpha="beta")
     reference = reference.assign_coords(beta=np.linspace(-2.0, 2.0, 12))
@@ -9645,7 +9644,7 @@ def test_selected_steps_code_preserves_input_before_effectful_property(
 def test_rebuild_captures_raw_and_source_checkpoints_on_cache_hits(
     tmp_path: pathlib.Path,
 ) -> None:
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
 
     data = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"))
     path = tmp_path / "raw-checkpoint.nc"
@@ -9801,7 +9800,7 @@ def test_input_source_extension_controls_reload_capability(
 
 
 def test_raw_provider_replaces_stale_selected_checkpoint_ancestry() -> None:
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
 
     raw = xr.DataArray(np.arange(6.0), dims="x")
     revisions = _ProvenanceRevisionStore()

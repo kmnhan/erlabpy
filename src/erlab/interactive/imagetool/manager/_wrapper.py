@@ -52,14 +52,14 @@ from erlab._provenance._files import (
     _parse_serialized_file_data_selection,
     _registered_local_callable_loader,
 )
-from erlab.interactive.imagetool._mainwindow import ImageTool
-from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
-from erlab.interactive.imagetool.manager._revision_history import history_rows
-from erlab.interactive.imagetool.manager._revisions import (
+from erlab._provenance._revisions import (
     _script_input_revision_ids,
     _spec_revision_ids,
     requires_legacy_replay_source,
 )
+from erlab.interactive.imagetool._mainwindow import ImageTool
+from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+from erlab.interactive.imagetool.manager._revision_history import history_rows
 from erlab.interactive.imagetool.manager._source_labels import script_input_source_label
 from erlab.interactive.imagetool.manager._widgets import _curve_preview_data
 

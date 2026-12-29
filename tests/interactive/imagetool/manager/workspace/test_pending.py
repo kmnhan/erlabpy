@@ -42,13 +42,13 @@ from erlab._provenance._operations import (
     SortCoordOrderOperation,
     SqueezeOperation,
 )
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool.manager import replace_data
-from erlab.interactive.imagetool.manager._revisions import (
+from erlab._provenance._revisions import (
     _ProvenanceRevisionStore,
     _RevisionCheckpointSource,
 )
+from erlab.interactive import _persistence_constants
+from erlab.interactive.imagetool import itool
+from erlab.interactive.imagetool.manager import replace_data
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     copy_full_code_for_uid,

@@ -108,12 +108,12 @@ if typing.TYPE_CHECKING:
     )
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab._provenance._replay import ResolvedReplayInput
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.interactive._figurecomposer import (
         FigureAxesSelectionState,
         FigureOperationState,
     )
     from erlab.interactive.imagetool._mainwindow import ImageTool
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
     from erlab.interactive.imagetool.manager._server import (
         _ManagerServer,
         _WatcherServer,

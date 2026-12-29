@@ -16,6 +16,13 @@ from erlab._provenance._calls import Call, CallOperation
 from erlab._provenance._graph import CheckpointLink, Installation
 from erlab._provenance._operations import GoldFitOperation
 from erlab._provenance._records import DeclaredInput, ToolInput
+from erlab._provenance._revisions import _ProvenanceRevisionStore
+
+
+def _checkpoints(inputs):
+    store = _ProvenanceRevisionStore()
+    store.checkpoint_inputs = inputs
+    return store
 
 
 @dataclass(frozen=True)
@@ -212,7 +219,7 @@ def test_imported_program_retains_snapshot_only_version(changed):
 
     token = "new" if changed else "original"
     graph = ProvenanceGraph(
-        checkpoint_inputs=inputs, snapshot_token=lambda uid, role: token
+        checkpoints=_checkpoints(inputs), snapshot_token=lambda uid, role: token
     )
     graph.add_source("scan", xr.DataArray(2 if changed else 1))
     graph.adopt_checkpoint("result", "copy", xr.DataArray(1))
@@ -232,7 +239,7 @@ def test_first_read_rejects_a_program_that_drops_a_declared_input():
             )
         return CheckpointInputs()
 
-    graph = ProvenanceGraph(checkpoint_inputs=inputs)
+    graph = ProvenanceGraph(checkpoints=_checkpoints(inputs))
     scan = graph.add_source("scan", xr.DataArray(1))
     graph.add_source("offset", xr.DataArray(2))
     graph.declare_inputs(
@@ -633,7 +640,9 @@ def test_failed_import_does_not_release_unpublished_arrays(graph):
     )
     document = GraphDocument.capture(graph)
     released = []
-    destination = ProvenanceGraph(release_checkpoint=released.append)
+    store = _ProvenanceRevisionStore()
+    store.release_checkpoint = released.append
+    destination = ProvenanceGraph(checkpoints=store)
     existing = destination.add_source("existing", xr.DataArray([3.0]))
     before = destination.workspace_version
 
@@ -2917,7 +2926,9 @@ def test_restore_and_copy_keep_the_accepted_input_of_a_stale_tool(graph, copy_st
     def release(revision):
         arrays.pop(revision, None)
 
-    restored = ProvenanceGraph(release_checkpoint=release)
+    store = _ProvenanceRevisionStore()
+    store.release_checkpoint = release
+    restored = ProvenanceGraph(checkpoints=store)
     GraphDocument.capture(graph).restore(
         restored,
         open_entries={uid: uid for uid in graph.entry_ids},
@@ -8321,8 +8332,8 @@ def test_mixed_history_is_reviewed_and_published_by_the_graph():
     inputs = {}
     graph = ProvenanceGraph(
         source_state_changed=stale.append,
-        checkpoint_inputs=lambda key, _graph_revisions: CheckpointInputs(
-            inputs.get(key, ())
+        checkpoints=_checkpoints(
+            lambda key, _graph_revisions: CheckpointInputs(inputs.get(key, ()))
         ),
     )
     graph.add_source("source", xr.DataArray(2))
@@ -9025,14 +9036,14 @@ def test_export_code_cannot_replace_a_live_selection():
             )
         return CheckpointInputs()
 
-    graph = ProvenanceGraph(checkpoint_inputs=inputs)
+    graph = ProvenanceGraph(checkpoints=_checkpoints(inputs))
     scan = graph.add_source("scan", xr.DataArray(2))
     parent = graph.add_source("parent", xr.DataArray(6))
     selection = DeclaredInput(Follow("parent"), parent)
     graph.declare_inputs("view", (selection,))
     graph.adopt_checkpoint("view", "export", xr.DataArray(6))
 
-    restored = ProvenanceGraph(checkpoint_inputs=inputs)
+    restored = ProvenanceGraph(checkpoints=_checkpoints(inputs))
     GraphDocument.capture(graph).restore(
         restored,
         open_entries={uid: uid for uid in graph.entry_ids},
@@ -9059,7 +9070,7 @@ def test_first_read_of_a_stored_program_preserves_its_update_request():
             )
         return CheckpointInputs()
 
-    graph = ProvenanceGraph(checkpoint_inputs=inputs)
+    graph = ProvenanceGraph(checkpoints=_checkpoints(inputs))
     scan = graph.add_source("scan", xr.DataArray(3))
     graph.declare_inputs("program", (DeclaredInput(Follow("scan"), scan, name="data"),))
     graph.set_display_operation("scan", Scale(3))
@@ -9161,7 +9172,7 @@ def test_checkpoint_rejects_cycle_through_a_live_recipe():
             )
         return CheckpointInputs()
 
-    graph = ProvenanceGraph(checkpoint_inputs=inputs)
+    graph = ProvenanceGraph(checkpoints=_checkpoints(inputs))
     before = graph.add_source("scan", xr.DataArray(1))
     twice = graph.derive("twice", Recipe.bind(Scale(2), Follow("scan")))
     with pytest.raises(ValueError, match="cycle"):
@@ -9223,7 +9234,7 @@ def test_batch_checkpoint_uses_the_matching_revision_in_either_order(child_first
             )
         return CheckpointInputs()
 
-    graph = ProvenanceGraph(checkpoint_inputs=inputs)
+    graph = ProvenanceGraph(checkpoints=_checkpoints(inputs))
     graph.add_source("scan", xr.DataArray(1))
     graph.add_source("result", xr.DataArray(1))
     peers = (

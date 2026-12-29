@@ -25,6 +25,7 @@ from qtpy import PYQT6, QtCore, QtGui, QtTest, QtWidgets
 import erlab.interactive._plot_state
 import erlab.interactive.colors
 import erlab.interactive.utils
+from erlab._provenance._execution import rebuild_script_inputs
 from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
@@ -43,6 +44,7 @@ from erlab._provenance._operations import (
     ScriptCodeOperation,
     _ModelFitParameterSpec,
 )
+from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
@@ -60,7 +62,6 @@ from erlab.interactive._file_loaders import (
     builtin_file_loader_for_name_filter,
 )
 from erlab.interactive.imagetool import ImageTool
-from erlab.interactive.imagetool._provenance._execution import rebuild_script_inputs
 from erlab.interactive.imagetool.manager._modelview import (
     _FIGURE_SOURCE_MIME,
     _MIME,
@@ -69,7 +70,6 @@ from erlab.interactive.imagetool.manager._modelview import (
     _ImageToolWrapperItemModel,
 )
 from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._tool_graph import _ManagerToolGraph
 from erlab.interactive.imagetool.manager._workspace._state import _ManagerWorkspaceState
 from erlab.interactive.imagetool.manager._wrapper import (

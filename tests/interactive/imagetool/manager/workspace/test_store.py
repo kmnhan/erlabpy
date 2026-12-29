@@ -20,6 +20,7 @@ import xarray as xr
 from erlab._provenance import Follow, ProvenanceGraph, Recipe
 from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._document import GraphDocument
+from erlab._provenance._execution import replay_script_provenance
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
@@ -37,17 +38,16 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     ThinOperation,
 )
-from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._execution import replay_script_provenance
-from erlab.interactive.imagetool.dialogs import InterpolationDialog
-from erlab.interactive.imagetool.manager._revision_history import _InputLabel
-from erlab.interactive.imagetool.manager._revisions import (
+from erlab._provenance._revisions import (
+    _InputLabel,
     _ProvenanceRevision,
     _ProvenanceRevisionStore,
     _RevisionCheckpoint,
     _RevisionCheckpointSource,
 )
+from erlab.interactive import _persistence_constants
+from erlab.interactive.imagetool import itool
+from erlab.interactive.imagetool.dialogs import InterpolationDialog
 from erlab.interactive.imagetool.manager._workspace import _arrays as workspace_arrays
 from erlab.interactive.imagetool.manager._workspace import _format as workspace_format
 from erlab.interactive.imagetool.manager._workspace import (
@@ -792,7 +792,7 @@ def test_workspace_schema_determines_the_history_reader(version):
 
 
 def test_graph_history_has_one_owner_and_rejects_conflicting_imports(monkeypatch):
-    from erlab.interactive.imagetool.manager import _revisions
+    from erlab._provenance import _revisions
 
     graph = ProvenanceGraph()
     graph.adopt_checkpoint("scan", "original", xr.DataArray(np.arange(6.0), dims="x"))

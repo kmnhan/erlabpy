@@ -20,7 +20,7 @@ import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._mainwindow as manager_mainwindow
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.utils
-from erlab._provenance import Application, _kspace_conversion
+from erlab._provenance import Application, _execution, _kspace_conversion
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -52,7 +52,6 @@ from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance import _execution
 from erlab.interactive.imagetool.manager import fetch
 from erlab.interactive.imagetool.manager._console import ToolNamespace
 from erlab.interactive.imagetool.manager._details_panel import _DetailsPanelController
