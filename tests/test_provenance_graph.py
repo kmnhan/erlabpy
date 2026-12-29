@@ -1618,6 +1618,24 @@ def test_superseded_calculation_cannot_publish(graph) -> None:
     )
 
 
+def test_expanding_one_step_cannot_drop_an_operand(graph):
+    from erlab._provenance._operations import ArithmeticOperation, IselOperation
+
+    graph.add_source("scan", xr.DataArray([2.0, 3.0], dims="x"))
+    graph.add_source("dark", xr.DataArray([1.0, 1.0], dims="x"))
+    key = graph.derive(
+        "cut",
+        Recipe.bind(
+            ArithmeticOperation(symbol="-"), Follow("scan"), other=Follow("dark")
+        ),
+    )
+    step = IselOperation(kwargs={"x": slice(1)})
+    with pytest.raises(ValueError, match="unary"):
+        graph.change_history([graph.operation_change("cut", key, (step, step))])
+    assert graph.current_revision("cut") == key
+    assert graph.followed_entries("cut") == {"scan", "dark"}
+
+
 def test_submit_keeps_selection_steps_editable_after_refresh(graph) -> None:
     from erlab._provenance._operations import IselOperation, QSelOperation, SelOperation
 
@@ -4883,7 +4901,7 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
     ):
         with pytest.raises(ValueError, match="complete operation group"):
             graph.change_history(
-                [HistoryChange("cut", first, "edit", group_operations=invalid)]
+                [HistoryChange("cut", first, "edit", operation_block=invalid)]
             )
     assert graph.revision_ids == before
     graph.change_history([graph.operation_change("cut", first, long)])

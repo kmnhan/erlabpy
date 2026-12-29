@@ -1473,15 +1473,13 @@ class _ProvenanceEditController:
                 if revision is None:
                     legacy.append(session)
                 elif action == "edit":
-                    change = self._manager._operations.graph.operation_change(
-                        session.node.uid,
-                        revision,
-                        restamp_operation_groups(replacements),
+                    native_changes.append(
+                        self._manager._operations.graph.operation_change(
+                            session.node.uid,
+                            revision,
+                            restamp_operation_groups(replacements),
+                        )
                     )
-                    if change is None:
-                        legacy.append(session)
-                    else:
-                        native_changes.append(change)
                 else:
                     native_changes.append(
                         HistoryChange(session.node.uid, revision, action)
@@ -2482,9 +2480,8 @@ class _ProvenanceEditController:
         if row.application_id is not None:
             graph = self._manager._operations.graph
             change = graph.operation_change(node.uid, row.application_id, replacements)
-            if change is not None:
-                graph.change_history((change,))
-                return
+            graph.change_history((change,))
+            return
         candidate = spec._replace_operation_range_ref(
             ref,
             dialog_match.start,

@@ -1283,7 +1283,7 @@ class HistoryChange:
     code_owner: str | None = field(default=None, kw_only=True)
     changed_inputs: dict[str, Follow] = field(default_factory=dict)
     file_load: FileLoad | None = None
-    group_operations: tuple[ToolProvenanceOperation, ...] = ()
+    operation_block: tuple[ToolProvenanceOperation, ...] = ()
     order: ReorderPlan = field(default_factory=dict)
     replacements: dict[str, ToolProvenanceOperation | None] = field(
         default_factory=dict
@@ -5898,30 +5898,36 @@ class ProvenanceGraph:
         entry_id: str,
         revision_id: str,
         replacements: Sequence[ToolProvenanceOperation],
-    ) -> HistoryChange | None:
-        """Target the recorded calculation even if the new group changes size."""
+    ) -> HistoryChange:
+        """Keep the recorded and live bindings when an edit changes the step count."""
         # A refresh can replace the selected revision while the dialog is open.
         # Keep its original edit type. change_history checks current ownership.
         stored = self._revisions.get(revision_id)
         if stored is None or not isinstance(stored.record.producer, Application):
             raise ValueError("The displayed revision changed. Reopen the editor.")
-        if stored.record.producer.operation.group is not None:
-            return HistoryChange(
-                entry_id, revision_id, "edit", group_operations=tuple(replacements)
-            )
-        if len(replacements) == 1:
+        if stored.record.producer.operation.group is None and len(replacements) == 1:
             return HistoryChange(entry_id, revision_id, "edit", replacements[0])
-        return None
+        return HistoryChange(
+            entry_id, revision_id, "edit", operation_block=tuple(replacements)
+        )
 
     @staticmethod
-    def _group_edits(
+    def _block_edits(
         group: tuple[_OwnedApplication, ...],
         replacements: tuple[ToolProvenanceOperation, ...],
         future: Binding,
     ) -> dict[EarlierStep, _EditedCalculation]:
         first, last = group[0], group[-1]
         marker = first.applied.operation.group
-        if marker is None or not is_unary_group(replacements, kind=marker.kind):
+        if marker is None:
+            # A single selection can expand to isel, sel and qsel. These remain
+            # independent steps, each taking only the preceding array as input.
+            if len(first.applied.inputs) != 1 or any(
+                op.group is not None or op.input_slots() or not op.live_applicable
+                for op in replacements
+            ):
+                raise ValueError("Only a unary step can expand into a sequence.")
+        elif not is_unary_group(replacements, kind=marker.kind):
             raise ValueError(
                 "Replace the complete operation group with one of the same kind."
             )
@@ -6300,7 +6306,7 @@ class ProvenanceGraph:
                 if change.action == "revert":
                     return _RetainedCalculation(last.key.revision_id, last.future)
                 groups[last.key] = layout
-        if change.group_operations and (not groups or change.action != "edit"):
+        if change.operation_block and change.action != "edit":
             raise ValueError("The operation group changed. Reopen the editor.")
         if change.action == "revert" and any(
             key.revision_id != change.revision_id for key in groups
@@ -6324,9 +6330,7 @@ class ProvenanceGraph:
                         removed[step.key] = group[0], next_input
                     else:
                         edits.update(
-                            self._group_edits(
-                                group, change.group_operations, next_input
-                            )
+                            self._block_edits(group, change.operation_block, next_input)
                         )
                     continue
             elif step.key.revision_id == change.revision_id:
@@ -6338,6 +6342,13 @@ class ProvenanceGraph:
                 if change.action == "revert":
                     # Keep the selected operation and discard its successors.
                     return _RetainedCalculation(step.key.revision_id, future)
+                if change.operation_block:
+                    edits.update(
+                        self._block_edits(
+                            (step,), change.operation_block, previous["data"]
+                        )
+                    )
+                    continue
                 operation = change.operation
                 if operation is None:
                     raise ValueError("Editing a history step requires an operation")

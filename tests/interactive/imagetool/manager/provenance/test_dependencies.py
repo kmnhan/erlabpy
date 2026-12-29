@@ -6545,8 +6545,6 @@ def test_extend_selection_during_history_edit(manager_context, monkeypatch, coun
 
         source.slicer_area.replace_source_data(scan + 100)
         select_tools(manager, list(range(1, count + 1)))
-        if count == 1:
-            manager._set_metadata_node(node)
         assert controller.can_edit_rows(rows) == (True, "")
         controller.edit_rows(rows)
         for uid, _ in rows:

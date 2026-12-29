@@ -342,7 +342,6 @@ def test_recorded_output_owns_calculation(
         change = graph.operation_change(
             uid, graph.source_revision(uid), (RenameOperation(name="edited"),)
         )
-        assert change is not None
         graph.change_history([change])
         results[uid] = expected.rename("edited")
         assert {other: graph.entry(other) for other in others} == others
