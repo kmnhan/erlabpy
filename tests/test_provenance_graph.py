@@ -6869,7 +6869,11 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
     from erlab._provenance import Pin
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._duplicate import EntryBranch
-    from erlab._provenance._operations import ConcatOperation, IselOperation
+    from erlab._provenance._operations import (
+        ClipOperation,
+        ConcatOperation,
+        IselOperation,
+    )
 
     raw = _angle_scan()
     original = _conversion(raw, 4.1)
@@ -6891,8 +6895,12 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
             other_1=Follow("result"),
         ),
     )
-    crop = IselOperation(kwargs={"kx": slice(0, 2)})
-    displayed = graph.set_display_operation("result", crop)
+    # A crop changes the image geometry and cannot be a display filter.
+    accepted = graph.current_revision("result")
+    with pytest.raises(ValueError, match="shape"):
+        graph.set_display_operation("result", IselOperation(kwargs={"kx": slice(0, 2)}))
+    assert graph.current_revision("result") == accepted
+    displayed = graph.set_display_operation("result", ClipOperation(max=2))
     graph.adopt_checkpoint("reference", "replacement", raw + 10)
     before = graph.workspace_version
     graph.update_tool_output(view, _change_conversion(original))
@@ -6920,7 +6928,7 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
     revision = restored.refresh("copy-result")
     converted = _converted(raw, steps)
     expected = xr.concat([converted, reference, converted], dim="scan")
-    xr.testing.assert_identical(restored.data(revision), expected.isel(kx=slice(0, 2)))
+    xr.testing.assert_identical(restored.data(revision), expected.clip(max=2))
     joined = restored.revision(restored.source_revision("copy-result")).producer
     assert joined.inputs[0][1] == joined.inputs[2][1]
     assert joined.inputs[1] == ("other_0", pin)
