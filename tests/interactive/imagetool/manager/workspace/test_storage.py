@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import shutil
+import stat
 import types
 import typing
 from concurrent.futures import ThreadPoolExecutor
@@ -732,41 +733,23 @@ def test_workspace_lock_conflict_is_reported(tmp_path) -> None:
         lock.unlock()
 
 
-def test_hide_workspace_lock_file_sets_macos_hidden_flag(monkeypatch) -> None:
+@pytest.mark.parametrize("symlink", [False, True], ids=["regular", "symlink"])
+def test_hide_workspace_lock_file_on_macos(monkeypatch, symlink) -> None:
     calls: list[tuple[str, int]] = []
     lock_path = "/workspace/.workspace.itws.lock"
-    regular_stat = types.SimpleNamespace(st_mode=0o100600)
-
-    monkeypatch.setattr(workspace_storage.sys, "platform", "darwin")
-    monkeypatch.setattr(workspace_storage.os, "lstat", lambda _path: regular_stat)
-    monkeypatch.setattr(
-        workspace_storage.os,
-        "chflags",
-        lambda path, flags: calls.append((path, flags)),
-        raising=False,
+    mode = stat.S_IFLNK if symlink else stat.S_IFREG
+    filesystem = types.SimpleNamespace(
+        lstat=lambda _path: types.SimpleNamespace(st_mode=mode),
+        chflags=lambda path, flags: calls.append((path, flags)),
     )
+    monkeypatch.setattr(
+        workspace_storage, "sys", types.SimpleNamespace(platform="darwin")
+    )
+    monkeypatch.setattr(workspace_storage, "os", filesystem)
 
     workspace_storage._hide_workspace_lock_file(lock_path)
 
-    assert calls == [(lock_path, 0x8000)]
-
-
-def test_hide_workspace_lock_file_skips_macos_symlink(monkeypatch) -> None:
-    calls: list[tuple[str, int]] = []
-    symlink_stat = types.SimpleNamespace(st_mode=0o120777)
-
-    monkeypatch.setattr(workspace_storage.sys, "platform", "darwin")
-    monkeypatch.setattr(workspace_storage.os, "lstat", lambda _path: symlink_stat)
-    monkeypatch.setattr(
-        workspace_storage.os,
-        "chflags",
-        lambda path, flags: calls.append((path, flags)),
-        raising=False,
-    )
-
-    workspace_storage._hide_workspace_lock_file("/workspace/.workspace.itws.lock")
-
-    assert calls == []
+    assert calls == ([] if symlink else [(lock_path, stat.UF_HIDDEN)])
 
 
 def test_workspace_lock_error_message_names_owner(monkeypatch, tmp_path) -> None:
@@ -926,8 +909,6 @@ def test_workspace_lock_error_detection_message_variants() -> None:
 
 
 def test_hide_workspace_lock_file_windows_paths(monkeypatch) -> None:
-    import ctypes
-
     calls: list[tuple[str, int]] = []
 
     class _Kernel32:
@@ -935,15 +916,16 @@ def test_hide_workspace_lock_file_windows_paths(monkeypatch) -> None:
         def SetFileAttributesW(path: str, attrs: int) -> None:
             calls.append((path, attrs))
 
-    monkeypatch.setattr(workspace_storage.sys, "platform", "win32")
-    monkeypatch.setattr(workspace_storage.os, "name", "nt")
-    monkeypatch.setattr(ctypes, "windll", None, raising=False)
+    windows = types.SimpleNamespace(windll=None)
+    monkeypatch.setattr(
+        workspace_storage, "sys", types.SimpleNamespace(platform="win32")
+    )
+    monkeypatch.setattr(workspace_storage, "os", types.SimpleNamespace(name="nt"))
+    monkeypatch.setattr(workspace_storage, "ctypes", windows)
     workspace_storage._hide_workspace_lock_file("missing-windll.itws.lock")
     assert calls == []
 
-    monkeypatch.setattr(
-        ctypes, "windll", types.SimpleNamespace(kernel32=_Kernel32()), raising=False
-    )
+    windows.windll = types.SimpleNamespace(kernel32=_Kernel32())
     workspace_storage._hide_workspace_lock_file("hidden.itws.lock")
     assert calls == [("hidden.itws.lock", 0x2)]
 
