@@ -79,6 +79,40 @@ def graph() -> ProvenanceGraph:
     return ProvenanceGraph()
 
 
+def test_migration_uses_declared_selection_without_window_history():
+    from erlab._provenance._migration import LegacyGraph
+    from erlab._provenance._model import full_data
+    from erlab._provenance._operations import IselOperation, NormalizeOperation
+
+    scan = xr.DataArray(np.arange(6.0).reshape(3, 2) + 1, dims=("x", "y"))
+    saved = {"frame": scan, "cut": scan.isel(x=slice(1, 3))}
+    store = _ProvenanceRevisionStore()
+    for key, data in saved.items():
+        store.add(data, revision_id=key)
+    graph = ProvenanceGraph(checkpoints=store, snapshot_token=lambda uid, role: uid)
+    selected = DeclaredInput(Follow("scan", "source"), "frame", "scan")
+    selection = full_data(IselOperation(kwargs={"x": slice(1, 3)}))
+    graph.declare_inputs("child", (selected.with_selection(selection),), auto=True)
+    migration = LegacyGraph(graph)
+    images = {"child": "cut", "scan": "frame"}
+    document = migration.recover(images, capture=pytest.fail)
+    assert document is not None
+    restored = ProvenanceGraph()
+    document.restore(
+        restored,
+        open_entries={uid: uid for uid in images},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=frozenset(saved),
+        checkpoint=saved.__getitem__,
+    )
+    assert restored.auto_enabled("child")
+    assert list(restored.update_inputs("child")) == [("data", Follow("scan", "source"))]
+    restored.set_display_operation("scan", NormalizeOperation(dims=("x",), mode="min"))
+    assert not restored.is_stale("child")
+    xr.testing.assert_identical(restored.data(restored.refresh("child")), saved["cut"])
+
+
 def test_publication_cannot_pair_an_expression_with_unrelated_values(graph):
     graph.add_source("scan", xr.DataArray([1.0, 2.0], dims="x", name="scan"))
     result = CapturedCalculation(Scale(2), (graph.capture("scan"),))
