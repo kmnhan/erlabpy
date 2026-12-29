@@ -765,9 +765,7 @@ class ArraySlicer(QtCore.QObject):
             "dims": copy.deepcopy(self._obj.dims),
             "bins": copy.deepcopy(self._bins),
             "indices": copy.deepcopy(self._indices),
-            # Restore uses floating point cursor positions even on integer axes.
-            # Save the same representation before and after the first display.
-            "values": [[float(value) for value in cursor] for cursor in self._values],
+            "values": erlab.utils.misc._convert_to_native(self._values),
             "snap_to_data": bool(self.snap_to_data),
             "twin_coord_names": tuple(self.twin_coord_names),
             "cursor_color_params": copy.deepcopy(self._cursor_color_params),
@@ -790,7 +788,14 @@ class ArraySlicer(QtCore.QObject):
         ):
             self.center_cursor(i, update=False)
             self.set_indices(i, indices, update=False)
-            self.set_values(i, values, update=False)
+            # set_indices already restored exact integer coordinates. Passing
+            # them through set_value changes their saved representation to float.
+            for axis, (value, coord) in enumerate(
+                zip(values, self._values[i], strict=True)
+            ):
+                if isinstance(value, int) and value == coord:
+                    continue
+                self.set_value(i, axis, value, update=False)
             self.set_bins(i, bins, update=False)
 
         cursor_color_params = state.get("cursor_color_params", None)
