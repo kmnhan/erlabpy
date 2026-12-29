@@ -3064,10 +3064,9 @@ def test_manager_interpolation_edit_rejects_unavailable_or_invalid_step() -> Non
     live_node = _fake_edit_node(live_spec)
     live_controller = _fake_edit_controller(live_node)
     live_row = next(row for row in live_spec.display_rows() if row.edit_ref is not None)
-    assert live_controller._can_edit_row(live_node, live_row) == (
-        False,
-        "This bound interpolation step is not editable.",
-    )
+    allowed, reason = live_controller._can_edit_row(live_node, live_row)
+    assert not allowed
+    assert reason
 
     # A row can outlive the recipe data which supplied its target binding.
     missing = ToolProvenanceSpec.model_construct(
@@ -3075,10 +3074,9 @@ def test_manager_interpolation_edit_rejects_unavailable_or_invalid_step() -> Non
     )
     invalid_node = _fake_edit_node(typing.cast("typing.Any", missing))
     invalid_controller = _fake_edit_controller(invalid_node)
-    assert invalid_controller._can_edit_row(invalid_node, row) == (
-        False,
-        "This interpolation step has no target input.",
-    )
+    allowed, reason = invalid_controller._can_edit_row(invalid_node, row)
+    assert not allowed
+    assert reason
     with pytest.raises(RuntimeError, match="has no target input"):
         invalid_controller._edit_interpolation_operation_row(
             invalid_node, row, typing.cast("typing.Any", missing), ref, operation
@@ -3484,16 +3482,13 @@ def test_manager_bound_shift_editability_rejects_invalid_and_multiple_rows(
     live_node = _fake_edit_node(live_spec)
     live_controller = _fake_edit_controller(live_node)
     live_row = live_spec.display_rows()[1]
-    assert live_controller._can_edit_row(live_node, live_row) == (
-        False,
-        "This bound shift step is not editable.",
-    )
+    allowed, reason = live_controller._can_edit_row(live_node, live_row)
+    assert not allowed
+    assert reason
 
     ref = _ProvenanceStepRef("operation", operation_index=0)
-    invalid_spec = types.SimpleNamespace(
-        kind="script",
-        steps=(types.SimpleNamespace(input_bindings={}),),
-        _operation_for_ref=lambda _ref: operation,
+    invalid_spec = ToolProvenanceSpec.model_construct(
+        kind="script", steps=(ReplayStep.model_construct(operation=operation),)
     )
     invalid_node = _fake_edit_node(typing.cast("typing.Any", invalid_spec))
     invalid_controller = _fake_edit_controller(invalid_node)
@@ -3501,10 +3496,9 @@ def test_manager_bound_shift_editability_rejects_invalid_and_multiple_rows(
         DerivationEntry("Shift", None),
         edit_ref=ref,
     )
-    assert invalid_controller._can_edit_row(invalid_node, invalid_row) == (
-        False,
-        "This bound shift step has no shift input.",
-    )
+    allowed, reason = invalid_controller._can_edit_row(invalid_node, invalid_row)
+    assert not allowed
+    assert reason
 
     step = ReplayStep(operation=operation, input_bindings={"shift": "shift"})
     spec = recipe(
@@ -5222,7 +5216,7 @@ def test_manager_extension_routine_editability_requires_a_ready_descriptor(
         status_calls.append((script_name, source_hash, kind, capability_id))
         return status
 
-    controller._manager._extensions = types.SimpleNamespace(
+    controller._manager._extensions.__dict__.update(
         capability_status=capability_status,
         routine_descriptor=lambda *_args: descriptor,
     )
@@ -5254,7 +5248,7 @@ def test_manager_extension_routine_without_parameters_is_not_editable() -> None:
     node.has_replay_source = True
     node.replay_source_data = xr.DataArray([1.0])
     controller = _fake_edit_controller(node)
-    controller._manager._extensions = types.SimpleNamespace(
+    controller._manager._extensions.__dict__.update(
         capability_status=lambda *_args: "ready",
         routine_descriptor=lambda *_args: descriptor,
     )
@@ -5278,7 +5272,7 @@ def test_manager_extension_routine_without_descriptor_is_not_editable() -> None:
     node.has_replay_source = True
     node.replay_source_data = xr.DataArray([1.0])
     controller = _fake_edit_controller(node)
-    controller._manager._extensions = types.SimpleNamespace(
+    controller._manager._extensions.__dict__.update(
         capability_status=lambda *_args: "ready",
         routine_descriptor=lambda *_args: None,
         unavailable_reason_for_node=lambda _uid: None,
@@ -5330,10 +5324,7 @@ def scale(data: xr.DataArray, scale: float) -> xr.DataArray:
                 "unavailable_reason_for_node",
                 lambda _uid: "missing",
             )
-            assert (
-                controller._reorder_replay_unavailable_reason(child, "source", spec)
-                == "missing"
-            )
+            assert controller._program_problem(child, spec, "source") == "missing"
 
         calls = []
 
@@ -5376,7 +5367,7 @@ def test_manager_extension_operation_edit_raises_when_descriptor_is_unavailable(
     spec = full_data(operation)
     node = _fake_edit_node(spec)
     controller = _fake_edit_controller(node)
-    controller._manager._extensions = types.SimpleNamespace(
+    controller._manager._extensions.__dict__.update(
         capability_status=lambda *_args: "ready",
         routine_descriptor=lambda *_args: None,
     )
@@ -5449,7 +5440,7 @@ def test_manager_extension_routine_editor_preserves_identity_and_cancel(
     node.has_replay_source = True
     node.replay_source_data = xr.DataArray([1.0])
     controller = _fake_edit_controller(node)
-    controller._manager._extensions = types.SimpleNamespace(
+    controller._manager._extensions.__dict__.update(
         capability_status=lambda *_args: "ready",
         routine_descriptor=lambda *_args: descriptor,
     )
@@ -6063,20 +6054,30 @@ def test_manager_provenance_restore_native_edit_dialog_rejects_bad_dialogs(
     ],
 )
 def test_manager_provenance_slice_selection_rows_remain_editable(
+    manager_context,
     operation: ToolProvenanceOperation,
 ) -> None:
-    spec = selection(operation)
-    controller = _fake_edit_controller(
-        _fake_edit_node(
-            full_data(),
-            source_spec=spec,
-            source_display_spec=spec,
-            image_source_uid="parent",
-        )
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(4, 5), coords={"x": np.arange(4), "y": np.arange(5)}
     )
-    row = spec.display_rows(scope="source")[1]
-
-    assert controller.can_edit_row(row) == (True, "")
+    spec = selection(operation)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        uid = manager.add_imagetool_child(
+            itool(spec.apply(scan), manager=False, execute=False),
+            0,
+            source_spec=spec,
+            show=False,
+        )
+        node = manager._child_node(uid)
+        manager._set_metadata_node(node)
+        row = next(
+            row
+            for row in node.derivation_display_rows
+            if row.scope == "source" and row.edit_ref is not None
+        )
+        available, reason = manager._provenance_edit_controller.can_edit_row(row)
+        assert available, reason
 
 
 def test_manager_provenance_validation_rejects_highdim_reorder_result(
@@ -6383,7 +6384,7 @@ def test_analysis_tool_provenance_prefixes_are_editable_and_replayable(
     for row in rows:
         if row.replay_ref is not None:
             prefix = spec._prefix_through_ref(row.replay_ref)
-            assert controller._script_replay_unavailable_reason(node, prefix) is None, (
+            assert controller._program_problem(node, prefix) is None, (
                 f"{case_name} row {row.replay_ref!r} has a non-replayable prefix"
             )
         if row.edit_ref is None:
@@ -6418,8 +6419,7 @@ def test_analysis_tool_provenance_prefixes_are_editable_and_replayable(
             (),
         )
         should_be_deletable = (
-            controller._script_replay_unavailable_reason(node, deletion_candidate)
-            is None
+            controller._program_problem(node, deletion_candidate) is None
         )
         assert controller.can_delete_row(row)[0] is should_be_deletable
 

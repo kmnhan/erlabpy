@@ -17,7 +17,6 @@ import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, HistoryChange
 from erlab._provenance._document import SelectedSteps
-from erlab._provenance._execution import ReplayResult, file_load_source_status
 from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import DisplayFilter, PreparedEdit
 from erlab._provenance._model import (
@@ -87,6 +86,7 @@ if typing.TYPE_CHECKING:
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
     from erlab._provenance._checkpoint import FileReads
+    from erlab._provenance._execution import ReplayResult
     from erlab._provenance._records import DeclaredInput
     from erlab._provenance._revisions import _BoundProvenanceRevision
     from erlab.extensions import RoutineDescriptor
@@ -308,76 +308,14 @@ class _ProvenanceEditController:
             fixed_refs=(() if active_filter_ref is None else (active_filter_ref,))
         )
 
-    def _reorder_replay_unavailable_reason(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        scope: typing.Literal["display", "source"],
-        spec: ToolProvenanceSpec,
-    ) -> str | None:
-        extension_reason = self._manager._extensions.unavailable_reason_for_node(
-            node.uid
-        )
-        if extension_reason is not None:
-            return extension_reason
-        source_status = file_load_source_status(
-            spec,
-            extension_status_resolver=self._manager._extensions.capability_status,
-        )
-        if source_status not in {"no-file-load-source", "loadable"}:
-            return {
-                "missing-file": "The recorded source file is not available.",
-                "no-replay-call": (
-                    "The recorded source does not include replay loader information."
-                ),
-                "missing-loader": "The recorded source loader is not available.",
-                "extension-disabled": "The registered script is disabled.",
-                "extension-approval-required": ("The required script needs approval."),
-                "extension-missing-source": ("The required script is not registered."),
-                "extension-missing-capability": (
-                    "The registered script does not provide this loader."
-                ),
-                "extension-hash-mismatch": (
-                    "The registered script does not match the recorded source hash."
-                ),
-                "extension-unsupported-api": (
-                    "The registered script uses an unsupported extension API version."
-                ),
-                "extension-validation-failed": (
-                    "The registered script loader could not be validated."
-                ),
-            }[source_status]
-
-        if spec.kind == "file":
-            if source_status != "loadable":
-                return "This file provenance does not have a replayable source."
-            return None
-
-        if spec.kind == "script":
-            return self._script_replay_unavailable_reason(node, spec)
-
-        # Live children only accept operations that apply to the parent.
-        # Detached Python with a saved input is a script by this point.
-        if not spec.is_live_source:
-            return (
-                "These steps need a saved input. Open the original data and run "
-                "the steps again."
-            )
-
-        if scope == "source":
-            if node.image_source_uid is None:
-                return "The parent ImageTool source is no longer available."
-            return None
-        if not node.has_replay_source:
-            return "This live provenance no longer has its parent source data."
-        return None
-
-    def _script_replay_unavailable_reason(
+    def _program_problem(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         spec: ToolProvenanceSpec,
+        scope: typing.Literal["display", "source"] = "display",
     ) -> str | None:
         return self._manager._operations.graph.program_problem(
-            node.uid, spec, has_seed=node.has_replay_source
+            node.uid, spec, has_seed=node.has_replay_source, scope=scope
         )
 
     def can_reorder_steps(self) -> tuple[bool, str]:
@@ -400,7 +338,7 @@ class _ProvenanceEditController:
             )
         if scope == "graph":
             return True, ""
-        if reason := self._reorder_replay_unavailable_reason(node, scope, spec):
+        if reason := self._program_problem(node, spec, scope):
             return False, reason
         return True, ""
 
@@ -669,12 +607,11 @@ class _ProvenanceEditController:
                 )
             except (IndexError, ValueError):
                 return False, "This script row is not a replayable step."
-            if self._script_replay_unavailable_reason(node, candidate) is not None:
+            if self._program_problem(node, candidate) is not None:
                 return False, "Deleting this script step would make replay invalid."
-        if spec.kind in {"full_data", "public_data", "selection"}:
-            if row.scope == "source" and node.image_source_uid is not None:
-                return True, ""
-            return False, "This live row needs a parent source to replay."
+        if spec.kind not in {"script", "file"}:
+            reason = self._program_problem(node, spec, row.scope)
+            return reason is None, reason or ""
         return True, ""
 
     @staticmethod
@@ -770,28 +707,14 @@ class _ProvenanceEditController:
         operation = spec._operation_for_ref(row.edit_ref)
         if operation is None:
             return False, "This operation is not available."
-        bound_shift = isinstance(operation, ShiftFromInputOperation)
-        if bound_shift and row.application_id is None:
-            if spec.kind != "script" or row.edit_ref.operation_index is None:
-                return False, "This bound shift step is not editable."
-            if "shift" not in spec.steps[row.edit_ref.operation_index].input_bindings:
-                return False, "This bound shift step has no shift input."
-        bound_interpolation = isinstance(operation, InterpolationFromInputOperation)
-        if bound_interpolation and row.application_id is None:
-            if spec.kind != "script" or row.edit_ref.operation_index is None:
-                return False, "This bound interpolation step is not editable."
-            if "target" not in spec.steps[row.edit_ref.operation_index].input_bindings:
-                return False, "This interpolation step has no target input."
-        script_operation = (
-            operation
-            if isinstance(
-                operation,
-                ScriptCodeOperation,
-            )
-            else None
-        )
-        if script_operation is not None:
-            if script_operation.code is None or not script_operation.copyable:
+        if row.application_id is None:
+            try:
+                for slot in operation.input_slots():
+                    spec.step_input(row.edit_ref, slot)
+            except (ValueError, RuntimeError) as exc:
+                return False, str(exc)
+        if isinstance(operation, ScriptCodeOperation):
+            if operation.code is None or not operation.copyable:
                 return False, "This script step does not contain editable code."
             if spec.kind == "script":
                 if (
@@ -812,38 +735,30 @@ class _ProvenanceEditController:
             and (row.script_input_path or active_filter_ref != row.edit_ref)
         ):
             input_spec = spec._prefix_before_ref(row.edit_ref)
-            if self._script_replay_unavailable_reason(node, input_spec) is not None:
+            if self._program_problem(node, input_spec) is not None:
                 return False, "This script step cannot be replayed."
         if (
-            spec.kind in {"full_data", "public_data", "selection"}
-            and row.scope != "source"
+            row.application_id is None
+            and spec.kind not in {"file", "script"}
             and active_filter_ref != row.edit_ref
-            and not node.has_replay_source
+            and (reason := self._program_problem(node, spec, row.scope))
         ):
-            return False, "This live row needs a parent source to replay."
-        if script_operation is not None:
-            if self._operation_action_block(spec, row.edit_ref, action="edit") is None:
-                return (
-                    False,
-                    "No editor is available for this complete operation group.",
-                )
+            return False, reason
+        if isinstance(
+            operation, (ShiftFromInputOperation, InterpolationFromInputOperation)
+        ):
             return True, ""
-        if isinstance(operation, ExtensionRoutineOperation):
+        if isinstance(
+            operation, (ScriptCodeOperation, ExtensionRoutineOperation, ConcatOperation)
+        ):
             if self._operation_action_block(spec, row.edit_ref, action="edit") is None:
                 return (
                     False,
                     "No editor is available for this complete operation group.",
                 )
-            descriptor, reason = self._extension_routine_edit_descriptor(operation)
-            return descriptor is not None, reason
-        if bound_shift or bound_interpolation:
-            return True, ""
-        if isinstance(operation, ConcatOperation):
-            if self._operation_action_block(spec, row.edit_ref, action="edit") is None:
-                return (
-                    False,
-                    "No editor is available for this complete operation group.",
-                )
+            if isinstance(operation, ExtensionRoutineOperation):
+                descriptor, reason = self._extension_routine_edit_descriptor(operation)
+                return descriptor is not None, reason
             return True, ""
         dialog_match = _dialog_match_for_operation_ref(spec, row.edit_ref)
         if dialog_match is None:
@@ -948,12 +863,11 @@ class _ProvenanceEditController:
             return False, "Already at this provenance step."
         candidate = self._revert_candidate(node, row, candidate).spec
         if candidate.kind == "script":
-            reason = self._script_replay_unavailable_reason(node, candidate)
+            reason = self._program_problem(node, candidate)
             return reason is None, reason or ""
-        if spec.kind in {"full_data", "public_data", "selection"}:
-            if row.scope == "source" and node.image_source_uid is not None:
-                return True, ""
-            return False, "This live row needs a parent source to replay."
+        if spec.kind not in {"script", "file"}:
+            reason = self._program_problem(node, spec, row.scope)
+            return reason is None, reason or ""
         return True, ""
 
     def _row_targets(
@@ -2714,7 +2628,7 @@ class _ProvenanceEditController:
                 candidate = self._root_candidate_for_row(node, row, change)
                 self._validate_and_replace(
                     node,
-                    row.scope if candidate.is_live_source else "display",
+                    row.scope,
                     candidate,
                 )
             undo.pop_all()

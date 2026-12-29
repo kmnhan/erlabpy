@@ -1519,7 +1519,6 @@ def test_manager_selection_provenance_edit_restores_from_high_dimensional_source
         node,
         row,
         spec,
-        row.edit_ref,
         dialog_match,
     )
 

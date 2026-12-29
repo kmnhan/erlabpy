@@ -3798,9 +3798,10 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         return f"{name}_{suffix}"
 
     def step_input(self, ref: _ProvenanceStepRef, slot: str) -> ScriptInput:
-        if ref.operation_index is None:
-            raise ValueError("Expected an operation")
-        name = self.steps[ref.operation_index].input_bindings.get(slot)
+        index = ref.operation_index
+        if ref.kind != "operation" or index is None or not 0 <= index < len(self.steps):
+            raise ValueError(f"The step has no recorded {slot} input")
+        name = self.steps[index].input_bindings.get(slot)
         if name is None:
             raise RuntimeError(f"The step has no {slot} input")
         for item in self.replay_inputs:

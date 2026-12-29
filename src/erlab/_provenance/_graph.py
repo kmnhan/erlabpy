@@ -7555,11 +7555,33 @@ class ProvenanceGraph:
         spec: ToolProvenanceSpec,
         *,
         has_seed: bool,
+        scope: typing.Literal["display", "source"] = "display",
     ) -> str | None:
-        """Check recorded operands for the editor without reading array data."""
+        """Check the same operands as replay_edit without reading array data."""
         from erlab._provenance._execution import script_provenance_replayable
         from erlab._provenance._replay import ResolvedReplayInput
         from erlab._provenance._trust import script_replay_source_input_names
+
+        if self._resources is not None and (
+            reason := self._resources.extension_problem(uid)
+        ):
+            return reason
+        if spec.kind == "file" or spec.file_load_source is not None:
+            reason = self.file_problem(spec, "this step")
+            if reason or spec.kind == "file":
+                return reason
+        if spec.kind != "script":
+            if not spec.is_live_source:
+                return (
+                    "These steps need a saved input. Open the original data and run "
+                    "the steps again."
+                )
+            if scope == "source":
+                if self.image_input(uid) is None:
+                    return "The parent ImageTool source is no longer available."
+            elif not has_seed:
+                return "This live provenance no longer has its parent source data."
+            return None
 
         store = self.checkpoints
         external_input_names = set(script_replay_source_input_names(spec))

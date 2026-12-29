@@ -305,6 +305,7 @@ def _fake_edit_controller(
         return InputPlan(target_node_uid, tuple(inputs), (), frozenset(), reason, {})
 
     lineage_controller = types.SimpleNamespace(
+        _file_load_source_unavailable_reason=lambda _spec, _label: None,
         _has_recorded_script_input=lambda item: (
             item.revision_id is not None and revisions.has_data(item.revision_id)
         ),
@@ -319,6 +320,7 @@ def _fake_edit_controller(
         _node_for_target=lambda target: graph_nodes[target],
         _available_file_loaders=erlab.interactive.utils.file_loaders,
         _extensions=types.SimpleNamespace(
+            unavailable_reason_for_node=lambda _uid: None,
             replay_loader=lambda *_args, **_kwargs: pytest.fail(
                 "built-in provenance must not use extension loader execution"
             ),

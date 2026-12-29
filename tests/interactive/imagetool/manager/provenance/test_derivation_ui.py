@@ -2301,26 +2301,13 @@ def test_manager_provenance_reorder_controller_tracks_dependencies_and_targets(
     assert controller._reorder_target(parent) == ("display", None)
     assert not controller.can_reorder_steps()[0]
     assert controller._reorder_target(child) == ("source", child.source_spec)
-    assert (
-        controller._reorder_replay_unavailable_reason(
-            parent, "source", child.source_spec
-        )
-        is not None
-    )
-    assert (
-        controller._reorder_replay_unavailable_reason(
-            child, "source", child.source_spec
-        )
-        is None
-    )
+    assert controller._program_problem(parent, child.source_spec, "source") is not None
+    assert controller._program_problem(child, child.source_spec, "source") is None
 
     no_source_file = _manager_replay_file_spec(pathlib.Path("missing.h5")).model_copy(
         update={"file_load_source": None}
     )
-    assert (
-        controller._reorder_replay_unavailable_reason(parent, "display", no_source_file)
-        is not None
-    )
+    assert controller._program_problem(parent, no_source_file, "display") is not None
 
 
 def test_reorder_detached_script_uses_original_input(
@@ -3501,10 +3488,8 @@ def test_manager_provenance_active_filter_edit_accept_and_cancel(
 
         tool = _add_file_replay_tool(manager, data, spec)
         if missing_script_input:
-            assert (
-                manager._provenance_edit_controller._script_replay_unavailable_reason(
-                    manager._node_for_target(0), spec
-                )
+            assert manager._provenance_edit_controller._program_problem(
+                manager._node_for_target(0), spec
             )
         operation = NormalizeOperation(dims=("x",), mode="area")
         tool.slicer_area.apply_filter_operation(operation, emit_edited=True)

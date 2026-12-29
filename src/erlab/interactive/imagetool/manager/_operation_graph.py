@@ -2246,9 +2246,7 @@ class _ManagedOperations(QtCore.QObject):
         if update.rename is not None:
             if node is None:
                 raise RuntimeError("The window closed before the rename")
-        elif not update.source_changed and node is not None:
-            spec = node.provenance_spec if update.revision.producer is None else None
-        else:
+        elif update.source_changed or node is None:
             options = dict(destination.window_options or {}) if destination else {}
             options.update(
                 image_file_options(
