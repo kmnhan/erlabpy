@@ -26,9 +26,12 @@ from erlab._provenance._model import FileDataSelection, ToolProvenanceOperation
 
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Sequence
+    from pathlib import Path
 
     import qtawesome
 
+    from erlab._provenance import FileVersion
+    from erlab._provenance._files import _LoadFunc
     from erlab.interactive.imagetool.slicer import ArraySlicer, ArraySlicerState
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
 else:
@@ -48,6 +51,9 @@ class _PreparedInputData:
     source_ndim: int
     source_dtype: np.dtype[typing.Any]
     operations: tuple[ToolProvenanceOperation, ...] = ()
+    file_path: Path | None = None
+    load_func: _LoadFunc | None = None
+    file_backing: FileVersion | None = None
 
 
 class ColorMapState(typing.TypedDict):

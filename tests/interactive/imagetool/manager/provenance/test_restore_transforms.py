@@ -352,8 +352,11 @@ def test_installing_recorded_lazy_file_checks_current_version(qtbot, tmp_path, c
     (scan + 100).to_netcdf(replacement, engine="h5netcdf")
     replacement.replace(path)
     with pytest.raises(OSError, match=r"scan\.nc"):
-        tool.slicer_area._replace_recorded_source(
-            lazy, file_backing=version, restore_file_checkpoint=True
+        tool.slicer_area._install_data(
+            lazy,
+            auto_compute=False,
+            _file_backing=version,
+            _restore_file_checkpoint=True,
         )
     xr.testing.assert_identical(tool.slicer_area.displayed_data, scan)
 

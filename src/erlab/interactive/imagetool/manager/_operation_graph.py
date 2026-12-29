@@ -46,7 +46,9 @@ from erlab._provenance._files import (
     _file_loader,
     _legacy_dataarray_selection,
     _load_file_source_data,
+    _load_provenance_from_file_details,
     _needs_float64_cast,
+    _resolve_load_func,
 )
 from erlab._provenance._graph import (
     BatchCalculationError,
@@ -62,6 +64,7 @@ from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
     FileReplayCall,
+    ReplayStep,
     ToolProvenanceSpec,
     failure_message,
 )
@@ -610,14 +613,6 @@ class _ManagedOperations(QtCore.QObject):
     def _legacy_file_load(self, node: _ManagedWindowNode) -> FileLoad | None:
         """Use a plain file record for Reload without claiming a verified version."""
         spec = node.provenance_spec
-        if (
-            spec is None
-            and node.imagetool is not None
-            and node.slicer_area._file_path is not None
-        ):
-            # Replacing the source in an open window updates its file record
-            # before the Manager receives the data notification.
-            spec = node.imagetool._provenance_spec
         if spec is None or spec.kind != "file" or spec.steps or node.has_source_binding:
             return None
         return self.legacy_file_origin(spec)
@@ -627,6 +622,9 @@ class _ManagedOperations(QtCore.QObject):
         source = spec.file_load_source
         if source is None or not source.path or (call := source.replay_call) is None:
             return None
+        return self._file_origin(source.path, call)
+
+    def _file_origin(self, path: str, call: FileReplayCall) -> FileLoad | None:
         target = call.target.replace(":", ".")
         if call.kind != "callable":
             return None
@@ -639,7 +637,7 @@ class _ManagedOperations(QtCore.QObject):
             call = call.model_copy(update={"selection": selection})
         if target not in _file_loaders_for_selection(call.selection):
             return None
-        return FileLoad(self.graph.file_source(source.path), call)
+        return FileLoad(self.graph.file_source(path), call)
 
     def attach_tool(
         self,
@@ -1666,6 +1664,51 @@ class _ManagedOperations(QtCore.QObject):
     def installing(self, uid: str) -> bool:
         return uid in self._installing
 
+    def _opened_file(
+        self,
+        uid: str,
+        path: pathlib.Path,
+        prepared: _PreparedInputData,
+        pending: ExitStack,
+    ) -> tuple[FileLoad | None, ToolProvenanceSpec | None]:
+        """Keep a built-in array selection as a native file load."""
+        loader = prepared.load_func
+        load = None
+        if all(op.frame_action() == "storage" for op in prepared.operations):
+            resolved = _resolve_load_func(
+                loader, source_input_dtype=prepared.source_dtype
+            )
+            if resolved is not None:
+                load = self._file_origin(str(path), resolved.replay_call())
+                if load is not None and not prepared.operations:
+                    return load, None
+
+        # The displayed data can have a storage operation after its file load.
+        # Custom loaders and reductions keep their replay steps on the checkpoint.
+        spec = None
+        if load is None:
+            spec = _load_provenance_from_file_details(
+                path,
+                loader,
+                source_input_dtype=prepared.source_dtype,
+                replay_steps=tuple(
+                    ReplayStep(operation=op, input_policy="current")
+                    for op in prepared.operations
+                ),
+            )
+        self._placements[uid] = _Placement(
+            None,
+            {
+                "file_path": path,
+                "load_func": loader,
+                "_file_backing": prepared.file_backing,
+                "preparation_operations": prepared.operations,
+            },
+            "derived",
+        )
+        pending.callback(self._placements.pop, uid)
+        return load, spec
+
     def replace_frames(
         self,
         incoming: Mapping[_ManagedWindowNode, _PreparedInputData],
@@ -1696,7 +1739,11 @@ class _ManagedOperations(QtCore.QObject):
                     frame.revision_id, self.revisions.release_graph_result
                 )
 
-        with self.manager._workspace_controller.defer_saves(), ExitStack() as rollback:
+        with (
+            self.manager._workspace_controller.defer_saves(),
+            ExitStack() as pending,
+            ExitStack() as rollback,
+        ):
             for node, prepared in incoming.items():
                 uid = node.uid
                 data = prepared.data
@@ -1711,10 +1758,17 @@ class _ManagedOperations(QtCore.QObject):
                 if mode != "independent":
                     self.observe(node, rollback)
                     data = self.graph.prepare_frame(uid, data)
+                load = spec = None
+                if prepared.file_path is not None:
+                    load, spec = self._opened_file(
+                        uid, prepared.file_path, prepared, pending
+                    )
                 key = self.revisions.add(
                     data,
+                    spec,
                     source_owner_uid=uid,
                     graph_owned=True,
+                    backing=prepared.file_backing,
                 )
                 rollback.callback(self.revisions.discard_unpublished, key)
                 frames.append(
@@ -1722,6 +1776,9 @@ class _ManagedOperations(QtCore.QObject):
                         uid,
                         key,
                         self.revisions._captured_data(key),
+                        file_load=load,
+                        backing=prepared.file_backing,
+                        preparation=prepared.operations if load is not None else (),
                         watch=WatchedInput(
                             *watch,
                             typing.cast("str | None", data.name),
@@ -1783,7 +1840,7 @@ class _ManagedOperations(QtCore.QObject):
                     if isinstance(change, xr.DataArray):
                         area = node.slicer_area
                         layout = area._uncaptured_layout()
-                        area.set_data(
+                        area._install_data(
                             self.graph.prepare_snapshot(change, layout),
                             auto_compute=False,
                             source_replaced=True,
@@ -2821,28 +2878,6 @@ class _ManagedOperations(QtCore.QObject):
             else:
                 self.manager._remove_uid_target(uid, update_view=False, preflight=False)
 
-    def _install_file(
-        self, node: _ManagedWindowNode, update: EvaluatedEntry, load: FileLoad
-    ) -> None:
-        call = load.call
-        path = pathlib.Path(load.source.path)
-        loader = _file_loader(call)
-        with node._suspend_descendant_propagation(), node._suspend_snapshot_updates():
-            node.slicer_area._replace_recorded_source(
-                protected_data(update.data),
-                file_path=path,
-                load_func=loader,
-                file_backing=update.revision.backing,
-                restore_file_checkpoint=self.graph.has_revision(
-                    update.revision.revision_id
-                ),
-            )
-            origin = node.slicer_area._file_input
-            if origin is not None:
-                node.slicer_area._file_input = replace(origin, call=call)
-            node.set_displayed_provenance(None, advance_snapshot=False)
-        node._stage_snapshot_token()
-
     def _install_row(
         self,
         update: EvaluatedEntry,
@@ -2937,13 +2972,23 @@ class _ManagedOperations(QtCore.QObject):
             node._install_graph_source(protected_data(update.data), spec, detach=False)
         elif not update.source_changed and node is not None:
             spec = node.provenance_spec if update.revision.producer is None else None
-        elif node is not None and isinstance(update.revision.producer, FileLoad):
-            self._install_file(node, update, update.revision.producer)
         else:
+            options = dict(destination.window_options or {}) if destination else {}
+            load = update.revision.producer
+            if isinstance(load, FileLoad):
+                options.update(
+                    file_path=pathlib.Path(load.source.path),
+                    load_func=_file_loader(load.call),
+                    _file_backing=update.revision.backing,
+                )
+                if node is not None:
+                    options["_restore_file_checkpoint"] = self.graph.has_revision(
+                        update.revision.revision_id
+                    )
             if node is None:
                 if destination is None or destination.window_options is None:
                     raise RuntimeError("The destination window is no longer available.")
-                tool = self._result_window(update, destination.window_options)
+                tool = self._result_window(update, options)
                 try:
                     if destination.parent is None:
                         self.manager.add_imagetool(
@@ -2965,8 +3010,10 @@ class _ManagedOperations(QtCore.QObject):
                     raise
                 node = self.manager._node_for_target(uid)
             elif (
-                layout_input := _layout_input(update.revision)
-            ) is not None and layout_input == self.graph.source_revision(uid):
+                (layout_input := _layout_input(update.revision)) is not None
+                and uid in self.graph
+                and layout_input == self.graph.source_revision(uid)
+            ):
                 # Only the backing changed. Figures can keep their snapshot
                 # references. A recalculated filter gets its own display token below.
                 with (
@@ -2979,8 +3026,15 @@ class _ManagedOperations(QtCore.QObject):
                     node.set_displayed_provenance(spec, advance_snapshot=False)
             else:
                 node._install_graph_source(
-                    protected_data(update.data), spec, detach=True
+                    protected_data(update.data),
+                    spec,
+                    detach=True,
+                    file_options=options,
                 )
+            if isinstance(load, FileLoad):
+                origin = node.slicer_area._file_input
+                if origin is not None:
+                    node.slicer_area._file_input = replace(origin, call=load.call)
         if update.revision.revision_id not in self.revisions:
             self.revisions.adopt_result(
                 update.revision.revision_id,
@@ -3114,22 +3168,9 @@ class _ManagedOperations(QtCore.QObject):
             "auto_compute": False,
             **options,
         }
-        load = update.revision.producer
-        if isinstance(load, FileLoad):
-            kwargs.update(
-                file_path=pathlib.Path(load.source.path),
-                load_func=_file_loader(load.call),
-                _file_backing=update.revision.backing,
-            )
-        tool = erlab.interactive.imagetool.ImageTool(
+        return erlab.interactive.imagetool.ImageTool(
             protected_data(update.data), **kwargs
         )
-        if not isinstance(load, FileLoad):
-            return tool
-        origin = tool.slicer_area._file_input
-        if origin is not None:
-            tool.slicer_area._file_input = replace(origin, call=load.call)
-        return tool
 
     def _reload(
         self,

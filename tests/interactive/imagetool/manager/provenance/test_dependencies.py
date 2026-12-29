@@ -3603,12 +3603,10 @@ def test_failed_detached_replacement_preserves_source_binding(
         snapshot_before = node.snapshot_token
         dependency_refs_before = manager._operations.graph.declared_inputs(node.uid)
 
-        def fail_replacement(_data):
+        def fail_replacement(*args, **kwargs):
             raise RuntimeError("replacement failed")
 
-        monkeypatch.setattr(
-            node.slicer_area, "_replace_recorded_source", fail_replacement
-        )
+        monkeypatch.setattr(node, "_install_graph_source", fail_replacement)
 
         with pytest.raises(RuntimeError, match="replacement failed"):
             publish_legacy_result(
@@ -4119,6 +4117,139 @@ def test_managed_multi_input_reload_refreshes_all_file_sources_once(
         xr.testing.assert_identical(fetch(1), updated_weights)
         xr.testing.assert_equal(tool.tool_data, updated_data + updated_weights)
         assert tool.update_calls == 1
+
+
+def test_set_data_replaces_a_live_calculation(manager_context):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tools.itool(tools[1] + 1, manager=True, execute=False)
+        parent, target, child = (manager._node_for_target(i) for i in range(3))
+        graph = manager._operations.graph
+        assert target.uid in graph.followers(parent.uid)
+
+        target.slicer_area.set_data(scan + 10)
+        assert target.uid not in graph.followers(parent.uid)
+        assert child.source_state == "stale"
+        xr.testing.assert_equal(
+            graph.data(graph.current_revision(target.uid)), scan + 10
+        )
+        assert manager._operations.update(child.uid)
+        xr.testing.assert_equal(child.current_source_data(), scan + 11)
+
+
+def _open_in_place(area, path, *, chunked=False):
+    from erlab._provenance._files import _capture_loader_file
+
+    options = {"engine": "h5netcdf"}
+    loader = xr.open_dataarray if chunked else xr.load_dataarray
+    if chunked:
+        options["chunks"] = "auto"
+    backing = _capture_loader_file(path, loader, options)
+    area.replace_source_data(
+        loader(path, **options),
+        file_path=path,
+        load_func=(loader, options, FileDataSelection(kind="dataarray")),
+        _file_backing=backing,
+    )
+
+
+def test_opening_a_file_replaces_the_result_before_notifying_readers(
+    manager_context, tmp_path
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    path = tmp_path / "other.h5"
+    other = (scan + 10).astype(np.int16).rename("other")
+    other.to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tools.itool(tools[1] * 3, manager=True, execute=False)
+        parent, target, child = (manager._node_for_target(i) for i in range(3))
+        graph = manager._operations.graph
+        published = []
+
+        def observe():
+            published.append(
+                (
+                    graph.current_revision(target.uid),
+                    graph.followed_entries(target.uid),
+                    child.source_state,
+                    target._load_source_input_dtype(),
+                )
+            )
+
+        area = target.slicer_area
+        area.sigSourceDataChanged.connect(observe)
+        _open_in_place(area, path)
+        revision = graph.current_revision(target.uid)
+        assert published == [(revision, set(), "stale", other.dtype)]
+        assert target.uid not in graph.followers(parent.uid)
+        record = graph.revision(revision)
+        assert isinstance(record.producer, FileLoad)
+        assert record.producer.call.cast_float64
+        assert record.backing is not None
+        assert manager._operations.update(child.uid)
+        xr.testing.assert_equal(child.current_source_data(), other.astype(float) * 3)
+        tools[0].replace(scan + 1)
+        assert child.source_state == target.source_state == "fresh"
+        (other + 20).to_netcdf(path, engine="h5netcdf")
+        assert manager._operations.update(target.uid, reload=True)
+        xr.testing.assert_identical(
+            target.current_source_data(), (other + 20).astype(float)
+        )
+
+
+def test_rejecting_a_file_restores_the_selected_input(
+    manager_context, tmp_path, monkeypatch
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    path = tmp_path / "other.h5"
+    (scan + 10).to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        uid = manager.add_imagetool_child(
+            itool(scan, manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=full_data(),
+        )
+        parent = manager._node_for_target(0)
+        node = manager._child_node(uid)
+        graph = manager._operations.graph
+        manager._operations.observe(node)
+        manager._workspace_controller.saving._save_workspace_document(
+            tmp_path / "saved.itws"
+        )
+        assert not manager.is_workspace_modified
+        before = graph.current_revision(uid)
+        area = node.slicer_area
+        published = []
+        area.sigSourceDataChanged.connect(lambda: published.append(True))
+        install = area._install_data
+
+        def change_file(*args, **kwargs):
+            install(*args, **kwargs)
+            if kwargs.get("file_path") is not None:
+                path.unlink()
+
+        monkeypatch.setattr(area, "_install_data", change_file)
+        with pytest.raises(OSError, match=path.name):
+            _open_in_place(area, path)
+        assert published == []
+        assert not manager.is_workspace_modified
+        assert graph.current_revision(uid) == before
+        assert graph.followed_entries(uid) == {parent.uid}
+        assert area._file_path is None
+        xr.testing.assert_identical(node.current_source_data(), scan)
 
 
 def test_managed_input_reload_uses_detached_child_file_source(
@@ -9016,7 +9147,7 @@ def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
         # Replace Current pins the original scan. Only the grid follows a window.
         old = selected_scan(grid)
         # Build the graph-free payload that a released workspace supplied.
-        source.slicer_area.set_data(old, source_replaced=True)
+        source.slicer_area._install_data(old, source_replaced=True)
         source.set_detached_provenance(
             spec.append_operations(*suffix), replay_source_data=scan
         )
@@ -9387,7 +9518,7 @@ def test_rejected_replay_of_replaced_script_keeps_history(
         inventory = current_workspace_code_trust_manifest(manager)
         before = _mixed_update_state(manager, (source, result))
         revisions = manager._provenance_revisions.revision_ids
-        install = result.slicer_area.set_data
+        install = result._install_graph_source
 
         def reject(*args, **kwargs):
             install(*args, **kwargs)
@@ -9396,7 +9527,7 @@ def test_rejected_replay_of_replaced_script_keeps_history(
             workspace._set_workspace_code_trust(untrusted_document_trust(inventory))
 
         with monkeypatch.context() as patch:
-            patch.setattr(result.slicer_area, "set_data", reject)
+            patch.setattr(result, "_install_graph_source", reject)
             rejection = (
                 pytest.raises(ValueError, match="failed installation")
                 if failure == "install"
@@ -11674,8 +11805,9 @@ def test_workspace_reader_layout_is_private(manager_context, tmp_path, shown, ch
             _reopen_history(manager, 0, path)
 
 
+@pytest.mark.parametrize("in_place", [False, True])
 def test_automatic_file_layout_stays_the_same_on_reload(
-    manager_context, tmp_path, qtbot, monkeypatch, request
+    manager_context, tmp_path, qtbot, monkeypatch, request, in_place
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
@@ -11687,11 +11819,20 @@ def test_automatic_file_layout_stays_the_same_on_reload(
         previous = erlab.interactive.options[option]
         request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
         erlab.interactive.options[option] = 256
-        reader = _MultiFileHandler(
-            manager, [path], xr.open_dataarray, {"engine": "h5netcdf", "chunks": "auto"}
-        )
-        with qtbot.waitSignal(reader.sigFinished):
-            reader.start()
+        if in_place:
+            manager.add_imagetool(
+                itool(scan + 1, manager=False, execute=False), show=False
+            )
+            _open_in_place(manager.get_imagetool(0).slicer_area, path, chunked=True)
+        else:
+            reader = _MultiFileHandler(
+                manager,
+                [path],
+                xr.open_dataarray,
+                {"engine": "h5netcdf", "chunks": "auto"},
+            )
+            with qtbot.waitSignal(reader.sigFinished):
+                reader.start()
         tools = ToolsNamespace(manager)
         tools.itool(tools[0] * 2, execute=False, manager=True)
         monkeypatch.setattr(
@@ -11702,6 +11843,10 @@ def test_automatic_file_layout_stays_the_same_on_reload(
         for reload in (False, True):
             if reload:
                 assert manager._operations.update(tools[1].uid, reload=True)
+            graph = manager._operations.graph
+            origin = graph.recorded_lineage(graph.current_revision(tools[0].uid))[0]
+            assert isinstance(origin.producer, FileLoad)
+            assert origin.backing is not None
             for idx, expected in enumerate((scan, scan * 2)):
                 data = tools[idx].data
                 xr.testing.assert_identical(data, expected)

@@ -3177,12 +3177,19 @@ class _ManagedWindowNode(QtCore.QObject):
         spec: ToolProvenanceSpec | None,
         *,
         detach: bool,
+        file_options: Mapping[str, typing.Any] | None = None,
     ) -> None:
         """Install the graph's proposed array while this view is reversible."""
         if not self.manager._operations.installing(self.uid):
             raise RuntimeError("Only the graph can install a result.")
         with self._suspend_descendant_propagation(), self._suspend_snapshot_updates():
-            self.slicer_area._replace_recorded_source(data)
+            self.slicer_area._install_data(
+                data,
+                source_replaced=True,
+                auto_compute=False,
+                _keep_layout=False,
+                **(file_options or {}),
+            )
         if detach:
             self._source_spec = None
             self._source_binding = None

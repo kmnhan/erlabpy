@@ -2123,7 +2123,8 @@ def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
         external_revision_id = manager._node_for_target(
             external_index
         ).revision_id_for_role("source")
-        node.slicer_area.set_data(cropped, source_replaced=True)
+        # Construct the pre-graph workspace with the original script below.
+        node.slicer_area._install_data(cropped, source_replaced=True)
         node.set_detached_provenance(
             script(
                 IselOperation(kwargs={"x": slice(1, None)}),

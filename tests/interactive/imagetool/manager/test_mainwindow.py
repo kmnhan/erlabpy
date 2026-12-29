@@ -2325,14 +2325,14 @@ def test_replacement_failure_keeps_observed_and_unobserved_windows(
         published = []
         for node in (observed, pending):
             node.slicer_area.sigSourceDataReplaced.connect(published.append)
-        install = pending.slicer_area.set_data
+        install = pending.slicer_area._install_data
 
         def reject(data, *args, **kwargs):
             if data.name == "rejected":
                 raise ValueError("Installation failed")
             install(data, *args, **kwargs)
 
-        monkeypatch.setattr(pending.slicer_area, "set_data", reject)
+        monkeypatch.setattr(pending.slicer_area, "_install_data", reject)
         with pytest.raises(ValueError, match="Installation failed"):
             manager._data_replace([first + 1, second.rename("rejected")], [0, 1])
         assert not published
@@ -4269,8 +4269,8 @@ def test_batch_action_transform_error_paths(
 
         with monkeypatch.context() as patch:
             patch.setattr(
-                manager.get_imagetool(0).slicer_area,
-                "_replace_recorded_source",
+                manager._node_for_target(0),
+                "_install_graph_source",
                 fail_install,
             )
             reject(_BatchTransformStub(), "replace failed")

@@ -1098,6 +1098,17 @@ class CapturedCheckpoint:
     selection: DeclaredInput | None = None
     watch: WatchedInput | None = None
     auto: bool = False
+    preparation: tuple[ToolProvenanceOperation, ...] = ()
+
+    def stored_revision(self) -> _StoredRevision:
+        return _StoredRevision(
+            DataRevision(self.revision_id, self.file_load, True, self.backing),
+            self.revision_id,
+            self.file_load,
+            self.data,
+            (),
+            watch=self.watch,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -3014,10 +3025,12 @@ class ProvenanceGraph:
                 raise ValueError("Expected a new ImageTool frame.")
             # A plain assignment supplies the complete array. It must not
             # read or inherit corrections from the window it replaces.
-            steps = () if mode == "independent" else self.frame_input(uid)[1]
-            result.revisions[key] = _StoredRevision(
-                DataRevision(key, None, True), key, None, data, (), watch=frame.watch
+            steps = (
+                frame.preparation if mode == "independent" else self.frame_input(uid)[1]
             )
+            if frame.backing is not None:
+                result.files.record(frame.backing)
+            result.revisions[key] = frame.stored_revision()
             result.entries[uid] = _EntryResult((key, data), (key, data))
             if steps:
                 self._apply_unary_steps(result, uid, self._frame_steps(steps, data))
@@ -3052,7 +3065,7 @@ class ProvenanceGraph:
                     result.retained_recipes[uid] = entry.recipe
             else:
                 # A replacement of a file or detached array starts a new history.
-                replacements[uid] = None
+                replacements[uid] = frame.file_load
 
         def check_current() -> None:
             if self._generation != generation:
@@ -3135,16 +3148,7 @@ class ProvenanceGraph:
                 )
         return self._publish_adopted(
             entry_id,
-            _StoredRevision(
-                DataRevision(
-                    revision_id, checkpoint.file_load, True, checkpoint.backing
-                ),
-                revision_id,
-                checkpoint.file_load,
-                owned,
-                (),
-                watch=checkpoint.watch,
-            ),
+            checkpoint.stored_revision(),
             owned,
             display=display,
             auto=checkpoint.auto,

@@ -3112,7 +3112,7 @@ class _WorkspaceLoader:
                     payload_path=payload_paths.get(node.uid)
                     or self._controller.saving._workspace_payload_path(node.uid),
                 )
-                slicer_area.set_data(data, auto_compute=False)
+                slicer_area._install_data(data, auto_compute=False)
                 slicer_area._set_state(
                     state,
                     filter_checkpoint=self._manager._operations.filter_checkpoint(

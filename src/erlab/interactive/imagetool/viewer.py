@@ -193,6 +193,24 @@ def _single_input(data, parent: QtWidgets.QWidget) -> _PreparedInputData:
     return prepared[0]
 
 
+def _input_loader(load_func: _LoadFunc | None) -> _LoadFunc | None:
+    """Keep a loader name or a local callable with the selected array."""
+    if load_func is None:
+        return None
+    func, kwargs, selection = load_func
+    if not isinstance(selection, FileDataSelection):
+        raise TypeError("load_func selection must be a FileDataSelection")
+    owner = getattr(func, "__self__", None)
+    if isinstance(owner, erlab.io.dataloader.LoaderBase) and not all(
+        isinstance(value, str) and value
+        for value in _extension_loader_identity(func)[:3]
+    ):
+        func = owner.name
+    elif callable(func):
+        _register_local_callable_loader(func)
+    return func, kwargs, selection
+
+
 def _display_source(
     data: xr.DataArray, rad2deg: bool | Iterable[str], auto_compute: bool
 ) -> xr.DataArray:
@@ -602,7 +620,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._data: xr.DataArray
         self._array_slicer: erlab.interactive.imagetool.slicer.ArraySlicer
 
-        self.set_data(
+        self._install_data(
             data,
             rad2deg=rad2deg,
             _file_backing=_file_backing,
@@ -2877,8 +2895,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         source_replaced: bool = False,
         _file_backing: FileVersion | None = None,
-        _restore_file_checkpoint: bool = False,
-        _keep_layout: bool = True,
     ) -> None:
         """Set the data to be displayed.
 
@@ -2906,8 +2922,41 @@ class ImageSlicerArea(QtWidgets.QWidget):
         auto_compute
             If `True` and the data is dask-backed, automatically compute the data if its
             size is below the threshold defined in options.
+        source_replaced
+            Notify tools that use this image as input. In the Manager, replacing
+            the data always updates the status of dependent results.
 
         """
+        install = (
+            self.replace_source_data
+            if source_replaced or self._in_manager
+            else self._install_data
+        )
+        install(
+            data,
+            rad2deg=rad2deg,
+            file_path=file_path,
+            load_func=load_func,
+            preparation_operations=preparation_operations,
+            auto_compute=auto_compute,
+            _file_backing=_file_backing,
+        )
+
+    def _install_data(
+        self,
+        data: xr.DataArray | npt.NDArray,
+        rad2deg: bool | Iterable[str] = False,
+        file_path: str | os.PathLike | None = None,
+        load_func: _LoadFunc | None = None,
+        preparation_operations: collections.abc.Sequence[ToolProvenanceOperation] = (),
+        auto_compute: bool = True,
+        *,
+        source_replaced: bool = False,
+        _file_backing: FileVersion | None = None,
+        _restore_file_checkpoint: bool = False,
+        _keep_layout: bool = True,
+    ) -> None:
+        """Install a standalone array or a view staged by the graph or workspace."""
         input_resource_closer = (
             _repeatable_xarray_resource_closer(data)
             if isinstance(data, xr.DataArray)
@@ -2930,22 +2979,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
         self._file_path = pathlib.Path(file_path) if file_path is not None else None
 
-        if load_func is not None:
-            func: Callable | str = load_func[0]
-            selection = load_func[2]
-            if not isinstance(selection, FileDataSelection):
-                raise TypeError("load_func selection must be a FileDataSelection")
-            func_instance = getattr(func, "__self__", None)
-            extension_identity = _extension_loader_identity(func)
-            if isinstance(func_instance, erlab.io.dataloader.LoaderBase) and not all(
-                isinstance(value, str) and value for value in extension_identity[:3]
-            ):
-                func = func_instance.name
-            elif callable(func):
-                _register_local_callable_loader(func)
-            self._load_func = (func, load_func[1], selection)
-        else:
-            self._load_func = None
+        self._load_func = _input_loader(load_func)
         self._load_preparation_operations = tuple(preparation_operations)
 
         if hasattr(self, "_array_slicer") and hasattr(self, "_data"):
@@ -3024,7 +3058,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             erlab.interactive.utils.MessageDialog.critical(
                 self, "Error", "An error occurred while setting data"
             )
-            self.set_data(xr.DataArray(np.zeros((2, 2))))
+            self._install_data(xr.DataArray(np.zeros((2, 2))))
             return
 
         while self.n_cursors != n_cursors_old:
@@ -3073,7 +3107,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self.flush_history()
         window = self.window()
         if (
-            self._file_path is not None
+            self._pending_display is None
+            and self._file_path is not None
             and hasattr(window, "_sync_file_load_provenance")
             and hasattr(window, "_slicer_area")
         ):
@@ -3099,7 +3134,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         def restore() -> None:
             # The controls still show the accepted state.
             with QtCore.QSignalBlocker(self), QtCore.QSignalBlocker(self.array_slicer):
-                self.set_data(source, auto_compute=False, source_replaced=True)
+                self._install_data(source, auto_compute=False, source_replaced=True)
                 if view is not None and filtered is not None:
                     self._apply_filter_result(
                         filtered, view.apply, update=False, view=view, accept=True
@@ -3177,17 +3212,35 @@ class ImageSlicerArea(QtWidgets.QWidget):
         user edit for watcher propagation.
         """
         manager = self._manager_instance if self._in_manager else None
-        if manager is not None and file_path is None and load_func is None:
+        if manager is not None:
             node = manager.node_from_slicer_area(self)
             if node is None:
                 raise RuntimeError("The window closed before replacement")
+            if _file_backing is not None:
+                _file_backing.verify()
             prepared = _single_input(data, self)
             source = _display_source(prepared.data, rad2deg, auto_compute)
+            steps = tuple(preparation_operations) or prepared.operations
+            if (
+                file_path is not None
+                and prepared.data.chunks is not None
+                and source.chunks is None
+            ):
+                steps += (ComputeOperation(),)
+            frame = replace(
+                prepared,
+                data=source,
+                operations=steps,
+                file_path=None if file_path is None else pathlib.Path(file_path),
+                load_func=_input_loader(load_func),
+                file_backing=_file_backing,
+            )
             manager._operations.replace_frames(
-                {node: replace(prepared, data=source)}, mode="replace"
+                {node: frame},
+                mode="independent" if file_path is not None else "replace",
             )
         else:
-            self.set_data(
+            self._install_data(
                 data,
                 rad2deg=rad2deg,
                 _file_backing=_file_backing,
@@ -3199,27 +3252,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             )
         if emit_edited:
             self._emit_change(self.sigDataEdited)
-
-    def _replace_recorded_source(
-        self,
-        data: xr.DataArray,
-        *,
-        file_path: pathlib.Path | None = None,
-        load_func: _LoadFunc | None = None,
-        file_backing: FileVersion | None = None,
-        restore_file_checkpoint: bool = False,
-    ) -> None:
-        """Install a recorded array with its calculation layout intact."""
-        self.set_data(
-            data,
-            source_replaced=True,
-            file_path=file_path,
-            load_func=load_func,
-            auto_compute=False,
-            _file_backing=file_backing,
-            _restore_file_checkpoint=restore_file_checkpoint,
-            _keep_layout=False,
-        )
 
     def _update_if_delayed(self) -> None:
         if self._update_delayed:
@@ -3735,7 +3767,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             kwargs = {**kwargs, "auto_compute": False}
         accepted_filter_operation = self._accepted_filter_provenance_operation
         if accepted_filter_operation is None:
-            self.set_data(data, source_replaced=True, **kwargs)
+            self._install_data(data, source_replaced=True, **kwargs)
             return
 
         view = self._replacement_filter(accepted_filter_operation, data)
@@ -3743,7 +3775,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             data,
             accepted_filter_operation,
         )
-        self.set_data(data, **kwargs)
+        self._install_data(data, **kwargs)
         self._emit_change(self.sigSourceDataChanged)
         self._apply_filter_result(
             filtered,
@@ -4347,7 +4379,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             state.pop("filter_operation", None)
         if data.dims != self._data.dims:
             data = data.transpose(*self._data.dims, transpose_coords=True)
-        self.set_data(data, auto_compute=False)
+        self._install_data(data, auto_compute=False)
         self.state = state
 
     @QtCore.Slot(int, int)

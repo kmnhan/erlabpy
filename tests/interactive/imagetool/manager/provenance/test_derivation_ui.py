@@ -4871,7 +4871,7 @@ def test_rejected_edge_correction_preserves_derived_window(
                 dialog.launch_mode_combo.findData("replace")
             )
             owner, method = (
-                (child.slicer_area, "set_data")
+                (child, "_install_graph_source")
                 if failure == "install"
                 else (manager._workspace_controller, "_commit_provenance_change")
             )
