@@ -3541,6 +3541,7 @@ class ProvenanceGraph:
         image: bool,
         spec: ToolProvenanceSpec | None,
         original: SourceLayout | None,
+        layout_changed: bool,
         file: _FileInput | None,
         preparation: tuple[ToolProvenanceOperation, ...],
         file_data: xr.DataArray | None,
@@ -3558,22 +3559,22 @@ class ProvenanceGraph:
                 load = self.file_origin(file.backing.path, file.call)
             elif file_data is not None and spec is not None and spec.kind == "file":
                 load = self.legacy_file_origin(spec)
-            if load is not None or spec is None:
-                accepted = store._captured_data(key)
-                if load is not None or original.changes(accepted.name, accepted.dims):
-                    self.adopt_view(
-                        uid,
-                        original,
-                        file_load=load,
-                        backing=None if file is None else file.backing,
-                        preparation=preparation,
-                        file_data=file_data,
-                        source=(key, accepted),
-                        display=display,
-                        rollback=rollback,
-                    )
-                    return ()
-            elif spec._recording is not None:
+            # The viewer already knows its axis order and name. Inspecting
+            # the checkpoint here would read a whole scan when closing it.
+            if load is not None or (spec is None and layout_changed):
+                self.adopt_view(
+                    uid,
+                    original,
+                    file_load=load,
+                    backing=None if file is None else file.backing,
+                    preparation=preparation,
+                    file_data=file_data,
+                    source=(key, store._captured_data(key)),
+                    display=display,
+                    rollback=rollback,
+                )
+                return ()
+            if spec is not None and spec._recording is not None:
                 extra = spec._recording.admit(self, uid, key, display, rollback)
                 if extra is not None:
                     return extra

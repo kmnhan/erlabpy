@@ -802,6 +802,7 @@ class _ManagedOperations(QtCore.QObject):
             image=node.is_imagetool,
             spec=node.provenance_spec,
             original=None if area is None else area._source_input_layout,
+            layout_changed=area is not None and bool(area._uncaptured_layout()),
             file=None if area is None else area._file_input,
             preparation=() if area is None else area._load_preparation_operations,
             file_data=file_data,
