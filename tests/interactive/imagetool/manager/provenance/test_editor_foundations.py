@@ -1067,10 +1067,7 @@ def test_file_load_edit_dialog_rejects_stale_batch_peer(qtbot) -> None:
     with pytest.raises(RuntimeError, match="no longer replayable"):
         dialog.peer_provenance_spec(stale_peer)
     with pytest.raises(RuntimeError, match="no longer replayable"):
-        provenance_edit_files._relinked_file_load_spec(
-            stale_spec,
-            pathlib.Path("current-b.h5"),
-        )
+        stale_spec._relink_file(pathlib.Path("current-b.h5"))
 
 
 def test_file_load_edit_dialog_batch_disabled_without_peers(qtbot) -> None:
@@ -1641,11 +1638,8 @@ def test_manager_provenance_edit_file_load_helper_edges(
     )
     replacement = _manager_provenance_file_spec(replacement_path)
 
-    assert provenance_edit_files._file_load_edit_active_name(script_spec) == "loaded"
-    replaced = provenance_edit_files._replace_file_load_fields(
-        script_spec,
-        replacement,
-    )
+    assert script_spec._file_load_name == "loaded"
+    replaced = script_spec._with_file_load(replacement)
     assert replaced.kind == "script"
     assert replaced.start_label == replacement.start_label
     assert replaced.seed_code == replacement.seed_code

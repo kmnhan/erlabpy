@@ -600,13 +600,13 @@ class _FileLoadEditDialog(QtWidgets.QDialog):
         if replay_call is None:
             raise RuntimeError("Matching file load is no longer replayable")
         if peer.preserve_loader:
-            return _relinked_file_load_spec(peer.spec, self._peer_path(peer))
+            return peer.spec._relink_file(self._peer_path(peer))
         return self._provenance_spec_for(
             previous=replay_call,
             path=self._peer_path(peer),
             selection=replay_call.selection,
-            active_name=_file_load_edit_active_name(peer.spec),
-            replay_steps=() if peer.spec.kind == "script" else peer.spec.steps,
+            active_name=peer.spec._file_load_name,
+            replay_steps=peer.spec._file_load_steps,
         )
 
     def _provenance_spec_for(
@@ -739,71 +739,6 @@ def _same_replay_loader(
         and left.capability_id == right.capability_id
         and encode_provenance_value(left.kwargs)
         == encode_provenance_value(right.kwargs)
-    )
-
-
-def _file_load_edit_active_name(
-    spec: ToolProvenanceSpec,
-) -> str:
-    if spec.kind == "script":
-        seed_output = spec._script_seed_output_name()
-        if seed_output is not None:
-            return seed_output
-    return spec.active_name or "derived"
-
-
-def _replace_file_load_fields(
-    spec: ToolProvenanceSpec,
-    replacement: ToolProvenanceSpec,
-) -> ToolProvenanceSpec:
-    return spec.model_copy(
-        update={
-            "start_label": replacement.start_label,
-            "seed_code": replacement.seed_code,
-            "file_load_source": replacement.file_load_source,
-        }
-    )
-
-
-def _replace_recorded_path_text(
-    text: str | None,
-    old_path: pathlib.Path,
-    new_path: pathlib.Path,
-) -> str | None:
-    if text is None:
-        return None
-    old_text = str(old_path)
-    new_text = str(new_path)
-    return text.replace(repr(old_text), repr(new_text)).replace(old_text, new_text)
-
-
-def _relinked_file_load_spec(
-    spec: ToolProvenanceSpec,
-    path: pathlib.Path,
-) -> ToolProvenanceSpec:
-    load_source = spec.file_load_source
-    if load_source is None or load_source.replay_call is None:
-        raise RuntimeError("Matching file load is no longer replayable")
-    old_path = pathlib.Path(load_source.path).expanduser()
-    new_path = pathlib.Path(path).expanduser()
-    return spec.model_copy(
-        update={
-            "seed_code": _replace_recorded_path_text(
-                spec.seed_code,
-                old_path,
-                new_path,
-            ),
-            "file_load_source": load_source.model_copy(
-                update={
-                    "path": str(new_path),
-                    "load_code": _replace_recorded_path_text(
-                        load_source.load_code,
-                        old_path,
-                        new_path,
-                    ),
-                }
-            ),
-        }
     )
 
 

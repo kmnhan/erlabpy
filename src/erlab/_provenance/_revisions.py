@@ -825,6 +825,47 @@ class _ProvenanceRevisionStore:
             parent = nested
         return None  # pragma: no cover - an empty path returns above.
 
+    def history_at(
+        self, root: ToolProvenanceSpec | None, path: tuple[int, ...]
+    ) -> ToolProvenanceSpec | None:
+        """Read a nested program from its recorded input."""
+        if not path:
+            return root
+        item = self.history_owner(root, path)
+        return None if item is None else self.input_history(item)
+
+    def replace_history(
+        self,
+        spec: ToolProvenanceSpec,
+        path: tuple[int, ...],
+        replacement: ToolProvenanceSpec,
+    ) -> ToolProvenanceSpec:
+        """Detach only the edited path. Keep all other recorded inputs intact."""
+        parents = []
+        for index in path:
+            if not 0 <= index < len(spec.replay_inputs):
+                raise IndexError("Script input provenance path is not available")
+            parents.append((spec, index))
+            nested = self.input_history(spec.replay_inputs[index])
+            if nested is None:
+                raise RuntimeError("Script input does not have replayable provenance")
+            spec = nested
+        for parent, index in reversed(parents):
+            inputs = list(parent.replay_inputs)
+            inputs[index] = inputs[index].model_copy(
+                update={
+                    "node_uid": None,
+                    "node_snapshot_token": None,
+                    "revision_id": None,
+                    "resolved_revision_id": None,
+                    "source_spec": None,
+                    "fallback_role": "raw",
+                    "provenance_spec": replacement.model_dump(mode="json"),
+                }
+            )
+            replacement = parent.with_replay_inputs(inputs)
+        return replacement
+
     def _for_restore(
         self, recorded: _BoundProvenanceRevision, owner: ScriptInput | None
     ) -> _BoundProvenanceRevision:

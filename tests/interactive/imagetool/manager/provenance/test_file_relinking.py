@@ -1298,8 +1298,12 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
     nested_delete_row = nested_rows[3]
 
     assert controller._display_spec_for_row(node, nested_revert_row) == parent_spec
-    assert controller._script_input_path_spec(root_spec, (99,)) is None
-    assert controller._script_input_path_spec(root_spec, (0, 99)) is None
+    assert (
+        controller._manager._provenance_revisions.history_at(root_spec, (99,)) is None
+    )
+    assert (
+        controller._manager._provenance_revisions.history_at(root_spec, (0, 99)) is None
+    )
     no_history = root_spec.model_copy(
         update={
             "script_inputs": (
@@ -1307,7 +1311,9 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
             )
         }
     )
-    assert controller._script_input_path_spec(no_history, (0,)) is None
+    assert (
+        controller._manager._provenance_revisions.history_at(no_history, (0,)) is None
+    )
     assert (
         controller._root_candidate_for_row(
             node,
@@ -1325,9 +1331,13 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
             parent_spec,
         )
     with pytest.raises(IndexError, match="Script input provenance path"):
-        controller._replace_script_input_path_spec(root_spec, (99,), parent_spec)
+        controller._manager._provenance_revisions.replace_history(
+            root_spec, (99,), parent_spec
+        )
     with pytest.raises(RuntimeError, match="does not have replayable provenance"):
-        controller._replace_script_input_path_spec(no_history, (0,), parent_spec)
+        controller._manager._provenance_revisions.replace_history(
+            no_history, (0,), parent_spec
+        )
 
     replaced: list[ToolProvenanceSpec] = []
     monkeypatch.setattr(controller, "can_revert_row", lambda _row: (True, ""))
@@ -2939,10 +2949,7 @@ def test_manager_provenance_missing_nested_repair_relinks_nonmatching_inputs(
             self,
             peer: provenance_edit_files._FileLoadBatchPeer,
         ) -> ToolProvenanceSpec:
-            return provenance_edit_files._relinked_file_load_spec(
-                peer.spec,
-                new_b_path,
-            )
+            return peer.spec._relink_file(new_b_path)
 
     monkeypatch.setattr(
         erlab.interactive.utils,

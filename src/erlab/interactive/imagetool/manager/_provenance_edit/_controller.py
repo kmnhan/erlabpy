@@ -71,7 +71,6 @@ from erlab.interactive.imagetool.manager._provenance_edit._editors import (
     _uneditable_operation_reason,
 )
 from erlab.interactive.imagetool.manager._provenance_edit._files import (
-    _file_load_edit_active_name,
     _file_not_found_path_from_exception,
     _FileLoadBatchPeer,
     _FileLoadEditDialog,
@@ -81,7 +80,6 @@ from erlab.interactive.imagetool.manager._provenance_edit._files import (
     _missing_source_file_error_from_exception,
     _MissingProvenanceSourceFileError,
     _normalized_path,
-    _replace_file_load_fields,
     _same_replay_loader,
 )
 from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
@@ -92,7 +90,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     import xarray as xr
 
@@ -1534,9 +1532,7 @@ class _ProvenanceEditController:
         self,
         session: _ProvenanceRowSession,
     ) -> ToolProvenanceSpec | None:
-        if not session.row.script_input_path:
-            return session.root_spec
-        return self._script_input_path_spec(
+        return self._manager._provenance_revisions.history_at(
             session.root_spec,
             session.row.script_input_path,
         )
@@ -1546,9 +1542,7 @@ class _ProvenanceEditController:
         session: _ProvenanceRowSession,
         candidate: ToolProvenanceSpec,
     ) -> ToolProvenanceSpec:
-        if not session.row.script_input_path:
-            return candidate
-        return self._replace_script_input_path_spec(
+        return self._manager._provenance_revisions.replace_history(
             session.root_spec,
             session.row.script_input_path,
             candidate,
@@ -1960,30 +1954,9 @@ class _ProvenanceEditController:
         ):
             return operations.revisions.recorded_spec(row.block_revision)
         spec = self._root_display_spec_for_row(node, row, passive=passive)
-        if spec is None or not row.script_input_path:
-            return spec
-        return self._script_input_path_spec(spec, row.script_input_path)
-
-    def _script_input_path_spec(
-        self,
-        spec: ToolProvenanceSpec,
-        path: tuple[int, ...],
-        *,
-        input_history: (
-            Callable[[ScriptInput], ToolProvenanceSpec | None] | None
-        ) = None,
-    ) -> ToolProvenanceSpec | None:
-        if input_history is None:
-            input_history = self._manager._provenance_revisions.input_history
-        current = spec
-        for index in path:
-            if index < 0 or index >= len(current.replay_inputs):
-                return None
-            nested = input_history(current.replay_inputs[index])
-            if nested is None:
-                return None
-            current = nested
-        return current
+        return self._manager._provenance_revisions.history_at(
+            spec, row.script_input_path
+        )
 
     def _root_candidate_for_row(
         self,
@@ -1996,45 +1969,11 @@ class _ProvenanceEditController:
         root = self._root_display_spec_for_row(node, row)
         if root is None:
             raise RuntimeError("No root provenance spec is available")
-        return self._replace_script_input_path_spec(
+        return self._manager._provenance_revisions.replace_history(
             root,
             row.script_input_path,
             candidate,
         )
-
-    def _replace_script_input_path_spec(
-        self,
-        spec: ToolProvenanceSpec,
-        path: tuple[int, ...],
-        replacement: ToolProvenanceSpec,
-    ) -> ToolProvenanceSpec:
-        if not path:
-            return replacement
-        index = path[0]
-        if index < 0 or index >= len(spec.replay_inputs):
-            raise IndexError("Script input provenance path is not available")
-        script_input = spec.replay_inputs[index]
-        nested = self._manager._provenance_revisions.input_history(script_input)
-        if nested is None:
-            raise RuntimeError("Script input does not have replayable provenance")
-        replaced = self._replace_script_input_path_spec(
-            nested,
-            path[1:],
-            replacement,
-        )
-        script_inputs = list(spec.replay_inputs)
-        script_inputs[index] = script_input.model_copy(
-            update={
-                "node_uid": None,
-                "node_snapshot_token": None,
-                "revision_id": None,
-                "resolved_revision_id": None,
-                "source_spec": None,
-                "fallback_role": "raw",
-                "provenance_spec": replaced.model_dump(mode="json"),
-            }
-        )
-        return spec.with_replay_inputs(script_inputs)
 
     def _replace_file_load_target_spec(
         self,
@@ -2042,14 +1981,8 @@ class _ProvenanceEditController:
         target: _FileLoadBatchPeer,
         replacement: ToolProvenanceSpec,
     ) -> ToolProvenanceSpec:
-        if target.spec.kind == "script" and replacement.kind != "script":
-            replacement = _replace_file_load_fields(target.spec, replacement)
-        if not target.script_input_path:
-            return replacement
-        return self._replace_script_input_path_spec(
-            root,
-            target.script_input_path,
-            replacement,
+        return self._manager._provenance_revisions.replace_history(
+            root, target.script_input_path, target.spec._with_file_load(replacement)
         )
 
     @staticmethod
@@ -2448,12 +2381,12 @@ class _ProvenanceEditController:
             with (
                 self._manager._extensions.execution.capture_replay_sources()
             ) as publication:
-                candidate = dialog.provenance_spec(
-                    active_name=_file_load_edit_active_name(spec),
-                    replay_steps=() if spec.kind == "script" else spec.steps,
+                candidate = spec._with_file_load(
+                    dialog.provenance_spec(
+                        active_name=spec._file_load_name,
+                        replay_steps=spec._file_load_steps,
+                    )
                 )
-                if spec.kind == "script":
-                    candidate = _replace_file_load_fields(spec, candidate)
                 native_changes: list[HistoryChange] = []
                 if file_revision is not None:
                     if (
@@ -2466,10 +2399,12 @@ class _ProvenanceEditController:
                 elif root_spec is None:
                     edit_candidate = self._root_candidate_for_row(node, row, candidate)
                 else:
-                    edit_candidate = self._replace_script_input_path_spec(
-                        root_spec,
-                        row.script_input_path,
-                        candidate,
+                    edit_candidate = (
+                        self._manager._provenance_revisions.replace_history(
+                            root_spec,
+                            row.script_input_path,
+                            candidate,
+                        )
                     )
 
                 focused_change_count = len(native_changes)
@@ -2542,12 +2477,13 @@ class _ProvenanceEditController:
                             "validating the edited file-load provenance for "
                             f"{peer.node.display_text}"
                         )
-                        if peer.script_input_path:
-                            peer_candidate = self._replace_file_load_target_spec(
-                                self._root_spec_for_batch_peer(peer),
-                                peer,
-                                peer_candidate,
-                            )
+                        peer_candidate = self._replace_file_load_target_spec(
+                            self._root_spec_for_batch_peer(peer)
+                            if peer.script_input_path
+                            else peer.spec,
+                            peer,
+                            peer_candidate,
+                        )
                         validated_edits.append(
                             self._validated_edit(
                                 peer.node,
@@ -3692,7 +3628,10 @@ class _ProvenanceEditController:
         if (
             root_spec is not None
             and row.script_input_path
-            and self._script_input_path_spec(root_spec, row.script_input_path) is None
+            and self._manager._provenance_revisions.history_at(
+                root_spec, row.script_input_path
+            )
+            is None
         ):
             root_spec = self._root_candidate_for_row(node, row, root_spec)
         if root_spec is None:

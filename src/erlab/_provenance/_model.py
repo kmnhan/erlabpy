@@ -80,6 +80,7 @@ import importlib
 import inspect
 import json
 import keyword
+import pathlib
 import typing
 import uuid
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
@@ -4182,6 +4183,50 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             if current_name is not None:
                 updates["active_name"] = current_name
         return self.model_copy(update=updates)
+
+    @property
+    def _file_load_name(self) -> str:
+        return self._script_seed_output_name() or self.active_name or "derived"
+
+    @property
+    def _file_load_steps(self) -> tuple[ReplayStep, ...]:
+        return () if self.kind == "script" else self.steps
+
+    def _with_file_load(self, replacement: ToolProvenanceSpec) -> ToolProvenanceSpec:
+        """Keep the program after the file load and its other inputs."""
+        if self.kind != "script" or replacement.kind == "script":
+            return replacement
+        return self.model_copy(
+            update={
+                "start_label": replacement.start_label,
+                "seed_code": replacement.seed_code,
+                "file_load_source": replacement.file_load_source,
+            }
+        )
+
+    def _relink_file(self, path: pathlib.Path) -> ToolProvenanceSpec:
+        """Relink a recorded file while keeping its loader and selection."""
+        source = self.file_load_source
+        if source is None or source.replay_call is None:
+            raise RuntimeError("Matching file load is no longer replayable")
+        old = str(pathlib.Path(source.path).expanduser())
+        new = str(path.expanduser())
+
+        def relink(code: str | None) -> str | None:
+            if code is None:
+                return None
+            if repr(old) in code:
+                return code.replace(repr(old), repr(new))
+            return code.replace(old, new)
+
+        return self.model_copy(
+            update={
+                "seed_code": relink(self.seed_code),
+                "file_load_source": source.model_copy(
+                    update={"path": new, "load_code": relink(source.load_code)}
+                ),
+            }
+        )
 
     def _script_seed_output_name(self) -> str | None:
         """Return the variable produced by this script spec's seed code."""
