@@ -1620,10 +1620,34 @@ def test_manager_toolwindow_named_inputs_refresh_atomically(
             "weights",
         }
 
+        observed = []
+        graph = manager._operations.graph
+
+        def record_update():
+            observed.append(
+                (
+                    tool.source_state,
+                    {
+                        ref.name: ref.revision_id
+                        for ref in graph.declared_inputs(child_uid)
+                    },
+                )
+            )
+
+        tool.sigDataChanged.connect(record_update)
         updated_weights = (weights * 3).rename("weights")
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(1, updated_weights)
         qtbot.wait_until(lambda: tool.update_calls == 1, timeout=5000)
+        assert observed == [
+            (
+                "fresh",
+                {
+                    "data": manager._node_for_target(0).current_revision_id,
+                    "weights": manager._node_for_target(1).current_revision_id,
+                },
+            )
+        ]
         xr.testing.assert_identical(tool.tool_data, data + updated_weights)
         assert tool.source_state == "fresh"
 

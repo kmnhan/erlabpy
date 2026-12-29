@@ -1567,9 +1567,7 @@ class _Publication:
                 raise ValueError("A tool calculation must retain its complete result")
         elif entry.report_variables or not entry.recalculate:
             raise ValueError("Missing tool inputs for a calculation")
-        declared = self.declarations.get(key, self._incoming._declared.get(key))
         source = self._visible(entry.source_revision_id, source_data)
-        self.retain_checkpoint(source.stored, declared)
         displayed = self._visible(entry.revision_id, displayed_data)
         roots: tuple[_VisibleRevision | _StoredRevision, ...] = (source, displayed)
         if entry.recipe is not None and entry.recipe is not source.stored.recipe:
@@ -1590,18 +1588,25 @@ class _Publication:
             )
         self.entries[key] = entry
         self.roots[key] = roots
+
+    def _bind_operands(self, uid: str) -> None:
+        """Bind checkpoint readers after all results in the batch are available."""
+        entry = self.entries[uid]
+        stored = self._stored(entry.source_revision_id)
+        declared = self.declarations.get(uid, self._incoming._declared.get(uid))
+        self.retain_checkpoint(stored, declared)
         if declared and (
-            entry.recipe is not None or entry.tracked_inputs or source.stored.links
+            entry.recipe is not None or entry.tracked_inputs or stored.links
         ):
             if (
-                source.stored.links
+                stored.links
                 and entry.recipe is None
                 and not entry.tracked_inputs
-                and self.graph._program_sources(source.stored, self.revisions)
+                and self.graph._program_sources(stored, self.revisions)
                 != declared.sources()
             ):
                 raise ValueError("The recorded program would disconnect a live input.")
-            self.declarations[key] = None
+            self.declarations[uid] = None
 
     def accept(self, uid: str, selection: DeclaredInput | None) -> None:
         """Complete a calculation with the operands selected by its evaluator."""
@@ -1633,6 +1638,8 @@ class _Publication:
         if self._prepared:
             raise RuntimeError("The publication is already prepared")
         graph = self.graph
+        for uid in self.roots:
+            self._bind_operands(uid)
         changed: dict[str, dict[str, set[str]]] = {}
         for uid in itertools.chain(
             self.entries, self.declarations.keys() - self.entries.keys()
@@ -1667,8 +1674,6 @@ class _Publication:
         elif changed:
             graph._check_cycles(changed)
         self._prepared = True
-        if self.source_changes or self.display_changes:
-            self._invalidate()
 
     def _invalidate(self) -> None:
         """Walk the followers of the final bindings, including host snapshots."""
@@ -1856,6 +1861,9 @@ class _Publication:
         if not self._prepared:
             self.prepare()
         graph = self.graph
+        # A window can start following a scan while a view is being installed.
+        if self.source_changes or self.display_changes:
+            self._invalidate()
         # Before the first array is supplied, readers can already follow a
         # saved version. A reload can supply a different version on first use.
         if graph._followers:
@@ -2198,7 +2206,9 @@ class ProvenanceGraph:
         update = _Publication(self)
         reader = _PendingReader(inputs, auto=auto) if inputs else None
         update.declare(entry_id, reader)
-        if (entry := self._entries.get(entry_id)) is not None and entry.auto != auto:
+        if (entry := self._entries.get(entry_id)) is not None:
+            # A new binding supersedes work on this entry even if the data,
+            # Auto setting and stale state are unchanged.
             update.entries[entry_id] = replace(entry, auto=auto)
         elif reader is not None and entry_id not in self._stale:
             missing, changed, blocked = self._input_changes(reader)
@@ -2467,12 +2477,23 @@ class ProvenanceGraph:
     def _calculation_changed(self, entry: ImageToolEntry) -> bool:
         if entry.tracked_inputs:
             return self._tool_inputs_changed(entry.tracked_inputs)
-        if entry.recipe is None:
-            stored = self._revisions[entry.source_revision_id]
-            return bool(stored.links) and self._retained_inputs_changed(stored, {})
-        if isinstance(entry.recipe, FileLoad):
-            return entry.recipe != self._revisions[entry.source_revision_id].recipe
-        return self._needs_refresh(entry, entry.recipe, self._sources(entry.recipe))
+        stored = self._revisions[entry.source_revision_id]
+        recipe = entry.recipe
+        if recipe is None:
+            return bool(stored.links) and self._retained_inputs_changed(stored)
+        if isinstance(recipe, FileLoad):
+            return recipe != stored.recipe
+        applied = stored.record.producer
+        return (
+            not isinstance(applied, Application)
+            or any(
+                uid in self._stale
+                or (uid in self._entries and self._entries[uid].preview_unavailable)
+                for uid in self._sources(recipe)
+            )
+            or self._pending_application_changed(recipe, applied)
+            or self._retained_inputs_changed(recipe)
+        )
 
     def changed_inputs(self, entry_id: str) -> set[Follow]:
         """Identify the changed operands of the displayed result on demand."""
@@ -3613,7 +3634,6 @@ class ProvenanceGraph:
         display: ToolProvenanceOperation | DisplayFilter | None = None,
         auto: bool = False,
         ancestors: Sequence[_StoredRevision] = (),
-        stale: bool = False,
         publication: _Publication | None = None,
         rollback: ExitStack | None = None,
     ) -> _EntryResult | None:
@@ -3648,20 +3668,14 @@ class ProvenanceGraph:
             update.revisions.setdefault(item.record.revision_id, item)
         update.bind(entry, owned, values)
         # A read can replace the storage for a result without completing it.
-        if entry_id in self._declared or entry_id in self._stale:
-            update.recheck.add(entry_id)
-        if stale or (
-            stored.links and self._retained_inputs_changed(stored, update.revisions)
-        ):
-            update.stale.add(entry_id)
-            if auto:
-                update.auto.add(entry_id)
+        # Check the program against its live sources after all rows are bound.
+        update.recheck.add(entry_id)
         if publication is not None:
             return _EntryResult((source_id, owned), (revision_id, values))
-        # The first binding compares accepted versions during commit.
-        if entry_id in self._entries or entry_id in update.stale:
+        if entry_id in self._entries:
             update.source_changes.add(entry_id)
         if rollback is not None:
+            update.prepare()
             # A retained traceback can hold the proposed readers alive.
             # Remove only IDs first exposed by this observation.
             for owner in update.readers:
@@ -5220,22 +5234,6 @@ class ProvenanceGraph:
             )
         )
 
-    def _needs_refresh(
-        self, entry: ImageToolEntry, recipe: Recipe, sources: Iterable[str]
-    ) -> bool:
-        """Compare the next calculation with the one that produced the source."""
-        applied = self._revisions[entry.source_revision_id].record.producer
-        return (
-            not isinstance(applied, Application)
-            or any(
-                uid in self._stale
-                or (uid in self._entries and self._entries[uid].preview_unavailable)
-                for uid in sources
-            )
-            or self._pending_application_changed(recipe, applied)
-            or self._retained_inputs_changed(recipe, {})
-        )
-
     def _copy_recipe(self, key: str) -> Recipe | FileLoad | None:
         """Keep available sources live and recover lost links from accepted inputs."""
         stored = self._revisions[key]
@@ -5314,7 +5312,7 @@ class ProvenanceGraph:
         if isinstance(target.recipe, Recipe) and isinstance(producer, Application):
             stale = self._pending_application_changed(target.recipe, producer)
         else:
-            stale = self._retained_inputs_changed(stored, {})
+            stale = self._retained_inputs_changed(stored)
         return plan, result, stale
 
     def _restore_history_display(
@@ -5936,15 +5934,9 @@ class ProvenanceGraph:
         recipe: Recipe | FileLoad,
     ) -> None:
         current = self._entries[entry_id]
+        if not isinstance(recipe, Recipe | FileLoad):
+            raise TypeError("Expected an operation recipe or a file load")
         recipe = copy.deepcopy(recipe)
-        sources = self._check_recipe(entry_id, recipe, staged=update.revisions)
-        # Files require a new read. An input being published in this same
-        # transaction has not reached the live bindings yet.
-        stale = (
-            isinstance(recipe, FileLoad)
-            or not sources.keys().isdisjoint(update.entries)
-            or self._needs_refresh(current, recipe, sources)
-        )
         update.bind(
             replace(current, recipe=recipe),
             self._displayed[current.source_revision_id].payload,
@@ -5954,14 +5946,7 @@ class ProvenanceGraph:
         if isinstance(recipe, FileLoad):
             # Selecting even the same file is an explicit request to reread it.
             update.requests[entry_id] = "stale"
-        if stale:
-            update.stale.add(entry_id)
-            update.auto.add(entry_id)
-            if entry_id not in self._stale:
-                update.notify.append(entry_id)
-            update.source_changes.add(entry_id)
-        elif entry_id in self._stale:
-            update.notify.append(entry_id)
+        update.auto.add(entry_id)
 
     def _source_dependencies(
         self, targets: Collection[str], *, missing_only: bool = False
@@ -6394,14 +6379,8 @@ class ProvenanceGraph:
             raise ValueError("A source revision has no earlier producing step")
         return stored.recipe
 
-    def _retained_inputs_changed(
-        self,
-        step: Recipe | FileLoad | _StoredRevision,
-        staged: Mapping[str, _StoredRevision],
-    ) -> bool:
+    def _retained_inputs_changed(self, step: Recipe | _StoredRevision) -> bool:
         """Compare each retained calculation with the revisions it used."""
-        if isinstance(step, FileLoad):
-            return False
         if isinstance(step, _StoredRevision):
             pending = [EarlierStep(step.record.revision_id)]
         else:
@@ -6416,8 +6395,7 @@ class ProvenanceGraph:
             if binding in visited:
                 continue
             visited.add(binding)
-            key = binding.revision_id
-            stored = staged.get(key) or self._revisions[key]
+            stored = self._revisions[binding.revision_id]
             if stored.links is not None:
                 for _, source, used, token in stored.links:
                     if isinstance(source, EarlierStep):
@@ -6622,12 +6600,10 @@ class ProvenanceGraph:
         recipe: object,
         *,
         staged: Mapping[str, _StoredRevision] | None = None,
-    ) -> dict[str, set[str]]:
+    ) -> None:
         if not isinstance(recipe, Recipe | FileLoad):
             raise TypeError("Expected an operation recipe or a file load")
-        sources = self._sources(recipe, staged=staged)
-        self.check_sources(entry_id, sources)
-        return sources
+        self.check_sources(entry_id, self._sources(recipe, staged=staged))
 
     def check_sources(self, entry_id: str, sources: Collection[str]) -> None:
         """Reject a circular input before a window or calculation can accept it."""

@@ -2273,6 +2273,57 @@ def test_cancellation_during_review_keeps_last_publication(graph, command, monke
     assert graph.is_stale("result")
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+def test_reader_attached_during_installation_observes_the_change(
+    graph, filtered, monkeypatch
+):
+    from contextlib import contextmanager
+
+    raw = graph.add_source("scan", xr.DataArray(1))
+
+    def attach(*args):
+        graph.declare_inputs("reader", (DeclaredInput(Follow("scan"), raw),))
+
+    if filtered:
+        graph.set_display_operations({"scan": Scale(2)}, stage=attach)
+    else:
+
+        @contextmanager
+        def install(_updates):
+            attach()
+            yield Installation()
+
+        monkeypatch.setattr(graph, "_install", install)
+        graph.replace("scan", Recipe.bind(Scale(2), Follow("scan")))
+    assert graph.data(graph.current_revision("scan")).item() == 2
+    assert graph.is_stale("reader")
+
+
+def test_new_selection_supersedes_an_incoming_edit(graph, monkeypatch):
+    from contextlib import contextmanager
+
+    from erlab._provenance._graph import CapturedCheckpoint
+
+    first = graph.add_source("first", xr.DataArray(1))
+    other = graph.add_source("other", xr.DataArray(1))
+    old = graph.add_source("cut", xr.DataArray(1))
+    selected = DeclaredInput(Follow("first"), first)
+    graph.declare_inputs("cut", (selected,))
+    edit = CapturedCheckpoint("cut", "edited", xr.DataArray(2), selection=selected)
+
+    @contextmanager
+    def install(_updates):
+        graph.declare_inputs("cut", (DeclaredInput(Follow("other"), other),))
+        yield Installation()
+
+    monkeypatch.setattr(graph, "_install", install)
+    with pytest.raises(RuntimeError, match="changed"):
+        graph.change_history([], checkpoints=(edit,))
+    assert graph.followed_entries("cut") == {"other"}
+    assert not graph.followers("first")
+    assert graph.current_revision("cut") == old
+
+
 def test_unrelated_publication_during_calculation_is_allowed(graph):
     class UpdateOther(Scale):
         def apply(self, data):
@@ -8997,6 +9048,35 @@ def test_checkpoints_cannot_create_a_cycle_together(graph):
     assert graph.current_revision("right") == right
     assert not graph.followers("left")
     assert not graph.followers("right")
+
+
+@pytest.mark.parametrize("child_first", [False, True])
+def test_batch_checkpoint_uses_the_matching_revision_in_either_order(child_first):
+    from erlab._provenance._graph import CapturedCheckpoint, CheckpointInputs
+
+    def inputs(key, _revisions):
+        if key == "mean":
+            return CheckpointInputs(
+                ("raw",), (CheckpointLink("data", Follow("scan"), "raw"),)
+            )
+        return CheckpointInputs()
+
+    graph = ProvenanceGraph(checkpoint_inputs=inputs)
+    graph.add_source("scan", xr.DataArray(1))
+    graph.add_source("result", xr.DataArray(1))
+    peers = (
+        CapturedCheckpoint("scan", "raw", xr.DataArray(3)),
+        CapturedCheckpoint("result", "mean", xr.DataArray(3)),
+    )
+    graph.change_history([], checkpoints=peers[::-1] if child_first else peers)
+
+    assert graph.followers("scan") == ("result",)
+    assert not graph.is_stale("result")
+    graph.adopt_checkpoint("scan", "next", xr.DataArray(4))
+    assert graph.is_stale("result")
+    assert graph.data("raw").item() == 3
+    graph.remove_entry("result")
+    assert not graph.has_revision("raw")
 
 
 def test_mixed_edit_can_reverse_a_dependency_in_one_publication(graph):

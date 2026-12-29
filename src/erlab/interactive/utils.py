@@ -5491,6 +5491,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                     changed=transaction.script_inputs != self._script_inputs
                 ):
                     self._script_inputs = transaction.script_inputs
+                    if (node := self._managed_node) is not None:
+                        node.manager._operations.register_inputs(node)
             self._discard_input_transaction(accepted=True)
             state: typing.Literal["stale", "fresh"] = (
                 "stale" if rerun_requested and not self.source_auto_update else "fresh"
