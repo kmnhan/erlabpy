@@ -5362,8 +5362,10 @@ def test_manager_extension_operation_edit_raises_when_descriptor_is_unavailable(
         )
 
 
-def test_manager_paste_detached_untrusted_script_propagates_cancel() -> None:
-    data = xr.DataArray([1.0], dims=("x",))
+def test_manager_paste_detached_untrusted_script_propagates_cancel(
+    manager_context,
+) -> None:
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     local = script(
         ScriptCodeOperation(
             label="Trusted step",
@@ -5372,26 +5374,18 @@ def test_manager_paste_detached_untrusted_script_propagates_cancel() -> None:
         start_label="Run script",
         active_name="derived",
     )
-    node = _fake_edit_node(full_data())
-    node.current_public_data = lambda: data
-    node.resolved_replay_source_data = lambda: data
-    controller = _fake_edit_controller(node)
 
     @contextlib.contextmanager
     def block_local_edit(*_args, **_kwargs):
         yield None
 
-    controller._manager._workspace_controller.local_code_edit = block_local_edit
-    controller._manager._extensions = types.SimpleNamespace(
-        execution=types.SimpleNamespace(
-            capture_replay_sources=lambda: contextlib.nullcontext(object()),
-            routine_source=None,
-        ),
-        replay_loader=lambda *_args, **_kwargs: None,
-    )
-
-    with pytest.raises(manager_widgets._TrustedProvenanceReplayCancelled):
-        controller._paste_detached_steps(node, local, where="pasting")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        manager._workspace_controller.local_code_edit = block_local_edit
+        with pytest.raises(manager_widgets._TrustedProvenanceReplayCancelled):
+            manager._provenance_edit_controller._paste_steps_into_node(node, local)
+        xr.testing.assert_identical(node.current_public_data(), data)
 
 
 def test_manager_extension_routine_editor_preserves_identity_and_cancel(

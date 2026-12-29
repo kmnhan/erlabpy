@@ -16,9 +16,9 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab._provenance import Application, FileLoad, Follow, HistoryChange
+from erlab._provenance import Application, FileLoad, HistoryChange
 from erlab._provenance._checkpoint import FileReads
-from erlab._provenance._document import SelectedSteps, bind_pasted_program
+from erlab._provenance._document import SelectedSteps
 from erlab._provenance._execution import (
     ReplayResult,
     file_load_source_status,
@@ -883,156 +883,22 @@ class _ProvenanceEditController:
         reviewed_entries: tuple[CodeTrustEntry, ...] = (),
     ) -> None:
         local = source_manager_id == self._manager._manager_record.internal_id
-        if isinstance(spec, ToolProvenanceSpec):
-            operations = self._manager._operations
-            spec = bind_pasted_program(
-                spec,
-                local=local,
-                destination_name=operations.output_name(node.uid)
-                if node.uid in operations.graph
-                else "derived",
-                destination=lambda item: (
-                    self._manager._lineage_controller._script_input_for_node(
-                        node,
-                        name=item.name,
-                        detached_input_uid=node.uid,
-                        data_role=item.data_role,
-                        source_spec=item.parsed_source_spec(),
-                    )
-                ),
+        operations = self._manager._operations
+        bound = operations.graph.bind_paste(
+            node.uid,
+            spec,
+            local=local,
+            label=self._manager._lineage_controller._input_label_for_node(node),
+        )
+        if isinstance(bound, SelectedSteps):
+            operations.paste(
+                node, bound, local=local, reviewed_entries=reviewed_entries
             )
-        if isinstance(spec, SelectedSteps):
-            self._manager._operations.paste(
-                node, spec, local=local, reviewed_entries=reviewed_entries
-            )
-        else:
-            self._paste_detached_steps(
-                node, spec, where="validating the pasted program"
-            )
-
-    def _paste_detached_steps(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        local: ToolProvenanceSpec,
-        *,
-        where: str,
-    ) -> None:
-        with (
-            self._manager._extensions.execution.capture_replay_sources()
-        ) as publication:
-            current_data = node.current_public_data()
-            replay_source_data = node.resolved_replay_source_data()
-            script_context_names = ("data", "derived")
-            current_output_name = getattr(
-                node.displayed_provenance_spec,
-                "active_name",
-                None,
-            )
-            current_output_names = (
-                (current_output_name,) if isinstance(current_output_name, str) else ()
-            )
-            if local.kind == "script" and local.replay_primary_input is not None:
-                spec = local
-            else:
-                spec = typing.cast(
-                    "ToolProvenanceSpec",
-                    compose_full_provenance(
-                        node.displayed_provenance_spec,
-                        local,
-                        script_context_names=script_context_names,
-                    ),
-                )
-            current_entries = self._provenance_code_entries(
-                node.displayed_provenance_spec,
-                node=node,
-                scope="display",
-            )
-            entries = self._provenance_code_entries(
-                spec,
-                node=node,
-                scope="display",
-                resolve_inputs=(
-                    local.kind == "script" and local.replay_primary_input is not None
-                ),
-            )
-            current_identities = {
-                entry.document_identity() for entry in current_entries
-            }
-            edited_entries = tuple(
-                entry
-                for entry in entries
-                if entry.document_identity() not in current_identities
-            )
-            with contextlib.ExitStack() as approval:
-                authorization = approval.enter_context(
-                    self._manager._workspace_controller.local_code_edit(
-                        entries, edited_entries=edited_entries, focus_on_block=True
-                    )
-                )
-                if entries and authorization is None:
-                    raise _TrustedProvenanceReplayCancelled
-                rebuilt = None
-                files = FileReads()
-                try:
-                    if (
-                        local.kind == "script"
-                        and local.replay_primary_input is not None
-                    ):
-                        lineage = self._manager._lineage_controller
-                        rebuilt = lineage._rebuild_script_provenance(
-                            local,
-                            target_node_uid=node.uid,
-                            authorization=authorization,
-                            files=files,
-                        )
-                        data = rebuilt.data
-                        spec = rebuilt.provenance_spec
-                    elif local.kind == "script":
-                        input_names = tuple(
-                            dict.fromkeys(
-                                (
-                                    *script_context_names,
-                                    *current_output_names,
-                                    *script_replay_source_input_names(local),
-                                )
-                            )
-                        )
-                        data = replay_script_provenance(
-                            local,
-                            dict.fromkeys(input_names, current_data),
-                            files=files,
-                            routine_source=(
-                                self._manager._extensions.execution.routine_source
-                            ),
-                            extension_loader_executor=(
-                                self._manager._extensions.replay_loader
-                            ),
-                            authorize=self._capability_authorizer(authorization),
-                        )
-                    else:
-                        data = self._manager._lineage_controller._apply_provenance(
-                            local,
-                            current_data,
-                            reason="paste these provenance steps",
-                            authorization=authorization,
-                        )
-                    erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(data)
-                except _TrustedProvenanceReplayCancelled:
-                    raise
-                except Exception as exc:
-                    raise _ProvenanceReplayFailure(where, exc) from exc
-
-                edit = _ValidatedProvenanceEdit(
-                    node=node,
-                    scope="display",
-                    data=data,
-                    spec=spec,
-                    filter_operation=None,
-                    files=files,
-                    replay_result=rebuilt,
-                    replay_source_data=replay_source_data,
-                )
-                self._publish_history((), (edit,), publication, approval)
+            return
+        self._apply_candidates(
+            (_ProvenanceCandidate(node, "display", bound, retain_active_filter=False),),
+            where="validating the pasted program",
+        )
 
     def can_delete_row(
         self,
@@ -3890,7 +3756,13 @@ class _ProvenanceEditController:
         scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
     ) -> tuple[tuple[typing.Any, ...], tuple[typing.Any, ...]]:
-        entries = self._provenance_code_entries(candidate, node=node, scope=scope)
+        entries = self._provenance_code_entries(
+            candidate,
+            node=node,
+            scope=scope,
+            resolve_inputs=True,
+            prefer_recorded_revisions=True,
+        )
         if not entries:
             return (), ()
         current = (
@@ -4183,13 +4055,14 @@ class _ProvenanceEditController:
             return ReplayResult(self._replay_file_candidate(spec, files=files), spec)
         if spec.is_live_source:
             selection = None
-            if scope == "source" and (parent := node.image_source_uid) is not None:
-                parent_data = node.image_source().current_source_data()
+            if scope == "source":
                 graph = self._manager._operations.graph
-                selection = (
-                    graph.selection_input(Follow(parent)).with_selection(spec),
-                    parent_data,
-                )
+                source = graph.image_input(node.uid)
+                if source is None:
+                    raise ValueError("The selection has no parent input.")
+                binding = graph.selection_input(source).with_selection(spec)
+                parent_data = graph.accepted_data(source)
+                selection = (binding, parent_data)
             else:
                 parent_data = node.resolved_replay_source_data()
             if parent_data is None:

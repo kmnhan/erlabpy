@@ -4419,6 +4419,7 @@ def test_authored_paste_uses_the_accepted_display(manager_context, monkeypatch):
         xr.testing.assert_identical(node.current_public_data(), expected)
         select_tools(manager, [1])
         manager._update_info()
+        monkeypatch.setattr(manager, "_prompt_replay_input_name", lambda _: "data")
         xr.testing.assert_identical(
             _replay_full_copy(manager, scan, monkeypatch)["result"], expected
         )

@@ -1957,7 +1957,6 @@ class _MetadataEditorController(QtCore.QObject):
             ):
                 continue
             operation = edit.field.operation(edit.value)
-            operation.apply(current)
             if match is not None:
                 ref, original = match
                 replacement = replacements.get(ref, original)

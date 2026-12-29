@@ -4007,6 +4007,8 @@ class ProvenanceGraph:
         publication: _Publication | None = None,
         rollback: ExitStack | None = None,
     ) -> _EntryResult | None:
+        if publication is None and self.has_calculation(entry_id):
+            raise ValueError("A checkpoint cannot replace an accepted calculation.")
         source_id = stored.record.revision_id
         # A batch can restore the same saved input in several windows. Their
         # roots and the weak revision index must refer to the same record.
@@ -4735,6 +4737,67 @@ class ProvenanceGraph:
             check_current=check_current,
         )
         return revision_id
+
+    def bind_paste(
+        self,
+        uid: str,
+        spec: SelectedSteps | ToolProvenanceSpec,
+        *,
+        local: bool,
+        label: str,
+    ) -> SelectedSteps | ToolProvenanceSpec:
+        """Bind both structured and authored clipboards to the accepted destination."""
+        from erlab._provenance._document import SelectedSteps, bind_pasted_program
+        from erlab._provenance._model import compose_full_provenance
+
+        if isinstance(spec, SelectedSteps):
+            return spec
+        name = "derived"
+        if uid in self and self.checkpoints is not None:
+            name = self.checkpoints.output_name(self.current_revision(uid))
+        bound = bind_pasted_program(
+            spec,
+            local=local,
+            destination_name=name,
+            destination=lambda item: self.named_input(
+                uid,
+                name=item.name,
+                label=label,
+                role=item.data_role,
+                selection=item.parsed_source_spec(),
+                detached=True,
+            ),
+        )
+        if isinstance(bound, SelectedSteps) or bound.replay_primary_input is not None:
+            return bound
+        # The program must read this display, including its filter. Never turn
+        # native operations back into steps in the pasted script.
+        seed = self.named_input(
+            uid, name=name, label=label, role="displayed", detached=True
+        )
+        parent = self._program_root(seed.revision_id) if seed.revision_id else None
+        composed = compose_full_provenance(
+            parent, bound, script_context_names=("data", "derived")
+        )
+        if composed is None:
+            raise ValueError("The clipboard has no operations")
+        return composed
+
+    def _program_root(self, key: str) -> ToolProvenanceSpec:
+        """Use an exact revision at the boundary of an external program."""
+        from erlab._provenance._model import ScriptInput, script
+
+        name = "data" if self.checkpoints is None else self.checkpoints.output_name(key)
+        return script(
+            start_label="Start from parent data",
+            active_name=name,
+            root_input=ScriptInput(
+                name=name,
+                follow_source=False,
+                revision_id=key,
+                resolved_revision_id=key,
+            ),
+        )
 
     def paste(
         self,
@@ -6618,6 +6681,14 @@ class ProvenanceGraph:
         if pending:
             sources = self._source_dependencies(pending, missing_only=True)
             yield from TopologicalSorter(sources).static_order()
+
+    def accepted_data(self, source: Follow) -> xr.DataArray:
+        """Use the same accepted operand in an editor and a calculation."""
+        if self.has_source(source.entry_id):
+            return self.data(self._bound_revision(source))
+        if self._resources is None or source.tool_output_id is not None:
+            raise ValueError("The requested input is not available")
+        return self._resources.initial_data(source.entry_id, source.role)
 
     def named_input(
         self,
@@ -9395,11 +9466,7 @@ class ProvenanceGraph:
             replay_file_provenance,
             replay_program,
         )
-        from erlab._provenance._model import (
-            ScriptInput,
-            compose_display_provenance,
-            script,
-        )
+        from erlab._provenance._model import compose_display_provenance
         from erlab._provenance._trust import provenance_code_trust_entries
 
         host = self._resources
@@ -9447,18 +9514,9 @@ class ProvenanceGraph:
                     routine_source=self._routine_source,
                     authorization=authorize(entries),
                 )
-                name = "data" if store is None else store.output_name(parent)
-                seed = script(
-                    start_label="Start from parent data",
-                    active_name=name,
-                    root_input=ScriptInput(
-                        name=name,
-                        follow_source=False,
-                        revision_id=parent,
-                        resolved_revision_id=parent,
-                    ),
+                spec = compose_display_provenance(
+                    self._program_root(parent), spec, parent_data=raw
                 )
-                spec = compose_display_provenance(seed, spec, parent_data=raw)
             elif spec.kind == "file":
                 data = replay_file_provenance(
                     spec,

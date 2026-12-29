@@ -863,7 +863,11 @@ class _ManagedOperations(QtCore.QObject):
     ) -> None:
         """Bind a legacy displayed value once to its captured revision."""
         uid = node.uid
-        if uid in self._installing or self._tokens.get(uid) == node.snapshot_token:
+        if (
+            uid in self._installing
+            or self.graph.has_calculation(uid)
+            or self._tokens.get(uid) == node.snapshot_token
+        ):
             return
         if (tool := node.tool_window) is not None and tool._uses_graph():
             # Only attachment and accepted runs can supply an editor revision.
@@ -1037,6 +1041,9 @@ class _ManagedOperations(QtCore.QObject):
         node = self.manager._tool_graph.nodes.get(uid)
         return None if node is None or node.is_imagetool else node.tool_script_inputs
 
+    def initial_data(self, uid: str, role: ScriptInputDataRole) -> xr.DataArray:
+        return self.manager._node_for_target(uid).data_for_role(role)
+
     def reader_revision(self, uid: str, role: ScriptInputDataRole) -> str:
         return self.manager._node_for_target(uid).revision_id_for_role(
             role, owner="reader"
@@ -1203,13 +1210,9 @@ class _ManagedOperations(QtCore.QObject):
         store.release_graph_result(revision)
 
     def current_history(self, node: _ManagedWindowNode) -> str | None:
-        """Only a live ImageTool display can change independently of its graph row."""
+        """Expose accepted history outside the host's tentative installation."""
         uid = node.uid
-        if (
-            self.graph.has_recorded_derivation(uid)
-            and uid not in self._installing
-            and (not node.is_imagetool or self._tokens.get(uid) == node.snapshot_token)
-        ):
+        if uid not in self._installing and self.graph.has_recorded_derivation(uid):
             return self.graph.current_revision(uid)
         return None
 
