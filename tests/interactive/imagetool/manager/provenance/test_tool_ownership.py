@@ -2823,6 +2823,29 @@ def _open_fit_scan(manager, tmp_path):
     return _open_file_scan(manager, tmp_path, scan)
 
 
+def test_calculation_uses_the_accepted_input_after_window_cache_changes(
+    manager_context, monkeypatch
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        source = manager._node_for_target(index)
+        operations = manager._operations
+        operations.observe(source)
+        graph = operations.graph
+        accepted = graph.current_revision(source.uid)
+        monkeypatch.setattr(source, "_snapshot_token", "another-view")
+        monkeypatch.setattr(source, "_source_snapshot_token", "another-view")
+        monkeypatch.setattr(source, "_window_data", lambda *a, **kw: scan + 100)
+
+        child = _renamed_child(manager, source.uid)
+
+        xr.testing.assert_identical(_value(graph, child), scan.rename("dependent"))
+        assert graph.current_revision(source.uid) == accepted
+
+
 def test_rename_reads_the_graph_input(manager_context, tmp_path, monkeypatch):
     with manager_context() as manager:
         index, scan, _ = _open_fit_scan(manager, tmp_path)
@@ -6590,6 +6613,36 @@ def test_workspace_approval_observes_the_committed_edit(manager_context, monkeyp
         assert current != before
         assert reviewed == [current]
         assert observed == [current]
+
+
+def test_restore_filter_uses_one_graph_calculation(manager_context, monkeypatch):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        source = manager._node_for_target(index)
+        uid = _renamed_child(manager, source.uid)
+        area = manager._node_for_target(uid).slicer_area
+        graph = manager._operations.graph
+        op = BoxcarFilterOperation(size={"x": 3})
+        expected = op.apply(scan.rename("dependent"))
+        area.apply_filter_operation(op)
+        state = area.state
+        area.apply_filter_operation(None)
+        calls = []
+        evaluate = BoxcarFilterOperation.evaluate
+
+        def count(operation, operands):
+            calls.append(operation)
+            return evaluate(operation, operands)
+
+        monkeypatch.setattr(BoxcarFilterOperation, "evaluate", count)
+        area.state = state
+        assert calls == [op]
+        assert graph.display_filter(uid).operation == op
+        xr.testing.assert_identical(_value(graph, uid), expected)
+        xr.testing.assert_identical(area.displayed_data, expected)
 
 
 def test_accepted_filter_never_imports_plot_pixels(manager_context, tmp_path):
