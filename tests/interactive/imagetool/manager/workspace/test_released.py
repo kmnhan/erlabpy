@@ -450,8 +450,8 @@ def test_reload_uses_last_display_of_removed_scan(
             _open(manager, path)
         select_tools(manager, [1])
         manager._update_info()
-        assert manager.reload_action.isEnabled()
-        manager.reload_action.trigger()
+        assert not manager.reload_action.isVisible()
+        manager.reload_selected()
         xr.testing.assert_identical(
             manager._node_for_target(1).current_public_data(), expected
         )

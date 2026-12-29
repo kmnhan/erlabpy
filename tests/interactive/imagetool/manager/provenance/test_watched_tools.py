@@ -284,7 +284,7 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
 @pytest.mark.parametrize("replace", [True, False], ids=["reopen", "import"])
 @pytest.mark.parametrize("closed", [True, False], ids=["closed", "open"])
 def test_watched_and_file_inputs_after_workspace_transfer(
-    manager_context, qtbot, tmp_path, monkeypatch, replace, closed
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog, replace, closed
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
@@ -398,7 +398,7 @@ def test_watched_and_file_inputs_after_workspace_transfer(
         manager.tree_view.clearSelection()
         select_tools(manager, [target.index])
         manager._update_actions()
-        manager.reload_action.trigger()
+        accept_dialog(manager.reload_action.trigger)
         reloaded = check_result(
             target, updated - effective, "current", live=latest if replace else None
         )

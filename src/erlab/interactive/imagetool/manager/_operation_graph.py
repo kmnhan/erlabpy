@@ -2940,8 +2940,8 @@ class _ManagedOperations(QtCore.QObject):
             label += f" ({binding.selector})"
         return label
 
-    def reload_paths(self, uid: str) -> Iterator[str]:
-        """Find files that Reload reads, including through older named inputs."""
+    def reload_scope(self, uid: str) -> Iterator[Follow | str]:
+        """Resolve file names for imported programs in the graph's reload plan."""
         graph = self.graph
 
         def skip_recorded(item: ScriptInput) -> bool:
@@ -2954,15 +2954,18 @@ class _ManagedOperations(QtCore.QObject):
                 )
             )
 
-        pending = [uid]
-        visited = set()
-        while pending:
-            target = pending.pop()
-            if target in visited:
-                continue
-            visited.add(target)
-            if not graph.has_recipe(target):
-                node = self.manager._tool_graph.nodes.get(target)
+        for source in graph.reload_sources(uid):
+            if isinstance(source, FileSource):
+                yield source.path
+            elif isinstance(source, EarlierStep):
+                yield from self.revisions.file_paths(
+                    source.revision_id, skip_producer=skip_recorded
+                )
+            else:
+                yield source
+                if graph.has_recipe(source.entry_id):
+                    continue
+                node = self.manager._tool_graph.nodes.get(source.entry_id)
                 if (
                     node is not None
                     and node.is_imagetool
@@ -2971,19 +2974,12 @@ class _ManagedOperations(QtCore.QObject):
                     yield from self.revisions.file_paths(
                         node.persistence_provenance_spec, skip_producer=skip_recorded
                     )
-            if not graph.has_calculation(target):
-                pending.extend(graph.live_sources(target))
-                continue
-            plan = graph.plan_update(target, command="reload")
-            for load in plan.file_loads:
-                yield load.source.path
-            for earlier in plan.earlier_steps:
-                if not graph.has_producer(earlier.revision_id):
-                    yield from self.revisions.file_paths(
-                        earlier.revision_id, skip_producer=skip_recorded
-                    )
-            pending.extend(key for key in plan.entries if not graph.has_recipe(key))
-            pending.extend(key for key, _ in plan.current_inputs)
+
+    def reload_paths(self, uid: str) -> Iterator[str]:
+        return (item for item in self.reload_scope(uid) if isinstance(item, str))
+
+    def has_reload_file(self, uid: str) -> bool:
+        return next(self.reload_paths(uid), None) is not None
 
     def reload_problem(self, uid: str) -> str | None:
         has_file = False

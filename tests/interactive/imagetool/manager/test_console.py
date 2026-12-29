@@ -3155,7 +3155,7 @@ def test_manager_console_user_functions_record_only_operations_run(
         InteractiveShell.clear_instance()
 
 
-def test_manager_console_derived_tool_reload_action_routes_to_manager(
+def test_console_result_updates_without_a_disk_source(
     qtbot,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -3191,8 +3191,9 @@ def test_manager_console_derived_tool_reload_action_routes_to_manager(
         assert derived.slicer_area.reloadable
         menu_bar = typing.cast("typing.Any", derived.menuBar())
         menu_bar._file_menu_visibility()
-        assert derived.slicer_area.reload_act.isVisible()
-        derived.slicer_area.reload_act.trigger()
+        assert not derived.slicer_area.reload_act.isVisible()
+        manager._set_metadata_node(manager._node_for_target(2))
+        manager.metadata_provenance_page.update_button.click()
 
         xr.testing.assert_identical(
             derived.slicer_area.data,
@@ -3993,9 +3994,11 @@ def test_manager_reload_script_inputs_replaces_compatible_and_preserves_cursor(
         manager.tree_view.deselect_all()
         select_tools(manager, [2])
         manager._update_actions()
-        assert manager.reload_action.isVisible()
-        assert manager.reload_action.isEnabled()
-        assert manager.tree_view._menu.actions().count(manager.reload_action) == 1
+        assert not manager.reload_action.isVisible()
+        assert manager.source_update_action.isVisible()
+        assert (
+            manager.tree_view._menu.actions().count(manager.source_update_action) == 1
+        )
         assert not hasattr(manager, "rebuild_inputs_action")
         badge_rect, badge_index = dependency_status_badge(manager, 2)
         delegate = typing.cast(
@@ -4011,15 +4014,14 @@ def test_manager_reload_script_inputs_replaces_compatible_and_preserves_cursor(
         manager.tree_view.deselect_all()
         select_tools(manager, [0])
 
-        def _cancel_reload(dialog: QtWidgets.QDialog) -> None:
-            assert isinstance(dialog, QtWidgets.QMessageBox)
-            cancel_button = dialog.button(QtWidgets.QMessageBox.StandardButton.Cancel)
-            assert cancel_button is not None
-            cancel_button.click()
+        def check_changed_input(dialog):
+            assert "ImageTool 0" in dialog.informativeText()
+            assert "ImageTool 1" not in dialog.informativeText()
+            dialog.reject()
 
         accept_dialog(
             lambda: click_tree_view_pos(manager.tree_view, badge_rect.center()),
-            accept_call=_cancel_reload,
+            accept_call=check_changed_input,
         )
         xr.testing.assert_identical(
             manager.get_imagetool(2).slicer_area.data,
@@ -4029,7 +4031,8 @@ def test_manager_reload_script_inputs_replaces_compatible_and_preserves_cursor(
         assert manager._tool_graph.root_wrappers[2].snapshot_token == before_token
 
         accept_dialog(
-            lambda: click_tree_view_pos(manager.tree_view, badge_rect.center())
+            lambda: click_tree_view_pos(manager.tree_view, badge_rect.center()),
+            accept_call=lambda dialog: dialog.update_button.click(),
         )
 
         xr.testing.assert_identical(
@@ -4377,8 +4380,8 @@ def test_manager_reload_script_inputs_after_workspace_roundtrip(
         manager.tree_view.deselect_all()
         select_tools(manager, [2])
         manager._update_actions()
-        assert manager.reload_action.isVisible()
-        assert manager.reload_action.isEnabled()
+        assert not manager.reload_action.isVisible()
+        assert manager.source_update_action.isVisible()
         manager.reload_selected()
 
         xr.testing.assert_identical(
@@ -4776,8 +4779,8 @@ def test_manager_reload_script_inputs_missing_parent_uses_captured_input(
         select_tools(manager, [2])
         manager._update_actions()
 
-        assert manager.reload_action.isVisible()
-        assert manager.reload_action.isEnabled()
+        assert not manager.reload_action.isVisible()
+        assert manager.source_update_action.isVisible()
         assert manager._lineage_controller._node_can_reload_script_inputs(wrapper)
         manager.reload_selected()
 
@@ -5086,7 +5089,7 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
         derived_wrapper.set_displayed_provenance(nested_spec)
         tooltip = manager.dependency_status_tooltip_for_uid(derived_uid)
         assert tooltip is not None
-        assert "Recorded source files found" in tooltip
+        assert manager.dependency_status_for_uid(derived_uid) == "missing"
 
         child_revision = manager._provenance_revisions.add(data0, file_spec)
         fake_child = types.SimpleNamespace(
@@ -5110,47 +5113,6 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
 
         monkeypatch.setattr(manager_mainwindow.QtWidgets, "QMessageBox", FakeMessageBox)
         FakeMessageBox.instances.clear()
-        manager._lineage_controller._show_dependency_reload_dialog(0)
-        assert not FakeMessageBox.instances
-
-        with monkeypatch.context() as patch:
-            patch.setattr(manager, "dependency_status_for_uid", lambda _uid: "current")
-            patch.setattr(
-                manager, "dependency_input_summary_for_uid", lambda _uid: None
-            )
-            patch.setattr(
-                manager._lineage_controller,
-                "_node_can_reload_script_inputs",
-                lambda _node: False,
-            )
-            manager._lineage_controller._show_dependency_reload_dialog(0)
-        assert (
-            FakeMessageBox.instances[-1].standard_buttons
-            is FakeMessageBox.StandardButton.Close
-        )
-
-        reload_targets: list[int | str] = []
-        with monkeypatch.context() as patch:
-            patch.setattr(manager, "dependency_status_for_uid", lambda _uid: "changed")
-            patch.setattr(
-                manager, "dependency_input_summary_for_uid", lambda _uid: "details"
-            )
-            patch.setattr(
-                manager._lineage_controller,
-                "_node_can_reload_script_inputs",
-                lambda _node: True,
-            )
-            patch.setattr(
-                manager._lineage_controller,
-                "_reload_target",
-                lambda target: reload_targets.append(target),
-            )
-            FakeMessageBox.clicked_index = 0
-            manager._lineage_controller._show_dependency_reload_dialog(0)
-            FakeMessageBox.clicked_index = 1
-            manager._lineage_controller._show_dependency_reload_dialog(0)
-        assert reload_targets == [0]
-
         for clicked_index, expected in (
             (0, "replace"),
             (1, "new"),
@@ -5171,18 +5133,6 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
         )
         assert "Current dims" in details
         assert "Reloaded dims" in details
-
-        with monkeypatch.context() as patch:
-            patch.setattr(manager, "target_from_slicer_area", lambda _area: None)
-            assert not manager._script_reload_from_slicer_area(object(), execute=False)
-        with monkeypatch.context() as patch:
-            patch.setattr(manager, "target_from_slicer_area", lambda _area: 0)
-            patch.setattr(
-                manager._lineage_controller,
-                "_node_can_reload_script_inputs",
-                lambda _node: True,
-            )
-            assert manager._script_reload_from_slicer_area(object(), execute=False)
 
         lineage = manager._lineage_controller
         non_imagetool_node = types.SimpleNamespace(is_imagetool=False)
@@ -5252,35 +5202,6 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
         )
         assert lineage._node_reload_unavailable_reason(script_file_input_node) is None
 
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                manager._lineage_controller,
-                "_selected_reload_candidates",
-                lambda: None,
-            )
-            manager.reload_selected()
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                manager._lineage_controller,
-                "_selected_reload_candidates",
-                lambda: ([0], {}, "blocked"),
-            )
-            assert manager._lineage_controller._selected_reload_candidates() == (
-                [0],
-                {},
-                "blocked",
-            )
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                manager._lineage_controller,
-                "_selected_reload_candidates",
-                lambda: ([0], {}, None),
-            )
-            assert manager._lineage_controller._selected_reload_candidates() == (
-                [0],
-                {},
-                None,
-            )
         with monkeypatch.context() as patch:
             patch.setattr(
                 manager,
@@ -5441,8 +5362,7 @@ def test_manager_reload_raw_self_replacement_uses_captured_input(
         select_tools(manager, [0])
         manager._update_actions()
         assert manager._lineage_controller._node_can_reload_script_inputs(wrapper)
-        assert manager.reload_action.isVisible()
-        assert manager.reload_action.isEnabled()
+        assert not manager.reload_action.isVisible()
 
         manager.reload_selected()
 
@@ -5581,8 +5501,7 @@ def test_manager_reload_data_explains_non_replayable_script_provenance(
         select_tools(manager, [0])
         manager._update_actions()
 
-        assert manager.reload_action.isVisible()
-        assert manager.reload_action.isEnabled()
+        assert not manager.reload_action.isVisible()
         copied: list[str] = []
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
         manager._set_metadata_node(wrapper)
@@ -5908,3 +5827,77 @@ def test_edit_shared_expression_uses_each_selected_owners_input(
         xr.testing.assert_equal(tools[index + 2].data, data**2 + 7)
         uid = targets[index][0]
         assert graph.followed_entries(uid) == {manager._node_for_target(index).uid}
+
+
+@pytest.mark.parametrize("route", ["menu", "badge", "panel", "auto"])
+def test_root_update_uses_loaded_input(console_source, qtbot, accept_dialog, route):
+    manager, tools, scan = console_source
+    manager.show()
+    tools.itool(-tools[0], manager=True, execute=False)
+    result = manager._node_for_target(1)
+    graph = manager._operations.graph
+    tools[0].replace(scan + 5)
+    manager.tree_view.clearSelection()
+    select_tools(manager, [1])
+    manager._update_info()
+    manager._update_actions()
+    page = manager.metadata_provenance_page
+    assert graph.is_stale(result.uid)
+    assert not manager.reload_action.isVisible()
+    assert manager.source_update_action.isVisible()
+    assert not page.update_button.isHidden()
+    if route == "panel":
+        page.update_button.click()
+    elif route == "auto":
+        page.auto_check.click()
+    else:
+
+        def click():
+            if route == "menu":
+                manager.source_update_action.trigger()
+            else:
+                rect, _ = dependency_status_badge(manager, result.index)
+                click_tree_view_pos(manager.tree_view, rect.center())
+
+        accept_dialog(click, accept_call=lambda dialog: dialog.update_button.click())
+    qtbot.wait_until(lambda: not graph.is_stale(result.uid))
+    xr.testing.assert_identical(tools[1].data, -(scan + 5))
+    assert graph.auto_enabled(result.uid) == (route == "auto")
+
+
+def test_result_update_and_file_reload_are_distinct(
+    qtbot, tmp_path, manager_context, accept_dialog
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        manager.show()
+        open_netcdf_scans(qtbot, manager, [path])
+        tools = manager_console.ToolsNamespace(manager)
+        tools.itool(-tools[0], manager=True, execute=False)
+        result = manager._node_for_target(1)
+        manager.rename_imagetool(0, "renamed")
+        manager.tree_view.clearSelection()
+        select_tools(manager, [1])
+        manager._update_info()
+        manager._update_actions()
+        graph = manager._operations.graph
+        assert graph.is_stale(result.uid)
+        assert manager.reload_action.isVisible()
+        replacement = tmp_path / "new.h5"
+        (scan + 10).to_netcdf(replacement, engine="h5netcdf")
+        replacement.replace(path)
+        manager.metadata_provenance_page.update_button.click()
+        xr.testing.assert_identical(tools[1].data, -scan.rename("renamed"))
+        current = graph.current_revision(result.uid)
+
+        def cancel(box):
+            assert path.name in box.informativeText()
+            assert result.display_text in box.informativeText()
+            box.reject()
+
+        accept_dialog(manager.reload_action.trigger, accept_call=cancel)
+        assert graph.current_revision(result.uid) == current
+        accept_dialog(manager.reload_action.trigger)
+        xr.testing.assert_identical(tools[1].data, -(scan + 10).rename("renamed"))

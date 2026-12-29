@@ -49,7 +49,6 @@ from erlab.interactive.imagetool.manager._revisions import (
     _remap_provenance_revision_ids,
 )
 from erlab.interactive.imagetool.manager._widgets import (
-    _DEPENDENCY_STATUS_BADGES,
     _DEPENDENCY_STATUS_LABELS,
     _DEPENDENCY_STATUS_TOOLTIPS,
     _ProvenanceReplayResult,
@@ -166,31 +165,29 @@ class _LineageController:
         return _DEPENDENCY_STATUS_LABELS[status]
 
     def dependency_status_badge_for_uid(self, uid: str) -> str | None:
+        graph = self._manager._operations.graph
+        state = graph.source_state(uid)
+        if state == "unavailable":
+            return "Unavailable"
+        if state == "stale":
+            return "Stale"
         status = self._manager.dependency_status_for_uid(uid)
-        if status is None:
-            return None
-        return _DEPENDENCY_STATUS_BADGES.get(status)
+        if status == "missing":
+            return "Closed"
+        return "Auto" if status is not None and graph.auto_enabled(uid) else None
 
     def dependency_status_tooltip_for_uid(self, uid: str) -> str | None:
         status = self._manager.dependency_status_for_uid(uid)
-        if status is None:
-            return None
-        tooltip = _DEPENDENCY_STATUS_TOOLTIPS[status]
-        node = self._manager._tool_graph.nodes.get(uid)
-        problem = None if node is None else self._dependency_reload_problem(node)
-        if node is not None and problem is None:
-            tooltip += " Click for Reload Data options."
         graph = self._manager._operations.graph
-        if graph.has_calculation(uid):
-            if status == "missing":
-                if graph.is_stale(uid):
-                    tooltip += " The result also needs an update."
-                tooltip += " Refresh uses the last values from closed windows."
-            if problem:
-                tooltip += f" {problem}"
-        elif status == "missing" and self._missing_dependencies_have_recorded_file(uid):
-            tooltip += " Recorded source files found for at least one missing input."
-        return tooltip
+        if graph.source_state(uid) == "unavailable":
+            return "Update unavailable. Click for details."
+        if status == "missing":
+            return "Update uses the last available data from the closed window."
+        if graph.source_state(uid) == "stale":
+            return "Click to update this result from its current inputs."
+        if graph.auto_enabled(uid):
+            return "Automatic updates enabled. Click to change this setting."
+        return None if status is None else _DEPENDENCY_STATUS_TOOLTIPS[status]
 
     def dependency_input_summary_for_uid(self, uid: str) -> str | None:
         operations = self._manager._operations
@@ -211,43 +208,6 @@ class _LineageController:
         if not self._node_can_reload_script_inputs(node):
             return "The recorded provenance is not complete enough to replay."
         return None
-
-    def _show_dependency_reload_dialog(self, target: int | str) -> None:
-        node = self._manager._node_for_target(target)
-        status = self._manager.dependency_status_for_uid(node.uid)
-        if status is None:
-            return
-
-        details = self._manager.dependency_input_summary_for_uid(node.uid)
-        msg_box = QtWidgets.QMessageBox(self._manager)
-        msg_box.setWindowTitle("Reload Data")
-        if details:
-            msg_box.setDetailedText(details)
-
-        if (problem := self._dependency_reload_problem(node)) is not None:
-            msg_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
-            msg_box.setText("This result cannot be reloaded from its recorded inputs.")
-            msg_box.setInformativeText(problem)
-            msg_box.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Close)
-            msg_box.exec()
-            return
-
-        msg_box.setIcon(QtWidgets.QMessageBox.Icon.Question)
-        if status == "changed":
-            msg_box.setText("Reload this result from the current inputs?")
-        else:
-            msg_box.setText("Reload this result from its recorded inputs?")
-        msg_box.setInformativeText(
-            "The current ImageTool data will be replaced only if reload succeeds."
-        )
-        reload_button = msg_box.addButton(
-            "Reload Data", QtWidgets.QMessageBox.ButtonRole.AcceptRole
-        )
-        msg_box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
-        msg_box.setDefaultButton(typing.cast("QtWidgets.QPushButton", reload_button))
-        msg_box.exec()
-        if msg_box.clickedButton() is reload_button:
-            self._reload_target(target)
 
     def _file_load_source_unavailable_reason(
         self,
@@ -308,27 +268,6 @@ class _LineageController:
                 f"{label} could not be validated. Open Manage Extensions for details."
             )
         return None
-
-    def _missing_dependencies_have_recorded_file(self, uid: str) -> bool:
-        missing = {
-            (ref.name, ref.source.entry_id, ref.snapshot_token, ref.source.role)
-            for ref in self._manager._operations.graph.declared_inputs(uid)
-            if ref.source.entry_id not in self._manager._tool_graph.nodes
-        }
-        if not missing:
-            return False
-        inputs = self._manager._tool_graph.nodes[uid].dependency_inputs
-        revisions = self._manager._provenance_revisions
-        matching_inputs = (
-            item
-            for item in revisions.script_inputs(inputs)
-            if (item.name, item.node_uid, item.node_snapshot_token, item.data_role)
-            in missing
-        )
-        return any(
-            pathlib.Path(path).exists()
-            for path in revisions.file_paths(matching_inputs)
-        )
 
     def _refresh_dependency_dependents(self, uid: str) -> None:
         graph = self._manager._operations.graph
@@ -819,13 +758,10 @@ class _LineageController:
                 else self._manager._tool_graph.nodes.get(source_uid)
             )
             if source is not None:
-                boundary = source
-                if not source.tool_script_inputs and not isinstance(
-                    source, _ImageToolWrapper
-                ):
-                    boundary = None
-                    if source.is_imagetool:
-                        boundary = self._reload_boundary_for_child(source.uid) or source
+                graph = self._manager._operations.graph
+                boundary = self._manager._tool_graph.nodes.get(
+                    graph.reload_target(source.uid)
+                )
                 if boundary is not None:
                     action_count = len(actions)
                     previous_live_uids = set(live_uids)
@@ -947,7 +883,7 @@ class _LineageController:
                 node if tool is not None and tool._source_refresh_deferred else None
             )
             if blocker is None and not isinstance(node, _ImageToolWrapper):
-                boundary = self._reload_boundary_for_child(uid)
+                boundary = self._manager._tool_graph.nodes.get(graph.reload_target(uid))
                 boundary_tool = None if boundary is None else boundary.tool_window
                 if boundary_tool is not None and boundary_tool._source_refresh_deferred:
                     blocker = boundary
@@ -1301,21 +1237,6 @@ class _LineageController:
             return "The source file does not have loader information."
         return None
 
-    def _script_reload_from_slicer_area(
-        self,
-        slicer_area: erlab.interactive.imagetool.viewer.ImageSlicerArea,
-        *,
-        execute: bool,
-    ) -> bool:
-        target = self._manager.target_from_slicer_area(slicer_area)
-        if target is None:
-            return False
-        if not self._node_can_reload_script_inputs(
-            self._manager._node_for_target(target)
-        ):
-            return False
-        return not execute or self._reload_target(target)
-
     def _provenance_source_uids(self, nodes: Iterable[_ManagedWindowNode]) -> set[str]:
         """Find source windows, including closed windows in a recorded input."""
         pending: list[ScriptInput] = []
@@ -1536,11 +1457,67 @@ class _LineageController:
             attrs.update(updates)
             node.update_pending_workspace_payload_attrs(attrs)
 
+    def confirm_disk_reload(self, uids: Sequence[str]) -> bool:
+        """Name the files and results of a derived reload before reading data."""
+        graph = self._manager._operations.graph
+        files: dict[str, None] = {}
+        windows: dict[str, None] = {}
+        for uid in uids:
+            found = False
+            for source in self._manager._operations.reload_scope(uid):
+                if isinstance(source, Follow):
+                    windows[source.entry_id] = None
+                else:
+                    files[source] = None
+                    found = True
+            if not found:
+                erlab.interactive.utils._show_reload_unavailable_dialog(
+                    self._manager,
+                    "This item has no source file. Use Update for changed inputs.",
+                )
+                return False
+        if not any(graph.dependency_status(uid) is not None for uid in uids) and len(
+            windows
+        ) == len(uids):
+            return True
+
+        nodes = self._manager._tool_graph.nodes
+        names = [nodes[key].display_text for key in windows if key in nodes]
+        dialog = QtWidgets.QMessageBox(self._manager)
+        dialog.setWindowTitle("Reload from disk")
+        dialog.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        dialog.setText("Reload the source files and update these results?")
+        dialog.setInformativeText(
+            "Files\n" + "\n".join(files) + "\n\nWindows\n" + "\n".join(names)
+        )
+        reload_button = dialog.addButton(
+            "Reload", QtWidgets.QMessageBox.ButtonRole.AcceptRole
+        )
+        dialog.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(reload_button)
+        dialog.exec()
+        return dialog.clickedButton() is reload_button and all(
+            key in nodes for key in uids
+        )
+
+    def request_disk_reload(self) -> None:
+        self.reload_selected(
+            disk_targets=(
+                *self._manager.tree_view.selected_imagetool_indices,
+                *self._manager.tree_view.selected_childtool_uids,
+            )
+        )
+
     def _selected_reload_candidates(
-        self,
+        self, targets: Sequence[int | str] | None = None
     ) -> tuple[list[int | str], dict[int | str, list[str]], str | None] | None:
-        selected_roots = self._manager.tree_view.selected_imagetool_indices
-        selected_children = self._manager.tree_view.selected_childtool_uids
+        if targets is None:
+            targets = (
+                *self._manager.tree_view.selected_imagetool_indices,
+                *self._manager.tree_view.selected_childtool_uids,
+            )
+        selected_roots = [target for target in targets if isinstance(target, int)]
+        selected_children = [target for target in targets if isinstance(target, str)]
         if not selected_roots and not selected_children:
             return None
 
@@ -1572,62 +1549,33 @@ class _LineageController:
 
         return reload_targets, child_targets, None
 
-    def _reload_boundary_for_child(
-        self, uid: str
-    ) -> _ImageToolWrapper | _ManagedWindowNode | None:
-        try:
-            current: _ImageToolWrapper | _ManagedWindowNode = self._manager._child_node(
-                uid
-            )
-        except KeyError:
-            return None
-        if not current.has_source_binding:
-            return None
-
-        reload_boundary: _ImageToolWrapper | _ManagedWindowNode | None = None
-        while True:
-            if (
-                self._manager._operations.graph.has_calculation(current.uid)
-                or current.tool_script_inputs
-            ):
-                return current
-            if (
-                current.is_imagetool
-                and self._node_reload_unavailable_reason(current) is None
-            ):
-                reload_boundary = current
-            if not current.is_imagetool or not current.has_source_binding:
-                break
-            try:
-                current = current.image_source()
-            except KeyError:
-                break
-        return reload_boundary
-
     def _reload_target_for_child(self, uid: str) -> int | str | None:
-        if self._manager._operations.graph.has_calculation(uid):
-            return uid
-        boundary = self._reload_boundary_for_child(uid)
-        if boundary is None:
+        graph = self._manager._operations.graph
+        target = graph.reload_target(uid)
+        node = self._manager._tool_graph.nodes.get(target)
+        if node is None:
             return None
-        if boundary.tool_script_inputs and not boundary.can_reload_source_data():
+        if graph.has_calculation(target):
+            return node.index if isinstance(node, _ImageToolWrapper) else target
+        if not node.is_imagetool:
+            return target if node.can_reload_source_data() else None
+        if self._node_reload_unavailable_reason(node) is not None:
             return None
-        if isinstance(boundary, _ImageToolWrapper):
-            return boundary.index
-        return boundary.uid
+        return node.index if isinstance(node, _ImageToolWrapper) else target
 
     def _reload_unavailable_reason_for_child(self, uid: str) -> str:
         try:
-            current = self._manager._child_node(uid)
+            self._manager._node_for_target(uid)
         except KeyError:
             return "The selected tool is no longer available. Select an open item."
-        if not current.has_source_binding:
+        graph = self._manager._operations.graph
+        if not graph.declared_inputs(uid) and not graph.has_calculation(uid):
             return (
                 "This tool does not have a recorded source input. Reopen or "
                 "recreate it from reloadable ImageTool data to enable reload."
             )
-        boundary = self._reload_boundary_for_child(uid)
-        if boundary is not None and boundary.tool_script_inputs:
+        boundary = self._manager._tool_graph.nodes.get(graph.reload_target(uid))
+        if boundary is not None and not boundary.is_imagetool:
             return boundary.reload_unavailable_reason() or (
                 "One or more named inputs cannot be reloaded. Restore or reopen "
                 "the missing inputs, then try again."
@@ -1665,20 +1613,17 @@ class _LineageController:
             return False
         return self._reload_target(
             reload_target,
-            () if reload_target == uid else (uid,),
+            () if self._manager._node_for_target(reload_target).uid == uid else (uid,),
         )
 
     def _stageable_selection(self, uid: str, roots: Collection[str]) -> bool:
         """Keep a selected chain of older slices in the source transaction."""
-        node = self._manager._node_for_target(uid)
-        while node.uid not in roots:
-            if (
-                not node.is_imagetool
-                or not node.has_source_binding
-                or node.output_id is not None
-            ):
+        graph = self._manager._operations.graph
+        while uid not in roots:
+            operand = graph.declared_selection(uid)
+            if operand is None or operand.source.output_id is not None:
                 return False
-            node = node.image_source()
+            uid = operand.source.entry_id
         return True
 
     def _reload_target(
@@ -1717,10 +1662,16 @@ class _LineageController:
                 force_live_reload=True,
                 reloaded_uids=reloaded_uids,
             )
-        else:
-            reloaded = node.reload_source_data()
+        elif node.is_imagetool:
+            try:
+                image = self._manager.get_imagetool(node.uid)
+            except (KeyError, ValueError):
+                return False
+            reloaded = image.slicer_area._reload_local()
             if reloaded:
                 reloaded_uids.add(node.uid)
+        else:
+            return False
         if not reloaded:
             tool = node.tool_window
             if (
@@ -1744,11 +1695,9 @@ class _LineageController:
         return refreshed
 
     def show_selected_source_updates(self) -> None:
-        """Show automatic update controls for the selected child window."""
-        uid = self._manager._selected_source_update_child_uid()
-        if uid is None:
-            return
-        self._manager._child_node(uid).show_source_update_dialog(parent=self._manager)
+        """Offer the same update as the status badge on a result or tool."""
+        if (uid := self._manager._selected_source_update_uid()) is not None:
+            self._manager._node_for_target(uid).show_source_update_dialog()
 
     def _evaluate_checkpoint(
         self,
@@ -2011,8 +1960,10 @@ class _LineageController:
         for node in self._manager._tool_graph.nodes.values():
             node.hide()
 
-    def reload_selected(self) -> None:
-        selected_reload_candidates = self._selected_reload_candidates()
+    def reload_selected(
+        self, *, disk_targets: Sequence[int | str] | None = None
+    ) -> None:
+        selected_reload_candidates = self._selected_reload_candidates(disk_targets)
         if selected_reload_candidates is None:
             return
 
@@ -2024,6 +1975,10 @@ class _LineageController:
             )
             return
 
+        if disk_targets is not None and not self.confirm_disk_reload(
+            tuple(self._manager._node_for_target(target).uid for target in disk_targets)
+        ):
+            return
         selected = {
             self._manager._node_for_target(target).uid: target
             for target in reload_targets

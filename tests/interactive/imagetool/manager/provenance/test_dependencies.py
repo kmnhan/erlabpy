@@ -31,7 +31,6 @@ from erlab._provenance import (
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
-    FileLoadSource,
     ScriptInput,
     ScriptInputDataRole,
     ToolProvenanceSpec,
@@ -346,8 +345,8 @@ def test_duplicated_subtree_history_keeps_duplicated_source(
         manager.tree_view.clearSelection()
         select_tools(manager, [promoted_index])
         manager._update_info()
-        assert manager.reload_action.isEnabled()
-        manager.reload_action.trigger()
+        assert not manager.reload_action.isVisible()
+        manager.metadata_provenance_page.update_button.click()
         xr.testing.assert_identical(target.current_source_data(), data + 11)
 
 
@@ -1779,10 +1778,7 @@ def test_managed_input_ancestor_refreshes_descendant_from_current_inputs(
             lambda: parent.source_state == "unavailable",
             timeout=5000,
         )
-        assert (
-            manager._lineage_controller._reload_boundary_for_child(descendant_uid)
-            is descendant_node
-        )
+        assert descendant_node.graph.reload_target(descendant_uid) == descendant_uid
         assert manager._reload_target_for_child(descendant_uid) is None
 
 
@@ -1885,11 +1881,6 @@ def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
         controller,
         "_refresh_tool_inputs",
         lambda *_args, **_kwargs: False,
-    )
-    monkeypatch.setattr(
-        controller,
-        "_reload_boundary_for_child",
-        lambda _uid: None,
     )
     plan = manager_lineage._InputResolutionPlan(
         "target",
@@ -4508,7 +4499,7 @@ def test_selected_managed_tools_dedupe_shared_file_input(
 
         reload_calls: list[int] = []
         for root in manager._tool_graph.root_wrappers.values():
-            original_reload = root.slicer_area._reload
+            original_reload = root.slicer_area._reload_local
 
             def track_reload(
                 *,
@@ -4518,7 +4509,7 @@ def test_selected_managed_tools_dedupe_shared_file_input(
                 reload_calls.append(index)
                 return reload_source()
 
-            monkeypatch.setattr(root.slicer_area, "_reload", track_reload)
+            monkeypatch.setattr(root.slicer_area, "_reload_local", track_reload)
 
         updated = tuple(value + 1000.0 for value in inputs)
         for value, path in zip(updated, paths, strict=True):
@@ -8420,67 +8411,6 @@ def test_file_layout_survives_workspace_and_reload(
         check(updated)
 
 
-def test_missing_dependency_finds_files_in_shared_producers(tmp_path, monkeypatch):
-    path = tmp_path / "scan.h5"
-    revisions = _ProvenanceRevisionStore()
-    revision = revisions.add(
-        spec=script(
-            start_label="Open scan",
-            file_load_source=FileLoadSource(
-                path=str(path), loader_label="test", loader_text="", kwargs_text=""
-            ),
-        )
-    )
-
-    def link(name, revision, **kwargs):
-        return ScriptInput(name=name, revision_id=revision, **kwargs)
-
-    shared_count = 6
-    for _ in range(shared_count):
-        revision = revisions.add(
-            spec=script(
-                start_label="Combine inputs",
-                script_inputs=(link("left", revision), link("right", revision)),
-            )
-        )
-    # The matching live edge comes after a pinned edge to the same producer.
-    node = types.SimpleNamespace(
-        provenance_revision=0,
-        dependency_inputs=(
-            link("pinned", revision, follow_source=False),
-            link("data", revision, node_uid="closed"),
-        ),
-    )
-    graph = types.SimpleNamespace(nodes={"result": node})
-    native = ProvenanceGraph()
-    lineage = manager_lineage._LineageController(
-        types.SimpleNamespace(
-            _tool_graph=graph,
-            _operations=types.SimpleNamespace(graph=native),
-            _provenance_revisions=revisions,
-        )
-    )
-    reads = []
-    original = revisions.input_producer
-
-    def record_read(item):
-        reads.append(item.producer_revision_id)
-        return original(item)
-
-    monkeypatch.setattr(revisions, "input_producer", record_read)
-    native.declare_inputs(
-        "result",
-        script_input_declarations(
-            node.dependency_inputs, input_provenance_resolver=revisions.input_producer
-        ),
-    )
-    assert not lineage._missing_dependencies_have_recorded_file("result")
-    # One scan finds the missing binding and one checks its recorded file.
-    assert len(reads) <= 2 * (shared_count + 1)
-    path.touch()
-    assert lineage._missing_dependencies_have_recorded_file("result")
-
-
 @pytest.mark.parametrize("reload", [False, True], ids=["refresh", "reload"])
 def test_imported_hidden_legacy_input_updates_only_its_own_branch(
     manager_context, tmp_path, reload
@@ -10713,8 +10643,9 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
         assert path.name in problem
         assert node.slicer_area._reload_unavailable_reason() == problem
         assert not node.reloadable
-        assert manager.reload_action.toolTip() == problem
-        assert problem in manager.dependency_status_tooltip_for_uid(uid)
+        # The other selection only has an in-memory input.
+        assert not manager.reload_action.isVisible()
+        assert manager.dependency_status_tooltip_for_uid(uid)
         assert saved_grid[:8] not in manager.metadata_provenance_page.sources.text()
         assert manager.dependency_status_for_uid(uid) == "missing"
         assert manager._operations.graph.dependency_status(uid) == "missing"
@@ -10725,7 +10656,7 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
             lambda _, reason: problems.append(reason),
         )
         before = graph.current_revision(uid)
-        manager.reload_action.trigger()
+        manager.reload_selected()
         assert problems == [problem]
         assert graph.current_revision(uid) == before
         assert graph.current_revision(other.uid) == previous

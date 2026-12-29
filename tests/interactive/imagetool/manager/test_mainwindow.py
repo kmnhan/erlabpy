@@ -3786,15 +3786,15 @@ def test_metadata_editor_replaces_assignments_in_place_and_reverts(
             show=False,
         ) == [True]
         node = manager._tool_graph.root_wrappers[0]
-        before_spec = node.displayed_provenance_spec
-        assert before_spec is not None
-        before_assignments = tuple(
-            operation
-            for _ref, operation in iter_operation_refs(before_spec)
-            if isinstance(operation, AssignScalarCoordOperation | AssignAttrsOperation)
-        )
-        assert len(before_assignments) == 2
 
+        def assignments():
+            return tuple(
+                op
+                for op in node.graph.frame_input(node.uid)[1]
+                if isinstance(op, AssignScalarCoordOperation | AssignAttrsOperation)
+            )
+
+        assert len(assignments()) == 2
         file_path.unlink()
         with qtbot.wait_signal(manager._sigDataReplaced, timeout=5000):
             assert manager._metadata_editor.apply_edits({0: edits})
@@ -3803,14 +3803,8 @@ def test_metadata_editor_replaces_assignments_in_place_and_reverts(
         assert actual.coords["temperature"].item() == 25.0
         assert actual.attrs["sample"] == "edited"
         assert actual.attrs["run"] == 2
-        edited_spec = node.displayed_provenance_spec
-        assert edited_spec is not None
-        edited_assignments = tuple(
-            operation
-            for _ref, operation in iter_operation_refs(edited_spec)
-            if isinstance(operation, AssignScalarCoordOperation | AssignAttrsOperation)
-        )
-        assert len(edited_assignments) == len(before_assignments)
+        edited_assignments = assignments()
+        assert len(edited_assignments) == 2
         scalar_operation = next(
             operation
             for operation in edited_assignments
@@ -3830,12 +3824,7 @@ def test_metadata_editor_replaces_assignments_in_place_and_reverts(
                 {0: tuple(MetadataCellEdit(field, revert=True) for field in fields)}
             )
         xr.testing.assert_identical(manager.get_imagetool(0).slicer_area.data, source)
-        deactivated_spec = node.displayed_provenance_spec
-        assert deactivated_spec is not None
-        assert not any(
-            isinstance(operation, AssignScalarCoordOperation | AssignAttrsOperation)
-            for _ref, operation in iter_operation_refs(deactivated_spec)
-        )
+        assert not assignments()
 
 
 def test_metadata_editor_preflights_every_target(
@@ -8725,6 +8714,7 @@ def test_manager_reload_selected_preserves_manual_child_imagetool_name(
 
 
 def test_managed_child_imagetool_file_menu_reload_refreshes_file_parent(
+    accept_dialog,
     qtbot,
     tmp_path: pathlib.Path,
     manager_context: Callable[
@@ -8778,7 +8768,7 @@ def test_managed_child_imagetool_file_menu_reload_refreshes_file_parent(
         updated.to_netcdf(file_path, engine="h5netcdf")
 
         with qtbot.wait_signal(child_tool.slicer_area.sigDataChanged, timeout=5000):
-            child_tool.slicer_area.reload_act.trigger()
+            accept_dialog(child_tool.slicer_area.reload_act.trigger)
 
         assert manager._child_node(child_uid).source_state == "fresh"
         xr.testing.assert_identical(fetch(0), updated)
@@ -8850,7 +8840,7 @@ def test_imagetool_source_chain_reload_target_falls_back_without_managed_source(
 ) -> None:
     standalone_tool = itool(test_data, manager=False, execute=False)
     assert isinstance(standalone_tool, erlab.interactive.imagetool.ImageTool)
-    assert standalone_tool.slicer_area._managed_source_chain_reload_target() is None
+    assert not standalone_tool.slicer_area.reloadable
     assert not standalone_tool.slicer_area._reload()
 
     with manager_context() as manager:
@@ -8861,12 +8851,12 @@ def test_imagetool_source_chain_reload_target_falls_back_without_managed_source(
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         root_tool = manager.get_imagetool(0)
-        assert root_tool.slicer_area._managed_source_chain_reload_target() is None
+        assert not root_tool.slicer_area.reloadable
 
         child_tool = itool(test_data.copy(deep=False), manager=False, execute=False)
         assert isinstance(child_tool, erlab.interactive.imagetool.ImageTool)
         manager.add_imagetool_child(child_tool, 0, show=False)
-        assert child_tool.slicer_area._managed_source_chain_reload_target() is None
+        assert not child_tool.slicer_area.reloadable
 
 
 def test_managed_child_imagetool_file_menu_reload_uses_own_file_source(
@@ -8903,7 +8893,7 @@ def test_managed_child_imagetool_file_menu_reload_uses_own_file_source(
         )
         assert isinstance(child_tool, erlab.interactive.imagetool.ImageTool)
         child_uid = manager.add_imagetool_child(child_tool, 0, show=False)
-        assert manager._reload_target_for_child(child_uid) is None
+        assert manager._reload_target_for_child(child_uid) == child_uid
         assert child_tool.slicer_area._reload_unavailable_reason() is None
 
         child_menu_bar = typing.cast(
@@ -9518,6 +9508,7 @@ def test_manager_reload_selected_child_tool_refreshes_from_file_parent(
 
 
 def test_managed_child_tool_file_menu_reload_refreshes_file_parent(
+    accept_dialog,
     qtbot,
     tmp_path: pathlib.Path,
     test_data,
@@ -9576,7 +9567,7 @@ def test_managed_child_tool_file_menu_reload_refreshes_file_parent(
         updated.to_netcdf(file_path, engine="h5netcdf")
 
         with qtbot.wait_signal(child.sigDataChanged, timeout=5000):
-            reload_action.trigger()
+            accept_dialog(reload_action.trigger)
 
         assert child.source_state == "fresh"
         xr.testing.assert_identical(fetch(0), updated)
@@ -9584,6 +9575,7 @@ def test_managed_child_tool_file_menu_reload_refreshes_file_parent(
 
 
 def test_managed_nested_child_tool_file_menu_reload_refreshes_file_ancestor(
+    accept_dialog,
     qtbot,
     tmp_path: pathlib.Path,
     test_data,
@@ -9643,7 +9635,7 @@ def test_managed_nested_child_tool_file_menu_reload_refreshes_file_ancestor(
         updated.to_netcdf(file_path, engine="h5netcdf")
 
         with qtbot.wait_signal(tool.sigDataChanged, timeout=5000):
-            reload_action.trigger()
+            accept_dialog(reload_action.trigger)
 
         expected_child = updated.isel(alpha=slice(0, 4))
         assert child_node.source_state == "fresh"
@@ -9656,6 +9648,7 @@ def test_managed_nested_child_tool_file_menu_reload_refreshes_file_ancestor(
 
 
 def test_managed_child_tool_shows_reload_reason_without_reloadable_ancestor(
+    accept_dialog,
     qtbot,
     monkeypatch,
     tmp_path: pathlib.Path,
@@ -9690,20 +9683,20 @@ def test_managed_child_tool_shows_reload_reason_without_reloadable_ancestor(
         reload_action = child.findChild(QtGui.QAction, "tool_reload_data_action")
         assert reload_action is not None
         requests = []
-        problem = manager._operations.reload_problem
+        has_file = manager._operations.has_reload_file
 
         def check(uid):
             requests.append(uid)
-            return problem(uid)
+            return has_file(uid)
 
         with monkeypatch.context() as patch:
-            patch.setattr(manager._operations, "reload_problem", check)
+            patch.setattr(manager._operations, "has_reload_file", check)
             child._tool_file_menu.aboutToShow.emit()
             assert requests == [child_uid]
 
         assert child._tool_file_menu.menuAction().isVisible()
         assert reload_action.isVisible()
-        assert reload_action.isEnabled()
+        assert not reload_action.isEnabled()
         assert not child.reload_source_data()
         assert unavailable_reasons.pop() == reload_action.toolTip()
 
@@ -9736,7 +9729,7 @@ def test_managed_child_tool_shows_reload_reason_without_reloadable_ancestor(
         assert reload_action.isVisible()
         assert reload_action.isEnabled()
         with qtbot.wait_signal(child.sigDataChanged, timeout=5000):
-            reload_action.trigger()
+            accept_dialog(reload_action.trigger)
 
         assert not unavailable_reasons
         xr.testing.assert_identical(fetch(0), updated)
@@ -9872,14 +9865,14 @@ def test_manager_reload_multi_selected_children_dedupes_file_ancestor(
 
         root_node = manager._tool_graph.root_wrappers[0]
         root_area = root_node.slicer_area
-        original_reload = root_area._reload
+        original_reload = root_area._reload_local
         reload_calls: list[int] = []
 
         def _track_reload() -> bool:
             reload_calls.append(root_node.index)
             return original_reload()
 
-        monkeypatch.setattr(root_area, "_reload", _track_reload)
+        monkeypatch.setattr(root_area, "_reload_local", _track_reload)
 
         updated = source + 100.0
         updated.to_netcdf(file_path, engine="h5netcdf")
@@ -9955,7 +9948,7 @@ def test_manager_reload_mixed_child_selection_requires_all_children_eligible(
         reload_calls: list[int] = []
         monkeypatch.setattr(
             root_node.slicer_area,
-            "_reload",
+            "_reload_local",
             lambda: reload_calls.append(root_node.index) or True,
         )
 
@@ -9966,8 +9959,7 @@ def test_manager_reload_mixed_child_selection_requires_all_children_eligible(
         select_child_tool(manager, eligible_uid)
         select_child_tool(manager, unbound_uid)
         manager._update_actions()
-        assert manager.reload_action.isVisible()
-        assert manager.reload_action.isEnabled()
+        assert not manager.reload_action.isVisible()
 
         manager.reload_selected()
 
@@ -10035,14 +10027,13 @@ def test_manager_reload_selected_skips_child_refresh_when_parent_reload_fails(
             is_imagetool=False,
             imagetool=None,
             provenance_spec=None,
-            reload_source_data=lambda: False,
             tool_window=None,
         )
         refreshed: list[str] = []
         reload_failure.setattr(
             manager._lineage_controller,
             "_selected_reload_candidates",
-            lambda: ([0], {0: ["child"]}, None),
+            lambda _targets: ([0], {0: ["child"]}, None),
         )
         reload_failure.setattr(manager, "_node_for_target", lambda _target: node)
         reload_failure.setattr(
@@ -13886,6 +13877,19 @@ def test_reload_recalibrated_scan_on_fixed_grid(
         updated.to_netcdf(replacement, engine="h5netcdf")
         replacement.replace(path)
 
+        if command == "badge":
+            rect, _ = dependency_status_badge(manager, result.index)
+            accept_dialog(
+                lambda: click_tree_view_pos(manager.tree_view, rect.center()),
+                accept_call=lambda dialog: dialog.update_button.click(),
+            )
+            assert not graph.is_stale(result.uid)
+            assert graph.current_revision(source.uid) == before[source.uid]
+            xr.testing.assert_identical(
+                result.current_source_data(), scan.interp_like(grid)
+            )
+            return
+
         def reload_with(label):
             def choose(message):
                 assert source.display_text in message.informativeText()
@@ -13896,24 +13900,23 @@ def test_reload_recalibrated_scan_on_fixed_grid(
                     button for button in message.buttons() if button.text() == label
                 ).click()
 
-            if command == "badge":
-                rect, _ = dependency_status_badge(manager, result.index)
+            manager.tree_view.deselect_all()
+            select_tools(manager, [requested.index])
+            manager._update_actions()
+            assert manager.reload_action.isEnabled()
+            if command == "file":
+                accept_dialog(manager.reload_action.trigger, accept_call=choose)
+            else:
                 accept_dialog(
-                    lambda: click_tree_view_pos(manager.tree_view, rect.center()),
+                    manager.reload_action.trigger,
                     accept_call=[None, choose],
                     chained_dialogs=2,
                 )
-            else:
-                manager.tree_view.deselect_all()
-                select_tools(manager, [requested.index])
-                manager._update_actions()
-                assert manager.reload_action.isEnabled()
-                accept_dialog(manager.reload_action.trigger, accept_call=choose)
 
         def check_originals():
             assert {uid: graph.current_revision(uid) for uid in before} == before
             assert graph.entry(result.uid).recipe.inputs == bindings
-            assert graph.entry(result.uid).auto == (command != "badge")
+            assert graph.entry(result.uid).auto
             assert source.slicer_area.get_current_index(0) == 0
             assert result.slicer_area.get_current_index(1) == 3
             xr.testing.assert_identical(source.current_source_data(), scan)

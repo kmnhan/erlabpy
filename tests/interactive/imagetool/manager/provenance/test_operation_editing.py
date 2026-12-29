@@ -1762,7 +1762,7 @@ def test_native_shift_edit_uses_recorded_offset(
 
 @pytest.mark.parametrize("route", ["window", "menu", "badge", "badge_cancel"])
 def test_native_shift_reload_routes_keep_graph_recipe(
-    qtbot, managed_bound_shift, monkeypatch, route
+    qtbot, managed_bound_shift, accept_dialog, route
 ) -> None:
     manager, source, offset, result, data, offsets = managed_bound_shift
     graph = manager._operations.graph
@@ -1779,22 +1779,14 @@ def test_native_shift_reload_routes_keep_graph_recipe(
         select_tools(manager, [result.index])
         manager.reload_selected()
     else:
-        real_exec = QtWidgets.QMessageBox.exec
-
-        def choose_reload(box):
-            role = (
-                QtWidgets.QMessageBox.ButtonRole.RejectRole
+        accept_dialog(
+            result.show_source_update_dialog,
+            accept_call=lambda dialog: (
+                dialog.reject()
                 if route == "badge_cancel"
-                else QtWidgets.QMessageBox.ButtonRole.AcceptRole
-            )
-            button = next(
-                button for button in box.buttons() if box.buttonRole(button) == role
-            )
-            QtCore.QTimer.singleShot(0, button.click)
-            return real_exec(box)
-
-        monkeypatch.setattr(QtWidgets.QMessageBox, "exec", choose_reload)
-        manager._lineage_controller._show_dependency_reload_dialog(result.uid)
+                else dialog.update_button.click()
+            ),
+        )
 
     cancelled = route == "badge_cancel"
     assert graph.has_recipe(result.uid)

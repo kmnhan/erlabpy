@@ -1751,30 +1751,15 @@ class _TutorialController(TourController):
             _METADATA_DERIVATION_ROW_ROLE,
         )
 
-        uid = self._converted_map_uid()
-        if uid is None:
-            return None
-        node = self._manager._tool_graph.nodes.get(uid)
-        if node is None or node.displayed_provenance_spec is None:
-            return None
         operation_items: list[QtWidgets.QTreeWidgetItem] = []
         group_items: list[QtWidgets.QTreeWidgetItem] = []
-        operation_list = self._manager.metadata_derivation_list
-        # The primary input history is in the main sequence. Only other inputs
-        # have nested rows.
-        for row_index in range(operation_list.topLevelItemCount()):
-            item = operation_list.topLevelItem(row_index)
-            if item is None:
-                continue
+        iterator = QtWidgets.QTreeWidgetItemIterator(
+            self._manager.metadata_derivation_list
+        )
+        while (item := iterator.value()) is not None:
+            iterator += 1
             row = item.data(0, _METADATA_DERIVATION_ROW_ROLE)
-            ref = getattr(row, "replay_ref", None)
-            spec = self._manager._provenance_edit_controller._display_spec_for_row(
-                node,
-                row,
-            )
-            operation = (
-                None if ref is None or spec is None else spec._operation_for_ref(ref)
-            )
+            operation = row.operation
             if operation is None:
                 continue
             if (
@@ -1799,6 +1784,8 @@ class _TutorialController(TourController):
         self._manager.inspector_tabs.setCurrentWidget(
             self._manager.metadata_provenance_page
         )
+        # The energy correction belongs to the recorded input of ktool.
+        self._manager.metadata_derivation_list.expandToDepth(0)
         items = self._reusable_operation_items()
         if items is not None:
             self._manager.metadata_derivation_list.scrollToItem(

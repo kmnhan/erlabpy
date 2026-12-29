@@ -626,15 +626,17 @@ class ImageToolManager(_ImageToolManagerBase):
         )
         self.new_figure_action.setIcon(QtGui.QIcon.fromTheme("document-new"))
 
-        self.reload_action = QtWidgets.QAction("Reload Data", self)
+        self.reload_action = QtWidgets.QAction("Reload from disk…", self)
         self.reload_action.setObjectName("manager_reload_data_action")
-        self.reload_action.triggered.connect(self.reload_selected)
+        self.reload_action.triggered.connect(
+            self._lineage_controller.request_disk_reload
+        )
         self.reload_action.setShortcut(_shortcut_sequences.MANAGER_RELOAD_DATA)
         self.reload_action.setShortcutContext(
             QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut
         )
         self.reload_action.setToolTip(
-            "Reload selected data from its saved files, parent, or inputs"
+            "Reread the source files and update the selected results"
         )
         self.reload_action.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
         self.reload_action.setVisible(False)
@@ -2685,22 +2687,6 @@ class ImageToolManager(_ImageToolManagerBase):
             data,
             reason=reason,
             authorization=authorization,
-        )
-
-    def _node_can_reload_script_inputs(
-        self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> bool:
-        return self._lineage_controller._node_can_reload_script_inputs(node)
-
-    def _script_reload_from_slicer_area(
-        self,
-        slicer_area: ImageSlicerArea,
-        *,
-        execute: bool,
-    ) -> bool:
-        return self._lineage_controller._script_reload_from_slicer_area(
-            slicer_area,
-            execute=execute,
         )
 
     def _reload_unavailable_reason_for_target(self, target: int | str) -> str | None:

@@ -5832,8 +5832,8 @@ def test_workspace_imported_history_keeps_each_source_binding(
             assert stored.provenance_spec.script_inputs[0].node_uid == source.uid
             select_tools(manager, [node.index])
             manager._update_info()
-            assert manager.reload_action.isEnabled()
-            manager.reload_action.trigger()
+            assert not manager.reload_action.isVisible()
+            manager.metadata_provenance_page.update_button.click()
             xr.testing.assert_identical(node.current_source_data(), data + offset + 1)
             manager.tree_view.clearSelection()
         assert manager._provenance_revisions.get(historical_id) == canonical

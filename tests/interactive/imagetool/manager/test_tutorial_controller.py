@@ -1595,8 +1595,10 @@ def test_tutorial_real_workflow(
             items = controller._reusable_operation_items()
             assert items is not None
             operation_list.clearSelection()
+            source = items[0].parent()
+            assert source is not None
+            assert source.isExpanded()
             for item in items:
-                assert item.parent() is None
                 item.setSelected(True)
             operation_list.setCurrentItem(
                 items[1],

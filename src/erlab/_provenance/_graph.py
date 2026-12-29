@@ -227,7 +227,15 @@ class CheckpointReader:
 
 
 _Payload: typing.TypeAlias = xr.DataArray | Callable[[], xr.DataArray]
-CheckpointLinks: typing.TypeAlias = tuple[tuple[str, Binding, str | None], ...]
+
+
+class CheckpointLink(typing.NamedTuple):
+    """One operand of a stored program. Older files can identify only a snapshot."""
+
+    name: str
+    source: Binding
+    revision_id: str | None
+    snapshot_token: str | None = None
 
 
 class CheckpointInputs(typing.NamedTuple):
@@ -235,7 +243,7 @@ class CheckpointInputs(typing.NamedTuple):
 
     revisions: Collection[str] = ()
     # None is an array. A program can read its own files with no graph bindings.
-    links: CheckpointLinks | None = None
+    links: tuple[CheckpointLink, ...] | None = None
     has_unbound_inputs: bool = False
     read: Callable[[str], xr.DataArray] | None = None
     program_id: str | None = None
@@ -247,12 +255,12 @@ class CheckpointInputs(typing.NamedTuple):
         if self.links is None:
             return
         stored.links = tuple(
-            (name, source, key)
-            for name, source, key in self.links
-            if isinstance(source, Follow)
+            item
+            for item in self.links
+            if isinstance(item.source, Follow)
             or (
-                source.revision_id in revisions
-                and revisions[source.revision_id].replayable
+                item.source.revision_id in revisions
+                and revisions[item.source.revision_id].replayable
             )
         )
         stored.has_unbound_inputs = self.has_unbound_inputs or len(stored.links) != len(
@@ -306,7 +314,7 @@ class _StoredRevision:
     parts: tuple[xr.Dataset, ...] = ()
     # The stored program supplies these names and applied revisions on admission.
     # They remain available when Replace removes the program's window.
-    links: CheckpointLinks | None = None
+    links: tuple[CheckpointLink, ...] | None = None
     has_unbound_inputs: bool = False
 
     @property
@@ -944,14 +952,14 @@ class _Evaluation:
                 stored.producer_id = stored.record.revision_id
             if stored.links:
                 links = []
-                for name, source, used in stored.links:
+                for name, source, used, _ in stored.links:
                     if used is None or used not in self.revisions:
                         continue
                     owned = self.revisions[used].recorded_input()
                     if isinstance(owned, EarlierStep):
                         if isinstance(source, Follow):
                             self.values[Pin(used)] = self.values[source]
-                        links.append((name, owned, used))
+                        links.append(CheckpointLink(name, owned, used))
                 stored.has_unbound_inputs |= len(links) != len(stored.links)
                 stored.links = tuple(links)
             producer = stored.record.producer
@@ -1234,7 +1242,11 @@ class _EntryResult:
             if isinstance(producer, Application):
                 parents = (key for _, key in producer.inputs)
             elif stored.links is not None:
-                parents = (key for _, _, key in stored.links if key is not None)
+                parents = (
+                    item.revision_id
+                    for item in stored.links
+                    if item.revision_id is not None
+                )
             else:
                 continue
             inputs = [
@@ -1411,7 +1423,7 @@ class _Publication:
                 operands.bind(current, records)
                 # An intermediate window can close before its first reader
                 # enters the graph. Keep its program without reading its array.
-                for _, source, key in operands.links or ():
+                for _, source, key, _ in operands.links or ():
                     if (
                         not isinstance(source, Follow)
                         or key is None
@@ -2058,9 +2070,9 @@ class ProvenanceGraph:
             if isinstance(item, DeclaredInput):
                 resolved.append(item)
             elif (step := self._revisions.get(item.revision_id)) is not None:
-                for slot, source, used in self._bindings(step):
+                for slot, source, used, token in self._bindings(step):
                     if isinstance(source, Follow):
-                        resolved.append(DeclaredInput(source, used, name=slot))
+                        resolved.append(DeclaredInput(source, used, token, name=slot))
         return tuple(resolved)
 
     def declare_inputs(
@@ -2331,6 +2343,29 @@ class ProvenanceGraph:
             return entry.recipe != self._revisions[entry.source_revision_id].recipe
         return self._needs_refresh(entry, entry.recipe, self._sources(entry.recipe))
 
+    def changed_inputs(self, entry_id: str) -> set[Follow]:
+        """Identify the changed operands of the displayed result on demand."""
+        if entry_id not in self._stale:
+            return set()
+        if reader := self._declared.get(entry_id):
+            items = reader.inputs
+        else:
+            entry = self._entries[entry_id]
+            if entry.tracked_inputs:
+                return {
+                    source
+                    for item in entry.tracked_inputs
+                    if (source := item.dependency) is not None
+                    and self._tool_input_changed(source, item.revision_id)
+                }
+            items = self.resolve_inputs((EarlierStep(entry.source_revision_id),))
+        return {
+            item.source
+            for item in items
+            if item.source.entry_id in self._stale
+            or self._input_version_changes(item)[1]
+        }
+
     def dependency_status(self, entry_id: str) -> DependencyStatus | None:
         """Report live input changes separately from a request to recalculate."""
         if (reader := self._declared.get(entry_id)) is not None:
@@ -2402,7 +2437,7 @@ class ProvenanceGraph:
                 if tool_input.target:
                     continue
                 if isinstance(tool_input.source, EarlierStep):
-                    for slot, binding, _ in self._bindings(
+                    for slot, binding, _, _ in self._bindings(
                         self._revisions[tool_input.revision_id]
                     ):
                         if not isinstance(binding, EarlierStep):
@@ -2415,7 +2450,7 @@ class ProvenanceGraph:
             if recorded or entry.recipe is None
             else entry.recipe
         )
-        for slot, binding, _ in self._bindings(step):
+        for slot, binding, _, _ in self._bindings(step):
             if not isinstance(binding, EarlierStep):
                 yield slot, binding
 
@@ -2444,7 +2479,7 @@ class ProvenanceGraph:
         step: Recipe | FileLoad | _StoredRevision | None = entry.recipe
         if step is None and not entry.tracked_inputs:
             step = self._revisions[entry.source_revision_id]
-        for slot, binding, used in self._bindings(step, expand=expand):
+        for slot, binding, used, _ in self._bindings(step, expand=expand):
             if isinstance(binding, EarlierStep):
                 yield slot, copy.deepcopy(binding), used
             elif isinstance(binding, FileSource) or (
@@ -2462,7 +2497,7 @@ class ProvenanceGraph:
         *,
         expand: bool = True,
         staged: Mapping[str, _StoredRevision] | None = None,
-    ) -> Iterator[tuple[str, Binding | FileSource, str | None]]:
+    ) -> Iterator[tuple[str, Binding | FileSource, str | None, str | None]]:
         """Expand earlier steps of both native and named calculations once."""
         if recipe is None:
             return
@@ -2471,17 +2506,22 @@ class ProvenanceGraph:
         while pending:
             step = pending.pop()
             if isinstance(step, FileLoad):
-                yield "file", step.source, None
+                yield "file", step.source, None, None
                 continue
-            inputs: Iterable[tuple[str, Binding, str | None]]
+            inputs: Iterable[tuple[str, Binding, str | None, str | None]]
             if isinstance(step, _StoredRevision):
                 if isinstance(step.recipe, FileLoad):
-                    yield "file", step.recipe.source, None
+                    yield "file", step.recipe.source, None, None
                     continue
                 if isinstance(step.recipe, Recipe):
                     applied = typing.cast("Application", step.record.producer)
                     inputs = (
-                        (slot, source, key if isinstance(source, Follow) else None)
+                        (
+                            slot,
+                            source,
+                            key if isinstance(source, Follow) else None,
+                            None,
+                        )
                         for (slot, source), (_, key) in zip(
                             step.recipe._captured.inputs, applied.inputs, strict=True
                         )
@@ -2490,11 +2530,12 @@ class ProvenanceGraph:
                     inputs = step.links or ()
             else:
                 inputs = (
-                    (slot, binding, None) for slot, binding in step._captured.inputs
+                    (slot, binding, None, None)
+                    for slot, binding in step._captured.inputs
                 )
             earlier: list[Recipe | FileLoad | _StoredRevision] = []
-            for slot, binding, used in inputs:
-                yield slot, binding, used
+            for slot, binding, used, token in inputs:
+                yield slot, binding, used, token
                 if expand and isinstance(binding, EarlierStep) and binding not in seen:
                     seen.add(binding)
                     if binding.pending is not None:
@@ -5239,7 +5280,7 @@ class ProvenanceGraph:
         return tuple(
             dict.fromkeys(
                 binding
-                for _, binding, _ in self._bindings(self._entries[entry_id].recipe)
+                for _, binding, _, _ in self._bindings(self._entries[entry_id].recipe)
                 if isinstance(binding, Follow) and binding.tool_output_id is not None
             )
         )
@@ -5692,6 +5733,56 @@ class ProvenanceGraph:
             for root, group in groups.items()
         )
 
+    def reload_sources(
+        self, entry_id: str
+    ) -> Iterator[Follow | EarlierStep | FileSource]:
+        """Identify the windows, saved programs and files in a disk reload.
+
+        Use the same bindings as execution. A pinned input never reads its
+        original file. Readers without a calculation follow their declarations.
+        """
+        pending = [entry_id]
+        visited: set[str] = set()
+        while pending:
+            uid = pending.pop()
+            if uid in visited:
+                continue
+            if not self.has_calculation(uid):
+                visited.add(uid)
+                yield Follow(uid)
+                pending.extend(self._live_sources(uid))
+                continue
+            plan = self._plan(
+                Follow(uid), recipe=self._entries[uid].recipe, mode="reload"
+            )
+            for binding, step in plan.steps:
+                if isinstance(binding, Pin):
+                    continue
+                if isinstance(step, FileLoad):
+                    yield step.source
+                if isinstance(binding, Follow):
+                    key = binding.entry_id
+                    if key not in visited:
+                        if isinstance(step, Pin) and self.has_recipe(key):
+                            continue
+                        visited.add(key)
+                        yield Follow(key)
+                        if not self.has_calculation(key):
+                            pending.extend(self._live_sources(key))
+                elif not isinstance(step, Pin) and not self.has_producer(
+                    binding.revision_id
+                ):
+                    yield binding
+
+    def reload_target(self, entry_id: str) -> str:
+        """Find the window that can reload a not-yet-evaluated selection."""
+        while not self.has_calculation(entry_id):
+            operand = self.declared_selection(entry_id)
+            if operand is None:
+                break
+            entry_id = operand.source.entry_id
+        return entry_id
+
     def plan_update(
         self, entry_id: str, *, command: typing.Literal["refresh", "reload"]
     ) -> UpdatePlan:
@@ -5779,7 +5870,7 @@ class ProvenanceGraph:
     ) -> dict[str, set[str]]:
         """Find entries followed directly or through an earlier producing step."""
         sources: dict[str, set[str]] = {}
-        for _, binding, _ in self._bindings(recipe, staged=staged):
+        for _, binding, _, _ in self._bindings(recipe, staged=staged):
             if isinstance(binding, FileSource):
                 if self._files.get(binding.path) != binding:
                     raise ValueError("Unknown file source")
@@ -5815,7 +5906,7 @@ class ProvenanceGraph:
         staged: Mapping[str, _StoredRevision] | None = None,
     ) -> dict[str, set[str]]:
         sources: dict[str, set[str]] = {}
-        for _, source, _ in self._bindings(stored, staged=staged):
+        for _, source, _, _ in self._bindings(stored, staged=staged):
             if isinstance(source, Follow):
                 sources.setdefault(source.entry_id, set()).add(source.selector)
         return sources
@@ -5886,14 +5977,19 @@ class ProvenanceGraph:
         if superseded and uid in self._stale:
             self._queue_auto((uid,))
 
-    def _tool_inputs_changed(self, inputs: tuple[ToolInput, ...]) -> bool:
-        return any(
+    def _tool_input_changed(self, source: Follow, used: str) -> bool:
+        return (
             source.entry_id in self._stale
-            or not self._uses_version(source, item.revision_id)
+            or not self._uses_version(source, used)
             or (
                 source.entry_id in self._entries
                 and self._entries[source.entry_id].preview_unavailable
             )
+        )
+
+    def _tool_inputs_changed(self, inputs: tuple[ToolInput, ...]) -> bool:
+        return any(
+            self._tool_input_changed(source, item.revision_id)
             for item in inputs
             if (source := item.dependency) is not None
         )
@@ -5958,16 +6054,14 @@ class ProvenanceGraph:
             key = binding.revision_id
             stored = staged.get(key) or self._revisions[key]
             if stored.links is not None:
-                for _, source, used in stored.links:
+                for _, source, used, token in stored.links:
                     if isinstance(source, EarlierStep):
                         pending.append(source)
                     elif isinstance(source, Follow) and (
                         source.entry_id in self._stale
-                        or (
-                            used is not None
-                            and self.has_source(source.entry_id)
-                            and not self._uses_version(source, used)
-                        )
+                        or self._input_version_changes(
+                            DeclaredInput(source, used, token)
+                        )[1]
                     ):
                         return True
                 continue
@@ -6916,7 +7010,7 @@ class ProvenanceGraph:
                 if (
                     stored := result.revisions.get(key)
                 ) is not None and stored.links is not None:
-                    for _, source, used in stored.links:
+                    for _, source, used, _ in stored.links:
                         if isinstance(source, EarlierStep) and used in result.revisions:
                             update._visible(used, result.values[Pin(used)][1])
                     update.retain_checkpoint(stored)
@@ -7044,8 +7138,12 @@ class ProvenanceGraph:
                 bindings = tuple(source for _, source in recipe._captured.inputs)
                 parents = tuple(node for _, node in producer.inputs)
             elif stored.links is not None and not stored.has_unbound_inputs:
-                bindings = tuple(source for _, source, _ in stored.links)
-                parents = tuple(node for _, _, node in stored.links if node is not None)
+                bindings = tuple(link.source for link in stored.links)
+                parents = tuple(
+                    link.revision_id
+                    for link in stored.links
+                    if link.revision_id is not None
+                )
                 if len(parents) != len(bindings):
                     return None
             else:
@@ -7220,7 +7318,7 @@ class ProvenanceGraph:
             reload,
             tuple(
                 (name, source, select(source, used))
-                for name, source, used in stored.links or ()
+                for name, source, used, _ in stored.links or ()
             ),
         )
         return self._plan_checkpoint(program, resources)
@@ -7695,9 +7793,9 @@ class ProvenanceGraph:
             links = [
                 link
                 for link in previous.links
-                if isinstance(link[1], Follow)
-                and not self.has_source(link[1].entry_id)
-                and link[2] not in reloaded
+                if isinstance(link.source, Follow)
+                and not self.has_source(link.source.entry_id)
+                and link.revision_id not in reloaded
             ]
             for name, source in step.inputs:
                 if name is None or isinstance(source, Pin):
@@ -7707,7 +7805,7 @@ class ProvenanceGraph:
                     # The program now owns the newly loaded file branch.
                     source = EarlierStep(used)
                     result.values[Pin(used)] = used, value
-                links.append((name, source, used))
+                links.append(CheckpointLink(name, source, used))
             stored.links = tuple(links)
         if isinstance(binding, EarlierStep):
             result.values[binding] = key, data

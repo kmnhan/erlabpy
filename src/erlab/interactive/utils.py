@@ -1387,11 +1387,8 @@ class _ToolSourceUpdateDialog(MessageDialog):
         auto_update: bool,
     ) -> None:
         if state == "stale":
-            text = "Update this item from its source?"
-            informative_text = (
-                "The ImageTool or tool that created this item has changed. Update "
-                "now to use the latest compatible data."
-            )
+            text = "Update this result from the loaded inputs?"
+            informative_text = "The input data has changed since the last calculation."
             icon_pixmap = QtWidgets.QStyle.StandardPixmap.SP_MessageBoxInformation
         elif state == "missing_result":
             text = "The parent tool has no result to use."
@@ -1417,7 +1414,7 @@ class _ToolSourceUpdateDialog(MessageDialog):
 
         super().__init__(
             parent=parent,
-            title="Automatic Updates",
+            title="Update" if state == "stale" else "Automatic Updates",
             text=text,
             informative_text=informative_text,
             buttons=QtWidgets.QDialogButtonBox.StandardButton.Cancel,
@@ -3830,9 +3827,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut
         )
         self.reload_data_action.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
-        self.reload_data_action.triggered.connect(self.reload_source_data)
+        self.reload_data_action.triggered.connect(self._request_disk_reload)
         self._tool_file_menu.addAction(self.reload_data_action)
-        self._tool_file_menu.aboutToShow.connect(self._refresh_reload_tooltip)
+        self._tool_file_menu.aboutToShow.connect(self._show_reload_action)
         self._update_reload_action()
 
         self._tool_edit_menu = typing.cast("QtWidgets.QMenu", menu_bar.addMenu("&Edit"))
@@ -5422,6 +5419,27 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         return ()
 
     @QtCore.Slot()
+    def _request_disk_reload(self) -> None:
+        if (node := self._managed_node) is not None:
+            node.manager._lineage_controller.reload_selected(disk_targets=(node.uid,))
+        else:
+            self.reload_source_data()
+
+    @QtCore.Slot()
+    def _show_reload_action(self) -> None:
+        if (node := self._managed_node) is not None:
+            available = node.manager._operations.has_reload_file(node.uid)
+            self.reload_data_action.setText("&Reload from disk…")
+            self.reload_data_action.setEnabled(available)
+            self.reload_data_action.setToolTip(
+                "Reread the source files and update this result"
+                if available
+                else "This tool has no source file."
+            )
+        else:
+            self.reload_data_action.setText("&Reload Data")
+            self._refresh_reload_tooltip()
+
     def _refresh_reload_tooltip(self) -> str | None:
         reason = None
         if (node := self._managed_node) is not None:
@@ -5605,10 +5623,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
     @QtCore.Slot()
     def reload_source_data(self) -> bool:
         """Reload this tool from its managed ImageTool source chain."""
-        if (
-            not qt_is_valid(self.reload_data_action)
-            or not self.reload_data_action.isEnabled()
-        ):
+        if not qt_is_valid(self.reload_data_action):
             return False
         if (reason := self._refresh_reload_tooltip()) is not None:
             _show_reload_unavailable_dialog(self, reason)

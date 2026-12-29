@@ -812,8 +812,7 @@ def test_manager_pending_memory_reload_unavailable_does_not_materialize(
         assert reload_candidates[2] is not None
         manager._update_actions()
 
-        assert manager.reload_action.isVisible()
-        assert manager.reload_action.isEnabled()
+        assert not manager.reload_action.isVisible()
         assert wrapper.pending_workspace_memory_payload is not None
 
 
@@ -3130,13 +3129,13 @@ def test_manager_reload_selected_materializes_hidden_memory_payload(
 
         monkeypatch.setattr(
             imagetool_viewer.ImageSlicerArea,
-            "_reload",
+            "_reload_local",
             _reload,
         )
         monkeypatch.setattr(
             manager._lineage_controller,
             "_selected_reload_candidates",
-            lambda: ([0], {}, None),
+            lambda _targets: ([0], {}, None),
         )
 
         manager.reload_selected()

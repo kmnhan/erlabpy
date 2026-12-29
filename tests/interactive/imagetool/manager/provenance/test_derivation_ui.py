@@ -8624,7 +8624,7 @@ def test_paste_preserves_live_interpolation(
 @pytest.mark.parametrize("reopen", [False, True], ids=["live", "reopened"])
 @pytest.mark.parametrize("legacy", [False, True], ids=["graph", "parent_link"])
 def test_graph_updates_through_aggregate(
-    qtbot, manager_context, tmp_path, reload_file, reopen, legacy
+    accept_dialog, qtbot, manager_context, tmp_path, reload_file, reopen, legacy
 ):
     from erlab._provenance._operations import InterpolationFromInputOperation
     from erlab.interactive.imagetool.manager._io import _MultiFileHandler
@@ -8719,7 +8719,7 @@ def test_graph_updates_through_aggregate(
             path.unlink()
             assert manager._operations.reload_problem(downstream_uid) is not None
             replacement.replace(path)
-            downstream.slicer_area.reload_act.trigger()
+            accept_dialog(downstream.slicer_area.reload_act.trigger)
         else:
             aggregate._set_source_auto_update(True)
             downstream._set_source_auto_update(True)

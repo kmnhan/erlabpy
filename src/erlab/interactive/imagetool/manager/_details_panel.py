@@ -418,7 +418,10 @@ class _DetailsPanelController:
         self._manager.reveal_nodes((uid,))
 
     def _source_links(
-        self, inputs: tuple[tuple[str, Follow | FileSource | Pin], ...]
+        self,
+        inputs: tuple[tuple[str, Follow | FileSource | Pin], ...],
+        *,
+        changed: set[Follow] | None = None,
     ) -> str:
         operations = self._manager._operations
         links = []
@@ -436,6 +439,8 @@ class _DetailsPanelController:
                 text = f'<a href="{html.escape(node.uid)}">{text}</a>'
             if len(inputs) > 1:
                 text = f"{html.escape(slot)} · {text}"
+                if isinstance(binding, Follow) and changed and binding in changed:
+                    text += " (changed)"
             links.append(text)
         return "<br>".join(links)
 
@@ -450,7 +455,10 @@ class _DetailsPanelController:
         state = graph.source_state(uid)
         pending = state != "fresh"
         used = tuple(graph.external_inputs(uid, recorded=True)) if pending else sources
-        text = self._source_links(used)
+        text = self._source_links(
+            used,
+            changed=graph.changed_inputs(uid) if pending and len(used) > 1 else None,
+        )
         if text:
             text = ("Source" if len(used) == 1 else "Sources") + "  " + text
         if sources != used and sources:
@@ -2463,10 +2471,7 @@ class _DetailsPanelController:
         selection_children = self._manager._selected_tool_uids()
         imagetool_targets = self._manager._selected_imagetool_targets()
         promotable_child_uid = self._manager._selected_promotable_child_imagetool_uid()
-        source_update_child_uid = self._manager._selected_source_update_child_uid()
-        reload_candidates = (
-            self._manager._lineage_controller._selected_reload_candidates()
-        )
+        source_update_uid = self._manager._selected_source_update_uid()
 
         selection_watched: list[int] = []
         selection_offloadable: list[int | str] = []
@@ -2518,13 +2523,18 @@ class _DetailsPanelController:
         )
         self._manager.store_action.setEnabled(bool(imagetool_targets))
 
-        reload_relevant = reload_candidates is not None
+        reload_relevant = (
+            something_selected
+            and not self._manager._selected_figure_uids()
+            and all(
+                self._manager._operations.has_reload_file(
+                    self._manager._node_for_target(target).uid
+                )
+                for target in (*imagetool_targets, *selection_children)
+            )
+        )
         self._manager.reload_action.setVisible(reload_relevant)
         self._manager.reload_action.setEnabled(reload_relevant)
-        reload_tooltip = "Reload selected data from its saved files, parent, or inputs"
-        if reload_candidates is not None and reload_candidates[2] is not None:
-            reload_tooltip = reload_candidates[2]
-        self._manager.reload_action.setToolTip(reload_tooltip)
         self._manager.unwatch_action.setVisible(
             bool(imagetool_targets)
             and len(selection_watched) == len(imagetool_targets)
@@ -2534,12 +2544,15 @@ class _DetailsPanelController:
                 for s in imagetool_targets
             )
         )
-        self._manager.source_update_action.setVisible(
-            source_update_child_uid is not None
+        self._manager.source_update_action.setText(
+            "Update…"
+            if source_update_uid is not None
+            and self._manager._operations.graph.source_state(source_update_uid)
+            != "fresh"
+            else "Automatic Updates…"
         )
-        self._manager.source_update_action.setEnabled(
-            source_update_child_uid is not None
-        )
+        self._manager.source_update_action.setVisible(source_update_uid is not None)
+        self._manager.source_update_action.setEnabled(source_update_uid is not None)
         self._update_note_actions()
 
         if not imagetool_targets or selection_children:

@@ -2354,7 +2354,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.reload_act = QtWidgets.QAction("&Reload Data", self)
         self.reload_act.setObjectName("itool_reload_data_action")
         self.reload_act.setShortcut(_shortcut_sequences.IMAGETOOL_RELOAD)
-        self.reload_act.triggered.connect(self.reload)
+        self.reload_act.triggered.connect(self._request_disk_reload)
         self.reload_act.setToolTip(
             "Reload data from its saved files, parent, or inputs"
         )
@@ -3231,55 +3231,23 @@ class ImageSlicerArea(QtWidgets.QWidget):
         bool
             `True` if the data can be reloaded, `False` otherwise.
         """
-        provenance_spec = self.provenance_spec
-        stored_code_without_host = (
-            provenance_spec is not None
-            and provenance_requires_code_trust(provenance_spec)
-            and self._stored_code_authorizer is None
-        )
-        if managed := self._managed_source_chain_reload_target():
-            manager, uid = managed
-            return manager._reload_unavailable_reason_for_target(uid) is None
-        if not stored_code_without_host and self._direct_reloadable():
-            return True
-        if (manager := self._script_input_reload_manager()) is not None:
-            return manager._script_reload_from_slicer_area(self, execute=False)
-        return not stored_code_without_host and self._provenance_reloadable()
+        return self._reload_unavailable_reason() is None
 
-    def _script_input_reload_manager(
+    def _managed_reload_target(
         self,
-    ) -> erlab.interactive.imagetool.manager.ImageToolManager | None:
-        """Return the manager that owns this script's named-input reload."""
+    ) -> tuple[erlab.interactive.imagetool.manager.ImageToolManager, int | str] | None:
         manager = self._manager_instance if self._in_manager else None
-        provenance_spec = self.provenance_spec
-        if (
-            manager is None
-            or provenance_spec is None
-            or provenance_spec.kind != "script"
-            or not provenance_spec.replay_inputs
-        ):
-            return None
-        return manager
-
-    def _managed_source_chain_reload_target(
-        self,
-    ) -> tuple[erlab.interactive.imagetool.manager.ImageToolManager, str] | None:
-        manager = self._manager_instance if self._in_manager else None
-        if manager is None:
-            return None
-        target = manager.target_from_slicer_area(self)
-        if isinstance(target, int):
-            uid = manager._node_for_target(target).uid
-            return (
-                (manager, uid)
-                if manager._operations.graph.has_calculation(uid)
-                else None
-            )
-        if not isinstance(target, str):
-            return None
-        if manager._reload_target_for_child(target) is None:
+        if manager is None or (target := manager.target_from_slicer_area(self)) is None:
             return None
         return manager, target
+
+    @QtCore.Slot()
+    def _request_disk_reload(self) -> None:
+        if managed := self._managed_reload_target():
+            manager, target = managed
+            manager._lineage_controller.reload_selected(disk_targets=(target,))
+        else:
+            self.reload()
 
     def _direct_reloadable(self) -> bool:
         """Return whether direct file metadata can reload the current source."""
@@ -3527,26 +3495,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _reload_unavailable_reason(self) -> str | None:
         """Return why Reload Data cannot run, or `None` when reload is available."""
-        if managed := self._managed_source_chain_reload_target():
-            manager, uid = managed
-            return manager._reload_unavailable_reason_for_target(uid)
-        manager = self._manager_instance if self._in_manager else None
-        provenance_spec = self.provenance_spec
-        if (
-            manager is None
-            and provenance_spec is not None
-            and provenance_requires_code_trust(provenance_spec)
-            and self._stored_code_authorizer is None
-        ):
-            return self._provenance_reload_unavailable_reason()
-        if self._direct_reloadable():
-            return None
-        if (manager := self._script_input_reload_manager()) is not None:
-            target = manager.target_from_slicer_area(self)
-            if target is not None:
-                return manager._reload_unavailable_reason_for_target(target)
-        if self._provenance_reloadable():
-            return None
+        if managed := self._managed_reload_target():
+            manager, target = managed
+            return manager._reload_unavailable_reason_for_target(target)
         return self._local_reload_unavailable_reason()
 
     def _fetch_for_reload(self, backing: FileVersion | None = None) -> xr.DataArray:
@@ -3674,28 +3625,23 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _reload(self) -> bool:
         """Reload the displayed data and return whether the reload succeeded."""
-        managed_reload = self._managed_source_chain_reload_target()
-        if managed_reload is not None:
-            manager, target = managed_reload
-            return manager._reload_source_chain_for_child(target)
+        if managed := self._managed_reload_target():
+            manager, target = managed
+            return manager._reload_source_chain_for_child(
+                manager._node_for_target(target).uid
+            )
+        return self._reload_local()
+
+    def _reload_local(self) -> bool:
+        """Read this window's own file or a standalone saved calculation."""
         manager = self._manager_instance if self._in_manager else None
         direct_reloadable = self._direct_reloadable()
-        if (
-            not direct_reloadable
-            and (script_input_manager := self._script_input_reload_manager())
-            is not None
-        ):
-            return script_input_manager._script_reload_from_slicer_area(
-                self, execute=True
-            )
         provenance_spec = self.provenance_spec
         if (
             provenance_spec is not None
             and provenance_requires_code_trust(provenance_spec)
             and self._stored_code_authorizer is None
         ):
-            if manager is not None:
-                return manager._script_reload_from_slicer_area(self, execute=True)
             return False
         authorization_blocked = False
 
@@ -3752,8 +3698,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 )
                 return False
             return True
-        if manager is not None:
-            return manager._script_reload_from_slicer_area(self, execute=True)
         return False
 
     def _replace_reload_data(

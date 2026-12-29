@@ -1101,14 +1101,24 @@ class ItoolMenuBar(erlab.interactive.utils.DictMenuBar):
 
     @QtCore.Slot()
     def _file_menu_visibility(self) -> None:
-        reload_unavailable_reason = self.slicer_area._reload_unavailable_reason()
-        self.slicer_area.reload_act.setVisible(True)
-        self.slicer_area.reload_act.setEnabled(True)
-        self.slicer_area.reload_act.setToolTip(
-            "Reload data from its saved files, parent, or inputs"
-            if reload_unavailable_reason is None
-            else reload_unavailable_reason
-        )
+        action = self.slicer_area.reload_act
+        if managed := self.slicer_area._managed_reload_target():
+            manager, target = managed
+            has_file = manager._operations.has_reload_file(
+                manager._node_for_target(target).uid
+            )
+            action.setText("&Reload from disk…")
+            action.setVisible(has_file)
+            action.setEnabled(has_file)
+            action.setToolTip("Reread the source files and update this result")
+        else:
+            action.setText("&Reload Data")
+            action.setVisible(True)
+            action.setEnabled(True)
+            action.setToolTip(
+                self.slicer_area._reload_unavailable_reason()
+                or "Reload the source data"
+            )
 
         if self.slicer_area._in_manager:
             visible: bool = False

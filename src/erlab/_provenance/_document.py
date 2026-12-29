@@ -1098,7 +1098,7 @@ class GraphDocument(_Record):
                         programs[key] = operands
                         dependencies[key].update(
                             source.revision_id
-                            for _, source, _ in operands.links
+                            for _, source, _, _ in operands.links
                             if isinstance(source, EarlierStep)
                             and source.revision_id in records
                         )

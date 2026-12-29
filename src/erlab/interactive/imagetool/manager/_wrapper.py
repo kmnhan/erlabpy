@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from erlab._provenance import Follow
 from erlab._provenance._code import _replace_code_identifiers
 from erlab._provenance._model import (
     ScriptInput,
@@ -3655,21 +3656,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def reload_source_data(self) -> bool:
         """Reload this node through its one applicable framework path."""
-        if self.graph.has_calculation(self.uid):
-            return self.manager._operations.update(self.uid, reload=True)
-        if self.tool_window is None:
-            if not self.is_imagetool:
-                return False
-            try:
-                tool = self.manager.get_imagetool(self.uid)
-            except (KeyError, ValueError):
-                return False
-            return tool.slicer_area._reload()
-        return self.manager._lineage_controller._refresh_tool_inputs(
-            self.uid,
-            allow_recorded=True,
-            force_live_reload=True,
-        )
+        return self.manager._lineage_controller._reload_target(self.uid)
 
     def can_reload_source_data(self) -> bool:
         if self.tool_window is not None:
@@ -3842,18 +3829,41 @@ class _ManagedWindowNode(QtCore.QObject):
         if self.graph.dependency_status(self.uid) is None:
             return int(QtWidgets.QDialog.DialogCode.Rejected)
 
+        state = self._source_update_dialog_state()
         dialog = erlab.interactive.utils._ToolSourceUpdateDialog(
             parent if parent is not None else self.manager,
-            state=self._source_update_dialog_state(),
+            state=state,
             auto_update=self.source_auto_update,
         )
+        sources = tuple(self.graph.external_inputs(self.uid))
+        has_live = any(
+            isinstance(source, Follow)
+            and source.entry_id in self.manager._tool_graph.nodes
+            for _, source in sources
+        )
+        dialog.auto_update_check.setVisible(has_live)
+        dialog.save_button.setVisible(has_live)
+        if not has_live:
+            dialog.cancel_button.setText("Close")
+        if state == "stale":
+            changed = self.graph.changed_inputs(self.uid)
+            labels = [
+                self.manager._operations.input_label(source)
+                for _, source in sources
+                if isinstance(source, Follow) and source in changed
+            ]
+            if labels:
+                dialog.setInformativeText(
+                    "Changed inputs\n" + "\n".join(dict.fromkeys(labels))
+                )
+        elif state == "fresh" and not has_live:
+            dialog.setText("The source window is closed.")
+            dialog.setInformativeText("This result keeps the data it used.")
         result = dialog.exec()
         if result == int(QtWidgets.QDialog.DialogCode.Accepted):
-            if self.tool_window is not None:
-                self.tool_window._set_source_auto_update(
-                    dialog.auto_update_check.isChecked()
-                )
-            else:
+            if self.manager._tool_graph.nodes.get(self.uid) is not self:
+                return int(QtWidgets.QDialog.DialogCode.Rejected)
+            if self.source_auto_update != dialog.auto_update_check.isChecked():
                 self._set_source_auto_update(dialog.auto_update_check.isChecked())
             if dialog.update_requested and self.source_state == "stale":
                 self.manager._lineage_controller._refresh_source_chain_to_uid(self.uid)

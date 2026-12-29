@@ -491,16 +491,18 @@ class _ImageToolManagerBase(QtWidgets.QMainWindow):
             return None
         return child_imagetool_uids[0]
 
-    def _selected_source_update_child_uid(self) -> str | None:
-        selected_child_uids = self.tree_view.selected_childtool_uids
-        if len(selected_child_uids) != 1 or self.tree_view.selected_imagetool_indices:
+    def _selected_source_update_uid(self) -> str | None:
+        targets: tuple[int | str, ...] = (
+            *self.tree_view.selected_imagetool_indices,
+            *self.tree_view.selected_childtool_uids,
+        )
+        if len(targets) != 1:
             return None
-        uid = selected_child_uids[0]
         try:
-            node = self._child_node(uid)
+            node = self._node_for_target(targets[0])
         except KeyError:
             return None
-        return uid if node.graph.dependency_status(uid) is not None else None
+        return node.uid if node.graph.dependency_status(node.uid) is not None else None
 
     @property
     def _reindex_lock(self) -> threading.Lock:

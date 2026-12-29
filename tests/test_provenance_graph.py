@@ -13,7 +13,7 @@ import xarray as xr
 from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Recipe
 from erlab._provenance._calculation import Calculation, CalculationResult
 from erlab._provenance._calls import Call, CallOperation
-from erlab._provenance._graph import Installation
+from erlab._provenance._graph import CheckpointLink, Installation
 from erlab._provenance._operations import GoldFitOperation
 from erlab._provenance._records import DeclaredInput, ToolInput
 
@@ -193,12 +193,37 @@ def test_only_latest_of_two_delayed_reads_follows_on_refresh(graph):
     assert graph.data(graph.refresh("total")).item() == 5
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_imported_program_retains_snapshot_only_version(changed):
+    from erlab._provenance import EarlierStep
+    from erlab._provenance._graph import CheckpointInputs
+
+    def inputs(key, _graph_revisions):
+        if key == "copy":
+            source = CheckpointLink("data", Follow("scan"), None, "original")
+            return CheckpointInputs(links=(source,))
+        return CheckpointInputs()
+
+    token = "new" if changed else "original"
+    graph = ProvenanceGraph(
+        checkpoint_inputs=inputs, snapshot_token=lambda uid, role: token
+    )
+    graph.add_source("scan", xr.DataArray(2 if changed else 1))
+    graph.adopt_checkpoint("result", "copy", xr.DataArray(1))
+    assert graph.is_stale("result") == changed
+    assert graph.changed_inputs("result") == ({Follow("scan")} if changed else set())
+    graph.declare_inputs("downstream", (EarlierStep("copy"),))
+    assert graph.is_stale("downstream") == changed
+
+
 def test_first_read_rejects_a_program_that_drops_a_declared_input():
     from erlab._provenance._graph import CheckpointInputs
 
     def inputs(key, _graph_revisions):
         if key == "previous":
-            return CheckpointInputs((scan,), (("data", Follow("scan"), scan),))
+            return CheckpointInputs(
+                (scan,), (CheckpointLink("data", Follow("scan"), scan),)
+            )
         return CheckpointInputs()
 
     graph = ProvenanceGraph(checkpoint_inputs=inputs)
@@ -1816,6 +1841,16 @@ def test_reload_shares_live_producer_and_preserves_pinned_file_revision(file_gra
     xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
 
     assert graph.plan_update("C", command="reload").pinned_inputs == (f0,)
+    scope = tuple(graph.reload_sources("C"))
+    assert scope.count(load.source) == 1
+    assert {item.entry_id for item in scope if isinstance(item, Follow)} == {
+        "F",
+        "R",
+        "L",
+        "C",
+    }
+    assert tuple(graph.reload_sources("P")) == (Follow("P"),)
+    assert len(reads) == 1
     for request in range(2):
         c = graph.reload("C")
         assert len(reads) == 2 + request
@@ -8576,7 +8611,9 @@ def test_export_code_cannot_replace_a_live_selection():
 
     def inputs(key, _graph_revisions):
         if key == "export":
-            return CheckpointInputs((scan,), (("data", Follow("scan"), scan),))
+            return CheckpointInputs(
+                (scan,), (CheckpointLink("data", Follow("scan"), scan),)
+            )
         return CheckpointInputs()
 
     graph = ProvenanceGraph(checkpoint_inputs=inputs)
@@ -8609,7 +8646,9 @@ def test_first_read_of_a_stored_program_preserves_its_update_request():
 
     def inputs(key, _graph_revisions):
         if key == "double":
-            return CheckpointInputs((scan,), (("data", Follow("scan"), scan),))
+            return CheckpointInputs(
+                (scan,), (CheckpointLink("data", Follow("scan"), scan),)
+            )
         return CheckpointInputs()
 
     graph = ProvenanceGraph(checkpoint_inputs=inputs)
@@ -8709,7 +8748,9 @@ def test_checkpoint_rejects_cycle_through_a_live_recipe():
 
     def inputs(key, _revisions):
         if key == "new":
-            return CheckpointInputs((twice,), (("data", Follow("twice"), twice),))
+            return CheckpointInputs(
+                (twice,), (CheckpointLink("data", Follow("twice"), twice),)
+            )
         return CheckpointInputs()
 
     graph = ProvenanceGraph(checkpoint_inputs=inputs)

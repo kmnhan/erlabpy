@@ -82,7 +82,7 @@ class EntryBranch:
             producer = stored.record.producer
             if any(
                 isinstance(source, Follow) and source.entry_id in self.entry_ids
-                for _, source, _ in stored.links or ()
+                for _, source, _, _ in stored.links or ()
             ):
                 changed.add(stored.record.revision_id)
             if isinstance(producer, Application) and any(
@@ -213,8 +213,11 @@ class EntryBranch:
                 links=None
                 if stored.links is None
                 else tuple(
-                    (name, binding(source), applied(used))
-                    for name, source, used in stored.links
+                    item._replace(
+                        source=binding(item.source),
+                        revision_id=applied(item.revision_id),
+                    )
+                    for item in stored.links
                 ),
             )
 

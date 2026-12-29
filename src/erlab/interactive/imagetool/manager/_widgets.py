@@ -61,10 +61,6 @@ _DEPENDENCY_STATUS_LABELS: dict[str, str] = {
     "changed": "Changed",
     "missing": "Missing",
 }
-_DEPENDENCY_STATUS_BADGES: dict[str, str] = {
-    "changed": "Changed",
-    "missing": "Missing",
-}
 _DEPENDENCY_STATUS_TOOLTIPS: dict[str, str] = {
     "current": "All recorded live inputs are still open and unchanged.",
     "changed": "At least one recorded live input has changed since this data was made.",

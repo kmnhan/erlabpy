@@ -124,21 +124,14 @@ def test_selected_figure_details_track_root_reindexing(
         assert figure_uid is not None
         manager._figure_collection.select_uid(figure_uid)
 
-        def _derivation_labels() -> list[str]:
-            return [
-                item.text(0)
-                for row in range(manager.metadata_derivation_list.topLevelItemCount())
-                if (item := manager.metadata_derivation_list.topLevelItem(row))
-                is not None
-            ]
-
-        assert any("ImageTool 2" in label for label in _derivation_labels())
+        sources = manager.metadata_provenance_page.sources
+        assert "2 · line" in sources.text()
 
         manager.reindex()
         manager._flush_idle_work(force=True)
 
-        assert any("ImageTool 1" in label for label in _derivation_labels())
-        assert not any("ImageTool 2" in label for label in _derivation_labels())
+        assert "1 · line" in sources.text()
+        assert "2 · line" not in sources.text()
 
 
 def test_manager_windows_figure_activation_preserves_resized_geometry(
@@ -1373,16 +1366,12 @@ def test_manager_copy_full_code_for_file_backed_figure_composer_sources(
         manager.tree_view.clearSelection()
         select_child_tool(manager, figure_uid)
         manager._update_info(uid=figure_uid)
-        assert manager.metadata_derivation_list.topLevelItemCount() == 4
-        child_counts: list[int] = []
-        for row in range(manager.metadata_derivation_list.topLevelItemCount()):
-            item = manager.metadata_derivation_list.topLevelItem(row)
+        tree = manager.metadata_derivation_list
+        assert tree.topLevelItemCount() == 3
+        for row in (0, 1):
+            item = tree.topLevelItem(row)
             assert item is not None
-            child_counts.append(item.childCount())
-        assert child_counts == [0, 0, 0, 0]
-        for row in (1, 2):
-            item = manager.metadata_derivation_list.topLevelItem(row)
-            assert item is not None
+            assert item.childCount() == 0
             item.setExpanded(True)
             assert item.childCount() == 1
 
@@ -1563,7 +1552,7 @@ def test_manager_copy_full_code_for_memory_figure_reports_unavailable(
         manager.tree_view.clearSelection()
         select_child_tool(manager, figure_uid)
         manager._update_info(uid=figure_uid)
-        assert len(metadata_items(manager.metadata_derivation_list)) == 3
+        assert len(metadata_items(manager.metadata_derivation_list)) == 1
 
         copied: list[str] = []
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)

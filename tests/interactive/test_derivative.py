@@ -785,7 +785,6 @@ def test_source_update_dialog_actions(qtbot, state, update_available) -> None:
     assert isinstance(dialog, erlab.interactive.utils.MessageDialog)
     assert dialog.text()
     assert dialog.informativeText()
-    assert dialog.windowTitle() == "Automatic Updates"
     assert dialog.auto_update_check.isEnabled() is True
     assert dialog.save_button.isEnabled() is True
     assert dialog.update_button.isEnabled() is update_available

@@ -275,7 +275,7 @@ def child_status_badge(
     option = QtWidgets.QStyleOptionViewItem()
     option.rect = manager.tree_view.visualRect(index)
     option.font = manager.tree_view.font()
-    badge_rect, badge_text, _ = delegate._compute_child_status_info(
+    badge_rect, badge_text, _ = delegate._compute_dependency_status_info(
         option, manager._child_node(uid)
     )
     assert badge_rect is not None

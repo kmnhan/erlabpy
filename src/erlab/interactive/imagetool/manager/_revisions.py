@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 
 import xarray as xr
 
-from erlab._provenance import Application, EarlierStep, FileLoad, Follow
+from erlab._provenance import Application, FileLoad
 from erlab._provenance._checkpoint import (
     FileVersion,
     _copy_checkpoint_metadata,
@@ -24,7 +24,12 @@ from erlab._provenance._checkpoint import (
 )
 from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import CheckpointInputs, CheckpointReader, is_unary_group
+from erlab._provenance._graph import (
+    CheckpointInputs,
+    CheckpointLink,
+    CheckpointReader,
+    is_unary_group,
+)
 from erlab._provenance._model import (
     FileLoadSource,
     ReplayStep,
@@ -472,7 +477,7 @@ class _ProvenanceRevisionStore:
 
         # A pin and a live operand can name the same revision. The set
         # of retained arrays cannot distinguish these two slots.
-        links: list[tuple[str, Follow | EarlierStep, str | None]] = []
+        links: list[CheckpointLink] = []
         fixed = False
         for item, source in iter_script_input_bindings(
             spec.replay_inputs, input_provenance_resolver=producer
@@ -480,7 +485,14 @@ class _ProvenanceRevisionStore:
             if source is None:
                 fixed = True
             else:
-                links.append((item.name, source, item.revision_id))
+                links.append(
+                    CheckpointLink(
+                        item.name,
+                        source,
+                        item.revision_id,
+                        item.node_snapshot_token if item.revision_id is None else None,
+                    )
+                )
         return CheckpointInputs(
             inputs,
             tuple(links),

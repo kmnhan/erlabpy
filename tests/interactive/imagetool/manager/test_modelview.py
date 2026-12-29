@@ -787,7 +787,7 @@ def test_linked_child_imagetool_badge_is_interactive(
         assert dask_rect is None
         assert link_rect is not None
 
-        status_rect, _, _ = delegate._compute_child_status_info(
+        status_rect, _, _ = delegate._compute_dependency_status_info(
             option,
             child_node,
             right_edge=delegate._right_badge_edge(dask_rect, link_rect),
@@ -799,7 +799,7 @@ def test_linked_child_imagetool_badge_is_interactive(
         )
         assert (
             delegate._badge_at(option, child_index, status_rect.center()).kind
-            == "source_status"
+            == "dependency_status"
         )
 
         editor = QtWidgets.QLineEdit(view)
@@ -807,35 +807,6 @@ def test_linked_child_imagetool_badge_is_interactive(
         delegate.updateEditorGeometry(editor, option, child_index)
         assert editor.geometry().right() < status_rect.left()
 
-        child_node._set_source_auto_update(False)
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                manager,
-                "dependency_status_for_uid",
-                lambda uid: "changed" if uid == child_uid else None,
-            )
-            dependency_rect, _, _ = delegate._compute_dependency_status_info(
-                option,
-                child_node,
-                right_edge=delegate._right_badge_edge(dask_rect, link_rect),
-            )
-            assert dependency_rect is not None
-            assert dependency_rect.right() < link_rect.left()
-
-            dependency_editor = QtWidgets.QLineEdit(view)
-            qtbot.addWidget(dependency_editor)
-            delegate.updateEditorGeometry(dependency_editor, option, child_index)
-            assert dependency_editor.geometry().right() < dependency_rect.left()
-
-            dependency_canvas = QtGui.QPixmap(option.rect.size())
-            dependency_canvas.fill(QtGui.QColor("white"))
-            dependency_painter = QtGui.QPainter(dependency_canvas)
-            try:
-                delegate.paint(dependency_painter, option, child_index)
-            finally:
-                dependency_painter.end()
-
-        child_node._set_source_auto_update(True)
         delegate._link_icon_cache.clear()
         canvas = QtGui.QPixmap(option.rect.size())
         canvas.fill(QtGui.QColor("white"))
@@ -4781,7 +4752,7 @@ def test_manager_child_imagetool_dask_badge(
 
         _, dask_rect, _, _ = delegate._compute_icons_info(child_option, child_node)
         assert dask_rect is not None
-        status_rect, _, _ = delegate._compute_child_status_info(
+        status_rect, _, _ = delegate._compute_dependency_status_info(
             child_option, child_node, right_edge=dask_rect.left()
         )
         assert status_rect is not None
@@ -4800,7 +4771,7 @@ def test_manager_child_imagetool_dask_badge(
             child_option, child_index, status_rect.center()
         )
         assert status_badge is not None
-        assert status_badge.kind == "source_status"
+        assert status_badge.kind == "dependency_status"
 
         text = None
 
@@ -4918,13 +4889,13 @@ def test_manager_badge_hit_testing_edge_paths(
             is None
         )
         view._handle_badge_click(
-            missing_child_index, _RowBadge("source_status", QtCore.QRect(), "")
+            missing_child_index, _RowBadge("dependency_status", QtCore.QRect(), "")
         )
         for kind in ("dask", "link", "watched"):
             view._handle_badge_click(
                 missing_child_index, _RowBadge(kind, QtCore.QRect(), "")
             )
-        for kind in ("tool_type", "source_status"):
+        for kind in ("tool_type", "dependency_status"):
             view._handle_badge_click(index, _RowBadge(kind, QtCore.QRect(), ""))
 
         def _left_release(pos: QtCore.QPoint) -> QtGui.QMouseEvent:
@@ -5009,6 +4980,6 @@ def test_manager_badge_hit_testing_edge_paths(
             lambda *, parent: source_dialog_parents.append(parent),
         )
         view._handle_badge_click(
-            child_index, _RowBadge("source_status", QtCore.QRect(), "")
+            child_index, _RowBadge("dependency_status", QtCore.QRect(), "")
         )
         assert source_dialog_parents == [manager]
