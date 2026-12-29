@@ -7238,6 +7238,9 @@ def test_named_tool_outputs_survive_copy_close_and_restore(graph):
 
     # Both followers must keep their distinct roles when the producer is closed.
     restored = restore()
+    assert tuple(restored.recorded_inputs("window")) == (
+        ("data", Follow("editor", output_id="second")),
+    )
     xr.testing.assert_identical(
         restored.data(restored.refresh("primary")), scan.fillna(3)
     )
@@ -9543,6 +9546,42 @@ def test_workspace_rejects_inconsistent_display_filter(graph, damage):
             checkpoint=graph.data,
         )
     assert not restored.entry_ids
+
+
+def test_workspace_preserves_recorded_operands_when_the_live_input_changes(graph):
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import ArithmeticOperation
+    from erlab._provenance._records import Pin
+
+    data = xr.DataArray([1, 2], dims="x")
+    graph.add_source("scan", data)
+    key = graph.add_source("reference", data * 2)
+    operation = ArithmeticOperation(symbol="-")
+    result = graph.derive("out", Recipe.bind(operation, Follow("scan"), other=Pin(key)))
+    graph.set_recipe(
+        "out", Recipe.bind(operation, Follow("scan"), other=Follow("reference"))
+    )
+
+    saved = GraphDocument.capture(graph).model_dump(mode="json")
+    # A window operand is stored as [slot, role, window] in .itws files.
+    assert saved["revisions"][result]["origins"][0] == ["data", "displayed", "scan"]
+    restored = ProvenanceGraph()
+    GraphDocument.model_validate(saved).restore(
+        restored,
+        open_entries={"scan": "copy", "out": "out", "reference": "reference"},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=graph.checkpoint_ids,
+        checkpoint=graph.data,
+    )
+    assert tuple(restored.recorded_inputs("out")) == (
+        ("data", Follow("copy")),
+        ("other", Pin(key)),
+    )
+    assert tuple(restored.update_inputs("out")) == (
+        ("data", Follow("copy")),
+        ("other", Follow("reference")),
+    )
 
 
 def test_workspace_document_owns_its_operation_settings(graph):

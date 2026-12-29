@@ -1283,17 +1283,7 @@ class _LineageController:
         if document is not None:
             # An unselected window can still supply a recorded input. Give the
             # graph and its history the same ID for each closed source.
-            closed.update(document.entries.keys() - loaded_targets_by_uid.keys())
-            closed.update(document.closed)
-            # After a rebind, only the accepted calculation may still refer to
-            # a closed window. No live recipe follows that input anymore.
-            closed.update(
-                uid
-                for record in document.revisions.values()
-                for origin in record.origins
-                if (uid := origin.entry_id) is not None
-                and uid not in loaded_targets_by_uid
-            )
+            closed.update(document.window_ids() - loaded_targets_by_uid.keys())
         for uid in closed:
             if replace and uid not in self._manager._tool_graph.nodes:
                 # Preserve signed revision locations when reopening the same document.

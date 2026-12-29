@@ -24,7 +24,6 @@ from erlab._provenance._model import (
     parse_tool_provenance_spec,
     script,
 )
-from erlab._provenance._records import Follow, InputOrigin
 from erlab._provenance._trust import code_owner_id
 
 if typing.TYPE_CHECKING:
@@ -152,13 +151,7 @@ class LegacyGraph:
             ),
             recipe=recipe,
             origins=tuple(
-                InputOrigin(
-                    slot,
-                    item.role
-                    if item.follow is None
-                    else Follow(item.follow, item.role),
-                    pinned=item.follow is None,
-                )
+                (slot, item.role, ("pin",) if item.follow is None else item.follow)
                 for slot, item in operands.items()
                 if not item.earlier
             ),

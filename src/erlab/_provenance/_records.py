@@ -10,7 +10,6 @@ from dataclasses import dataclass, field, replace
 import xarray as xr
 
 from erlab._provenance._checkpoint import editable_data, readonly_data
-from erlab._provenance._model import ScriptInputDataRole  # noqa: TC001 - Pydantic field
 from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import can_store_code, code_owner_id
 
@@ -23,6 +22,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._model import (
         FileReplayCall,
         ScriptInput,
+        ScriptInputDataRole,
         ToolProvenanceOperation,
         ToolProvenanceSpec,
     )

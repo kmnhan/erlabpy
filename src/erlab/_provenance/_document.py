@@ -76,12 +76,41 @@ _Operation = typing.Annotated[
     pydantic.SerializeAsAny[ToolProvenanceOperation],
     pydantic.BeforeValidator(parse_tool_provenance_operation),
 ]
+_Named = tuple[typing.Literal["output", "view"], _Id, _Id]
+_Origin = tuple[
+    str, ScriptInputDataRole, _Id | _Named | tuple[typing.Literal["pin"]] | None
+]
 _Bound = (
     tuple[typing.Literal["follow"], _Id, ScriptInputDataRole]
-    | tuple[typing.Literal["output", "view"], _Id, _Id]
+    | _Named
     | tuple[typing.Literal["pin"], _Id]
     | tuple[typing.Literal["earlier"], _Id, pydantic.NonNegativeInt | None]
 )
+
+
+def _named(source: Follow) -> _Named | None:
+    if source.view_id is not None:
+        return ("view", source.entry_id, source.view_id)
+    if source.output_id is not None:
+        return ("output", source.entry_id, source.output_id)
+    return None
+
+
+def _save_origin(origin: InputOrigin) -> _Origin:
+    if isinstance(origin.source, Follow):
+        return origin.slot, origin.role, _named(origin.source) or origin.entry_id
+    return origin.slot, origin.role, ("pin",) if origin.pinned else None
+
+
+def _load_origin(value: _Origin) -> InputOrigin:
+    slot, role, source = value
+    if isinstance(source, str):
+        return InputOrigin(slot, Follow(source, role))
+    if source is None or source[0] == "pin":
+        return InputOrigin(slot, role, pinned=source is not None)
+    if source[0] == "view":
+        return InputOrigin(slot, Follow(source[1], role, view_id=source[2]))
+    return InputOrigin(slot, Follow(source[1], role, output_id=source[2]))
 
 
 class _Call(_Record):
@@ -115,7 +144,7 @@ class _RecordedRevision(_Record):
 
     calculation: pydantic.NonNegativeInt | None
     operands: tuple[tuple[str, _Id], ...]
-    origins: tuple[InputOrigin, ...] = pydantic.Field(
+    origins: tuple[_Origin, ...] = pydantic.Field(
         default=(), exclude_if=lambda items: not items
     )
     backing: FileVersion | None = None
@@ -128,7 +157,9 @@ class _RecordedRevision(_Record):
         return cls(
             calculation=None if producer is None else calls.index(producer),
             operands=producer.inputs if isinstance(producer, Application) else (),
-            origins=producer.origins if isinstance(producer, Application) else (),
+            origins=tuple(map(_save_origin, producer.origins))
+            if isinstance(producer, Application)
+            else (),
             backing=record.backing,
             **fields,
         )
@@ -146,7 +177,7 @@ class _RecordedRevision(_Record):
         return Application(
             call.operation,
             self.operands,
-            origins=self.origins,
+            origins=tuple(map(_load_origin, self.origins)),
             code_owner=call.code_owner,
         )
 
@@ -748,6 +779,16 @@ class GraphDocument(_Record):
         default_factory=dict, exclude_if=lambda value: not value
     )
 
+    def window_ids(self) -> set[str]:
+        """Include windows kept only by a recorded input after a rebind."""
+        referenced = {
+            uid
+            for record in self.revisions.values()
+            for item in record.origins
+            if (uid := _load_origin(item).entry_id) is not None
+        }
+        return referenced | self.entries.keys() | self.closed.keys()
+
     def check_shared_revisions(self, graph: ProvenanceGraph) -> None:
         """Share incoming IDs only for identical recorded calculations."""
         for key, saved in self.revisions.items():
@@ -829,11 +870,7 @@ class GraphDocument(_Record):
 
         def binding(value: Binding) -> _Bound:
             if isinstance(value, Follow):
-                if value.view_id is not None:
-                    return ("view", value.entry_id, value.view_id)
-                if value.output_id is not None:
-                    return ("output", value.entry_id, value.output_id)
-                return ("follow", value.entry_id, value.role)
+                return _named(value) or ("follow", value.entry_id, value.role)
             if isinstance(value, Pin):
                 return ("pin", value.revision_id)
             pending = None if value.pending is None else recipe(value.pending.recipe)
@@ -1040,7 +1077,8 @@ class GraphDocument(_Record):
                     ),
                     code_owner=call.code_owner,
                     origins=tuple(
-                        item.remap(window) for item in saved_revision.origins
+                        _load_origin(item).remap(window)
+                        for item in saved_revision.origins
                     ),
                 )
             else:
