@@ -7961,6 +7961,19 @@ def visible_workspace(qtbot, manager_context, tmp_path, monkeypatch):
         yield manager, manager._node_for_target(0), path
 
 
+def test_visibility_save_keeps_a_moved_cursor(qtbot, visible_workspace):
+    manager, node, path = visible_workspace
+    node.slicer_area.set_value(0, 0.25)
+    node.hide()
+    qtbot.wait_until(lambda: manager.is_workspace_modified)
+    assert _request_workspace_save_and_wait(qtbot, manager)
+    controller = manager._workspace_controller
+    assert controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    assert manager.get_imagetool(0).slicer_area.get_current_value(0) == 0.25
+
+
 def _thin_in_place(manager, node):
     manager._operations.submit(
         ThinOperation(mode="per_dim", factors={"x": 2}),

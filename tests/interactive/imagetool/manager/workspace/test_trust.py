@@ -710,10 +710,10 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
     )
 
     path = tmp_path / "signed.itws"
-    # Keep cursor values in the writer's float format on the first show.
+    # Both integer and floating point coordinates must survive the first show.
     data = xr.DataArray(
         np.arange(24.0).reshape(4, 6),
-        coords={"x": np.arange(4.0), "y": np.arange(6.0)},
+        coords={"x": np.arange(4), "y": np.arange(6.0)},
     )
     with manager_context() as manager:
         file = _manager_replay_file_spec(tmp_path / "scan.nc")
