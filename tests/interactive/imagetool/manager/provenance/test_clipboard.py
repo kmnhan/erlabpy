@@ -2302,6 +2302,66 @@ def test_paste_preserves_both_operations(manager_context, monkeypatch, destinati
         xr.testing.assert_identical(pasted, (scan + 1).thin(z=2).qsel.mean("x"))
 
 
+@pytest.mark.parametrize("operand", ["duplicate", "source", "repeated"])
+def test_copy_steps_identifies_inputs_that_share_one_revision(
+    manager_context, operand, monkeypatch
+):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "eV"))
+    target = scan + 100
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(scan), show=False)
+        source = manager._node_for_target(0)
+        graph = manager._operations.graph
+        manager._operations.observe(source)
+        primary = Follow(source.uid)
+        auxiliary = primary
+        if operand == "duplicate":
+            duplicate = manager.duplicate_imagetool(0)
+            auxiliary = Follow(manager._node_for_target(duplicate).uid)
+        elif operand == "source":
+            auxiliary = Follow(source.uid, "source")
+        destination = manager.add_imagetool(_history_window(target), show=False)
+        uid = manager._operations.submit(
+            ArithmeticOperation(symbol="-"),
+            {"data": primary, "other": auxiliary},
+            placement="detach",
+            output_name="difference",
+        )
+        result = manager._node_for_target(uid)
+        application = graph.revision(graph.source_revision(uid)).producer
+        assert application.inputs[0][1] == application.inputs[1][1]
+        manager._set_metadata_node(result)
+        select_metadata_rows(manager, _application_rows(manager))
+        clipboard = QtWidgets.QApplication.clipboard()
+        clipboard.clear()
+        manager._copy_selected_derivation_code()
+        copied = _exec_generated_code(clipboard.text(), {"data": target, "other": scan})
+        mime = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+        payload = bytes(clipboard.mimeData().data(mime))
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **kwargs: pytest.fail(str(exc)),
+        )
+        manager.tree_view.clearSelection()
+        pasted = _paste_copied_steps(manager, destination, payload)
+        expected = target - (target if operand == "repeated" else scan)
+        xr.testing.assert_identical(pasted, expected)
+        xr.testing.assert_identical(copied["difference"], expected)
+        node = manager._node_for_target(destination)
+        if operand == "repeated":
+            assert not graph.followed_entries(node.uid)
+        else:
+            assert list(graph.update_inputs(node.uid))[-1] == ("other", auxiliary)
+            manager._node_for_target(
+                auxiliary.entry_id
+            ).slicer_area.replace_source_data(scan + 2)
+            graph.refresh(node.uid)
+            xr.testing.assert_identical(node.current_source_data(), target - (scan + 2))
+
+
 def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
     scan = xr.DataArray(
         np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
