@@ -1089,12 +1089,7 @@ class GraphDocument(_Record):
                     # Resolve both in dependency order, regardless of save order.
                     if operands.links is not None and key not in selections:
                         programs[key] = operands
-                        dependencies[key].update(
-                            source.revision_id
-                            for _, source, _, _ in operands.links
-                            if isinstance(source, EarlierStep)
-                            and source.revision_id in records
-                        )
+                        dependencies[key].update(operands.earlier_steps(records))
                     inputs = operands.revisions
                     if record.record.checkpointed:
                         owners[record] = inputs

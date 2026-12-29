@@ -2324,6 +2324,34 @@ def test_new_selection_supersedes_an_incoming_edit(graph, monkeypatch):
     assert graph.current_revision("cut") == old
 
 
+def test_new_reader_cannot_complete_a_cycle_during_installation(graph, monkeypatch):
+    from contextlib import contextmanager
+
+    from erlab._provenance._graph import CapturedCheckpoint
+
+    raw = graph.add_source("scan", xr.DataArray(1))
+    other = graph.add_source("other", xr.DataArray(2))
+    edit = CapturedCheckpoint(
+        "scan",
+        "edited",
+        xr.DataArray(2),
+        inputs=(DeclaredInput(Follow("other"), other),),
+    )
+
+    @contextmanager
+    def install(_updates):
+        graph.declare_inputs("other", (DeclaredInput(Follow("scan"), raw),))
+        yield Installation()
+
+    monkeypatch.setattr(graph, "_install", install)
+    with pytest.raises(ValueError, match="cycle"):
+        graph.change_history([], checkpoints=(edit,))
+    assert graph.followers("scan") == ("other",)
+    assert not graph.followers("other")
+    assert graph.current_revision("scan") == raw
+    assert not graph.is_stale("other")
+
+
 def test_unrelated_publication_during_calculation_is_allowed(graph):
     class UpdateOther(Scale):
         def apply(self, data):
@@ -9052,12 +9080,17 @@ def test_checkpoints_cannot_create_a_cycle_together(graph):
 
 @pytest.mark.parametrize("child_first", [False, True])
 def test_batch_checkpoint_uses_the_matching_revision_in_either_order(child_first):
+    from erlab._provenance import EarlierStep
     from erlab._provenance._graph import CapturedCheckpoint, CheckpointInputs
 
     def inputs(key, _revisions):
         if key == "mean":
             return CheckpointInputs(
                 ("raw",), (CheckpointLink("data", Follow("scan"), "raw"),)
+            )
+        if key == "scaled":
+            return CheckpointInputs(
+                ("mean",), (CheckpointLink("data", EarlierStep("mean"), "mean"),)
             )
         return CheckpointInputs()
 
@@ -9067,15 +9100,18 @@ def test_batch_checkpoint_uses_the_matching_revision_in_either_order(child_first
     peers = (
         CapturedCheckpoint("scan", "raw", xr.DataArray(3)),
         CapturedCheckpoint("result", "mean", xr.DataArray(3)),
+        CapturedCheckpoint("derived", "scaled", xr.DataArray(6)),
     )
     graph.change_history([], checkpoints=peers[::-1] if child_first else peers)
 
-    assert graph.followers("scan") == ("result",)
+    assert set(graph.followers("scan")) == {"result", "derived"}
     assert not graph.is_stale("result")
-    graph.adopt_checkpoint("scan", "next", xr.DataArray(4))
-    assert graph.is_stale("result")
-    assert graph.data("raw").item() == 3
+    assert not graph.is_stale("derived")
     graph.remove_entry("result")
+    graph.adopt_checkpoint("scan", "next", xr.DataArray(4))
+    assert graph.is_stale("derived")
+    assert graph.data("raw").item() == 3
+    graph.remove_entry("derived")
     assert not graph.has_revision("raw")
 
 

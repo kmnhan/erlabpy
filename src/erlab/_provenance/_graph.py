@@ -14,8 +14,8 @@ import threading
 import typing
 import uuid
 import weakref
-from collections import Counter
-from collections.abc import Callable, KeysView, Mapping
+from collections import ChainMap, Counter
+from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError, Future
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -259,6 +259,13 @@ class CheckpointInputs(typing.NamedTuple):
     has_unbound_inputs: bool = False
     read: Callable[[str], xr.DataArray] | None = None
     program_id: str | None = None
+
+    def earlier_steps(self, available: Collection[str]) -> Iterator[str]:
+        """Visit the other programs this checkpoint needs in the same batch."""
+        for item in self.links or ():
+            source = item.source
+            if isinstance(source, EarlierStep) and source.revision_id in available:
+                yield source.revision_id
 
     def bind(
         self, stored: _StoredRevision, revisions: Mapping[str, _StoredRevision]
@@ -1484,7 +1491,10 @@ class _Publication:
         return visible
 
     def retain_checkpoint(
-        self, stored: _StoredRevision, reader: _PendingReader | None = None
+        self,
+        stored: _StoredRevision,
+        reader: _PendingReader | None = None,
+        programs: dict[str, CheckpointInputs] | None = None,
     ) -> None:
         """Keep a script's inputs even when the script no longer has a window."""
         describe = self._incoming._checkpoint_inputs
@@ -1495,7 +1505,7 @@ class _Publication:
         ):
             return
         records = self.graph._revisions
-        keys = KeysView(records)
+        keys = ChainMap(self.revisions, records).keys()
         operands = describe(stored.record.revision_id, keys)
         if reader is not None and reader.selection is not None:
             # The script is for export. Its data must remain available, but
@@ -1507,12 +1517,13 @@ class _Publication:
             if (
                 current.links is None
                 and current.record.revision_id not in records
-                and not self._prepared
+                and programs is not None
+                and operands.links is not None
             ):
-                operands.bind(current, records)
+                programs[current.record.revision_id] = operands
                 # An intermediate window can close before its first reader
                 # enters the graph. Keep its program without reading its array.
-                for _, source, key, _ in operands.links or ():
+                for _, source, key, _ in operands.links:
                     if (
                         not isinstance(source, Follow)
                         or key is None
@@ -1589,24 +1600,43 @@ class _Publication:
         self.entries[key] = entry
         self.roots[key] = roots
 
-    def _bind_operands(self, uid: str) -> None:
-        """Bind checkpoint readers after all results in the batch are available."""
-        entry = self.entries[uid]
-        stored = self._stored(entry.source_revision_id)
-        declared = self.declarations.get(uid, self._incoming._declared.get(uid))
-        self.retain_checkpoint(stored, declared)
-        if declared and (
-            entry.recipe is not None or entry.tracked_inputs or stored.links
-        ):
-            if (
-                stored.links
-                and entry.recipe is None
-                and not entry.tracked_inputs
-                and self.graph._program_sources(stored, self.revisions)
-                != declared.sources()
-            ):
-                raise ValueError("The recorded program would disconnect a live input.")
+    def _bind_programs(self) -> None:
+        """Bind all earlier calculations before resolving their readers."""
+        programs: dict[str, CheckpointInputs] = {}
+        for uid in self.roots:
+            stored = self._stored(self.entries[uid].source_revision_id)
+            declared = self.declarations.get(uid, self._incoming._declared.get(uid))
+            self.retain_checkpoint(stored, declared, programs)
+        if programs:
+            records = ChainMap(self.revisions, self.graph._revisions)
+            order = TopologicalSorter(
+                {
+                    key: inputs.earlier_steps(programs)
+                    for key, inputs in programs.items()
+                }
+            )
+            for key in order.static_order():
+                programs[key].bind(records[key], records)
+
+    def _parents(self, uid: str, reader: _PendingReader | None) -> dict[str, set[str]]:
+        """Transfer live inputs to the calculation on its first admission."""
+        entry = self.entries.get(uid)
+        if entry is None:
+            return {} if reader is None else reader.sources()
+        if reader is not None:
+            if entry.recipe is None and not entry.tracked_inputs:
+                stored = self._stored(entry.source_revision_id)
+                sources = reader.sources()
+                if not stored.links:
+                    return sources
+                if self.graph._program_sources(stored, self.revisions) != sources:
+                    raise ValueError(
+                        "The recorded program would disconnect a live input."
+                    )
+                self.declarations[uid] = None
+                return sources
             self.declarations[uid] = None
+        return self._incoming._entry_sources(entry, publication=self)
 
     def accept(self, uid: str, selection: DeclaredInput | None) -> None:
         """Complete a calculation with the operands selected by its evaluator."""
@@ -1637,9 +1667,15 @@ class _Publication:
         """Validate final bindings together before exposing or installing changes."""
         if self._prepared:
             raise RuntimeError("The publication is already prepared")
+        if self.roots and self._incoming._checkpoint_inputs is not None:
+            self._bind_programs()
+        self.check_bindings()
+        self._prepared = True
+
+    def check_bindings(self) -> None:
+        """Derive the edge changes against the current graph."""
         graph = self.graph
-        for uid in self.roots:
-            self._bind_operands(uid)
+        self._edges.clear()
         changed: dict[str, dict[str, set[str]]] = {}
         for uid in itertools.chain(
             self.entries, self.declarations.keys() - self.entries.keys()
@@ -1647,13 +1683,7 @@ class _Publication:
             entry = self.entries.get(uid)
             old = graph._entries.get(uid)
             reader = graph._declared.get(uid)
-            declaration = self.declarations.get(uid, reader)
-            if declaration is not None:
-                parents = declaration.sources()
-            elif entry is not None:
-                parents = self._incoming._entry_sources(entry, publication=self)
-            else:
-                parents = {}
+            parents = self._parents(uid, self.declarations.get(uid, reader))
             before = (
                 graph._entry_sources(old)
                 if old is not None
@@ -1673,7 +1703,6 @@ class _Publication:
             graph.check_sources(uid, parents)
         elif changed:
             graph._check_cycles(changed)
-        self._prepared = True
 
     def _invalidate(self) -> None:
         """Walk the followers of the final bindings, including host snapshots."""
@@ -7304,6 +7333,7 @@ class ProvenanceGraph:
                     result.entries[uid] = value
                     update.source_changes.add(uid)
             update.source_changes.update(snapshots)
+            generation = self._generation
             update.prepare()
             # Two selected rows can read different roles of the same parent.
             # Compare their actual operands once all proposed entries are bound.
@@ -7359,6 +7389,9 @@ class ProvenanceGraph:
             # Review can revoke approval or cancel the request. Check against
             # the original graph while all host changes are still reversible.
             validate()
+            if self._generation != generation:
+                # A new reader can complete a cycle through a proposed input.
+                update.check_bindings()
         update.commit(
             on_commit,
             *(view.bind for view in installed),
