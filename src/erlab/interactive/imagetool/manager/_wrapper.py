@@ -1960,7 +1960,6 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
         *,
         flush_deferred_restore: bool,
-        refresh: bool = False,
     ) -> ToolProvenanceSpec | None:
         operations = self.manager._operations
         if (key := operations.current_history(self)) is not None:
@@ -1972,8 +1971,7 @@ class _ManagedWindowNode(QtCore.QObject):
         cache_key = (tool, tool.provenance_revision)
         cached = self._tool_provenance_spec_cache.get(flush_deferred_restore)
         if (
-            not refresh
-            and cached is not None
+            cached is not None
             and cached[0] is cache_key[0]
             and cached[1] == cache_key[1]
         ):
@@ -1996,7 +1994,6 @@ class _ManagedWindowNode(QtCore.QObject):
         if self.tool_window is not tool:
             return self._tool_provenance_spec(
                 flush_deferred_restore=flush_deferred_restore,
-                refresh=refresh,
             )
         self._sync_tool_provenance_revision()
         cache_key = (tool, tool.provenance_revision)
@@ -2763,9 +2760,10 @@ class _ManagedWindowNode(QtCore.QObject):
         if self.tool_window is None:
             provenance_spec = self.displayed_provenance_spec
         else:
-            provenance_spec = self._tool_provenance_spec(
-                flush_deferred_restore=True, refresh=True
-            )
+            # An explicit tool export can include more than its published
+            # preview (for example the full fit dataset). Never cache that
+            # export as the history of the preview.
+            provenance_spec = self.tool_window.current_provenance_spec()
         if provenance_spec is None:
             return None
         if self.manager._is_figure_uid(self.uid) and provenance_spec.replay_inputs:

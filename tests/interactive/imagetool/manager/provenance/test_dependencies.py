@@ -5792,13 +5792,18 @@ def test_manager_metadata_uses_streamlined_child_derivation(
         assert displayed_spec is not None
         assert displayed_spec.kind == "script"
         assert len(displayed_spec.script_inputs) == 1
-        assert displayed_spec.script_inputs[0].node_uid == parent_node.uid
+        graph = manager._operations.graph
+        assert graph.live_sources(child_uid) == (parent_node.uid,)
+        recorded = displayed_spec.script_inputs[0]
+        assert recorded.revision_id is not None
+        lineage = graph.recorded_lineage(recorded.revision_id)
+        assert lineage[0].revision_id == graph.current_revision(parent_node.uid)
+        assert not recorded.follow_source
 
         rows = [
             item.data(0, manager_widgets._METADATA_DERIVATION_ROW_ROLE)
             for item in metadata_items(manager.metadata_derivation_list)
         ]
-        graph = manager._operations.graph
         assert parent_node.uid in manager.metadata_provenance_page.sources.text()
         assert rows[-1].block_revision == graph.source_revision(child_uid)
         assert all(row.replay_ref.kind == "operation" for row in rows)
