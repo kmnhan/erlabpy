@@ -7,7 +7,6 @@ import functools
 import logging
 import pathlib
 import typing
-import uuid
 import weakref
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -22,7 +21,6 @@ from erlab._provenance import (
     CapturedCalculation,
     CapturedInput,
     EvaluatedEntry,
-    FileLoad,
     FileSource,
     FileVersion,
     Follow,
@@ -31,7 +29,6 @@ from erlab._provenance import (
     ProvenanceGraph,
 )
 from erlab._provenance._checkpoint import protected_data, same_input
-from erlab._provenance._document import SelectedSteps, detached_script
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
     SessionFile,
@@ -39,7 +36,6 @@ from erlab._provenance._files import (
     _file_loader,
     _load_file_source_data,
     image_file_options,
-    native_file_call,
 )
 from erlab._provenance._graph import (
     BatchCalculationError,
@@ -73,7 +69,6 @@ from erlab._provenance._trust import (
     calculation_code_trust_entries,
     code_owner_id,
     provenance_code_trust_entries,
-    provenance_operation_requires_code_trust,
     selection_code_trust_entries,
 )
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
@@ -88,7 +83,11 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
-    from erlab._provenance._document import GraphDocument, RecordedHistory
+    from erlab._provenance._document import (
+        GraphDocument,
+        RecordedHistory,
+        SelectedSteps,
+    )
     from erlab._provenance._files import _PreparedInputData
     from erlab._provenance._graph import (
         DisplayFilter,
@@ -102,7 +101,7 @@ if typing.TYPE_CHECKING:
         ScriptInputDataRole,
         ToolProvenanceOperation,
     )
-    from erlab._provenance._records import DeclaredInput, ToolInput, WatchedInput
+    from erlab._provenance._records import ToolInput, WatchedInput
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
@@ -660,12 +659,7 @@ class _ManagedOperations(QtCore.QObject):
             None, {}, self.revisions.output_name(revision_id)
         )
         try:
-            with self.prepare_inputs() as rollback:
-                self.observe_inputs(
-                    self.graph.revision_dependencies(revision_id), rollback
-                )
-                self.graph.open_recorded(uid, revision_id)
-                rollback.pop_all()
+            self.graph.open_recorded(uid, revision_id)
         finally:
             self._placements.pop(uid)
         return uid
@@ -675,81 +669,6 @@ class _ManagedOperations(QtCore.QObject):
         if self.current_history(node) is None:
             return None
         return self.revisions.portable_recording(self.graph.source_revision(node.uid))
-
-    def _adopt_recording(
-        self,
-        node: _ManagedWindowNode,
-        source_key: str,
-        display: ToolProvenanceOperation | DisplayFilter | None,
-        observation: ExitStack | None,
-    ) -> bool:
-        tool = node.imagetool
-        if tool is None or node.source_spec is not None:
-            return False
-        spec = tool._provenance_spec
-        if spec is None or (history := spec._recording) is None:
-            return False
-        (root,) = history.roots
-        if root in history.scripts:
-            return False
-        lineage = history.lineage(root)
-        for row in lineage:
-            producer = row.producer
-            if isinstance(producer, FileLoad):
-                if native_file_call(producer.call) is None:
-                    return False
-            elif isinstance(producer, Application) and (
-                isinstance(producer.operation, ExtensionRoutineOperation)
-                or provenance_operation_requires_code_trust(producer.operation)
-            ):
-                return False
-        keys = {
-            row.revision_id: source_key if row.revision_id == root else uuid.uuid4().hex
-            for row in lineage
-        }
-        with ExitStack() as rollback:
-            for old, program in history.scripts.items():
-                if old not in keys:
-                    continue
-                try:
-                    rebound = detached_script(program, keys)
-                except ValueError:
-                    # Keep the saved checkpoint if an input has no recorded source.
-                    return False
-                self.revisions.add(
-                    spec=rebound,
-                    revision_id=keys[old],
-                    source_owner_uid=node.uid,
-                    graph_owned=True,
-                )
-                rollback.callback(self.revisions.discard_unpublished, keys[old])
-            self.graph.adopt_recorded(
-                node.uid,
-                self.revisions._captured_data(source_key),
-                lineage,
-                revision_ids=keys,
-                display=display,
-                rollback=observation,
-            )
-            if observation is None:
-                rollback.pop_all()
-            else:
-                observation.enter_context(rollback.pop_all())
-        for old, labels in history.input_names.items():
-            if labels and old in keys:
-                key = keys[old]
-                self.revisions.set_input_labels(
-                    key,
-                    tuple(
-                        (slot, _InputLabel(name, name, None))
-                        for slot, name in labels.items()
-                    ),
-                    owner=node.uid,
-                )
-        for old in (history.input_names.keys() | history.scripts.keys()) - {root}:
-            if old in keys and keys[old] in self.revisions:
-                self._retain_host_revision(keys[old], node.uid)
-        return True
 
     def _checkpoint_source(
         self,
@@ -803,14 +722,6 @@ class _ManagedOperations(QtCore.QObject):
 
         node = self.manager._node_for_target(uid)
         return node.source_input_ndim if isinstance(node, _ImageToolWrapper) else None
-
-    def observe_inputs(
-        self, refs: tuple[DeclaredInput, ...], rollback: ExitStack
-    ) -> None:
-        """Bind the live sources of a recorded calculation before installing it."""
-        for key in self.graph.unbound_inputs(ref.source.entry_id for ref in refs):
-            if (parent := self.manager._tool_graph.nodes.get(key)) is not None:
-                self.observe(parent, rollback)
 
     def observe(
         self,
@@ -885,53 +796,19 @@ class _ManagedOperations(QtCore.QObject):
         uid = node.uid
         source_key, display = self._checkpoint_source(node, displayed_data, observation)
         area = node.slicer_area if node.imagetool is not None else None
-        origin = area._file_input if area is not None else None
-        file = None
-        if origin is not None and origin.call is not None:
-            file = FileLoad(self.graph.file_source(origin.backing.path), origin.call)
-        elif file_data is not None and node.imagetool is not None:
-            spec = node.imagetool._provenance_spec
-            if spec is not None and spec.kind == "file":
-                file = self.graph.legacy_file_origin(spec)
-        if area is not None and (
-            file is not None
-            or (
-                area._uncaptured_layout()
-                and not node.has_source_binding
-                and node.provenance_spec is None
-            )
-        ):
-            accepted = self.revisions._captured_data(source_key)
-            self.graph.adopt_view(
-                uid,
-                area._source_input_layout,
-                file_load=file,
-                backing=None if origin is None else origin.backing,
-                preparation=area._load_preparation_operations,
-                file_data=file_data,
-                source=(source_key, accepted),
-                display=display,
-                rollback=observation,
-            )
-        elif not self._adopt_recording(node, source_key, display, observation):
-            with ExitStack() as rollback:
-                if node.is_imagetool and self.graph.declared_selection(uid) is None:
-                    self.observe_inputs(self.graph.declared_inputs(uid), rollback)
-                self.graph.adopt_checkpoint(
-                    uid,
-                    source_key,
-                    self.revisions.graph_checkpoint(source_key),
-                    file_load=None
-                    if node.has_source_binding
-                    else self.graph.checkpoint_file(node.provenance_spec),
-                    auto=node.source_auto_update,
-                    display=display,
-                    rollback=observation,
-                )
-                if observation is None:
-                    rollback.pop_all()
-                else:
-                    observation.enter_context(rollback.pop_all())
+        extra = self.graph.admit_source(
+            uid,
+            source_key,
+            image=node.is_imagetool,
+            spec=node.provenance_spec,
+            original=None if area is None else area._source_input_layout,
+            file=None if area is None else area._file_input,
+            preparation=() if area is None else area._load_preparation_operations,
+            file_data=file_data,
+            display=display,
+            rollback=observation,
+        )
+        self._register_revisions(extra)
         self._bind_observed(node, observation)
 
     def _schedule_tool(

@@ -1110,6 +1110,14 @@ def _load_provenance_from_file_details(
 
 
 @dataclass(frozen=True)
+class _FileInput:
+    """Identity of the source data received from a versioned loader."""
+
+    backing: FileVersion
+    call: FileReplayCall | None
+
+
+@dataclass(frozen=True)
 class _PreparedInputData:
     """One incoming frame and the loader choices supplied with it."""
 

@@ -6,6 +6,7 @@ import copy
 import typing
 import uuid
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import replace
 from graphlib import TopologicalSorter
 
@@ -433,6 +434,86 @@ class RecordedHistory(_Record):
             else:
                 producer = None
         return DataRevision(key, producer, False, saved.backing)
+
+    def admit(
+        self,
+        graph: ProvenanceGraph,
+        uid: str,
+        source_key: str,
+        display: DisplayFilter | ToolProvenanceOperation | None,
+        observation: ExitStack | None,
+    ) -> tuple[str, ...] | None:
+        """Bind a portable calculation to fresh IDs or keep its external program."""
+        from erlab._provenance._files import native_file_call
+        from erlab._provenance._operations import ExtensionRoutineOperation
+        from erlab._provenance._revisions import _InputLabel
+        from erlab._provenance._trust import provenance_operation_requires_code_trust
+
+        store = graph.checkpoints
+        if store is None:
+            raise ValueError("A portable history requires an input store")
+        (root,) = self.roots
+        if root in self.scripts:
+            return None
+        lineage = self.lineage(root)
+        for row in lineage:
+            producer = row.producer
+            if isinstance(producer, FileLoad):
+                if native_file_call(producer.call) is None:
+                    return None
+            elif isinstance(producer, Application) and (
+                isinstance(producer.operation, ExtensionRoutineOperation)
+                or provenance_operation_requires_code_trust(producer.operation)
+            ):
+                return None
+        keys = {
+            row.revision_id: source_key if row.revision_id == root else uuid.uuid4().hex
+            for row in lineage
+        }
+        with ExitStack() as rollback:
+            for old, program in self.scripts.items():
+                if old not in keys:
+                    continue
+                try:
+                    rebound = detached_script(program, keys)
+                except ValueError:
+                    # Keep the saved checkpoint if an input has no recorded source.
+                    return None
+                store.add(
+                    spec=rebound,
+                    revision_id=keys[old],
+                    source_owner_uid=uid,
+                    graph_owned=True,
+                )
+                rollback.callback(store.discard_unpublished, keys[old])
+            graph.adopt_recorded(
+                uid,
+                store._captured_data(source_key),
+                lineage,
+                revision_ids=keys,
+                display=display,
+                rollback=observation,
+            )
+            if observation is None:
+                rollback.pop_all()
+            else:
+                observation.enter_context(rollback.pop_all())
+        for old, labels in self.input_names.items():
+            if labels and old in keys:
+                key = keys[old]
+                store.set_input_labels(
+                    key,
+                    tuple(
+                        (slot, _InputLabel(name, name, None))
+                        for slot, name in labels.items()
+                    ),
+                    owner=uid,
+                )
+        return tuple(
+            keys[old]
+            for old in (self.input_names.keys() | self.scripts.keys()) - {root}
+            if old in keys and keys[old] in store
+        )
 
     def lineage(
         self,

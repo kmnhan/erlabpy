@@ -49,6 +49,7 @@ from erlab._provenance._files import (
     _capture_loader_file,
     _convert_angles,
     _extension_loader_identity,
+    _FileInput,
     _LoadFunc,
     _PreparedInputData,
     _register_local_callable_loader,
@@ -164,14 +165,6 @@ def _repeatable_xarray_resource_closer(
             break
         closer = owner_closer
     return closer if callable(closer) else None
-
-
-@dataclass(frozen=True)
-class _FileInput:
-    """Identity of the source data received from a versioned loader."""
-
-    backing: FileVersion
-    call: FileReplayCall | None
 
 
 @dataclass

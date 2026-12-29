@@ -79,7 +79,7 @@ if typing.TYPE_CHECKING:
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import SelectedSteps, _ToolOperand
     from erlab._provenance._execution import InputPlan, ReplayResources, ReplayResult
-    from erlab._provenance._files import SessionFile, _PreparedInputData
+    from erlab._provenance._files import SessionFile, _FileInput, _PreparedInputData
     from erlab._provenance._metadata import (
         AcquisitionContextField,
         ContextResolution,
@@ -2320,10 +2320,6 @@ class ProvenanceGraph:
             visible = _VisibleRevision(visible.stored, visible.data)
         return CapturedInput(entry_id, role, visible, self._generation, presentation)
 
-    def revision_dependencies(self, key: str) -> tuple[DeclaredInput, ...]:
-        """Return the inputs needed to open an accepted revision."""
-        return self.resolve_inputs((EarlierStep(key),))
-
     def program_inputs(
         self,
         inputs: Sequence[ScriptInput],
@@ -3494,6 +3490,70 @@ class ProvenanceGraph:
             publication=publication,
             rollback=rollback,
         )
+
+    def admit_source(
+        self,
+        uid: str,
+        key: str,
+        *,
+        image: bool,
+        spec: ToolProvenanceSpec | None,
+        original: SourceLayout | None,
+        file: _FileInput | None,
+        preparation: tuple[ToolProvenanceOperation, ...],
+        file_data: xr.DataArray | None,
+        display: ToolProvenanceOperation | DisplayFilter | None,
+        rollback: ExitStack | None,
+    ) -> tuple[str, ...]:
+        """Accept external data once. A declared source already owns its bindings."""
+        store = self.checkpoints
+        if store is None:
+            raise ValueError("No input store for this source")
+        selected = self.declared_selection(uid) is not None
+        if original is not None and not selected:
+            load = None
+            if file is not None and file.call is not None:
+                load = self.file_origin(file.backing.path, file.call)
+            elif file_data is not None and spec is not None and spec.kind == "file":
+                load = self.legacy_file_origin(spec)
+            if load is not None or spec is None:
+                accepted = store._captured_data(key)
+                if load is not None or original.changes(accepted.name, accepted.dims):
+                    self.adopt_view(
+                        uid,
+                        original,
+                        file_load=load,
+                        backing=None if file is None else file.backing,
+                        preparation=preparation,
+                        file_data=file_data,
+                        source=(key, accepted),
+                        display=display,
+                        rollback=rollback,
+                    )
+                    return ()
+            elif spec._recording is not None:
+                extra = spec._recording.admit(self, uid, key, display, rollback)
+                if extra is not None:
+                    return extra
+        with ExitStack() as undo:
+            if image and not selected:
+                self._observe_inputs(
+                    (ref.source.entry_id for ref in self.declared_inputs(uid)), undo
+                )
+            self.adopt_checkpoint(
+                uid,
+                key,
+                store.graph_checkpoint(key),
+                file_load=None if selected else self.checkpoint_file(spec),
+                auto=self.auto_enabled(uid),
+                display=display,
+                rollback=rollback,
+            )
+            if rollback is None:
+                undo.pop_all()
+            else:
+                rollback.enter_context(undo.pop_all())
+        return ()
 
     def adopt_recorded(
         self,
@@ -5785,11 +5845,7 @@ class ProvenanceGraph:
             if source.entry_id == uid or self.depends_on(source.entry_id, uid):
                 raise ValueError("The selected input would create a dependency cycle")
         if revision is not None:
-            if self._resources is not None:
-                for key in self.unbound_inputs(
-                    source.entry_id for source in changes.values()
-                ):
-                    self._resources.observe_input(key, undo)
+            self._observe_inputs((source.entry_id for source in changes.values()), undo)
             return HistoryChange(
                 uid, revision, "edit", operation, changed_inputs=changes
             )
@@ -6222,23 +6278,28 @@ class ProvenanceGraph:
         """Give an exact earlier result its own editable window."""
         self._write_generation()
         self._check_new_entry(entry_id)
-        recipe = self._copy_recipe(revision_id)
-        plan, result, stale = self._retain_history(
-            entry_id, _RetainedCalculation(revision_id, recipe)
-        )
+        host = self._resources
+        with host.prepare_inputs() if host is not None else ExitStack() as undo:
+            refs = self.resolve_inputs((EarlierStep(revision_id),))
+            self._observe_inputs((ref.source.entry_id for ref in refs), undo)
+            recipe = self._copy_recipe(revision_id)
+            plan, result, stale = self._retain_history(
+                entry_id, _RetainedCalculation(revision_id, recipe)
+            )
 
-        def check_current() -> None:
-            self._check_current(plan)
-            self._check_new_entry(entry_id)
-            if recipe is not None:
-                self._check_recipe(entry_id, recipe)
+            def check_current() -> None:
+                self._check_current(plan)
+                self._check_new_entry(entry_id)
+                if recipe is not None:
+                    self._check_recipe(entry_id, recipe)
 
-        self._publish(
-            result,
-            targets=(entry_id,),
-            historical={entry_id} if stale else set(),
-            check_current=check_current,
-        )
+            self._publish(
+                result,
+                targets=(entry_id,),
+                historical={entry_id} if stale else set(),
+                check_current=check_current,
+            )
+            undo.pop_all()
 
     def _retain_history(
         self, uid: str, target: _RetainedCalculation
@@ -6570,12 +6631,7 @@ class ProvenanceGraph:
         if selected is None and spec is not None:
             load = self.checkpoint_file(spec)
             inputs = self.program_inputs(spec.replay_inputs)
-            if host is not None:
-                for source_id in self.unbound_inputs(
-                    ref.source.entry_id for ref in inputs
-                ):
-                    if self.open_input(Follow(source_id)):
-                        host.observe_input(source_id, undo)
+            self._observe_inputs((ref.source.entry_id for ref in inputs), undo)
         view = None
         if edit._filter is not None:
             current = self.display_filter(uid)
@@ -7202,12 +7258,16 @@ class ProvenanceGraph:
                 pending.extend(sources[uid])
         return sources
 
-    def unbound_inputs(self, inputs: Iterable[str]) -> Iterator[str]:
+    def _observe_inputs(self, inputs: Iterable[str], undo: ExitStack) -> None:
         """Admit missing inputs before their first reader, in dependency order."""
+        if self._resources is None:
+            return
         pending = [uid for uid in inputs if not self.has_source(uid)]
         if pending:
             sources = self._source_dependencies(pending, missing_only=True)
-            yield from TopologicalSorter(sources).static_order()
+            for uid in TopologicalSorter(sources).static_order():
+                if self.open_input(Follow(uid)):
+                    self._resources.observe_input(uid, undo)
 
     def accepted_data(self, source: Follow) -> xr.DataArray:
         """Use the same accepted operand in an editor and a calculation."""
