@@ -446,7 +446,7 @@ class _ProvenanceEditController:
         self,
         spec: ToolProvenanceSpec | SelectedSteps,
         *,
-        source_manager_id: str | None = None,
+        source_graph_id: str | None = None,
     ) -> None:
         paste_enabled, paste_reason = self.can_paste_steps(spec)
         if not paste_enabled:
@@ -475,7 +475,7 @@ class _ProvenanceEditController:
                 self._paste_steps_into_node(
                     node,
                     spec,
-                    source_manager_id=source_manager_id,
+                    source_graph_id=source_graph_id,
                     reviewed_entries=entries,
                 )
             except _TrustedProvenanceReplayCancelled:
@@ -508,17 +508,16 @@ class _ProvenanceEditController:
         node: _ImageToolWrapper | _ManagedWindowNode,
         spec: ToolProvenanceSpec | SelectedSteps,
         *,
-        source_manager_id: str | None = None,
+        source_graph_id: str | None = None,
         reviewed_entries: tuple[CodeTrustEntry, ...] = (),
     ) -> None:
-        local = source_manager_id == self._manager._manager_record.internal_id
         operations = self._manager._operations
         with operations.prepare_inputs() as undo:
             bound = operations.graph.bind_paste(
                 node.uid,
                 spec,
                 undo=undo,
-                local=local,
+                source_graph_id=source_graph_id,
                 label=self._manager._lineage_controller._input_label_for_node(node),
             )
             if isinstance(bound, SelectedSteps):
@@ -526,7 +525,7 @@ class _ProvenanceEditController:
                     node,
                     bound,
                     undo=undo,
-                    local=local,
+                    source_graph_id=source_graph_id,
                     reviewed_entries=reviewed_entries,
                 )
             else:

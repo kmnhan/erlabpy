@@ -252,7 +252,7 @@ def _set_provenance_steps_clipboard(
                     for operation in operations
                 ],
             },
-            "source_manager_id": None,
+            "source_graph_id": None,
         },
         separators=(",", ":"),
     )

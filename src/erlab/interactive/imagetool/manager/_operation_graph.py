@@ -1547,7 +1547,7 @@ class _ManagedOperations(QtCore.QObject):
         selection: SelectedSteps,
         *,
         undo: ExitStack,
-        local: bool,
+        source_graph_id: str | None,
         reviewed_entries: tuple[CodeTrustEntry, ...],
     ) -> None:
         root = selection.selected[-1]
@@ -1561,7 +1561,7 @@ class _ManagedOperations(QtCore.QObject):
             self.graph.paste(
                 node.uid,
                 selection,
-                local=local,
+                source_graph_id=source_graph_id,
                 undo=undo,
                 bind_code=functools.partial(
                     self._bind_review,

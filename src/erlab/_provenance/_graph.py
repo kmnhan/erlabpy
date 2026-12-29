@@ -2154,6 +2154,8 @@ class ProvenanceGraph:
         ]
         | None = None,
     ) -> None:
+        # Window references on the clipboard are live only in this graph.
+        self.clipboard_id = uuid.uuid4().hex
         self._read_file = read_file
         self._install = install
         self._owner = threading.get_ident()
@@ -4719,6 +4721,7 @@ class ProvenanceGraph:
         self._auto_pending.clear()
         for uid in tuple(self._running):
             self._drop_job(uid)
+        self.clipboard_id = uuid.uuid4().hex
         self._auto_errors.clear()
         self._stale.clear()
         self._followers.clear()
@@ -5097,7 +5100,7 @@ class ProvenanceGraph:
         spec: SelectedSteps | ToolProvenanceSpec,
         *,
         undo: ExitStack,
-        local: bool,
+        source_graph_id: str | None,
         label: str,
     ) -> SelectedSteps | ToolProvenanceSpec:
         """Bind both structured and authored clipboards to the accepted destination."""
@@ -5112,7 +5115,7 @@ class ProvenanceGraph:
             name = self.checkpoints.output_name(self.current_revision(uid))
         bound = bind_pasted_program(
             spec,
-            local=local,
+            local=source_graph_id == self.clipboard_id,
             destination_name=name,
             destination=lambda item: self.named_input(
                 uid,
@@ -5160,13 +5163,14 @@ class ProvenanceGraph:
         entry_id: str,
         selection: SelectedSteps,
         *,
-        local: bool,
+        source_graph_id: str | None,
         undo: ExitStack,
         bind_code: Callable[[str, tuple[CodeTrustEntry, ...]], None],
     ) -> None:
         """Replace the selected primary operand and bind all other slots by origin."""
         from erlab._provenance._model import restamp_operation_groups
 
+        local = source_graph_id == self.clipboard_id
         selection = selection.model_copy(deep=True)
         selected = selection.lineage()
         history = selection.history
@@ -5207,42 +5211,57 @@ class ProvenanceGraph:
         files: dict[Binding, FileVersion] = {}
         previous: dict[Follow, Binding] = {}
 
-        def resolve(origin: InputOrigin, key: str, *, chosen: bool) -> Binding:
-            follow = origin.source
-            if chosen and key == primary:
-                follow = Follow(entry_id, origin.role)
-            elif branch := planned.get(key):
-                return branch
-            elif not (
+        def live_input(origin: InputOrigin, key: str) -> Follow | None:
+            if key == primary:
+                return Follow(entry_id, origin.role)
+            source = origin.source
+            if (
                 local
-                and chosen
-                and isinstance(follow, Follow)
-                and self.has_source(follow.entry_id)
+                and key not in steps
+                and isinstance(source, Follow)
+                and self.has_source(source.entry_id)
             ):
-                if local and key in self._revisions:
-                    stored = self._revisions[key]
-                    return (
-                        Pin(key)
-                        if origin.pinned or not chosen
-                        else stored.recorded_input()
-                    )
-                raise ValueError(
-                    "The copied input is unavailable. Open the original scan "
-                    "and copy the steps again."
-                )
-            if follow.entry_id != entry_id:
-                return follow
-            if follow not in previous:
-                previous[follow] = self._previous_input(
-                    self._entries[entry_id], follow.role, held
-                )
-            return previous[follow]
+                return source
+            return None
 
-        for row in history.lineage():
+        def resolve(origin: InputOrigin, key: str, *, chosen: bool) -> Binding:
+            if chosen and (follow := live_input(origin, key)) is not None:
+                if follow.entry_id != entry_id:
+                    return follow
+                if follow not in previous:
+                    previous[follow] = self._previous_input(
+                        self._entries[entry_id], follow.role, held
+                    )
+                return previous[follow]
+            if key in planned:
+                return planned[key]
+            if local and key in self._revisions:
+                if origin.pinned or not chosen:
+                    return Pin(key)
+                return self._revisions[key].recorded_input()
+            raise ValueError(
+                "The copied input is unavailable. Open the original scan "
+                "and copy the steps again."
+            )
+
+        # Only missing inputs need their portable ancestry. Releasing the
+        # old result must never change a live reference into a file read.
+        def read(key: str) -> DataRevision:
+            if local and key in self._revisions:
+                return DataRevision(key, None, False)
+            return history.revision(key)
+
+        missing = (
+            key
+            for app in steps.values()
+            for origin, key in app.recorded_inputs()
+            if key not in steps and live_input(origin, key) is None
+        )
+        for row in itertools.chain(recorded_ancestry(missing, read), selected):
             key = row.revision_id
             producer = row.producer
             chosen = key in steps
-            if producer is None or (not chosen and local and key in self._revisions):
+            if producer is None:
                 continue
             recipe: Recipe | FileLoad
             if isinstance(producer, FileLoad):

@@ -943,7 +943,7 @@ class CopiedSteps:
 
     version: typing.ClassVar[int] = 4
     spec: ToolProvenanceSpec | SelectedSteps
-    source_manager_id: str | None = None
+    source_graph_id: str | None = None
 
     @property
     def steps(self) -> tuple[ReplayStep, ...]:
@@ -975,18 +975,21 @@ class CopiedSteps:
         version = payload.get("version")
         if type(version) is not int or version not in {1, 2, 3, cls.version}:
             return None
+        # A released Manager ID cannot identify a particular open document.
+        current = version == cls.version
+        source = payload.get("source_graph_id" if current else "source_manager_id")
+        if source is not None and not isinstance(source, str):
+            return None
+        graph_id = source if current else None
         if version in {3, cls.version}:
-            source_manager_id = payload.get("source_manager_id")
-            if source_manager_id is not None and not isinstance(source_manager_id, str):
-                return None
-            if version == cls.version and "selection" in payload:
+            if current and "selection" in payload:
                 selection = SelectedSteps.model_validate(payload["selection"])
                 selection.lineage()
-                return cls(selection, source_manager_id)
+                return cls(selection, graph_id)
             spec = parse_tool_provenance_spec(payload.get("provenance_spec"))
             if spec is None or spec.kind != "script":
                 return None
-            result = cls(spec, source_manager_id)
+            result = cls(spec, graph_id)
             return result if result.steps else None
         if version == 1:
             operations_payload = payload.get("operations")
@@ -995,7 +998,6 @@ class CopiedSteps:
             raw_steps = [{"operation": operation} for operation in operations_payload]
             primary_input = None
             script_inputs = ()
-            source_manager_id = None
         else:
             raw_steps = payload.get("steps")
             raw_inputs = payload.get("script_inputs", [])
@@ -1009,9 +1011,6 @@ class CopiedSteps:
             script_inputs = parse_script_inputs(raw_inputs)
             names = {item.name for item in script_inputs}
             if len(names) != len(script_inputs) or primary_input in names:
-                return None
-            source_manager_id = payload.get("source_manager_id")
-            if source_manager_id is not None and not isinstance(source_manager_id, str):
                 return None
         active_name = payload.get("active_name")
         if not isinstance(active_name, str) or not active_name:
@@ -1048,17 +1047,17 @@ class CopiedSteps:
                 for name in step.input_bindings.values()
             ):
                 return None
-        return cls(spec, source_manager_id)
+        return cls(spec)
 
     @classmethod
     def from_selection(
-        cls, scopes: SelectedSteps | list[SelectedProvenanceScope], manager_id: str
+        cls, scopes: SelectedSteps | list[SelectedProvenanceScope], graph_id: str
     ) -> CopiedSteps | None:
         """Keep a copied program pasteable only for a single primary chain."""
         from erlab._provenance._operations import ScriptCodeOperation
 
         if isinstance(scopes, SelectedSteps):
-            return cls(scopes, manager_id)
+            return cls(scopes, graph_id)
         if not scopes or any(
             scope.input_scopes != {scope.spec.replay_primary_input: index - 1}
             for index, scope in enumerate(scopes)
@@ -1085,7 +1084,7 @@ class CopiedSteps:
                     for item in local.replay_inputs
                 )
             )
-        payload = cls(spec, manager_id)
+        payload = cls(spec, graph_id)
         if any(
             not step.operation.live_applicable
             and not isinstance(step.operation, ScriptCodeOperation)

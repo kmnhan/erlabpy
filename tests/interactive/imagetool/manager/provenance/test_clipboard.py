@@ -15,7 +15,7 @@ import erlab
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
-from erlab._provenance import Follow, Recipe, _kspace_conversion
+from erlab._provenance import Follow, ProvenanceGraph, Recipe, _kspace_conversion
 from erlab._provenance._execution import (
     replay_file_provenance,
     replay_script_provenance,
@@ -267,13 +267,13 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     assert payload.spec.active_name == "derived"
     assert payload.spec.replay_primary_input is None
     assert payload.spec.replay_inputs == ()
-    assert payload.source_manager_id is None
+    assert payload.source_graph_id is None
 
     canonical_payload = {
         "type": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
         "version": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
         "provenance_spec": payload.spec.model_dump(mode="json"),
-        "source_manager_id": "source-manager",
+        "source_graph_id": "source-graph",
     }
     canonical_mime_data = QtCore.QMimeData()
     canonical_mime_data.setData(
@@ -285,7 +285,7 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     )
     assert canonical is not None
     assert canonical.spec == payload.spec
-    assert canonical.source_manager_id == "source-manager"
+    assert canonical.source_graph_id == "source-graph"
 
     v1_mime_data = QtCore.QMimeData()
     v1_mime_data.setData(
@@ -305,7 +305,7 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     )
     assert v1_payload.spec.replay_primary_input is None
     assert v1_payload.spec.replay_inputs == ()
-    assert v1_payload.source_manager_id is None
+    assert v1_payload.source_graph_id is None
 
     text_mime_data = QtCore.QMimeData()
     text_mime_data.setText(json.dumps({**valid_payload, "active_name": "result"}))
@@ -372,7 +372,7 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
                 QSelAggregationOperation(dims=("z",))
             ).model_dump(mode="json"),
         },
-        {**canonical_payload, "source_manager_id": 1},
+        {**canonical_payload, "source_graph_id": 1},
         {
             **valid_payload,
             "primary_input": "data",
@@ -491,7 +491,7 @@ def test_manager_selected_derivation_step_payload_filters_rows(qtbot) -> None:
         _selected_derivation_items=lambda: selected_items,
         _provenance_edit_controller=edit_controller,
         _provenance_revisions=_ProvenanceRevisionStore(),
-        _manager_record=types.SimpleNamespace(internal_id="manager"),
+        _operations=types.SimpleNamespace(graph=ProvenanceGraph()),
     )
     controller = manager_details_panel._DetailsPanelController(
         typing.cast("typing.Any", manager)
@@ -2143,7 +2143,7 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
             "data",
             shift_name,
         }
-        assert payload.source_manager_id == manager._manager_record.internal_id
+        assert payload.source_graph_id == manager._operations.graph.clipboard_id
         assert not any(
             isinstance(item, ScriptCodeOperation) for item in payload.operations
         )
@@ -3936,7 +3936,7 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
                 primary_input="data",
                 script_inputs=(ScriptInput(name="data"), portable_shift),
             ),
-            source_manager_id="another-manager",
+            source_graph_id="another-graph",
         )
 
         expected = erlab.analysis.transform.shift(data, -shift_data, along="eV")
@@ -3974,7 +3974,7 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
                         ),
                     ),
                 ),
-                source_manager_id="another-manager",
+                source_graph_id="another-graph",
             )
         assert manager._operations.graph.current_revision(node.uid) == key
         assert node.provenance_spec == before_spec

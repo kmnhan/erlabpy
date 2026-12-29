@@ -2005,7 +2005,11 @@ def test_local_paste_uses_the_live_file_after_releasing_the_copied_result(file_g
     graph.add_source("target", xr.DataArray([30.0, 40.0]))
     with ExitStack() as undo:
         graph.paste(
-            "target", selection, local=True, undo=undo, bind_code=lambda *_: None
+            "target",
+            selection,
+            source_graph_id=graph.clipboard_id,
+            undo=undo,
+            bind_code=lambda *_: None,
         )
         undo.pop_all()
     xr.testing.assert_identical(

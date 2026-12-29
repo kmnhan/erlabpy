@@ -1360,7 +1360,7 @@ class _DetailsPanelController:
             except ReplayGraphError:
                 return None
         return CopiedSteps.from_selection(
-            scopes, self._manager._manager_record.internal_id
+            scopes, self._manager._operations.graph.clipboard_id
         )
 
     def _selected_derivation_row(
@@ -1526,7 +1526,7 @@ class _DetailsPanelController:
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
                 "version": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
                 **contents,
-                "source_manager_id": payload.source_manager_id,
+                "source_graph_id": payload.source_graph_id,
             },
             separators=(",", ":"),
         )
@@ -1552,7 +1552,7 @@ class _DetailsPanelController:
             return
         self._manager._provenance_edit_controller.paste_steps(
             payload.spec,
-            source_manager_id=payload.source_manager_id,
+            source_graph_id=payload.source_graph_id,
         )
 
     def _unavailable_replay_code_details(

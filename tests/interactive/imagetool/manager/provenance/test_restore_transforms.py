@@ -2526,7 +2526,7 @@ def test_pasted_script_keeps_both_managers_recorded_files(
             qtbot, sender, tmp_path / "first.nc", scan
         )
         copied = result.imagetool._portable_provenance(spec).model_dump(mode="json")
-        sender_id = sender._manager_record.internal_id
+        sender_id = sender._operations.graph.clipboard_id
 
     target = scan + 100
     path = tmp_path / "second.nc"
@@ -2538,7 +2538,7 @@ def test_pasted_script_keeps_both_managers_recorded_files(
         receiver._provenance_edit_controller._paste_steps_into_node(
             node,
             parse_tool_provenance_spec(copied),
-            source_manager_id=sender_id,
+            source_graph_id=sender_id,
         )
         expected = target + scan * 2
         xr.testing.assert_equal(node.current_public_data(), expected)
