@@ -334,8 +334,8 @@ def test_manager_figure_source_refresh_after_imagetool_rename(
         revisions = manager._provenance_revisions
         original_source = revisions.resolve_data(source_revision)
         original_displayed = revisions.resolve_data(displayed_revision)
-        original_source_record = revisions.get(source_revision)
-        original_displayed_record = revisions.get(displayed_revision)
+        original_source_record = revisions.copy_provenance(source_revision)
+        original_displayed_record = revisions.copy_provenance(displayed_revision)
         expected_displayed = original_displayed.rename("renamed")
 
         # A reader of the old display must see the same values across Refresh.
@@ -364,8 +364,11 @@ def test_manager_figure_source_refresh_after_imagetool_rename(
                 xr.testing.assert_identical(
                     revisions.resolve_data(revision_id), expected
                 )
-            assert revisions.get(source_revision) == original_source_record
-            assert revisions.get(displayed_revision) == original_displayed_record
+            assert revisions.copy_provenance(source_revision) == original_source_record
+            assert (
+                revisions.copy_provenance(displayed_revision)
+                == original_displayed_record
+            )
             xr.testing.assert_identical(
                 revisions.resolve_data(source_revision), original_source
             )

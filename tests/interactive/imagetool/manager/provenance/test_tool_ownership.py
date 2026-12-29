@@ -3816,14 +3816,14 @@ def test_incomplete_reload_keeps_saved_group(
             run()
             graph.finish_worker(request)
         else:
-            install = manager._operations._install_preview
+            install = manager._operations._stage_revision
 
-            def reject(node, update, rollback):
-                install(node, update, rollback)
+            def reject(node, *args):
+                install(node, *args)
                 if node.uid == request.entry_id:
                     raise ValueError("Failed to install the second fit")
 
-            monkeypatch.setattr(manager._operations, "_install_preview", reject)
+            monkeypatch.setattr(manager._operations, "_stage_revision", reject)
             run()
             graph.finish_worker(request)
         assert len(errors) == int(finish != "cancel")

@@ -617,6 +617,38 @@ def test_document_preserves_ordered_slots_and_reads_checkpoints_on_demand(graph)
     assert len(reads) == 2
 
 
+def test_failed_import_does_not_release_unpublished_arrays(graph):
+    import gc
+
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._operations import RenameOperation
+
+    graph.add_source("scan", xr.DataArray([1.0, 2.0]))
+    result = graph.derive(
+        "cut", Recipe.bind(RenameOperation(name="cut"), Follow("scan"))
+    )
+    document = GraphDocument.capture(graph)
+    released = []
+    destination = ProvenanceGraph(release_checkpoint=released.append)
+    existing = destination.add_source("existing", xr.DataArray([3.0]))
+    before = destination.workspace_version
+
+    with pytest.raises(ValueError, match="missing graph checkpoints"):
+        document.restore(
+            destination,
+            open_entries={uid: uid for uid in graph.entry_ids},
+            entry_ids={},
+            revision_ids={},
+            checkpoint_ids=graph.checkpoint_ids - {result},
+            checkpoint=lambda _: pytest.fail("Import cannot read the scan"),
+        )
+    gc.collect()
+    assert not released
+    assert destination.workspace_version == before
+    assert destination.revision_ids == {existing}
+    assert not destination.followers("scan")
+
+
 def test_released_average_migrates_before_graph_capture(graph) -> None:
     from erlab._provenance._code import _TUPLE_MARKER
     from erlab._provenance._document import GraphDocument

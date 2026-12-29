@@ -573,7 +573,6 @@ class _ManagedOperations(QtCore.QObject):
             if (
                 (origin is not None and origin.call is not None)
                 or (spec is not None and spec._recording is not None)
-                or (capture_delayed and spec is not None and spec.kind == "file")
                 or (capture_delayed and area._uncaptured_layout())
                 # Attaching a window must not trigger an acquisition. The first
                 # reader captures the source and filter from a single frame.
@@ -889,13 +888,7 @@ class _ManagedOperations(QtCore.QObject):
         """Detach the source. The window saves its display filter separately."""
         if self.current_history(node) is None:
             return None
-        key = self.graph.source_revision(node.uid)
-        revision = self.graph.revision(key)
-        if revision.producer is None or (
-            isinstance(revision.producer, FileLoad) and revision.backing is None
-        ):
-            return None
-        return self.revisions.recorded_history({key: self.revisions.output_name(key)})
+        return self.revisions.portable_recording(self.graph.source_revision(node.uid))
 
     def _adopt_recording(
         self,

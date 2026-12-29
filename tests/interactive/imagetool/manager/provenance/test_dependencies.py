@@ -9425,6 +9425,36 @@ def _open_scan(manager, qtbot, path):
     return scan
 
 
+def test_figure_code_uses_the_accepted_scan_after_reopen(
+    manager_context, qtbot, monkeypatch, tmp_path
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from tests.interactive.imagetool.manager.helpers import copy_full_code_for_uid
+
+    with manager_context() as manager:
+        manager.show()
+        scan = _open_scan(manager, qtbot, tmp_path / "scan.nc")
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 3, execute=False, manager=True)
+        uid = manager.create_figure_from_targets((1,), show=False)
+        assert uid is not None
+        manager._node_for_target(1).slicer_area.replace_source_data(scan + 50)
+        path = tmp_path / "figure.itws"
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        tool = manager.get_childtool(uid)
+        (source,) = tool.source_states()
+        xr.testing.assert_equal(tool.source_data()[source.name], 3 * scan)
+        manager._figure_collection.select_uid(uid)
+        code = copy_full_code_for_uid(monkeypatch, manager, uid)
+        figure = _exec_generated_code(code, {})["fig"]
+        (image,) = figure.axes[0].images
+        np.testing.assert_array_equal(image.get_array(), 3 * scan.values.T)
+
+
 def _open_mixed_sum(manager, qtbot, monkeypatch, path):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 

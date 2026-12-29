@@ -23,6 +23,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._model import ScriptInput, ScriptInputDataRole
     from erlab.interactive._figurecomposer import (
         FigureAxesSelectionState,
         FigureComposerTool,
@@ -217,25 +218,42 @@ class _FigureComposerWorkflowController(QtCore.QObject):
             self._parent_widget, PLOT_SLICES_SELECTION_ERROR_TITLE, str(error)
         )
 
+    def _figure_input(
+        self, node: _ManagedWindowNode, *, data_role: ScriptInputDataRole = "displayed"
+    ) -> ScriptInput:
+        """Keep the accepted history with the figure's independent copy of the data."""
+        item = self._host._lineage_controller._script_input_for_node(
+            node, data_role=data_role
+        )
+        store = self._host._provenance_revisions
+        key = item.revision_id
+        if key is None:
+            return item
+        if (history := store.portable_recording(key)) is not None:
+            source = history.model_dump(mode="json")
+        elif (spec := store.copy_provenance(key)) is not None:
+            source = store.portable_spec(spec).model_dump(mode="json")
+        else:
+            return item
+        return item.model_copy(update={"provenance_spec": source})
+
     def _figure_source_from_node(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
-        data: xr.DataArray,
         reserved: set[str],
-    ) -> FigureSourceState:
+    ) -> tuple[FigureSourceState, xr.DataArray]:
         from erlab.interactive._figurecomposer import FigureSourceState
         from erlab.interactive._figurecomposer._model._sources import (
             _source_alias_candidate,
             _source_unique_name,
         )
 
-        source = FigureSourceState.from_script_input(
-            self._host._lineage_controller._script_input_for_node(node)
-        )
+        source = FigureSourceState.from_script_input(self._figure_input(node))
+        data = node.data_for_role("displayed")
         alias = _source_unique_name(
             _source_alias_candidate(data) or source.name, reserved
         )
-        return source.model_copy(update={"name": alias})
+        return source.model_copy(update={"name": alias}), data
 
     def _figure_sources_from_targets(
         self,
@@ -253,8 +271,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         reserved = set(reserved_sources)
         for target in resolved_targets:
             node = self._source_node_for_target(target)
-            data = node.data_for_role("displayed")
-            source = self._figure_source_from_node(node, data, reserved)
+            source, data = self._figure_source_from_node(node, reserved)
             source_data[source.name] = data
             sources.append(source)
         return resolved_targets, tuple(sources), source_data
@@ -286,11 +303,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> tuple[FigureSourceProvider, ...]:
         if node.is_imagetool:
-            return (
-                ImageToolSourceProvider(
-                    node, self._host._lineage_controller._script_input_for_node
-                ),
-            )
+            return (ImageToolSourceProvider(node, self._figure_input),)
         tool = node.tool_window
         if tool is None or not erlab.interactive.utils.qt_is_valid(tool):
             return ()

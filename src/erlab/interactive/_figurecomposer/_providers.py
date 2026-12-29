@@ -82,12 +82,12 @@ class ImageToolSourceProvider:
         data_role = (selection or {}).get("data_role", "displayed")
         if data_role not in {"displayed", "source"}:
             raise ValueError("Unknown ImageTool source data role")
-        data = self._node.data_for_role(data_role)
         script_input = (
             None
             if self._script_input_getter is None
             else self._script_input_getter(self._node, data_role=data_role)
         )
+        data = self._node.data_for_role(data_role)
         return FigureSourceCapture(
             payload=ArraySourcePayload(data=data.copy(deep=True)),
             name=_source_alias_candidate(data)

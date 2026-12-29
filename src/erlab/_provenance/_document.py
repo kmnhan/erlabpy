@@ -936,7 +936,7 @@ class GraphDocument(_Record):
     ) -> None:
         """Validate and attach entries without reading data or running a step."""
         graph._write_generation()
-        staged = ProvenanceGraph(release_checkpoint=graph._release_checkpoint)
+        staged = ProvenanceGraph()
         uid_map = {
             key: (open_entries.get(key) or entry_ids.get(key) or uuid.uuid4().hex)
             for key in (*self.entries, *self.closed)
@@ -1109,10 +1109,10 @@ class GraphDocument(_Record):
             if key in programs:
                 programs[key].bind(records[key], records)
         staged._revisions.update(records)
-
+        attach = _Publication(graph, records, restored=staged)
         for owner, inputs in owners.items():
             pending = {
-                key: staged._hold_visible(key, CheckpointReader(key, checkpoint))
+                key: attach._visible(key, CheckpointReader(key, checkpoint))
                 for key in inputs
                 if key in records
             }
@@ -1124,7 +1124,6 @@ class GraphDocument(_Record):
             staged._closed[uid_map[old]] = {
                 role: records[revision(key)] for role, key in roles.items()
             }
-        update = _Publication(staged)
         for old, saved_entry in self.entries.items():
             self.display_filter(old)
             uid = uid_map[old]
@@ -1192,17 +1191,16 @@ class GraphDocument(_Record):
             # A virtual input may no longer be displayed by any open window.
             # Keep the exact value used by the calculation across the next save.
             for item in entry.tracked_inputs:
-                update._visible(
+                attach._visible(
                     item.revision_id, CheckpointReader(item.revision_id, checkpoint)
                 )
-            update.bind(
+            attach.bind(
                 entry,
                 CheckpointReader(source, checkpoint),
                 CheckpointReader(shown, checkpoint),
             )
             if saved_entry.stale:
-                update.stale.add(uid)
-        update.commit()
+                attach.stale.add(uid)
         # Use the writer's rules for open windows, saved inputs and readers.
         if missing := staged.checkpoint_ids_for(records) - checkpoint_ids:
             raise ValueError(
@@ -1213,7 +1211,6 @@ class GraphDocument(_Record):
                 staged._unfiltered_views[open_entries.get(old) or window(old)] = {
                     revision(view): revision(source) for view, source in views.items()
                 }
-        attach = _Publication(graph, restored=staged)
         # The same import can supply both an earlier calculation and the
         # window that uses it. Resolve these references before pruning closed data.
         if window_inputs is not None:
@@ -1245,7 +1242,7 @@ class GraphDocument(_Record):
                     staged._tool_setup(accepted, row.tracked_inputs)
             if (
                 row.tracked_inputs
-                and uid not in staged._stale
+                and uid not in attach.stale
                 and staged._tool_inputs_changed(row.tracked_inputs)
             ):
                 raise ValueError("Tool claims to use the current inputs")
@@ -1258,17 +1255,4 @@ class GraphDocument(_Record):
             if staged.has_calculation(uid):
                 attach.declare(uid, None)
                 attach.recheck.add(uid)
-        attach.prepare()
-        graph._unfiltered_views.update(staged._unfiltered_views)
-        graph._files.update(staged._files)
-        graph._revisions.update(staged._revisions)
-        graph._displayed.update(staged._displayed)
-        graph._readers.update(staged._readers)
-        graph._closed.update(
-            {
-                uid: roles
-                for uid, roles in staged._closed.items()
-                if uid in graph._followers or uid in attach.edges
-            }
-        )
         attach.commit()

@@ -5345,7 +5345,9 @@ def test_dask_menu_applies_to_raw_input_before_filter(
             parent.slicer_area.replace_source_data(updated, auto_compute=False)
             assert graph.is_stale(node.uid)
         else:
-            assert not graph.has_recipe(node.uid)
+            # The recorded transpose of this array has no live source.
+            assert not graph.followed_entries(node.uid)
+            assert not graph.is_stale(node.uid)
 
         if action == "chunk":
 

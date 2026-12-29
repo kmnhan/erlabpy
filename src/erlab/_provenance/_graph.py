@@ -1461,7 +1461,7 @@ class _Publication:
         self.roots: dict[str, tuple[_VisibleRevision | _StoredRevision, ...]] = {}
         self.visible: dict[str, _VisibleRevision] = {}
         self.readers: dict[object, dict[str, _VisibleRevision]] = {}
-        self.edges: dict[str, dict[str, set[str] | None]] = {}
+        self._edges: dict[str, dict[str, set[str] | None]] = {}
         self.declarations: dict[str, _PendingReader | None] = {}
         self.accepted: set[str] = set()
         self.stale: set[str] = set()
@@ -1472,13 +1472,12 @@ class _Publication:
         if restored is not None:
             self.entries = restored._entries
             self.roots = restored._entry_roots
-            self.stale.update(restored._stale)
 
     def _stored(self, key: str) -> _StoredRevision:
-        return self.revisions.get(key) or self.graph._revisions[key]
+        return self.revisions.get(key) or self._incoming._revisions[key]
 
     def _visible(self, key: str, payload: _Payload) -> _VisibleRevision:
-        visible = self.visible.get(key) or self.graph._displayed.get(key)
+        visible = self.visible.get(key) or self._incoming._displayed.get(key)
         if visible is None:
             visible = self.visible[key] = _VisibleRevision(self._stored(key), payload)
         return visible
@@ -1487,7 +1486,7 @@ class _Publication:
         self, stored: _StoredRevision, reader: _PendingReader | None = None
     ) -> None:
         """Keep a script's inputs even when the script no longer has a window."""
-        describe = self.graph._checkpoint_inputs
+        describe = self._incoming._checkpoint_inputs
         if (
             describe is None
             or stored.record.producer is not None
@@ -1567,7 +1566,7 @@ class _Publication:
                 raise ValueError("A tool calculation must retain its complete result")
         elif entry.report_variables or not entry.recalculate:
             raise ValueError("Missing tool inputs for a calculation")
-        declared = self.declarations.get(key, self.graph._declared.get(key))
+        declared = self.declarations.get(key, self._incoming._declared.get(key))
         source = self._visible(entry.source_revision_id, source_data)
         self.retain_checkpoint(source.stored, declared)
         displayed = self._visible(entry.revision_id, displayed_data)
@@ -1584,7 +1583,7 @@ class _Publication:
             # calculation that is subsequently closed or replaced.
             roots += tuple(
                 self.visible.get(item.revision_id)
-                or self.graph._displayed.get(item.revision_id)
+                or self._incoming._displayed.get(item.revision_id)
                 or self._stored(item.revision_id)
                 for item in entry.tracked_inputs
             )
@@ -1662,7 +1661,7 @@ class _Publication:
                 self.include_targets(entry, parents)
             for source in before.keys() | parents.keys():
                 if before.get(source) != parents.get(source):
-                    self.edges.setdefault(source, {})[uid] = parents.get(source)
+                    self._edges.setdefault(source, {})[uid] = parents.get(source)
         if len(changed) == 1:
             uid, parents = next(iter(changed.items()))
             graph.check_sources(uid, parents)
@@ -1837,7 +1836,7 @@ class _Publication:
                 graph._declared[uid] = declaration
             else:
                 graph._declared.pop(uid, None)
-        for source, changes in self.edges.items():
+        for source, changes in self._edges.items():
             followers = graph._followers.setdefault(source, {})
             for uid, roles in changes.items():
                 if roles is None:
@@ -1874,6 +1873,15 @@ class _Publication:
                     == current.source_revision_id
                 ):
                     self.recheck.update(graph.followers(uid))
+        if self._incoming is not graph:
+            # Import registers the new readers and their release callbacks
+            # only after the whole document has passed validation.
+            graph._unfiltered_views.update(self._incoming._unfiltered_views)
+            graph._files.update(self._incoming._files)
+            self.readers.update(self._incoming._readers)
+            for uid, roles in self._incoming._closed.items():
+                if uid in graph._followers or uid in self._edges:
+                    graph._closed[uid] = roles
         graph._revisions.update(self.revisions)
         for key, visible in self.visible.items():
             graph._register_visible(key, visible)

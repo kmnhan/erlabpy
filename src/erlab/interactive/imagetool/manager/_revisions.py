@@ -996,6 +996,17 @@ class _ProvenanceRevisionStore:
             return item.resolved_provenance_spec(lambda _: self.recorded_spec(key))
         return item.resolved_provenance_spec(self.input_producer)
 
+    def portable_recording(self, key: str) -> RecordedHistory | None:
+        """Detach one accepted result without the window's next update bindings."""
+        graph = self.graph
+        if graph is None or not graph.has_producer(key):
+            return None
+        revision = graph.revision(key)
+        # A supplied array with a reload path has no verified file version.
+        if isinstance(revision.producer, FileLoad) and revision.backing is None:
+            return None
+        return self.recorded_history({key: self.output_name(key)})
+
     def recorded_history(self, roots: Mapping[str, str]) -> RecordedHistory:
         graph = self.graph
         if graph is None:
