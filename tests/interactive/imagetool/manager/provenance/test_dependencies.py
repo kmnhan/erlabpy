@@ -8094,8 +8094,9 @@ def test_manager_promote_child_imagetool_rehomes_subtree_and_keeps_recipe(
         )
 
 
+@pytest.mark.parametrize("replace_parent", [False, True])
 def test_manager_promote_live_child_retains_replay_source(
-    qtbot,
+    replace_parent,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -8123,6 +8124,9 @@ def test_manager_promote_live_child_retains_replay_source(
             source_spec=source_spec,
         )
 
+        if replace_parent:
+            manager._data_replace([source + 100], [parent_index])
+            assert manager._operations.graph.is_stale(child_uid)
         promoted_index = manager.promote_child_imagetool(child_uid)
         promoted = manager._tool_graph.root_wrappers[promoted_index]
         assert promoted.replay_source_data is None
