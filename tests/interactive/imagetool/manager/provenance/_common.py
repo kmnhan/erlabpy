@@ -14,6 +14,7 @@ import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.utils
+from erlab._provenance._execution import ReplayResult
 from erlab._provenance._files import _register_local_callable_loader
 from erlab._provenance._model import (
     FileLoadSource,
@@ -36,7 +37,6 @@ from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperati
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
-from erlab.interactive.imagetool.manager._widgets import _ProvenanceReplayResult
 from tests.interactive.imagetool.manager.helpers import (
     legacy_script_inputs,
     select_tools,
@@ -312,7 +312,7 @@ def _fake_edit_controller(
             item.revision_id is not None and revisions.has_data(item.revision_id)
         ),
         _input_resolution_plan=input_resolution_plan,
-        _rebuild_script_provenance=lambda spec, **_kwargs: _ProvenanceReplayResult(
+        _rebuild_script_provenance=lambda spec, **_kwargs: ReplayResult(
             data=xr.DataArray([1.0], dims=("x",)),
             provenance_spec=spec,
         ),

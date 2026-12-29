@@ -20,6 +20,7 @@ from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._document import SelectedSteps, bind_pasted_program
 from erlab._provenance._execution import (
+    ReplayResult,
     file_load_source_status,
     replay_file_provenance,
     replay_script_provenance,
@@ -104,7 +105,6 @@ from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
     _ProvenanceReorderDialog,
 )
 from erlab.interactive.imagetool.manager._widgets import (
-    _ProvenanceReplayResult,
     _TrustedProvenanceReplayCancelled,
 )
 
@@ -136,7 +136,7 @@ class _ValidatedProvenanceEdit:
     filter_operation: ToolProvenanceOperation | None
     files: FileReads = dataclasses.field(default_factory=FileReads)
     recorded_revision: _BoundProvenanceRevision | None = None
-    replay_result: _ProvenanceReplayResult | None = None
+    replay_result: ReplayResult | None = None
     replay_source_data: xr.DataArray | None = None
     metadata_operations: tuple[ToolProvenanceOperation, ...] = ()
 
@@ -4176,11 +4176,9 @@ class _ProvenanceEditController:
         *,
         authorization: object | None = None,
         files: FileReads | None = None,
-    ) -> _ProvenanceReplayResult:
+    ) -> ReplayResult:
         if spec.kind == "file":
-            return _ProvenanceReplayResult(
-                self._replay_file_candidate(spec, files=files), spec
-            )
+            return ReplayResult(self._replay_file_candidate(spec, files=files), spec)
         if spec.is_live_source:
             selection = None
             if scope == "source" and (parent := node.image_source_uid) is not None:
@@ -4194,7 +4192,7 @@ class _ProvenanceEditController:
                 parent_data = node.resolved_replay_source_data()
             if parent_data is None:
                 raise RuntimeError("Live provenance needs a parent source to replay")
-            return _ProvenanceReplayResult(
+            return ReplayResult(
                 self._manager._lineage_controller._apply_provenance(
                     spec,
                     parent_data,
@@ -4211,7 +4209,7 @@ class _ProvenanceEditController:
                 if source_data is None:
                     raise RuntimeError("Script provenance needs its replay source")
                 replay_inputs = dict.fromkeys(external_input_names, source_data)
-                return _ProvenanceReplayResult(
+                return ReplayResult(
                     replay_script_provenance(
                         spec,
                         replay_inputs,

@@ -78,6 +78,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import SelectedSteps, _ToolOperand
+    from erlab._provenance._execution import ReplayResources
     from erlab._provenance._model import (
         FileReplayCall,
         ScriptInput,
@@ -659,29 +660,45 @@ class EvaluatedCalculation:
         return None if self.result is None else self.result.report
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CheckpointStep:
-    """Evaluate a host-owned input against the pending revisions of this command.
+    """An accepted external program with this request's ordered input bindings."""
 
-    The host can prepare metadata for the supplied revision ID. Only the
-    graph installer may change a window or publish that metadata.
-    """
-
-    # A linked slice uses its parent directly, without a script variable.
     inputs: tuple[tuple[str | None, Binding], ...]
-    evaluate: Callable[
-        [
-            str,
-            Mapping[Binding, tuple[str, xr.DataArray]],
-            FileReads,
-            Callable[[tuple[CodeTrustEntry, ...]], object | None],
-        ],
-        xr.DataArray,
-    ]
-    check_current: Callable[[], None] | None = None
-    file_path: str | None = None
-    # An extension can supply an output directly from an editor snapshot.
-    snapshot: DeclaredInput | None = None
+    program: CheckpointProgram
+    spec: ToolProvenanceSpec | None
+    selection: DeclaredInput | None = None
+    supplied: tuple[xr.DataArray, ToolProvenanceSpec | None] | None = None
+    observed: ExitStack | None = None
+
+    @property
+    def snapshot(self) -> DeclaredInput | None:
+        if self.selection is not None and self.selection.source.output_id is not None:
+            return self.selection
+        return None
+
+    @property
+    def file_path(self) -> str | None:
+        if self.spec is not None and self.spec.kind == "file":
+            source = self.spec.file_load_source
+            if (
+                source is not None
+                and source.replay_call is not None
+                and source.replay_call.kind != "extension_loader"
+            ):
+                return source.path
+        return None
+
+
+@dataclass(slots=True)
+class _ProgramResult:
+    """Keep an external result and its reviewed sources in the evaluation."""
+
+    spec: ToolProvenanceSpec | None
+    staged: _ProvenanceRevisionStore | None
+    check: Callable[[], None]
+    publish: Callable[[ExitStack], None]
+    observed: ExitStack | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -918,12 +935,6 @@ class _Plan:
                 waiting.add(key)
         return all(Follow(uid) in waiting for uid in selected)
 
-    def check_checkpoints(self) -> None:
-        """Check the previous revision before installing any replacements."""
-        for _, action in self.steps:
-            if isinstance(action, CheckpointStep) and action.check_current is not None:
-                action.check_current()
-
     def describe(self, graph: ProvenanceGraph) -> UpdatePlan:
         entries: dict[str, None] = {}
         earlier = []
@@ -981,6 +992,7 @@ class _Evaluation:
     """Values shared within one request. Nothing is published during evaluation."""
 
     values: dict[Binding, tuple[str, xr.DataArray]] = field(default_factory=dict)
+    programs: dict[str, _ProgramResult] = field(default_factory=dict)
     registration: _Publication | None = None
     sources: Mapping[str, _StoredRevision] = field(default_factory=dict)
     revisions: dict[str, _StoredRevision] = field(default_factory=dict)
@@ -1002,6 +1014,7 @@ class _Evaluation:
         """Collect staged changes and their approvals for one publication."""
         self.entries.update(other.entries)
         self.revisions.update(other.revisions)
+        self.programs.update(other.programs)
         self.previous.update(other.previous)
         self.retained_recipes.update(other.retained_recipes)
         self.approvals.extend(other.approvals)
@@ -1023,6 +1036,25 @@ class _Evaluation:
             if stored.links is None:
                 stored.producer_id = stored.record.revision_id
             if stored.links:
+                if (
+                    program := self.programs.get(key)
+                ) is not None and program.spec is not None:
+                    detached = []
+                    for item in program.spec.replay_inputs:
+                        if item.follow_source and item.node_uid is not None:
+                            chosen = self.values.get(
+                                Follow(item.node_uid, item.data_role)
+                            )
+                            if chosen is not None:
+                                item = item.model_copy(
+                                    update={
+                                        "node_uid": None,
+                                        "node_snapshot_token": None,
+                                        "revision_id": chosen[0],
+                                    }
+                                )
+                        detached.append(item)
+                    program.spec = program.spec.with_replay_inputs(detached)
                 links = []
                 for name, source, used, _ in stored.links:
                     if used is None or used not in self.revisions:
@@ -1305,6 +1337,7 @@ class EvaluatedEntry:
     display: EvaluatedDisplay | None = None
     earlier: tuple[DataRevision, ...] = ()
     source_changed: bool = True
+    replayed: bool = False
     previous: Mapping[str, str] = field(default_factory=dict)
     captured: _CapturedLabels = field(default_factory=dict)
     calculation: EvaluatedCalculation | None = None
@@ -1345,6 +1378,7 @@ class _EntryResult:
         source_changed: bool,
         reader: _PendingReader | None,
         previous: Mapping[str, str],
+        programs: Mapping[str, _ProgramResult],
     ) -> EvaluatedEntry:
         source_id, source_data = self.source
         shown_id, shown_data = self.displayed
@@ -1396,6 +1430,7 @@ class _EntryResult:
             earlier,
             source_changed=source_changed,
             previous={key: previous[key] for key in seen if key in previous},
+            replayed=bool(programs) and not programs.keys().isdisjoint(seen),
             captured=self.captured,
             calculation=(
                 None
@@ -2004,8 +2039,8 @@ class ProvenanceGraph:
 
     A window declares its live inputs before reading its arrays. The host
     can supply a snapshot token for a data role. The graph compares it
-    with the version used by a reader. ``plan_checkpoint`` supplies a calculation when a
-    checkpoint is stale or Reload needs to revisit its source. Its resources
+    with the version used by a reader. A checkpoint repeats its recorded
+    program with the inputs selected for the whole command. Its resources
     live through publication and are released on every exit. A preview
     passes no resource stack and must not acquire an input or run code.
 
@@ -2030,10 +2065,7 @@ class ProvenanceGraph:
         update_failed: Callable[[Exception], None] | None = None,
         authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None] | None = None,
         routine_source: RoutineSource | None = None,
-        plan_checkpoint: Callable[
-            [CheckpointProgram, ExitStack | None], CheckpointStep | Recipe | None
-        ]
-        | None = None,
+        resources: ReplayResources | None = None,
         snapshot_token: Callable[[str, ScriptInputDataRole], str | None] | None = None,
         refresh_declared: Callable[[str], None] | None = None,
         checkpoints: _ProvenanceRevisionStore | None = None,
@@ -2084,7 +2116,7 @@ class ProvenanceGraph:
         self._authorize = authorize
         self._routine_source = routine_source
         self._running: dict[str, _ToolRun] = {}
-        self._plan_checkpoint = plan_checkpoint
+        self._resources = resources
         self._snapshot_token = snapshot_token
         self._watches: dict[str, WatchedInput] = {}
         self._refresh_declared = refresh_declared
@@ -7415,7 +7447,6 @@ class ProvenanceGraph:
                 forks = tuple(result.entries)
                 destination = targets.get(uid, forks[0])
 
-            plan.check_checkpoints()
             if result.entries:
                 self._publish(
                     result,
@@ -7772,6 +7803,36 @@ class ProvenanceGraph:
             self.abort_tool(request)
             self._report_failure(job.pending.command, exc, job.pending.waiting.values())
 
+    def _stage_programs(
+        self,
+        result: _Evaluation,
+        owners: Mapping[str, str],
+        undo: ExitStack,
+        views: ExitStack,
+    ) -> None:
+        store = self.checkpoints
+        for key, program in result.programs.items():
+            program.publish(views)
+            if store is None:
+                continue
+            if program.staged is not None:
+                store.merge(program.staged)
+                for revision in program.staged.revision_ids:
+                    undo.callback(store.discard_unpublished, revision)
+            stored = result.revisions[key]
+            data = stored.checkpoint
+            if data is None or callable(data):
+                raise ValueError("Missing staged program result")
+            store.add(
+                spec=program.spec,
+                revision_id=key,
+                graph_owned=True,
+                source_owner_uid=owners.get(key, store.owner(result.previous[key])),
+                program_id=stored.producer_id,
+            )
+            undo.callback(store.discard_unpublished, key)
+            store.attach_checkpoint(key, data)
+
     def _publish(
         self,
         result: _Evaluation,
@@ -7786,6 +7847,8 @@ class ProvenanceGraph:
         on_commit: Callable[[], None] | None = None,
     ) -> None:
         def validate() -> None:
+            for program in result.programs.values():
+                program.check()
             if result.approvals:
                 self._approval(tuple(result.approvals))
             check_current()
@@ -7811,6 +7874,7 @@ class ProvenanceGraph:
                 update.display_changes.add(target)
 
         with ExitStack() as views:
+            undo = views.enter_context(ExitStack()) if result.programs else None
             installed = []
             for target, value in result.entries.items():
                 if value.calculation is not None:
@@ -7883,6 +7947,9 @@ class ProvenanceGraph:
             if install_peers is not None:
                 installed.append(views.enter_context(install_peers))
                 check_current()
+            if undo is not None:
+                owners = {value.source[0]: uid for uid, value in result.entries.items()}
+                self._stage_programs(result, owners, undo, views)
             if self._install is not None and result.entries:
                 published = {
                     key
@@ -7899,6 +7966,7 @@ class ProvenanceGraph:
                             target, self._declared.get(target)
                         ),
                         previous=result.previous,
+                        programs=result.programs,
                     )
                     for target, value in result.entries.items()
                 )
@@ -7927,11 +7995,19 @@ class ProvenanceGraph:
             if self._generation != generation:
                 # A new reader can complete a cycle through a proposed input.
                 update.check_bindings()
+            if undo is not None:
+                for program in result.programs.values():
+                    if program.observed is not None:
+                        program.observed.pop_all()
+                undo.pop_all()
         update.commit(
             on_commit,
             *(view.bind for view in installed),
             *(view.after_commit for view in installed),
         )
+        if result.programs and self.checkpoints is not None:
+            for key in result.programs:
+                self.on_release(key, self.checkpoints.release_graph_result)
 
     def _restore_edit_bindings(
         self,
@@ -8039,6 +8115,7 @@ class ProvenanceGraph:
 
     def read_retained_inputs(
         self,
+        uid: str,
         operands: Collection[Pin | EarlierStep],
         files: FileReads,
         resources: ExitStack,
@@ -8046,7 +8123,6 @@ class ProvenanceGraph:
         reloaded_uids: set[str] | None,
     ) -> tuple[
         dict[Binding, tuple[str, xr.DataArray]],
-        Mapping[str, str],
         Callable[[], None] | None,
     ]:
         """Refresh held operands or join an explicit Reload's set of finished scans."""
@@ -8072,17 +8148,30 @@ class ProvenanceGraph:
         result = self._evaluate(plan, files=files)
 
         def commit() -> None:
-            plan.check_checkpoints()
-            self._publish(
-                result,
-                check_current=lambda: self._check_current(plan),
-            )
+            store = self.checkpoints
+            with ExitStack() as undo:
+                if store is not None:
+                    for key, old in result.previous.items():
+                        if key not in result.programs:
+                            store.add(
+                                revision_id=key,
+                                source_owner_uid=uid,
+                                graph_owned=True,
+                                output_alias=store.output_name(old),
+                                input_labels=store.input_labels(old),
+                            )
+                            undo.callback(store.discard_unpublished, key)
+                self._publish(result, check_current=lambda: self._check_current(plan))
+                undo.pop_all()
+            if store is not None:
+                for key in result.previous:
+                    if key not in result.programs:
+                        self.on_release(key, store.release_graph_result)
             if reloaded_uids is not None:
                 reloaded_uids.update(result.entries)
 
         return (
             {key: result.values[value] for key, value in selected.items()},
-            result.previous,
             commit if result.revisions else None,
         )
 
@@ -8150,8 +8239,6 @@ class ProvenanceGraph:
         closed: dict[str, Binding],
     ) -> CheckpointStep | Recipe | None:
         """Resolve a script's inputs the same way before and after Replace."""
-        if self._plan_checkpoint is None:
-            return None
         if isinstance(binding, Follow):
             uid: str | None = binding.entry_id
             key = self.source_revision(binding.entry_id)
@@ -8178,6 +8265,76 @@ class ProvenanceGraph:
             ),
         )
         return self._plan_checkpoint(program, resources)
+
+    def _plan_checkpoint(
+        self, program: CheckpointProgram, resources: ExitStack | None
+    ) -> CheckpointStep | Recipe | None:
+        """Only an admitted program or a declared selection can be repeated."""
+        uid = program.entry_id
+        selection = None if uid is None else self.declared_selection(uid)
+        host = self._resources
+        if uid is not None and selection is not None:
+            source = selection.source
+            if source.output_id is not None:
+                if resources is None or host is None:
+                    return None
+                operations = host.output_operations(source.entry_id, source.output_id)
+                if operations is not None:
+                    return self.plan_tool_output(
+                        uid,
+                        self.tool_output(source.entry_id, source.output_id),
+                        operations,
+                        resources,
+                    )
+                return CheckpointStep((), program, None, self.selection_input(source))
+            spec = selection.selection_spec()
+            inputs: tuple[tuple[str | None, Binding], ...] = ((None, source),)
+        else:
+            if self.checkpoints is None:
+                return None
+            recorded = self.checkpoints.get(program.revision_id)
+            spec = None if recorded is None else recorded.provenance_spec
+            if spec is None or not (
+                (spec.kind == "script" and spec.replay_inputs)
+                or (program.reload and spec.file_load_source is not None)
+            ):
+                return None
+            inputs = tuple(
+                (name, selected)
+                for name, _, selected in program.inputs
+                if not isinstance(selected, Follow)
+                or self.has_source(selected.entry_id)
+                or (
+                    self._snapshot_token is not None
+                    and self._snapshot_token(selected.entry_id, selected.role)
+                    is not None
+                )
+            )
+        observed = None
+        for _, binding in inputs:
+            if isinstance(binding, Follow) and not self.has_source(binding.entry_id):
+                if resources is None or host is None:
+                    return None
+                if observed is None:
+                    observed = resources.enter_context(ExitStack())
+                host.observe_input(binding.entry_id, observed)
+        return CheckpointStep(inputs, program, spec, selection, observed=observed)
+
+    def publish_callback(
+        self, uid: str, data: xr.DataArray, spec: ToolProvenanceSpec | None
+    ) -> None:
+        """Accept a result supplied by an extension for its declared output."""
+        source = self.image_input(uid)
+        if source is None or source.output_id is None:
+            raise ValueError("This result is no longer linked to its tool.")
+        key = self.source_revision(uid)
+        program = CheckpointProgram(uid, key, self.producer_id(key), False, ())
+        self.refresh(
+            uid,
+            checkpoint=CheckpointStep(
+                (), program, None, self.selection_input(source), (data, spec)
+            ),
+        )
 
     def _plan_input(
         self,
@@ -8627,6 +8784,142 @@ class ProvenanceGraph:
             )
         return checkpoint_data(prepared, backing=backing), backing, step
 
+    def _read_program(
+        self,
+        result: _Evaluation,
+        key: str,
+        step: CheckpointStep,
+        inputs: Mapping[Binding, tuple[str, xr.DataArray]],
+    ) -> xr.DataArray:
+        """Evaluate one external boundary against the same revisions as its peers."""
+        from erlab._provenance._execution import (
+            program_resolver,
+            replay_file_provenance,
+            replay_program,
+        )
+        from erlab._provenance._model import (
+            ScriptInput,
+            compose_display_provenance,
+            script,
+        )
+        from erlab._provenance._trust import provenance_code_trust_entries
+
+        host = self._resources
+        store = self.checkpoints
+        program = step.program
+        uid = program.entry_id
+        spec = step.spec
+        authorize = functools.partial(self._approval, approvals=result.approvals)
+        staged = None
+
+        def unchanged() -> None:
+            if step.snapshot is not None and uid is not None:
+                source = step.snapshot.source
+                if (
+                    self.image_input(uid) != source
+                    or self.selection_input(source) != step.snapshot
+                ):
+                    raise ValueError(
+                        "The tool changed while reading its output. Try again."
+                    )
+
+        unchanged()
+        with host.replay_sources() if host is not None else nullcontext() as capture:
+            if step.snapshot is not None:
+                supplied = step.supplied
+                if supplied is None and host is not None and uid is not None:
+                    supplied = host.read_output(uid)
+                if supplied is None:
+                    raise ValueError(
+                        "Run the calculation in the tool before opening its result."
+                    )
+                data, spec = supplied
+            elif spec is None:
+                raise ValueError("The recorded calculation is no longer available.")
+            elif step.selection is not None:
+                parent, raw = inputs[step.selection.source]
+                entries = provenance_code_trust_entries(
+                    spec, location_prefix=f"nodes/{uid}/source/provenance"
+                )
+                data = spec.apply(
+                    editable_data(raw),
+                    routine_source=self._routine_source,
+                    authorization=authorize(entries),
+                )
+                name = "data" if store is None else store.output_name(parent)
+                seed = script(
+                    start_label="Start from parent data",
+                    active_name=name,
+                    root_input=ScriptInput(
+                        name=name,
+                        follow_source=False,
+                        revision_id=parent,
+                        resolved_revision_id=parent,
+                    ),
+                )
+                spec = compose_display_provenance(seed, spec, parent_data=raw)
+            elif spec.kind == "file":
+                data = replay_file_provenance(
+                    spec,
+                    files=result.files,
+                    routine_source=self._routine_source,
+                    extension_loader_executor=None
+                    if host is None
+                    else host.replay_loader,
+                    authorize=authorize,
+                )
+            else:
+                if store is None:
+                    raise ValueError("The recorded program has no input store.")
+                resolve = program_resolver(
+                    self,
+                    store,
+                    {source: selected for _, source, selected in program.inputs},
+                    inputs,
+                    reload=program.reload,
+                )
+
+                def allow(entries: tuple[CodeTrustEntry, ...]) -> object | None:
+                    if host is not None and step.spec is not None:
+                        entries = host.locate_program(
+                            program.producer_id,
+                            step.spec,
+                            entries,
+                            lambda item: resolve(item) is not None,
+                        )
+                    return authorize(entries)
+
+                replayed = replay_program(
+                    spec,
+                    store,
+                    resolve,
+                    uid=uid if uid is not None else store.owner(program.revision_id),
+                    routine_source=self._routine_source,
+                    loader=None if host is None else host.replay_loader,
+                    authorize=allow,
+                    files=result.files,
+                )
+                data, spec, staged = (
+                    replayed.data,
+                    replayed.provenance_spec,
+                    replayed.revisions,
+                )
+            data = checkpoint_data(data)
+
+        def check() -> None:
+            unchanged()
+            if capture is not None:
+                capture[0]()
+
+        result.programs[key] = _ProgramResult(
+            spec,
+            staged,
+            check,
+            capture[1] if capture is not None else lambda _: None,
+            step.observed,
+        )
+        return data
+
     def _evaluate_checkpoint(
         self, result: _Evaluation, binding: Binding, step: CheckpointStep
     ) -> None:
@@ -8636,10 +8929,7 @@ class ProvenanceGraph:
         for _, source in step.inputs:
             revision, value = result.values[source]
             inputs[source] = revision, readonly_data(value)
-        authorize = functools.partial(self._approval, approvals=result.approvals)
-        data = protected_data(
-            image_data(step.evaluate(key, inputs, result.files, authorize))
-        )
+        data = protected_data(image_data(self._read_program(result, key, step, inputs)))
         if isinstance(binding, Follow):
             previous = self._revisions[self.source_revision(binding.entry_id)]
         else:

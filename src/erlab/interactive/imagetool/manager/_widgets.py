@@ -37,9 +37,6 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from erlab._provenance._files import _LoadSourceDetails
-    from erlab._provenance._model import ToolProvenanceSpec
-    from erlab._provenance._records import DeclaredInput
-    from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
     from erlab.interactive.imagetool.manager import ImageToolManager
 
@@ -64,18 +61,6 @@ _DEPENDENCY_STATUS_TOOLTIPS: dict[str, str] = {
     "changed": "At least one recorded live input has changed since this data was made.",
     "missing": "At least one recorded live input is no longer open.",
 }
-
-
-@dataclass(frozen=True)
-class _ProvenanceReplayResult:
-    data: xr.DataArray
-    provenance_spec: ToolProvenanceSpec
-    revisions: _ProvenanceRevisionStore | None = None
-    selection: tuple[DeclaredInput, xr.DataArray] | None = None
-
-    def commit_revisions(self, store: _ProvenanceRevisionStore) -> None:
-        if self.revisions is not None:
-            store.merge(self.revisions)
 
 
 class _TrustedProvenanceReplayCancelled(RuntimeError):

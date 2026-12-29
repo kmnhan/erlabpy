@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import pathlib
 import typing
 from collections import Counter
@@ -13,7 +14,7 @@ import xarray as xr
 
 import erlab
 from erlab._code_trust import execution_capability_allows
-from erlab._provenance._checkpoint import FileReads
+from erlab._provenance._checkpoint import FileReads, editable_data
 from erlab._provenance._files import (
     _load_file_source_data,
     _registered_local_callable_loader,
@@ -24,16 +25,24 @@ from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
     compose_full_provenance,
+    has_file_load_source,
     operation_context,
     parse_tool_provenance_spec,
 )
-from erlab._provenance._records import apply_operation
+from erlab._provenance._records import (
+    Follow,
+    Pin,
+    apply_operation,
+    script_input_binding,
+    script_input_declarations,
+)
 from erlab._provenance._replay import (
     LiveInputResolver,
     ReplayGraph,
     ReplayGraphError,
     ReplayNode,
     ReplayStore,
+    ResolvedReplayInput,
     _memoized_by_identity,
     _ReplayInputs,
     _reserved_names_from_spec,
@@ -51,9 +60,14 @@ from erlab.extensions._routine import run_stored_python
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
+    from contextlib import AbstractContextManager, ExitStack
 
+    from erlab._code_trust import CodeTrustEntry
+    from erlab._provenance._graph import ProvenanceGraph
+    from erlab._provenance._model import ToolProvenanceOperation
     from erlab._provenance._operations import ExtensionRoutineOperation
-    from erlab._provenance._records import RoutineSource
+    from erlab._provenance._records import Binding, DeclaredInput, RoutineSource
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.extensions._api import _CapabilityStatus
 
     _CapabilityStatusResolver = Callable[
@@ -63,6 +77,43 @@ if typing.TYPE_CHECKING:
 
 ExecutionAuthorizer = Callable[[tuple[typing.Any, ...]], object | None]
 _CaptureInput = Callable[[xr.DataArray, ScriptInput, str | None], str]
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    data: xr.DataArray
+    provenance_spec: ToolProvenanceSpec
+    revisions: _ProvenanceRevisionStore | None = None
+    selection: tuple[DeclaredInput, xr.DataArray] | None = None
+
+    def commit_revisions(self, store: _ProvenanceRevisionStore) -> None:
+        if self.revisions is not None:
+            store.merge(self.revisions)
+
+
+class ReplayResources(typing.Protocol):
+    """Physical inputs and approval locations for recorded programs."""
+
+    def observe_input(self, uid: str, undo: ExitStack) -> None: ...
+    def output_operations(
+        self, uid: str, output: str
+    ) -> tuple[ToolProvenanceOperation, ...] | None: ...
+    def read_output(
+        self, uid: str
+    ) -> tuple[xr.DataArray, ToolProvenanceSpec | None] | None: ...
+    def replay_loader(self, source: FileLoadSource) -> typing.Any: ...
+    def replay_sources(
+        self,
+    ) -> AbstractContextManager[
+        tuple[Callable[[], None], Callable[[ExitStack], None]]
+    ]: ...
+    def locate_program(
+        self,
+        owner: str,
+        spec: ToolProvenanceSpec,
+        entries: tuple[CodeTrustEntry, ...],
+        skip: Callable[[ScriptInput], bool],
+    ) -> tuple[CodeTrustEntry, ...]: ...
 
 
 def _memoized_live_input_resolver(
@@ -814,3 +865,128 @@ def rebuild_script_inputs(
         {item.name: resolved[id(item)] for item in script_inputs},
         rebuilt.script_inputs,
     )
+
+
+def recorded_input(
+    store: _ProvenanceRevisionStore, script_input: ScriptInput
+) -> ResolvedReplayInput | None:
+    """Prefer an exact selected value to repeating its selection."""
+    resolved_id = script_input.resolved_revision_id
+    if resolved_id is not None and store.can_resolve(resolved_id):
+        return ResolvedReplayInput(
+            store.resolve_data(resolved_id), script_input, "resolved"
+        )
+    raw_id = script_input.revision_id
+    if raw_id is not None and store.can_resolve(raw_id):
+        raw = script_input
+        if raw.fallback_role == "resolved":
+            record = store.get(raw_id)
+            producer = None if record is None else record.provenance_spec
+            raw = raw.model_copy(
+                update={
+                    "fallback_role": "raw",
+                    "provenance_spec": None
+                    if producer is None
+                    else producer.model_dump(mode="json"),
+                }
+            )
+        return ResolvedReplayInput(store.resolve_data(raw_id), raw, "raw")
+    return None
+
+
+def program_input(
+    item: ScriptInput, binding: Binding, value: tuple[str, xr.DataArray]
+) -> ResolvedReplayInput:
+    """Bind the input's selection to the raw revision supplied by this evaluation."""
+    key, data = value
+    uid = binding.entry_id if isinstance(binding, Follow) else None
+    return ResolvedReplayInput(
+        editable_data(data),
+        item.model_copy(
+            update={
+                "node_uid": item.node_uid if isinstance(binding, Pin) else uid,
+                "node_snapshot_token": None,
+                "revision_id": key,
+                "resolved_revision_id": None,
+                "provenance_spec": None,
+                "fallback_role": "raw",
+            }
+        ),
+    )
+
+
+def program_resolver(
+    graph: ProvenanceGraph,
+    store: _ProvenanceRevisionStore,
+    planned: Mapping[Binding, Binding],
+    values: Mapping[Binding, tuple[str, xr.DataArray]],
+    *,
+    reload: bool,
+) -> LiveInputResolver:
+    """Resolve each occurrence by its binding, including in nested programs."""
+
+    def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
+        source = script_input_binding(item)
+        binding = None if source is None else planned.get(source)
+        if binding is not None and binding in values:
+            return program_input(item, binding, values[binding])
+        if isinstance(source, Follow) and graph.has_source(source.entry_id):
+            raise ValueError("A named input changed. Try the update again.")
+        producer = store.input_producer(item)
+        # Rebuild nested live programs. A plain scan stays fixed on Update.
+        if (
+            item.follow_source
+            and producer is not None
+            and (
+                reload
+                or (
+                    producer.replay_inputs
+                    and graph.resolve_inputs(
+                        script_input_declarations(
+                            producer.replay_inputs,
+                            input_provenance_resolver=store.input_producer,
+                        )
+                    )
+                )
+            )
+        ):
+            return None
+        saved = recorded_input(store, item)
+        if saved is None and not reload and has_file_load_source(producer):
+            raise ValueError(
+                f"No saved scan for {item.name!r}. "
+                "Choose Reload from disk to read the file."
+            )
+        return saved
+
+    return _memoized_by_identity(resolve)
+
+
+def replay_program(
+    spec: ToolProvenanceSpec,
+    store: _ProvenanceRevisionStore,
+    resolve: LiveInputResolver,
+    *,
+    uid: str | None,
+    routine_source: RoutineSource | None,
+    loader: Callable[[FileLoadSource], typing.Any] | None,
+    authorize: ExecutionAuthorizer,
+    files: FileReads | None,
+) -> ReplayResult:
+    """Stage the calculation and the exact revisions it read together."""
+    revisions = store.stage()
+    data, rebuilt_spec = rebuild_script_provenance(
+        spec,
+        input_store=store,
+        live_input_resolver=resolve,
+        routine_source=routine_source,
+        extension_loader_executor=loader,
+        authorize=authorize,
+        files=files,
+        _capture_input_revision=functools.partial(
+            store.capture_rebuilt_input,
+            revisions,
+            source_owner_uid=uid,
+        ),
+    )
+    return ReplayResult(data, rebuilt_spec, revisions)

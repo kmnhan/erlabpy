@@ -746,20 +746,26 @@ def test_invalid_ids_and_slots_are_rejected_before_publication(graph) -> None:
         graph.entry("C")
 
 
+def _declare_scale(graph, uid, parent, factor):
+    from erlab._provenance._model import selection
+    from erlab._provenance._operations import ArithmeticOperation
+
+    spec = selection(ArithmeticOperation.from_scalar("*", factor))
+    operand = graph.selection_input(Follow(parent)).with_selection(spec)
+    graph.declare_inputs(uid, (operand,))
+
+
 def test_checkpoint_callback_cannot_mutate_a_stored_operand(graph, monkeypatch):
-    from erlab._provenance._graph import CheckpointStep
+    from erlab._provenance._model import ToolProvenanceSpec
 
-    scan = Follow("scan")
-
-    def reject(key, inputs, files, authorize):
-        inputs[scan][1].attrs["notes"].append("edited")
+    def reject(self, data, **kwargs):
+        data.attrs["notes"].append("edited")
         raise ValueError("Rejected checkpoint")
 
     source = graph.add_source("scan", xr.DataArray(1, attrs={"notes": []}))
     previous = graph.add_source("external", xr.DataArray(2))
-    monkeypatch.setattr(
-        graph, "_plan_checkpoint", lambda *_: CheckpointStep(((None, scan),), reject)
-    )
+    _declare_scale(graph, "external", "scan", 2)
+    monkeypatch.setattr(ToolProvenanceSpec, "apply", reject)
     graph.set_checkpoint_stale("external", stale=True)
     with pytest.raises(ValueError, match="Rejected checkpoint"):
         graph.refresh("external")
@@ -4159,25 +4165,22 @@ def test_auto_coalesces_updates_and_waits_for_auto_off_prerequisites():
     assert not graph.is_stale("E")
 
 
-def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles():
+def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles(
+    graph, monkeypatch
+):
     from erlab._provenance import Pin
-    from erlab._provenance._graph import CheckpointStep
 
     reads = []
+    evaluate = graph._read_program
 
-    def plan_checkpoint(program, stack):
-        assert program.entry_id == "window"
-        assert not program.reload
+    def read(result, key, step, inputs):
+        reads.append(key)
+        return evaluate(result, key, step, inputs)
 
-        def evaluate(revision_id, inputs, files, authorize):
-            reads.append(revision_id)
-            assert not inputs
-            return xr.DataArray(4)
-
-        return CheckpointStep((), evaluate)
-
-    graph = ProvenanceGraph(plan_checkpoint=plan_checkpoint)
+    monkeypatch.setattr(graph, "_read_program", read)
+    graph.add_source("scan", xr.DataArray(2))
     old = graph.add_source("window", xr.DataArray(1))
+    _declare_scale(graph, "window", "scan", 2)
     graph.set_display_operation("window", Scale(3))
     graph.derive(
         "live",
@@ -4188,7 +4191,7 @@ def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles():
 
     plan = graph.plan_update("live", command="refresh")
     assert plan.entries == ("window", "live")
-    assert not plan.current_inputs
+    assert plan.current_inputs == (("scan", graph.current_revision("scan")),)
     assert graph.data(graph.refresh("pinned")).item() == 2
     assert not reads
     key = graph.refresh("live")
@@ -4224,29 +4227,21 @@ def test_stale_checkpoint_requires_an_update_before_use(graph, command):
 
 
 @pytest.mark.parametrize("failure", ["checkpoint", "result", "install"])
-def test_refresh_discards_all_staged_updates_on_failure(failure):
+def test_refresh_discards_all_staged_updates_on_failure(failure, monkeypatch):
     from contextlib import contextmanager
 
-    from erlab._provenance._graph import CheckpointStep
+    from erlab._provenance._model import ToolProvenanceSpec
 
-    input_window = Follow("doubled")
-    released = []
+    apply = ToolProvenanceSpec.apply
     fail = None
 
-    def plan_checkpoint(program, stack):
-        assert program.entry_id == "legacy"
-        assert not program.reload
+    def evaluate(self, data, **kwargs):
+        assert data.item() == 8
+        if fail == "checkpoint":
+            raise ValueError("failed checkpoint")
+        return apply(self, data, **kwargs)
 
-        def evaluate(revision_id, inputs, files, authorize):
-            stack.callback(released.append, revision_id)
-            key, data = inputs[input_window]
-            assert key != graph.current_revision("doubled")
-            assert data.item() == 8
-            if fail == "checkpoint":
-                raise ValueError("failed checkpoint")
-            return data * 3
-
-        return CheckpointStep(((None, input_window),), evaluate)
+    monkeypatch.setattr(ToolProvenanceSpec, "apply", evaluate)
 
     class FinalScale(Scale):
         def apply(self, data):
@@ -4265,10 +4260,11 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
             raise ValueError("failed install")
         yield Installation()
 
-    graph = ProvenanceGraph(plan_checkpoint=plan_checkpoint, install=install)
+    graph = ProvenanceGraph(install=install)
     graph.add_source("scan", xr.DataArray(1))
     graph.derive("doubled", Recipe.bind(Scale(2), Follow("scan")))
     graph.add_source("legacy", xr.DataArray(6))
+    _declare_scale(graph, "legacy", "doubled", 3)
     graph.derive("result", Recipe.bind(FinalScale(5), Follow("legacy")))
     graph.adopt_checkpoint("scan", "changed", xr.DataArray(4))
     graph.set_checkpoint_stale("legacy", stale=True)
@@ -4279,7 +4275,6 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
     fail = failure
     with pytest.raises(ValueError, match=f"failed {failure}"):
         graph.refresh("result")
-    assert len(released) == 1
     assert graph.revision_ids == revisions
     for uid, old in before.items():
         assert graph.current_revision(uid) == old
@@ -4287,8 +4282,7 @@ def test_refresh_discards_all_staged_updates_on_failure(failure):
 
     fail = None
     assert graph.data(graph.refresh("result")).item() == 120
-    assert len(released) == 2
-    assert released[1] == graph.current_revision("legacy")
+    assert graph.data(graph.current_revision("legacy")).item() == 24
     for uid in before:
         assert not graph.is_stale(uid)
 
@@ -9323,8 +9317,6 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
 ):
     from concurrent.futures import CancelledError
 
-    from erlab._provenance._graph import CheckpointStep
-
     graph, path, load, reads = file_graph
     graph.derive("file", load)
     graph.add_source("legacy", xr.DataArray([3, 6]))
@@ -9335,16 +9327,14 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
     }
     staged = []
 
-    def plan_checkpoint(program, stack):
-        assert program.entry_id == "legacy"
-        assert program.reload
+    _declare_scale(graph, "legacy", "file", 3)
+    evaluate = graph._read_program
 
-        def evaluate(revision_id, inputs, files, authorize):
-            revision, data = inputs[source]
-            staged.append((revision_id, revision))
-            return 3 * data
+    def read(result, key, step, inputs):
+        staged.append((key, inputs[source][0]))
+        return evaluate(result, key, step, inputs)
 
-        return CheckpointStep(((None, source),), evaluate)
+    monkeypatch.setattr(graph, "_read_program", read)
 
     def choose(updates, targets):
         assert targets == ("consumer",)
@@ -9358,7 +9348,6 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
             return None
         return "replace" if destination == "consumer" else {"consumer": destination}
 
-    monkeypatch.setattr(graph, "_plan_checkpoint", plan_checkpoint)
     xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
     reads.clear()
     plan = graph.plan_update("consumer", command="reload")

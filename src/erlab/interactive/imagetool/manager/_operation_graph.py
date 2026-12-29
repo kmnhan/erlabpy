@@ -30,14 +30,8 @@ from erlab._provenance import (
     HistoryChange,
     Pin,
     ProvenanceGraph,
-    Recipe,
 )
-from erlab._provenance._checkpoint import (
-    FileReads,
-    checkpoint_data,
-    protected_data,
-    same_input,
-)
+from erlab._provenance._checkpoint import FileReads, protected_data, same_input
 from erlab._provenance._document import SelectedSteps, detached_script
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
@@ -51,8 +45,6 @@ from erlab._provenance._files import (
 from erlab._provenance._graph import (
     BatchCalculationError,
     CapturedCheckpoint,
-    CheckpointProgram,
-    CheckpointStep,
     Installation,
     SourceLayout,
     notify_after_commit,
@@ -249,7 +241,7 @@ class _ManagedOperations(QtCore.QObject):
                     name, digest, routine_id
                 )
             ),
-            plan_checkpoint=self._plan_checkpoint,
+            resources=self,
             refresh_declared=self._refresh_declared,
             snapshot_token=self._snapshot_token,
             source_state_changed=self._source_state_changed,
@@ -258,13 +250,6 @@ class _ManagedOperations(QtCore.QObject):
         self._tokens: dict[str, str] = {}
         self._placements: dict[str, _Placement] = {}
         self._installing: frozenset[str] = frozenset()
-        self._pending_checkpoints: dict[
-            str,
-            Callable[
-                [ExitStack, str, ExitStack, EvaluatedEntry | None],
-                ToolProvenanceSpec | None,
-            ],
-        ] = {}
 
     def _reviewed_entries(
         self, requested: tuple[CodeTrustEntry, ...] = ()
@@ -1041,34 +1026,68 @@ class _ManagedOperations(QtCore.QObject):
                 failure_message(exc),
             )
 
-    def _window_checkpoint_inputs(
-        self,
-        node: _ManagedWindowNode,
-        spec: ToolProvenanceSpec | None,
-        bindings: tuple[tuple[str | None, Binding], ...],
-        *,
-        reload: bool,
-    ) -> tuple[tuple[str | None, Binding], ...] | None:
-        """Find the inputs of a window that has no native calculation."""
-        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+    def observe_input(self, uid: str, undo: ExitStack) -> None:
+        self.observe(self.manager._node_for_target(uid), undo)
 
-        if not node.is_imagetool or node.output_id is not None:
+    def output_operations(
+        self, uid: str, output: str
+    ) -> tuple[ToolProvenanceOperation, ...] | None:
+        """Open a pending editor and read the editor's declared output settings."""
+        parent = self.manager._node_for_target(uid)
+        if (
+            not parent.materialize_pending_workspace_payload()
+            or parent.tool_window is None
+        ):
+            raise ValueError("Open the source tool before refreshing its output.")
+        tool = parent.tool_window
+        if not tool._uses_graph():
             return None
-        if (parent := self.graph.declared_selection(node.uid)) is not None:
-            return ((None, parent.source),)
-        if spec is None:
-            return None
-        if spec.kind == "script" and spec.replay_inputs:
-            if (
-                isinstance(node, _ImageToolWrapper)
-                and node.watched
-                and not bindings
-                and spec.file_load_source is None
-            ):
-                # Only the notebook supplies a new scan.
-                return None
-            return bindings
-        return () if reload and spec.file_load_source is not None else None
+        return tool._graph_output_operations(output) or (
+            tool._graph_output_step(output),
+        )
+
+    def read_output(
+        self, uid: str
+    ) -> tuple[xr.DataArray, ToolProvenanceSpec | None] | None:
+        return self.manager._node_for_target(uid)._resolved_output_payload()
+
+    def replay_loader(
+        self, source: FileLoadSource
+    ) -> xr.DataArray | xr.Dataset | xr.DataTree:
+        return self.manager._extensions.replay_loader(source)
+
+    @contextmanager
+    def replay_sources(
+        self,
+    ) -> Iterator[tuple[Callable[[], None], Callable[[ExitStack], None]]]:
+        """Keep the extension capture off the stack while a worker is running."""
+        execution = self.manager._extensions.execution
+        with execution.capture_replay_sources() as capture:
+
+            def publish(stack: ExitStack) -> None:
+                stack.enter_context(execution.capture_replay_sources(capture)).publish()
+
+            yield capture.require_current_for_publication, publish
+
+    def locate_program(
+        self,
+        owner: str,
+        spec: ToolProvenanceSpec,
+        entries: tuple[CodeTrustEntry, ...],
+        skip: Callable[[ScriptInput], bool],
+    ) -> tuple[CodeTrustEntry, ...]:
+        from erlab.interactive.imagetool.manager._workspace._trust import (
+            _revision_location,
+            locate_replay_code_entries,
+        )
+
+        return locate_replay_code_entries(
+            self.revisions,
+            spec,
+            entries,
+            location_prefix=_revision_location(owner),
+            skip_producer=skip,
+        )
 
     def submit_callback_output(
         self,
@@ -1076,236 +1095,11 @@ class _ManagedOperations(QtCore.QObject):
         data: xr.DataArray,
         spec: ToolProvenanceSpec | None,
     ) -> None:
-        """Publish the output supplied by the extension for an existing window."""
-        with self.prepare_inputs() as rollback, ExitStack() as resources:
+        """Supply the extension's payload to its declared output."""
+        with self.prepare_inputs() as rollback:
             self.observe(node, rollback)
-            step = self._callback_step(node, resources, (data, spec))
-            self.graph.refresh(node.uid, checkpoint=step)
+            self.graph.publish_callback(node.uid, data, spec)
             rollback.pop_all()
-
-    def _callback_step(
-        self,
-        node: _ManagedWindowNode,
-        resources: ExitStack,
-        supplied: tuple[xr.DataArray, ToolProvenanceSpec | None] | None = None,
-    ) -> CheckpointStep:
-        """Read an extension result once and retain its editor's exact snapshot."""
-        source = self.graph.image_input(node.uid)
-        if source is None or source.output_id is None:
-            raise ValueError("This result is no longer linked to its tool.")
-        snapshot = self.graph.selection_input(source)
-        execution = self.manager._extensions.execution
-        validate_sources: Callable[[], None] | None = None
-
-        def check_current() -> None:
-            if (
-                self.graph.selection_input(source) != snapshot
-                or self.graph.image_input(node.uid) != source
-            ):
-                raise ValueError(
-                    "The tool changed while reading its output. Try again."
-                )
-            if validate_sources is not None:
-                validate_sources()
-
-        def evaluate(
-            key: str,
-            inputs: Mapping[Binding, tuple[str, xr.DataArray]],
-            files: FileReads,
-            authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None],
-        ) -> xr.DataArray:
-            nonlocal validate_sources
-            with execution.capture_replay_sources() as capture:
-                result = supplied or node._resolved_output_payload()
-                if result is None:
-                    raise ValueError(
-                        "Run the calculation in the tool before opening its result."
-                    )
-                data, spec = result
-                data = checkpoint_data(data)
-            validate_sources = capture.require_current_for_publication
-
-            def install(
-                undo: ExitStack,
-                owner: str,
-                publication: ExitStack,
-                update: EvaluatedEntry | None,
-            ) -> ToolProvenanceSpec | None:
-                publication.enter_context(
-                    execution.capture_replay_sources(capture)
-                ).publish()
-                if update is None or key != update.revision.revision_id:
-                    self.revisions.add(
-                        spec=spec,
-                        revision_id=key,
-                        source_owner_uid=owner,
-                        graph_owned=True,
-                    )
-                    self.revisions.attach_checkpoint(key, data)
-                return spec
-
-            self._pending_checkpoints[key] = install
-            resources.callback(self._pending_checkpoints.pop, key)
-            return data
-
-        return CheckpointStep((), evaluate, check_current, snapshot=snapshot)
-
-    def _plan_checkpoint(
-        self, program: CheckpointProgram, resources: ExitStack | None
-    ) -> CheckpointStep | Recipe | None:
-        """Include legacy ImageTool calculations in the requesting graph update."""
-        bindings: tuple[tuple[str | None, Binding], ...] = tuple(
-            (name, selected)
-            for name, _, selected in program.inputs
-            if not isinstance(selected, Follow)
-            or self.graph.has_source(selected.entry_id)
-            or selected.entry_id in self.manager._tool_graph.nodes
-        )
-        if program.entry_id is None:
-            node = None
-            # Preview inspects the graph links without copying a stored program.
-            spec = None
-            if resources is not None:
-                record = self.revisions.get(program.revision_id)
-                if record is None:
-                    raise ValueError("The recorded calculation is no longer available.")
-                spec = record.provenance_spec
-        else:
-            node = self.manager._tool_graph.nodes.get(program.entry_id)
-            if node is None:
-                raise ValueError("An input window closed. Try the update again.")
-            operand = self.graph.declared_selection(node.uid)
-            if operand is not None and operand.source.output_id is not None:
-                parent = self.manager._node_for_target(operand.source.entry_id)
-                if (
-                    resources is None
-                    or not parent.materialize_pending_workspace_payload()
-                ):
-                    return None
-                tool = parent.tool_window
-                if tool is None:
-                    return None
-                if not tool._uses_graph():
-                    return self._callback_step(node, resources)
-                output_id = operand.source.output_id
-                return self.graph.plan_tool_output(
-                    node.uid,
-                    self.graph.tool_output(parent.uid, output_id),
-                    tool._graph_output_operations(output_id)
-                    or (tool._graph_output_step(output_id),),
-                    resources,
-                )
-            spec = node.provenance_spec if node.is_imagetool else None
-            selected = self._window_checkpoint_inputs(
-                node, spec, bindings, reload=program.reload
-            )
-            if selected is None:
-                return None
-            bindings = selected
-            revision = node.provenance_revision
-
-        # Older workspaces can name an input that no graph result has used yet.
-        observed = (
-            resources.enter_context(ExitStack()) if resources is not None else None
-        )
-        for _, binding in bindings:
-            if isinstance(binding, Follow) and not self.graph.has_source(
-                binding.entry_id
-            ):
-                if observed is None:
-                    # Leave this boundary visible to the file preflight.
-                    return None
-                self.observe(self.manager._node_for_target(binding.entry_id), observed)
-
-        validate_sources: Callable[[], None] | None = None
-
-        def check_current() -> None:
-            if node is not None and (
-                self.manager._tool_graph.nodes.get(node.uid) is not node
-                or node.provenance_revision != revision
-            ):
-                raise ValueError(
-                    "An input changed during evaluation. Try the update again."
-                )
-            if validate_sources is not None:
-                validate_sources()
-
-        def evaluate(
-            key: str,
-            inputs: Mapping[Binding, tuple[str, xr.DataArray]],
-            files: FileReads,
-            authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None],
-        ) -> xr.DataArray:
-            nonlocal validate_sources
-            if resources is None or observed is None:
-                raise RuntimeError("A preview plan cannot install a checkpoint")
-            check_current()
-            lineage = self.manager._lineage_controller
-            execution = self.manager._extensions.execution
-            try:
-                with execution.capture_replay_sources() as capture:
-                    result = lineage._evaluate_checkpoint(
-                        node, program, spec, inputs, files, authorize
-                    )
-                    # A stored program publishes a checkpoint. Resolve its
-                    # deferred reads before accepting the program or its inputs.
-                    data = checkpoint_data(result.data)
-                validate_sources = capture.require_current_for_publication
-            except _TrustedProvenanceReplayCancelled as exc:
-                raise CancelledError(
-                    "The recorded operation was not approved."
-                ) from exc
-
-            def install(
-                undo: ExitStack,
-                owner: str,
-                publication: ExitStack,
-                update: EvaluatedEntry | None,
-            ) -> ToolProvenanceSpec | None:
-                # Only a rejected publication should undo the new input bindings.
-                undo.enter_context(observed.pop_all())
-                if result.revisions is not None:
-                    result.commit_revisions(self.revisions)
-                    for revision in result.revisions.revision_ids:
-                        undo.callback(self.revisions.discard_unpublished, revision)
-                publication.enter_context(
-                    execution.capture_replay_sources(capture)
-                ).publish()
-                if update is not None and update.forked_from is not None:
-                    recorded = self._fork_script(
-                        result.provenance_spec, inputs, owner, undo
-                    )
-                else:
-                    recorded = lineage._checkpoint_provenance(
-                        node, result.provenance_spec, inputs
-                    )
-                if update is None or key != update.revision.revision_id:
-                    self.revisions.add(
-                        spec=recorded,
-                        revision_id=key,
-                        source_owner_uid=owner,
-                        graph_owned=True,
-                    )
-                    self.revisions.attach_checkpoint(key, data)
-                return recorded
-
-            self._pending_checkpoints[key] = install
-            resources.callback(self._pending_checkpoints.pop, key)
-            return data
-
-        file = (
-            spec.file_load_source if spec is not None and spec.kind == "file" else None
-        )
-        return CheckpointStep(
-            bindings,
-            evaluate,
-            check_current,
-            file_path=file.path
-            if file is not None
-            and file.replay_call is not None
-            and file.replay_call.kind != "extension_loader"
-            else None,
-        )
 
     def read_retained_inputs(
         self,
@@ -1315,70 +1109,21 @@ class _ManagedOperations(QtCore.QObject):
         *,
         reloaded_uids: set[str] | None,
     ) -> tuple[dict[Binding, tuple[str, xr.DataArray]], Callable[[], None] | None]:
-        """Keep the proposed input history private until the tool accepts it."""
         if not operands:
             return {}, None
         with ExitStack() as resources:
-            values, previous, publish = self.graph.read_retained_inputs(
-                operands, files, resources, reloaded_uids=reloaded_uids
+            values, publish = self.graph.read_retained_inputs(
+                uid, operands, files, resources, reloaded_uids=reloaded_uids
             )
             if publish is None:
                 return values, None
-            checkpoints = {
-                key: self._pending_checkpoints[key]
-                for key in previous
-                if key in self._pending_checkpoints
-            }
 
         def commit() -> None:
             if self.manager._operations is not self:
                 raise ValueError("The workspace changed during the update.")
-            with ExitStack() as rollback, ExitStack() as publication:
-                for key, old in previous.items():
-                    rollback.callback(self.revisions.discard_unpublished, key)
-                    if key in checkpoints:
-                        checkpoints[key](rollback, uid, publication, None)
-                    else:
-                        self.revisions.add(
-                            revision_id=key,
-                            source_owner_uid=uid,
-                            output_alias=self.revisions.output_name(old),
-                            input_labels=self.revisions.input_labels(old),
-                            graph_owned=True,
-                        )
-                publish()
-                rollback.pop_all()
-            for key in previous:
-                self._retain_host_revision(key, uid)
+            publish()
 
         return values, commit
-
-    def _fork_script(
-        self,
-        spec: ToolProvenanceSpec,
-        inputs: Mapping[Binding, tuple[str, xr.DataArray]],
-        owner: str,
-        undo: ExitStack,
-    ) -> ToolProvenanceSpec:
-        # A new branch owns its file inputs and can reload them independently.
-        detached = []
-        for item in spec.replay_inputs:
-            if item.follow_source and item.node_uid is not None:
-                value = inputs.get(Follow(item.node_uid, item.data_role))
-                if value is not None:
-                    key, data = value
-                    if key not in self.revisions:
-                        undo.callback(self.revisions.discard_unpublished, key)
-                        self.revisions.adopt_result(key, data, None, owner)
-                    item = item.model_copy(
-                        update={
-                            "node_uid": None,
-                            "node_snapshot_token": None,
-                            "revision_id": key,
-                        }
-                    )
-            detached.append(item)
-        return spec.with_replay_inputs(detached)
 
     def _stage_revision(
         self,
@@ -2571,7 +2316,7 @@ class _ManagedOperations(QtCore.QObject):
                         previews.append((node, draw, update.source_changed))
                 else:
                     added[uid] = None
-            with ExitStack() as notifications, approval.stack.pop_all() as review:
+            with approval.stack.pop_all() as review:
                 try:
                     # Check the proposed graph while all the windows are reversible.
                     edits = self._reviewed_entries()
@@ -2579,7 +2324,7 @@ class _ManagedOperations(QtCore.QObject):
                         edits
                         or attachments
                         or review_editor
-                        or self._pending_checkpoints
+                        or any(update.replayed for update in updates)
                     ):
                         approval.required = review.enter_context(
                             workspace.local_provenance_change(
@@ -2641,7 +2386,6 @@ class _ManagedOperations(QtCore.QObject):
                                 placement,
                                 track_revision,
                                 revisions,
-                                notifications,
                             )
                     for update in updates:
                         key = update.revision.revision_id
@@ -2716,7 +2460,6 @@ class _ManagedOperations(QtCore.QObject):
         destination: _Placement | None,
         track_revision: Callable[[str], None],
         rollback: ExitStack,
-        publication: ExitStack,
     ) -> None:
         uid = update.entry_id
         node = self.manager._tool_graph.nodes.get(uid)
@@ -2744,10 +2487,6 @@ class _ManagedOperations(QtCore.QObject):
                 update,
             )
             track_revision(key)
-            checkpoint = self._pending_checkpoints.get(key)
-            if checkpoint is not None:
-                checkpoint(rollback, uid, publication, update)
-                continue
             self.revisions.add(
                 revision_id=key,
                 output_alias=alias,
@@ -2756,7 +2495,6 @@ class _ManagedOperations(QtCore.QObject):
                 input_labels=labels,
             )
         alias, labels = self._presentation(update.revision, name, earlier, update)
-        checkpoint = self._pending_checkpoints.get(update.revision.revision_id)
         if update.calculation is not None and node is not None:
             if update.source_changed:
                 self._stage_revision(node, rollback, update.calculation)
@@ -2771,18 +2509,14 @@ class _ManagedOperations(QtCore.QObject):
             )
             return
         spec = None
-        if checkpoint is not None:
-            spec = checkpoint(rollback, uid, publication, update)
-        elif update.revision.producer is None and (
-            update.source_changed or node is None
-        ):
+        if update.revision.producer is None and (update.source_changed or node is None):
             spec = self.revisions.copy_provenance(update.revision.revision_id)
 
         if update.rename is not None:
             if node is None:
                 raise RuntimeError("The window closed before the rename")
         elif node is not None and (
-            checkpoint is not None
+            update.replayed
             or (destination is not None and destination.layout is not None)
             or update.selection is not None
         ):

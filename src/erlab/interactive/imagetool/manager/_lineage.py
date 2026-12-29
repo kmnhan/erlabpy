@@ -16,15 +16,17 @@ import erlab
 import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import EarlierStep, Follow, Pin
-from erlab._provenance._checkpoint import FileReads, editable_data
+from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._execution import (
+    ReplayResult,
     _memoized_live_input_resolver,
     _script_replay_validation,
     can_reload_without_trust,
     file_load_source_status,
+    program_input,
     rebuild_script_inputs,
-    rebuild_script_provenance,
-    replay_file_provenance,
+    recorded_input,
+    replay_program,
 )
 from erlab._provenance._model import (
     ScriptInput,
@@ -35,7 +37,7 @@ from erlab._provenance._model import (
     rebase_script_inputs_node_uids,
     to_replay_provenance_spec,
 )
-from erlab._provenance._records import script_input_binding, script_input_declarations
+from erlab._provenance._records import script_input_binding
 from erlab._provenance._replay import (
     LiveInputResolver,
     ReplayGraphError,
@@ -49,7 +51,6 @@ from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._widgets import (
     _DEPENDENCY_STATUS_LABELS,
     _DEPENDENCY_STATUS_TOOLTIPS,
-    _ProvenanceReplayResult,
     _TrustedProvenanceReplayCancelled,
 )
 from erlab.interactive.imagetool.manager._wrapper import (
@@ -64,7 +65,6 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._execution import ExecutionAuthorizer
-    from erlab._provenance._graph import CheckpointProgram
     from erlab._provenance._records import Binding
     from erlab._provenance._revisions import _ProvenanceRevision
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -381,28 +381,9 @@ class _LineageController:
     ) -> ResolvedReplayInput | None:
         store = self._manager._provenance_revisions
         if prefer_recorded_revision or not script_input.follow_source:
-            resolved_id = script_input.resolved_revision_id
-            if resolved_id is not None and store.can_resolve(resolved_id):
-                return ResolvedReplayInput(
-                    store.resolve_data(resolved_id), script_input, "resolved"
-                )
-            raw_id = script_input.revision_id
-            if raw_id is not None and store.can_resolve(raw_id):
-                raw = script_input
-                if raw.fallback_role == "resolved":
-                    record = store.get(raw_id)
-                    producer = None if record is None else record.provenance_spec
-                    raw = raw.model_copy(
-                        update={
-                            "fallback_role": "raw",
-                            "provenance_spec": None
-                            if producer is None
-                            else producer.model_dump(mode="json"),
-                        }
-                    )
-                return ResolvedReplayInput(store.resolve_data(raw_id), raw, "raw")
-            if not script_input.follow_source:
-                return None
+            saved = recorded_input(store, script_input)
+            if saved is not None or not script_input.follow_source:
+                return saved
         node = self._live_script_input_node(
             script_input, target_node_uid=target_node_uid
         )
@@ -467,32 +448,6 @@ class _LineageController:
             )
         )
 
-    def _graph_input(
-        self, item: ScriptInput, binding: Binding, value: tuple[str, xr.DataArray]
-    ) -> ResolvedReplayInput:
-        """Keep the raw revision before applying the input's selection."""
-        key, values = value
-        uid = binding.entry_id if isinstance(binding, Follow) else None
-        owner = self._manager._tool_graph.nodes.get(uid or "")
-        raw = editable_data(values)
-        token = None
-        if owner is not None:
-            raw = owner._finalize_script_input_data(raw)
-            token = owner.snapshot_token_for_role(item.data_role)
-        return ResolvedReplayInput(
-            raw,
-            item.model_copy(
-                update={
-                    "node_uid": item.node_uid if isinstance(binding, Pin) else uid,
-                    "node_snapshot_token": token,
-                    "revision_id": key,
-                    "resolved_revision_id": None,
-                    "provenance_spec": None,
-                    "fallback_role": "raw",
-                }
-            ),
-        )
-
     def _live_input_resolver(
         self,
         *,
@@ -508,7 +463,7 @@ class _LineageController:
                     and (source := script_input_binding(item)) is not None
                     and (selected := plan.retained.get(source)) is not None
                 ):
-                    return self._graph_input(item, selected, staged[selected])
+                    return program_input(item, selected, staged[selected])
                 if item.node_uid not in plan.live_uids and not self._can_use_checkpoint(
                     item, prefer_recorded_revisions
                 ):
@@ -1070,7 +1025,7 @@ class _LineageController:
         prefer_recorded_revisions: bool = False,
         files: FileReads | None = None,
         staged_resolver: LiveInputResolver | None = None,
-    ) -> _ProvenanceReplayResult:
+    ) -> ReplayResult:
         resolve_live = staged_resolver or self._live_input_resolver(
             target_node_uid=target_node_uid,
             prefer_recorded_revisions=prefer_recorded_revisions,
@@ -1115,25 +1070,15 @@ class _LineageController:
                 return capability
             return authorization
 
-        revisions = self._manager._provenance_revisions.stage()
-        data, rebuilt_spec = rebuild_script_provenance(
+        return replay_program(
             spec,
-            input_store=self._manager._provenance_revisions,
-            live_input_resolver=resolve_live,
+            self._manager._provenance_revisions,
+            resolve_live,
+            uid=target_node_uid,
             routine_source=self._manager._extensions.execution.routine_source,
-            extension_loader_executor=self._manager._extensions.replay_loader,
+            loader=self._manager._extensions.replay_loader,
             authorize=authorize_program,
             files=files,
-            _capture_input_revision=functools.partial(
-                self._manager._provenance_revisions.capture_rebuilt_input,
-                revisions,
-                source_owner_uid=target_node_uid,
-            ),
-        )
-        return _ProvenanceReplayResult(
-            data=data,
-            provenance_spec=rebuilt_spec,
-            revisions=revisions,
         )
 
     @staticmethod
@@ -1687,156 +1632,6 @@ class _LineageController:
         """Offer the same update as the status badge on a result or tool."""
         if (uid := self._manager._selected_source_update_uid()) is not None:
             self._manager._node_for_target(uid).show_source_update_dialog()
-
-    def _evaluate_checkpoint(
-        self,
-        node: _ManagedWindowNode | None,
-        program: CheckpointProgram,
-        spec: ToolProvenanceSpec | None,
-        inputs: Mapping[Binding, tuple[str, xr.DataArray]],
-        files: FileReads,
-        authorize: ExecutionAuthorizer,
-    ) -> _ProvenanceReplayResult:
-        """Replay an older ImageTool against the graph's proposed input revisions."""
-        graph = self._manager._operations.graph
-        if (
-            node is not None
-            and (selection := graph.declared_selection(node.uid)) is not None
-        ):
-            parent = self._manager._node_for_target(selection.source.entry_id)
-            _, raw = inputs[selection.source]
-            data = parent._finalize_script_input_data(editable_data(raw))
-            source = selection.selection_spec()
-            if source is None:
-                raise ValueError(
-                    "Update this tool output before refreshing its dependents."
-                )
-            from erlab.interactive.imagetool.manager._workspace._trust import (
-                node_location,
-            )
-
-            path = node_location(node.uid)
-            entries = provenance_code_trust_entries(
-                source, location_prefix=f"{path}/source/provenance"
-            )
-            resolved = source.apply(
-                data,
-                routine_source=self._manager._extensions.execution.routine_source,
-                authorization=authorize(entries),
-            )
-            # Compose the history only once the parent has its new revision.
-            return _ProvenanceReplayResult(resolved, source)
-
-        if spec is None:
-            raise ValueError("The recorded calculation is no longer available.")
-        if spec.kind == "file":
-            data = replay_file_provenance(
-                spec,
-                files=files,
-                routine_source=self._manager._extensions.execution.routine_source,
-                extension_loader_executor=self._manager._extensions.replay_loader,
-                authorize=authorize,
-            )
-            return _ProvenanceReplayResult(data, spec)
-
-        uid = program.entry_id
-        if uid is None:
-            uid = self._manager._provenance_revisions.owner(program.revision_id)
-        return self._rebuild_script_provenance(
-            spec,
-            target_node_uid=uid,
-            program_id=program.producer_id,
-            files=files,
-            authorize=authorize,
-            staged_resolver=self._checkpoint_resolver(uid, inputs, program),
-        )
-
-    def _checkpoint_resolver(
-        self,
-        target_uid: str | None,
-        inputs: Mapping[Binding, tuple[str, xr.DataArray]],
-        program: CheckpointProgram,
-    ) -> LiveInputResolver:
-        # Nested programs can reuse the same local input name.
-        planned = {source: selected for _, source, selected in program.inputs}
-        store = self._manager._provenance_revisions
-
-        def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
-            source = script_input_binding(item)
-            binding = None if source is None else planned.get(source)
-            if binding is None and isinstance(source, Follow):
-                binding = source
-            if binding is None:
-                # Refresh can reuse a saved scan, but must still run a nested
-                # calculation with live inputs from this update.
-                producer = (
-                    store.input_producer(item)
-                    if item.follow_source and not program.reload
-                    else None
-                )
-                resolved = self._resolve_live_script_input_for_reload(
-                    item,
-                    target_node_uid=target_uid,
-                    prefer_recorded_revision=not program.reload
-                    and not self._manager._operations.graph.resolve_inputs(
-                        script_input_declarations(
-                            () if producer is None else producer.replay_inputs,
-                            input_provenance_resolver=store.input_producer,
-                        )
-                    ),
-                )
-                if resolved is None and has_file_load_source(producer):
-                    raise ValueError(
-                        f"No saved scan for {item.name!r}. "
-                        "Choose Reload from disk to read the file."
-                    )
-                return resolved
-            if binding in inputs:
-                return self._graph_input(item, binding, inputs[binding])
-            if (
-                isinstance(binding, Follow)
-                and binding.entry_id in self._manager._tool_graph.nodes
-            ):
-                raise ValueError("A named input changed. Try the update again.")
-            return self._resolve_live_script_input_for_reload(
-                item,
-                target_node_uid=target_uid,
-                prefer_recorded_revision=not program.reload,
-            )
-
-        return typing.cast("LiveInputResolver", _memoized_live_input_resolver(resolve))
-
-    def _checkpoint_provenance(
-        self,
-        node: _ManagedWindowNode | None,
-        spec: ToolProvenanceSpec,
-        inputs: Mapping[Binding, tuple[str, xr.DataArray]],
-    ) -> ToolProvenanceSpec | None:
-        """Bind the description to the inputs installed in this command."""
-        graph = self._manager._operations.graph
-        if (
-            node is not None
-            and (selection := graph.declared_selection(node.uid)) is not None
-        ):
-            parent = self._manager._node_for_target(selection.source.entry_id)
-            _, raw = inputs[selection.source]
-            data = parent._finalize_script_input_data(raw)
-            return parent.derive_provenance(spec, data)
-        if spec.kind != "script":
-            return spec
-        return spec.with_replay_inputs(
-            [self._installed_input(item) for item in spec.replay_inputs]
-        )
-
-    def _installed_input(self, item: ScriptInput) -> ScriptInput:
-        source = self._manager._tool_graph.nodes.get(item.node_uid or "")
-        if source is None or not item.follow_source:
-            return item
-        return item.model_copy(
-            update={
-                "node_snapshot_token": source.snapshot_token_for_role(item.data_role),
-            }
-        )
 
     def _refresh_source_chain_to_uid(self, uid: str) -> bool:
         """Let one graph request plan all prerequisites of a manual update."""

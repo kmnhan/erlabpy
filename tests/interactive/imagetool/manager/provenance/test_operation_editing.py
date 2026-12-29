@@ -17,6 +17,7 @@ import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 from erlab._provenance import Application, FileLoad, Follow, Pin, _kspace_conversion
+from erlab._provenance._execution import ReplayResult
 from erlab._provenance._model import (
     DerivationEntry,
     OperationGroupMarker,
@@ -2952,7 +2953,7 @@ def test_manager_interpolation_editor_constructor_failure_closes_temporary_tool(
     monkeypatch.setattr(
         controller,
         "_replay_candidate_result",
-        lambda *_args: manager_widgets._ProvenanceReplayResult(data, spec),
+        lambda *_args: ReplayResult(data, spec),
     )
     closed = []
     deleted = []
@@ -3496,7 +3497,7 @@ def test_manager_bound_shift_edit_rejects_invalid_dialog_selection(
     monkeypatch.setattr(
         controller,
         "_replay_candidate_result",
-        lambda *_args: manager_widgets._ProvenanceReplayResult(prefix_data, spec),
+        lambda *_args: ReplayResult(prefix_data, spec),
     )
     monkeypatch.setattr(
         controller,
@@ -5085,9 +5086,9 @@ def test_manager_terminal_current_data_edit_accept_still_replays_for_validation(
         _scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> manager_widgets._ProvenanceReplayResult:
+    ) -> ReplayResult:
         replayed.append(candidate)
-        return manager_widgets._ProvenanceReplayResult(current, candidate)
+        return ReplayResult(current, candidate)
 
     monkeypatch.setattr(controller, "_replay_candidate_result", replay_candidate_result)
     monkeypatch.setattr(
@@ -5660,9 +5661,9 @@ def test_manager_affine_coord_edit_accept_still_replays_for_validation(
         _scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> manager_widgets._ProvenanceReplayResult:
+    ) -> ReplayResult:
         replayed.append(candidate)
-        return manager_widgets._ProvenanceReplayResult(current, candidate)
+        return ReplayResult(current, candidate)
 
     monkeypatch.setattr(controller, "_replay_candidate_result", replay_candidate_result)
     monkeypatch.setattr(
@@ -5859,9 +5860,9 @@ def test_manager_affine_coord_edit_falls_back_to_replay(
         _scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> manager_widgets._ProvenanceReplayResult:
+    ) -> ReplayResult:
         replayed.append(candidate)
-        return manager_widgets._ProvenanceReplayResult(replay_data, candidate)
+        return ReplayResult(replay_data, candidate)
 
     monkeypatch.setattr(controller, "_replay_candidate_result", replay_candidate_result)
     monkeypatch.setattr(
@@ -5944,9 +5945,9 @@ def test_manager_terminal_current_data_edit_falls_back_to_replay(
         _scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> manager_widgets._ProvenanceReplayResult:
+    ) -> ReplayResult:
         replayed.append(candidate)
-        return manager_widgets._ProvenanceReplayResult(replay_data, candidate)
+        return ReplayResult(replay_data, candidate)
 
     monkeypatch.setattr(controller, "_replay_candidate_result", replay_candidate_result)
     monkeypatch.setattr(
@@ -6029,9 +6030,9 @@ def test_manager_provenance_native_operation_editor_cancel_and_replay_failures(
         _scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> manager_widgets._ProvenanceReplayResult:
+    ) -> ReplayResult:
         replayed_specs.append(candidate)
-        return manager_widgets._ProvenanceReplayResult(data, candidate)
+        return ReplayResult(data, candidate)
 
     monkeypatch.setattr(
         controller,
@@ -6167,9 +6168,9 @@ def test_manager_provenance_validation_preserves_active_filter_with_one_replay(
         _scope: typing.Literal["display", "source"],
         spec: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> manager_widgets._ProvenanceReplayResult:
+    ) -> ReplayResult:
         replayed_specs.append(spec)
-        return manager_widgets._ProvenanceReplayResult(data, spec)
+        return ReplayResult(data, spec)
 
     monkeypatch.setattr(
         controller,

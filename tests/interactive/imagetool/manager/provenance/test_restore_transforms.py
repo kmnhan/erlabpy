@@ -2174,7 +2174,7 @@ def test_reload_reads_a_deferred_result_once_before_publication(
     import dask.array as da
     from dask import delayed
 
-    from erlab.interactive.imagetool.manager._widgets import _ProvenanceReplayResult
+    from erlab._provenance._execution import ReplayResult
 
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
 
@@ -2212,7 +2212,7 @@ def test_reload_reads_a_deferred_result_once_before_publication(
         original_snapshot = node.snapshot_token
         staged = store.stage()
         staged.add(data)
-        result = _ProvenanceReplayResult(output, spec, staged)
+        result = ReplayResult(output, spec, staged)
         monkeypatch.setattr(
             manager._lineage_controller, "_evaluate_checkpoint", lambda *args: result
         )

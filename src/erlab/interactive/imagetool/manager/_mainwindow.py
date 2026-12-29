@@ -98,6 +98,7 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
+    from erlab._provenance._execution import ReplayResult
     from erlab._provenance._files import _LoadSourceDetails
     from erlab._provenance._graph import DependencyStatus
     from erlab._provenance._model import (
@@ -118,10 +119,7 @@ if typing.TYPE_CHECKING:
         _ManagerServer,
         _WatcherServer,
     )
-    from erlab.interactive.imagetool.manager._widgets import (
-        _ProvenanceReplayResult,
-        _WorkspaceDocumentAccess,
-    )
+    from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.manager._wrapper import _MetadataField
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
 
@@ -2666,7 +2664,7 @@ class ImageToolManager(_ImageToolManagerBase):
         *,
         target_node_uid: str | None = None,
         authorization: object | None = None,
-    ) -> _ProvenanceReplayResult:
+    ) -> ReplayResult:
         return self._lineage_controller._rebuild_script_provenance(
             spec,
             target_node_uid=target_node_uid,
