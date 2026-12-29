@@ -2753,7 +2753,9 @@ def test_layout_before_reading_a_lazy_scan(manager_context, read_before_frame):
 
 
 @pytest.mark.parametrize("observed", [False, True])
-def test_figure_can_use_watched_input_after_calculation(manager_context, observed):
+def test_figure_can_use_watched_input_after_calculation(
+    manager_context, observed, monkeypatch
+):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
@@ -2762,6 +2764,12 @@ def test_figure_can_use_watched_input_after_calculation(manager_context, observe
         if observed:
             tools = ToolsNamespace(manager)
             tools.itool(tools[0] * 2, manager=True, execute=False)
+            area = manager._node_for_target(0).slicer_area
+            # A window still showing the previous frame cannot supply the values
+            # for an input bound to an accepted revision.
+            monkeypatch.setattr(
+                area, "_accepted_data_for_dims", lambda _dims: scan + 10
+            )
         _, sources, data = manager._figure_workflows._figure_sources_from_targets([0])
         (source,) = sources
         xr.testing.assert_identical(data[source.name], scan)
