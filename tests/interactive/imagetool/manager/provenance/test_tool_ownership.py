@@ -2843,6 +2843,11 @@ def test_tool_launch_uses_the_committed_scan(manager_context, monkeypatch, name)
         # can supply a constructor whose input will follow this revision.
         area.apply_func(lambda data: data + 100, preview=True)
         monkeypatch.setattr(area, "_accepted_data_for_dims", lambda _dims: scan + 10)
+        monkeypatch.setattr(
+            area.array_slicer,
+            "xslice",
+            lambda *args: pytest.fail("Recomputed the plot selection"),
+        )
         received = []
         monkeypatch.setattr(
             erlab.interactive, name, lambda data, **kwargs: received.append(data)
