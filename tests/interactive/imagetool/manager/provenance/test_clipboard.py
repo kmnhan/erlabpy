@@ -72,6 +72,7 @@ from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
     metadata_items,
+    publish_legacy_result,
     select_calculations,
     select_child_tool,
     select_metadata_items,
@@ -2923,8 +2924,8 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             provenance_spec=bound_spec,
             source_state="fresh",
         )
-        auxiliary_node.replace_with_detached_data(
-            correction + 0.5, full_data(), replay_source_data=correction
+        publish_legacy_result(
+            auxiliary_node, correction + 0.5, full_data(), replay_source_data=correction
         )
         assert auxiliary_node.current_revision_id != captured_revision
         manager._remove_imagetool(auxiliary)

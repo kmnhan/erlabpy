@@ -5328,9 +5328,10 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         with self._coalesce_provenance_changes():
             self._script_inputs = normalized
             self._primary_input = primary_input
-            if (node := self._managed_node) is not None and node.graph.declared_inputs(
-                node.uid
-            ):
+            node = self._managed_node
+            if changed and node is not None:
+                node.manager._operations.register_inputs(node)
+            if node is not None and node.graph.declared_inputs(node.uid):
                 node.graph.set_auto(node.uid, enabled=auto_update)
             else:
                 self._source_auto_update = bool(auto_update)

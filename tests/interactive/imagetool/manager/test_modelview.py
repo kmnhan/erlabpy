@@ -191,8 +191,8 @@ def test_tool_graph_structural_mutation_helpers_update_caches() -> None:
     graph.notify_node_change("missing", _ManagedNodeChange.PRESENTATION)
     assert len(node_changes) == change_count
 
-    graph.notify_node_change("child", _ManagedNodeChange.INPUTS)
-    assert node_changes[-1] == ("child", _ManagedNodeChange.INPUTS)
+    graph.notify_node_change("child", _ManagedNodeChange.PROVENANCE_DISPLAY)
+    assert node_changes[-1] == ("child", _ManagedNodeChange.PROVENANCE_DISPLAY)
 
     graph.notify_node_change("child", _ManagedNodeChange.PRESENTATION)
     assert node_changes[-1] == ("child", _ManagedNodeChange.PRESENTATION)

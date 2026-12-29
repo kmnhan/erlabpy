@@ -120,6 +120,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 from tests.interactive.imagetool.manager.helpers import (
     metadata_items,
+    publish_legacy_result,
     select_calculations,
     select_child_tool,
     select_metadata_items,
@@ -3108,7 +3109,8 @@ def test_manager_provenance_reorder_rejects_stale_dialog(
         def _apply_after_data_change(dialog: QtWidgets.QDialog) -> None:
             assert isinstance(dialog, _ProvenanceReorderDialog)
             assert dialog.current_view.move_current(1)
-            root.replace_with_detached_data(
+            publish_legacy_result(
+                root,
                 replacement,
                 spec,
                 replay_source_data=None,
@@ -5132,7 +5134,7 @@ def test_derivative_preview_survives_downstream_refresh_failure(
         monkeypatch.setattr(editor, "_derivative_operation", unexpected)
         monkeypatch.setattr(editor, "_preprocess_operations", unexpected)
         if failure == "install":
-            install = selected.replace_with_detached_data
+            install = selected._install_graph_source
 
             def fail_after_install(*args, **kwargs):
                 install(*args, **kwargs)
@@ -5143,9 +5145,7 @@ def test_derivative_preview_survives_downstream_refresh_failure(
                 raise RuntimeError("Failed to install the selection")
 
             with monkeypatch.context() as patch:
-                patch.setattr(
-                    selected, "replace_with_detached_data", fail_after_install
-                )
+                patch.setattr(selected, "_install_graph_source", fail_after_install)
                 with pytest.raises(
                     RuntimeError, match="Failed to install the selection"
                 ):

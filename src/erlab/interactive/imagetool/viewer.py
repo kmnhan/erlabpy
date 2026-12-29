@@ -3184,7 +3184,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             prepared = _single_input(data, self)
             source = _display_source(prepared.data, rad2deg, auto_compute)
             manager._operations.replace_frames(
-                {node: replace(prepared, data=source)}, override=False
+                {node: replace(prepared, data=source)}, mode="replace"
             )
         else:
             self.set_data(

@@ -89,6 +89,7 @@ from tests.interactive.imagetool.manager.helpers import (
     metadata_detail_map,
     metadata_items,
     open_netcdf_scans,
+    publish_legacy_result,
     select_child_tool,
     select_metadata_rows,
     select_tools,
@@ -3317,16 +3318,16 @@ def test_detached_managed_input_reloads_from_owner_snapshot(
                 ),
             ),
         )
-        data_node.replace_with_detached_data(
+        publish_legacy_result(
+            data_node,
             data + shift,
             spec,
             replay_source_data=None,
         )
         assert data_node.replay_source_data is None
-        assert {
-            ref.source.entry_id
-            for ref in manager._operations.graph.declared_inputs(data_node.uid)
-        } == {shift_node.uid}
+        assert manager._operations.graph.followed_entries(data_node.uid) == {
+            shift_node.uid
+        }
 
         updated_shift = shift + 100.0
         with qtbot.wait_signal(manager._sigDataReplaced):
@@ -3387,7 +3388,8 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
             data_role="source",
             input_names=("data", "shift"),
         )
-        derived_node.replace_with_detached_data(
+        publish_legacy_result(
+            derived_node,
             derived + shift,
             replacement_spec,
             replay_source_data=None,
@@ -3405,10 +3407,9 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
             derived.rename(None),
         )
 
-        assert {
-            ref.source.entry_id
-            for ref in manager._operations.graph.declared_inputs(derived_node.uid)
-        } == {shift_node.uid}
+        assert manager._operations.graph.followed_entries(derived_node.uid) == {
+            shift_node.uid
+        }
 
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, source + 100.0)
@@ -3420,10 +3421,9 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
         assert derived_node.uid not in manager._operations.graph.followers(
             source_node.uid
         )
-        assert {
-            ref.source.entry_id
-            for ref in manager._operations.graph.declared_inputs(derived_node.uid)
-        } == {shift_node.uid}
+        assert manager._operations.graph.followed_entries(derived_node.uid) == {
+            shift_node.uid
+        }
         assert manager.dependency_status_for_uid(derived_node.uid) == "current"
 
         updated_shift = shift + 100.0
@@ -3467,7 +3467,8 @@ def test_detached_replacement_uses_captured_revision_without_owner_seed(
             script_inputs=(detached,),
         )
 
-        node.replace_with_detached_data(
+        publish_legacy_result(
+            node,
             data + 1,
             spec,
             replay_source_data=None,
@@ -3525,7 +3526,8 @@ def test_detached_replacement_rejects_indirect_input_cycle(
         )
 
         with pytest.raises(ValueError, match="dependency cycle"):
-            node.replace_with_detached_data(
+            publish_legacy_result(
+                node,
                 data + dependent_node.current_public_data(),
                 replacement_spec,
                 replay_source_data=data,
@@ -3577,19 +3579,16 @@ def test_failed_detached_replacement_preserves_source_binding(
         snapshot_before = node.snapshot_token
         dependency_refs_before = manager._operations.graph.declared_inputs(node.uid)
 
-        def fail_replacement(_data, *, auto_compute, source_replaced):
-            assert auto_compute
-            assert source_replaced
+        def fail_replacement(_data):
             raise RuntimeError("replacement failed")
 
         monkeypatch.setattr(
-            node.slicer_area,
-            "set_data",
-            fail_replacement,
+            node.slicer_area, "_replace_recorded_source", fail_replacement
         )
 
         with pytest.raises(RuntimeError, match="replacement failed"):
-            node.replace_with_detached_data(
+            publish_legacy_result(
+                node,
                 child_data + 1,
                 replacement_spec,
                 replay_source_data=child_data,
@@ -5794,7 +5793,8 @@ def test_manager_nested_imagetool_refresh_updates_descendant_dependency(
             "str", grandchild_node.provenance_spec.display_code()
         )
 
-        root_node.replace_with_detached_data(
+        publish_legacy_result(
+            root_node,
             base.isel(x=slice(1, 3)),
             updated_root_spec,
             replay_source_data=base,
@@ -8954,10 +8954,10 @@ def test_imported_stale_interpolation_preserves_recorded_and_live_inputs(
         )
         # Replace Current pins the original scan. Only the grid follows a window.
         old = selected_scan(grid)
-        source.replace_with_detached_data(
-            old,
-            spec.append_operations(*suffix),
-            replay_source_data=scan,
+        # Build the graph-free payload that a released workspace supplied.
+        source.slicer_area.set_data(old, source_replaced=True)
+        source.set_detached_provenance(
+            spec.append_operations(*suffix), replay_source_data=scan
         )
         manager.get_imagetool(1).slicer_area.replace_source_data(changed)
         manager._flush_idle_work(force=True)
@@ -10609,7 +10609,9 @@ def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_deta
             assert graph.followers(child) == (legacy, result)
             assert graph.live_sources(result) == (child,)
             assert graph.declared_inputs(result) == ()
-            manager._tool_graph.notify_node_change(result, _ManagedNodeChange.INPUTS)
+            manager._tool_graph.notify_node_change(
+                result, _ManagedNodeChange.PROVENANCE_DISPLAY
+            )
             manager._flush_managed_node_change(result)
             assert graph.followers(alternate.uid) == (child,)
             assert graph.depends_on(result, alternate.uid)

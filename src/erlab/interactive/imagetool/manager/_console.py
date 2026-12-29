@@ -733,8 +733,11 @@ class ToolNamespace(_ConsoleDataHandleBase):
         else:
             if not isinstance(value, xr.DataArray):
                 raise TypeError("Supply a console result or an xarray.DataArray.")
-            self._wrapper.detach_array(value)
-            manager._operations.observe(self._wrapper)
+            from erlab.interactive.imagetool.viewer import _single_input
+
+            manager._operations.replace_frames(
+                {self._wrapper: _single_input(value, area)}, mode="independent"
+            )
         area.sigDataEdited.emit()
 
     @property

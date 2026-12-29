@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import typing
 
@@ -140,6 +141,39 @@ def legacy_script_provenance(
             input_names=input_names,
         ),
     )
+
+
+def publish_legacy_result(
+    node,
+    data: xr.DataArray,
+    spec: ToolProvenanceSpec,
+    *,
+    replay_source_data: xr.DataArray | None,
+    metadata_operations=(),
+) -> None:
+    """Publish an already evaluated step from a released workspace."""
+    from erlab.interactive.imagetool.manager._provenance_edit._controller import (
+        _ValidatedProvenanceEdit,
+    )
+
+    edit = _ValidatedProvenanceEdit(
+        node,
+        "display",
+        data,
+        spec,
+        None,
+        replay_source_data=replay_source_data,
+        metadata_operations=metadata_operations,
+    )
+    manager = node.manager
+    with (
+        manager._extensions.execution.capture_replay_sources() as sources,
+        contextlib.ExitStack() as approval,
+    ):
+        approval.enter_context(manager._workspace_controller.local_provenance_change())
+        manager._provenance_edit_controller._publish_history(
+            (), (edit,), sources, approval
+        )
 
 
 def show_legacy_script_result(

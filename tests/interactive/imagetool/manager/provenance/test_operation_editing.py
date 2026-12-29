@@ -98,6 +98,7 @@ from erlab.interactive.kspace import KspaceTool
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     open_netcdf_scans,
+    publish_legacy_result,
     select_tools,
     set_transform_launch_mode,
 )
@@ -579,7 +580,7 @@ def test_metadata_batch_rolls_back_after_last_install(
             )
             patch.setattr(
                 nodes[-1],
-                "replace_with_detached_data",
+                "_install_graph_source",
                 Mock(side_effect=RuntimeError("second window rejected")),
             )
             assert not manager._metadata_editor.apply_edits(edits)
@@ -602,6 +603,78 @@ def test_metadata_batch_rolls_back_after_last_install(
             )
 
 
+def test_edited_selection_runs_its_filter_once(manager_context, monkeypatch):
+    scan = xr.DataArray(np.arange(24.0).reshape(2, 3, 4) ** 2 + 1, dims=("z", "x", "y"))
+    original = selection(IselOperation(kwargs={"z": 0}))
+    new = IselOperation(kwargs={"z": 1})
+    normalize = NormalizeOperation(dims=("x",), mode="min")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        child = manager.add_imagetool_child(
+            itool(original.apply(scan), manager=False, execute=False),
+            0,
+            source_spec=original,
+            show=False,
+        )
+        node = manager._node_for_target(child)
+        node.slicer_area.apply_filter_operation(normalize)
+        graph = manager._operations.graph
+        manager._operations.observe(manager._node_for_target(0))
+        editor = manager._provenance_edit_controller
+        before = graph.workspace_version, graph.revision_ids, node.snapshot_token
+        invalid = provenance_edit_controller._ProvenanceCandidate(
+            node,
+            "source",
+            selection(new, DivideByCoordOperation(coord_name="missing")),
+            active_filter_ref=_ProvenanceStepRef("operation", operation_index=1),
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                node,
+                "_stage_data_installation",
+                lambda *_a, **_kw: pytest.fail("Rejected filter reached a window"),
+            )
+            with pytest.raises(ValueError, match="missing") as error:
+                editor._apply_candidates((invalid,), where="Edit")
+        from erlab._provenance._model import failure_message
+
+        assert invalid.spec.operations[-1].derivation_label() in failure_message(
+            error.value
+        )
+        assert before == (
+            graph.workspace_version,
+            graph.revision_ids,
+            node.snapshot_token,
+        )
+        xr.testing.assert_equal(node.data_for_role("source"), original.apply(scan))
+
+        candidate = provenance_edit_controller._ProvenanceCandidate(
+            node, "source", selection(new, normalize)
+        )
+        calls = []
+        apply = NormalizeOperation.apply
+
+        def count(operation, data):
+            calls.append(data)
+            return apply(operation, data)
+
+        monkeypatch.setattr(NormalizeOperation, "apply", count)
+        declare = Mock(wraps=graph.declare_inputs)
+        monkeypatch.setattr(graph, "declare_inputs", declare)
+        editor._apply_candidates((candidate,), where="Edit")
+        # The view must not infer the input again from its tree position.
+        declare.assert_not_called()
+        assert len(calls) == 1
+        raw = scan.isel(z=1)
+        shown = raw - raw.min("x")
+        xr.testing.assert_equal(calls[0], raw)
+        xr.testing.assert_equal(node.data_for_role("source"), raw)
+        xr.testing.assert_equal(node.data_for_role("displayed"), shown)
+        xr.testing.assert_equal(graph.data(graph.current_revision(node.uid)), shown)
+        assert graph.declared_selection(node.uid).selection == (new,)
+        assert node.source_spec == selection(new)
+
+
 def test_recorded_restore_reuses_checkpoint_without_orphan(
     qtbot, manager_context
 ) -> None:
@@ -614,7 +687,8 @@ def test_recorded_restore_reuses_checkpoint_without_orphan(
         store = manager._provenance_revisions
         original_revision = node.revision_id_for_role("source")
         operation = AssignAttrsOperation(attrs={"sample": "test"})
-        node.replace_with_detached_data(
+        publish_legacy_result(
+            node,
             operation.apply(original),
             full_data(operation),
             replay_source_data=original,
@@ -1534,7 +1608,8 @@ def test_manager_edit_bound_shift_rebinds_without_script_code(
         spec = source_node.provenance_spec
         assert spec is not None
         crop = IselOperation(kwargs={"x": slice(0, 2)})
-        source_node.replace_with_detached_data(
+        publish_legacy_result(
+            source_node,
             crop.apply(fetch(0)),
             spec.append_operations(crop),
             replay_source_data=data,
@@ -2310,7 +2385,8 @@ def test_manager_edit_interpolation_modes_and_target_binding(
             else:
                 spec = full_data(initial)
             transformed = initial.apply(data)
-        source.replace_with_detached_data(
+        publish_legacy_result(
+            source,
             crop.apply(transformed),
             spec.append_operations(crop),
             replay_source_data=data,
@@ -2519,8 +2595,8 @@ def test_manager_edit_interpolation_retains_recorded_target(
                 for item in spec.replay_inputs
             )
         )
-        source.replace_with_detached_data(
-            data.interp_like(target_data), spec, replay_source_data=data
+        publish_legacy_result(
+            source, data.interp_like(target_data), spec, replay_source_data=data
         )
         spec = source.provenance_spec
         assert spec is not None
@@ -2577,8 +2653,8 @@ def test_manager_interpolation_edit_preflight_keeps_existing_result(
         ]
         source = manager._node_for_target(indices[0])
         target = manager._node_for_target(indices[1])
-        source.replace_with_detached_data(
-            operation.apply(data), full_data(operation), replay_source_data=data
+        publish_legacy_result(
+            source, operation.apply(data), full_data(operation), replay_source_data=data
         )
         before = source.provenance_spec
         assert before is not None
@@ -2680,7 +2756,8 @@ def test_manager_interpolation_edit_keeps_other_steps_target_binding(
             spec = spec.model_copy(update={"steps": (*spec.steps, spec.steps[0])})
             initial = data.interp_like(first_target).interp_like(first_target)
         original_target_input = spec.replay_inputs[-1]
-        source.replace_with_detached_data(
+        publish_legacy_result(
+            source,
             initial,
             spec,
             replay_source_data=data,
@@ -2950,8 +3027,8 @@ def test_manager_interpolation_promotion_pins_detached_replay_source(
             show=False,
         )
         node = manager._node_for_target(index)
-        node.replace_with_detached_data(
-            operation.apply(data), original, replay_source_data=data
+        publish_legacy_result(
+            node, operation.apply(data), original, replay_source_data=data
         )
         # Legacy detached recipes keep their seed outside named replay inputs.
         node._replay_source_data = data
@@ -5157,12 +5234,16 @@ def scale(data: xr.DataArray, scale: float) -> xr.DataArray:
         monkeypatch.setattr(
             manager._extensions.execution, "routine_source", registered_source
         )
-        # A window can close while its input is being replayed. Do not run
-        # the extension after losing the display and its filter settings.
-        with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure):
-            controller._validate_filter_operation(
-                child, data, operation, where="validating filter"
-            )
+        # The closed window cannot accept a filter. Reject it before
+        # acquiring the extension or preparing a new checkpoint.
+        edit = provenance_edit_controller._ValidatedProvenanceEdit(
+            child, "source", data, spec, operation
+        )
+        with (
+            contextlib.ExitStack() as rollback,
+            pytest.raises(RuntimeError, match="ImageTool"),
+        ):
+            controller._prepare_checkpoint(edit, rollback)
         assert not calls
         result = controller._replay_candidate_result(child, "source", spec)
         lookup = (operation.script_name, operation.source_hash, "scale")
@@ -5170,9 +5251,8 @@ def scale(data: xr.DataArray, scale: float) -> xr.DataArray:
         xr.testing.assert_identical(
             result.data, (data * 2.0).assign_attrs(units="counts")
         )
-        controller._validate_filter_operation(
-            parent, data, operation, where="validating filter"
-        )
+        parent.slicer_area.apply_filter_operation(operation)
+        xr.testing.assert_identical(parent.slicer_area.displayed_data, data * 2)
         assert calls == [lookup, lookup]
 
 
@@ -6118,135 +6198,6 @@ def test_manager_provenance_validation_rejects_highdim_reorder_result(
     assert applied_edits == []
 
 
-def test_manager_provenance_filter_validation_uses_live_slicer_result() -> None:
-    controller = _fake_edit_controller(_fake_edit_node(full_data()))
-    data = xr.DataArray([1.0, 2.0], dims=("x",))
-    operation = NormalizeOperation(dims=("x",), mode="area")
-    calls: list[tuple[xr.DataArray, ToolProvenanceOperation]] = []
-    node = types.SimpleNamespace(
-        imagetool=object(),
-        slicer_area=types.SimpleNamespace(
-            _filter_operation_result_for_replacement=lambda data, operation: (
-                calls.append((data, operation))
-            )
-        ),
-    )
-
-    controller._validate_filter_operation(
-        typing.cast("typing.Any", node),
-        data,
-        operation,
-        where="validating edited filter",
-    )
-
-    assert calls == [(data, operation)]
-
-
-def test_manager_provenance_validation_reports_active_filter_validation_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    controller = _fake_edit_controller(_fake_edit_node(full_data()))
-    data = xr.DataArray([1.0], dims=("x",))
-    candidate = full_data()
-    base_candidate = full_data()
-    calls = 0
-
-    def _replay_candidate_result(
-        _node: typing.Any,
-        _scope: typing.Literal["display", "source"],
-        spec: ToolProvenanceSpec,
-        **_kwargs: typing.Any,
-    ) -> manager_widgets._ProvenanceReplayResult:
-        nonlocal calls
-        calls += 1
-        return manager_widgets._ProvenanceReplayResult(data, spec)
-
-    monkeypatch.setattr(
-        controller,
-        "_replay_candidate_result",
-        _replay_candidate_result,
-    )
-    monkeypatch.setattr(
-        controller,
-        "_split_active_filter",
-        lambda _node, _spec, **_kwargs: (
-            base_candidate,
-            DivideByCoordOperation(coord_name="missing"),
-        ),
-    )
-
-    with pytest.raises(provenance_edit_controller._ProvenanceReplayFailure) as exc:
-        controller._validated_edit(
-            typing.cast("typing.Any", _fake_edit_node(full_data())),
-            "display",
-            candidate,
-            where="validating edited filter",
-        )
-
-    assert "active display filter" in str(exc.value)
-    assert calls == 1
-
-
-@pytest.mark.parametrize(
-    "metadata_operations",
-    [(), (AssignAttrsOperation(attrs={"sample": "edited"}),)],
-)
-def test_manager_provenance_edit_controller_live_replay_and_replace(
-    metadata_operations: tuple[ToolProvenanceOperation, ...],
-) -> None:
-    parent_data = xr.DataArray(
-        np.arange(6, dtype=float).reshape((2, 3)), dims=("x", "y")
-    )
-    spec = selection(IselOperation(kwargs={"x": 1}))
-    displayed = full_data(*spec.operations)
-    parent = types.SimpleNamespace(
-        current_source_data=lambda: parent_data,
-        derive_provenance=Mock(return_value=displayed),
-    )
-    node = _fake_edit_node(
-        full_data(),
-        image_source_uid="parent",
-        source_display_spec=selection(),
-    )
-    node._replace_imagetool_data = Mock()
-    node.set_source_binding = Mock()
-    controller = _fake_edit_controller(node, parent=parent)
-
-    result = controller._replay_candidate_result(
-        typing.cast("typing.Any", node),
-        "source",
-        spec,
-    )
-    data = result.data
-    xr.testing.assert_identical(data, parent_data.isel(x=1))
-    assert result.provenance_spec == spec
-
-    edit = provenance_edit_controller._ValidatedProvenanceEdit(
-        node=node,
-        scope="source",
-        data=data,
-        spec=spec,
-        replay_result=result,
-        filter_operation=NormalizeOperation(dims=("y",), mode="area"),
-        metadata_operations=metadata_operations,
-    )
-    with contextlib.ExitStack() as installation:
-        controller._apply_validated_edit(edit, installation=installation)
-
-    parent.derive_provenance.assert_called_once_with(spec, parent_data)
-    node.set_source_binding.assert_called_once_with(
-        spec, auto_update=True, state=None, provenance_spec=displayed
-    )
-    node._replace_imagetool_data.assert_called_once_with(
-        data,
-        displayed,
-        propagate_descendants=True,
-        preserve_filter=True,
-        metadata_operations=metadata_operations,
-        installation=installation,
-    )
-
-
 def test_code_free_edit_does_not_read_parent_for_approval() -> None:
     node = _fake_edit_node(
         full_data(), image_source_uid="hidden", source_display_spec=full_data()
@@ -6269,19 +6220,6 @@ def test_edit_rejects_replay_without_a_source() -> None:
             "display",
             spec,
         )
-    edit = provenance_edit_controller._ValidatedProvenanceEdit(
-        node=node,
-        scope="source",
-        data=xr.DataArray([1.0], dims="x"),
-        spec=spec,
-        filter_operation=None,
-    )
-    with (
-        contextlib.ExitStack() as installation,
-        pytest.raises(RuntimeError, match="Source-bound edits"),
-    ):
-        controller._apply_validated_edit(edit, installation=installation)
-
     unsupported = spec.model_copy(update={"kind": "bad"})
     with pytest.raises(RuntimeError, match="Unsupported provenance kind"):
         controller._replay_candidate_result(

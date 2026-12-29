@@ -43,6 +43,7 @@ from tests.interactive.imagetool.manager.helpers import (
     metadata_detail_map,
     metadata_items,
     open_netcdf_scans,
+    publish_legacy_result,
     select_child_tool,
     select_metadata_rows,
     select_tools,
@@ -504,8 +505,13 @@ def test_revert_selected_input_uses_saved_raw_prefix_and_reloads_current_file(
         else:
             controller.revert_row(targets[0][1])
         for node in nodes:
-            xr.testing.assert_identical(node.slicer_area._data, expected)
-            assert node.slicer_area.data.dims == selected.dims
+            # Reverting to the slice also removed the explicit transpose.
+            graph = manager._operations.graph
+            xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
+            xr.testing.assert_identical(
+                graph.data(graph.current_revision(node.uid)), expected
+            )
+            assert node.slicer_area.data.dims == expected.dims
             restored = node.provenance_spec
             assert restored is not None
             assert restored.root_input is not None
@@ -528,14 +534,10 @@ def test_revert_selected_input_uses_saved_raw_prefix_and_reloads_current_file(
         )
         for node in list(manager._tool_graph.root_wrappers.values()):
             assert node.materialize_pending_workspace_payload()
-            # Workspace data follows the saved slicer layout. The recorded
-            # selection and its next replay retain the source dimension order.
-            xr.testing.assert_identical(
-                node.slicer_area._data, expected.transpose(*selected.dims)
-            )
+            xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
             assert manager._lineage_controller._reload_target(node.index)
             xr.testing.assert_identical(
-                node.slicer_area._data, prepare(data + 200).isel(x=slice(1, 3))
+                node.slicer_area.displayed_data, prepare(data + 200).isel(x=slice(1, 3))
             )
 
 
@@ -1129,7 +1131,8 @@ def test_exact_selected_checkpoint_revert_keeps_pin_without_replaying_fit(
             ) is approved
         later_rows = []
         for node in nodes:
-            node.replace_with_detached_data(
+            publish_legacy_result(
+                node,
                 selected.assign_attrs(later=True),
                 node.provenance_spec.append_operations(
                     AssignAttrsOperation(attrs={"later": True})
@@ -1227,7 +1230,8 @@ def test_manager_mixed_revert_restores_checkpoint_and_rebuilds_legacy_recipe(
             show=False,
         )
         node = manager._node_for_target(recorded)
-        node.replace_with_detached_data(
+        publish_legacy_result(
+            node,
             operation.apply(data),
             _manager_replay_file_spec(paths[0], operation),
             replay_source_data=None,
@@ -1278,13 +1282,15 @@ def test_manager_checkpoint_batch_materializes_all_targets_before_restoring(
             )
             node = manager._node_for_target(index)
             normalize = NormalizeOperation(dims=("x",))
-            node.replace_with_detached_data(
+            publish_legacy_result(
+                node,
                 normalize.apply(data),
                 _manager_replay_file_spec(path, normalize),
                 replay_source_data=None,
             )
             node.revision_id_for_role("source")
-            node.replace_with_detached_data(
+            publish_legacy_result(
+                node,
                 data + 10,
                 _manager_replay_file_spec(
                     path, normalize, AssignAttrsOperation(attrs={"current": True})
@@ -1347,8 +1353,8 @@ def test_manager_repeated_shift_restores_primary_checkpoints_after_sources_close
         node = manager._node_for_target(target)
         operation = NormalizeOperation(dims=("x",))
         normalized = operation.apply(data)
-        node.replace_with_detached_data(
-            normalized, full_data(operation), replay_source_data=data
+        publish_legacy_result(
+            node, normalized, full_data(operation), replay_source_data=data
         )
         normalized_revision = node.current_revision_id
         normalized_spec = node.provenance_spec
@@ -1364,7 +1370,7 @@ def test_manager_repeated_shift_restores_primary_checkpoints_after_sources_close
                 input_names=("data", "shift"),
             )
             shifted = erlab.analysis.transform.shift(current, correction, along="eV")
-            node.replace_with_detached_data(shifted, spec, replay_source_data=current)
+            publish_legacy_result(node, shifted, spec, replay_source_data=current)
         manager._remove_imagetool(auxiliary)
         if lifecycle in {"duplicate", "shared"}:
             original = target
@@ -1456,11 +1462,9 @@ def test_manager_recorded_input_edit_uses_captured_data_and_open_input_is_indepe
             input_names=("data", "shift"),
         )
         expected = erlab.analysis.transform.shift(data, correction, along="eV")
-        node.replace_with_detached_data(expected, spec, replay_source_data=data)
+        publish_legacy_result(node, expected, spec, replay_source_data=data)
         parent = manager._node_for_target(auxiliary)
-        parent.replace_with_detached_data(
-            correction + 0.1, None, replay_source_data=None
-        )
+        parent.slicer_area.replace_source_data(correction + 0.1)
         parent._set_source_state("stale")
         pinned_input = spec.script_inputs[1].model_copy(update={"follow_source": False})
         plan = manager._lineage_controller._input_resolution_plan(
@@ -2929,14 +2933,14 @@ def test_script_rebinding_releases_only_the_last_reader(
         assert all(ref() is None for ref in old[:-1])
         # A rejected edit must not drop the last reference to the old input.
         second = readers[1]
-        replace = second.replace_with_detached_data
+        replace = second._install_graph_source
 
         def reject(*args, **kwargs):
             replace(*args, **kwargs)
             raise RuntimeError("rejected edit")
 
         with monkeypatch.context() as patch:
-            patch.setattr(second, "replace_with_detached_data", reject)
+            patch.setattr(second, "_install_graph_source", reject)
             with pytest.raises(RuntimeError, match="rejected edit"):
                 manager._provenance_edit_controller._validate_and_replace(
                     second, "display", _double_input(manager, source)

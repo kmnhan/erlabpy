@@ -83,6 +83,8 @@ def test_manager_figure_action_replace_source_keeps_recipe_steps(
         figure_tool = manager._child_node(figure_uid).tool_window
         assert isinstance(figure_tool, FigureComposerTool)
         operation_count = len(figure_tool.tool_status.operations)
+        graph = manager._operations.graph
+        assert graph.followed_entries(figure_uid) == {manager._node_for_target(0).uid}
 
         select_tools(manager, [1])
 
@@ -126,6 +128,7 @@ def test_manager_figure_action_replace_source_keeps_recipe_steps(
         assert source.name == "first"
         assert source.node_uid == manager._node_for_target(1).uid
         assert "second" not in figure_tool.source_data()
+        assert graph.followed_entries(figure_uid) == {source.node_uid}
 
         figure_tool.hide()
         path = tmp_path / "replaced.itws"
@@ -139,6 +142,9 @@ def test_manager_figure_action_replace_source_keeps_recipe_steps(
         (saved_source,) = restored.source_states()
         assert saved_source.name == "first"
         assert saved_source.node_uid == manager._node_for_target(1).uid
+        assert manager._operations.graph.followed_entries(figure_uid) == {
+            saved_source.node_uid
+        }
         xr.testing.assert_identical(restored.source_data()["first"], second)
 
 

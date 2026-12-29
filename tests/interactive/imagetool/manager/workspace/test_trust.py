@@ -79,6 +79,7 @@ from tests.interactive.imagetool.manager.helpers import (
     dependency_status_badge,
     make_fit2d_child,
     open_netcdf_scans,
+    publish_legacy_result,
     select_tools,
     show_legacy_script_result,
 )
@@ -2122,8 +2123,8 @@ def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
         external_revision_id = manager._node_for_target(
             external_index
         ).revision_id_for_role("source")
-        node.replace_with_detached_data(
-            cropped,
+        node.slicer_area.set_data(cropped, source_replaced=True)
+        node.set_detached_provenance(
             script(
                 IselOperation(kwargs={"x": slice(1, None)}),
                 start_label="Crop",
@@ -2133,7 +2134,7 @@ def test_untrusted_checkpoint_revert_releases_old_workspace_after_save_as(
             ),
             replay_source_data=None,
         )
-        later_revision_id = node.current_revision_id
+        later_revision_id = node.revision_id_for_role("source")
         _save_legacy_generation(manager, original_workspace)
 
     reset_saved_code_trust(domain="erlab.workspace")
@@ -4976,8 +4977,8 @@ def test_checkpoint_revert_retains_partial_approval_at_its_owner(
             if restore_kind == "mixed":
                 second = add(data + 1, offset(source, 1))
                 editor._validate_and_replace(second, "display", offset(source, 3))
-                second.replace_with_detached_data(
-                    data + 13, second_spec, replay_source_data=None
+                publish_legacy_result(
+                    second, data + 13, second_spec, replay_source_data=None
                 )
             else:
                 second = add(data + 13, second_spec)

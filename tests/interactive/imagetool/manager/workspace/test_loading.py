@@ -5173,7 +5173,7 @@ def test_workspace_replacement_rehomes_matching_revision_checkpoints(
         )
         node = manager._node_for_target(target)
         historical_id = node.revision_id_for_role("source")
-        node.replace_with_detached_data(expected + 10, None, replay_source_data=None)
+        node.slicer_area.replace_source_data(expected + 10)
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(original)
         current_id = node.current_revision_id
@@ -6001,7 +6001,7 @@ def test_workspace_failed_load_restores_revision_ownership(
         )
         node = manager._node_for_target(target)
         historical_id = node.revision_id_for_role("source")
-        node.replace_with_detached_data(expected + 10, None, replay_source_data=None)
+        node.slicer_area.replace_source_data(expected + 10)
         controller = manager._workspace_controller
         controller.saving._save_workspace_document(original)
         current_id = node.current_revision_id

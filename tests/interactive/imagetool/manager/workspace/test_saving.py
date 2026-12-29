@@ -745,28 +745,23 @@ def test_manager_workspace_layout_only_save_updates_root_manifest_only(
         )
 
 
-@pytest.mark.parametrize("start", ["edit", "read_then_edit", "external"])
+@pytest.mark.parametrize("read_first", [False, True])
 def test_manager_workspace_restores_revision_history_without_recipe_execution(
-    qtbot, tmp_path, test_data, manager_context, monkeypatch, start
+    qtbot, tmp_path, test_data, manager_context, monkeypatch, read_first
 ) -> None:
     with manager_context() as manager:
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
         root = erlab.interactive.imagetool.ImageTool(test_data, _in_manager=True)
         index = manager.add_imagetool(root, show=False)
         node = manager._node_for_target(index)
-        if start == "read_then_edit":
-            first = manager._lineage_controller._script_input_for_node(node).revision_id
-            assert first is not None
-        else:
-            first = node.revision_id_for_role("source")
+        if read_first:
+            item = manager._lineage_controller._script_input_for_node(node)
+        first = node.revision_id_for_role("source")
+        if read_first:
+            assert first == item.revision_id
         expected_first = manager._provenance_revisions.resolve_data(first)
-        if start == "external":
-            node.slicer_area.replace_source_data(test_data + 10)
-            assert node.current_revision_id is not None
-        else:
-            node.replace_with_detached_data(
-                test_data + 10, None, replay_source_data=None
-            )
+        node.slicer_area.replace_source_data(test_data + 10)
+        assert node.current_revision_id is not None
         orphan = manager._provenance_revisions.add(test_data + 99)
         path = tmp_path / "history.itws"
         second = node.current_revision_id
@@ -1343,7 +1338,7 @@ def test_manager_workspace_captures_lazy_input_before_source_changes(
         assert node.data_for_role("source").chunks is not None
         captured = node.revision_id_for_role("source")
         assert node.data_for_role("source").chunks is not None
-        node.replace_with_detached_data(expected + 10, None, replay_source_data=None)
+        node.slicer_area.replace_source_data(expected + 10)
         if source_change == "overwrite":
             np.save(source_path, expected.values + 100)
         else:

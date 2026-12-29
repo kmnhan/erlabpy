@@ -132,10 +132,14 @@ class EntryBranch:
             recipe = rebind(pending.recipe)
             return pending if recipe is pending.recipe else PendingRecipe(recipe)
 
+        # The recursive rebinding functions must not keep the branch's arrays
+        # alive until cyclic garbage collection.
+        entry_ids = self.entry_ids
+
         def follow(value: Follow) -> Follow:
-            if value.entry_id not in self.entry_ids:
+            if value.entry_id not in entry_ids:
                 return value
-            return replace(value, entry_id=self.entry_ids[value.entry_id])
+            return replace(value, entry_id=entry_ids[value.entry_id])
 
         def applied(key: str | None) -> str | None:
             return None if key is None else ids.get(key, key)
@@ -186,7 +190,7 @@ class EntryBranch:
                 producer = replace(
                     producer,
                     origins=tuple(
-                        item.remap(lambda uid: self.entry_ids.get(uid, uid))
+                        item.remap(lambda uid: entry_ids.get(uid, uid))
                         for item in producer.origins
                     ),
                     inputs=tuple(

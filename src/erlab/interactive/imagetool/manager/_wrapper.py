@@ -15,10 +15,7 @@ from erlab._provenance._model import (
     require_live_source_spec,
     script,
 )
-from erlab._provenance._operations import (
-    ChunkOperation,
-    ImageToolSelectionSourceBinding,
-)
+from erlab._provenance._operations import ImageToolSelectionSourceBinding
 from erlab._provenance._trust import remap_script_input_provenance
 from erlab.interactive import _persistence_constants
 
@@ -43,7 +40,6 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
-from erlab._provenance._checkpoint import checkpoint_data
 from erlab._provenance._files import (
     _default_load_source_name,
     _deserialize_loader_kwargs,
@@ -1133,7 +1129,6 @@ class _ManagedWindowNode(QtCore.QObject):
         self._pending_workspace_preview_cache = None
         self._pending_workspace_curve_cache = None
         self._notify_info_and_type_badge_change(previous_type_badge)
-        self._notify_change(_ManagedNodeChange.INPUTS)
 
     def set_pending_workspace_payload(
         self,
@@ -1173,7 +1168,6 @@ class _ManagedWindowNode(QtCore.QObject):
         self._pending_workspace_curve_cache = None
         self.manager._workspace_controller._sync_node_workspace_sources(self)
         self._notify_info_and_type_badge_change(previous_type_badge)
-        self._notify_change(_ManagedNodeChange.INPUTS)
 
     def set_pending_workspace_memory_payload(
         self,
@@ -2112,15 +2106,16 @@ class _ManagedWindowNode(QtCore.QObject):
         invalidate_derivation: bool = True,
     ) -> None:
         change = (
-            _ManagedNodeChange.PROVENANCE
+            _ManagedNodeChange.PROVENANCE_DISPLAY
             if refresh_display
-            else _ManagedNodeChange.INPUTS
+            else _ManagedNodeChange.NONE
         )
         if invalidate_derivation:
             self._derivation_display_rows_cache = None
             self._derivation_display_rows_generation += 1
             change |= _ManagedNodeChange.DERIVATION
-        self._notify_change(change)
+        if change:
+            self._notify_change(change)
 
     def _mark_provenance_changed(
         self,
@@ -2765,7 +2760,11 @@ class _ManagedWindowNode(QtCore.QObject):
                 provenance_spec, replay_source_data
             )
             try:
-                if not self.manager._operations.installing(self.uid):
+                if (
+                    self._staged_change is None
+                    and not self.manager._operations.installing(self.uid)
+                ):
+                    self.manager._operations.register_inputs(self)
                     self._sync_input_readers()
             except Exception:
                 self._provenance_spec = previous
@@ -2959,6 +2958,8 @@ class _ManagedWindowNode(QtCore.QObject):
             self.set_displayed_provenance(
                 parent.derive_provenance(source_spec, parent_data)
             )
+        elif state is not None:
+            self.manager._operations.register_inputs(self)
         if state is not None:
             self._set_source_state(state if self.has_source_binding else "fresh")
         self.manager._mark_node_state_dirty(self.uid)
@@ -2995,6 +2996,8 @@ class _ManagedWindowNode(QtCore.QObject):
         self._mark_provenance_changed()
         if provenance_spec is not None:
             self.set_displayed_provenance(provenance_spec)
+        else:
+            self.manager._operations.register_inputs(self)
         self._set_source_state(state)
         self.manager._mark_node_state_dirty(self.uid)
 
@@ -3153,6 +3156,8 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._suspend_snapshot_updates(),
             ):
                 deliver()
+            if self.snapshot_token != snapshot:
+                self._schedule_snapshot_token_refresh(defer_refresh=True)
             self._notify_change(change)
 
         with area._stage_data_change(keep_history=keep_history) as deliver:
@@ -3165,190 +3170,25 @@ class _ManagedWindowNode(QtCore.QObject):
                 change = self._staged_change
                 self._staged_change = None
 
-    def _replace_imagetool_data(
+    def _install_graph_source(
         self,
         data: xr.DataArray,
-        provenance_spec: ToolProvenanceSpec | None,
+        spec: ToolProvenanceSpec | None,
         *,
-        propagate_descendants: bool,
-        preserve_filter: bool = False,
-        detach_source_binding: bool = False,
-        new_source: bool = False,
-        on_commit: Callable[[], None] | None = None,
-        metadata_operations: Sequence[ToolProvenanceOperation] = (),
-        restored_revision_id: str | None = None,
-        materialize: bool = True,
-        installation: contextlib.ExitStack | None = None,
+        detach: bool,
     ) -> None:
-        # Refresh of an older parent binding still goes through this installer.
-        # Honor an explicit chunk layout even for a small result.
-        if data.chunks is not None and ChunkOperation.is_final_step(provenance_spec):
-            materialize = False
-        if materialize:
-            data = data.compute()
-        if not new_source and restored_revision_id is None:
-            previous_revision_id = self.revision_id_for_role(
-                "source", rollback=installation
-            )
-        view = None
-        filtered = None
-        if preserve_filter and self.imagetool is not None:
-            accepted_filter_operation = (
-                self.slicer_area._accepted_filter_provenance_operation
-            )
-            if accepted_filter_operation is not None:
-                view = self.slicer_area._replacement_filter(
-                    accepted_filter_operation, data
-                )
-                filtered = self.slicer_area._filter_operation_result_for_replacement(
-                    data,
-                    accepted_filter_operation,
-                )
+        """Install the graph's proposed array while this view is reversible."""
+        if not self.manager._operations.installing(self.uid):
+            raise RuntimeError("Only the graph can install a result.")
         with self._suspend_descendant_propagation(), self._suspend_snapshot_updates():
-            if restored_revision_id is None:
-                self.slicer_area.set_data(
-                    data, auto_compute=materialize, source_replaced=True
-                )
-            else:
-                self.slicer_area._replace_recorded_source(data)
-            if view is not None:
-                self.slicer_area._apply_filter_result(
-                    typing.cast("xr.DataArray", filtered),
-                    view.apply,
-                    view=view,
-                    accept=True,
-                )
-        if on_commit is not None:
-            on_commit()
-        if detach_source_binding:
+            self.slicer_area._replace_recorded_source(data)
+        if detach:
             self._source_spec = None
             self._source_binding = None
             self._source_auto_update = False
             self._output_id = None
-        # Stop exposing the previous graph result before binding this display.
-        # Publish the token only after the new source revision is bound.
-        if not self._suspend_snapshot_token_updates:
-            self._stage_snapshot_token()
-        if new_source:
-            # Only readers and deliberate history retain the preceding frame.
-            self._legacy_source_history_id = None
-        self.set_displayed_provenance(provenance_spec, advance_snapshot=False)
-        bind_revision_before_refresh = restored_revision_id is not None or bool(
-            metadata_operations
-        )
-        if restored_revision_id is not None:
-            self.restore_current_revision_id(restored_revision_id)
-        elif metadata_operations:
-            revision_id = self.manager._provenance_revisions.add_metadata_edit(
-                previous_revision_id,
-                self.data_for_role("source"),
-                metadata_operations,
-                self.provenance_for_role("source"),
-                source_owner_uid=self.uid,
-            )
-            if installation is not None:
-                installation.callback(
-                    self.manager._provenance_revisions.discard_unpublished, revision_id
-                )
-            self.restore_current_revision_id(revision_id)
-        elif not new_source:
-            self.revision_id_for_role(
-                "source",
-                primary_checkpoint_required=not self.has_source_binding,
-                rollback=installation,
-            )
-        if installation is not None:
-            # The batch publishes this token and source state after all peers succeed.
-            return
-        if not self._suspend_snapshot_token_updates:
-            self._publish_snapshot_token(
-                defer_refresh=not propagate_descendants or bind_revision_before_refresh
-            )
-        self.manager._mark_node_data_dirty(self.uid)
-        if propagate_descendants and bind_revision_before_refresh:
-            self.manager._flush_idle_work(
-                key_prefix=("snapshot-token-refresh", self.uid), force=True
-            )
-
-    def detach_array(self, data: xr.DataArray) -> None:
-        """Start a new history when the console supplies an independent array."""
-
-        def commit_input() -> None:
-            if isinstance(self, _ImageToolWrapper):
-                self.set_source_input_ndim(data.ndim)
-                self.set_source_input_dtype(data.dtype)
-
-        self.replace_with_detached_data(
-            checkpoint_data(data),
-            None,
-            replay_source_data=None,
-            new_source=True,
-            on_commit=commit_input,
-            materialize=False,
-        )
-
-    def replace_with_detached_data(
-        self,
-        data: xr.DataArray,
-        provenance_spec: ToolProvenanceSpec | None,
-        *,
-        propagate_descendants: bool = True,
-        preserve_filter: bool = False,
-        replay_source_data: xr.DataArray | None,
-        new_source: bool = False,
-        on_commit: Callable[[], None] | None = None,
-        metadata_operations: Sequence[ToolProvenanceOperation] = (),
-        restored_revision_id: str | None = None,
-        materialize: bool = True,
-        installation: contextlib.ExitStack | None = None,
-    ) -> None:
-        """Replace displayed ImageTool data with detached provenance."""
-        # Validation or the accepted filter can reject a new source before
-        # installation. Release any temporary replay checkpoint in that case.
-        with contextlib.ExitStack() as rollback:
-            if (
-                metadata_operations
-                and provenance_spec is not None
-                and self._provenance_spec is None
-                and not self.has_source_binding
-                and requires_legacy_replay_source(provenance_spec)
-            ):
-                provenance_spec = (
-                    self.manager._provenance_revisions.normalize_provenance(
-                        provenance_spec,
-                        replay_source_revision_id=self.revision_id_for_role(
-                            "source", rollback=rollback
-                        ),
-                    )
-                )
-            provenance_spec = self._normalize_provenance(
-                provenance_spec, replay_source_data, rollback=rollback
-            )
-            if provenance_spec is not None:
-                self.manager._operations.check_inputs(
-                    self.uid, provenance_spec.replay_inputs
-                )
-
-            def commit() -> None:
-                if on_commit is not None:
-                    on_commit()
-                saved = rollback.pop_all()
-                if installation is not None:
-                    installation.callback(saved.close)
-
-            self._replace_imagetool_data(
-                data,
-                provenance_spec,
-                propagate_descendants=propagate_descendants,
-                preserve_filter=preserve_filter,
-                detach_source_binding=True,
-                new_source=new_source,
-                on_commit=commit,
-                metadata_operations=metadata_operations,
-                restored_revision_id=restored_revision_id,
-                materialize=materialize,
-                installation=installation,
-            )
+        self._stage_snapshot_token()
+        self.set_displayed_provenance(spec, advance_snapshot=False)
 
     def _handle_output_settings_changed(
         self, output_id: str, edit: ToolOutputEdit

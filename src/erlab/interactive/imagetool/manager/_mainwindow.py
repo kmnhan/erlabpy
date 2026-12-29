@@ -2055,20 +2055,24 @@ class ImageToolManager(_ImageToolManagerBase):
     def _schedule_selected_details_refresh(
         self,
         *,
-        changed_uid: str | None = None,
+        changed_uids: set[str] | None = None,
     ) -> None:
         selected = self.tree_view.selectedIndexes()
         if not selected:
             return
-        if changed_uid is not None and all(
+        if changed_uids is not None and all(
             (
                 pointer
                 if isinstance(pointer := index.internalPointer(), str)
                 else pointer.uid
             )
-            != changed_uid
+            not in changed_uids
             for index in selected
         ):
+            return
+        if self._workspace_ui_refresh_defer_depth:
+            # A history edit flushes the selection once, after all rows commit.
+            self._update_info()
             return
         if len(selected) != 1:
             self._queue_idle_work(
@@ -2087,12 +2091,6 @@ class ImageToolManager(_ImageToolManagerBase):
     ) -> None:
         if self._workspace_state.closing_document and self._bulk_remove_depth > 0:
             return
-        if (
-            uid is not None
-            and change & _ManagedNodeChange.INPUTS
-            and (node := self._tool_graph.nodes.get(uid)) is not None
-        ):
-            self._operations.register_inputs(node)
         deferred_change = change & _DEFERRED_NODE_CHANGES
         if uid is not None and deferred_change:
             self._queue_managed_node_change(uid, deferred_change)
@@ -2117,7 +2115,7 @@ class ImageToolManager(_ImageToolManagerBase):
         if presentation_changed:
             self._schedule_details_refresh(uid)
             if self._metadata_node_uid is None:
-                self._schedule_selected_details_refresh(changed_uid=uid)
+                self._schedule_selected_details_refresh(changed_uids={uid})
         if change & _ManagedNodeChange.DEPENDENTS:
             self._refresh_dependency_dependents(uid)
 

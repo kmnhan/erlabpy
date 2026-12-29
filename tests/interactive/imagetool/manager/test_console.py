@@ -1011,6 +1011,55 @@ def test_console_snapshot_starts_new_history_on_replace(
         )
 
 
+def test_console_plain_array_is_published_with_its_history(
+    manager_context, monkeypatch
+):
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tools = manager_console.ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tools.itool(tools[1] + 1, manager=True, execute=False)
+        node = manager._node_for_target(1)
+        node.slicer_area.swap_axes(0, 1)
+        graph = manager._operations.graph
+        manager._operations.update(tools[2].uid)
+        old = tools[1].data
+        before = graph.workspace_version, graph.revision_ids, node.snapshot_token
+        seen = []
+        node.slicer_area.sigDataChanged.connect(
+            lambda: seen.append(
+                (graph.current_revision(node.uid), graph.is_stale(tools[2].uid))
+            )
+        )
+        replacement = (scan + 3).rename("independent")
+
+        def reject(*args, **kwargs):
+            raise RuntimeError("Window rejected the replacement")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(node, "set_displayed_provenance", reject)
+            with pytest.raises(RuntimeError, match="Window rejected"):
+                tools[1].data = replacement
+        assert not seen
+        assert before == (
+            graph.workspace_version,
+            graph.revision_ids,
+            node.snapshot_token,
+        )
+        assert graph.followed_entries(node.uid) == {tools[0].uid}
+        xr.testing.assert_identical(tools[1].data, old)
+        assert not graph.is_stale(tools[2].uid)
+
+        tools[1].replace(replacement)
+        key = graph.current_revision(node.uid)
+        assert seen == [(key, True)]
+        assert not graph.followed_entries(node.uid)
+        assert graph.revision(key).producer is None
+        xr.testing.assert_identical(graph.data(key), replacement)
+        xr.testing.assert_identical(tools[1].data, replacement)
+
+
 def test_independent_replacement_discards_stale_inputs(manager_context) -> None:
     scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     with manager_context() as manager:

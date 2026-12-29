@@ -616,6 +616,8 @@ class FigureComposerTool(erlab.interactive.utils.ToolWindow[FigureRecipeState]):
         output_recipe_changed = output_recipe_payload != self._output_recipe_payload
         self._output_recipe_payload = output_recipe_payload
         if output_recipe_changed or source_payloads_changed:
+            if (node := self._managed_node) is not None:
+                node.manager._operations.register_inputs(node)
             self._rendered_color_cache.invalidate()
             self._notify_provenance_changed()
         if recipe_changed:

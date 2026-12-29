@@ -11,8 +11,6 @@ class _ManagedNodeChange(enum.Flag):
     """Cross-component state derived from a managed node."""
 
     NONE = 0
-    # Apply a change of live inputs before the next command.
-    INPUTS = enum.auto()
     # Refresh the visible provenance status.
     PROVENANCE_DISPLAY = enum.auto()
     # Refresh labels and collection placement derived from the node.
@@ -25,4 +23,3 @@ class _ManagedNodeChange(enum.Flag):
     DERIVATION = enum.auto()
     # Refresh nodes whose displayed status or labels refer to this node.
     DEPENDENTS = enum.auto()
-    PROVENANCE = INPUTS | PROVENANCE_DISPLAY

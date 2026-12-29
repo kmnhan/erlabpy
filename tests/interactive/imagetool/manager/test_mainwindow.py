@@ -13121,7 +13121,7 @@ def test_manager_failed_graph_install_restores_prerequisites(
         with monkeypatch.context() as patch:
             patch.setattr(
                 manager._node_for_target(second),
-                "replace_with_detached_data",
+                "_install_graph_source",
                 reject_data,
             )
             with pytest.raises(ValueError, match="Viewer rejected"):

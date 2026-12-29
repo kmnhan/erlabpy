@@ -20,7 +20,7 @@ from erlab._provenance import Application, FileLoad, Follow, HistoryChange
 from erlab._provenance._checkpoint import FileReads
 from erlab._provenance._document import detached_script_input
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import DisplayFilter, Installation, notify_after_commit
+from erlab._provenance._graph import CapturedCheckpoint, DisplayFilter
 from erlab._provenance._model import (
     DerivationEntry,
     ReplayStep,
@@ -42,6 +42,7 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     AffineCoordOperation,
     BoxcarFilterOperation,
+    ChunkOperation,
     ConcatOperation,
     DivideByCoordOperation,
     ExtensionRoutineOperation,
@@ -139,7 +140,6 @@ class _ValidatedProvenanceEdit:
     spec: ToolProvenanceSpec
     filter_operation: ToolProvenanceOperation | None
     files: FileReads = dataclasses.field(default_factory=FileReads)
-    replace_filter: bool = False
     recorded_revision: _BoundProvenanceRevision | None = None
     replay_result: _ProvenanceReplayResult | None = None
     replay_source_data: xr.DataArray | None = None
@@ -2376,95 +2376,29 @@ class _ProvenanceEditController:
         files = FileReads()
         for edit in edits:
             files.include(edit.files)
-        with (
-            self._manager._workspace_controller.defer_saves(),
-            self._manager._workspace_ui_refresh_context(),
-            contextlib.ExitStack() as observations,
-        ):
-            operations = self._manager._operations
-            for edit in edits:
-                bindings = script_input_declarations(
-                    edit.spec.replay_inputs,
-                    input_provenance_resolver=operations.revisions.input_producer,
-                )
-                operations.observe_inputs(
-                    operations.graph.resolve_inputs(bindings), observations
-                )
-            operations.edit_steps(
-                changes,
-                files=files,
-                install_peers=self._install_history_peers(edits, approval, publication),
-            )
-            observations.pop_all()
-            publication.publish()
-
-    @contextlib.contextmanager
-    def _install_history_peers(
-        self,
-        edits: Sequence[_ValidatedProvenanceEdit],
-        approval: contextlib.ExitStack,
-        publication: _ReplaySourceCapture,
-    ) -> typing.Iterator[Installation]:
-        """Keep every window reversible through workspace and extension review."""
-        installed: dict[str, str] = {}
-        checkpoints = []
-        bindings: list[Callable[[], None]] = []
-        views: list[Callable[[], None]] = []
-        operations = self._manager._operations
         workspace = self._manager._workspace_controller
-
-        def review() -> None:
-            publication.require_current_for_publication()
-            # Finalizing the manifest can outlast a file version. Keep approval
-            # reversible until the graph has checked all reads again.
-            rollback.callback(
-                workspace._set_workspace_code_trust,
-                self._manager._workspace_state.code_trust,
-            )
-            approval.close()
-
-        def bind_peers() -> None:
-            for bind in bindings:
-                bind()
-            for uid in installed:
-                notify_after_commit(self._manager._mark_node_data_dirty, uid)
-
-        def publish() -> None:
-            for deliver in views:
-                notify_after_commit(deliver)
-            for edit in edits:
-                node = edit.node
-                if node.snapshot_token != installed[node.uid]:
-                    continue
-                notify_after_commit(node._publish_snapshot_token, defer_refresh=True)
-                notify_after_commit(self._manager._update_info, uid=node.uid)
-
         with (
-            operations.installing_entries(edit.node.uid for edit in edits),
-            contextlib.ExitStack() as signals,
+            workspace.defer_saves(),
+            self._manager._workspace_ui_refresh_context(),
             contextlib.ExitStack() as rollback,
         ):
-            revisions = rollback.enter_context(contextlib.ExitStack())
-            for edit in edits:
-                if (
-                    not edit.node.materialize_pending_workspace_payload()
-                    or edit.node.imagetool is None
-                ):
-                    raise RuntimeError(
-                        "Could not read this ImageTool from the workspace."
-                    )
-                views.append(
-                    signals.enter_context(edit.node._stage_data_installation(rollback))
+            checkpoints = tuple(
+                self._prepare_checkpoint(edit, rollback) for edit in edits
+            )
+
+            def review() -> None:
+                publication.require_current_for_publication()
+                rollback.callback(
+                    workspace._set_workspace_code_trust,
+                    self._manager._workspace_state.code_trust,
                 )
-                selected = self._apply_validated_edit(edit, installation=revisions)
-                checkpoint, bind = operations.history_checkpoint(
-                    edit.node, revisions, selected
-                )
-                checkpoints.append(checkpoint)
-                bindings.append(bind)
-                installed[edit.node.uid] = edit.node.snapshot_token
-            yield Installation(tuple(checkpoints), review, bind_peers, publish)
+                approval.close()
+
+            self._manager._operations.edit_steps(
+                changes, files=files, checkpoints=checkpoints, review=review
+            )
             rollback.pop_all()
+            publication.publish()
 
     def _approved_recorded_revision_entries(
         self, candidates: Sequence[_ProvenanceCandidate]
@@ -4331,13 +4265,6 @@ class _ProvenanceEditController:
                 f"{where}: validating the replayed ImageTool data",
                 exc,
             ) from exc
-        if filter_operation is not None:
-            self._validate_filter_operation(
-                node,
-                source_data,
-                filter_operation,
-                where=where,
-            )
         return _ValidatedProvenanceEdit(
             node=node,
             scope=scope,
@@ -4349,120 +4276,79 @@ class _ProvenanceEditController:
                 node.resolved_replay_source_data() if scope == "display" else None
             ),
             filter_operation=filter_operation,
-            replace_filter=(
-                active_filter_ref is not None and filter_operation is not None
-            ),
         )
 
-    @staticmethod
-    def _validate_filter_operation(
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        data: xr.DataArray,
-        operation: ToolProvenanceOperation,
-        *,
-        where: str,
-    ) -> None:
-        try:
-            with operation_context(operation):
-                node.slicer_area._filter_operation_result_for_replacement(
-                    data, operation
-                )
-        except Exception as exc:
-            raise _ProvenanceReplayFailure(
-                f"{where}: validating the active display filter",
-                exc,
-            ) from exc
-
-    def _apply_validated_edit(
-        self,
-        edit: _ValidatedProvenanceEdit,
-        *,
-        installation: contextlib.ExitStack,
-    ) -> DeclaredInput | None:
-        if edit.recorded_revision is not None:
-            original_spec = edit.recorded_revision.provenance_spec
-            unchanged_recipe = _same_bound_provenance(
-                edit.spec, original_spec or full_data()
-            )
-            restored = None
-            if unchanged_recipe:
-                restored = edit.recorded_revision.revision_id
-                # A duplicate can still use the exact checkpoint. Only a
-                # different binding needs a new record for the same array.
-                if (
-                    original_spec is not None
-                    and original_spec != edit.recorded_revision.revision.provenance_spec
-                ):
-                    store = self._manager._provenance_revisions
-                    restored = store.checkpoint_for_owner(
-                        restored, owner=edit.node.uid, provenance_spec=original_spec
-                    )
-                    installation.callback(store.discard_unpublished, restored)
-            edit.node.replace_with_detached_data(
-                edit.data,
-                original_spec if unchanged_recipe else edit.spec,
-                replay_source_data=None,
-                restored_revision_id=restored,
-                installation=installation,
-            )
-            return None
-        replacement_filter = (
-            edit.node.slicer_area._replacement_filter(
-                typing.cast("ToolProvenanceOperation", edit.filter_operation), edit.data
-            )
-            if edit.replace_filter
-            else None
-        )
-
+    def _prepare_checkpoint(
+        self, edit: _ValidatedProvenanceEdit, rollback: contextlib.ExitStack
+    ) -> CapturedCheckpoint:
+        """Capture a released recipe without installing it to discover its inputs."""
         node = edit.node
-        preserve_filter = edit.filter_operation is not None and not edit.replace_filter
+        if not node.materialize_pending_workspace_payload() or node.imagetool is None:
+            raise RuntimeError("Could not read this ImageTool from the workspace.")
+        store = self._manager._provenance_revisions
+        operations = self._manager._operations
+        record = edit.recorded_revision
+        if record is not None:
+            original = record.provenance_spec
+            if _same_bound_provenance(edit.spec, original or full_data()):
+                key = record.revision_id
+                if original is not None and original != record.revision.provenance_spec:
+                    key = store.checkpoint_for_owner(
+                        key, owner=node.uid, provenance_spec=original
+                    )
+                    rollback.callback(store.discard_unpublished, key)
+                return operations.history_checkpoint(
+                    node, key, original, None, None, rollback
+                )
+
         replay = edit.replay_result
         if replay is not None and replay.revisions is not None:
-            store = self._manager._provenance_revisions
             replay.commit_revisions(store)
             for key in replay.revisions.revision_ids:
-                installation.callback(store.discard_unpublished, key)
+                rollback.callback(store.discard_unpublished, key)
+        rollback.callback(
+            node.restore_revision_bindings, node.snapshot_revision_bindings()
+        )
+        previous = node.revision_id_for_role("source", rollback=rollback)
         selected = None
+        spec = edit.spec
         if edit.scope == "source":
-            live_spec = require_live_source_spec(edit.spec)
+            live_spec = require_live_source_spec(spec)
             if live_spec is None or replay is None or replay.selection is None:
                 raise RuntimeError("Source-bound edits need live source provenance")
             selected, parent_data = replay.selection
-            displayed = node.image_source().derive_provenance(live_spec, parent_data)
-            node.revision_id_for_role("source", rollback=installation)
-            with node._suspend_snapshot_updates():
-                node.set_source_binding(
-                    live_spec,
-                    auto_update=node.source_auto_update,
-                    state=None,
-                    provenance_spec=displayed,
-                )
-            node._replace_imagetool_data(
-                edit.data,
-                displayed,
-                propagate_descendants=True,
-                preserve_filter=preserve_filter,
-                metadata_operations=edit.metadata_operations,
-                installation=installation,
+            spec = node.image_source().derive_provenance(live_spec, parent_data)
+        elif edit.metadata_operations:
+            spec = node.normalize_detached_transform_provenance(spec)
+        normalized = node._normalize_provenance(
+            spec, edit.replay_source_data, rollback=rollback
+        )
+        data = node._finalize_script_input_data(edit.data)
+        if edit.metadata_operations:
+            key = store.add_metadata_edit(
+                previous,
+                data,
+                edit.metadata_operations,
+                normalized,
+                source_owner_uid=node.uid,
             )
         else:
-            node.replace_with_detached_data(
-                edit.data,
-                edit.spec,
-                preserve_filter=preserve_filter,
-                replay_source_data=edit.replay_source_data,
-                metadata_operations=edit.metadata_operations,
-                installation=installation,
+            from erlab.interactive.imagetool.viewer import _display_source
+
+            data = _display_source(data, False, False)
+            if data.chunks is not None and not ChunkOperation.is_final_step(normalized):
+                data = data.compute()
+            key = store.add(
+                data,
+                normalized,
+                primary_revision_id=previous if node.tracks_source_history else None,
+                primary_checkpoint_required=selected is None,
+                source_owner_uid=node.uid,
             )
-        if replacement_filter is not None:
-            with (
-                edit.node._suspend_descendant_propagation(),
-                edit.node._suspend_snapshot_updates(),
-            ):
-                edit.node.slicer_area._apply_recorded_filter(
-                    replacement_filter, update=True, emit_edited=True, preview=False
-                )
-        return selected
+        rollback.callback(store.discard_unpublished, key)
+        return operations.history_checkpoint(
+            node, key, normalized, edit.filter_operation, selected, rollback
+        )
 
     def _file_load_batch_peers(
         self,
