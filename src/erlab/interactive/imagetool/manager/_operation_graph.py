@@ -21,7 +21,6 @@ from erlab._provenance import (
     Application,
     CapturedCalculation,
     CapturedInput,
-    EarlierStep,
     EvaluatedEntry,
     FileLoad,
     FileSource,
@@ -35,11 +34,13 @@ from erlab._provenance._checkpoint import FileReads, protected_data, same_input
 from erlab._provenance._document import SelectedSteps, detached_script
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
+    SessionFile,
     _capture_loader_file,
     _file_loader,
     _load_file_source_data,
     _load_provenance_from_file_details,
     _resolve_load_func,
+    image_file_options,
     native_file_call,
 )
 from erlab._provenance._graph import (
@@ -66,7 +67,6 @@ from erlab._provenance._operations import (
     TransposeOperation,
 )
 from erlab._provenance._records import (
-    Binding,
     DeclaredInput,
     ToolInput,
     WatchedInput,
@@ -90,14 +90,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import (
-        Callable,
-        Collection,
-        Iterable,
-        Iterator,
-        Mapping,
-        Sequence,
-    )
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from erlab._code_trust import CodeTrustEntry
@@ -1026,6 +1019,13 @@ class _ManagedOperations(QtCore.QObject):
                 failure_message(exc),
             )
 
+    def initial_file(self, uid: str) -> SessionFile | None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        if node is None or node.imagetool is None:
+            return None
+        area = node.slicer_area
+        return SessionFile.capture(area._file_path, area._load_func)
+
     def initial_program(self, uid: str) -> ToolProvenanceSpec | None:
         node = self.manager._tool_graph.nodes.get(uid)
         return None if node is None else node.persistence_provenance_spec
@@ -1041,6 +1041,16 @@ class _ManagedOperations(QtCore.QObject):
     def editor_inputs(self, uid: str) -> tuple[ScriptInput, ...] | None:
         node = self.manager._tool_graph.nodes.get(uid)
         return None if node is None or node.is_imagetool else node.tool_script_inputs
+
+    def reader_revision(self, uid: str, role: ScriptInputDataRole) -> str:
+        return self.manager._node_for_target(uid).revision_id_for_role(
+            role, owner="reader"
+        )
+
+    def editor_busy(self, uid: str) -> bool:
+        node = self.manager._tool_graph.nodes.get(uid)
+        tool = None if node is None else node.tool_window
+        return tool is not None and tool._source_refresh_deferred
 
     def observe_input(self, uid: str, undo: ExitStack) -> None:
         self.observe(self.manager._node_for_target(uid), undo)
@@ -1116,30 +1126,6 @@ class _ManagedOperations(QtCore.QObject):
             self.observe(node, rollback)
             self.graph.publish_callback(node.uid, data, spec)
             rollback.pop_all()
-
-    def read_retained_inputs(
-        self,
-        uid: str,
-        operands: Collection[Pin | EarlierStep],
-        files: FileReads,
-        *,
-        reloaded_uids: set[str] | None,
-    ) -> tuple[dict[Binding, tuple[str, xr.DataArray]], Callable[[], None] | None]:
-        if not operands:
-            return {}, None
-        with ExitStack() as resources:
-            values, publish = self.graph.read_retained_inputs(
-                uid, operands, files, resources, reloaded_uids=reloaded_uids
-            )
-            if publish is None:
-                return values, None
-
-        def commit() -> None:
-            if self.manager._operations is not self:
-                raise ValueError("The workspace changed during the update.")
-            publish()
-
-        return values, commit
 
     def _stage_revision(
         self,
@@ -1370,6 +1356,9 @@ class _ManagedOperations(QtCore.QObject):
                         file_load=load,
                         backing=prepared.file_backing,
                         preparation=prepared.operations if load is not None else (),
+                        session_file=SessionFile.capture(
+                            prepared.file_path, prepared.load_func
+                        ),
                         display=self.graph.display_filter(uid)
                         if commit_watch is not None
                         else None,
@@ -2531,28 +2520,19 @@ class _ManagedOperations(QtCore.QObject):
         if update.rename is not None:
             if node is None:
                 raise RuntimeError("The window closed before the rename")
-        elif node is not None and (
-            update.replayed
-            or (destination is not None and destination.layout is not None)
-            or update.selection is not None
-        ):
-            node._install_graph_source(protected_data(update.data), spec)
         elif not update.source_changed and node is not None:
             spec = node.provenance_spec if update.revision.producer is None else None
         else:
             options = dict(destination.window_options or {}) if destination else {}
-            load = update.revision.producer
-            if isinstance(load, FileLoad):
-                options.update(
-                    file_path=pathlib.Path(load.source.path),
-                    load_func=_file_loader(load.call),
-                    _file_call=load.call,
-                    _file_backing=update.revision.backing,
+            options.update(
+                image_file_options(
+                    update.revision,
+                    spec,
+                    update.session_file,
+                    restoring=node is not None
+                    and self.graph.has_revision(update.revision.revision_id),
                 )
-                if node is not None:
-                    options["_restore_file_checkpoint"] = self.graph.has_revision(
-                        update.revision.revision_id
-                    )
+            )
             if node is None:
                 if destination is None or destination.window_options is None:
                     raise RuntimeError("The destination window is no longer available.")
@@ -2578,7 +2558,8 @@ class _ManagedOperations(QtCore.QObject):
                     raise
                 node = self.manager._node_for_target(uid)
             elif (
-                (layout_input := _layout_input(update.revision)) is not None
+                (destination is None or destination.layout is None)
+                and (layout_input := _layout_input(update.revision)) is not None
                 and uid in self.graph
                 and layout_input == self.graph.source_revision(uid)
             ):

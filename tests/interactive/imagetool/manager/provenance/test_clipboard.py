@@ -1223,9 +1223,16 @@ def test_manager_can_delete_row_reports_unavailable_branches(
         start_label="Start from data",
         seed_code="derived = data_0",
         active_name="derived",
-        script_inputs=(ScriptInput(name="data_0", label="Input"),),
+        script_inputs=(
+            ScriptInput(
+                name="data_0", label="Input", revision_id="scan", follow_source=False
+            ),
+        ),
     )
     controller = _fake_edit_controller(_fake_edit_node(valid_script_spec))
+    controller._manager._provenance_revisions.add(
+        xr.DataArray([1.0]), revision_id="scan"
+    )
     deletable, reason = controller.can_delete_row(valid_script_spec.display_rows()[2])
     assert deletable
     assert reason == ""

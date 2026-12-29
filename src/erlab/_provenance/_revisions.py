@@ -824,6 +824,12 @@ class _ProvenanceRevisionStore:
             return frozenset(key for _, key in inputs)
         return self._records[revision_id].input_ids()
 
+    def has_input_value(self, item: ScriptInput) -> bool:
+        return any(
+            key is not None and self.can_resolve(key)
+            for key in (item.resolved_revision_id, item.revision_id)
+        )
+
     def has_input_producer(self, item: ScriptInput) -> bool:
         return item.provenance_spec is not None or (
             item.revision_id is not None and self.has_provenance(item.revision_id)

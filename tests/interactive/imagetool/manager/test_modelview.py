@@ -4122,6 +4122,11 @@ def test_manager_file_open_uses_selected_dataset_variable(
             tool.slicer_area.reload()
 
         xr.testing.assert_identical(tool.slicer_area.data, updated_second)
+        # The next read must keep both the callable and the selected variable.
+        tool.slicer_area._load_func = None
+        datasets["current"]["second"] = updated_second + 1
+        assert tool.slicer_area._reload()
+        xr.testing.assert_identical(tool.slicer_area.data, updated_second + 1)
 
 
 @pytest.mark.parametrize("case", ["cancel", "selection_error", "failed_reject"])
@@ -4552,6 +4557,10 @@ def test_manager_file_loads_with_loader_extensions(
         with qtbot.wait_signal(slicer_area.sigDataChanged, timeout=10000):
             slicer_area.reload()
         assert float(slicer_area._data["gui_extra"]) == 7.0
+        assert slicer_area._file_path == file_path
+        assert slicer_area._load_func[1]["loader_extensions"] == {
+            "additional_coords": {"gui_extra": 7.0}
+        }
 
         tree = manager._workspace_controller.saving._to_datatree()
         manager.remove_all_tools()

@@ -42,15 +42,12 @@ import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 from erlab._provenance._files import (
     _default_load_source_name,
-    _deserialize_loader_kwargs,
     _file_loader,
     _file_path_stem,
     _load_source_details_from_file,
     _load_source_details_from_provenance,
-    _LoadFunc,
     _LoadSourceDetails,
-    _parse_serialized_file_data_selection,
-    _registered_local_callable_loader,
+    restored_loader,
 )
 from erlab._provenance._revisions import (
     _script_input_revision_ids,
@@ -1569,29 +1566,9 @@ class _ManagedWindowNode(QtCore.QObject):
         load_func = state.get("load_func")
         return _load_source_details_from_file(
             pathlib.Path(file_path),
-            self._load_func_from_serialized_state(load_func),
+            restored_loader(load_func),
             source_input_dtype=self._load_source_input_dtype(),
         )
-
-    @staticmethod
-    def _load_func_from_serialized_state(
-        load_func: typing.Any,
-    ) -> _LoadFunc | None:
-        if not isinstance(load_func, list | tuple) or len(load_func) != 3:
-            return None
-        fn, kwargs, selection = load_func
-        if not isinstance(fn, str) or not isinstance(kwargs, dict):
-            return None
-        try:
-            selection = _parse_serialized_file_data_selection(selection)
-            restored_kwargs = _deserialize_loader_kwargs(kwargs)
-        except Exception:
-            return None
-        if fn in erlab.io.loaders:
-            return fn, restored_kwargs, selection
-        if func_obj := _registered_local_callable_loader(fn):
-            return func_obj, restored_kwargs, selection
-        return None
 
     def load_source_code(self, *, assign: str = "data") -> str | None:
         details = self._load_source_details()
@@ -2339,7 +2316,6 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
         data_role: ScriptInputDataRole,
         *,
-        primary_checkpoint_required: bool = True,
         owner: typing.Literal["window", "reader", "graph"] = "window",
         output_alias: str | None = None,
         displayed_data: xr.DataArray | None = None,
@@ -2347,8 +2323,16 @@ class _ManagedWindowNode(QtCore.QObject):
     ) -> str:
         """Capture an exact input independently of this window's lifetime."""
         graph_owned = owner == "graph"
-        if not graph_owned and self.is_imagetool:
-            self.manager._operations.observe_source(self, capture_delayed=True)
+        if (
+            not graph_owned
+            and self.is_imagetool
+            and self.uid not in self.graph
+            and not self.manager._workspace_state.loading_depth
+            and not self.manager._operations.installing(self.uid)
+        ):
+            # A reader can outlive the first Reload. Admit the exact value before
+            # giving out its ID so the graph can retain it for that reader.
+            self.manager._operations.observe(self, rollback)
         record_source = owner == "window" and data_role == "source"
         token = self.snapshot_token_for_role(data_role)
         cached = self._revision_ids_by_role.get(data_role)
@@ -2419,7 +2403,6 @@ class _ManagedWindowNode(QtCore.QObject):
                     if data_role == "source" and not graph_owned
                     else None
                 ),
-                primary_checkpoint_required=primary_checkpoint_required,
             )
             if rollback is not None:
                 rollback.callback(
@@ -3384,12 +3367,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if self._legacy_source_history_id is not None and self.uid not in self.graph:
             # A managed entry publishes the next input on the displayed-data
             # signal, even if another window retains the previous input.
-            self.revision_id_for_role(
-                "source",
-                primary_checkpoint_required=(
-                    not self.slicer_area._source_reload_in_progress
-                ),
-            )
+            self.revision_id_for_role("source")
 
     @QtCore.Slot()
     def _handle_imagetool_backing_changed(self) -> None:

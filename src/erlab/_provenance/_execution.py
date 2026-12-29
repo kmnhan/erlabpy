@@ -64,8 +64,9 @@ if typing.TYPE_CHECKING:
     from contextlib import AbstractContextManager, ExitStack
 
     from erlab._code_trust import CodeTrustEntry
+    from erlab._provenance._files import SessionFile
     from erlab._provenance._graph import ProvenanceGraph
-    from erlab._provenance._model import ToolProvenanceOperation
+    from erlab._provenance._model import ScriptInputDataRole, ToolProvenanceOperation
     from erlab._provenance._operations import ExtensionRoutineOperation
     from erlab._provenance._records import Binding, DeclaredInput, RoutineSource
     from erlab._provenance._revisions import _ProvenanceRevisionStore
@@ -95,10 +96,13 @@ class ReplayResult:
 class ReplayResources(typing.Protocol):
     """Physical inputs and approval locations for recorded programs."""
 
+    def initial_file(self, uid: str) -> SessionFile | None: ...
     def initial_program(self, uid: str) -> ToolProvenanceSpec | None: ...
     def extension_problem(self, uid: str) -> str | None: ...
     def file_problem(self, spec: ToolProvenanceSpec, label: str) -> str | None: ...
     def editor_inputs(self, uid: str) -> tuple[ScriptInput, ...] | None: ...
+    def editor_busy(self, uid: str) -> bool: ...
+    def reader_revision(self, uid: str, role: ScriptInputDataRole) -> str: ...
     def observe_input(self, uid: str, undo: ExitStack) -> None: ...
     def output_operations(
         self, uid: str, output: str
@@ -899,6 +903,60 @@ def recorded_input(
     return None
 
 
+def reader_resolver(
+    store: _ProvenanceRevisionStore,
+    *,
+    target_node_uid: str | None = None,
+    prefer_recorded_revisions: bool = False,
+    plan: InputPlan | None = None,
+    staged: Mapping[Binding, tuple[str, xr.DataArray]] | None = None,
+) -> LiveInputResolver:
+    """Resolve an external reader or preview against accepted graph inputs."""
+    graph = store.graph
+
+    def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
+        if plan is not None:
+            if (
+                staged
+                and (source := script_input_binding(item)) is not None
+                and (selected := plan.retained.get(source)) is not None
+            ):
+                return program_input(item, selected, staged[selected])
+            if (
+                item.node_uid not in plan.live_uids
+                and item.follow_source
+                and store.has_input_producer(item)
+            ):
+                return None
+        if prefer_recorded_revisions or not item.follow_source:
+            saved = recorded_input(store, item)
+            if saved is not None or not item.follow_source:
+                return saved
+        uid = item.node_uid
+        if (
+            graph is not None
+            and uid is not None
+            and uid != target_node_uid
+            and graph.open_input(Follow(uid, item.data_role))
+            and graph.input_ready(uid)
+        ):
+            refreshed = graph.named_input(
+                uid,
+                name=item.name,
+                label=item.label,
+                role=item.data_role,
+                selection=item.parsed_source_spec(),
+            )
+            return ResolvedReplayInput(
+                store.resolve_data(typing.cast("str", refreshed.revision_id)), refreshed
+            )
+        if not store.has_input_producer(item):
+            return recorded_input(store, item)
+        return None
+
+    return _memoized_by_identity(resolve)
+
+
 def program_input(
     item: ScriptInput, binding: Binding, value: tuple[str, xr.DataArray]
 ) -> ResolvedReplayInput:
@@ -1008,6 +1066,58 @@ class InputPlan(typing.NamedTuple):
     unavailable_reason: str | None
     retained: Mapping[Follow | EarlierStep, Pin | EarlierStep]
 
+    def prepare(
+        self,
+        graph: ProvenanceGraph,
+        request: Callable[[str, str, str, set[str]], bool],
+        *,
+        allow_recorded: bool,
+        reloaded_uids: set[str],
+    ) -> InputPlan | typing.Literal["deferred", "failed"]:
+        """Request upstream work in dependency order before invoking a callback."""
+        target = self.target_uid
+        if target is None or self.unavailable_reason is not None:
+            return "failed"
+        if not self.actions:
+            return self
+        pending: set[str] = set()
+        for kind, uid in self.actions:
+            if kind != "refresh" and uid in reloaded_uids:
+                continue
+            if pending and (waiting := pending.intersection(graph.live_sources(uid))):
+                for parent in waiting:
+                    graph.queue_source_refresh(parent, uid)
+            elif (
+                kind == "apply"
+                and graph.input_ready(uid)
+                and not self.live_uids.isdisjoint(graph.live_sources(uid))
+            ):
+                # A previous request already updated this editor through Auto.
+                reloaded_uids.add(uid)
+                continue
+            elif request(kind, uid, target, reloaded_uids):
+                continue
+            elif (editor := graph.deferred_editor(uid)) is not None:
+                if editor != uid:
+                    graph.queue_source_refresh(editor, uid)
+            elif not graph.source_refresh_queued(uid, target):
+                return "failed"
+            graph.queue_source_refresh(uid, target)
+            pending.add(uid)
+        if pending:
+            return "deferred"
+        # Recheck availability after upstream work. Only the original Reload
+        # request determines which closed files to read.
+        checked = graph.plan_inputs(
+            self.script_inputs,
+            target_node_uid=target,
+            mode="refresh",
+            allow_recorded=allow_recorded,
+        )
+        if checked.unavailable_reason is not None or checked.actions:
+            return "failed"
+        return checked._replace(retained=self.retained)
+
 
 def plan_inputs(
     graph: ProvenanceGraph,
@@ -1030,12 +1140,6 @@ def plan_inputs(
     visited: set[str] = set()
     visiting = set() if target_node_uid is None else {target_node_uid}
 
-    def saved(item: ScriptInput) -> bool:
-        return any(
-            key is not None and store.can_resolve(key)
-            for key in (item.resolved_revision_id, item.revision_id)
-        )
-
     def check_program(spec: ToolProvenanceSpec, label: str) -> str | None:
         if spec.kind == "file" or has_file_load_source(spec):
             if problem := graph.file_problem(spec, label):
@@ -1050,7 +1154,7 @@ def plan_inputs(
 
         def resolved(item: ScriptInput) -> ResolvedReplayInput | None:
             if (item.follow_source and item.node_uid in live) or (
-                saved(item)
+                store.has_input_value(item)
                 and (
                     mode == "recorded"
                     or not item.follow_source
@@ -1120,7 +1224,9 @@ def plan_inputs(
             if mode == "reload" and not isinstance(held, Pin):
                 return check_files(held.revision_id, item.label)
             return None
-        if (mode == "recorded" or not item.follow_source) and saved(item):
+        if (mode == "recorded" or not item.follow_source) and store.has_input_value(
+            item
+        ):
             return None
         if isinstance(binding, Follow):
             uid = binding.entry_id
@@ -1134,7 +1240,7 @@ def plan_inputs(
                     return None
                 if allow_recorded:
                     return window(uid, force)
-        if not store.has_input_producer(item) and saved(item):
+        if not store.has_input_producer(item) and store.has_input_value(item):
             return None
         if not allow_recorded:
             return f"{item.label} is not available in this Manager."

@@ -17,7 +17,6 @@ from pandas.errors import InvalidIndexError
 from qtpy import QtCore, QtWidgets
 
 import erlab
-import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 from erlab._provenance import (
@@ -28,7 +27,7 @@ from erlab._provenance import (
     Pin,
     ProvenanceGraph,
 )
-from erlab._provenance._execution import rebuild_script_inputs
+from erlab._provenance._execution import reader_resolver, rebuild_script_inputs
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -183,10 +182,8 @@ def test_resolve_captured_input_applies_source_spec(checkpoint_role: str) -> Non
         follow_source=False,
         source_spec=source_spec.model_dump(mode="json"),
     )
-    controller = manager_lineage._LineageController(
-        types.SimpleNamespace(_provenance_revisions=store)
-    )
-    resolved = controller._resolve_live_script_input_for_reload(script_input)
+    resolve = reader_resolver(store)
+    resolved = resolve(script_input)
     assert resolved is not None
     assert resolved.data_role == checkpoint_role
     assert resolved.script_input is script_input
@@ -195,13 +192,13 @@ def test_resolve_captured_input_applies_source_spec(checkpoint_role: str) -> Non
     )
     rebuilt, _refreshed = rebuild_script_inputs(
         (script_input,),
-        live_input_resolver=controller._resolve_live_script_input_for_reload,
+        live_input_resolver=resolve,
     )
     xr.testing.assert_identical(rebuilt["data"], expected)
     missing = script_input.model_copy(
         update={"revision_id": "missing", "resolved_revision_id": None}
     )
-    assert controller._resolve_live_script_input_for_reload(missing) is None
+    assert resolve(missing) is None
 
 
 @pytest.mark.parametrize("refresh_first", [False, True])
@@ -1819,25 +1816,9 @@ def test_deferred_managed_reload_resumes_selected_descendant(
         assert not manager._operations.graph.has_pending_refreshes
 
 
-def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
-    monkeypatch,
-) -> None:
+def test_unrelated_pending_refresh_does_not_defer_failed_input_plan() -> None:
     graph = ProvenanceGraph()
     graph.queue_source_refresh("unrelated", "dependent")
-    source = types.SimpleNamespace(
-        source_state="stale",
-        tool_window=types.SimpleNamespace(_source_refresh_deferred=False),
-    )
-    manager = types.SimpleNamespace(
-        _operations=types.SimpleNamespace(graph=graph),
-        _tool_graph=types.SimpleNamespace(nodes={"source": source}),
-    )
-    controller = manager_lineage._LineageController(manager)
-    monkeypatch.setattr(
-        controller,
-        "_refresh_tool_inputs",
-        lambda *_args, **_kwargs: False,
-    )
     from erlab._provenance._execution import InputPlan
 
     plan = InputPlan(
@@ -1850,8 +1831,9 @@ def test_unrelated_pending_refresh_does_not_defer_failed_input_plan(
     )
 
     assert (
-        controller._execute_input_resolution_plan(
-            plan,
+        plan.prepare(
+            graph,
+            lambda *_args: False,
             allow_recorded=True,
             reloaded_uids=set(),
         )
@@ -3154,9 +3136,7 @@ def test_live_managed_input_fallback_includes_source_transform(
             }
         )
 
-        resolved = manager._lineage_controller._resolve_live_script_input_for_reload(
-            script_input
-        )
+        resolved = reader_resolver(manager._provenance_revisions)(script_input)
         assert resolved is not None
         assert resolved.data_role == "raw"
         xr.testing.assert_equal(resolved.data, data)
@@ -4764,41 +4744,34 @@ def test_managed_input_reload_cancellation_preserves_state(
     ],
 ) -> None:
     data = xr.DataArray([1.0, 2.0], dims="x")
-    recorded_spec = script(
-        ScriptCodeOperation(
-            label="Evaluate recorded expression",
-            code=("import os\nwith open(os.devnull):\n    pass\nderived = data"),
-        ),
-        start_label="Start from data",
-        active_name="derived",
-        script_inputs=(ScriptInput(name="data", label="Input"),),
-    )
-
     with manager_context() as manager:
         manager.show()
         qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-        root = itool(data, manager=False, execute=False)
-        assert isinstance(root, erlab.interactive.imagetool.ImageTool)
-        manager.add_imagetool(root, show=False, provenance_spec=recorded_spec)
-
+        manager.add_imagetool(erlab.interactive.imagetool.ImageTool(data), show=False)
         tool = _ManagedUnaryTool(data)
-        child_uid = manager.add_childtool(
-            tool,
-            script_inputs={"data": 0},
-            show=False,
+        child_uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        captured = manager._provenance_revisions.add(data)
+        recorded_spec = script(
+            ScriptCodeOperation(label="Transform", code="derived = data + 1"),
+            start_label="Start from data",
+            active_name="derived",
+            script_inputs=(
+                ScriptInput(name="data", revision_id=captured, follow_source=False),
+            ),
         )
         tool.set_script_inputs(
-            tool.script_inputs,
+            (
+                ScriptInput(
+                    name="data", data_role="source", provenance_spec=recorded_spec
+                ),
+            ),
             primary_input="data",
             state="stale",
         )
-        monkeypatch.setattr(
-            manager._lineage_controller,
-            "_resolve_live_script_input_for_reload",
-            lambda *_args, **_kwargs: None,
-        )
+        asked = []
 
         def _cancel_trust(*_args, **_kwargs) -> None:
+            asked.append(True)
             raise manager_widgets._TrustedProvenanceReplayCancelled
 
         monkeypatch.setattr(
@@ -4808,7 +4781,9 @@ def test_managed_input_reload_cancellation_preserves_state(
         )
 
         assert not manager._child_node(child_uid).reload_source_data()
+        assert asked == [True]
         assert tool.source_state == "stale"
+        xr.testing.assert_identical(tool.tool_data, data)
 
 
 def test_rolling_back_a_first_read_keeps_the_requested_update(manager_context):
@@ -10864,7 +10839,7 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
         xr.testing.assert_identical(
             node.slicer_area.displayed_data, changed.interp_like(grid)
         )
-        assert lineage._live_script_input_node(item) is node
+        assert graph.input_ready(node.uid)
         new_grid = grid.assign_coords(x=[0.5, 1.5])
         new_grid.to_netcdf(path, engine="h5netcdf")
         assert node.reloadable

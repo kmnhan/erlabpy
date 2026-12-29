@@ -1094,9 +1094,16 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         QSelAggregationOperation(dims=("x",)),
         start_label="Run script",
         active_name="derived",
-        script_inputs=(ScriptInput(name="data_0", label="Input"),),
+        script_inputs=(
+            ScriptInput(
+                name="data_0", label="Input", revision_id="raw", follow_source=False
+            ),
+        ),
     )
     controller = _fake_edit_controller(_fake_edit_node(script_with_structured_step))
+    controller._manager._provenance_revisions.add(
+        xr.DataArray([1.0], dims="x"), revision_id="raw"
+    )
     script_code_row, structured_row = script_with_structured_step.display_rows()[2:]
     assert controller.can_edit_row(script_code_row) == (True, "")
     assert controller.can_edit_row(structured_row) == (True, "")
@@ -1116,8 +1123,8 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         start_label="Run ImageTool manager action",
         active_name="derived",
         script_inputs=(
-            ScriptInput(name="data_0", label="ImageTool 0: scan"),
-            ScriptInput(name="data_1", label="ImageTool 1: scan"),
+            ScriptInput(name="data_0", revision_id="scan0", follow_source=False),
+            ScriptInput(name="data_1", revision_id="scan1", follow_source=False),
         ),
     )
     script_with_composed_structured_step = compose_full_provenance(
@@ -1130,6 +1137,10 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
     controller = _fake_edit_controller(
         _fake_edit_node(script_with_composed_structured_step)
     )
+    for key in ("scan0", "scan1"):
+        controller._manager._provenance_revisions.add(
+            xr.DataArray([1.0], dims="x"), revision_id=key
+        )
     assert controller.can_edit_row(sort_row) == (True, "")
 
     active_filter = QSelAggregationOperation(dims=("x",))

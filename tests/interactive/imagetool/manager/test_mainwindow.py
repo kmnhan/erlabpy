@@ -9600,14 +9600,14 @@ def test_managed_child_tool_shows_reload_reason_without_reloadable_ancestor(
         reload_action = child.findChild(QtGui.QAction, "tool_reload_data_action")
         assert reload_action is not None
         requests = []
-        has_file = manager._operations.has_reload_file
+        has_file = manager._operations.graph.has_reload_file
 
         def check(uid):
             requests.append(uid)
             return has_file(uid)
 
         with monkeypatch.context() as patch:
-            patch.setattr(manager._operations, "has_reload_file", check)
+            patch.setattr(manager._operations.graph, "has_reload_file", check)
             child._tool_file_menu.aboutToShow.emit()
             assert requests == [child_uid]
 

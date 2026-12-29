@@ -5249,7 +5249,9 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
             data_for_role=lambda _role: data0,
             revision_id_for_role=lambda _role, *, owner: child_revision,
         )
+        monkeypatch.setitem(manager._tool_graph.nodes, fake_child.uid, fake_child)
         script_input = manager._lineage_controller._script_input_for_node(fake_child)
+        monkeypatch.delitem(manager._tool_graph.nodes, fake_child.uid)
         assert script_input.name.startswith("data__1_child")
         assert script_input.label == "Child node"
         assert script_input.parsed_provenance_spec() == file_spec

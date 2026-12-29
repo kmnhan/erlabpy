@@ -22,6 +22,7 @@ from erlab._provenance._document import SelectedSteps, bind_pasted_program
 from erlab._provenance._execution import (
     ReplayResult,
     file_load_source_status,
+    reader_resolver,
     replay_file_provenance,
     replay_script_provenance,
     script_provenance_replayable,
@@ -3963,7 +3964,8 @@ class _ProvenanceEditController:
                 else provenance_location(self._manager, node.uid)
             ),
             live_input_resolver=(
-                self._manager._lineage_controller._live_input_resolver(
+                reader_resolver(
+                    self._manager._provenance_revisions,
                     target_node_uid=node.uid,
                     prefer_recorded_revisions=prefer_recorded_revisions,
                 )

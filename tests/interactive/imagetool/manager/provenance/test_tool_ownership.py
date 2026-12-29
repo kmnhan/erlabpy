@@ -2402,12 +2402,8 @@ def _reject_manager_input_resolution(monkeypatch, manager):
     def unexpected(*args, **kwargs):
         pytest.fail("The Manager tried to resolve the inputs of a graph calculation")
 
-    lineage = manager._lineage_controller
-    for name in (
-        "_refresh_tool_inputs",
-        "_rebuild_tool_inputs",
-    ):
-        monkeypatch.setattr(lineage, name, unexpected)
+    monkeypatch.setattr(manager._lineage_controller, "_refresh_tool_inputs", unexpected)
+    monkeypatch.setattr(manager._operations.graph, "read_editor_inputs", unexpected)
 
 
 def _renamed_child(manager, parent):

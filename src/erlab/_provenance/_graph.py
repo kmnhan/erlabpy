@@ -79,6 +79,7 @@ if typing.TYPE_CHECKING:
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import SelectedSteps, _ToolOperand
     from erlab._provenance._execution import InputPlan, ReplayResources
+    from erlab._provenance._files import SessionFile
     from erlab._provenance._model import (
         FileReplayCall,
         ScriptInput,
@@ -373,6 +374,7 @@ class _StoredRevision:
     has_unbound_inputs: bool = False
     # A connection can only attest to a frame within this session.
     watch: WatchedInput | None = None
+    session_file: SessionFile | None = None
 
     def prepare_image(self, data: xr.DataArray) -> xr.DataArray:
         """Normalize this staged image before any other calculation reads it."""
@@ -670,6 +672,7 @@ class CheckpointStep:
     selection: DeclaredInput | None = None
     supplied: tuple[xr.DataArray, ToolProvenanceSpec | None] | None = None
     observed: ExitStack | None = None
+    session_file: SessionFile | None = None
 
     @property
     def snapshot(self) -> DeclaredInput | None:
@@ -1133,6 +1136,8 @@ class CapturedCheckpoint:
     auto: bool = False
     preparation: tuple[ToolProvenanceOperation, ...] = ()
 
+    session_file: SessionFile | None = None
+
     def stored_revision(self) -> _StoredRevision:
         return _StoredRevision(
             DataRevision(self.revision_id, self.file_load, True, self.backing),
@@ -1140,6 +1145,7 @@ class CapturedCheckpoint:
             self.file_load,
             self.data,
             (),
+            session_file=self.session_file,
         )
 
 
@@ -1338,6 +1344,7 @@ class EvaluatedEntry:
     earlier: tuple[DataRevision, ...] = ()
     source_changed: bool = True
     replayed: bool = False
+    session_file: SessionFile | None = None
     previous: Mapping[str, str] = field(default_factory=dict)
     captured: _CapturedLabels = field(default_factory=dict)
     calculation: EvaluatedCalculation | None = None
@@ -1431,6 +1438,7 @@ class _EntryResult:
             source_changed=source_changed,
             previous={key: previous[key] for key in seen if key in previous},
             replayed=bool(programs) and not programs.keys().isdisjoint(seen),
+            session_file=source.session_file,
             captured=self.captured,
             calculation=(
                 None
@@ -3281,6 +3289,15 @@ class ProvenanceGraph:
     ) -> None:
         """Bind an already protected checkpoint from the host revision store."""
         self._write_generation()
+        session_file = None
+        if (
+            file_load is None
+            and self._resources is not None
+            and self.checkpoints is not None
+            and not self.checkpoints.has_provenance(revision_id)
+            and self.declared_selection(entry_id) is None
+        ):
+            session_file = self._resources.initial_file(entry_id)
         self._bind_checkpoint(
             CapturedCheckpoint(
                 entry_id,
@@ -3290,6 +3307,7 @@ class ProvenanceGraph:
                 display,
                 backing,
                 auto=auto,
+                session_file=session_file,
             ),
             rollback=rollback,
         )
@@ -6577,6 +6595,47 @@ class ProvenanceGraph:
             sources = self._source_dependencies(pending, missing_only=True)
             yield from TopologicalSorter(sources).static_order()
 
+    def named_input(
+        self,
+        uid: str,
+        *,
+        name: str,
+        label: str,
+        role: ScriptInputDataRole,
+        selection: ToolProvenanceSpec | None = None,
+        detached: bool = False,
+        fallback: dict[str, typing.Any] | None = None,
+    ) -> ScriptInput:
+        """Describe an accepted input or capture an external value on first use."""
+        from erlab._provenance._model import ScriptInput, to_replay_provenance_spec
+
+        if uid in self:
+            key = self._bound_revision(Follow(uid, role))
+        elif self._resources is not None:
+            key = self._resources.reader_revision(uid, role)
+        else:
+            raise KeyError(uid)
+        payload = None
+        if self.checkpoints is not None and not self.has_producer(key):
+            producer = to_replay_provenance_spec(self.checkpoints.copy_provenance(key))
+            payload = fallback if producer is None else producer.model_dump(mode="json")
+        return ScriptInput(
+            name=name,
+            label=label,
+            node_uid=None if detached else uid,
+            node_snapshot_token=None
+            if detached or self._snapshot_token is None
+            else self._snapshot_token(uid, role),
+            follow_source=not detached,
+            revision_id=key,
+            resolved_revision_id=key if selection is None else None,
+            data_role=role,
+            source_spec=None
+            if selection is None
+            else selection.model_dump(mode="json"),
+            provenance_spec=payload,
+        )
+
     def open_input(self, source: Follow) -> bool:
         """Check whether the named input is still open, without reading it."""
         uid = source.entry_id
@@ -6646,6 +6705,17 @@ class ProvenanceGraph:
             if self._resources is None
             else self._resources.editor_inputs(uid) is not None
         )
+
+    def deferred_editor(self, uid: str) -> str | None:
+        """Return the callback that still owes this update a result."""
+        host = self._resources
+        if host is not None:
+            if host.editor_busy(uid):
+                return uid
+            owner = self.reload_target(uid)
+            if owner != uid and host.editor_busy(owner):
+                return owner
+        return None
 
     def blocking_editors(self, uid: str) -> Iterator[str]:
         """Find deferred callbacks upstream of a stale input."""
@@ -6757,6 +6827,13 @@ class ProvenanceGraph:
             for root, group in groups.items()
         )
 
+    def _session_file(self, uid: str) -> SessionFile | None:
+        if uid in self:
+            return self._revisions[self.source_revision(uid)].session_file
+        if self._resources is None:
+            return None
+        return self._resources.initial_file(uid)
+
     def reload_scope(self, uid: str) -> Iterator[Follow | str]:
         """Resolve file names for imported programs in the graph's reload plan."""
         store = self.checkpoints
@@ -6787,9 +6864,14 @@ class ProvenanceGraph:
                     or self.declared_selection(source.entry_id) is not None
                 ):
                     continue
-                yield from store.file_paths(
-                    self.initial_program(source.entry_id), skip_producer=skip_recorded
-                )
+                spec = self.initial_program(source.entry_id)
+                if (
+                    spec is None
+                    and (local := self._session_file(source.entry_id)) is not None
+                ):
+                    yield str(local.path)
+                else:
+                    yield from store.file_paths(spec, skip_producer=skip_recorded)
 
     def reload_paths(self, uid: str) -> Iterator[str]:
         return (item for item in self.reload_scope(uid) if isinstance(item, str))
@@ -6813,6 +6895,12 @@ class ProvenanceGraph:
                 ).unavailable_reason
             spec = self.initial_program(uid)
             if spec is None:
+                if (local := self._session_file(uid)) is not None:
+                    return (
+                        None
+                        if local.path.exists()
+                        else f"Restore the missing file {local.path!s}, then reload."
+                    )
                 return "This data does not have a reloadable source."
             if (
                 spec.kind == "script"
@@ -8290,12 +8378,58 @@ class ProvenanceGraph:
             return Pin(key)
         return source
 
-    def read_retained_inputs(
+    def read_editor_inputs(
+        self,
+        plan: InputPlan,
+        *,
+        authorize: Callable[[tuple[CodeTrustEntry, ...]], object | None],
+        allow_recorded: bool,
+        reloaded_uids: set[str] | None,
+    ) -> tuple[dict[str, xr.DataArray], tuple[ScriptInput, ...], Callable[[], None]]:
+        """Stage inputs for an opaque callback until it accepts them."""
+        from erlab._provenance._execution import reader_resolver, rebuild_script_inputs
+
+        store = self.checkpoints
+        uid = plan.target_uid
+        if store is None or uid is None or self.has_calculation(uid):
+            raise ValueError("Expected a callback with declared inputs")
+        files = FileReads()
+        staged, publish = self._read_retained_inputs(
+            uid, plan.retained.values(), files, reloaded_uids=reloaded_uids
+        )
+        revisions = store.stage()
+        values, refreshed = rebuild_script_inputs(
+            plan.script_inputs,
+            input_store=store,
+            live_input_resolver=reader_resolver(
+                store, target_node_uid=uid, plan=plan, staged=staged
+            ),
+            files=files,
+            routine_source=self._routine_source,
+            extension_loader_executor=None
+            if self._resources is None
+            else self._resources.replay_loader,
+            authorize=authorize,
+            allow_recorded=allow_recorded,
+            _capture_input_revision=functools.partial(
+                store.capture_rebuilt_input, revisions, source_owner_uid=uid
+            ),
+        )
+
+        def commit() -> None:
+            if store.graph is not self:
+                raise ValueError("The workspace changed during the update.")
+            if publish is not None:
+                publish()
+            store.merge(revisions)
+
+        return values, refreshed, commit
+
+    def _read_retained_inputs(
         self,
         uid: str,
         operands: Collection[Pin | EarlierStep],
         files: FileReads,
-        resources: ExitStack,
         *,
         reloaded_uids: set[str] | None,
     ) -> tuple[
@@ -8303,6 +8437,8 @@ class ProvenanceGraph:
         Callable[[], None] | None,
     ]:
         """Refresh held operands or join an explicit Reload's set of finished scans."""
+        if not operands:
+            return {}, None
         reload = reloaded_uids is not None
         closed: dict[str, Binding] = {}
         selected: dict[Binding, Binding] = {}
@@ -8314,15 +8450,16 @@ class ProvenanceGraph:
                     self._recorded_branch(branch, closed)
                     selected[source] = closed[key]
         root, *others = selected.values()
-        plan = self._plan(
-            root,
-            mode="reload" if reload else "refresh",
-            reloaded_uids=reloaded_uids or (),
-            additional=others,
-            resources=resources,
-            closed=closed,
-        )
-        result = self._evaluate(plan, files=files)
+        with ExitStack() as resources:
+            plan = self._plan(
+                root,
+                mode="reload" if reload else "refresh",
+                reloaded_uids=reloaded_uids or (),
+                additional=others,
+                resources=resources,
+                closed=closed,
+            )
+            result = self._evaluate(plan, files=files)
 
         def commit() -> None:
             store = self.checkpoints
@@ -8441,6 +8578,8 @@ class ProvenanceGraph:
                 for name, source, used, _ in stored.links or ()
             ),
         )
+        if reload and stored.session_file is not None:
+            return CheckpointStep((), program, None, session_file=stored.session_file)
         return self._plan_checkpoint(program, resources)
 
     def _plan_checkpoint(
@@ -9002,7 +9141,10 @@ class ProvenanceGraph:
 
         unchanged()
         with host.replay_sources() if host is not None else nullcontext() as capture:
-            if step.snapshot is not None:
+            if step.session_file is not None:
+                result.files.watch(str(step.session_file.path))
+                data = step.session_file.read()
+            elif step.snapshot is not None:
                 supplied = step.supplied
                 if supplied is None and host is not None and uid is not None:
                     supplied = host.read_output(uid)
@@ -9112,7 +9254,12 @@ class ProvenanceGraph:
         else:
             previous = result.sources[binding.revision_id]
         stored = result.revisions[key] = _StoredRevision(
-            DataRevision(key, None, True), previous.producer_id, None, data, ()
+            DataRevision(key, None, True),
+            previous.producer_id,
+            None,
+            data,
+            (),
+            session_file=step.session_file,
         )
         result.previous[key] = previous.record.revision_id
         if previous.links is not None:

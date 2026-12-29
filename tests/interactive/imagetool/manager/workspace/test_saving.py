@@ -31,6 +31,7 @@ import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab._provenance import Follow, ProvenanceGraph
 from erlab._provenance._document import GraphDocument
 from erlab._provenance._model import (
+    FileDataSelection,
     ReplayStep,
     ScriptInput,
     full_data,
@@ -1363,9 +1364,20 @@ def test_manager_reload_retains_exact_pinned_input_and_shares_current_checkpoint
     qtbot, tmp_path, test_data, manager_context, monkeypatch
 ):
     path = tmp_path / "refreshed.itws"
+    source = tmp_path / "scan.h5"
+    test_data.to_netcdf(source, engine="h5netcdf")
     with manager_context() as manager:
         target = manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(test_data, _in_manager=True),
+            erlab.interactive.imagetool.ImageTool(
+                test_data,
+                _in_manager=True,
+                file_path=source,
+                load_func=(
+                    xr.load_dataarray,
+                    {"engine": "h5netcdf"},
+                    FileDataSelection(kind="dataarray"),
+                ),
+            ),
             show=False,
         )
         node = manager._node_for_target(target)
@@ -1376,29 +1388,28 @@ def test_manager_reload_retains_exact_pinned_input_and_shares_current_checkpoint
         manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(test_data + 100, _in_manager=True),
             show=False,
-            provenance_spec=script(start_label="Pinned input", root_input=pinned_input),
+            provenance_spec=script(
+                ScriptCodeOperation(label="Offset", code="derived = data + 100"),
+                start_label="Pinned input",
+                root_input=pinned_input,
+                active_name="derived",
+            ),
         )
         slicer = node.slicer_area
-        monkeypatch.setattr(slicer, "_direct_reloadable", lambda: True)
         revisions = []
         for increment in (10, 20, 30):
-            monkeypatch.setattr(
-                slicer,
-                "_fetch_reload_data",
-                lambda *, authorize, increment=increment: (
-                    test_data + increment,
-                    {},
-                    None,
-                ),
-            )
+            (test_data + increment).to_netcdf(source, engine="h5netcdf")
             assert slicer._reload()
+            xr.testing.assert_identical(
+                slicer._persistence_data(), expected + increment
+            )
             revisions.append(node.current_revision_id)
-            assert not registry.get(revisions[-1]).primary_checkpoint_required
-            assert not slicer._source_reload_in_progress
+            assert registry.get(revisions[-1]).primary_revision_id is None
         manager._workspace_controller.saving._save_workspace_document(path)
-        assert registry.has_data(first)
+        assert registry.can_resolve(first)
+        xr.testing.assert_identical(registry.resolve_data(first), expected)
         assert all(not registry.has_data(i) for i in revisions[:-1])
-        assert registry.has_data(revisions[-1])
+        assert registry.can_resolve(revisions[-1])
         manifest = _current_workspace_manifest(path)
         entry = next(n for n in manifest["nodes"] if n["uid"] == node.uid)
         with h5py.File(path, "r") as file:

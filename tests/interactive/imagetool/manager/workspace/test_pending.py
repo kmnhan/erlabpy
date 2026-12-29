@@ -25,7 +25,7 @@ import erlab.interactive.imagetool.manager._workspace._pending as workspace_pend
 import erlab.interactive.imagetool.manager._workspace._revisions as workspace_revisions
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.imagetool.viewer as imagetool_viewer
-from erlab._provenance._files import _register_local_callable_loader
+from erlab._provenance._files import _register_local_callable_loader, restored_loader
 from erlab._provenance._model import (
     FileDataSelection,
     ScriptInput,
@@ -1805,33 +1805,37 @@ def test_wrapper_pending_workspace_branch_helpers(
 
         dataarray_selection = FileDataSelection(kind="dataarray")
         serialized_selection = dataarray_selection.model_dump(mode="json")
-        assert wrapper._load_func_from_serialized_state("bad") is None
-        assert wrapper._load_func_from_serialized_state(["bad", {}, None]) is None
+        assert restored_loader("bad") is None
+        assert restored_loader(["bad", {}, None]) is None
         assert (
-            wrapper._load_func_from_serialized_state(
-                ["attacker.module:missing", {}, serialized_selection]
-            )
+            restored_loader(["attacker.module:missing", {}, serialized_selection])
             is None
         )
         assert (
-            wrapper._load_func_from_serialized_state(
-                ["attacker.module:callable", {}, serialized_selection]
-            )
+            restored_loader(["attacker.module:callable", {}, serialized_selection])
             is None
         )
-        assert wrapper._load_func_from_serialized_state(
-            ["xarray:load_dataarray", {}, serialized_selection]
-        ) == (xr.load_dataarray, {}, dataarray_selection)
-        assert wrapper._load_func_from_serialized_state(
-            ["xarray:load_dataset", {}, serialized_selection]
-        ) == (xr.load_dataset, {}, dataarray_selection)
-        assert wrapper._load_func_from_serialized_state(
-            ["xarray:load_datatree", {}, serialized_selection]
-        ) == (xr.load_datatree, {}, dataarray_selection)
-        assert wrapper._load_func_from_serialized_state(
-            ["da30", {}, serialized_selection]
-        ) == ("da30", {}, dataarray_selection)
-        assert wrapper._load_func_from_serialized_state(["da30", {}, 0]) == (
+        assert restored_loader(["xarray:load_dataarray", {}, serialized_selection]) == (
+            xr.load_dataarray,
+            {},
+            dataarray_selection,
+        )
+        assert restored_loader(["xarray:load_dataset", {}, serialized_selection]) == (
+            xr.load_dataset,
+            {},
+            dataarray_selection,
+        )
+        assert restored_loader(["xarray:load_datatree", {}, serialized_selection]) == (
+            xr.load_datatree,
+            {},
+            dataarray_selection,
+        )
+        assert restored_loader(["da30", {}, serialized_selection]) == (
+            "da30",
+            {},
+            dataarray_selection,
+        )
+        assert restored_loader(["da30", {}, 0]) == (
             "da30",
             {},
             FileDataSelection(kind="parsed_index", value=0),

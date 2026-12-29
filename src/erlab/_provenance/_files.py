@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
 import pathlib
 import types
@@ -34,7 +35,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
-    from erlab._provenance._records import FileLoad
+    from erlab._provenance._records import DataRevision, FileLoad
     from erlab._provenance._settings import ExecutionSettings
 
 
@@ -1105,6 +1106,100 @@ def _load_provenance_from_file_details(
         ),
         steps=replay_steps,
     )
+
+
+@dataclass(frozen=True)
+class SessionFile:
+    """An explicitly supplied file reader with no importable name."""
+
+    path: pathlib.Path
+    loader: _LoadFunc
+
+    @classmethod
+    def capture(
+        cls, path: pathlib.Path | None, loader: _LoadFunc | None
+    ) -> SessionFile | None:
+        if path is None or loader is None:
+            return None
+        func, kwargs, selection = loader
+        if (
+            not callable(func)
+            or _loader_callable_text(func) is not None
+            or any(_extension_loader_identity(func))
+        ):
+            return None
+        return cls(path, (func, copy.deepcopy(kwargs), selection))
+
+    def read(self) -> xr.DataArray:
+        func, kwargs, selection = self.loader
+        loaded = _read_versioned_file(
+            typing.cast("Callable[..., typing.Any]", func),
+            self.path,
+            copy.deepcopy(kwargs),
+            None,
+        )
+        return _select_loaded_file_data(loaded, selection)[0]
+
+
+def restored_loader(
+    load_func: typing.Any,
+) -> _LoadFunc | None:
+    if not isinstance(load_func, list | tuple) or len(load_func) != 3:
+        return None
+    fn, kwargs, selection = load_func
+    if not isinstance(fn, str) or not isinstance(kwargs, dict):
+        return None
+    try:
+        selection = _parse_serialized_file_data_selection(selection)
+        restored_kwargs = _deserialize_loader_kwargs(kwargs)
+    except Exception:
+        return None
+    if fn in erlab.io.loaders:
+        return fn, restored_kwargs, selection
+    if func_obj := _registered_local_callable_loader(fn):
+        return func_obj, restored_kwargs, selection
+    return None
+
+
+def image_file_options(
+    revision: DataRevision,
+    spec: ToolProvenanceSpec | None,
+    session: SessionFile | None,
+    *,
+    restoring: bool,
+) -> dict[str, typing.Any]:
+    """Keep the file label and loader of a direct load with its displayed state."""
+    from erlab._provenance._records import FileLoad
+
+    if session is not None:
+        func, kwargs, selection = session.loader
+        return {
+            "file_path": session.path,
+            "load_func": (func, copy.deepcopy(kwargs), selection),
+        }
+    if isinstance(load := revision.producer, FileLoad):
+        return {
+            "file_path": pathlib.Path(load.source.path),
+            "load_func": _file_loader(load.call),
+            "_file_call": load.call,
+            "_file_backing": revision.backing,
+            **({"_restore_file_checkpoint": True} if restoring else {}),
+        }
+    if (
+        spec is not None
+        and spec.kind == "file"
+        and (source := spec.file_load_source) is not None
+    ):
+        call = source.replay_call
+        if call is not None and call.kind != "extension_loader":
+            loader = restored_loader((call.target, call.kwargs, call.selection))
+            if loader is not None:
+                return {
+                    "file_path": pathlib.Path(source.path),
+                    "load_func": loader,
+                    "_file_call": call,
+                }
+    return {}
 
 
 def _file_loader(call: FileReplayCall) -> _LoadFunc:

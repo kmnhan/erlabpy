@@ -48,15 +48,13 @@ from erlab._provenance._execution import (
 from erlab._provenance._files import (
     _capture_loader_file,
     _convert_angles,
-    _deserialize_loader_kwargs,
     _extension_loader_identity,
     _LoadFunc,
-    _parse_serialized_file_data_selection,
     _register_local_callable_loader,
-    _registered_local_callable_loader,
     _resolve_load_func,
     _select_loaded_file_data,
     _serialize_loader_kwargs,
+    restored_loader,
 )
 from erlab._provenance._graph import (
     DisplayFilter,
@@ -520,7 +518,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._recorded_filter: DisplayFilter | None = None
         self._accepted_filter_data: xr.DataArray | None = None
         self._accepted_filter_revision = 0
-        self._source_reload_in_progress = False
         # `_data` is the public/source array, while `ArraySlicer._obj` is the internal
         # validated view used for slicing. The two share values by default and detach
         # only when a write needs isolation.
@@ -1143,25 +1140,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         load_func: typing.Any,
     ) -> bool:
         """Restore one saved loader reference."""
-        self._load_func = None
-        if not isinstance(load_func, list | tuple) or len(load_func) != 3:
-            return False
-        target, serialized_kwargs, selection_payload = load_func
-        try:
-            selection = _parse_serialized_file_data_selection(selection_payload)
-            restored_kwargs = _deserialize_loader_kwargs(serialized_kwargs)
-        except Exception:
-            return False
-
-        if isinstance(target, str) and target in erlab.io.loaders:
-            self._load_func = (target, restored_kwargs, selection)
-            return True
-        if isinstance(target, str):
-            func = _registered_local_callable_loader(target)
-            if func is not None:
-                self._load_func = (func, restored_kwargs, selection)
-                return True
-        return False
+        self._load_func = restored_loader(load_func)
+        return self._load_func is not None
 
     @property
     def splitter_sizes(self) -> list[list[int]]:
@@ -3718,7 +3698,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _reload_local(self) -> bool:
         """Read this window's own file or a standalone saved calculation."""
-        manager = self._manager_instance if self._in_manager else None
         direct_reloadable = self._direct_reloadable()
         provenance_spec = self.provenance_spec
         if (
@@ -3747,33 +3726,20 @@ class ImageSlicerArea(QtWidgets.QWidget):
         )
         if direct_reloadable or self._provenance_reloadable():
             try:
-                replay_capture = (
-                    contextlib.nullcontext(None)
-                    if manager is None
-                    else manager._extensions.execution.capture_replay_sources()
+                data, kwargs, history = self._fetch_reload_data(
+                    authorize=execution_authorizer
                 )
-                with replay_capture as publication:
-                    data, kwargs, history = self._fetch_reload_data(
-                        authorize=execution_authorizer
-                    )
-                    if publication is not None:
-                        publication.require_current_for_publication()
-                    window = typing.cast(
-                        "erlab.interactive.imagetool.ImageTool", self.window()
-                    )
-                    self._source_reload_in_progress = True
-                    try:
-                        if history is not None:
-                            window.set_provenance_spec(history)
-                        self._replace_reload_data(data, kwargs)
-                    except BaseException:
-                        if history is not None:
-                            window.set_provenance_spec(provenance_spec)
-                        raise
-                    finally:
-                        self._source_reload_in_progress = False
-                    if publication is not None:
-                        publication.publish()
+                window = typing.cast(
+                    "erlab.interactive.imagetool.ImageTool", self.window()
+                )
+                try:
+                    if history is not None:
+                        window.set_provenance_spec(history)
+                    self._replace_reload_data(data, kwargs)
+                except BaseException:
+                    if history is not None:
+                        window.set_provenance_spec(provenance_spec)
+                    raise
             except Exception:
                 if authorization_blocked:
                     return False
