@@ -887,9 +887,6 @@ class _WorkspaceController:
             reference.get("data_role", "displayed"),
         )
         try:
-            from erlab._provenance import Follow
-
-            resolved = graph.accepted_data(Follow(node_uid, data_role))
             tool = owner_node.tool_window
             if tool is None:
                 return False
@@ -922,10 +919,9 @@ class _WorkspaceController:
                     authorization = self.issue_code_execution_capability(entries)
                     if authorization is None:
                         return False
-            if source_spec is not None:
-                resolved = graph.apply_selection(
-                    source_spec, resolved, authorization=authorization
-                )
+            resolved = graph.reference_data(
+                node_uid, data_role, source_spec, authorization=authorization
+            )
         except Exception:
             return False
         return erlab.interactive.utils.ToolWindow._reference_resolves_current_tool_data(

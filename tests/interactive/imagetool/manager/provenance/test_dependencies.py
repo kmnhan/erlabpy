@@ -11982,13 +11982,14 @@ def test_external_selection_declared_before_first_read(manager_context, monkeypa
         original = parent.current_source_data
         reads = []
 
-        def read():
+        def read(role):
+            assert role == "displayed"
             reads.append(graph.live_sources("child"))
             raise RuntimeError("Injected input failure")
 
         child = itool(spec.apply(scan), manager=False, execute=False)
         with monkeypatch.context() as patch:
-            patch.setattr(parent, "current_source_data", read)
+            patch.setattr(parent, "data_for_role", read)
             with pytest.raises(RuntimeError, match="Injected input failure"):
                 manager.add_imagetool_child(
                     child, 0, uid="child", source_spec=spec, show=False
@@ -12003,7 +12004,7 @@ def test_external_selection_declared_before_first_read(manager_context, monkeypa
         manager._operations.observe(parent)
         assert parent.uid in graph
         second = itool(spec.apply(scan), manager=False, execute=False)
-        monkeypatch.setattr(parent, "current_source_data", read)
+        monkeypatch.setattr(parent, "data_for_role", read)
         manager.add_imagetool_child(
             second, 0, uid="second", source_spec=spec, show=False
         )

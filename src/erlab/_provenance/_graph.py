@@ -2483,8 +2483,9 @@ class ProvenanceGraph:
         output_id: str | None,
         auto: bool,
         legacy: ImageToolSelectionSourceBinding | None,
-        read: Callable[[], xr.DataArray],
-    ) -> Iterator[DeclaredInput]:
+        program: ToolProvenanceSpec | None,
+        fresh: bool,
+    ) -> Iterator[ToolProvenanceSpec | None]:
         """Declare an external selection or callback before reading its source."""
         if self.has_calculation(entry_id):
             raise ValueError("This image already has a calculation")
@@ -2496,10 +2497,15 @@ class ProvenanceGraph:
         selected = selected.with_selection(spec)
         self.declare_inputs(entry_id, (selected,), auto=auto)
         try:
+            data = None
             if spec is None and legacy is not None:
-                selected = selected.with_selection(legacy.materialize(read()))
+                data = self.accepted_data(selected.source)
+                spec = legacy.materialize(data)
+                selected = selected.with_selection(spec)
                 self.declare_inputs(entry_id, (selected,), auto=auto)
-            yield selected
+            if program is None and fresh and spec is not None:
+                program = self.selection_program(entry_id, spec, data=data)
+            yield program
         except BaseException:
             self.declare_inputs(
                 entry_id,
@@ -2507,6 +2513,29 @@ class ProvenanceGraph:
                 auto=previous_auto,
             )
             raise
+
+    def selection_program(
+        self, uid: str, spec: ToolProvenanceSpec, *, data: xr.DataArray | None = None
+    ) -> ToolProvenanceSpec | None:
+        """Describe a selection using the same revision it would read on replay."""
+        from erlab._provenance._model import compose_display_provenance
+
+        source = self.image_input(uid)
+        if source is None:
+            raise ValueError("The selection has no parent input.")
+        parent = source.entry_id
+        if self.has_source(parent):
+            program = self._program_root(self._bound_revision(source))
+        elif self._resources is not None:
+            program = self._resources.initial_program(parent, displayed=True)
+        else:
+            raise ValueError("The requested input is not available")
+        if data is None and (
+            not self.has_source(parent)
+            or (self._resources is not None and self._resources.input_ndim(parent) == 1)
+        ):
+            data = self.accepted_data(source)
+        return compose_display_provenance(program, spec, parent_data=data)
 
     def declared_selection(self, entry_id: str) -> DeclaredInput | None:
         """Return the input of a selection awaiting a native calculation."""
@@ -7600,6 +7629,22 @@ class ProvenanceGraph:
         ):
             return self.apply_selection(source, data)
         return data
+
+    def reference_data(
+        self,
+        uid: str,
+        role: ScriptInputDataRole,
+        selection: ToolProvenanceSpec | None,
+        *,
+        authorization: object | None,
+    ) -> xr.DataArray:
+        """Resolve an editor's workspace reference from its accepted input."""
+        data = self.accepted_data(Follow(uid, role))
+        return (
+            data
+            if selection is None
+            else self.apply_selection(selection, data, authorization=authorization)
+        )
 
     def apply_selection(
         self,

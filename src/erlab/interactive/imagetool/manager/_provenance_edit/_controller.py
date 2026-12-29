@@ -15,7 +15,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab._provenance import Application, FileLoad, Follow, HistoryChange
+from erlab._provenance import Application, FileLoad, HistoryChange
 from erlab._provenance._document import SelectedSteps
 from erlab._provenance._execution import ReplayResult, file_load_source_status
 from erlab._provenance._files import _describe_file_load
@@ -3146,11 +3146,9 @@ class _ProvenanceEditController:
             for entry in entries
             if entry.document_identity() not in current_identities
         )
-        if edited_entries and scope == "source" and node.image_source_uid is not None:
-            parent = node.image_source()
-            displayed_candidate = parent.derive_provenance(
-                candidate,
-                self._manager._operations.graph.accepted_data(Follow(parent.uid)),
+        if edited_entries and scope == "source":
+            displayed_candidate = self._manager._operations.graph.selection_program(
+                node.uid, candidate
             )
             current_display_entries = self._provenance_code_entries(
                 node.displayed_provenance_spec,

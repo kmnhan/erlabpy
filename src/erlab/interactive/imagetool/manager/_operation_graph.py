@@ -850,9 +850,17 @@ class _ManagedOperations(QtCore.QObject):
             return ()
         return node.slicer_area._display_filter_steps()
 
-    def initial_program(self, uid: str) -> ToolProvenanceSpec | None:
+    def initial_program(
+        self, uid: str, *, displayed: bool = False
+    ) -> ToolProvenanceSpec | None:
         node = self.manager._tool_graph.nodes.get(uid)
-        return None if node is None else node.persistence_provenance_spec
+        if node is None:
+            return None
+        return (
+            node.displayed_provenance_spec
+            if displayed
+            else node.persistence_provenance_spec
+        )
 
     def extension_problem(self, uid: str) -> str | None:
         return self.manager._extensions.unavailable_reason_for_node(uid)

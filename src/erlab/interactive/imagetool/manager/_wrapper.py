@@ -10,11 +10,9 @@ from erlab._provenance._model import (
     ScriptInputDataRole,
     ToolProvenanceSpec,
     _ProvenanceDisplayRow,
-    compose_display_provenance,
     mark_promoted_1d_source,
     parse_tool_provenance_spec,
     require_live_source_spec,
-    script,
 )
 from erlab._provenance._records import WatchedInput
 from erlab._provenance._trust import remap_script_input_provenance
@@ -2099,29 +2097,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 return self.slicer_area.displayed_provenance_spec(self.provenance_spec)
         return self.provenance_spec
 
-    def derive_provenance(
-        self, source: ToolProvenanceSpec, parent_data: xr.DataArray
-    ) -> ToolProvenanceSpec | None:
-        """Bind a child selection to the exact display it read."""
-        operations = self.manager._operations
-        key = operations.current_history(self)
-        if key is None:
-            parent = self.displayed_provenance_spec
-        else:
-            # The child owns the selection. Its live binding controls refresh.
-            name = operations.output_name(self.uid)
-            parent = script(
-                start_label="Start from parent data",
-                active_name=name,
-                root_input=ScriptInput(
-                    name=name,
-                    follow_source=False,
-                    revision_id=key,
-                    resolved_revision_id=key,
-                ),
-            )
-        return compose_display_provenance(parent, source, parent_data=parent_data)
-
     @property
     def passive_displayed_provenance_spec(
         self,
@@ -2814,8 +2789,6 @@ class _ManagedWindowNode(QtCore.QObject):
             source_id = self.image_source_uid
         if source_id is None:
             raise ValueError("A selection needs an input")
-        source = self.manager._node_for_target(source_id)
-        read = functools.cache(source.current_source_data)
         with self.graph.external_image(
             self.uid,
             source_id,
@@ -2823,17 +2796,12 @@ class _ManagedWindowNode(QtCore.QObject):
             output_id=output_id,
             auto=auto_update,
             legacy=source_binding,
-            read=read,
-        ) as selected:
-            if (
-                provenance_spec is None
-                and state == "fresh"
-                and (spec := selected.selection_spec()) is not None
-            ):
-                provenance_spec = source.derive_provenance(spec, read())
+            program=provenance_spec,
+            fresh=state == "fresh",
+        ) as program:
             self._replay_source_data = None
-            if provenance_spec is not None:
-                self.set_displayed_provenance(provenance_spec)
+            if program is not None:
+                self.set_displayed_provenance(program)
             else:
                 self._mark_provenance_changed()
             self._set_source_state(state)
