@@ -2398,9 +2398,8 @@ def test_copy_steps_keeps_unselected_branch_of_shared_calculation(
             manager._provenance_edit_controller, "_show_unavailable", pytest.fail
         )
         # The graph must order the operands even if the view sends the result first.
-        panel = manager._details_panel
-        rows = tuple(panel._selected_operation_rows())
-        monkeypatch.setattr(panel, "_selected_operation_rows", lambda: reversed(rows))
+        items = manager._selected_derivation_items()
+        monkeypatch.setattr(manager, "_selected_derivation_items", lambda: items[::-1])
         copied, payload = _replay_selected_copy(manager, target, other=other)
         expected = target * 2 - other
         xr.testing.assert_identical(copied["derived"], expected)
@@ -3341,6 +3340,7 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
 @pytest.mark.parametrize("function_scope", [None, "default", "global"])
 def test_manager_copied_branches_keep_display_order(
     function_scope: str | None,
+    monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
@@ -3431,6 +3431,11 @@ def test_manager_copied_branches_keep_display_order(
             ):
                 rows.append(index)
         select_metadata_rows(manager, rows)
+        if function_scope is None:
+            items = manager._selected_derivation_items()
+            monkeypatch.setattr(
+                manager, "_selected_derivation_items", lambda: items[::-1]
+            )
         code = manager._selected_derivation_code()
         assert code is not None
         events: list[str] = []
