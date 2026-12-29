@@ -39,6 +39,7 @@ from erlab._provenance._checkpoint import (
 )
 from erlab._provenance._files import (
     _capture_loader_file,
+    _convert_angles,
     _deserialize_loader_kwargs,
     _extension_loader_identity,
     _LoadFunc,
@@ -211,18 +212,26 @@ def _input_loader(load_func: _LoadFunc | None) -> _LoadFunc | None:
     return func, kwargs, selection
 
 
+def _angle_coords(data: xr.DataArray, rad2deg: bool | Iterable[str]) -> tuple[str, ...]:
+    """Resolve the requested angle conversion against the selected scan once."""
+    if not rad2deg:
+        return ()
+    if isinstance(rad2deg, str):
+        return (rad2deg,)
+    if isinstance(rad2deg, collections.abc.Iterable):
+        return tuple(rad2deg)
+    return tuple(
+        d for d in ("phi", "theta", "beta", "alpha", "chi", "xi") if d in data.dims
+    )
+
+
 def _display_source(
-    data: xr.DataArray, rad2deg: bool | Iterable[str], auto_compute: bool
+    data: xr.DataArray, *, auto_compute: bool, radian_coords: tuple[str, ...] = ()
 ) -> xr.DataArray:
     dtype = image_display_dtype(data.dtype)
     if data.dtype != dtype:
         data = data.astype(dtype)
-    if rad2deg:
-        angles = ("phi", "theta", "beta", "alpha", "chi", "xi")
-        dims = (
-            rad2deg if np.iterable(rad2deg) else [d for d in angles if d in data.dims]
-        )
-        data = data.assign_coords({d: np.rad2deg(data[d]) for d in dims})
+    data = _convert_angles(data, radian_coords)
     if (
         auto_compute
         and data.chunks is not None
@@ -444,6 +453,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         _defer_secondary_plots: bool = False,
         _workspace_load_profiler: typing.Any = None,
         _file_backing: FileVersion | None = None,
+        _file_call: FileReplayCall | None = None,
     ) -> None:
         super().__init__(parent)
         initialize_plot_defaults()
@@ -624,6 +634,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             data,
             rad2deg=rad2deg,
             _file_backing=_file_backing,
+            _file_call=_file_call,
             file_path=file_path,
             load_func=load_func,
             preparation_operations=preparation_operations,
@@ -2953,6 +2964,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         *,
         source_replaced: bool = False,
         _file_backing: FileVersion | None = None,
+        _file_call: FileReplayCall | None = None,
         _restore_file_checkpoint: bool = False,
         _keep_layout: bool = True,
     ) -> None:
@@ -2995,17 +3007,26 @@ class ImageSlicerArea(QtWidgets.QWidget):
         data = prepared.data
         self._source_input_dtype = prepared.source_dtype
         self._source_input_layout = SourceLayout(data.name, data.dims)
-        call = None
-        if _file_backing is not None and not rad2deg and not preparation_operations:
+        # Graph results and reloaded arrays already have the recorded units.
+        radian_coords = _angle_coords(data, rad2deg)
+        call = _file_call
+        self._radian_coords = radian_coords if call is None else call.radian_coords
+        if call is None and _file_backing is not None and not preparation_operations:
             resolved = _resolve_load_func(
-                self._load_func, source_input_dtype=self._source_input_dtype
+                self._load_func,
+                source_input_dtype=self._source_input_dtype,
+                radian_coords=self._radian_coords,
             )
             if resolved is not None:
                 call = resolved.replay_call()
         self._file_input = (
             None if _file_backing is None else _FileInput(_file_backing, call)
         )
-        source = _display_source(data.copy(deep=False), rad2deg, auto_compute)
+        source = _display_source(
+            data.copy(deep=False),
+            radian_coords=radian_coords,
+            auto_compute=auto_compute,
+        )
         if data.chunks is not None and source.chunks is None:
             if self._file_path is not None:
                 self._load_preparation_operations += (ComputeOperation(),)
@@ -3128,6 +3149,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         source, state = self._data, self.state
         view, filtered = self._recorded_filter, self._accepted_filter_data
         origin, loader = self._file_input, self._load_func
+        radian_coords = self._radian_coords
         layout = self._source_input_layout
         steps, dtype = self._load_preparation_operations, self._source_input_dtype
 
@@ -3141,6 +3163,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     )
                 self._set_state(state)
                 self._file_input, self._load_func = origin, loader
+                self._radian_coords = radian_coords
                 self._source_input_layout = layout
                 self._load_preparation_operations, self._source_input_dtype = (
                     steps,
@@ -3219,7 +3242,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
             if _file_backing is not None:
                 _file_backing.verify()
             prepared = _single_input(data, self)
-            source = _display_source(prepared.data, rad2deg, auto_compute)
+            radian_coords = _angle_coords(prepared.data, rad2deg)
+            source = _display_source(
+                prepared.data, radian_coords=radian_coords, auto_compute=auto_compute
+            )
             steps = tuple(preparation_operations) or prepared.operations
             if (
                 file_path is not None
@@ -3234,6 +3260,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 file_path=None if file_path is None else pathlib.Path(file_path),
                 load_func=_input_loader(load_func),
                 file_backing=_file_backing,
+                radian_coords=radian_coords,
             )
             manager._operations.replace_frames(
                 {node: frame},
@@ -3555,7 +3582,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             return manager._reload_unavailable_reason_for_target(target)
         return self._local_reload_unavailable_reason()
 
-    def _fetch_for_reload(self, backing: FileVersion | None = None) -> xr.DataArray:
+    def _fetch_for_reload(
+        self, backing: FileVersion | None = None, *, call: FileReplayCall | None = None
+    ) -> xr.DataArray:
         file_path = self._file_path
         load_func = self._load_func
         if file_path is None or load_func is None:
@@ -3571,7 +3600,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             _read_versioned_file(func, file_path, load_func[1], backing),
         )
         data, selection = _select_loaded_file_data(
-            reloaded, load_func[2], backing=backing
+            reloaded,
+            call or load_func[2],
+            backing=backing,
         )
         if selection != load_func[2]:
             self._load_func = (load_func[0], load_func[1], selection)
@@ -3672,9 +3703,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 )
                 if version is not None:
                     kwargs["_file_backing"] = version
-            data = self._fetch_for_reload(version)
+            source = spec.file_load_source if spec is not None else None
+            call = source.replay_call if source is not None else None
+            data = self._fetch_for_reload(version, call=call)
             # Fetching resolves a saved positional selection against the opened file.
             kwargs["load_func"] = self._load_func
+            if call is not None and call.selection.kind != "parsed_index":
+                kwargs["_file_call"] = call
             return data, kwargs, None
         raise RuntimeError("Data cannot be reloaded")
 

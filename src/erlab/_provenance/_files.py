@@ -7,7 +7,7 @@ import pathlib
 import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 import xarray as xr
@@ -376,6 +376,7 @@ class _ResolvedLoadFunc:
     kwargs: dict[str, typing.Any]
     selection: FileDataSelection
     cast_float64: bool
+    radian_coords: tuple[str, ...] = ()
     extension_source_hash: str | None = None
     extension_capability_id: str | None = None
     extension_script: Path | None = None
@@ -406,6 +407,7 @@ class _ResolvedLoadFunc:
             kwargs=_serialize_loader_kwargs(self.kwargs),
             selection=self.selection,
             cast_float64=self.cast_float64,
+            radian_coords=self.radian_coords,
         )
 
     def load_code(
@@ -424,8 +426,9 @@ class _ResolvedLoadFunc:
         call_args = self._call_args(file_path, recorded=backing is not None)
         if backing is not None:
             imports.append("import erlab")
-        if self.kind == "extension_loader" and any(
-            "np." in argument for argument in call_args
+        if self.radian_coords or (
+            self.kind == "extension_loader"
+            and any("np." in argument for argument in call_args)
         ):
             imports.append("import numpy as np")
         call_expr = f"{loader_expr}({', '.join(call_args)})"
@@ -493,6 +496,12 @@ class _ResolvedLoadFunc:
             )
             call_expr = f"erlab.io.read_file_version({', '.join(file_args)})"
         lines.append(f"{assign} = {call_expr}")
+        if self.radian_coords:
+            coords = ", ".join(
+                f"{name!r}: np.rad2deg({assign}[{name!r}])"
+                for name in self.radian_coords
+            )
+            lines.append(f"{assign} = {assign}.assign_coords({{{coords}}})")
         return "\n".join(lines)
 
     def _call_args(self, file_path: Path, *, recorded: bool = False) -> list[str]:
@@ -791,6 +800,7 @@ def _extension_loader_load_code(
         kwargs=_deserialize_loader_kwargs(replay_call.kwargs),
         selection=replay_call.selection,
         cast_float64=replay_call.cast_float64,
+        radian_coords=replay_call.radian_coords,
         extension_source_hash=typing.cast("str", replay_call.source_hash),
         extension_capability_id=typing.cast("str", replay_call.capability_id),
         extension_script=script_path,
@@ -805,6 +815,8 @@ def _resolve_load_func(
     load_func: _LoadFunc | None,
     *,
     source_input_dtype: np.dtype[typing.Any] | str | None = None,
+    radian_coords: tuple[str, ...] = (),
+    previous: FileReplayCall | None = None,
 ) -> _ResolvedLoadFunc | None:
     if load_func is None:
         return None
@@ -815,7 +827,11 @@ def _resolve_load_func(
             "load_func must use a FileDataSelection; integer and mapping "
             "selections are only supported while migrating persisted state"
         )
-    cast_float64 = _needs_float64_cast(source_input_dtype)
+    if previous is None:
+        cast_float64 = _needs_float64_cast(source_input_dtype)
+    else:
+        cast_float64 = previous.cast_float64
+        radian_coords = previous.radian_coords
     if isinstance(loader, str):
         return _ResolvedLoadFunc(
             kind="erlab_loader",
@@ -829,6 +845,7 @@ def _resolve_load_func(
             kwargs=kwargs,
             selection=selection,
             cast_float64=cast_float64,
+            radian_coords=radian_coords,
         )
 
     (
@@ -877,6 +894,7 @@ def _resolve_load_func(
             kwargs=kwargs,
             selection=selection,
             cast_float64=cast_float64,
+            radian_coords=radian_coords,
             extension_source_hash=extension_source_hash,
             extension_capability_id=extension_capability_id,
             extension_script=None if registered is None else registered[0],
@@ -898,6 +916,7 @@ def _resolve_load_func(
             kwargs=kwargs,
             selection=selection,
             cast_float64=cast_float64,
+            radian_coords=radian_coords,
         )
 
     target = _register_local_callable_loader(loader)
@@ -915,6 +934,7 @@ def _resolve_load_func(
         kwargs=kwargs,
         selection=selection,
         cast_float64=cast_float64,
+        radian_coords=radian_coords,
     )
 
 
@@ -967,11 +987,13 @@ def _load_source_details_from_file(
     load_func: _LoadFunc | None,
     *,
     source_input_dtype: np.dtype[typing.Any] | str | None = None,
+    previous: FileReplayCall | None = None,
 ) -> _LoadSourceDetails:
     """Build manager metadata details from ImageTool file-load state."""
     resolved = _resolve_load_func(
         load_func,
         source_input_dtype=source_input_dtype,
+        previous=previous,
     )
     return _load_source_details(file_path, load_func, resolved)
 
@@ -1020,18 +1042,19 @@ def _load_provenance_from_file_details(
     load_func: _LoadFunc | None,
     *,
     source_input_dtype: np.dtype[typing.Any] | str | None = None,
-    cast_float64: bool | None = None,
+    radian_coords: tuple[str, ...] = (),
+    previous: FileReplayCall | None = None,
     replay_steps: Sequence[ReplayStep] = (),
 ) -> ToolProvenanceSpec | None:
     """Build replay provenance whose seed reloads the current data from disk."""
     resolved = _resolve_load_func(
         load_func,
         source_input_dtype=source_input_dtype,
+        radian_coords=radian_coords,
+        previous=previous,
     )
     if resolved is None:
         return None
-    if cast_float64 is not None:
-        resolved = replace(resolved, cast_float64=cast_float64)
     details = _load_source_details(file_path, load_func, resolved)
     seed_code = resolved.load_code(file_path, assign="derived")
     if seed_code is None and resolved.kind != "extension_loader":
@@ -1066,7 +1089,7 @@ def _describe_file_load(load: FileLoad) -> ToolProvenanceSpec:
     spec = _load_provenance_from_file_details(
         pathlib.Path(load.source.path),
         _file_loader(call),
-        cast_float64=call.cast_float64,
+        previous=call,
     )
     if spec is None:
         raise ValueError(f"Cannot describe the recorded load from {load.source.path}")
@@ -1285,20 +1308,24 @@ def _load_file_source_data(
         backing=backing,
         extension_loader_executor=extension_loader_executor,
     )
-    data, _ = _select_loaded_file_data(
-        loaded, call.selection, cast_float64=call.cast_float64, backing=backing
-    )
+    data, _ = _select_loaded_file_data(loaded, call, backing=backing)
     return data
+
+
+def _convert_angles(data: xr.DataArray, radian_coords: tuple[str, ...]) -> xr.DataArray:
+    if not radian_coords:
+        return data
+    return data.assign_coords({name: np.rad2deg(data[name]) for name in radian_coords})
 
 
 def _select_loaded_file_data(
     loaded: typing.Any,
-    selection: FileDataSelection,
+    source: FileReplayCall | FileDataSelection,
     *,
-    cast_float64: bool = False,
     backing: FileVersion | None = None,
 ) -> tuple[xr.DataArray, FileDataSelection]:
     """Transfer the file handle to the selected array or close it on failure."""
+    selection = source.selection if isinstance(source, FileReplayCall) else source
     close = erlab.io.utils._take_file_closer(loaded)
     try:
         if selection.kind == "parsed_index":
@@ -1307,8 +1334,10 @@ def _select_loaded_file_data(
             data = _select_replay_input(loaded, selection)
         if backing is not None:
             data = _guard_file_variables(data, backing)
-        if cast_float64:
-            data = data.astype(np.float64)
+        if isinstance(source, FileReplayCall):
+            if source.cast_float64:
+                data = data.astype(np.float64)
+            data = _convert_angles(data, source.radian_coords)
         if backing is not None:
             backing.verify()
         data.set_close(close)

@@ -341,7 +341,6 @@ class _DataIngressController:
                         source_data
                         if context_operations
                         and not preparation_operations
-                        and not kwargs.get("rad2deg")
                         and kwargs.get("file_path") is not None
                         else None
                     ),

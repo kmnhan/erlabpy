@@ -54,6 +54,7 @@ class _PreparedInputData:
     file_path: Path | None = None
     load_func: _LoadFunc | None = None
     file_backing: FileVersion | None = None
+    radian_coords: tuple[str, ...] = ()
 
 
 class ColorMapState(typing.TypedDict):

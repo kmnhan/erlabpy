@@ -3655,6 +3655,10 @@ class ProvenanceGraph:
             raw = source_data.rename(original.name).transpose(*original.dims)
             if file_data is not None:
                 raw = file_data.copy(deep=False, data=raw.data)
+                if file_load is not None and file_load.call.radian_coords:
+                    from erlab._provenance._files import _convert_angles
+
+                    raw = _convert_angles(raw, file_load.call.radian_coords)
             owned = (
                 checkpoint_data(raw, backing=backing) if file_load is not None else raw
             )

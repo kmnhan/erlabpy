@@ -5,7 +5,6 @@ from __future__ import annotations
 import pathlib
 import typing
 import unicodedata
-from dataclasses import replace
 
 from erlab._provenance import Application, FileLoad, FileVersion
 from erlab._provenance._files import (
@@ -59,10 +58,11 @@ def _add_recorded_file(
         if loader is None:
             raise ReplayGraphError(f"File loader {call.target!r} is unavailable")
         resolved = _resolve_load_func(
-            (loader, _deserialize_loader_kwargs(call.kwargs), call.selection)
+            (loader, _deserialize_loader_kwargs(call.kwargs), call.selection),
+            previous=call,
         )
         if resolved is not None:
-            code = replace(resolved, cast_float64=call.cast_float64).load_code(
+            code = resolved.load_code(
                 pathlib.Path(load.source.path), assign="data", backing=backing
             )
         if code is None:

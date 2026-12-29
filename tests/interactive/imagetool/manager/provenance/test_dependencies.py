@@ -4142,7 +4142,7 @@ def test_set_data_replaces_a_live_calculation(manager_context):
         xr.testing.assert_equal(child.current_source_data(), scan + 11)
 
 
-def _open_in_place(area, path, *, chunked=False):
+def _open_in_place(area, path, *, chunked=False, rad2deg=False):
     from erlab._provenance._files import _capture_loader_file
 
     options = {"engine": "h5netcdf"}
@@ -4155,6 +4155,7 @@ def _open_in_place(area, path, *, chunked=False):
         file_path=path,
         load_func=(loader, options, FileDataSelection(kind="dataarray")),
         _file_backing=backing,
+        rad2deg=rad2deg,
     )
 
 
@@ -4206,6 +4207,48 @@ def test_opening_a_file_replaces_the_result_before_notifying_readers(
         xr.testing.assert_identical(
             target.current_source_data(), (other + 20).astype(float)
         )
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_file_replay_converts_the_new_angle_grid(
+    manager_context, tmp_path, monkeypatch, reopen
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    angles = np.array([0.0, 0.2, 0.4], dtype=np.float32)
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        coords={"angle": angles, "eV": np.arange(4.0)},
+        name="scan",
+    )
+    path = tmp_path / "angles.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        _open_in_place(manager.get_imagetool(0).slicer_area, path, rad2deg=("angle",))
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        xr.testing.assert_identical(
+            tools[1].data, scan.assign_coords(angle=np.rad2deg(angles)) * 2
+        )
+
+        if reopen:
+            _reopen_history(manager, 1, tmp_path / "angles.itws")
+        replacement = scan.assign_coords(angle=angles + 0.5)
+        replacement.to_netcdf(path, engine="h5netcdf")
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_choose_reload_commit",
+            lambda updates: "replace",
+        )
+        assert manager._operations.update(tools[1].uid, reload=True)
+        expected = replacement.assign_coords(angle=np.rad2deg(angles + 0.5))
+        xr.testing.assert_identical(tools[0].data, expected)
+        xr.testing.assert_identical(tools[1].data, expected * 2)
+        code = manager._node_for_target(0).load_source_code()
+        assert code is not None
+        xr.testing.assert_identical(_exec_generated_code(code, {})["data"], expected)
 
 
 def test_rejecting_a_file_restores_the_selected_input(

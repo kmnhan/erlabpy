@@ -43,6 +43,7 @@ import erlab.interactive.imagetool.manager._workspace._arrays as workspace_array
 from erlab._provenance._files import (
     _default_load_source_name,
     _deserialize_loader_kwargs,
+    _file_loader,
     _file_path_stem,
     _load_source_details_from_file,
     _load_source_details_from_provenance,
@@ -1532,13 +1533,13 @@ class _ManagedWindowNode(QtCore.QObject):
         *,
         flush_deferred_restore: bool = True,
     ) -> _LoadSourceDetails | None:
-        if self.imagetool is not None:
-            file_path = self.slicer_area._file_path
-            if file_path is not None:
+        if self.is_imagetool and self.uid in self.graph:
+            frame, _ = self.graph.frame_input(self.uid)
+            if (load := self.graph.recorded_load(frame)) is not None:
                 return _load_source_details_from_file(
-                    file_path,
-                    self.slicer_area._load_func,
-                    source_input_dtype=self._load_source_input_dtype(),
+                    pathlib.Path(load.source.path),
+                    _file_loader(load.call),
+                    previous=load.call,
                 )
         provenance_spec = self.manager._operations.history_spec(
             self, passive=not flush_deferred_restore
@@ -1547,6 +1548,14 @@ class _ManagedWindowNode(QtCore.QObject):
             return _load_source_details_from_provenance(
                 provenance_spec.file_load_source
             )
+        if self.imagetool is not None:
+            file_path = self.slicer_area._file_path
+            if file_path is not None:
+                return _load_source_details_from_file(
+                    file_path,
+                    self.slicer_area._load_func,
+                    source_input_dtype=self._load_source_input_dtype(),
+                )
         return self._pending_workspace_load_source_details()
 
     def _pending_workspace_load_source_details(self) -> _LoadSourceDetails | None:

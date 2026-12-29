@@ -13889,15 +13889,21 @@ def test_reload_recalibrated_scan_on_fixed_grid(
             assert fork.slicer_area.get_current_index(0) == 0
 
 
-@pytest.mark.parametrize("dtype", ["int16", "uint16", "float32"])
+@pytest.mark.parametrize(
+    ("dtype", "rad2deg"),
+    [("int16", False), ("uint16", False), ("float32", False), ("int16", True)],
+)
 def test_acquisition_edit_keeps_file_cast(
-    manager_context, tmp_path, monkeypatch, dtype
+    manager_context, tmp_path, monkeypatch, dtype, rad2deg
 ):
     from erlab._provenance._checkpoint import FileVersion
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
     source = xr.DataArray(
-        np.full((3, 4), 2000, dtype=dtype), dims=("x", "y"), name="scan"
+        np.full((3, 4), 2000, dtype=dtype),
+        dims=("phi", "eV"),
+        coords={"phi": [0.0, 0.2, 0.4]},
+        name="scan",
     )
     path = tmp_path / "scan.h5"
     source.to_netcdf(path, engine="h5netcdf")
@@ -13913,6 +13919,7 @@ def test_acquisition_edit_keeps_file_cast(
             {
                 "_file_backing": FileVersion.capture(path),
                 "file_path": path,
+                "rad2deg": rad2deg,
                 "load_func": (
                     xr.load_dataarray,
                     {"engine": "h5netcdf"},
@@ -13932,8 +13939,15 @@ def test_acquisition_edit_keeps_file_cast(
             )
             * 100
         )
+        if rad2deg:
+            expected = expected.assign_coords(phi=np.rad2deg(source.phi))
         xr.testing.assert_identical(tools[1].data, expected)
         assert tools[1].data.dtype == expected.dtype
+        monkeypatch.setattr(
+            QtWidgets.QInputDialog,
+            "getText",
+            lambda *a, **kw: pytest.fail("File input requested a checkpoint name"),
+        )
         copied = []
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
         manager._set_metadata_node(manager._node_for_target(1))

@@ -4336,7 +4336,7 @@ class _ProvenanceEditController:
         else:
             from erlab.interactive.imagetool.viewer import _display_source
 
-            data = _display_source(data, False, False)
+            data = _display_source(data, auto_compute=False)
             if data.chunks is not None and not ChunkOperation.is_final_step(normalized):
                 data = data.compute()
             key = store.add(

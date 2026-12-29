@@ -2482,6 +2482,9 @@ class FileReplayCall(pydantic.BaseModel):
     kwargs: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
     selection: FileDataSelection
     cast_float64: bool = False
+    radian_coords: tuple[str, ...] = pydantic.Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     model_config = pydantic.ConfigDict(
         frozen=True,

@@ -283,10 +283,13 @@ class BaseImageTool(QtWidgets.QMainWindow):
                 ReplayStep(operation=operation, input_policy="current")
                 for operation in self.slicer_area._load_preparation_operations
             )
+        origin = self.slicer_area._file_input
         provenance_spec = _load_provenance_from_file_details(
             file_path,
             self.slicer_area._load_func,
+            previous=origin.call if origin is not None else None,
             source_input_dtype=self.slicer_area._source_input_dtype,
+            radian_coords=self.slicer_area._radian_coords,
             replay_steps=replay_steps,
         )
         self.set_provenance_spec(provenance_spec)

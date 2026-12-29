@@ -5561,8 +5561,9 @@ def test_itool_save_preserves_filter_state_and_exports_displayed_data(
     win.close()
 
 
+@pytest.mark.parametrize("convert_angles", [False, True])
 def test_saved_filtered_file_data_reloads_by_reapplying_filter(
-    qtbot, tmp_path: pathlib.Path
+    qtbot, tmp_path: pathlib.Path, convert_angles: bool
 ) -> None:
     file_path = tmp_path / "scan.h5"
     data = xr.DataArray(
@@ -5571,6 +5572,8 @@ def test_saved_filtered_file_data_reloads_by_reapplying_filter(
         coords={"x": np.arange(5, dtype=float), "y": np.arange(5, dtype=float)},
         name="scan",
     )
+    if convert_angles:
+        data = data.assign_coords(x=np.deg2rad(data.x))
     updated = data + 100.0
     data.to_netcdf(file_path, engine="h5netcdf")
     operation = GaussianFilterOperation(sigma={"x": 1.0})
@@ -5578,6 +5581,7 @@ def test_saved_filtered_file_data_reloads_by_reapplying_filter(
     win = ImageTool(
         data,
         file_path=file_path,
+        rad2deg=("x",) if convert_angles else False,
         load_func=(
             xr.load_dataarray,
             {"engine": "h5netcdf"},
@@ -5594,6 +5598,8 @@ def test_saved_filtered_file_data_reloads_by_reapplying_filter(
     with qtbot.wait_signal(restored.slicer_area.sigDataChanged):
         restored.slicer_area.reload()
 
+    if convert_angles:
+        updated = updated.assign_coords(x=np.rad2deg(updated.x))
     expected = operation.apply(updated)
     xarray.testing.assert_identical(restored.slicer_area.data, expected)
 
@@ -9130,7 +9136,7 @@ def test_imagetool_rejects_canceled_input_preparation(monkeypatch) -> None:
         ImageTool(xr.DataArray([1.0]))
 
 
-def test_set_data_rad2deg_converts_angle_coords(qtbot) -> None:
+def test_set_data_rad2deg_converts_angle_coords(qtbot, tmp_path) -> None:
     data = xr.DataArray(
         np.arange(15, dtype=np.float32).reshape((3, 5)),
         dims=("phi", "eV"),
@@ -9146,8 +9152,20 @@ def test_set_data_rad2deg_converts_angle_coords(qtbot) -> None:
         win.show()
         win.activateWindow()
 
-    win.slicer_area.set_data(data, rad2deg=True)
-
+    path = tmp_path / "angles.h5"
+    data.to_netcdf(path, engine="h5netcdf")
+    win.slicer_area.set_data(
+        data,
+        rad2deg=True,
+        file_path=path,
+        load_func=(
+            xr.load_dataarray,
+            {"engine": "h5netcdf"},
+            FileDataSelection(kind="dataarray"),
+        ),
+    )
+    np.testing.assert_allclose(win.slicer_area._data["phi"].values, [0.0, 30.0, 60.0])
+    win.slicer_area.reload()
     np.testing.assert_allclose(win.slicer_area._data["phi"].values, [0.0, 30.0, 60.0])
     win.close()
 

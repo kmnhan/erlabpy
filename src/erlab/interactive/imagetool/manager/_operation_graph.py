@@ -1676,7 +1676,9 @@ class _ManagedOperations(QtCore.QObject):
         load = None
         if all(op.frame_action() == "storage" for op in prepared.operations):
             resolved = _resolve_load_func(
-                loader, source_input_dtype=prepared.source_dtype
+                loader,
+                source_input_dtype=prepared.source_dtype,
+                radian_coords=prepared.radian_coords,
             )
             if resolved is not None:
                 load = self._file_origin(str(path), resolved.replay_call())
@@ -1691,6 +1693,7 @@ class _ManagedOperations(QtCore.QObject):
                 path,
                 loader,
                 source_input_dtype=prepared.source_dtype,
+                radian_coords=prepared.radian_coords,
                 replay_steps=tuple(
                     ReplayStep(operation=op, input_policy="current")
                     for op in prepared.operations
@@ -2979,6 +2982,7 @@ class _ManagedOperations(QtCore.QObject):
                 options.update(
                     file_path=pathlib.Path(load.source.path),
                     load_func=_file_loader(load.call),
+                    _file_call=load.call,
                     _file_backing=update.revision.backing,
                 )
                 if node is not None:
@@ -3031,10 +3035,6 @@ class _ManagedOperations(QtCore.QObject):
                     detach=True,
                     file_options=options,
                 )
-            if isinstance(load, FileLoad):
-                origin = node.slicer_area._file_input
-                if origin is not None:
-                    node.slicer_area._file_input = replace(origin, call=load.call)
         if update.revision.revision_id not in self.revisions:
             self.revisions.adopt_result(
                 update.revision.revision_id,
