@@ -6401,6 +6401,9 @@ class AssignCoordsDialog(DataTransformDialog):
         if apply_button is not None:  # pragma: no branch
             apply_button.setObjectName("coordinateEditorApplyButton")
             self._default_apply_text = apply_button.text()
+        self._assignment: AssignScalarCoordOperation | AssignCoord1DOperation | None = (
+            None
+        )
         self._mode_tabs = QtWidgets.QTabWidget(self)
         self._mode_tabs.setObjectName("coordinateEditorModeTabs")
         self._mode_tabs.setUsesScrollButtons(False)
@@ -6481,7 +6484,10 @@ class AssignCoordsDialog(DataTransformDialog):
         self._add_value_stack.addWidget(literal_widget)
         add_layout.addRow(self._add_value_stack)
 
-        self._mode_tabs.addTab(add_widget, "Add Coordinate")
+        self._mode_tabs.addTab(
+            add_widget,
+            "Assign Coordinate" if self.is_provenance_edit_mode else "Add Coordinate",
+        )
         self._add_reference_changed()
         self._sync_add_widgets()
 
@@ -6662,6 +6668,20 @@ class AssignCoordsDialog(DataTransformDialog):
             )
         return values, dim
 
+    def _edited_assignment(
+        self, name: str
+    ) -> AssignScalarCoordOperation | AssignCoord1DOperation | None:
+        """Only an edit of the same assignment can replace a coordinate."""
+        original = self._assignment
+        if original is None or str(original.coord_name) != name:
+            return None
+        scalar = self._add_kind_combo.currentText() == "Scalar"
+        return (
+            original
+            if scalar == isinstance(original, AssignScalarCoordOperation)
+            else None
+        )
+
     @QtCore.Slot()
     def accept(self) -> None:
         if self._mode_tabs.currentIndex() == 2 and not self._selected_remove_coords:
@@ -6684,7 +6704,9 @@ class AssignCoordsDialog(DataTransformDialog):
             )
             return
 
-        if name in self.data.dims or name in self.data.coords:
+        if (
+            name in self.data.dims or name in self.data.coords
+        ) and self._edited_assignment(name) is None:
             QtWidgets.QMessageBox.warning(
                 self,
                 "Duplicate Name",
@@ -6712,17 +6734,22 @@ class AssignCoordsDialog(DataTransformDialog):
         if self._mode_tabs.currentIndex() == 1:
             values, dim = self._add_coord_values()
             name = self._add_name_edit.text().strip()
+            original = self._edited_assignment(name)
             if dim is None:
                 return AssignScalarCoordOperation(
                     coord_name=name,
                     value=values,
-                    add_only=True,
+                    add_only=original is None,
+                    per_frame=isinstance(original, AssignScalarCoordOperation)
+                    and original.per_frame,
                 )
             return AssignCoord1DOperation(
                 coord_name=name,
                 dim=dim,
                 values=values,
-                add_only=True,
+                add_only=original is None,
+                preserve_order=not isinstance(original, AssignCoord1DOperation)
+                or original.preserve_order,
             )
         if self.coord_widget.use_affine_transform:
             return AffineCoordOperation(
@@ -6741,6 +6768,15 @@ class AssignCoordsDialog(DataTransformDialog):
         self,
         operation: ToolProvenanceOperation,
     ) -> None:
+        self._assignment = (
+            operation
+            if self.is_provenance_edit_mode
+            and isinstance(
+                operation, AssignScalarCoordOperation | AssignCoord1DOperation
+            )
+            and not operation.add_only
+            else None
+        )
         if isinstance(operation, DropScalarCoordsOperation):
             for name in operation.names:
                 if name not in self._remove_coord_items:
@@ -6888,6 +6924,7 @@ class AssignAttrsDialog(DataTransformDialog):
 
     def setup_widgets(self) -> None:
         self._original_attrs = dict(self.data.attrs)
+        self._per_frame = False
         self.table = QtWidgets.QTableWidget()
         self.table.setColumnCount(3)
         self.table.setHorizontalHeaderLabels(["Name", "Type", "Value"])
@@ -7025,7 +7062,9 @@ class AssignAttrsDialog(DataTransformDialog):
     def source_transform_operation(
         self,
     ) -> ToolProvenanceOperation:
-        return AssignAttrsOperation(attrs=self._changed_attrs)
+        return AssignAttrsOperation(
+            attrs=self._changed_attrs, per_frame=self._per_frame
+        )
 
     def restore_transform_operation(
         self,
@@ -7036,6 +7075,7 @@ class AssignAttrsDialog(DataTransformDialog):
             AssignAttrsOperation,
         ):
             return
+        self._per_frame = self.is_provenance_edit_mode and operation.per_frame
         row_by_key = {self._row_key(row): row for row in range(self.table.rowCount())}
         for key, value in operation.attrs.items():
             row = row_by_key.get(key)

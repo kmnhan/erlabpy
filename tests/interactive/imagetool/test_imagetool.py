@@ -12594,6 +12594,33 @@ def test_transform_dialog_restore_operation_roundtrip(
     win.close()
 
 
+def test_coordinate_edit_can_replace_only_its_recorded_coordinate(qtbot, monkeypatch):
+    data = _restore_dialog_data()
+    win = itool(data, execute=False)
+    qtbot.addWidget(win)
+    dialog = AssignCoordsDialog(win.slicer_area, provenance_edit_mode=True)
+    qtbot.addWidget(dialog)
+    original = AssignCoord1DOperation(
+        coord_name="x", dim="x", values=[0.0, 1.0, 3.0, 2.0], preserve_order=False
+    )
+    dialog.restore_transform_operation(original)
+    warnings = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "warning", lambda *_: warnings.append(True)
+    )
+    dialog._add_name_edit.setText("kx")
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Rejected
+    assert warnings
+
+    dialog._add_name_edit.setText("x")
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    xr.testing.assert_identical(
+        dialog.source_transform_operation().apply(data), original.apply(data)
+    )
+
+
 def test_aggregate_edit_preserves_recorded_dimension_order(qtbot) -> None:
     data = _restore_dialog_data().expand_dims(z=[0.0, 1.0])
     win = itool(data, execute=False)

@@ -603,6 +603,58 @@ def test_metadata_batch_rolls_back_after_last_install(
             )
 
 
+@pytest.mark.parametrize(
+    ("field", "first", "edited"),
+    [
+        (MetadataField(kind="attribute", name="sample"), "first", "second"),
+        (MetadataField(kind="coordinate", name="hv"), 20.0, 35.0),
+    ],
+)
+def test_editing_a_frame_correction_keeps_it_on_the_next_scan(
+    manager_context, accept_dialog, field, first, edited
+):
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        coords={"hv": 15.0},
+        attrs={"sample": "raw"},
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        node = manager._node_for_target(0)
+        assert manager._metadata_editor.apply_edits(
+            {0: (MetadataCellEdit(field, first),)}
+        )
+        manager._set_metadata_node(node)
+        (row,) = (row for row in node.derivation_display_rows if row.application_id)
+
+        def change_setting(dialog):
+            if field.kind == "attribute":
+                assert isinstance(dialog, imagetool_dialogs.AssignAttrsDialog)
+                index = next(
+                    i
+                    for i in range(dialog.table.rowCount())
+                    if dialog._row_key(i) == field.name
+                )
+                dialog.table.item(index, 2).setText(str(edited))
+            else:
+                assert isinstance(dialog, imagetool_dialogs.AssignCoordsDialog)
+                dialog._add_literal_edit.setText(str(edited))
+
+        editor = manager._provenance_edit_controller
+        accept_dialog(lambda: editor.edit_row(row), pre_call=change_setting)
+        expected = (
+            scan.assign_attrs(sample=edited)
+            if field.kind == "attribute"
+            else scan.assign_coords(hv=edited)
+        )
+        xr.testing.assert_identical(node.current_source_data(), expected)
+        manager._data_replace([scan.copy(data=scan.values + 10)], [0])
+        xr.testing.assert_identical(
+            node.current_source_data(), expected.copy(data=scan.values + 10)
+        )
+
+
 def test_edited_selection_runs_its_filter_once(manager_context, monkeypatch):
     scan = xr.DataArray(np.arange(24.0).reshape(2, 3, 4) ** 2 + 1, dims=("z", "x", "y"))
     original = selection(IselOperation(kwargs={"z": 0}))
