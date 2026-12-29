@@ -87,11 +87,13 @@ if typing.TYPE_CHECKING:
     )
     from erlab._provenance._model import (
         FileReplayCall,
+        ReorderPlan,
         ScriptInput,
         ScriptInputDataRole,
         ToolOutputEdit,
         ToolProvenanceOperation,
         ToolProvenanceSpec,
+        _ProvenanceReorderSection,
         _ProvenanceStepRef,
     )
     from erlab._provenance._operations import (
@@ -1282,7 +1284,7 @@ class HistoryChange:
     changed_inputs: dict[str, Follow] = field(default_factory=dict)
     file_load: FileLoad | None = None
     group_operations: tuple[ToolProvenanceOperation, ...] = ()
-    order: tuple[str, ...] = ()
+    order: ReorderPlan = field(default_factory=dict)
     replacements: dict[str, ToolProvenanceOperation | None] = field(
         default_factory=dict
     )
@@ -2407,7 +2409,7 @@ class ProvenanceGraph:
         )
 
     def edit_versions(
-        self, uid: str, spec: ToolProvenanceSpec, scope: str
+        self, uid: str, spec: ToolProvenanceSpec | None, scope: str
     ) -> tuple[DeclaredInput, ...]:
         """Identify just the live values an open history dialog depends on."""
         inputs = {Follow(uid): None}
@@ -2416,7 +2418,7 @@ class ProvenanceGraph:
             if source is None:
                 raise RuntimeError("The selection has no parent ImageTool.")
             inputs[source] = None
-        if spec.replay_inputs:
+        if spec is not None and spec.replay_inputs:
             for item in self._program_inputs(spec.replay_inputs, recorded=True):
                 inputs[item.source] = None
         return tuple(self.selection_input(source) for source in inputs)
@@ -6111,6 +6113,26 @@ class ProvenanceGraph:
             recipe = self._revisions[key].recipe
         return tuple(reversed(steps))
 
+    def _step_operations(
+        self, steps: Sequence[str]
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        return tuple(
+            typing.cast("Application", self._revisions[key].record.producer).operation
+            for key in steps
+        )
+
+    def reorder_sections(
+        self, uid: str, program: ToolProvenanceSpec | None = None
+    ) -> tuple[_ProvenanceReorderSection, ...]:
+        """Show only moves that the current graph or program can accept."""
+        from erlab._provenance._model import reorder_sections
+
+        if program is not None:
+            return reorder_sections(
+                program.operations, fixed_ref=self.active_filter_ref(uid, program)
+            )
+        return reorder_sections(self._step_operations(self.reorderable_steps(uid)))
+
     def _unary_edits(
         self, change: HistoryChange
     ) -> dict[EarlierStep, _EditedCalculation] | _RetainedCalculation:
@@ -6122,13 +6144,10 @@ class ProvenanceGraph:
             return _RetainedCalculation(entry.source_revision_id, entry.recipe)
         steps = self.reorderable_steps(change.entry_id)
         if change.action == "reorder":
-            if (
-                not steps
-                or len(steps) != len(change.order)
-                or set(steps) != set(change.order)
-            ):
-                raise ValueError("The calculation changed. Reopen the reorder dialog.")
-            order = change.order
+            from erlab._provenance._model import reorder_indices
+
+            indices = reorder_indices(self._step_operations(steps), change.order)
+            order = tuple(steps[index] for index in indices)
             positions = steps
         else:
             if not change.replacements.keys() <= set(steps):

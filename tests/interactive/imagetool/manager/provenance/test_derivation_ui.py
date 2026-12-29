@@ -38,6 +38,7 @@ from erlab._provenance._model import (
     compose_full_provenance,
     full_data,
     public_data,
+    reorder_sections,
     script,
     stamp_operation_group,
 )
@@ -2031,8 +2032,8 @@ def test_manager_provenance_reorder_requires_available_replay(
             *steps,
         ),
     )
-    assert all(spec._reorder_sections() for spec in unavailable_specs)
-    assert trusted_script._reorder_sections()
+    assert all(reorder_sections(spec.operations) for spec in unavailable_specs)
+    assert reorder_sections(trusted_script.operations)
 
     with manager_context() as manager:
         tool = typing.cast(
@@ -2472,9 +2473,14 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
 
         manager._update_info(uid=root.uid)
         assert manager._provenance_edit_controller.can_reorder_steps() == (True, "")
-        first, second = graph.reorderable_steps(root.uid)
+        (section,) = graph.reorder_sections(root.uid)
+        order = {section.ref: tuple(block.ref for block in reversed(section.blocks))}
         graph.change_history(
-            (HistoryChange(root.uid, second, "reorder", order=(second, first)),)
+            (
+                HistoryChange(
+                    root.uid, graph.source_revision(root.uid), "reorder", order=order
+                ),
+            )
         )
         raw, edited, filtered = graph.recorded_lineage(graph.current_revision(root.uid))
         assert not graph.has_display_filter(edited.revision_id)
@@ -2541,7 +2547,7 @@ def test_manager_provenance_reorder_session_rejects_each_stale_input(
         node_uid=child.uid,
         scope=scope,
         spec=spec,
-        sections=controller._reorder_sections(child, spec, scope),
+        sections=manager._operations.graph.reorder_sections(child.uid, spec),
         versions=manager._operations.graph.edit_versions(child.uid, spec, scope),
     )
     assert session.sections
@@ -2638,7 +2644,7 @@ def test_manager_provenance_reorder_dialog_controls_and_drop_boundaries(
             ReplayStep(operation=AssignAttrsOperation(attrs={"fourth": True})),
         ),
     )
-    sections = spec._reorder_sections()
+    sections = reorder_sections(spec.operations)
     assert len(sections) == 3
 
     dialog = _ProvenanceReorderDialog(
@@ -2813,7 +2819,7 @@ def test_manager_provenance_reorder_list_models_keep_atomic_rows(
         *grouped,
         AssignAttrsOperation(attrs={"third": True}),
     )
-    section = operation_spec._reorder_sections()[0]
+    section = reorder_sections(operation_spec.operations)[0]
     model = _ProvenanceReorderListModel(section)
     assert model.rowCount() == 2
     assert model.rowCount(model.index(0, 0)) == 0

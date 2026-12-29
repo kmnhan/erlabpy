@@ -9668,13 +9668,15 @@ def test_reorder_preserves_each_operation_and_follows_the_next_scan(graph):
 
     scan = xr.DataArray([1.0, 4.0], dims="x")
     graph.add_source("scan", scan)
-    first = graph.derive(
+    graph.derive(
         "out", Recipe.bind(ArithmeticOperation.from_scalar("+", 1), Follow("scan"))
     )
     second = graph.replace(
         "out", Recipe.bind(ArithmeticOperation.from_scalar("*", 2), Follow("out"))
     )
-    change = HistoryChange("out", second, "reorder", order=(second, first))
+    (section,) = graph.reorder_sections("out")
+    order = {section.ref: tuple(block.ref for block in reversed(section.blocks))}
+    change = HistoryChange("out", second, "reorder", order=order)
     graph.adopt_checkpoint("scan", "next", scan + 3)
     graph.change_history((change,))
     key = graph.current_revision("out")

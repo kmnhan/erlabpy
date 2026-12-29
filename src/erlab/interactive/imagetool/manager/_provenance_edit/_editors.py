@@ -10,6 +10,7 @@ from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive.utils
+from erlab._provenance._model import operation_block_ref
 from erlab._provenance._operations import (
     ConcatOperation,
     PythonOperation,
@@ -456,7 +457,7 @@ def _dialog_match_for_operation_ref(
     # An assignment can also belong to a conversion. Give the group editor
     # only the ordered members of this block. It can reject the calculation,
     # but cannot extend it to adjacent steps or select a subset.
-    block = spec._operation_block_ref(ref)
+    block = operation_block_ref(spec.operations, ref)
     if block is None:
         return None
     members = spec.operations[block.start : block.stop]

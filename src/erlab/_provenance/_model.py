@@ -3127,6 +3127,181 @@ class _ScriptContextBinding(pydantic.BaseModel):
         return tuple(names)
 
 
+def _operation_is_reorderable(operation: ToolProvenanceOperation) -> bool:
+    if not _operation_is(operation, "script_code"):
+        return operation.live_applicable
+    return bool(
+        getattr(operation, "copyable", False) and getattr(operation, "code", None)
+    )
+
+
+def operation_reorder_entry(
+    operation: ToolProvenanceOperation,
+) -> DerivationEntry | None:
+    """Return the stable reorder-dialog entry for one stored operation.
+
+    This intentionally excludes only operations that are structurally internal or
+    explicitly hidden. Context-dependent display cleanup, such as eliding a no-op
+    transpose or squeeze, must not change reorder boundaries.
+    """
+    entry = operation.derivation_entry()
+    if _operation_is(operation, "script_code"):
+        if not getattr(operation, "visible", True):
+            return None
+        if entry.code in {
+            "derived = derived.isel()",
+            "derived = derived.qsel()",
+            "derived = derived.sel()",
+        }:
+            return None
+    elif _operation_is(operation, "qsel", "isel", "sel"):
+        if not getattr(operation, "decoded_kwargs", {}):
+            return None
+    elif _operation_is(operation, "rename", "source_view"):
+        return None
+    return entry
+
+
+def operation_block_ref(
+    operations: Sequence[ToolProvenanceOperation],
+    ref: _ProvenanceStepRef,
+) -> _ProvenanceOperationBlockRef | None:
+    """Return the complete structural block containing an operation row."""
+    if ref.kind != "operation" or ref.operation_index is None:
+        return None
+    operation_index = ref.operation_index
+    if not 0 <= operation_index < len(operations):
+        return None
+    operation = operations[operation_index]
+    if operation.group is None:
+        return _ProvenanceOperationBlockRef(
+            operation_index,
+            operation_index + 1,
+        )
+    group_range = operation_group_range(operations, operation_index)
+    if group_range is None:
+        return None
+    return _ProvenanceOperationBlockRef(*group_range)
+
+
+def operation_block_refs(
+    operations: Sequence[ToolProvenanceOperation],
+) -> tuple[_ProvenanceOperationBlockRef, ...]:
+    """Return every complete group and ungrouped operation in recipe order."""
+    blocks: list[_ProvenanceOperationBlockRef] = []
+    operation_index = 0
+    while operation_index < len(operations):
+        ref = operation_block_ref(
+            operations, _ProvenanceStepRef("operation", operation_index=operation_index)
+        )
+        if ref is None:
+            operation_index += 1
+            continue
+        blocks.append(ref)
+        operation_index = ref.stop
+    return tuple(blocks)
+
+
+def _reorderable_operation_blocks(
+    operations: Sequence[ToolProvenanceOperation],
+    *,
+    fixed_ref: _ProvenanceStepRef | None = None,
+) -> tuple[_ProvenanceReorderBlock, ...]:
+    """Return the structural atomic operation blocks in the flat recipe.
+
+    Operation identity, grouping, and reorder visibility come directly from the
+    stored provenance. Display streamlining and the hierarchical ``display_rows()``
+    representation are deliberately not part of reorder planning.
+    """
+    reorder_entries = tuple(
+        operation_reorder_entry(operation) for operation in operations
+    )
+    blocks: list[_ProvenanceReorderBlock] = []
+    for block_ref in operation_block_refs(operations):
+        start, stop = block_ref.start, block_ref.stop
+        entries = tuple(
+            entry
+            for index in range(start, stop)
+            if (entry := reorder_entries[index]) is not None
+        )
+        if not entries:
+            continue
+        if (
+            fixed_ref is not None
+            and fixed_ref.operation_index is not None
+            and start <= fixed_ref.operation_index < stop
+        ) or any(
+            not _operation_is_reorderable(item) for item in operations[start:stop]
+        ):
+            continue
+        blocks.append(
+            _ProvenanceReorderBlock(
+                block_ref,
+                entries,
+            )
+        )
+    return tuple(blocks)
+
+
+def reorder_sections(
+    operations: Sequence[ToolProvenanceOperation],
+    *,
+    fixed_ref: _ProvenanceStepRef | None = None,
+) -> tuple[_ProvenanceReorderSection, ...]:
+    """Return contiguous flat operation sections safe to permute."""
+    segments: list[list[_ProvenanceReorderBlock]] = []
+    for block in _reorderable_operation_blocks(operations, fixed_ref=fixed_ref):
+        if not segments or segments[-1][-1].ref.stop != block.ref.start:
+            segments.append([block])
+        else:
+            segments[-1].append(block)
+    movable_segments = [segment for segment in segments if len(segment) >= 2]
+    return tuple(
+        _ProvenanceReorderSection(
+            ref=_ProvenanceReorderSectionRef(
+                segment[0].ref.start,
+                segment[-1].ref.stop,
+            ),
+            label=(
+                "Steps"
+                if len(movable_segments) == 1
+                else f"Steps — section {segment_index}"
+            ),
+            blocks=tuple(segment),
+        )
+        for segment_index, segment in enumerate(movable_segments, start=1)
+    )
+
+
+ReorderPlan: typing.TypeAlias = Mapping[
+    _ProvenanceReorderSectionRef, Sequence[_ProvenanceOperationBlockRef]
+]
+
+
+def reorder_indices(
+    operations: Sequence[ToolProvenanceOperation],
+    orders: ReorderPlan,
+    *,
+    fixed_ref: _ProvenanceStepRef | None = None,
+) -> list[int]:
+    """Resolve requested moves against the actual groups and fixed operations."""
+    sections = reorder_sections(operations, fixed_ref=fixed_ref)
+    if not sections or set(orders) != {section.ref for section in sections}:
+        raise ValueError("Provenance reorder plan does not match its sections")
+    indices = list(range(len(operations)))
+    for section in sections:
+        expected = {block.ref for block in section.blocks}
+        requested = tuple(orders[section.ref])
+        if len(requested) != len(expected) or set(requested) != expected:
+            raise ValueError(
+                "Provenance reorder plan must contain every block exactly once"
+            )
+        indices[section.ref.start : section.ref.stop] = [
+            index for block in requested for index in range(block.start, block.stop)
+        ]
+    return indices
+
+
 class ToolProvenanceSpec(pydantic.BaseModel):
     """Describe the input to a tool or the recorded result of a calculation.
 
@@ -3883,232 +4058,11 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         }
         return tuple(item for item in self.script_inputs if item.name in input_names)
 
-    @staticmethod
-    def _operation_is_reorderable(operation: ToolProvenanceOperation) -> bool:
-        if not _operation_is(operation, "script_code"):
-            return operation.live_applicable
-        return bool(
-            getattr(operation, "copyable", False) and getattr(operation, "code", None)
-        )
-
-    @staticmethod
-    def _operation_reorder_entry(
-        operation: ToolProvenanceOperation,
-    ) -> DerivationEntry | None:
-        """Return the stable reorder-dialog entry for one stored operation.
-
-        This intentionally excludes only operations that are structurally internal or
-        explicitly hidden. Context-dependent display cleanup, such as eliding a no-op
-        transpose or squeeze, must not change reorder boundaries.
-        """
-        entry = operation.derivation_entry()
-        if _operation_is(operation, "script_code"):
-            if not getattr(operation, "visible", True):
-                return None
-            if entry.code in {
-                "derived = derived.isel()",
-                "derived = derived.qsel()",
-                "derived = derived.sel()",
-            }:
-                return None
-        elif _operation_is(operation, "qsel", "isel", "sel"):
-            if not getattr(operation, "decoded_kwargs", {}):
-                return None
-        elif _operation_is(operation, "rename", "source_view"):
-            return None
-        return entry
-
-    def _operation_block_ref(
-        self,
-        ref: _ProvenanceStepRef,
-    ) -> _ProvenanceOperationBlockRef | None:
-        """Return the complete structural block containing an operation row."""
-        if ref.kind != "operation" or ref.operation_index is None:
-            return None
-        operation_index = ref.operation_index
-        if not 0 <= operation_index < len(self.operations):
-            return None
-        operation = self.operations[operation_index]
-        if operation.group is None:
-            return _ProvenanceOperationBlockRef(
-                operation_index,
-                operation_index + 1,
-            )
-        group_range = operation_group_range(self.operations, operation_index)
-        if group_range is None:
-            return None
-        return _ProvenanceOperationBlockRef(*group_range)
-
-    def _operation_block_refs(self) -> tuple[_ProvenanceOperationBlockRef, ...]:
-        """Return every complete group and ungrouped operation in recipe order."""
-        blocks: list[_ProvenanceOperationBlockRef] = []
-        operation_index = 0
-        while operation_index < len(self.operations):
-            ref = self._operation_block_ref(
-                _ProvenanceStepRef("operation", operation_index=operation_index)
-            )
-            if ref is None:
-                operation_index += 1
-                continue
-            blocks.append(ref)
-            operation_index = ref.stop
-        return tuple(blocks)
-
-    def _reorderable_operation_blocks(
-        self,
-        *,
-        fixed_refs: Collection[_ProvenanceStepRef] = (),
-    ) -> tuple[_ProvenanceReorderBlock, ...]:
-        """Return the structural atomic operation blocks in the flat recipe.
-
-        Operation identity, grouping, and reorder visibility come directly from the
-        stored provenance. Display streamlining and the hierarchical ``display_rows()``
-        representation are deliberately not part of reorder planning.
-        """
-        fixed_ref_set = set(fixed_refs)
-        operations = self.operations
-        reorder_entries = tuple(
-            self._operation_reorder_entry(operation) for operation in operations
-        )
-        blocks: list[_ProvenanceReorderBlock] = []
-        for block_ref in self._operation_block_refs():
-            start, stop = block_ref.start, block_ref.stop
-            entries = tuple(
-                entry
-                for index in range(start, stop)
-                if (entry := reorder_entries[index]) is not None
-            )
-            if not entries:
-                continue
-            block_refs = {
-                _ProvenanceStepRef("operation", operation_index=index)
-                for index in range(start, stop)
-            }
-            if block_refs & fixed_ref_set or any(
-                not self._operation_is_reorderable(item)
-                for item in operations[start:stop]
-            ):
-                continue
-            blocks.append(
-                _ProvenanceReorderBlock(
-                    block_ref,
-                    entries,
-                )
-            )
-        return tuple(blocks)
-
-    def _reorder_sections(
-        self,
-        *,
-        fixed_refs: Collection[_ProvenanceStepRef] = (),
-    ) -> tuple[_ProvenanceReorderSection, ...]:
-        """Return contiguous flat operation sections safe to permute."""
-        segments: list[list[_ProvenanceReorderBlock]] = []
-        for block in self._reorderable_operation_blocks(fixed_refs=fixed_refs):
-            if not segments or segments[-1][-1].ref.stop != block.ref.start:
-                segments.append([block])
-            else:
-                segments[-1].append(block)
-        movable_segments = [segment for segment in segments if len(segment) >= 2]
-        return tuple(
-            _ProvenanceReorderSection(
-                ref=_ProvenanceReorderSectionRef(
-                    segment[0].ref.start,
-                    segment[-1].ref.stop,
-                ),
-                label=(
-                    "Steps"
-                    if len(movable_segments) == 1
-                    else f"Steps — section {segment_index}"
-                ),
-                blocks=tuple(segment),
-            )
-            for segment_index, segment in enumerate(movable_segments, start=1)
-        )
-
-    def _reorder_indices(
-        self,
-        sections: Sequence[_ProvenanceReorderSection],
-        orders: Mapping[
-            _ProvenanceReorderSectionRef,
-            Sequence[_ProvenanceOperationBlockRef],
-        ],
-    ) -> list[int]:
-        """Validate the permutation and return the new order of the operations."""
-        expected_section_refs = tuple(section.ref for section in sections)
-        if len(set(expected_section_refs)) != len(expected_section_refs):
-            raise ValueError("Provenance reorder sections must be unique")
-        if set(orders) != set(expected_section_refs):
-            raise ValueError("Provenance reorder plan does not match its sections")
-
-        allowed_block_refs = {
-            block.ref for block in self._reorderable_operation_blocks()
-        }
-        structural_block_refs = set(self._operation_block_refs())
-        index_order = list(range(len(self.operations)))
-        occupied_ranges: list[tuple[int, int]] = []
-        for section in sections:
-            section_ref = section.ref
-            if not (0 <= section_ref.start < section_ref.stop <= len(self.operations)):
-                raise ValueError("Provenance reorder section is out of range")
-            if any(
-                section_ref.start < stop and start < section_ref.stop
-                for start, stop in occupied_ranges
-            ):
-                raise ValueError("Provenance reorder sections must not overlap")
-            occupied_ranges.append((section_ref.start, section_ref.stop))
-
-            expected_blocks = tuple(block.ref for block in section.blocks)
-            if not set(expected_blocks) <= allowed_block_refs:
-                raise ValueError(
-                    "Provenance reorder blocks must represent movable displayed steps"
-                )
-            cursor = section_ref.start
-            for block_ref in expected_blocks:
-                if (
-                    block_ref.start != cursor
-                    or not block_ref.start < block_ref.stop <= section_ref.stop
-                ):
-                    raise ValueError(
-                        "Provenance reorder blocks must partition their section"
-                    )
-                if block_ref not in structural_block_refs:
-                    raise ValueError(
-                        "Provenance blocks must contain one complete structural block"
-                    )
-                cursor = block_ref.stop
-            if cursor != section_ref.stop or len(set(expected_blocks)) != len(
-                expected_blocks
-            ):
-                raise ValueError(
-                    "Provenance reorder blocks must partition their section"
-                )
-
-            requested_blocks = tuple(orders[section_ref])
-            if len(requested_blocks) != len(expected_blocks) or set(
-                requested_blocks
-            ) != set(expected_blocks):
-                raise ValueError(
-                    "Provenance reorder plan must contain every block exactly once"
-                )
-            index_order[section_ref.start : section_ref.stop] = [
-                index
-                for block_ref in requested_blocks
-                for index in range(block_ref.start, block_ref.stop)
-            ]
-
-        return index_order
-
     def _reorder_operation_blocks(
-        self,
-        sections: Sequence[_ProvenanceReorderSection],
-        orders: Mapping[
-            _ProvenanceReorderSectionRef,
-            Sequence[_ProvenanceOperationBlockRef],
-        ],
+        self, orders: ReorderPlan, *, fixed_ref: _ProvenanceStepRef | None = None
     ) -> ToolProvenanceSpec:
-        """Return a validated spec with allowed provenance blocks permuted."""
-        index_order = self._reorder_indices(sections, orders)
+        """Move complete operations together with their program bindings."""
+        index_order = reorder_indices(self.operations, orders, fixed_ref=fixed_ref)
         if self.kind in {"script", "file"}:
             candidate = self.model_copy(
                 update={"steps": tuple(self.steps[index] for index in index_order)}

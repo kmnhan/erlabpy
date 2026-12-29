@@ -85,9 +85,6 @@ from erlab._provenance._model import (
     _normalize_provenance_hashable,
     _ProvenanceDisplayContext,
     _ProvenanceOperationBlockRef,
-    _ProvenanceReorderBlock,
-    _ProvenanceReorderSection,
-    _ProvenanceReorderSectionRef,
     _ProvenanceStepRef,
     _SourceViewOperation,
     compose_display_provenance,
@@ -100,14 +97,18 @@ from erlab._provenance._model import (
     has_file_load_source,
     iter_operation_refs,
     mark_promoted_1d_source,
+    operation_block_ref,
+    operation_block_refs,
     operation_from_console_call,
     operation_group_range,
+    operation_reorder_entry,
     operations_expression_code,
     parse_tool_provenance_operation,
     parse_tool_provenance_spec,
     public_data,
     rebase_script_input_node_uids,
     recipe,
+    reorder_sections,
     replay_input_name,
     require_live_source_spec,
     restamp_operation_groups,
@@ -1173,24 +1174,30 @@ def test_operation_group_markers_round_trip_and_strip_partial_groups() -> None:
     assert adjacent[0].group.id != adjacent[2].group.id
 
     grouped_spec = full_data(*operations, QSelAggregationOperation(dims=("y",)))
-    assert grouped_spec._operation_block_ref(
-        _ProvenanceStepRef("operation", operation_index=0)
+    assert operation_block_ref(
+        grouped_spec.operations, _ProvenanceStepRef("operation", operation_index=0)
     ) == _ProvenanceOperationBlockRef(0, 2)
-    assert grouped_spec._operation_block_ref(
-        _ProvenanceStepRef("operation", operation_index=1)
+    assert operation_block_ref(
+        grouped_spec.operations, _ProvenanceStepRef("operation", operation_index=1)
     ) == _ProvenanceOperationBlockRef(0, 2)
-    assert grouped_spec._operation_block_ref(
-        _ProvenanceStepRef("operation", operation_index=2)
+    assert operation_block_ref(
+        grouped_spec.operations, _ProvenanceStepRef("operation", operation_index=2)
     ) == _ProvenanceOperationBlockRef(2, 3)
-    assert grouped_spec._operation_block_refs() == (
+    assert operation_block_refs(grouped_spec.operations) == (
         _ProvenanceOperationBlockRef(0, 2),
         _ProvenanceOperationBlockRef(2, 3),
     )
-    assert grouped_spec._operation_block_ref(_ProvenanceStepRef("start")) is None
-    assert grouped_spec._operation_block_ref(_ProvenanceStepRef("operation")) is None
     assert (
-        grouped_spec._operation_block_ref(
-            _ProvenanceStepRef("operation", operation_index=3)
+        operation_block_ref(grouped_spec.operations, _ProvenanceStepRef("start"))
+        is None
+    )
+    assert (
+        operation_block_ref(grouped_spec.operations, _ProvenanceStepRef("operation"))
+        is None
+    )
+    assert (
+        operation_block_ref(
+            grouped_spec.operations, _ProvenanceStepRef("operation", operation_index=3)
         )
         is None
     )
@@ -6886,11 +6893,10 @@ def test_tool_provenance_reorder_blocks_replays_generated_code() -> None:
         IselOperation(kwargs={"x": slice(0, 2)}),
         NormalizeOperation(dims=("x",), mode="area"),
     )
-    sections = spec._reorder_sections()
+    sections = reorder_sections(spec.operations)
     assert len(sections) == 1
     section = sections[0]
     reordered = spec._reorder_operation_blocks(
-        sections,
         {section.ref: tuple(reversed(tuple(block.ref for block in section.blocks)))},
     )
 
@@ -6931,7 +6937,7 @@ def test_tool_provenance_reorder_keeps_groups_and_script_bindings_atomic() -> No
             {"operation_index": 1, "names": ["data", "derived"]},
         ],
     )
-    sections = spec._reorder_sections()
+    sections = reorder_sections(spec.operations)
     assert len(sections) == 1
     section = sections[0]
     assert [(block.ref.start, block.ref.stop) for block in section.blocks] == [
@@ -6942,7 +6948,6 @@ def test_tool_provenance_reorder_keeps_groups_and_script_bindings_atomic() -> No
 
     grouped_block = section.blocks[1].ref
     reordered = spec._reorder_operation_blocks(
-        sections,
         {
             section.ref: (
                 grouped_block,
@@ -6977,7 +6982,7 @@ def test_tool_provenance_reorder_sections_respect_hidden_and_fixed_boundaries() 
         ),
         NormalizeOperation(dims=("x",)),
     )
-    assert hidden_boundary._reorder_sections() == ()
+    assert reorder_sections(hidden_boundary.operations) == ()
 
     fixed_middle = full_data(
         IselOperation(kwargs={"x": slice(0, 2)}),
@@ -6985,8 +6990,9 @@ def test_tool_provenance_reorder_sections_respect_hidden_and_fixed_boundaries() 
         AssignAttrsOperation(attrs={"done": True}),
     )
     assert (
-        fixed_middle._reorder_sections(
-            fixed_refs=(_ProvenanceStepRef("operation", operation_index=1),)
+        reorder_sections(
+            fixed_middle.operations,
+            fixed_ref=_ProvenanceStepRef("operation", operation_index=1),
         )
         == ()
     )
@@ -7006,7 +7012,7 @@ def test_tool_provenance_reorder_sections_respect_hidden_and_fixed_boundaries() 
             )
         )
     )
-    sections = staged._reorder_sections()
+    sections = reorder_sections(staged.operations)
     assert len(sections) == 1
     section = sections[0]
     assert [(block.ref.start, block.ref.stop) for block in section.blocks] == [
@@ -7017,7 +7023,6 @@ def test_tool_provenance_reorder_sections_respect_hidden_and_fixed_boundaries() 
     ]
     orders = {section.ref: tuple(reversed([block.ref for block in section.blocks]))}
     reordered = staged._reorder_operation_blocks(
-        sections,
         orders,
     )
     assert reordered.operations == tuple(reversed(staged.operations))
@@ -7035,7 +7040,6 @@ def test_tool_provenance_reorder_sections_respect_hidden_and_fixed_boundaries() 
     )
     with pytest.raises(ValueError, match="every block exactly once"):
         staged._reorder_operation_blocks(
-            sections,
             invalid_orders,
         )
 
@@ -7059,7 +7063,7 @@ def test_tool_provenance_reorder_planning_is_independent_of_display_projection(
         "_streamlined_operation_refs",
         fail_display_projection,
     )
-    sections = spec._reorder_sections()
+    sections = reorder_sections(spec.operations)
     assert len(sections) == 1
     assert [block.ref.start for block in sections[0].blocks] == [0, 1]
 
@@ -7103,7 +7107,7 @@ def test_tool_provenance_reorder_planning_preserves_structural_boundaries() -> N
     ):
         spec = spec.append_replay_stage(stage)
 
-    sections = spec._reorder_sections()
+    sections = reorder_sections(spec.operations)
     assert sections
 
     hidden_operations = (
@@ -7113,154 +7117,23 @@ def test_tool_provenance_reorder_planning_preserves_structural_boundaries() -> N
         RenameOperation(name="renamed"),
     )
     assert all(
-        spec._operation_reorder_entry(operation) is None
-        for operation in hidden_operations
+        operation_reorder_entry(operation) is None for operation in hidden_operations
     )
 
 
-def test_tool_provenance_reorder_rejects_malformed_plans(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_tool_provenance_reorder_requires_the_current_sections() -> None:
     spec = full_data(
         AssignAttrsOperation(attrs={"a": True}),
         AssignAttrsOperation(attrs={"b": True}),
         AssignAttrsOperation(attrs={"c": True}),
     )
-    section = spec._reorder_sections()[0]
-    identity = {section.ref: tuple(block.ref for block in section.blocks)}
-
-    with pytest.raises(ValueError, match="sections must be unique"):
-        spec._reorder_operation_blocks((section, section), identity)
+    (section,) = reorder_sections(spec.operations)
+    order = {section.ref: tuple(block.ref for block in reversed(section.blocks))}
+    # The middle step is now a display filter. A stale request cannot move it.
     with pytest.raises(ValueError, match="does not match its sections"):
-        spec._reorder_operation_blocks((section,), {})
-
-    out_of_range_ref = _ProvenanceReorderSectionRef(0, 4)
-    out_of_range = _ProvenanceReorderSection(
-        out_of_range_ref,
-        "Invalid range",
-        section.blocks,
-    )
-    with pytest.raises(ValueError, match="section is out of range"):
         spec._reorder_operation_blocks(
-            (out_of_range,),
-            {out_of_range_ref: identity[section.ref]},
+            order, fixed_ref=_ProvenanceStepRef("operation", operation_index=1)
         )
-
-    overlapping = (
-        _ProvenanceReorderSection(
-            _ProvenanceReorderSectionRef(0, 2),
-            "First overlap",
-            section.blocks[:2],
-        ),
-        _ProvenanceReorderSection(
-            _ProvenanceReorderSectionRef(1, 3),
-            "Second overlap",
-            section.blocks[1:],
-        ),
-    )
-    with pytest.raises(ValueError, match="sections must not overlap"):
-        spec._reorder_operation_blocks(
-            overlapping,
-            {
-                item.ref: tuple(block.ref for block in item.blocks)
-                for item in overlapping
-            },
-        )
-
-    unknown_block = _ProvenanceReorderBlock(
-        _ProvenanceOperationBlockRef(0, 2),
-        tuple(entry for block in section.blocks[:2] for entry in block.entries),
-    )
-    unknown_section = _ProvenanceReorderSection(
-        _ProvenanceReorderSectionRef(0, 2),
-        "Unknown block",
-        (unknown_block,),
-    )
-    with pytest.raises(ValueError, match="movable displayed steps"):
-        spec._reorder_operation_blocks(
-            (unknown_section,),
-            {unknown_section.ref: (unknown_block.ref,)},
-        )
-
-    reversed_section = _ProvenanceReorderSection(
-        section.ref,
-        section.label,
-        tuple(reversed(section.blocks)),
-    )
-    with pytest.raises(ValueError, match="partition their section"):
-        spec._reorder_operation_blocks(
-            (reversed_section,),
-            {
-                reversed_section.ref: tuple(
-                    block.ref for block in reversed_section.blocks
-                )
-            },
-        )
-
-    incomplete_section = _ProvenanceReorderSection(
-        section.ref,
-        section.label,
-        section.blocks[:2],
-    )
-    with pytest.raises(ValueError, match="partition their section"):
-        spec._reorder_operation_blocks(
-            (incomplete_section,),
-            {
-                incomplete_section.ref: tuple(
-                    block.ref for block in incomplete_section.blocks
-                )
-            },
-        )
-
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            ToolProvenanceSpec,
-            "_reorderable_operation_blocks",
-            lambda self, **_kwargs: (unknown_block,),
-        )
-        patch.setattr(
-            ToolProvenanceSpec,
-            "_reorder_sections",
-            lambda self, **_kwargs: (),
-        )
-        with pytest.raises(ValueError, match="complete structural block"):
-            spec._reorder_operation_blocks(
-                (unknown_section,),
-                {unknown_section.ref: (unknown_block.ref,)},
-            )
-
-    grouped_spec = full_data(
-        *stamp_operation_group(
-            spec.operations[:2],
-            kind="test",
-            group_id="validation-group",
-        )
-    )
-    partial_group_block = _ProvenanceReorderBlock(
-        _ProvenanceOperationBlockRef(0, 1),
-        (grouped_spec.operations[0].derivation_entry(),),
-    )
-    partial_group_section = _ProvenanceReorderSection(
-        _ProvenanceReorderSectionRef(0, 1),
-        "Partial group",
-        (partial_group_block,),
-    )
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            ToolProvenanceSpec,
-            "_reorderable_operation_blocks",
-            lambda self, **_kwargs: (partial_group_block,),
-        )
-        patch.setattr(
-            ToolProvenanceSpec,
-            "_reorder_sections",
-            lambda self, **_kwargs: (),
-        )
-        with pytest.raises(ValueError, match="complete structural block"):
-            grouped_spec._reorder_operation_blocks(
-                (partial_group_section,),
-                {partial_group_section.ref: (partial_group_block.ref,)},
-            )
 
 
 def test_tool_provenance_script_context_names_are_validation_only() -> None:

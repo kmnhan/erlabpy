@@ -29,7 +29,7 @@ from erlab._provenance._model import (
     _ProvenanceReorderSection,
     _ProvenanceStepRef,
     failure_message,
-    full_data,
+    operation_block_ref,
     operation_context,
     restamp_operation_groups,
 )
@@ -104,7 +104,7 @@ if typing.TYPE_CHECKING:
 class _ProvenanceReorderSession:
     node_uid: str
     scope: typing.Literal["display", "source", "graph"]
-    spec: ToolProvenanceSpec
+    spec: ToolProvenanceSpec | None
     sections: tuple[_ProvenanceReorderSection, ...]
     versions: tuple[DeclaredInput, ...]
 
@@ -276,37 +276,10 @@ class _ProvenanceEditController:
         if operations.current_history(node) is not None and operations.graph.has_recipe(
             node.uid
         ):
-            # Only the labels and atomic block boundaries are needed for the
-            # dialog. The graph applies the permutation to the original calls.
-            keys = operations.graph.reorderable_steps(node.uid)
-            if len(keys) < 2:
-                return "graph", None
-            return "graph", full_data(
-                *(
-                    typing.cast(
-                        "Application", operations.graph.revision(key).producer
-                    ).operation
-                    for key in keys
-                )
-            )
+            return "graph", None
         if node.source_spec is not None and node.image_source_uid is not None:
             return "source", node.displayed_source_spec
         return "display", node.displayed_provenance_spec
-
-    def _reorder_sections(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-        scope: typing.Literal["display", "source", "graph"],
-    ) -> tuple[_ProvenanceReorderSection, ...]:
-        if scope == "graph":
-            return spec._reorder_sections()
-        active_filter_ref = self._manager._operations.graph.active_filter_ref(
-            node.uid, spec
-        )
-        return spec._reorder_sections(
-            fixed_refs=(() if active_filter_ref is None else (active_filter_ref,))
-        )
 
     def _program_problem(
         self,
@@ -324,21 +297,18 @@ class _ProvenanceEditController:
             return False, "Select an available ImageTool row to reorder provenance."
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         scope, spec = self._reorder_target(node)
-        if spec is None:
-            if scope == "graph":
-                return (
-                    False,
-                    "Select a window with at least two movable steps of its own.",
-                )
+        if scope != "graph" and spec is None:
             return False, "This ImageTool does not have replayable provenance."
-        if not self._reorder_sections(node, spec, scope):
+        if not self._manager._operations.graph.reorder_sections(node.uid, spec):
             return (
                 False,
                 "There are no two movable steps inside the same provenance section.",
             )
-        if scope == "graph":
-            return True, ""
-        if reason := self._program_problem(node, spec, scope):
+        if (
+            scope != "graph"
+            and spec is not None
+            and (reason := self._program_problem(node, spec, scope))
+        ):
             return False, reason
         return True, ""
 
@@ -358,10 +328,7 @@ class _ProvenanceEditController:
             self._show_unavailable(reason)
             return
         scope, spec = self._reorder_target(node)
-        if spec is None:  # pragma: no cover - guarded by can_reorder_steps.
-            self._show_unavailable("No provenance spec is available.")
-            return
-        sections = self._reorder_sections(node, spec, scope)
+        sections = self._manager._operations.graph.reorder_sections(node.uid, spec)
         session = _ProvenanceReorderSession(
             node_uid=node.uid,
             scope=scope,
@@ -396,7 +363,10 @@ class _ProvenanceEditController:
             != session.versions
         ):
             return None, "A provenance input changed while the dialog was open."
-        if self._reorder_sections(node, spec, scope) != session.sections:
+        if (
+            self._manager._operations.graph.reorder_sections(node.uid, spec)
+            != session.sections
+        ):
             return (
                 None,
                 "The available provenance steps changed while the dialog was open.",
@@ -421,23 +391,22 @@ class _ProvenanceEditController:
         dialog.set_busy(True)
         try:
             plan = dialog.reorder_plan()
+            graph = self._manager._operations.graph
             if session.scope == "graph":
-                graph = self._manager._operations.graph
-                steps = graph.reorderable_steps(node.uid)
-                indices = session.spec._reorder_indices(session.sections, plan)
                 graph.change_history(
                     (
                         HistoryChange(
                             node.uid,
                             graph.source_revision(node.uid),
                             "reorder",
-                            order=tuple(steps[index] for index in indices),
+                            order=plan,
                         ),
                     )
                 )
             else:
-                candidate = session.spec._reorder_operation_blocks(
-                    session.sections, plan
+                spec = typing.cast("ToolProvenanceSpec", session.spec)
+                candidate = spec._reorder_operation_blocks(
+                    plan, fixed_ref=graph.active_filter_ref(node.uid, spec)
                 )
                 self._validate_and_replace(
                     node,
@@ -919,7 +888,7 @@ class _ProvenanceEditController:
         if ref.operation_index is None:
             return None
         if block_ref is None:
-            block_ref = spec._operation_block_ref(ref)
+            block_ref = operation_block_ref(spec.operations, ref)
         if block_ref is None:
             return None
         return (
@@ -939,7 +908,7 @@ class _ProvenanceEditController:
     ) -> tuple[_ProvenanceOperationBlockRef, object | None] | None:
         if ref.kind != "operation" or ref.operation_index is None:
             return None
-        block_ref = spec._operation_block_ref(ref)
+        block_ref = operation_block_ref(spec.operations, ref)
         if block_ref is None:
             return None
         dialog_cls: object | None = None
