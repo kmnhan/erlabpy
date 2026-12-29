@@ -2397,6 +2397,10 @@ def test_copy_steps_keeps_unselected_branch_of_shared_calculation(
         monkeypatch.setattr(
             manager._provenance_edit_controller, "_show_unavailable", pytest.fail
         )
+        # The graph must order the operands even if the view sends the result first.
+        panel = manager._details_panel
+        rows = tuple(panel._selected_operation_rows())
+        monkeypatch.setattr(panel, "_selected_operation_rows", lambda: reversed(rows))
         copied, payload = _replay_selected_copy(manager, target, other=other)
         expected = target * 2 - other
         xr.testing.assert_identical(copied["derived"], expected)
