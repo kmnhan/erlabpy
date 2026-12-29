@@ -2630,18 +2630,23 @@ class ProvenanceGraph:
                         item.snapshot_token,
                     )
             return
-        pending = []
-        if entry.tracked_inputs:
-            for tool in entry.tracked_inputs:
-                if tool.target:
-                    continue
-                if isinstance(tool.source, EarlierStep):
-                    pending.append(tool.revision_id)
-                else:
-                    yield tool.name, tool.source, tool.revision_id, None
-            pending.reverse()
-        else:
-            pending.append(entry.source_revision_id)
+        if not entry.tracked_inputs:
+            yield from self._recorded_step_inputs(entry.source_revision_id)
+            return
+        for tool in entry.tracked_inputs:
+            if tool.target:
+                continue
+            if isinstance(tool.source, EarlierStep):
+                yield from self._recorded_step_inputs(tool.revision_id)
+            else:
+                yield tool.name, tool.source, tool.revision_id, None
+
+    def _recorded_step_inputs(
+        self, revision_id: str
+    ) -> Iterator[tuple[str, Follow | Pin | FileSource, str | None, str | None]]:
+        # Expand a shared step once within each operand. Two tool slots can
+        # use the same file, even when a single read supplied both arrays.
+        pending = [revision_id]
         seen = set()
         while pending:
             key = pending.pop()

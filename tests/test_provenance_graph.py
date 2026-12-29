@@ -3000,6 +3000,33 @@ def test_tool_keeps_a_pending_file_separate_from_its_recorded_input(file_graph):
     )
 
 
+@pytest.mark.parametrize("shared_file", [False, True])
+def test_tool_keeps_file_operands_in_slot_order_on_reload(file_graph, shared_file):
+    from erlab._provenance import EarlierStep
+    from erlab._provenance._operations import ArithmeticOperation
+    from erlab._provenance._records import PendingRecipe
+
+    graph, path, load, reads = file_graph
+    key = graph.add_source("scan", xr.DataArray([5, 6]))
+    source = EarlierStep(key, PendingRecipe(load))
+    signal = ToolInput("signal", source, key, primary=True)
+    if shared_file:
+        reference = ToolInput("reference", source, key)
+        other = ("file", load.source)
+    else:
+        raw = graph.add_source("raw", xr.DataArray([10, 20]))
+        reference = ToolInput("reference", Follow("raw"), raw)
+        other = ("reference", Follow("raw"))
+
+    graph.register_tool("editor", (signal, reference), {})
+    graph.apply_tool("editor", ArithmeticOperation(symbol="+"))
+    graph.reload("editor")
+    assert reads == [str(path)]
+    expected = [("file", load.source), other]
+    assert list(graph.recorded_inputs("editor")) == expected
+    assert list(graph.update_inputs("editor")) == expected
+
+
 @pytest.mark.parametrize("renamed", [False, True])
 def test_reloading_a_calculation_advances_only_its_closed_file_input(
     file_graph, renamed
