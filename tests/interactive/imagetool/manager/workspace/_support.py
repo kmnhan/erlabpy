@@ -388,6 +388,23 @@ def _save_legacy_generation(
         manifest = plan.manifest
         graph = manifest.pop("operation_graph")
         assert not graph["revisions"]
+        # Released writers stored live selections in the image attributes.
+        for entry in workspace_format._iter_workspace_manifest_node_entries(manifest):
+            node = manager._node_for_target(entry["uid"])
+            if not node.is_imagetool or not node.has_source_binding:
+                continue
+            attrs = workspace_format._restore_workspace_manifest_attrs(
+                entry["payload_attrs"]
+            )
+            if node.source_spec is not None:
+                attrs[_persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR] = (
+                    node.source_spec.model_dump_json()
+                )
+            if node.output_id is not None:
+                attrs["manager_node_output_id"] = node.output_id
+            attrs["manager_node_source_state"] = node.source_state
+            attrs["manager_node_source_auto_update"] = node.source_auto_update
+            entry["payload_attrs"] = workspace_format._workspace_manifest_attrs(attrs)
         manifest["schema_version"] = version
         for row in manifest["provenance_revisions"]:
             row.setdefault("provenance_spec", None)

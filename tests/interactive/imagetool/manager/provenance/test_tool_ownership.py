@@ -6269,10 +6269,12 @@ def test_program_keeps_its_revision_when_an_output_closes_or_fails(
             manager.remove_imagetool(index + 1)
         else:
             with _reject_installation(operations.graph, monkeypatch):
-                operations.append_operations(
-                    uid,
-                    (ThinOperation(mode="global", factor=2),),
-                    input_role="displayed",
+                operations.submit(
+                    ThinOperation(mode="global", factor=2),
+                    {"data": Follow(uid)},
+                    placement="replace",
+                    destination=uid,
+                    output_name="thinned",
                 )
         assert key in manager._provenance_revisions.revision_ids
         assert operations.graph.current_revision(uid) == key
@@ -6321,10 +6323,12 @@ def test_first_use_of_signed_input_waits_for_publication(
             elif action == "refresh":
                 return operations.update(uid)
             else:
-                operations.append_operations(
-                    uid,
-                    (ThinOperation(mode="global", factor=2),),
-                    input_role="displayed",
+                operations.submit(
+                    ThinOperation(mode="global", factor=2),
+                    {"data": Follow(uid)},
+                    placement="replace",
+                    destination=uid,
+                    output_name="thinned",
                 )
             return True
 

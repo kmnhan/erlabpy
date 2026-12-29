@@ -2363,6 +2363,43 @@ class ProvenanceGraph:
         reader = self._declared.get(entry_id)
         return None if reader is None else reader.selection
 
+    def checkpoint_program(
+        self, uid: str, spec: ToolProvenanceSpec | None
+    ) -> ToolProvenanceSpec | None:
+        """Keep a released selection instead of its unbound display script."""
+        if (
+            spec is not None
+            and spec.seed_code is not None
+            and not spec.replay_inputs
+            and (binding := self.declared_selection(uid)) is not None
+            and binding.source_kind is not None
+            and spec.operations == binding.selection
+        ):
+            return binding.selection_spec()
+        return spec
+
+    @contextmanager
+    def remap_selections(
+        self, transform: Callable[[ToolProvenanceSpec], ToolProvenanceSpec]
+    ) -> Iterator[tuple[str, ...]]:
+        """Publish registered extension names with the rest of a workspace remap."""
+        update = _Publication(self)
+        for uid, reader in self._declared.items():
+            item = reader.selection
+            if item is not None and (spec := item.selection_spec()) is not None:
+                changed = transform(spec)
+                if changed != spec:
+                    update.declare(
+                        uid, replace(reader, inputs=(item.with_selection(changed),))
+                    )
+        if not update.declarations:
+            yield ()
+            return
+        self._write_generation()
+        update.prepare()
+        yield tuple(update.declarations)
+        update.commit()
+
     def promotion_detaches(self, entry_id: str) -> bool:
         """Detach only a selection or callback owned by an external window."""
         return self.declared_selection(entry_id) is not None

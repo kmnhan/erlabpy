@@ -9462,10 +9462,13 @@ def test_queued_replace_reviews_its_own_input(manager_context, monkeypatch):
         decisions = []
 
         def thin(index):
-            operations.append_operations(
-                manager._node_for_target(index).uid,
-                (ThinOperation(mode="global", factor=2),),
-                input_role="displayed",
+            uid = manager._node_for_target(index).uid
+            operations.submit(
+                ThinOperation(mode="global", factor=2),
+                {"data": Follow(uid)},
+                placement="replace",
+                destination=uid,
+                output_name="thinned",
             )
 
         def observe():
@@ -10885,8 +10888,11 @@ def test_dependency_index_and_cycles_follow_recipes_without_expanding_input_deta
 
         # The pending recipe takes over before the displayed child is replaced.
         manager._operations.observe(alternate)
+        accepted = graph.current_revision(child)
         graph.set_recipe(child, Recipe.bind(rows, Follow(alternate.uid)))
-        assert manager._child_node(child).has_source_binding
+        assert graph.current_revision(child) == accepted
+        assert graph.declared_selection(child) is None
+        assert graph.followed_entries(child) == {alternate.uid}
         assert manager._child_node(legacy).source_state == "stale"
         graph.set_checkpoint_stale(parent.uid, stale=True, unavailable=True)
         assert manager._child_node(legacy).source_state == "stale"

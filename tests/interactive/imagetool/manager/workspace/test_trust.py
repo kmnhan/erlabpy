@@ -777,8 +777,10 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
             workspace_trust, "workspace_code_trust_manifest", count_inspection
         )
 
-        def unexpected_inputs(window):
-            pytest.fail(f"Visibility change requested inputs of {window.uid}")
+        from erlab._provenance._document import GraphDocument
+
+        def unexpected_capture(graph):
+            pytest.fail("A visibility change must not capture the calculation graph")
 
         store = controller._workspace_store
         publish = store.publish_display
@@ -789,14 +791,15 @@ def test_signed_visibility_save_reuses_unchanged_scripts(
             return publish(base, windows=windows, **kwargs)
 
         monkeypatch.setattr(store, "publish_display", publish_display)
-        monkeypatch.setattr(manager._operations, "_window_inputs", unexpected_inputs)
-        for change in (node.show, node.hide, node.show, node.hide):
-            change()
-            qtbot.wait_until(lambda: manager.is_workspace_modified)
-            assert _request_workspace_save_and_wait(qtbot, manager)
-            assert manager._workspace_state.code_trust == trust
-            assert changes == [(node.uid,)]
-            changes.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(GraphDocument, "capture", unexpected_capture)
+            for change in (node.show, node.hide, node.show, node.hide):
+                change()
+                qtbot.wait_until(lambda: manager.is_workspace_modified)
+                assert _request_workspace_save_and_wait(qtbot, manager)
+                assert manager._workspace_state.code_trust == trust
+                assert changes == [(node.uid,)]
+                changes.clear()
         assert not inspected_programs
         assert not inspections
         xr.testing.assert_equal(node.data_for_role("displayed"), expected)

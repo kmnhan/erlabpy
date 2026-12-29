@@ -430,9 +430,13 @@ class _WorkspaceController:
                     )
                     if changed:
                         applied.append((node, snapshot))
-                yield bool(applied)
-                for node, _snapshot in applied:
-                    node.commit_provenance_owner_remap()
+                graph = self._manager._operations.graph
+                with graph.remap_selections(remap) as changed_selections:
+                    yield bool(applied or changed_selections)
+                    for node, _snapshot in applied:
+                        node.commit_provenance_owner_remap()
+                    for uid in changed_selections:
+                        self._manager._mark_node_state_dirty(uid)
             except Exception:
                 for node, snapshot in reversed(applied):
                     node.restore_provenance_owners(snapshot)

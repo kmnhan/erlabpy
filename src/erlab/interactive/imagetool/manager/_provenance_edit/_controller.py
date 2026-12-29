@@ -896,9 +896,13 @@ class _ProvenanceEditController:
     ) -> None:
         local = source_manager_id == self._manager._manager_record.internal_id
         if isinstance(spec, ToolProvenanceSpec):
+            operations = self._manager._operations
             spec = bind_pasted_program(
                 spec,
                 local=local,
+                destination_name=operations.output_name(node.uid)
+                if node.uid in operations.graph
+                else "derived",
                 destination=lambda item: (
                     self._manager._lineage_controller._script_input_for_node(
                         node,

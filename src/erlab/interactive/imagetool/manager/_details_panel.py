@@ -125,6 +125,7 @@ class _ProvenanceStepsClipboardPayload:
                 row.producer.operation
                 for row in self.spec.lineage()
                 if isinstance(row.producer, Application)
+                and not row.producer.is_source_view
             )
         return tuple(step.operation for step in self.steps)
 

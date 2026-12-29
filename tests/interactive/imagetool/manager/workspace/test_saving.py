@@ -1647,7 +1647,8 @@ def test_workspace_save_preserves_watched_root_replay(
         assert _request_workspace_save_as_and_wait(qtbot, manager, native=False)
 
         node = manager._node_for_target(0)
-        assert node.provenance_spec is not None
+        assert node.provenance_spec is None
+        assert manager._operations.graph.watch(node.uid).variable == "scan"
         encoded_attrs = []
         encode_attrs = workspace_format._workspace_manifest_attrs
 
@@ -1694,8 +1695,8 @@ def test_workspace_save_preserves_watched_root_replay(
         restored = manager._node_for_target(0)
         assert restored.watched
         assert restored._provenance_spec is None
-        assert restored.has_replay_source
         # Reopening a workspace cannot reconnect a notebook variable.
+        assert manager._operations.graph.watch(restored.uid) is None
         assert restored.provenance_spec is None
         xr.testing.assert_identical(restored.resolved_replay_source_data(), data)
 

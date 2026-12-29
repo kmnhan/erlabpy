@@ -2385,11 +2385,9 @@ class _ManagedWindowNode(QtCore.QObject):
                 if normalized != base_spec:
                     self.set_displayed_provenance(normalized, advance_snapshot=False)
             # The graph will bind this display directly to its source.
-            spec = (
-                None
-                if graph_owned and view is not None
-                else self.provenance_for_role(data_role)
-            )
+            spec = self.provenance_for_role(data_role)
+            if graph_owned:
+                spec = self.graph.checkpoint_program(self.uid, spec)
             area = self.slicer_area if self.imagetool is not None else None
             backing = None
             if (

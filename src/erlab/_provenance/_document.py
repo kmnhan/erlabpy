@@ -461,12 +461,14 @@ class RecordedHistory(_Record):
         if program is None:
             return False
         if program.seed_code is not None and not program.replay_inputs:
-            from erlab._provenance._trust import script_replay_source_input_names
-
-            return not script_replay_source_input_names(program)
+            # The seed names its own notebook inputs. Never substitute the
+            # result of the program for the raw variable it reads.
+            return True
         return all(source in self.revisions for source in _script_sources(program))
 
-    def source_names(self, lineage: tuple[DataRevision, ...]) -> dict[str, str]:
+    def source_names(
+        self, lineage: tuple[DataRevision, ...], *, selected_only: bool = False
+    ) -> dict[str, str]:
         """Allocate one notebook name per distinct external input."""
         names: dict[str, str] = {}
         preferred: dict[str, str] = {}
@@ -483,7 +485,7 @@ class RecordedHistory(_Record):
             for row in lineage
             if (
                 row.producer is None
-                and not self.has_recorded_script_inputs(row.revision_id)
+                and (selected_only or row.revision_id not in self.scripts)
             )
             or (isinstance(row.producer, FileLoad) and row.backing is None)
         }
@@ -716,11 +718,9 @@ class SelectedSteps(_Record):
                 while key not in chosen:
                     previous = graph.revision(key)
                     operation = previous.producer
-                    if not isinstance(
-                        operation, Application
-                    ) or operation.operation.frame_action() not in (
-                        "layout",
-                        "storage",
+                    if not isinstance(operation, Application) or not (
+                        operation.is_source_view
+                        or operation.operation.frame_action() in ("layout", "storage")
                     ):
                         break
                     layouts.append(previous)
@@ -802,7 +802,7 @@ class SelectedSteps(_Record):
         return _emit_recorded_lineage(
             rows,
             output_name=self.output_name,
-            source_names=self.history.source_names(rows),
+            source_names=self.history.source_names(rows, selected_only=True),
         )
 
     def code_entries(self) -> tuple[CodeTrustEntry, ...]:
@@ -823,9 +823,12 @@ def bind_pasted_program(
     *,
     local: bool,
     destination: Callable[[ScriptInput], ScriptInput],
+    destination_name: str,
 ) -> SelectedSteps | ToolProvenanceSpec:
     """Import a released clipboard or bind an authored program to a new input."""
-    if selection := _program_applications(spec, local=local):
+    if selection := _program_applications(
+        spec, local=local, destination_name=destination_name
+    ):
         return selection
 
     def bind(
@@ -870,7 +873,7 @@ def bind_pasted_program(
 
 
 def _program_applications(
-    spec: ToolProvenanceSpec, *, local: bool
+    spec: ToolProvenanceSpec, *, local: bool, destination_name: str
 ) -> SelectedSteps | None:
     """Import structured steps by named slot. Keep scripts with their own context."""
     rows: dict[str, DataRevision] = {}
@@ -930,7 +933,12 @@ def _program_applications(
     return SelectedSteps(
         history=RecordedHistory.capture(
             tuple(rows.values()),
-            {key: spec.active_name or "derived"},
+            # An unbound list of steps extends the destination's calculation.
+            {
+                key: (spec.active_name or "derived")
+                if spec.replay_inputs
+                else destination_name
+            },
             input_names=labels,
         ),
         selected=tuple(selected),

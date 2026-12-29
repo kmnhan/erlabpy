@@ -13688,10 +13688,13 @@ def test_graph_interpolation_incompatible_reload_choices(
         rebuilt = source_data.interp_like(changed)
 
         evaluate = Mock(wraps=graph._evaluate_step)
+        display = Mock(wraps=graph._apply_display_steps)
         monkeypatch.setattr(graph, "_evaluate_step", evaluate)
+        monkeypatch.setattr(graph, "_apply_display_steps", display)
 
         def reload_with(label):
             evaluate.reset_mock()
+            display.reset_mock()
 
             def choose(message):
                 assert "different coordinates" in message.text()
@@ -13701,7 +13704,8 @@ def test_graph_interpolation_incompatible_reload_choices(
                 ).click()
 
             accept_dialog(output.slicer_area.reload, accept_call=choose)
-            assert evaluate.call_count == (2 if filtered else 1)
+            evaluate.assert_called_once()
+            assert display.call_count == int(filtered)
 
         before = set(graph.entry_ids)
         reload_with("Cancel")
