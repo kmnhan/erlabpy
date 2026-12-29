@@ -7103,6 +7103,92 @@ Python. Test both Qt bindings. Compare visibility-only saves with
 work local to changed entries. Preserve section 60's display saves and
 section 71's execution policy.
 
+#### Publication checks
+
+Regression tests reproduced all eight cases on `5fd9d1ae8`. The graph now
+derives subscriptions from the proposed entries and declarations. It
+checks the complete batch before installation. If the graph changes during
+installation, it checks the bindings again while it can still roll back.
+Save, Open, Import and Duplicate retain the recorded input slots and
+roles, including repeated inputs. A manual override can display a new
+scan without changing the inputs for the next Update.
+
+- The copied slice follows its own parent at 35 eV through Update and
+  Auto. The original stays at 20 eV. In the integer scan test, multiplying
+  2,000 by 100 gives 200,000 in the window, on replay and in copied code.
+  Reload converts the angles on the new grid before filtering.
+- Copy Steps includes intervening Python. Paste requires approval to
+  run it. Copied code uses a watched variable only when it still identifies
+  the recorded scan. Rename reads no pixels in a hidden image.
+- The graph combines adjacent layout changes and preserves explicit
+  calculations. After 32 cycles of Transpose and manual replacement the
+  test graph retained five revisions, down from 563 during development.
+  Undo restores a filtered revision if a reader still holds it. Reverting
+  a transpose restores the original axis order as well as the history.
+
+A separate check ran 18,000 actions on 100 generated graphs, including
+200 branch copies, 500 document round trips and 5,108 updates. It checked
+the recorded and next inputs and the subscriptions for each role. It
+compared current values with independent NumPy calculations. All
+343,860 entry checks passed.
+
+The focused suite passed 1,014 cases under each Qt binding. An additional
+check compared the next inputs of each changed window with its actual
+subscriptions immediately after publication. All 17,495 publications
+per binding agreed.
+
+#### Workspace timings
+
+Each pair gives times in milliseconds before (`5fd9d1ae8`) and after
+(`a94c3ab87`) section 79 on an M1 Pro with Python 3.14 and PyQt6.
+Each row uses 64 derived windows with one, six or 24 inputs per window.
+Recorded inputs have separate saved arrays. Live inputs share up to 24
+source windows. Size is the median new file size in MB.
+
+The benchmark reversed the build order in the second set of runs.
+Each build had four runs per case. Each run saved a new file, opened
+it twice, then alternated Show and Hide. The columns give
+medians for each action and the 95th percentile for visibility saves.
+Each visibility result uses 112 samples per build and case after four
+warmup saves per run.
+
+| Inputs | MB | Full save | First open | Reopen | Visibility | Visibility p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recorded, 64 | 0.84 | 1,185 / 1,294 | 1,980 / 2,248 | 998 / 1,124 | 3.90 / 4.32 | 4.50 / 12.50 |
+| Recorded, 384 | 2.47 | 1,907 / 1,803 | 3,339 / 2,742 | 1,752 / 1,864 | 4.21 / 4.46 | 8.10 / 5.94 |
+| Recorded, 1,536 | 7.97 | 3,905 / 3,529 | 5,624 / 5,550 | 4,685 / 4,556 | 4.65 / 4.19 | 9.80 / 5.76 |
+| Live, 64 | 0.64 | 1,600 / 1,589 | 3,088 / 2,802 | 1,288 / 1,186 | 4.51 / 4.42 | 9.06 / 7.70 |
+| Live, 384 | 0.88 | 1,618 / 1,529 | 2,728 / 2,634 | 1,187 / 1,269 | 4.45 / 4.04 | 5.95 / 18.14 |
+| Live, 1,536 | 1.58 | 1,714 / 1,728 | 2,953 / 2,773 | 1,438 / 1,371 | 4.80 / 4.23 | 10.38 / 5.45 |
+
+All visibility saves in these cases used the incremental path. The final
+visibility in the file matched the window in every run. With 384 live
+inputs, the four runs on section 79 gave visibility medians of 10.10,
+4.12, 3.78 and 3.73 ms. Open and watched updates also took longer on
+the first run.
+
+In a 3.70 GB workspace with 54 windows, the first save after Open still
+checked embedded figure data. It took 3.17 and 3.03 s on fresh copies.
+After that check the Manager can reuse historical figure data. All 34
+subsequent visibility saves used the incremental path, up from zero.
+The median fell from 1,471 to 4.81 ms and the new 95th percentile was
+15.63 ms. Median Open times were 1.47 and 1.48 s.
+
+#### Update costs
+
+Refreshing a four-operation branch in graphs with 1,000 and 10,000
+entries took 0.54 / 0.57 ms and 0.52 / 0.56 ms respectively. These
+are the medians of two runs of 512 timed updates each. The graph
+visited five inputs and evaluated four operations in both sizes. No
+unrelated checkpoint was opened. Registering 10,000 entries took
+38.8 / 44.1 ms. Retained memory differed by 232 bytes.
+
+With 64 stale readers, replacing the source 60 times required 240
+Manager row lookups, down from 7,800. The live benchmark published
+one result per Auto burst with at most one pending update. In 12
+save, reopen, failure and retry cycles, no tracked array, job or
+revision remained after close.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
