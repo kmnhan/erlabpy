@@ -1182,15 +1182,21 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         replay_ref=edit_ref,
         scope="source",
     )
+    source_spec = selection(
+        IselOperation(kwargs={"x": 0}), IselOperation(kwargs={"y": 0})
+    )
+    node = _fake_edit_node(
+        selection(IselOperation()),
+        source_display_spec=source_spec,
+        image_source_uid="parent",
+    )
     controller = _fake_edit_controller(
-        _fake_edit_node(
-            selection(IselOperation()),
-            source_display_spec=selection(
-                IselOperation(kwargs={"x": 0}),
-                IselOperation(kwargs={"y": 0}),
-            ),
-            image_source_uid="parent",
-        )
+        node, nodes={"node": node, "parent": _fake_edit_node(None, uid="parent")}
+    )
+    assert not controller.can_revert_row(earlier_source_row)[0]
+    graph = controller._manager._operations.graph
+    graph.declare_inputs(
+        "node", (graph.selection_input(Follow("parent")).with_selection(source_spec),)
     )
     assert controller.can_revert_row(earlier_source_row)[0]
 
