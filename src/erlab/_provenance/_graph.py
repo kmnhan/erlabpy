@@ -2408,12 +2408,20 @@ class ProvenanceGraph:
             )
         )
 
+    def _history_target_changed(self, target: DeclaredInput) -> bool:
+        if target.revision_id is None and self._snapshot_token is not None:
+            return any(self._input_version_changes(target))
+        uid = target.source.entry_id
+        return (
+            self.current_revision(uid) if uid in self else None
+        ) != target.revision_id
+
     def review_targets(self, targets: Iterable[str]) -> Callable[[], None]:
         """Guard the original targets while approval can admit another frame."""
         versions = tuple(self.selection_input(Follow(uid)) for uid in targets)
 
         def require_current() -> None:
-            if any(not self.current_input(item) for item in versions):
+            if any(self._history_target_changed(item) for item in versions):
                 raise _SupersededEvaluation("A history target changed during the edit")
 
         return require_current
@@ -2481,9 +2489,15 @@ class ProvenanceGraph:
             update.recheck.add(entry_id)
         update.commit()
 
-    def source_changed(self, entry_id: str) -> None:
-        """Compare the roles of a host snapshot before it needs an array."""
-        if entry_id in self._entries or not self.has_followers(entry_id):
+    def source_changed(
+        self, entry_id: str, *, capture: Callable[[], None] | None = None
+    ) -> None:
+        """Capture a changed external source or notify readers of an unread frame."""
+        if entry_id in self:
+            if capture is not None and not self.has_calculation(entry_id):
+                capture()
+            return
+        if not self.has_followers(entry_id):
             return
         self._write_generation()
         update = _Publication(self)
@@ -5163,6 +5177,7 @@ class ProvenanceGraph:
         # Each branch enters the existing evaluation plan once. Temporary
         # revision IDs are replaced with the actual IDs during evaluation.
         planned: dict[str, EarlierStep] = {}
+        images: set[Binding] = set()
         files: dict[Binding, FileVersion] = {}
         previous: dict[Follow, Binding] = {}
 
@@ -5227,6 +5242,8 @@ class ProvenanceGraph:
             ref = planned[key] = EarlierStep(uuid.uuid4().hex, PendingRecipe(recipe))
             if isinstance(producer, FileLoad) and row.backing is not None:
                 files[ref] = row.backing
+            elif isinstance(producer, Application) and producer.image_cast is not None:
+                images.add(ref)
         output = planned.pop(selection.selected[-1])
         root = typing.cast("PendingRecipe", output.pending).recipe
         self._check_recipe(entry_id, root)
@@ -5234,13 +5251,8 @@ class ProvenanceGraph:
             Follow(entry_id), recipe=root, intermediates=tuple(planned.values())
         )
         plan.recorded_files.update(files)
-        plan.images.update(
-            planned[row.revision_id]
-            for row in history.lineage()
-            if row.revision_id in planned
-            and isinstance(row.producer, Application)
-            and row.producer.image_cast is not None
-        )
+        images.discard(output)
+        plan.images.update(images)
         result = self._evaluate(plan)
         self._publish(
             result, targets=(entry_id,), check_current=lambda: self._check_current(plan)
@@ -5262,11 +5274,11 @@ class ProvenanceGraph:
             str, tuple[Sequence[ToolProvenanceOperation], Mapping[str, Follow | Pin]]
         ],
         *,
-        observe: Callable[[str], None],
+        undo: ExitStack,
         replace_existing: bool,
         bind_code: Callable[[str, tuple[CodeTrustEntry, ...]], None] | None,
-    ) -> None:
-        """Capture the required windows before planning the whole batch."""
+    ) -> Iterable[str]:
+        """Admit the batch's sources and return them for release after publication."""
         recipes = {}
         following = {}
         sources: dict[str, None] = {}
@@ -5282,14 +5294,14 @@ class ProvenanceGraph:
                     sources[ref.entry_id] = None
                     if replace_existing and ref.entry_id == uid:
                         sources.update(dict.fromkeys(self._replacement_sources(uid)))
-        for source in sources:
-            observe(source)
+        self._observe_inputs(sources, undo)
         self.submit(
             recipes,
             then=following,
             bind_code=bind_code,
             replace_existing=replace_existing,
         )
+        return sources.keys()
 
     def submit(
         self,
@@ -6753,12 +6765,11 @@ class ProvenanceGraph:
         store = self.checkpoints
         host = self._resources
         uid = edit.entry_id
-        if edit._target.revision_id is not None or self._snapshot_token is None:
-            current = self.current_revision(uid) if uid in self else None
-            changed = current != edit._target.revision_id
-        else:
-            changed = any(self._input_version_changes(edit._target))
-        if store is None or store is not edit._store or changed:
+        if (
+            store is None
+            or store is not edit._store
+            or self._history_target_changed(edit._target)
+        ):
             raise _SupersededEvaluation("The history target changed during the edit")
         if host is not None and not host.open_window(uid):
             raise RuntimeError("Could not read this ImageTool from the workspace.")

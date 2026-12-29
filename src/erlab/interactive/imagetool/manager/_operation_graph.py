@@ -224,7 +224,6 @@ class _ManagedOperations(QtCore.QObject):
             source_state_changed=self._source_state_changed,
         )
         self._input_review: _InputReview | None = None
-        self._tokens: dict[str, str] = {}
         self._placements: dict[str, _Placement] = {}
         self._installing: frozenset[str] = frozenset()
 
@@ -321,7 +320,6 @@ class _ManagedOperations(QtCore.QObject):
         # Releasing rows also releases their graph-owned checkpoint projections.
         self._deferred_updates.clear()
         self.graph.clear_entries()
-        self._tokens.clear()
         self.revisions.discard_unreachable(())
 
     def importing_entries(
@@ -391,7 +389,6 @@ class _ManagedOperations(QtCore.QObject):
         if node.is_imagetool:
             node.bind_graph_source(self.graph.source_revision(uid))
             node.bind_displayed_revision(self.graph.current_revision(uid))
-            self._tokens[uid] = node.snapshot_token
         elif (tool := node.tool_window) is not None:
             tool._use_graph_inputs(restored=True)
             if tool.isVisible():
@@ -674,7 +671,6 @@ class _ManagedOperations(QtCore.QObject):
                 node.slicer_area._adopt_source_checkpoint(
                     self.revisions._captured_data(source), displayed=values
                 )
-        self._tokens[uid] = node.snapshot_token
 
     @staticmethod
     def validate_image(data: xr.DataArray) -> None:
@@ -697,22 +693,14 @@ class _ManagedOperations(QtCore.QObject):
         node: _ManagedWindowNode,
         rollback: ExitStack | None = None,
         *,
-        displayed_data: xr.DataArray | None = None,
         file_data: xr.DataArray | None = None,
     ) -> None:
-        """Bind a legacy displayed value once to its captured revision."""
+        """Capture an external input only on its first read."""
         uid = node.uid
-        if (
-            uid in self._installing
-            or self.graph.has_calculation(uid)
-            or self._tokens.get(uid) == node.snapshot_token
-        ):
+        if uid in self._installing or uid in self.graph:
             return
         if (tool := node.tool_window) is not None and tool._uses_graph():
             # Only attachment and accepted runs can supply an editor revision.
-            return
-        if uid in self.graph:
-            self._adopt_observed(node, displayed_data, None)
             return
 
         token = node.snapshot_token
@@ -726,7 +714,6 @@ class _ManagedOperations(QtCore.QObject):
                 node.restore_revision_bindings(previous)
                 # Each observation owns its own rollback. Earlier inputs
                 # can still belong to a command that already committed.
-                self._tokens.pop(node.uid, None)
                 observation.close()
 
         review = self._input_review
@@ -745,9 +732,7 @@ class _ManagedOperations(QtCore.QObject):
                 if recorded and review is None
                 else nullcontext()
             ):
-                self._adopt_observed(
-                    node, displayed_data, observation, file_data=file_data
-                )
+                self._adopt_observed(node, None, observation, file_data=file_data)
             if review is not None and review.required and uid in self.graph:
                 key = self.graph.source_revision(uid)
                 if not self.graph.has_producer(key):
@@ -1321,10 +1306,7 @@ class _ManagedOperations(QtCore.QObject):
         self, node: _ManagedWindowNode, view: DisplayFilter
     ) -> FilterPreview | None:
         # A preview must not capture a live frame or change accepted history.
-        if (
-            node.uid in self._installing
-            or self._tokens.get(node.uid) != node.snapshot_token
-        ):
+        if node.uid in self._installing or node.uid not in self.graph:
             return None
         return self.graph.preview_filter(node.uid, view)
 
@@ -1368,8 +1350,6 @@ class _ManagedOperations(QtCore.QObject):
                 )
             )
             node.stage_displayed_revision(key, rollback)
-            rollback.callback(self._tokens.__setitem__, uid, self._tokens[uid])
-            self._tokens[uid] = node.snapshot_token
 
         with (
             self.manager._workspace_controller.defer_saves(),
@@ -1433,38 +1413,19 @@ class _ManagedOperations(QtCore.QObject):
             self.observe_source(node)
             self.graph.source_changed(uid)
             return
-        source = self.graph.source_revision(uid)
-        # Only a display publication on the same source can keep its recipe.
-        if (
-            displayed_data is not None
-            and node.imagetool is not None
-            and node.current_revision_id == source
-        ):
-            operation = node.slicer_area._recorded_filter
-            if operation is not None or self.graph.current_revision(uid) != source:
-                key = self.graph.set_display_operation(uid, operation)
-                if operation is not None:
-                    self.revisions.adopt_result(
-                        key, self.graph.checkpoint_snapshot(key), None, uid
-                    )
-                    self._retain_host_revision(key, uid)
-                node.bind_displayed_revision(key)
-                self._tokens[uid] = node.snapshot_token
-                return
-        self.observe(node, displayed_data=displayed_data)
+        self.graph.source_changed(
+            uid, capture=lambda: self._adopt_observed(node, displayed_data, None)
+        )
 
-    def _release_unused_inputs(self, uids: set[str]) -> None:
+    def _release_unused_inputs(self, uids: Iterable[str]) -> None:
         for uid in uids:
             # An open tool still owns its accepted arrays, including results
             # with no recorded producer and no remaining output windows.
             node = self.manager._tool_graph.nodes.get(uid)
-            if (node is None or node.is_imagetool) and self.graph.release_unused_array(
-                uid
-            ):
-                self._tokens.pop(uid, None)
+            if node is None or node.is_imagetool:
+                self.graph.release_unused_array(uid)
 
     def removed(self, uid: str) -> None:
-        self._tokens.pop(uid, None)
         sources = self.graph.followed_entries(uid)
         self.graph.remove_entry(uid)
         self._release_unused_inputs(sources)
@@ -1706,18 +1667,12 @@ class _ManagedOperations(QtCore.QObject):
                     entry.execution_identity() for entry in target.reviewed_entries
                 }
 
-        sources: set[str] = set()
         try:
             with self.prepare_inputs() as rollback:
-
-                def observe(uid: str) -> None:
-                    self.observe(self.manager._node_for_target(uid), rollback)
-                    sources.add(uid)
-
                 self._placements.update(placements)
-                self.graph.submit_operations(
+                sources = self.graph.submit_operations(
                     requests,
-                    observe=observe,
+                    undo=rollback,
                     bind_code=functools.partial(self._bind_review, reviewed)
                     if reviewed
                     else None,
@@ -2125,13 +2080,6 @@ class _ManagedOperations(QtCore.QObject):
                     )
                 except BaseException:
                     rollback.close()
-                    for update in updates:
-                        uid = update.entry_id
-                        node = self.manager._tool_graph.nodes.get(uid)
-                        if node is None or not node.is_imagetool:
-                            self._tokens.pop(uid, None)
-                        else:
-                            self._tokens[uid] = node.snapshot_token
                     raise
                 rollback.pop_all()
 
@@ -2304,7 +2252,6 @@ class _ManagedOperations(QtCore.QObject):
             self._bind_display(node, update)
         else:
             self._install_display(node, update)
-        self._tokens[uid] = node.snapshot_token
 
     def _install_display(
         self,

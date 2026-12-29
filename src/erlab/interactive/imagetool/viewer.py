@@ -1725,15 +1725,16 @@ class ImageSlicerArea(QtWidgets.QWidget):
             or (operation is not None and self._accepted_filter_data is not None)
         ):
             return
-        # Undo and Redo already run as ordered commands with history suppressed.
+        # A state change, Undo and Redo all request the same graph filter.
+        # Workspace loading restores the accepted value separately.
         manager = self._manager_instance if self._in_manager else None
         if (
-            emit_edited
-            and manager is not None
+            manager is not None
+            and not manager._workspace_state.loading_depth
             and (node := manager.node_from_slicer_area(self)) is not None
         ):
             manager._operations.apply_filters(
-                {node.uid: view}, update=False, emit_edited=True
+                {node.uid: view}, update=False, emit_edited=emit_edited
             )
         elif view is None:
             self._apply_filter_func(
