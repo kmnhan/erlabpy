@@ -240,7 +240,6 @@ def _node_code_trust_entries(
     document: GraphDocument | None,
     uid: str | None,
     provenance_specs=(),
-    source_specs=(),
     saved_provenance_attrs=_PROVENANCE_ATTRS,
     saved_source_attrs=_ALL_SOURCE_ATTRS,
 ):
@@ -263,10 +262,18 @@ def _node_code_trust_entries(
                 (_revision_location(revision.producer_id), spec) for spec in specs
             )
             specs = []
-    located_specs = [
-        *((f"{path}/provenance", spec) for spec in specs),
-        *source_specs,
-    ]
+    located_specs = [(f"{path}/provenance", spec) for spec in specs]
+    if document is not None and uid is not None:
+        saved_source_attrs = tuple(
+            (attr, segment)
+            for attr, segment in saved_source_attrs
+            if attr != _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR
+        )
+        reader = document.declarations.get(uid)
+        if reader is not None and reader.selection is not None:
+            located_specs.append(
+                (f"{path}/source/provenance", reader.selection.selection_spec())
+            )
     located_specs.extend(
         (
             f"{path}/{segment}/provenance",
@@ -501,13 +508,6 @@ def current_workspace_code_trust_manifest(
             tool_manifest = _tool_code_trust_from_attrs(
                 attrs, graph_inputs=graph.has_calculation(uid)
             )
-        source_spec = node.source_spec
-        source_attr, source_segment = (
-            (_persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR, "source")
-            if node.is_imagetool
-            else (_persistence_constants.TOOL_SOURCE_SPEC_ATTR, "tool-source")
-        )
-        include_source = node.is_imagetool or tool is None or tool_manifest is None
         entries += _node_code_trust_entries(
             inventory,
             path,
@@ -519,16 +519,7 @@ def current_workspace_code_trust_manifest(
                 (node.persistence_provenance_spec,) if node.is_imagetool else ()
             ),
             saved_provenance_attrs=_PROVENANCE_ATTRS if node.is_imagetool else (),
-            source_specs=(
-                ((f"{path}/{source_segment}/provenance", source_spec),)
-                if include_source
-                else ()
-            ),
-            saved_source_attrs=(
-                ((source_attr, source_segment),)
-                if tool is None and source_spec is None
-                else ()
-            ),
+            saved_source_attrs=_ALL_SOURCE_ATTRS if tool is None else (),
         )
     # A closed script can still feed a graph result without a displayed description.
     records = workspace_revisions.workspace_records(manager, document.revisions)

@@ -743,20 +743,7 @@ class _ProvenanceRevisionStore:
 
     def watched_input(self, key: str) -> WatchedInput | None:
         """Resolve a notebook reference only for the matching live frame."""
-        from erlab._provenance._recorded_code import _notebook_name
-        from erlab._provenance._replay import ReplayGraphError
-
-        graph = self.graph
-        source = self._records.get(key)
-        if graph is None or source is None or source.source_owner_uid is None:
-            return None
-        watch = graph.watched_input(source.source_owner_uid, key)
-        if watch is None or watch.variable == "derived":
-            return None
-        try:
-            return watch if _notebook_name(watch.variable) == watch.variable else None
-        except (ValueError, ReplayGraphError):
-            return None
+        return self.graph.watched_input(key) if self.graph is not None else None
 
     def has_native_producer(self, revision_id: str) -> bool:
         graph = self.graph

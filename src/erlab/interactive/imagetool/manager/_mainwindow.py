@@ -1360,6 +1360,18 @@ class ImageToolManager(_ImageToolManagerBase):
         return self._tool_graph.next_uid(preferred)
 
     def _register_root_wrapper(self, wrapper: _ImageToolWrapper) -> None:
+        if (
+            wrapper._watched_connected
+            and wrapper._watched_varname is not None
+            and wrapper._watched_uid is not None
+        ):
+            wrapper.graph.receive_watch(
+                wrapper.incoming_watch(
+                    wrapper._watched_varname,
+                    wrapper._watched_uid,
+                    wrapper._source_input_dtype,
+                )
+            )
         self._operations.observe_source(wrapper)
         self._tool_graph.register_root(wrapper)
         self._operations.register_inputs(wrapper)

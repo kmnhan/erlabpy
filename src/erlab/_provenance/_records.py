@@ -7,9 +7,15 @@ import keyword
 import typing
 from dataclasses import dataclass, field, replace
 
+import pydantic
 import xarray as xr
 
-from erlab._provenance._checkpoint import editable_data, readonly_data
+from erlab._provenance._checkpoint import editable_data, needs_image_cast, readonly_data
+from erlab._provenance._model import (
+    ScriptInputDataRole,
+    ToolProvenanceOperation,
+    parse_tool_provenance_operation,
+)
 from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import can_store_code, code_owner_id
 
@@ -18,14 +24,10 @@ if typing.TYPE_CHECKING:
     from contextlib import AbstractContextManager
     from pathlib import Path
 
+    import numpy as np
+
     from erlab._provenance._checkpoint import FileVersion
-    from erlab._provenance._model import (
-        FileReplayCall,
-        ScriptInput,
-        ScriptInputDataRole,
-        ToolProvenanceOperation,
-        ToolProvenanceSpec,
-    )
+    from erlab._provenance._model import FileReplayCall, ScriptInput, ToolProvenanceSpec
 
     RoutineSource: typing.TypeAlias = Callable[
         [str, str, str], AbstractContextManager[tuple[Path, bytes]]
@@ -63,6 +65,7 @@ class Follow:
     view_id: str | None = None
 
     def __post_init__(self) -> None:
+        check_id(self.entry_id)
         if self.role not in ("source", "displayed"):
             raise ValueError(f"Unknown ImageTool input role {self.role!r}")
         if self.output_id is not None and self.view_id is not None:
@@ -93,17 +96,44 @@ class DeclaredInput:
     requires_live: bool = False
     # A released ImageTool can supply the calculation before either array
     # is read. Keep the same operation types as a tool's selected input.
-    selection: tuple[ToolProvenanceOperation, ...] = field(default=(), hash=False)
+    selection: tuple[
+        typing.Annotated[
+            pydantic.SerializeAsAny[ToolProvenanceOperation],
+            pydantic.BeforeValidator(parse_tool_provenance_operation),
+        ],
+        ...,
+    ] = field(default=(), hash=False)
     source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
+
+    def __post_init__(self) -> None:
+        if self.selection or self.source_kind is not None:
+            if (
+                self.name is not None
+                or self.source.tool_output_id is not None
+                or self.source_kind is None
+            ):
+                raise ValueError("A selection needs one image input")
+            validate_tool_selection(self.selection)
+        if self.revision_id is not None:
+            check_id(self.revision_id)
 
     def with_selection(self, spec: ToolProvenanceSpec | None) -> DeclaredInput:
         if spec is None:
             return self
         if spec.kind not in ("full_data", "public_data", "selection"):
             raise ValueError("A live image selection needs a single parent")
-        validate_tool_selection(spec.operations)
         return replace(
             self, selection=copy.deepcopy(spec.operations), source_kind=spec.kind
+        )
+
+    def selection_spec(self) -> ToolProvenanceSpec | None:
+        """Describe this selection for the editor and code review."""
+        from erlab._provenance._model import ToolProvenanceSpec
+
+        if self.source_kind is None:
+            return None
+        return ToolProvenanceSpec(
+            kind=self.source_kind, source_operations=copy.deepcopy(self.selection)
         )
 
 
@@ -660,10 +690,31 @@ class FileLoad:
 class WatchedInput:
     """The live variable and conversion accepted with one notebook frame."""
 
+    entry_id: str
     variable: str
     uid: str
     name: str | None
     cast_float64: bool
+
+    @classmethod
+    def incoming(
+        cls,
+        entry_id: str,
+        variable: str,
+        uid: str,
+        name: str | None,
+        dtype: np.dtype[typing.Any] | None,
+    ) -> WatchedInput | None:
+        """Only a fresh notebook frame can authorize a reference to its variable."""
+        from erlab._provenance._recorded_code import _notebook_name
+        from erlab._provenance._replay import ReplayGraphError
+
+        try:
+            if variable != "derived" and _notebook_name(variable) == variable:
+                return cls(entry_id, variable, uid, name, needs_image_cast(dtype))
+        except (ValueError, ReplayGraphError):
+            pass
+        return None  # Ask for a name when exporting this input.
 
     def expression(self) -> str:
         value = self.variable

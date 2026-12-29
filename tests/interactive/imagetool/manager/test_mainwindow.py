@@ -10059,7 +10059,6 @@ def test_manager_legacy_selection_child_keeps_source_spec_after_coordinate_shift
         qtbot.wait_until(lambda: len(root._childtool_indices) == 1, timeout=5000)
         child_uid = root._childtool_indices[0]
         child_node = manager._child_node(child_uid)
-        assert child_node.source_binding is None
         assert child_node.source_spec is not None
         original_source_spec = child_node.source_spec
 
@@ -10083,7 +10082,6 @@ def test_manager_legacy_selection_child_keeps_source_spec_after_coordinate_shift
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         loaded_child = manager._child_node(child_uid)
-        assert loaded_child.source_binding is None
         assert loaded_child.source_spec == original_source_spec
 
         shifted = data.assign_coords(z=[10.0, 11.0, 12.0])
@@ -10135,7 +10133,6 @@ def test_manager_add_imagetool_child_materializes_source_binding_without_spec(
         )
         child_node = manager._child_node(child_uid)
 
-        assert child_node.source_binding is None
         assert child_node.source_spec == source_spec
 
 

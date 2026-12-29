@@ -245,16 +245,12 @@ class EntryBranch:
         for original_uid, uid in self.entry_ids.items():
             if (reader := graph._declared.get(original_uid)) is None:
                 continue
-            inputs = tuple(
-                replace(
-                    item,
-                    source=follow(item.source),
-                    revision_id=applied(item.revision_id),
-                )
-                for item in reader.inputs
+            update.declare(
+                uid,
+                reader.remap(
+                    lambda key: entry_ids.get(key, key), lambda key: ids.get(key, key)
+                ),
             )
-            copied = replace(reader, inputs=inputs)
-            update.declare(uid, copied)
             if graph.is_stale(original_uid):
                 update.stale.add(uid)
         for original in self.entries:

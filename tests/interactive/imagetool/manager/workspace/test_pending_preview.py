@@ -54,9 +54,6 @@ def test_pending_workspace_imagetool_attrs_optional_metadata(
             watched_source_uid="source-uid",
             watched_connected=False,
             source_input_ndim=2,
-            source_spec=full_data(),
-            source_auto_update=True,
-            source_state="stale",
             note="remember this",
         )
         wrapper = manager._tool_graph.root_wrappers[0]
@@ -66,6 +63,8 @@ def test_pending_workspace_imagetool_attrs_optional_metadata(
             "0/imagetool",
             payload_attrs={
                 "manager_node_note": "old note",
+                "manager_node_live_source_spec": full_data().model_dump_json(),
+                "manager_node_source_auto_update": True,
                 "manager_node_provenance_spec": "old provenance",
                 "manager_node_watched_workspace_link_id": "old link",
             },
@@ -85,15 +84,13 @@ def test_pending_workspace_imagetool_attrs_optional_metadata(
         assert attrs["manager_node_watched_source_label"] == "source label"
         assert attrs["manager_node_watched_source_uid"] == "source-uid"
         assert attrs["manager_node_watched_connected"] is False
-        assert attrs["manager_node_live_source_spec"]
+        assert "manager_node_live_source_spec" not in attrs
         assert "manager_node_source_state" not in attrs
-        assert wrapper.source_state == "stale"
-        assert attrs["manager_node_source_auto_update"] is True
+        assert "manager_node_source_auto_update" not in attrs
 
         wrapper.note = ""
         wrapper.set_watched_binding("watched_data", "watched-uid")
         wrapper.set_source_input_ndim(None)
-        wrapper._source_spec = None
         attrs = manager._workspace_controller.saving._pending_workspace_imagetool_attrs(
             wrapper
         )

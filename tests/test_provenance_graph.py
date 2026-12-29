@@ -9040,7 +9040,6 @@ def test_export_code_cannot_replace_a_live_selection():
         revision_ids={},
         checkpoint_ids=graph.checkpoint_ids,
         checkpoint=graph.data,
-        window_inputs=lambda uid: (((selection,) if uid == "view" else ()), False),
     )
     for current in (graph, restored):
         assert current.image_input("view") == Follow("parent")
@@ -10087,3 +10086,63 @@ def test_update_checks_new_axes_before_publishing(graph, choice):
         assert graph.entry("result") == old
         xr.testing.assert_identical(graph.data(old.revision_id), displayed)
         assert graph.is_stale("result")
+
+
+def test_document_owns_inputs_before_reading_an_image():
+    from erlab._provenance._document import GraphDocument
+    from erlab._provenance._model import full_data
+    from erlab._provenance._operations import AssignAttrsOperation
+
+    frame = "frame"
+    graph = ProvenanceGraph(snapshot_token=lambda uid, role: frame)
+    spec = full_data(AssignAttrsOperation(attrs={"test": 2}))
+    graph.declare_inputs(
+        "image",
+        (graph.selection_input(Follow("source", "source")).with_selection(spec),),
+        auto=True,
+    )
+    graph.declare_inputs(
+        "plot",
+        (
+            DeclaredInput(
+                Follow("source"),
+                name="left",
+                snapshot_token=frame,
+                requires_live=True,
+            ),
+            DeclaredInput(
+                Follow("image"),
+                name="right",
+                snapshot_token=frame,
+                requires_live=True,
+            ),
+        ),
+    )
+    doc = GraphDocument.model_validate_json(
+        GraphDocument.capture(graph).model_dump_json()
+    )
+    restored = ProvenanceGraph(snapshot_token=lambda uid, role: frame)
+    doc.restore(
+        restored,
+        open_entries={"image": "copy", "source": "parent", "plot": "figure"},
+        entry_ids={},
+        revision_ids={},
+        checkpoint_ids=frozenset(),
+        checkpoint=lambda key: pytest.fail(
+            "Loading the declarations must not read data"
+        ),
+    )
+    assert restored.live_sources("copy") == ("parent",)
+    assert restored.auto_enabled("copy")
+    selected = restored.declared_selection("copy")
+    assert selected.source == Follow("parent", "source")
+    assert selected.selection == spec.operations
+    assert selected.snapshot_token == frame
+    assert restored.declared_inputs("figure") == (
+        DeclaredInput(
+            Follow("parent"), name="left", snapshot_token=frame, requires_live=True
+        ),
+        DeclaredInput(
+            Follow("copy"), name="right", snapshot_token=frame, requires_live=True
+        ),
+    )

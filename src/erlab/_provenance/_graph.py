@@ -83,8 +83,13 @@ if typing.TYPE_CHECKING:
         ScriptInputDataRole,
         ToolOutputEdit,
         ToolProvenanceOperation,
+        ToolProvenanceSpec,
     )
-    from erlab._provenance._operations import RenameOperation, TransposeOperation
+    from erlab._provenance._operations import (
+        ImageToolSelectionSourceBinding,
+        RenameOperation,
+        TransposeOperation,
+    )
     from erlab._provenance._operations._rows import CompletedFits
     from erlab._provenance._records import RoutineSource
 
@@ -1091,7 +1096,6 @@ class CapturedCheckpoint:
     # A restored checkpoint can have exactly the same inputs as a new selection.
     # Only an evaluated selection supplies its operand here.
     selection: DeclaredInput | None = None
-    watch: WatchedInput | None = None
     auto: bool = False
     preparation: tuple[ToolProvenanceOperation, ...] = ()
 
@@ -1102,7 +1106,6 @@ class CapturedCheckpoint:
             self.file_load,
             self.data,
             (),
-            watch=self.watch,
         )
 
 
@@ -1111,8 +1114,30 @@ class _PendingReader:
     """Keep a window's accepted input versions before its first calculation."""
 
     inputs: tuple[DeclaredInput, ...]
-    auto: bool = False
-    missing: bool = False
+    # Once an image is observed, its entry owns Auto. Availability is derived.
+    auto: typing.Annotated[
+        bool, pydantic.Field(exclude_if=lambda enabled: not enabled)
+    ] = False
+    missing: typing.Annotated[bool, pydantic.Field(exclude=True)] = False
+
+    def remap(
+        self, window: Callable[[str], str], revision: Callable[[str], str]
+    ) -> _PendingReader:
+        """Keep the applied version when copying or importing a reader."""
+        return replace(
+            self,
+            inputs=tuple(
+                replace(
+                    item,
+                    source=replace(item.source, entry_id=window(item.source.entry_id)),
+                    revision_id=revision(item.revision_id)
+                    if item.revision_id
+                    else None,
+                    selection=copy.deepcopy(item.selection),
+                )
+                for item in self.inputs
+            ),
+        )
 
     @property
     def selection(self) -> DeclaredInput | None:
@@ -2008,7 +2033,6 @@ class ProvenanceGraph:
         ]
         | None = None,
         snapshot_token: Callable[[str, ScriptInputDataRole], str | None] | None = None,
-        connected_watch: Callable[[str], tuple[str, str] | None] | None = None,
         refresh_declared: Callable[[str], None] | None = None,
         checkpoint_inputs: Callable[[str, Collection[str]], CheckpointInputs]
         | None = None,
@@ -2062,7 +2086,7 @@ class ProvenanceGraph:
         self._running: dict[str, _ToolRun] = {}
         self._plan_checkpoint = plan_checkpoint
         self._snapshot_token = snapshot_token
-        self._connected_watch = connected_watch
+        self._watches: dict[str, WatchedInput] = {}
         self._refresh_declared = refresh_declared
         # Only windows without a calculation need a declaration. All readers
         # share the same reverse edges, including while a workspace is hidden.
@@ -2236,6 +2260,8 @@ class ProvenanceGraph:
             return
         inputs = self.resolve_inputs(bindings)
         if self.declared_inputs(entry_id) == inputs:
+            if inputs and self.auto_enabled(entry_id) != auto:
+                self.set_auto(entry_id, enabled=auto)
             return
         self._write_generation()
         update = _Publication(self)
@@ -2297,10 +2323,64 @@ class ProvenanceGraph:
         )
         return DeclaredInput(source, snapshot_token=token)
 
+    @contextmanager
+    def external_image(
+        self,
+        entry_id: str,
+        source_id: str,
+        spec: ToolProvenanceSpec | None,
+        *,
+        output_id: str | None,
+        auto: bool,
+        legacy: ImageToolSelectionSourceBinding | None,
+        read: Callable[[], xr.DataArray],
+    ) -> Iterator[DeclaredInput]:
+        """Declare an external selection or callback before reading its source."""
+        if self.has_calculation(entry_id):
+            raise ValueError("This image already has a calculation")
+        if spec is None and legacy is None and output_id is None:
+            raise ValueError("Supply the selection or the output to follow")
+        previous = self._declared.get(entry_id)
+        previous_auto = self.auto_enabled(entry_id)
+        selected = self.selection_input(Follow(source_id, output_id=output_id))
+        selected = selected.with_selection(spec)
+        self.declare_inputs(entry_id, (selected,), auto=auto)
+        try:
+            if spec is None and legacy is not None:
+                selected = selected.with_selection(legacy.materialize(read()))
+                self.declare_inputs(entry_id, (selected,), auto=auto)
+            yield selected
+        except BaseException:
+            self.declare_inputs(
+                entry_id,
+                previous.inputs if previous else (),
+                auto=previous_auto,
+            )
+            raise
+
     def declared_selection(self, entry_id: str) -> DeclaredInput | None:
         """Return the input of a selection awaiting a native calculation."""
         reader = self._declared.get(entry_id)
         return None if reader is None else reader.selection
+
+    def promotion_detaches(self, entry_id: str) -> bool:
+        """Detach only a selection or callback owned by an external window."""
+        return self.declared_selection(entry_id) is not None
+
+    def promote(self, entry_id: str) -> None:
+        """Retain native calculations and freeze an external window's last result."""
+        if not self.promotion_detaches(entry_id):
+            return
+        self._write_generation()
+        update = _Publication(self)
+        update.accept(entry_id, None)
+        if (entry := self._entries.get(entry_id)) is not None:
+            update.entries[entry_id] = replace(entry, auto=False)
+        update.prepare()
+        self._forget_refreshes({entry_id})
+        self._auto_pending.pop(entry_id, None)
+        self._auto_errors.pop(entry_id, None)
+        update.commit()
 
     def declared_inputs(self, entry_id: str) -> tuple[DeclaredInput, ...]:
         """Read the recorded versions used by a window without a calculation."""
@@ -2938,19 +3018,25 @@ class ProvenanceGraph:
                     data = step.apply(data)
         return data
 
-    def watched_input(self, uid: str, revision: str) -> WatchedInput | None:
-        """Only the current frame of the connected input can be named in a notebook."""
+    def receive_watch(self, watch: WatchedInput | None) -> None:
+        """Associate a notebook variable with one incoming frame."""
+        if watch is not None:
+            self._watches[watch.entry_id] = watch
+
+    def revoke_watch(self, entry_id: str) -> None:
+        """Keep the connection open after its variable has changed."""
+        self._watches.pop(entry_id, None)
+
+    def watch(self, entry_id: str) -> WatchedInput | None:
+        return self._watches.get(entry_id)
+
+    def watched_input(self, revision: str) -> WatchedInput | None:
+        """Name only the exact incoming frame, even if its view has changed."""
         stored = self._revisions.get(revision)
-        if stored is None or stored.watch is None or self._connected_watch is None:
-            return None
-        watch = stored.watch
-        if (
-            uid not in self._entries
-            or self.frame_input(uid)[0] != revision
-            or self._connected_watch(uid) != (watch.variable, watch.uid)
-        ):
-            return None
-        return watch
+        watch = stored.watch if stored is not None else None
+        if watch is not None and self._watches.get(watch.entry_id) is watch:
+            return watch
+        return None
 
     def frame_input(self, uid: str) -> tuple[str, tuple[ToolProvenanceOperation, ...]]:
         """Return the frame and the local corrections that apply to the next scan."""
@@ -3015,6 +3101,7 @@ class ProvenanceGraph:
         frames: Sequence[CapturedCheckpoint],
         *,
         on_commit: Callable[[], None],
+        watch: WatchedInput | None = None,
         mode: typing.Literal["override", "replace", "independent"] = "override",
         snapshots: tuple[str, ...] = (),
         install_peers: AbstractContextManager[Installation] | None = None,
@@ -3042,6 +3129,8 @@ class ProvenanceGraph:
             if frame.backing is not None:
                 result.files.record(frame.backing)
             result.revisions[key] = frame.stored_revision()
+            if watch is not None and watch.entry_id == uid:
+                result.revisions[key].watch = watch
             result.entries[uid] = _EntryResult((key, data), (key, data))
             if steps:
                 self._apply_unary_steps(result, uid, self._frame_steps(steps, data))
@@ -3077,12 +3166,18 @@ class ProvenanceGraph:
             if self._generation != generation:
                 raise _SupersededEvaluation("An input changed during replacement")
 
+        def commit() -> None:
+            for uid in itertools.chain(snapshots, result.entries):
+                self.revoke_watch(uid)
+            self.receive_watch(watch)
+            on_commit()
+
         self._publish(
             result,
             targets=replacements,
             auto=dict.fromkeys(replacements, False),
             check_current=check_current,
-            on_commit=on_commit,
+            on_commit=commit,
             snapshots=snapshots,
             install_peers=install_peers,
         )
@@ -3097,7 +3192,6 @@ class ProvenanceGraph:
         backing: FileVersion | None = None,
         display: ToolProvenanceOperation | DisplayFilter | None = None,
         rollback: ExitStack | None = None,
-        watch: WatchedInput | None = None,
         auto: bool = False,
     ) -> None:
         """Bind an already protected checkpoint from the host revision store."""
@@ -3110,7 +3204,6 @@ class ProvenanceGraph:
                 file_load,
                 display,
                 backing,
-                watch=watch,
                 auto=auto,
             ),
             rollback=rollback,
@@ -3733,6 +3826,9 @@ class ProvenanceGraph:
         revision_id = shown.record.revision_id
         if entry_id not in self._entries:
             self._check_new_entry(entry_id)
+            if publication is None and entry_id in self._watches:
+                raw = ancestors[0] if ancestors else stored
+                raw.watch = self._watches[entry_id]
         if entry_id in self._declared:
             auto = self.auto_enabled(entry_id)
         entry = ImageToolEntry(entry_id, revision_id, stored.recipe, auto, source_id)
@@ -4081,6 +4177,7 @@ class ProvenanceGraph:
         self._auto_errors.clear()
         self._stale.clear()
         self._followers.clear()
+        self._watches.clear()
         self._declared.clear()
         self._pending_refreshes.clear()
         self._entries.clear()
@@ -4103,12 +4200,13 @@ class ProvenanceGraph:
         # has no named inputs or has no native operation.
         if displayed.record.producer is not None or displayed.links is not None:
             return False
-        self.remove_entry(entry_id)
+        self._drop_entry(entry_id, closing=True)
         return True
 
     def remove_entry(self, entry_id: str) -> None:
         """Close a window and keep its last revisions for live input bindings."""
         self._write_generation()
+        self.revoke_watch(entry_id)
         if self._pending_refreshes:
             self.pop_source_refreshes(entry_id)
             self._forget_refreshes({entry_id})

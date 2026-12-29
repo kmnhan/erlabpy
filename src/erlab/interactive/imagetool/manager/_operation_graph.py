@@ -35,7 +35,6 @@ from erlab._provenance import (
 from erlab._provenance._checkpoint import (
     FileReads,
     checkpoint_data,
-    needs_image_cast,
     protected_data,
     same_input,
 )
@@ -279,7 +278,6 @@ class _ManagedOperations(QtCore.QObject):
             plan_checkpoint=self._plan_checkpoint,
             refresh_declared=self._refresh_declared,
             snapshot_token=self._snapshot_token,
-            connected_watch=self._connected_watch,
             source_state_changed=self._source_state_changed,
         )
         self.revisions.bind_graph(self.graph)
@@ -436,10 +434,6 @@ class _ManagedOperations(QtCore.QObject):
             ),
             checkpoint=self.revisions._captured_data,
             reports=reports,
-            window_inputs=lambda old: (
-                self._window_inputs(nodes[old]),
-                nodes[old].source_auto_update,
-            ),
             readers={
                 node: node.input_revision_ids()
                 for old, node in nodes.items()
@@ -468,19 +462,6 @@ class _ManagedOperations(QtCore.QObject):
             tool._use_graph_inputs(restored=True)
             if tool.isVisible():
                 tool._flush_restore_work(run_on_show_only=True)
-
-    def _connected_watch(self, uid: str) -> tuple[str, str] | None:
-        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
-
-        node = self.manager._tool_graph.nodes.get(uid)
-        if (
-            isinstance(node, _ImageToolWrapper)
-            and node._watched_connected
-            and node._watched_varname is not None
-            and node._watched_uid is not None
-        ):
-            return node._watched_varname, node._watched_uid
-        return None
 
     def _snapshot_token(self, uid: str, role: ScriptInputDataRole) -> str | None:
         node = self.manager._tool_graph.nodes.get(uid)
@@ -532,34 +513,16 @@ class _ManagedOperations(QtCore.QObject):
             )
         ):
             return
-        self.graph.declare_inputs(
-            node.uid, self._window_inputs(node), auto=node.source_auto_update
-        )
-
-    def _window_inputs(
-        self, node: _ManagedWindowNode
-    ) -> tuple[DeclaredInput | EarlierStep, ...]:
-        # Read only the incoming selection. The graph still holds the previous
-        # output until this change commits, including when a window detaches.
-        if (
-            node.is_imagetool
-            and node.parent_uid is not None
-            and (
-                node.source_spec is not None
-                or node.source_binding is not None
-                or node.legacy_output_id is not None
+        if self.graph.declared_selection(node.uid) is None:
+            self.graph.declare_inputs(
+                node.uid,
+                script_input_declarations(
+                    node.dependency_inputs,
+                    requires_live=not node.is_imagetool,
+                    input_provenance_resolver=self.revisions.input_producer,
+                ),
+                auto=node.source_auto_update,
             )
-        ):
-            source = Follow(node.parent_uid, output_id=node.legacy_output_id)
-            selected = self.graph.declared_selection(node.uid)
-            if selected is None or selected.source != source:
-                selected = self.graph.selection_input(source)
-            return (selected.with_selection(node.source_spec),)
-        return script_input_declarations(
-            node.dependency_inputs,
-            requires_live=not node.is_imagetool,
-            input_provenance_resolver=self.revisions.input_producer,
-        )
 
     def observe_source(
         self, node: _ManagedWindowNode, *, capture_delayed: bool = False
@@ -577,7 +540,7 @@ class _ManagedOperations(QtCore.QObject):
             spec = node.imagetool._provenance_spec
             if (
                 (origin is not None and origin.call is not None)
-                or (capture_delayed and self._watch(node) is not None)
+                or (capture_delayed and self.graph.watch(node.uid) is not None)
                 or (spec is not None and spec._recording is not None)
                 or (capture_delayed and area._uncaptured_layout())
                 # Attaching a window must not trigger an acquisition. The first
@@ -589,9 +552,13 @@ class _ManagedOperations(QtCore.QObject):
             ):
                 self.observe(node)
 
-    def promote(self, node: _ManagedWindowNode) -> None:
-        """Bind the new root wrapper to the same calculation."""
-        self._bind_graph_entry(node)
+    def promote(self, previous: _ManagedWindowNode, node: _ManagedWindowNode) -> None:
+        """Move the view and retain its accepted graph revisions."""
+        if node.uid in self.graph:
+            self._bind_graph_entry(node)
+        else:
+            node.copy_revision_bindings(previous)
+        self.graph.promote(node.uid)
 
     def duplicate_branch(self, entry_ids: Mapping[str, str]) -> None:
         """Keep the exact calculation while rebinding inputs inside the copy."""
@@ -1007,14 +974,6 @@ class _ManagedOperations(QtCore.QObject):
                 )
         self._tokens[uid] = node.snapshot_token
 
-    @staticmethod
-    def _watch(node: _ManagedWindowNode) -> WatchedInput | None:
-        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
-
-        if isinstance(node, _ImageToolWrapper) and node._watched_connected:
-            return node._watched_input()
-        return None
-
     def history_checkpoint(
         self,
         node: _ManagedWindowNode,
@@ -1047,7 +1006,6 @@ class _ManagedOperations(QtCore.QObject):
             if filter_operation is None
             else node.slicer_area._replacement_filter(filter_operation, data),
             selection=selection,
-            watch=self._watch(node),
             auto=node.source_auto_update if selection is not None else False,
             inputs=inputs,
         )
@@ -1166,7 +1124,6 @@ class _ManagedOperations(QtCore.QObject):
                     source_key,
                     self.revisions.graph_checkpoint(source_key),
                     file_load=self._legacy_file_load(node),
-                    watch=self._watch(node),
                     auto=node.source_auto_update,
                     display=display,
                     rollback=observation,
@@ -1718,7 +1675,7 @@ class _ManagedOperations(QtCore.QObject):
         incoming: Mapping[_ManagedWindowNode, _PreparedInputData],
         *,
         mode: typing.Literal["override", "replace", "independent"] = "override",
-        watch: tuple[str, str] | None = None,
+        watch: WatchedInput | None = None,
         commit_watch: Callable[[], None] | None = None,
     ) -> None:
         """Give an observed source one protected frame, including its display cast."""
@@ -1751,7 +1708,12 @@ class _ManagedOperations(QtCore.QObject):
                 uid = node.uid
                 data = prepared.data
                 if commit_watch is not None:
-                    data = data.rename(_normalize_dataarray_name(node.name)).compute()
+                    from erlab.interactive.imagetool.viewer import _display_source
+
+                    data = _display_source(
+                        data.rename(_normalize_dataarray_name(node.name)),
+                        auto_compute=True,
+                    )
                 if mode != "independent" and not self.graph.needs_capture(uid):
                     # No calculation has read this scan. Preserve lazy acquisition.
                     self.manager.get_imagetool(uid)
@@ -1783,13 +1745,6 @@ class _ManagedOperations(QtCore.QObject):
                         file_load=load,
                         backing=prepared.file_backing,
                         preparation=prepared.operations if load is not None else (),
-                        watch=WatchedInput(
-                            *watch,
-                            typing.cast("str | None", data.name),
-                            needs_image_cast(prepared.source_dtype),
-                        )
-                        if watch is not None
-                        else None,
                         display=self.graph.display_filter(uid)
                         if commit_watch is not None
                         else None,
@@ -1799,6 +1754,7 @@ class _ManagedOperations(QtCore.QObject):
                 frames,
                 mode=mode,
                 on_commit=commit,
+                watch=watch,
                 snapshots=tuple(unobserved),
                 install_peers=self._install_snapshots(
                     unobserved, keep_history=mode == "replace"
@@ -2952,30 +2908,15 @@ class _ManagedOperations(QtCore.QObject):
         ):
             spec = self.revisions.copy_provenance(update.revision.revision_id)
 
-        selected = update.selection
-        if (
-            selected is not None
-            and selected.source_kind is not None
-            and node is not None
-        ):
-            source = ToolProvenanceSpec(
-                kind=selected.source_kind, source_operations=selected.selection
-            )
-            if node.source_spec != source:
-                with node._suspend_snapshot_updates():
-                    node.set_source_binding(
-                        source, auto_update=node.source_auto_update, state=None
-                    )
-
         if update.rename is not None:
             if node is None:
                 raise RuntimeError("The window closed before the rename")
         elif node is not None and (
             checkpoint is not None
             or (destination is not None and destination.layout is not None)
-            or selected is not None
+            or update.selection is not None
         ):
-            node._install_graph_source(protected_data(update.data), spec, detach=False)
+            node._install_graph_source(protected_data(update.data), spec)
         elif not update.source_changed and node is not None:
             spec = node.provenance_spec if update.revision.producer is None else None
         else:
@@ -3035,7 +2976,6 @@ class _ManagedOperations(QtCore.QObject):
                 node._install_graph_source(
                     protected_data(update.data),
                     spec,
-                    detach=True,
                     file_options=options,
                 )
         if update.revision.revision_id not in self.revisions:

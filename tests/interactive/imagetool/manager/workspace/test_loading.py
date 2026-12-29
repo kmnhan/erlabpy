@@ -1142,17 +1142,6 @@ def _workspace_sweep_spec_payload(
     )
 
 
-def _workspace_sweep_binding_payload(
-    binding: ImageToolSelectionSourceBinding | None,
-) -> dict[str, typing.Any] | None:
-    if binding is None:
-        return None
-    return typing.cast(
-        "dict[str, typing.Any]",
-        binding.model_dump(mode="json", exclude_none=True),
-    )
-
-
 def _workspace_sweep_window_state(widget: QtWidgets.QWidget) -> dict[str, typing.Any]:
     payload = qt_state.qt_window_state_payload(widget)
     payload.pop("geometry", None)
@@ -1439,7 +1428,6 @@ def _workspace_sweep_node_snapshot(
         "window_state": _workspace_sweep_window_state(window),
         "provenance_spec": _workspace_sweep_spec_payload(node.provenance_spec),
         "source_spec": _workspace_sweep_spec_payload(node.source_spec),
-        "source_binding": _workspace_sweep_binding_payload(node.source_binding),
         "output_id": node.output_id,
         "source_state": node.source_state,
         "source_auto_update": node.source_auto_update,
@@ -2595,20 +2583,32 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
         assert "manager_node_output_id" not in child_payload
         assert "manager_node_source_state" not in child_payload
         assert document.pending_updates["child-image"] == "stale"
-        assert child_payload["manager_node_source_auto_update"] is True
-        assert child_payload["manager_node_live_source_spec"] == (
-            child_source_spec.model_dump(mode="json")
+        assert "manager_node_source_auto_update" not in child_payload
+        assert "manager_node_live_source_spec" not in child_payload
+        child_reader = document.declarations["child-image"]
+        assert (
+            child_reader.auto
+            if "child-image" not in document.entries
+            else document.entries["child-image"].auto
         )
+        assert child_reader.selection.selection_spec() == child_source_spec
         assert "manager_node_live_source_binding" not in child_payload
 
         output_payload = _workspace_sweep_h5_attr_payload(
             fname,
             f"0/childtools/{child_tool_uid}/childtools/{output_child_uid}/imagetool",
         )
-        assert output_payload["manager_node_output_id"] == "workspace-sweep.primary"
+        assert "manager_node_output_id" not in output_payload
+        output_reader = document.declarations[output_child_uid]
+        assert output_reader.selection.source.output_id == "workspace-sweep.primary"
         assert "manager_node_source_state" not in output_payload
         assert document.pending_updates[output_child_uid] == "stale"
-        assert output_payload["manager_node_source_auto_update"] is True
+        assert "manager_node_source_auto_update" not in output_payload
+        assert (
+            output_reader.auto
+            if output_child_uid not in document.entries
+            else document.entries[output_child_uid].auto
+        )
         assert "manager_node_live_source_spec" not in output_payload
         assert "manager_node_live_source_binding" not in output_payload
 

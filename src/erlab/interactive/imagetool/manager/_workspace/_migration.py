@@ -295,7 +295,7 @@ def recover_legacy_graph(
     for uid, parents in _ordered_nodes(nodes):
         node = nodes[uid]
         spec = node.provenance_spec
-        if spec is None or node.source_binding is not None:
+        if spec is None:
             continue
         if any(
             step.context_names

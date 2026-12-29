@@ -580,6 +580,7 @@ class _DetailsPanelController:
         self._manager._metadata_copy_full_action.setVisible(
             node.tool_window is not None
             or operations.graph.has_recorded_derivation(node.uid)
+            or operations.graph.watch(node.uid) is not None
             or operations.history_spec(node) is not None
         )
         self._manager._metadata_node_uid = node.uid
@@ -2110,9 +2111,12 @@ class _DetailsPanelController:
         native = self._manager._operations.graph
         # A tool may export more than the preview shared by its outputs.
         tool = node.tool_window
-        if (
-            tool is None or tool._COPY_GRAPH_PREVIEW
-        ) and native.has_recorded_derivation(node.uid):
+        if native.watch(node.uid) is not None:
+            self._manager._operations.observe_source(node, capture_delayed=True)
+        if (tool is None or tool._COPY_GRAPH_PREVIEW) and (
+            native.has_recorded_derivation(node.uid)
+            or native.watch(node.uid) is not None
+        ):
             key = native.current_revision(node.uid)
             output_name = self._manager._operations.output_name(node.uid)
             with native.retain(key):
@@ -2183,37 +2187,13 @@ class _DetailsPanelController:
         load_code: str | None = None
         if source_input_keys:
             source_input_key = source_input_keys[0]
-            source_input_node = next(
-                graph_node
-                for graph_node in graph.nodes
-                if graph_node.key == source_input_key
-            )
-            source_name: str | None = None
-            if source_input_node.kind == "caller_input":
-                input_name = typing.cast("str", source_input_node.payload["name"])
-                current = node
-                while True:
-                    if (
-                        isinstance(current, _ImageToolWrapper)
-                        and current.watched
-                        and current._watched_varname == input_name
-                    ):
-                        source_name = input_name
-                        break
-                    if (
-                        current.image_source_uid is None
-                        or current.provenance_spec is None
-                    ):
-                        break
-                    current = current.image_source()
-            if source_name is None:
-                load_source = self._manager._load_source_for_replay(node)
-                if load_source is None:
-                    source_name = self._manager._prompt_replay_input_name(node)
-                    if source_name is None:
-                        return
-                else:
-                    source_name, load_code = load_source
+            load_source = self._manager._load_source_for_replay(node)
+            if load_source is None:
+                source_name = self._manager._prompt_replay_input_name(node)
+                if source_name is None:
+                    return
+            else:
+                source_name, load_code = load_source
             input_name_overrides[source_input_key] = source_name
         reserved = {
             output_name,

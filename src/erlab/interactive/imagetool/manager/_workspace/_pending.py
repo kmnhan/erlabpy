@@ -1785,9 +1785,6 @@ class _PendingWorkspacePayloads:
             *pending_workspace_tool_payload,
             payload_attrs=attrs,
         )
-        node._source_auto_update = bool(
-            attrs.get(_persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR)
-        )
         if self._loader._incoming_graph is None and node.tool_script_inputs:
             node._set_source_state(
                 self._loader._workspace_tool_source_state_from_attrs(attrs)

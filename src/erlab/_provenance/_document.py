@@ -61,7 +61,6 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     from erlab._code_trust import CodeTrustEntry
-    from erlab._provenance._records import DeclaredInput
     from erlab._provenance._replay import ReplayStore
 
 
@@ -462,7 +461,9 @@ class RecordedHistory(_Record):
         if program is None:
             return False
         if program.seed_code is not None and not program.replay_inputs:
-            return True
+            from erlab._provenance._trust import script_replay_source_input_names
+
+            return not script_replay_source_input_names(program)
         return all(source in self.revisions for source in _script_sources(program))
 
     def source_names(self, lineage: tuple[DataRevision, ...]) -> dict[str, str]:
@@ -480,7 +481,10 @@ class RecordedHistory(_Record):
         external = {
             row.revision_id
             for row in lineage
-            if (row.producer is None and row.revision_id not in self.scripts)
+            if (
+                row.producer is None
+                and not self.has_recorded_script_inputs(row.revision_id)
+            )
             or (isinstance(row.producer, FileLoad) and row.backing is None)
         }
         for row in lineage:
@@ -1039,9 +1043,7 @@ class GraphDocument(_Record):
     revisions: dict[_Id, _Revision]
     entries: dict[_Id, _Entry]
     closed: dict[_Id, dict[_Id, _Id]]
-    # Named programs already record the version of each operand. Live image
-    # selections have only their parent and operation in the window payload.
-    selection_versions: dict[_Id, tuple[_Id | None, _Id | None]] = pydantic.Field(
+    declarations: dict[_Id, _PendingReader] = pydantic.Field(
         default_factory=dict, exclude_if=lambda value: not value
     )
     unfiltered_views: dict[_Id, dict[_Id, _Id]] = pydantic.Field(
@@ -1059,7 +1061,17 @@ class GraphDocument(_Record):
             for item in record.origins
             if (uid := _load_origin(item).entry_id) is not None
         }
-        return referenced | self.entries.keys() | self.closed.keys()
+        referenced.update(
+            item.source.entry_id
+            for reader in self.declarations.values()
+            for item in reader.inputs
+        )
+        return (
+            referenced
+            | self.entries.keys()
+            | self.closed.keys()
+            | self.declarations.keys()
+        )
 
     def check_shared_revisions(self, graph: ProvenanceGraph) -> None:
         """Share incoming IDs only for identical recorded calculations."""
@@ -1214,10 +1226,13 @@ class GraphDocument(_Record):
                 for uid, roles in graph._closed.items()
             },
             unfiltered_views=graph._unfiltered_views,
-            selection_versions={
-                uid: (selected.revision_id, selected.snapshot_token)
+            declarations={
+                uid: replace(
+                    reader,
+                    inputs=copy.deepcopy(reader.inputs, calls.memo),
+                    auto=uid not in graph._entries and reader.auto,
+                )
                 for uid, reader in graph._declared.items()
-                if (selected := reader.selection) is not None
             },
             pending_updates={
                 uid: state.request
@@ -1238,10 +1253,6 @@ class GraphDocument(_Record):
         independent: bool = False,
         reports: Mapping[str, xr.Dataset | Callable[[], xr.Dataset]] | None = None,
         readers: Mapping[object, Iterable[str]] | None = None,
-        window_inputs: Callable[
-            [str], tuple[tuple[DeclaredInput | EarlierStep, ...], bool]
-        ]
-        | None = None,
     ) -> None:
         """Validate and attach entries without reading data or running a step."""
         graph._write_generation()
@@ -1290,7 +1301,9 @@ class GraphDocument(_Record):
         def window(uid: str) -> str:
             # Earlier calculations can refer to a window with no live followers.
             if uid not in uid_map:
-                uid_map[uid] = entry_ids.get(uid) or uuid.uuid4().hex
+                uid_map[uid] = (
+                    open_entries.get(uid) or entry_ids.get(uid) or uuid.uuid4().hex
+                )
             return uid_map[uid]
 
         def binding(value: _Bound) -> Binding:
@@ -1394,7 +1407,8 @@ class GraphDocument(_Record):
             # saved selection can decide which editor supplies the next result.
             selections = {
                 checkpoint_history(revision(self.entries[uid].source), records)[0]
-                for uid in self.selection_versions.keys() & self.entries.keys()
+                for uid, declaration in self.declarations.items()
+                if declaration.selection is not None and uid in self.entries
             }
             for key, record in records.items():
                 if record.record.producer is None:
@@ -1522,28 +1536,13 @@ class GraphDocument(_Record):
                 }
         # The same import can supply both an earlier calculation and the
         # window that uses it. Resolve these references before pruning closed data.
-        if window_inputs is not None:
-            for old, uid in open_entries.items():
-                # A checkpoint can hold a tool's output without its calculation.
-                if staged.has_calculation(uid):
-                    continue
-                bindings, auto = window_inputs(old)
-                inputs = graph.declared_inputs(uid) or staged.resolve_inputs(bindings)
-                if old in self.selection_versions:
-                    if len(inputs) != 1 or inputs[0].name is not None:
-                        raise ValueError(
-                            "A saved image selection needs one live parent"
-                        )
-                    saved_key, token = self.selection_versions[old]
-                    inputs = (
-                        replace(
-                            inputs[0],
-                            revision_id=revision(saved_key) if saved_key else None,
-                            snapshot_token=token,
-                        ),
-                    )
-                if inputs:
-                    attach.declare(uid, _PendingReader(inputs, auto=auto))
+        for old, declaration in self.declarations.items():
+            if old not in open_entries:
+                continue
+            uid = open_entries[old]
+            if staged.has_calculation(uid) or not declaration.inputs:
+                raise ValueError("A saved reader must supply its own live inputs.")
+            attach.declare(uid, declaration.remap(window, revision))
         for uid, row in staged._entries.items():
             if row.tracked_inputs and not row.preview_unavailable:
                 accepted = records[row.revision_id].record.producer

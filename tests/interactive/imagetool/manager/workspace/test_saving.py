@@ -904,7 +904,10 @@ def test_workspace_keeps_live_selection_settings_for_a_graph_checkpoint(
             attrs = _current_workspace_payload_attrs(path, f"0/childtools/{uid}")
             assert "manager_node_source_state" not in attrs
             assert graph["pending_updates"][uid] == "stale"
-            assert attrs["manager_node_source_auto_update"] is True
+            assert "manager_node_source_auto_update" not in attrs
+            assert "manager_node_live_source_spec" not in attrs
+            assert "auto" not in graph["declarations"][uid]
+            assert graph["entries"][uid]["auto"] is True
             assert controller.loading._load_workspace_file(
                 path, replace=True, associate=True, mark_dirty=False, select=False
             )
@@ -1952,7 +1955,7 @@ def test_manager_load_workspace_dataset_ignores_invalid_saved_metadata(
             )
         )
 
-        assert manager._node_for_target(bound_target).source_binding == binding
+        assert not manager._node_for_target(bound_target).has_source_binding
         qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
 
 

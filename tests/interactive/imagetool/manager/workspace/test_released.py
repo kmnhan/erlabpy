@@ -1448,7 +1448,7 @@ def test_first_refresh_binds_a_released_output(
         if not auto:
             assert manager._lineage_controller._refresh_source_chain_to_uid(output)
         qtbot.wait_until(lambda: graph.has_recipe(output), timeout=5000)
-        assert view.legacy_output_id is None
+        assert graph.declared_selection(output) is None
         assert graph.auto_enabled(output) == auto
         xr.testing.assert_allclose(view.current_public_data(), expected)
         workspace.saving._save_workspace_document(path)
@@ -1498,7 +1498,8 @@ def test_released_mesh_outputs_keep_accepted_values_until_refresh(
                         path, f"0/childtools/{editor}/childtools/{uid}"
                     )
                     assert "manager_node_source_state" not in attrs
-                    assert attrs["manager_node_source_auto_update"] is False
+                    assert "manager_node_source_auto_update" not in attrs
+                    assert not node.source_auto_update
                 assert node.provenance_spec.active_name == result
                 assert node.provenance_spec.replay_inputs[0].node_uid == root.uid
                 xr.testing.assert_allclose(node.current_public_data(), expected)
@@ -1557,7 +1558,7 @@ def test_released_mesh_outputs_keep_accepted_values_until_refresh(
             accept_dialog(node.show_source_update_dialog, accept_call=update_now)
             assert node.source_state == "fresh"
             assert manager._operations.graph.has_recipe(uid)
-            assert node.legacy_output_id is None
+            assert manager._operations.graph.declared_selection(uid) is None
             xr.testing.assert_identical(node.current_public_data(), result)
 
 

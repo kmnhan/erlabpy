@@ -110,27 +110,6 @@ def test_wrapper_provenance_value_remap_updates_input_specs() -> None:
     assert remapped.parsed_provenance_spec() == ToolProvenanceSpec(kind="public_data")
 
 
-def test_wrapper_materializes_source_binding_without_changing_provenance() -> None:
-    source = xr.DataArray([1.0], dims=("x",))
-    spec = full_data()
-    invalidations: list[None] = []
-    node = types.SimpleNamespace(
-        _source_spec=None,
-        _source_binding=types.SimpleNamespace(materialize=lambda _data: spec),
-        _invalidate_provenance_caches=lambda: invalidations.append(None),
-    )
-
-    assert (
-        _ManagedWindowNode._materialized_source_spec(
-            typing.cast("_ManagedWindowNode", node), source
-        )
-        == spec
-    )
-    assert node._source_spec == spec
-    assert node._source_binding is None
-    assert invalidations == [None]
-
-
 def test_watched_source_dtype_change_marks_provenance_changed() -> None:
     changes: list[None] = []
     dirty: list[str] = []
@@ -165,7 +144,7 @@ def test_wrapper_provenance_owner_remap_rolls_back_atomically(
         tool = erlab.interactive.imagetool.ImageTool(test_data, _in_manager=True)
         index = manager.add_imagetool(tool, show=False)
         node = manager._tool_graph.root_wrappers[index]
-        node._source_spec = full_data()
+        node.set_detached_provenance(full_data(), replay_source_data=None)
         before = node._provenance_owner_snapshot()
 
         with pytest.raises(RuntimeError, match="ownership changed"):
@@ -219,7 +198,6 @@ def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
         _pending_workspace_payload_attrs=None,
         _workspace_tool_data_references={},
         _set_workspace_tool_data_references=lambda _references: None,
-        _source_spec=None,
         _provenance_spec=None,
         _legacy_source_history_id=None,
         _revision_ids_by_role={},
@@ -239,7 +217,6 @@ def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
         tool_window=tool,
         pending_payload=None,
         pending_payload_kind=None,
-        node_source_spec=None,
         node_provenance_spec=None,
         tool_input_state=state,
         pending_payload_attrs=None,

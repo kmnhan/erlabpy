@@ -7694,7 +7694,7 @@ def test_managed_output_binding_registers_only_the_selected_result(manager_conte
         with pytest.raises(TypeError, match="ImageTool nodes"):
             node.set_source_binding(full_data())
         with pytest.raises(TypeError, match="ImageTool nodes"):
-            node.set_output_binding("out")
+            node.set_source_binding(None, output_id="out")
         with pytest.raises(TypeError, match="ImageTool nodes"):
             node.set_detached_provenance(None, replay_source_data=None)
 
@@ -7702,35 +7702,18 @@ def test_managed_output_binding_registers_only_the_selected_result(manager_conte
             manager, "image-child", uid, None, window_kind="imagetool"
         )
         manager._register_child_node(image_node)
-        with pytest.raises(TypeError, match="source_spec must be"):
-            image_node.set_source_binding(typing.cast("object", {"kind": "full_data"}))
-        with pytest.raises(TypeError, match="source_binding must be"):
-            image_node.set_source_binding(
-                None,
-                source_binding=typing.cast(
-                    "ImageToolSelectionSourceBinding",
-                    object(),
-                ),
-            )
-        with pytest.raises(ValueError, match="output_id must not be None"):
-            image_node.set_output_binding(typing.cast("str", None))
-        with pytest.raises(TypeError, match="output_id must be a string"):
-            image_node.set_output_binding(typing.cast("str", 1))
-        with pytest.raises(ValueError, match="output_id must not be empty"):
-            image_node.set_output_binding("")
-        with pytest.raises(TypeError, match="provenance_spec must be"):
-            image_node.set_output_binding(
-                "out",
-                provenance_spec=typing.cast("object", {"kind": "script"}),
-            )
+        with pytest.raises(ValueError, match="Invalid provenance ID"):
+            image_node.set_source_binding(None, source_id=uid, output_id="")
 
-        image_node.set_output_binding("out", auto_update=True, state="stale")
+        image_node.set_source_binding(
+            None, source_id=uid, output_id="out", auto_update=True, state="stale"
+        )
         assert image_node.output_binding == (node.uid, "out")
         assert image_node.source_state == "stale"
         assert image_node.source_auto_update
         graph = manager._operations.graph
         assert graph.followers(uid, selector="out") == (image_node.uid,)
-        image_node.set_output_binding("corrected")
+        image_node.set_source_binding(None, output_id="corrected")
         assert graph.followers(uid, selector="out") == ()
         assert graph.followers(uid, selector="corrected") == (image_node.uid,)
         image_node.set_detached_provenance(None, replay_source_data=None)
@@ -7783,7 +7766,6 @@ def test_managed_tool_updates_its_output_from_the_reloaded_scan(
         output = manager._child_node(output_uid)
         assert node.source_spec is None
         assert node.tool_script_inputs[0].parsed_source_spec() == source_spec
-        assert node.source_binding is None
         assert node.has_source_binding
 
         tool.set_script_inputs(
@@ -7843,7 +7825,6 @@ def test_managed_imagetool_materializes_selection_before_display(
             source_binding=binding,
         )
         manager._register_child_node(node)
-        assert node.source_binding is None
         assert node.source_spec == binding.materialize(data)
         expected = data.isel(x=slice(0, 2))
         xr.testing.assert_identical(node.source_spec.apply(data), expected)
@@ -7869,8 +7850,7 @@ def test_managed_imagetool_materializes_selection_before_display(
         result = _exec_generated_code(step.entry.code, {"data": data})
         xr.testing.assert_identical(result["result"], data + 1)
         assert not node.has_source_binding
-        with pytest.raises(RuntimeError, match="not bound"):
-            node._materialized_source_spec(data)
+        assert node.source_spec is None
         assert node._resolved_output_payload() is None
         assert not node._update_from_parent_source()
 
@@ -7920,12 +7900,12 @@ def test_managed_imagetool_defers_output_without_a_window(manager_context) -> No
         assert node.source_state == "unavailable"
 
         tool.output_data = data + 2
-        node.set_output_binding("out", auto_update=True)
+        node.set_source_binding(None, output_id="out", auto_update=True)
         assert not node._update_from_parent_source()
         assert node.source_state == "unavailable"
 
         for auto_update in (False, True):
-            node.set_output_binding("out", auto_update=auto_update)
+            node.set_source_binding(None, output_id="out", auto_update=auto_update)
             tool._notify_data_changed()
             manager._flush_idle_work(force=True)
             assert node.source_state == "stale"

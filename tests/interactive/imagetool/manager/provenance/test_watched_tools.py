@@ -134,13 +134,10 @@ def test_manager_data_watched_update_replaces_existing_tool_source_data(
             manager._data_watched_update("data", "kernel-0", updated)
 
         xr.testing.assert_identical(tool.slicer_area.data, updated.rename("data"))
-        assert wrapper.provenance_spec is not None
-        assert not wrapper.provenance_spec.operations
-        code = wrapper.provenance_spec.display_code()
-        xr.testing.assert_identical(
-            _exec_generated_code(code, {"data": updated})["derived"],
-            tool.slicer_area.data,
-        )
+        assert wrapper.provenance_spec is None
+        manager._operations.observe(wrapper)
+        graph = manager._operations.graph
+        assert graph.watched_input(graph.current_revision(wrapper.uid)) is not None
         assert wrapper.replay_source_data is None
         xr.testing.assert_identical(
             wrapper.resolved_replay_source_data(), updated.rename("data")
@@ -669,17 +666,7 @@ def test_manager_watched_root_provenance_uses_variable_name(
         node = manager._tool_graph.root_wrappers[0]
         assert source.name == "source_array"
         assert node.name == "my_data"
-        provenance = node.provenance_spec
-        assert provenance is not None
-        code = provenance.display_code()
-        assert code is not None
-        namespace = _exec_generated_code(code, {"my_data": source.copy(deep=True)})
-        derived = namespace["derived"]
-        assert isinstance(derived, xr.DataArray)
-        xr.testing.assert_identical(derived, manager.get_imagetool(0).slicer_area.data)
-        assert provenance.display_rows()[0].entry.label == (
-            "Start from watched variable 'my_data'"
-        )
+        assert node.provenance_spec is None
 
         copied: list[str] = []
         monkeypatch.setattr(
@@ -2850,14 +2837,17 @@ def test_watched_writeback_revokes_the_original_variable(manager_context, monkey
         )
 
 
-def test_unread_watched_frames_stay_lazy(manager_context, monkeypatch):
+def test_unread_watched_frames_stay_lazy(manager_context, request):
     import dask.array as da
     from dask.callbacks import Callback
 
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
-    monkeypatch.setattr(erlab.interactive.options.model.io.dask, "compute_threshold", 0)
     with manager_context() as manager:
+        option = "io/dask/compute_threshold"
+        previous = erlab.interactive.options[option]
+        request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+        erlab.interactive.options[option] = 0
         for value in (1.0, 2.0):
             array = da.full((16, 16, 16), value, chunks=(4, 4, 4))
             scan = xr.DataArray(array, dims=("x", "y", "z"), name="scan")
@@ -2868,8 +2858,20 @@ def test_unread_watched_frames_stay_lazy(manager_context, monkeypatch):
             assert not blocks
             assert manager.get_imagetool(0).slicer_area.data_chunked
         tools = ToolsNamespace(manager)
+        with Callback(pretask=lambda key, *_: blocks.append(key)):
+            manager._operations.observe(manager._node_for_target(0))
+            captured = tuple(blocks)
+            assert len(captured) >= array.npartitions
+            manager._operations.observe(manager._node_for_target(0))
+            assert tuple(blocks) == captured
         tools.itool(tools[0] * 3, manager=True, execute=False)
-        manager._data_watched_update("scan", "watch:scan", scan + 1)
+        blocks.clear()
+        with Callback(pretask=lambda key, *_: blocks.append(key)):
+            manager._data_watched_update("scan", "watch:scan", scan + 1)
+            assert len(blocks) >= array.npartitions
+            captured = tuple(blocks)
+            manager._operations.observe(manager._node_for_target(0))
+            assert tuple(blocks) == captured
         assert tools[1].data.chunks == scan.chunks
         xr.testing.assert_identical(tools[1].data, scan * 3)
         assert manager._operations.update(tools[1].uid)

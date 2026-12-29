@@ -12132,3 +12132,32 @@ def test_new_axes_reset_gui_order_and_keep_filter(
         xr.testing.assert_identical(
             area.displayed_data, expected.transpose(dims[1], dims[0], *dims[2:])
         )
+
+
+def test_external_selection_declared_before_first_read(manager_context, monkeypatch):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        graph = manager._operations.graph
+        spec = full_data(AssignAttrsOperation(attrs={"test": "value"}))
+        original = parent.current_source_data
+        reads = []
+
+        def read():
+            reads.append(graph.live_sources("child"))
+            raise RuntimeError("Injected input failure")
+
+        child = itool(spec.apply(scan), manager=False, execute=False)
+        with monkeypatch.context() as patch:
+            patch.setattr(parent, "current_source_data", read)
+            with pytest.raises(RuntimeError, match="Injected input failure"):
+                manager.add_imagetool_child(
+                    child, 0, uid="child", source_spec=spec, show=False
+                )
+        assert graph.live_sources("child") == ()
+        assert not graph.has_followers(parent.uid)
+        assert reads == [(parent.uid,)]
+        manager.add_imagetool_child(child, 0, uid="child", source_spec=spec, show=False)
+        assert graph.live_sources("child") == (parent.uid,)
+        assert original().attrs == scan.attrs

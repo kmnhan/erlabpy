@@ -1708,13 +1708,7 @@ class _LineageController:
             parent = self._manager._node_for_target(selection.source.entry_id)
             _, raw = inputs[selection.source]
             data = parent._finalize_script_input_data(editable_data(raw))
-            source = None
-            if selection.source_kind is not None:
-                source = ToolProvenanceSpec(
-                    kind=selection.source_kind, source_operations=selection.selection
-                )
-            elif node.source_binding is not None:
-                source = node.source_binding.materialize(data)
+            source = selection.selection_spec()
             if source is None:
                 raise ValueError(
                     "Update this tool output before refreshing its dependents."
@@ -1829,8 +1823,6 @@ class _LineageController:
             parent = self._manager._node_for_target(selection.source.entry_id)
             _, raw = inputs[selection.source]
             data = parent._finalize_script_input_data(raw)
-            if node.source_binding is not None:
-                node._materialized_source_spec(data)
             return parent.derive_provenance(spec, data)
         if spec.kind != "script":
             return spec

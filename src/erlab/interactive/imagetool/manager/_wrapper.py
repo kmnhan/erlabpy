@@ -5,6 +5,7 @@ from __future__ import annotations
 from erlab._provenance import Follow
 from erlab._provenance._code import _replace_code_identifiers
 from erlab._provenance._model import (
+    DerivationEntry,
     ScriptInput,
     ScriptInputDataRole,
     ToolProvenanceSpec,
@@ -15,7 +16,7 @@ from erlab._provenance._model import (
     require_live_source_spec,
     script,
 )
-from erlab._provenance._operations import ImageToolSelectionSourceBinding
+from erlab._provenance._records import WatchedInput
 from erlab._provenance._trust import remap_script_input_provenance
 from erlab.interactive import _persistence_constants
 
@@ -25,7 +26,6 @@ import contextlib
 import datetime
 import functools
 import json
-import keyword
 import logging
 import math
 import pathlib
@@ -40,7 +40,6 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
-from erlab._provenance._checkpoint import needs_image_cast
 from erlab._provenance._files import (
     _default_load_source_name,
     _deserialize_loader_kwargs,
@@ -53,7 +52,6 @@ from erlab._provenance._files import (
     _parse_serialized_file_data_selection,
     _registered_local_callable_loader,
 )
-from erlab._provenance._records import WatchedInput
 from erlab.interactive.imagetool._mainwindow import ImageTool
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._revision_history import history_rows
@@ -71,6 +69,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._provenance._graph import DisplayFilter, ProvenanceGraph
     from erlab._provenance._model import ToolOutputEdit, ToolProvenanceOperation
+    from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab._provenance._replay import ReplayGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
@@ -276,17 +275,14 @@ class _MetadataField:
 class _NodeProvenanceOwnerSnapshot:
     """Exact provenance state owned by one managed node.
 
-    A ToolWindow owns its live and pending named inputs. Pending ToolWindow payloads
-    own the serialized input copy. The managed node owns all other source and
-    displayed provenance. Keeping these values in one snapshot makes a script
-    identity change atomic across those owners.
+    Keep the editor and its pending payload consistent while remapping imported
+    programs. The graph remaps native selections and live inputs separately.
     """
 
     imagetool: ImageTool | None
     tool_window: ToolWindow | None
     pending_payload: tuple[pathlib.Path, str] | None
     pending_payload_kind: typing.Literal["imagetool", "tool"] | None
-    node_source_spec: ToolProvenanceSpec | None
     node_provenance_spec: ToolProvenanceSpec | None
     tool_input_state: _ToolInputState | None
     pending_payload_attrs: dict[str, typing.Any] | None
@@ -404,8 +400,6 @@ class _ManagedWindowNode(QtCore.QObject):
             else ("" if window is None else window.windowTitle())
         )
 
-        self._source_spec: ToolProvenanceSpec | None = None
-        self._source_binding: ImageToolSelectionSourceBinding | None = None
         self._provenance_spec: ToolProvenanceSpec | None = None
         self._replay_source_data = (
             None if replay_source_data is None else replay_source_data.copy(deep=False)
@@ -415,8 +409,6 @@ class _ManagedWindowNode(QtCore.QObject):
             tuple[pathlib.Path, str], xr.Dataset
         ] = {}
         self._workspace_tool_data_references: dict[str, dict[str, typing.Any]] = {}
-        self._source_auto_update: bool = False
-        self._output_id: str | None = None
         self._derivation_display_rows_cache: (
             tuple[
                 tuple[int, ...],
@@ -493,17 +485,16 @@ class _ManagedWindowNode(QtCore.QObject):
         else:
             self.window = window
         try:
-            if source_spec is not None or source_binding is not None:
+            if parent_uid is not None and (
+                source_spec is not None
+                or source_binding is not None
+                or output_id is not None
+            ):
                 self.set_source_binding(
                     source_spec,
+                    source_id=parent_uid,
                     source_binding=source_binding,
-                    provenance_spec=provenance_spec,
-                    auto_update=source_auto_update,
-                    state=source_state,
-                )
-            elif output_id is not None:
-                self.set_output_binding(
-                    output_id,
+                    output_id=output_id,
                     provenance_spec=provenance_spec,
                     auto_update=source_auto_update,
                     state=source_state,
@@ -697,8 +688,8 @@ class _ManagedWindowNode(QtCore.QObject):
             )
             self.manager._install_workspace_save_shortcut(value)
             self.manager._register_interaction_window(value)
-            if self._provenance_spec is not None or self._source_spec is not None:
-                value.set_provenance_spec(self._provenance_spec or self._source_spec)
+            if self._provenance_spec is not None or self.source_spec is not None:
+                value.set_provenance_spec(self._provenance_spec or self.source_spec)
             value.installEventFilter(self)
             value.sigTitleChanged.connect(self.update_title)
             value.slicer_area.sigHistoryChanged.connect(
@@ -1723,7 +1714,6 @@ class _ManagedWindowNode(QtCore.QObject):
             tool_window=tool,
             pending_payload=self._pending_workspace_payload,
             pending_payload_kind=self._pending_workspace_payload_kind,
-            node_source_spec=self._source_spec,
             node_provenance_spec=self._provenance_spec,
             tool_input_state=None
             if tool is None or self.graph.has_calculation(self.uid)
@@ -1778,10 +1768,7 @@ class _ManagedWindowNode(QtCore.QObject):
         ):
             raise RuntimeError("Managed provenance ownership changed during remap")
 
-        node_provenance_changed = (
-            self._source_spec != snapshot.node_source_spec
-            or self._provenance_spec != snapshot.node_provenance_spec
-        )
+        node_provenance_changed = self._provenance_spec != snapshot.node_provenance_spec
         provenance_attr_keys = (
             _persistence_constants.MANAGER_PROVENANCE_SPEC_ATTR,
             _persistence_constants.ITOOL_PROVENANCE_SPEC_ATTR,
@@ -1798,7 +1785,6 @@ class _ManagedWindowNode(QtCore.QObject):
             current_attrs.get(key) != replacement_attrs.get(key)
             for key in provenance_attr_keys
         )
-        self._source_spec = snapshot.node_source_spec
         self._provenance_spec = snapshot.node_provenance_spec
         revision_bindings_changed = (
             self._legacy_source_history_id != snapshot.node_legacy_source_history_id
@@ -1860,7 +1846,6 @@ class _ManagedWindowNode(QtCore.QObject):
             role: (token, revision_ids.get(revision_id, revision_id))
             for role, (token, revision_id) in before.node_revision_ids_by_role.items()
         }
-        node_source_spec = self._remap_provenance_value(before.node_source_spec, remap)
         node_provenance_spec = self._remap_provenance_value(
             before.node_provenance_spec, remap
         )
@@ -1928,8 +1913,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 pending_attrs_changed = True
 
         changed = (
-            node_source_spec != before.node_source_spec
-            or node_provenance_spec != before.node_provenance_spec
+            node_provenance_spec != before.node_provenance_spec
             or tool_input_state != before.tool_input_state
             or workspace_tool_data_references != before.workspace_tool_data_references
             or node_legacy_source_history_id != before.node_legacy_source_history_id
@@ -1944,7 +1928,6 @@ class _ManagedWindowNode(QtCore.QObject):
             tool_window=before.tool_window,
             pending_payload=before.pending_payload,
             pending_payload_kind=before.pending_payload_kind,
-            node_source_spec=node_source_spec,
             node_provenance_spec=node_provenance_spec,
             tool_input_state=tool_input_state,
             pending_payload_attrs=attrs,
@@ -1975,7 +1958,8 @@ class _ManagedWindowNode(QtCore.QObject):
     def source_spec(
         self,
     ) -> ToolProvenanceSpec | None:
-        return self._source_spec
+        selected = self.graph.declared_selection(self.uid)
+        return None if selected is None else selected.selection_spec()
 
     @property
     def displayed_source_spec(
@@ -1990,12 +1974,6 @@ class _ManagedWindowNode(QtCore.QObject):
         return source_spec
 
     @property
-    def source_binding(
-        self,
-    ) -> ImageToolSelectionSourceBinding | None:
-        return self._source_binding
-
-    @property
     def provenance_spec(
         self,
     ) -> ToolProvenanceSpec | None:
@@ -2008,7 +1986,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 return spec
         if self._provenance_spec is not None:
             return self._provenance_spec
-        return self._source_spec
+        return self.source_spec
 
     def _tool_provenance_spec(
         self,
@@ -2192,13 +2170,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 graph.source_revision(self.uid)
             ):
                 return None
-        if (
-            isinstance(self, _ImageToolWrapper)
-            and self.watched
-            and self._provenance_spec is None
-        ):
-            # The watched binding reconstructs this seed from the main data payload.
-            return None
         if self.tool_window is not None:
             return self._tool_provenance_spec(flush_deferred_restore=False)
         return self.provenance_spec
@@ -2284,7 +2255,6 @@ class _ManagedWindowNode(QtCore.QObject):
         if graph.has_recipe(self.uid) and graph.has_producer(revision_id):
             # The graph supplies the accepted history and any update bindings.
             self._provenance_spec = None
-            self._source_spec = None
             if (attrs := self.pending_workspace_payload_attrs) is not None:
                 # A hidden migrated window no longer needs generated script
                 # text or live selection metadata from its original payload.
@@ -2399,24 +2369,15 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._revision_ids_by_role[data_role] = source
                 return source[1]
         base_spec = self.provenance_spec
-        watched_source = (
-            isinstance(self, _ImageToolWrapper)
-            and self.watched
-            and self._provenance_spec is None
-        )
-        # Capturing an array or the Manager's watched variable does not
-        # introduce executable content. A graph display owns its filter.
         with (
             contextlib.nullcontext()
-            if (base_spec is None or watched_source) and (view is None or graph_owned)
+            if base_spec is None and (view is None or graph_owned)
             else self.manager._workspace_controller.local_provenance_change()
         ):
             # A selected child already has an explicit parent. Resolving
             # that parent again here would create an unrelated raw checkpoint.
-            if (
-                requires_legacy_replay_source(base_spec)
-                and not watched_source
-                and not (graph_owned and self.source_spec is not None)
+            if requires_legacy_replay_source(base_spec) and not (
+                graph_owned and self.source_spec is not None
             ):
                 normalized = self._normalize_provenance(
                     base_spec, self.resolved_replay_source_data(), rollback=rollback
@@ -2426,7 +2387,7 @@ class _ManagedWindowNode(QtCore.QObject):
             # The graph will bind this display directly to its source.
             spec = (
                 None
-                if graph_owned and (view is not None or watched_source)
+                if graph_owned and view is not None
                 else self.provenance_for_role(data_role)
             )
             area = self.slicer_area if self.imagetool is not None else None
@@ -2539,18 +2500,7 @@ class _ManagedWindowNode(QtCore.QObject):
     @property
     def has_replay_source(self) -> bool:
         """Whether replay source data is materialized or saved for deferred loading."""
-        return self._replay_source_data is not None or (
-            isinstance(self, _ImageToolWrapper)
-            and self.watched
-            and self._provenance_spec is None
-            and not (
-                self.uid in self.graph
-                and self.graph.has_producer(self.graph.source_revision(self.uid))
-            )
-            and (
-                self.imagetool is not None or self.pending_workspace_payload is not None
-            )
-        )
+        return self._replay_source_data is not None
 
     def resolved_replay_source_data(self) -> xr.DataArray | None:
         """Return the original seed available for replay or detached output."""
@@ -2558,18 +2508,6 @@ class _ManagedWindowNode(QtCore.QObject):
             return self._replay_source_data
         if self.source_spec is not None and self.image_source_uid is not None:
             return self.image_source().resolved_replay_source_data()
-        if (
-            isinstance(self, _ImageToolWrapper)
-            and self.watched
-            and self._provenance_spec is None
-            and self.has_replay_source
-        ):
-            if not self.materialize_pending_workspace_payload():
-                return None
-            if self.imagetool is None:
-                return None
-            data = self.slicer_area._persistence_data()
-            return self._finalize_script_input_data(data)
         if self.displayed_provenance_spec is None:
             return self.current_public_data()
         if self.provenance_spec is None and self.imagetool is not None:
@@ -2650,15 +2588,14 @@ class _ManagedWindowNode(QtCore.QObject):
             return graph.auto_enabled(self.uid)
         if self.tool_window is not None:
             return self.tool_window.source_auto_update
-        return self._source_auto_update
+        return False
 
     @property
     def has_source_binding(self) -> bool:
         if not self.is_imagetool:
             return self.graph.has_calculation(self.uid) or bool(self.tool_script_inputs)
         return (
-            self._source_spec is not None
-            or self._source_binding is not None
+            self.graph.declared_selection(self.uid) is not None
             or self.output_id is not None
         )
 
@@ -2688,11 +2625,6 @@ class _ManagedWindowNode(QtCore.QObject):
     def output_id(self) -> str | None:
         binding = self.output_binding
         return None if binding is None else binding[1]
-
-    @property
-    def legacy_output_id(self) -> str | None:
-        """Only host-managed outputs need a separate window binding."""
-        return self._output_id
 
     def open_callback_output(
         self,
@@ -2734,7 +2666,7 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def input_revision_ids(self) -> set[str]:
         """Return the inputs owned by this window, including a pending tool update."""
-        ids = set(_spec_revision_ids(self._source_spec))
+        ids: set[str] = set()
         if self.is_imagetool:
             ids.update(_spec_revision_ids(self._provenance_spec))
         elif not self.graph.has_calculation(self.uid):
@@ -2841,6 +2773,10 @@ class _ManagedWindowNode(QtCore.QObject):
                     source_label_resolver=source_label_resolver,
                 )
             )
+        if not rows and (watch := self.graph.watch(self.uid)) is not None:
+            rows.append(
+                _ProvenanceDisplayRow(DerivationEntry(f"Watch {watch.variable}", None))
+            )
         cached_rows = tuple(rows)
         self._derivation_display_rows_cache = (cache_key, cached_rows)
         return cached_rows
@@ -2902,113 +2838,47 @@ class _ManagedWindowNode(QtCore.QObject):
         self,
         source_spec: ToolProvenanceSpec | None,
         *,
+        source_id: str | None = None,
         source_binding: ImageToolSelectionSourceBinding | None = None,
-        provenance_spec: ToolProvenanceSpec | None = None,
-        auto_update: bool = False,
-        state: _source_state_type | None = "fresh",
-    ) -> None:
-        """Bind this node to data selected from its parent ImageTool.
-
-        Parameters
-        ----------
-        source_spec
-            Current source spec used for derivation display and refresh. When provided,
-            refresh applies this spec as stored.
-        source_binding
-            Legacy selection state from an ImageTool plot. Used only to materialize a
-            missing ``source_spec`` once; explicit ``source_spec`` values take priority.
-        provenance_spec
-            Displayed provenance to show immediately. If omitted and the source is
-            fresh, provenance is rebuilt from the parent and current source spec.
-        auto_update
-            Whether compatible parent changes should refresh this node automatically.
-        state
-            Initial update request. Pass ``None`` for a layout change that
-            preserves the accepted selection and any outstanding request.
-        """
-        if not self.is_imagetool:
-            raise TypeError("Source bindings are only valid for ImageTool nodes")
-        if source_spec is not None and not isinstance(
-            source_spec,
-            ToolProvenanceSpec,
-        ):
-            raise TypeError(
-                "source_spec must be a ToolProvenanceSpec or None. Use "
-                "parse_tool_provenance_spec() when deserializing saved payloads."
-            )
-        if source_binding is not None and not isinstance(
-            source_binding,
-            ImageToolSelectionSourceBinding,
-        ):
-            raise TypeError("source_binding must be an ImageToolSelectionSourceBinding")
-        if source_spec is None and source_binding is not None and self.parent_uid:
-            source_spec = source_binding.materialize(
-                self.manager._parent_node(self).current_source_data()
-            )
-        self._replay_source_data = None
-        self._source_spec = require_live_source_spec(source_spec)
-        self._source_binding = None if self._source_spec is not None else source_binding
-        if provenance_spec is not None and not isinstance(
-            provenance_spec,
-            ToolProvenanceSpec,
-        ):
-            raise TypeError(
-                "provenance_spec must be a ToolProvenanceSpec or None. Use "
-                "parse_tool_provenance_spec() when deserializing saved payloads."
-            )
-        self._source_auto_update = bool(auto_update)
-        self._output_id = None
-        self._mark_provenance_changed()
-        if provenance_spec is not None:
-            self.set_displayed_provenance(provenance_spec)
-        elif self.has_source_binding and state == "fresh" and self.parent_uid:
-            parent = self.manager._parent_node(self)
-            parent_data = parent.current_source_data()
-            source_spec = self._materialized_source_spec(parent_data)
-            self.set_displayed_provenance(
-                parent.derive_provenance(source_spec, parent_data)
-            )
-        elif state is not None:
-            self.manager._operations.register_inputs(self)
-        if state is not None:
-            self._set_source_state(state if self.has_source_binding else "fresh")
-        self.manager._mark_node_state_dirty(self.uid)
-
-    def set_output_binding(
-        self,
-        output_id: str,
-        *,
+        output_id: str | None = None,
         provenance_spec: ToolProvenanceSpec | None = None,
         auto_update: bool = False,
         state: _source_state_type = "fresh",
     ) -> None:
+        """Accept an extension's selection or callback output."""
         if not self.is_imagetool:
-            raise TypeError("Output bindings are only valid for ImageTool nodes")
-        if output_id is None:
-            raise ValueError("output_id must not be None")
-        if not isinstance(output_id, str):
-            raise TypeError("output_id must be a string")
-        if not output_id:
-            raise ValueError("output_id must not be empty")
+            raise TypeError("Source bindings are only valid for ImageTool nodes")
         if provenance_spec is not None and not isinstance(
-            provenance_spec,
-            ToolProvenanceSpec,
+            provenance_spec, ToolProvenanceSpec
         ):
-            raise TypeError(
-                "provenance_spec must be a ToolProvenanceSpec or None. Use "
-                "parse_tool_provenance_spec() when deserializing saved payloads."
-            )
-        self._source_spec = None
-        self._source_binding = None
-        self._replay_source_data = None
-        self._source_auto_update = bool(auto_update)
-        self._output_id = output_id
-        self._mark_provenance_changed()
-        if provenance_spec is not None:
-            self.set_displayed_provenance(provenance_spec)
-        else:
-            self.manager._operations.register_inputs(self)
-        self._set_source_state(state)
+            raise TypeError("provenance_spec must be a ToolProvenanceSpec")
+        if source_id is None:
+            source_id = self.image_source_uid
+        if source_id is None:
+            raise ValueError("A selection needs an input")
+        source = self.manager._node_for_target(source_id)
+        read = functools.cache(source.current_source_data)
+        with self.graph.external_image(
+            self.uid,
+            source_id,
+            require_live_source_spec(source_spec),
+            output_id=output_id,
+            auto=auto_update,
+            legacy=source_binding,
+            read=read,
+        ) as selected:
+            if (
+                provenance_spec is None
+                and state == "fresh"
+                and (spec := selected.selection_spec()) is not None
+            ):
+                provenance_spec = source.derive_provenance(spec, read())
+            self._replay_source_data = None
+            if provenance_spec is not None:
+                self.set_displayed_provenance(provenance_spec)
+            else:
+                self._mark_provenance_changed()
+            self._set_source_state(state)
         self.manager._mark_node_state_dirty(self.uid)
 
     def set_detached_provenance(
@@ -3027,10 +2897,10 @@ class _ManagedWindowNode(QtCore.QObject):
                 "provenance_spec must be a ToolProvenanceSpec or None. Use "
                 "parse_tool_provenance_spec() when deserializing saved payloads."
             )
-        self._source_spec = None
-        self._source_binding = None
-        self._source_auto_update = False
-        self._output_id = None
+        if self.manager._tool_graph.nodes.get(
+            self.uid
+        ) is self and self.graph.declared_selection(self.uid):
+            self.graph.promote(self.uid)
         self.set_displayed_provenance(
             provenance_spec, replay_source_data=replay_source_data
         )
@@ -3074,19 +2944,6 @@ class _ManagedWindowNode(QtCore.QObject):
             ),
         )
 
-    def _materialized_source_spec(
-        self, parent_data: xr.DataArray
-    ) -> ToolProvenanceSpec:
-        """Return the source spec to apply to ``parent_data``."""
-        if self._source_spec is not None:
-            return self._source_spec
-        if self._source_binding is not None:
-            self._source_spec = self._source_binding.materialize(parent_data)
-            self._invalidate_provenance_caches()
-            self._source_binding = None
-            return self._source_spec
-        raise RuntimeError("Node is not bound to an ImageTool source.")
-
     def _resolved_output_payload(
         self,
     ) -> (
@@ -3096,16 +2953,16 @@ class _ManagedWindowNode(QtCore.QObject):
         ]
         | None
     ):
-        if self._output_id is None:
+        if self.output_id is None:
             return None
         parent = self.image_source()
         tool_window = parent.tool_window
         if tool_window is None:
             return None
-        data = tool_window.output_imagetool_data(self._output_id)
+        data = tool_window.output_imagetool_data(self.output_id)
         if data is None:
             return None
-        return data, tool_window.output_imagetool_provenance(self._output_id, data)
+        return data, tool_window.output_imagetool_provenance(self.output_id, data)
 
     @contextlib.contextmanager
     def _suspend_descendant_propagation(self) -> Iterator[None]:
@@ -3136,9 +2993,6 @@ class _ManagedWindowNode(QtCore.QObject):
         restore_inputs = self.graph.restore_inputs_on_failure(self)
         snapshot = self._snapshot_token
         source_token = self._source_snapshot_token
-        binding = self._source_binding
-        auto = self._source_auto_update
-        output = self._output_id
         replay_data = self._replay_source_data
 
         def restore() -> None:
@@ -3147,8 +3001,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._suspend_snapshot_updates(),
             ):
                 restore_view()
-                self._source_binding, self._source_auto_update = binding, auto
-                self._output_id = output
                 self._snapshot_token, self._source_snapshot_token = (
                     snapshot,
                     source_token,
@@ -3185,7 +3037,6 @@ class _ManagedWindowNode(QtCore.QObject):
         data: xr.DataArray,
         spec: ToolProvenanceSpec | None,
         *,
-        detach: bool,
         file_options: Mapping[str, typing.Any] | None = None,
     ) -> None:
         """Install the graph's proposed array while this view is reversible."""
@@ -3199,11 +3050,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 _keep_layout=False,
                 **(file_options or {}),
             )
-        if detach:
-            self._source_spec = None
-            self._source_binding = None
-            self._source_auto_update = False
-            self._output_id = None
         self._stage_snapshot_token()
         self.set_displayed_provenance(spec, advance_snapshot=False)
 
@@ -3298,8 +3144,6 @@ class _ManagedWindowNode(QtCore.QObject):
             self.tool_window._set_source_auto_update(value)
         elif graph.has_calculation(self.uid) or graph.declared_inputs(self.uid):
             graph.set_auto(self.uid, enabled=value)
-        else:
-            self._source_auto_update = bool(value)
         self._notify_change(_ManagedNodeChange.ROW)
         self.manager._mark_node_state_dirty(self.uid)
 
@@ -3541,7 +3385,7 @@ class _ManagedWindowNode(QtCore.QObject):
     def _handle_imagetool_source_data_changed(self) -> None:
         if self._suspend_snapshot_token_updates:
             return
-        if self._output_id is not None:
+        if self.output_id is not None:
             # An external replacement is independent of the old callback.
             # A managed Refresh installs its data with these updates suspended.
             with self._suspend_snapshot_updates():
@@ -3573,7 +3417,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if not graph.declared_inputs(self.uid):
             return False
         if self.window is None and self.pending_workspace_payload is None:
-            if not graph.auto_blockers(self.uid):
+            if not automatic and not graph.auto_blockers(self.uid):
                 self._set_source_state("unavailable")
             return False
         if (
@@ -3589,7 +3433,7 @@ class _ManagedWindowNode(QtCore.QObject):
                     self._set_source_state("unavailable")
                     return False
             else:
-                if self._output_id is not None and automatic and self.imagetool is None:
+                if self.output_id is not None and automatic and self.imagetool is None:
                     return False
                 if parent.uid in graph.auto_blockers(
                     self.uid
@@ -3618,7 +3462,7 @@ class _ManagedWindowNode(QtCore.QObject):
         state = self.source_state
         if (
             state == "fresh"
-            or self._output_id is None
+            or self.output_id is None
             or (source := self.image_source_uid) is None
             or self.graph.has_recipe(self.uid)
             or self.pending_workspace_payload is not None
@@ -3631,7 +3475,7 @@ class _ManagedWindowNode(QtCore.QObject):
         if (
             tool is not None
             and parent.source_state == "fresh"
-            and tool._output_needs_calculation(self._output_id)
+            and tool._output_needs_calculation(self.output_id)
         ):
             return "missing_result"
         return state
@@ -3812,6 +3656,11 @@ class _ImageToolWrapper(_ManagedWindowNode):
     ) -> None:
         """Bind this root ImageTool to a watched variable."""
         provenance_changed = varname != self._watched_varname
+        watch = self.graph.watch(self.uid)
+        if watch is not None and (
+            not connected or (varname, uid) != (watch.variable, watch.uid)
+        ):
+            self.graph.revoke_watch(self.uid)
         self._watched_varname = varname
         self._watched_uid = uid
         self._watched_workspace_link_id = workspace_link_id
@@ -3858,40 +3707,11 @@ class _ImageToolWrapper(_ManagedWindowNode):
     def _load_source_input_dtype(self) -> np.dtype[typing.Any] | None:
         return self._source_input_dtype
 
-    def _watched_input(self) -> WatchedInput | None:
-        if (
-            self._provenance_spec is not None
-            or self._source_spec is not None
-            or not self._watched_connected
-            or self._watched_varname is None
-            or self._watched_uid is None
-        ):
-            return None
-        return WatchedInput(
-            self._watched_varname,
-            self._watched_uid,
-            _normalize_dataarray_name(self.name),
-            needs_image_cast(self._source_input_dtype),
-        )
-
-    @property
-    def provenance_spec(
-        self,
-    ) -> ToolProvenanceSpec | None:
-        base_provenance = super().provenance_spec
-        if base_provenance is not None:
-            return base_provenance
-        watch = self._watched_input()
-        if (
-            watch is None
-            or not watch.variable.isidentifier()
-            or keyword.iskeyword(watch.variable)
-        ):
-            return None
-        return script(
-            start_label=f"Start from watched variable {watch.variable!r}",
-            seed_code=f"derived = {watch.expression()}",
-            active_name="derived",
+    def incoming_watch(
+        self, variable: str, uid: str, dtype: np.dtype[typing.Any] | None
+    ) -> WatchedInput | None:
+        return WatchedInput.incoming(
+            self.uid, variable, uid, _normalize_dataarray_name(self.name), dtype
         )
 
     @property
@@ -3915,6 +3735,7 @@ class _ImageToolWrapper(_ManagedWindowNode):
     @QtCore.Slot()
     def unwatch(self) -> None:
         if self.watched:
+            self.graph.revoke_watch(self.uid)
             self.manager._sigWatchedDataEdited.emit(
                 self._watched_varname, self._watched_uid, "removed"
             )
@@ -3933,6 +3754,8 @@ class _ImageToolWrapper(_ManagedWindowNode):
     @QtCore.Slot()
     def _trigger_watched_update(self) -> None:
         if self.watched:
+            self.graph.revoke_watch(self.uid)
+            self._mark_provenance_changed()
             self.manager._sigWatchedDataEdited.emit(
                 self._watched_varname, self._watched_uid, "updated"
             )

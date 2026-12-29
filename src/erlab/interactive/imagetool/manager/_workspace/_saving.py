@@ -678,16 +678,6 @@ class _WorkspaceSaver:
             ds.attrs["manager_node_watched_connected"] = bool(
                 watched_metadata.get("connected", False)
             )
-        output_id = node.output_id if node.parent_uid is not None else None
-        if kind == "imagetool" and output_id is not None:
-            ds.attrs["manager_node_output_id"] = output_id
-        source_spec = node.source_spec
-        if kind == "imagetool" and source_spec is not None:
-            ds.attrs[_persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR] = json.dumps(
-                source_spec.model_dump(mode="json")
-            )
-        if kind == "imagetool" and (source_spec is not None or output_id is not None):
-            ds.attrs["manager_node_source_auto_update"] = bool(node.source_auto_update)
         return ds
 
     def pending_calculation_dataset(
@@ -765,9 +755,6 @@ class _WorkspaceSaver:
                 node,
                 kind="imagetool",
             )
-            if graph_results is None and node.has_source_binding:
-                # A standalone export has no graph document.
-                ds.attrs["manager_node_source_state"] = node.source_state
         elif (pending_ds := self.pending_calculation_dataset(node)) is not None:
             constructor[f"{path}/tool"] = pending_ds
         else:
@@ -798,6 +785,18 @@ class _WorkspaceSaver:
             constructor[f"{path}/tool"] = self._annotate_workspace_dataset(
                 ds, node, kind="tool"
             )
+
+        if graph_results is None and node.is_imagetool and node.has_source_binding:
+            ds = constructor[f"{path}/imagetool"]
+            # A standalone DataTree has no graph document.
+            if (source := node.source_spec) is not None:
+                ds.attrs[_persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR] = (
+                    source.model_dump_json()
+                )
+            if (output := node.output_id) is not None:
+                ds.attrs["manager_node_output_id"] = output
+            ds.attrs["manager_node_source_state"] = node.source_state
+            ds.attrs["manager_node_source_auto_update"] = node.source_auto_update
 
         if not include_children:
             return
@@ -1443,26 +1442,15 @@ class _WorkspaceSaver:
                 ):
                     attrs.pop(key, None)
 
-        output_id = node.output_id if node.parent_uid is not None else None
-        if output_id is None:
-            attrs.pop("manager_node_output_id", None)
-        else:
-            attrs["manager_node_output_id"] = output_id
-
-        source_spec = node.source_spec
-        if source_spec is None:
-            attrs.pop(_persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR, None)
-        else:
-            attrs[_persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR] = json.dumps(
-                source_spec.model_dump(mode="json")
-            )
-        attrs.pop("manager_node_source_state", None)
-        if source_spec is None and output_id is None:
-            attrs.pop("manager_node_source_auto_update", None)
-        else:
-            if stored_attrs is not None:
-                attrs["manager_node_source_state"] = node.source_state
-            attrs["manager_node_source_auto_update"] = bool(node.source_auto_update)
+        # Strip released bindings when copying a hidden window to a current save.
+        for key in (
+            "manager_node_output_id",
+            _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR,
+            "manager_node_live_source_binding",
+            "manager_node_source_state",
+            "manager_node_source_auto_update",
+        ):
+            attrs.pop(key, None)
         return attrs
 
     def _pending_workspace_tool_attrs(

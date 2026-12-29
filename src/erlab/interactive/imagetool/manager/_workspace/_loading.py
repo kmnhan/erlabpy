@@ -1232,10 +1232,11 @@ class _WorkspaceLoader:
         with _workspace_load_stage(profiler, "imagetool metadata restore"):
             uid = ds.attrs.get("manager_node_uid")
             saved_uid = self._workspace_saved_uid_from_dataset(ds)
-            live_source_spec = ds.attrs.get(
+            legacy = ds.attrs if self._incoming_graph is None else {}
+            live_source_spec = legacy.get(
                 _persistence_constants.MANAGER_LIVE_SOURCE_SPEC_ATTR
             )
-            live_source_binding = ds.attrs.get("manager_node_live_source_binding")
+            live_source_binding = legacy.get("manager_node_live_source_binding")
             parsed_provenance_spec = _workspace_imagetool_history(
                 ds.attrs, has_graph=self._incoming_graph is not None
             )
@@ -1307,15 +1308,11 @@ class _WorkspaceLoader:
                 "source_binding": (
                     parsed_source_binding if parsed_source_spec is None else None
                 ),
-                "output_id": ds.attrs.get("manager_node_output_id"),
+                "output_id": legacy.get("manager_node_output_id"),
                 "source_auto_update": bool(
-                    ds.attrs.get("manager_node_source_auto_update", False)
+                    legacy.get("manager_node_source_auto_update", False)
                 ),
-                "source_state": (
-                    ds.attrs.get("manager_node_source_state", "fresh")
-                    if self._incoming_graph is None
-                    else "fresh"
-                ),
+                "source_state": legacy.get("manager_node_source_state", "fresh"),
             }
             window_visible = _workspace_dataset_window_visible(ds, "itool")
             tool_kwargs: dict[str, typing.Any] = {
@@ -2191,6 +2188,12 @@ class _WorkspaceLoader:
         if document is None:
             for node in nodes.values():
                 operations.register_inputs(node, restoring=True)
+                if not node.is_imagetool and node.tool_window is None:
+                    attrs = node.pending_workspace_payload_attrs or {}
+                    if attrs.get(
+                        _persistence_constants.TOOL_SOURCE_AUTO_UPDATE_ATTR
+                    ) and operations.graph.declared_inputs(node.uid):
+                        operations.graph.set_auto(node.uid, enabled=True)
             recover_legacy_graph(operations, nodes.values(), legacy_payloads or {})
             for node in nodes.values():
                 operations.attach_tool(node)

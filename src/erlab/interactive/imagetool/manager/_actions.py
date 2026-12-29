@@ -288,16 +288,14 @@ class _ActionsController:
         msg_box = QtWidgets.QMessageBox(self._manager)
         msg_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
         msg_box.setText("Promote selected ImageTool to a top-level window?")
-        if self._manager._operations.graph.has_recipe(uid):
+        if self._manager._operations.graph.promotion_detaches(uid):
             msg_box.setInformativeText(
-                "The ImageTool will keep its inputs and automatic update setting."
+                "The ImageTool will keep the current data and history. "
+                "It will stop receiving updates from its parent."
             )
         else:
             msg_box.setInformativeText(
-                "This will detach the ImageTool from its parent. Live update linkage "
-                "and automatic updates from the parent will be removed, but existing "
-                "provenance and derivation metadata will be retained as detached "
-                "history."
+                "The ImageTool will keep its inputs and automatic update setting."
             )
         msg_box.setStandardButtons(
             QtWidgets.QMessageBox.StandardButton.Yes
@@ -337,6 +335,7 @@ class _ActionsController:
             row_index
         )
 
+        provenance_spec = node.persistence_provenance_spec
         promoted_window = node.take_window()
         if not isinstance(promoted_window, ImageTool):
             raise TypeError(f"Unable to detach ImageTool window for {uid!r}")
@@ -345,7 +344,6 @@ class _ActionsController:
         childtools = dict(node._childtools)
         created_time = node.created_time
         recent_geometry = node._recent_geometry
-        provenance_spec = node.persistence_provenance_spec
         snapshot_token = node.snapshot_token
         source_snapshot_token = node.source_snapshot_token
         workspace_sources = node._workspace_sources
@@ -354,25 +352,33 @@ class _ActionsController:
         with self._manager._workspace_load_context():
             self._manager.tree_view.childtool_removed(uid)
             self._manager._unregister_node_view(uid)
-            new_index = self._manager.add_imagetool(
-                promoted_window,
-                show=False,
-                uid=uid,
-                provenance_spec=provenance_spec,
-                replay_source_data=replay_source_data,
-                snapshot_token=snapshot_token,
-                source_snapshot_token=source_snapshot_token,
-                created_time=created_time,
-                note=note,
-            )
-        wrapper = self._manager._tool_graph.root_wrappers[new_index]
+            try:
+                new_index = self._manager.add_imagetool(
+                    promoted_window,
+                    show=False,
+                    uid=uid,
+                    provenance_spec=provenance_spec,
+                    replay_source_data=replay_source_data,
+                    snapshot_token=snapshot_token,
+                    source_snapshot_token=source_snapshot_token,
+                    created_time=created_time,
+                    note=note,
+                    _defer_view=True,
+                )
+                wrapper = self._manager._tool_graph.root_wrappers[new_index]
+                self._manager._operations.promote(node, wrapper)
+            except Exception:
+                current = self._manager._tool_graph.nodes.get(uid)
+                if isinstance(current, _ImageToolWrapper):
+                    current.take_window()
+                    self._manager._tool_graph.unregister_root(current.index)
+                    current.deleteLater()
+                node.window = promoted_window
+                self._manager._register_child_node(node)
+                self._manager._insert_imagetool_row(uid)
+                raise
         wrapper._workspace_sources = workspace_sources
         node._workspace_sources = {}
-        operations = self._manager._operations
-        if uid in operations.graph:
-            operations.promote(wrapper)
-        else:
-            wrapper.copy_revision_bindings(node)
         wrapper._recent_geometry = recent_geometry
         self._manager._tool_graph.replace_child_references(
             wrapper.uid, childtool_indices, childtools
@@ -380,6 +386,8 @@ class _ActionsController:
         if wrapper.imagetool is not None:
             wrapper.imagetool.setWindowTitle(wrapper.label_text)
         node.deleteLater()
+        self._manager._insert_imagetool_row(uid)
+        self._manager._mark_node_added(uid)
 
         promoted_index = self._manager.tree_view._model._row_index(new_index)
         if was_expanded:
@@ -890,9 +898,6 @@ class _ActionsController:
                         show=False,
                         source_input_ndim=node.source_input_ndim,
                         provenance_spec=provenance_spec,
-                        source_spec=node.source_spec,
-                        source_binding=node.source_binding,
-                        source_auto_update=node.source_auto_update,
                         replay_source_data=(
                             node.resolved_replay_source_data()
                             if provenance_spec is not None
@@ -913,10 +918,6 @@ class _ActionsController:
                         parent_target,
                         show=False,
                         provenance_spec=provenance_spec,
-                        source_spec=node.source_spec,
-                        source_binding=node.source_binding,
-                        source_auto_update=node.source_auto_update,
-                        output_id=node.legacy_output_id,
                         replay_source_data=(
                             None if provenance_spec is None else node.replay_source_data
                         ),
@@ -1257,6 +1258,8 @@ class _ActionsController:
             return
 
         wrapper = self._manager._tool_graph.root_wrappers[idx]
+        # The notebook now holds a different frame, even if validation fails.
+        wrapper.graph.revoke_watch(wrapper.uid)
         try:
             prepared_data = (
                 erlab.interactive.imagetool.viewer_state._prepare_input_data(
@@ -1289,10 +1292,11 @@ class _ActionsController:
                 )
 
             self._manager._operations.replace_frames(
-                {wrapper: prepared}, watch=(varname, uid), commit_watch=commit_watch
+                {wrapper: prepared},
+                watch=wrapper.incoming_watch(varname, uid, prepared.source_dtype),
+                commit_watch=commit_watch,
             )
         except Exception as exc:
-            # The notebook variable can no longer reproduce this checkpoint.
             wrapper._watched_connected = False
             self._manager.tree_view.refresh(wrapper.uid)
             logger.exception(
@@ -1704,17 +1708,6 @@ class _ActionsController:
         with self._manager._workspace_controller.local_provenance_change(
             source_owners=lambda: {} if imported else {node.uid: (parent_node.uid,)}
         ):
-            if source_spec is None and source_binding is not None:
-                source_spec = source_binding.materialize(
-                    parent_node.current_source_data()
-                )
-                source_binding = None
-            elif source_spec is not None:
-                source_binding = None
-            if provenance_spec is None and source_spec is not None:
-                provenance_spec = parent_node.derive_provenance(
-                    source_spec, parent_node.current_source_data()
-                )
             if provenance_spec is not None:
                 tool.set_provenance_spec(provenance_spec)
             node = _ManagedWindowNode(
