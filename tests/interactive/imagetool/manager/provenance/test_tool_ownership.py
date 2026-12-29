@@ -5159,6 +5159,25 @@ def test_refresh_through_hidden_tool(calculation, qtbot, tmp_path, monkeypatch, 
     _check_export(manager, monkeypatch, follower, expected)
 
 
+def test_attach_uses_accepted_scan_in_editor_order(manager_context, gold, monkeypatch):
+    scan = gold.transpose("eV", ...)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        tool = ResolutionTool(scan.copy(deep=True), data_name="scan")
+        monkeypatch.setattr(
+            tool,
+            "validate_update_inputs",
+            lambda *args: pytest.fail(
+                "A standalone update cannot supply graph operands"
+            ),
+        )
+        uid = add_source_childtool(manager, tool, 0, show=False)
+        graph = manager._operations.graph
+        (item,) = graph.tracked_inputs(uid)
+        xr.testing.assert_identical(graph.read_operand(item), scan)
+        xr.testing.assert_identical(tool.tool_data, scan.T)
+
+
 @pytest.mark.parametrize("profile", [False, True], ids=["resolution", "fit1d"])
 def test_revert_input_without_image_output(manager_context, tmp_path, gold, profile):
     with manager_context() as manager:
