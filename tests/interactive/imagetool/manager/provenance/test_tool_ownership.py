@@ -2823,6 +2823,38 @@ def _open_fit_scan(manager, tmp_path):
     return _open_file_scan(manager, tmp_path, scan)
 
 
+@pytest.mark.parametrize(
+    "name", ["goldtool", "restool", "ftool", "dtool", "dntool", "meshtool", "ktool"]
+)
+def test_tool_launch_uses_the_committed_scan(manager_context, monkeypatch, name):
+    scan = xr.DataArray(
+        np.arange(30.0).reshape(5, 6),
+        coords={"alpha": np.arange(5.0), "eV": np.arange(6.0)},
+        name="scan",
+    )
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        node = manager._node_for_target(index)
+        manager._operations.observe(node)
+        area = node.slicer_area
+        # Neither the tentative plot values nor the window's cached frame
+        # can supply a constructor whose input will follow this revision.
+        area.apply_func(lambda data: data + 100, preview=True)
+        monkeypatch.setattr(area, "_accepted_data_for_dims", lambda _dims: scan + 10)
+        received = []
+        monkeypatch.setattr(
+            erlab.interactive, name, lambda data, **kwargs: received.append(data)
+        )
+        monkeypatch.setattr(area, "add_tool_window", lambda widget: None)
+        target = area if name in {"ktool", "meshtool"} else area.main_image
+        getattr(target, f"open_in_{name}")()
+        (actual,) = received
+        expected = scan.T if name in {"dtool", "dntool"} else scan
+        xr.testing.assert_identical(actual, expected)
+
+
 def test_calculation_uses_the_accepted_input_after_window_cache_changes(
     manager_context, monkeypatch
 ):
