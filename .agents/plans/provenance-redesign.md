@@ -53,6 +53,9 @@ to the accepted array's layout from accepting a new calculation.
 [Section 78](#78-graph-ownership-and-editable-imagetool-history) covers
 incoming scans and editable history. [Section 79](#79-graph-ownership-at-publication)
 defines how the graph enforces those rules when it publishes a change.
+[Section 80](#80-graph-ownership-from-request-to-installation) extends that
+boundary to the original request, the arrays read by calculations and the
+values installed in the windows.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -7188,6 +7191,89 @@ Manager row lookups, down from 7,800. The live benchmark published
 one result per Auto burst with at most one pending update. In 12
 save, reopen, failure and retry cycles, no tracked array, job or
 revision remained after close.
+
+### 80. Graph ownership from request to installation
+
+At `2bd47e622` a consistent publication can still describe the wrong
+calculation. Paste can discard an input role before submission. ImageTool
+can convert the result after a dependent calculation has already read it.
+Reload and editing still have a second way to choose and evaluate inputs.
+
+**Rule.** The Manager collects explicit user choices, supplies resources,
+requests approval and installs the graph's accepted values. The native
+graph owns each calculation from the request through publication. Changing
+a window's placement, visibility or cached description cannot change the
+calculation. Keep the existing evaluation, publication and rollback paths.
+
+1. **Regression tests first.** Reproduce all seven cases before changing
+   production code. Compare with independent numerical results and execute
+   copied Python in the user's namespace.
+   - Paste A − B on a filtered result. Expect −1 instead of 119. Follow
+     the target's original inputs through Update, Auto and reopen. Check
+     nested expressions, repeated operands and both roles.
+   - Reload a float32 file with int16 data. Multiply 2,001 by 100 and
+     expect 200,100. Edit code to return a mask and add the two published
+     masks. Check the dtype and values within the same update and on replay.
+   - Promote a native slice, a selection supplied by an extension and a
+     callback output. Close the parent, Save As, Open and Import.
+   - Use a watched scan in Figure Composer and as a second Paste input
+     before and after its first calculation.
+   - Change dimensions after a GUI transpose. Update, Auto, Reload and
+     watched frames must keep compatible filters and allow further edits.
+   - Write a filtered scan back to the notebook. Copy Full Code must
+     reproduce the displayed data with one application of the filter.
+   - Count Dask tasks on successive unread frames, first capture and
+     subsequent updates with automatic computation disabled.
+2. **Bind requests in the graph.** Use selected operations, entries and
+   explicit choices. Resolve ordered slots and replace the primary operand
+   with the same role of the destination. Keep its ancestry and the live or
+   recorded auxiliary operands. Use the same selection of applications for
+   Python and the clipboard. Reuse portable recorded history between
+   Managers. Traverse shared steps once and preserve each operand occurrence.
+   Keep recorded inputs distinct from the next bindings. Remove special
+   Paste dispatch and reconstruction of native calculations from scripts.
+   Prove arithmetic, Shift, Interpolate, Concatenate and approved Python in
+   a mixed workflow before proceeding.
+3. **Prepare ImageTool values in the graph.** At each image boundary,
+   including a result consumed in the same evaluation, keep float32 and
+   float64 and convert other supported image dtypes to float64. Record the
+   conversion for this revision. Reconsider it on each new result. Leave
+   intermediate expressions, indices, masks and reports in their native
+   dtype. Remove compensating console, frame and viewer conversions. Apply
+   compatible GUI layout and chunk choices by dimension name. Reconcile
+   filter input order once. Keep explicit calculations strict. Preserve the
+   accepted result on failure or cancellation.
+4. **Own source identity and lifetime.** Declare inputs before the first
+   read. Store complete live declarations in the graph document. Use the
+   same graph decision for the Promote prompt and publication. Preserve
+   native inputs and Auto. Detach external selections and callback outputs
+   with their recorded inputs and remove subscriptions. Restore and remap
+   graph records independently of tree placement. Use a watched variable
+   only for its exact incoming frame. Revoke that association before
+   write-back. Preserve two-way updates, polling and IPython. Keep unread
+   frames lazy and freeze mutable inputs when retaining historical values.
+5. **Delete competing paths.** Remove Manager recipe construction, native
+   input planning and evaluation, native replacement by an array and a
+   script, window-derived dependencies and synthetic watch scripts. Keep
+   explicit admission of external data, authored Python, callback results
+   and supported released workspaces. Retain section 71's execution policy.
+   Remove superseded development formats. Reduce production complexity.
+6. **Enforce the boundary.** Audit commands forward to publication and
+   writers backward to their callers. Guard imports and exercise actual
+   actions with obsolete Manager information missing or contradictory.
+   Extend the operation and built-in tool checks. Adding an ordinary
+   multi-input operation must require no Manager calculation, Paste, replay,
+   dependency, persistence or export changes. Validate ordered operands,
+   subscriptions, numerical values, dtype, coordinates, generated Python,
+   history edits, linked windows, tool outputs, Duplicate, Open, Import,
+   recovery, cancellation and late workers under both Qt bindings.
+7. **Measure and review.** Compare with `2bd47e622` at 64, 384 and 1,536
+   recorded and live inputs. Preserve section 60's incremental display
+   saves (about 4–5 ms median here), five visits and four evaluations for a
+   four-operation branch at 1,000 and 10,000 entries, no hidden Rename
+   reads and at most one pending Auto update per burst. Avoid extra array
+   scans, processes and workspace traversals. Review the final diff and
+   evidence independently before recommending merge.
 
 ## Review priorities
 
