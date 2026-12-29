@@ -92,6 +92,7 @@ if typing.TYPE_CHECKING:
         ToolOutputEdit,
         ToolProvenanceOperation,
         ToolProvenanceSpec,
+        _ProvenanceStepRef,
     )
     from erlab._provenance._operations import (
         ImageToolSelectionSourceBinding,
@@ -5607,6 +5608,130 @@ class ProvenanceGraph:
             edits[key] = _EditedCalculation(recorded, pending)
             used = future = key
         return edits
+
+    def saved_operand(self, uid: str, item: ScriptInput) -> xr.DataArray:
+        """Read the value bound to a named input without following its live window."""
+        from erlab._provenance._model import script
+
+        return self.replay_program(
+            script(
+                start_label="Use saved input", active_name=item.name, root_input=item
+            ),
+            target_node_uid=uid,
+            prefer_recorded_revisions=True,
+        ).data
+
+    def operation_input(self, revision: str, slot: str) -> xr.DataArray:
+        """Read the exact operand used by a recorded application."""
+        step = self.revision(revision).producer
+        if not isinstance(step, Application):
+            raise TypeError("The recorded step is not available")
+        return self.data(dict(step.inputs)[slot])
+
+    def _named_program(
+        self,
+        uid: str,
+        scope: typing.Literal["display", "source"],
+        spec: ToolProvenanceSpec,
+        undo: ExitStack,
+    ) -> ToolProvenanceSpec:
+        """Give a released calculation a named root when the user adds an input."""
+        from erlab._provenance._model import ScriptInput, _ProvenanceStepRef, script
+        from erlab._provenance._trust import script_replay_source_input_names
+
+        store = self.checkpoints
+        if store is None:
+            raise ValueError("No input store for this program")
+        replay = spec.to_replay_spec()
+        first = _ProvenanceStepRef("operation", operation_index=0)
+        seed = spec._prefix_before_ref(first)
+        result = self.replay_edit(uid, scope, seed)
+        program = seed.to_replay_spec()
+        names = script_replay_source_input_names(program)
+        if names:
+            if result.selection is not None:
+                owner = result.selection[0].source
+                inputs = tuple(
+                    self._dialog_operand(owner, name, undo) for name in names
+                )
+            else:
+                if result.seed is None:
+                    raise RuntimeError("The recorded input source is unavailable")
+                key = store.add(result.seed)
+                undo.callback(store.discard_unpublished, key)
+                inputs = tuple(
+                    ScriptInput(
+                        name=name,
+                        revision_id=key,
+                        follow_source=False,
+                        data_role="source",
+                    )
+                    for name in names
+                )
+            program = program.with_replay_inputs((*program.replay_inputs, *inputs))
+        key = store.add(result.data, program)
+        undo.callback(store.discard_unpublished, key)
+        return script(
+            start_label=replay.start_label or "Use saved input",
+            active_name=replay.active_name or "derived",
+            root_input=ScriptInput(
+                name=replay.available_input_name(
+                    "data", {item.name for item in replay.replay_inputs}
+                ),
+                revision_id=key,
+                provenance_spec=program.model_dump(mode="json"),
+            ),
+            script_inputs=replay.script_inputs,
+            steps=replay.steps,
+        )
+
+    def _dialog_operand(
+        self, source: Follow, name: str, undo: ExitStack
+    ) -> ScriptInput:
+        host = self._resources
+        if host is None:
+            raise RuntimeError("No active workspace")
+        if source.entry_id not in self:
+            host.observe_input(source.entry_id, undo)
+        return self.named_input(
+            source.entry_id, name=name, role=source.role, label=host.input_label(source)
+        )
+
+    def change_operands(
+        self,
+        uid: str,
+        revision: str | None,
+        scope: typing.Literal["display", "source"],
+        spec: ToolProvenanceSpec,
+        ref: _ProvenanceStepRef,
+        operation: ToolProvenanceOperation,
+        selected: Mapping[str, str],
+        undo: ExitStack,
+    ) -> HistoryChange | ToolProvenanceSpec:
+        """Change selected operands only. Preserve all other uses of a shared input."""
+        changes = self.dialog_inputs(operation, **selected)
+        for source in changes.values():
+            if source.entry_id == uid or self.depends_on(source.entry_id, uid):
+                raise ValueError("The selected input would create a dependency cycle")
+        if revision is not None:
+            if self._resources is not None:
+                for key in self.unbound_inputs(
+                    source.entry_id for source in changes.values()
+                ):
+                    self._resources.observe_input(key, undo)
+            return HistoryChange(
+                uid, revision, "edit", operation, changed_inputs=changes
+            )
+        if changes and spec.replay_primary_input is None:
+            spec = self._named_program(uid, scope, spec, undo)
+        return spec.replace_operands(
+            ref,
+            operation,
+            {
+                slot: self._dialog_operand(source, slot, undo)
+                for slot, source in changes.items()
+            },
+        )
 
     def edit_application(
         self,

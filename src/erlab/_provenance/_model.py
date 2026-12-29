@@ -3474,15 +3474,19 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     def replay_primary_input(self) -> str | None:
         return self.primary_input if self.root_input is None else self.root_input.name
 
-    def with_replay_inputs(self, inputs: Sequence[ScriptInput]) -> ToolProvenanceSpec:
-        inputs = tuple(inputs)
-        return (
-            self.model_copy(update={"script_inputs": inputs})
-            if self.root_input is None
-            else self.model_copy(
-                update={"root_input": inputs[0], "script_inputs": inputs[1:]}
-            )
-        )
+    def with_replay_inputs(
+        self,
+        inputs: Sequence[ScriptInput],
+        *,
+        steps: Sequence[ReplayStep] | None = None,
+    ) -> ToolProvenanceSpec:
+        changes: dict[str, typing.Any] = {}
+        if self.root_input is not None:
+            changes["root_input"], *inputs = inputs
+        changes["script_inputs"] = tuple(inputs)
+        if steps is not None:
+            changes["steps"] = tuple(steps)
+        return self.model_copy(update=changes)
 
     def as_bound_script(self) -> ToolProvenanceSpec:
         """Project an explicit root through the shared named-input compiler."""
@@ -3782,6 +3786,68 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             if not steps:
                 updates["active_name"] = self.primary_input
         return self.model_copy(update=updates)
+
+    @staticmethod
+    def available_input_name(name: str, used: set[str]) -> str:
+        if name not in used:
+            return name
+        suffix = 1
+        while f"{name}_{suffix}" in used:
+            suffix += 1
+        return f"{name}_{suffix}"
+
+    def step_input(self, ref: _ProvenanceStepRef, slot: str) -> ScriptInput:
+        if ref.operation_index is None:
+            raise ValueError("Expected an operation")
+        name = self.steps[ref.operation_index].input_bindings.get(slot)
+        if name is None:
+            raise RuntimeError(f"The step has no {slot} input")
+        for item in self.replay_inputs:
+            if item.name == name:
+                return item
+        raise RuntimeError(f"The {slot} input is not available")
+
+    def replace_operands(
+        self,
+        ref: _ProvenanceStepRef,
+        operation: ToolProvenanceOperation,
+        selected: Mapping[str, ScriptInput],
+    ) -> ToolProvenanceSpec:
+        """Rebind one use without changing other steps or Python variables."""
+        if self.kind not in {"script", "file"}:
+            return self._replace_operation_ref(ref, (operation,))
+        index = ref.operation_index
+        if index is None:
+            raise ValueError("Expected an operation")
+        previous = self.steps[index]
+        keep = {self.replay_primary_input}
+        for i, step in enumerate(self.steps):
+            if i != index:
+                keep.update(self._step_input_names(step))
+            keep.update(step.context_names)
+        slots = operation.input_slots()
+        old = previous.input_bindings
+        bindings = {slot: old[slot] for slot in slots if slot not in selected}
+        keep.update(bindings.values())
+        inputs = {
+            item.name: item
+            for item in self.replay_inputs
+            if item.name in keep or item.name not in old.values()
+        }
+        for slot in slots:
+            if slot in selected:
+                name = old.get(slot)
+                if name is None or name in inputs or name in keep:
+                    name = self.available_input_name(slot, set(inputs))
+                inputs[name] = selected[slot].model_copy(update={"name": name})
+                bindings[slot] = name
+        steps = list(self.steps)
+        steps[index] = ReplayStep(
+            operation=operation,
+            input_bindings=bindings,
+            context_names=previous.context_names,
+        )
+        return self.with_replay_inputs(tuple(inputs.values()), steps=steps)
 
     def _step_input_names(
         self, step: ReplayStep, *, code_analyzer: _CodeAnalyzer | None = None

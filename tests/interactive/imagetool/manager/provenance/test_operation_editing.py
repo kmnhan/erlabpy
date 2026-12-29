@@ -3068,11 +3068,8 @@ def test_manager_interpolation_edit_rejects_unavailable_or_invalid_step() -> Non
     )
 
     # A row can outlive the recipe data which supplied its target binding.
-    missing = types.SimpleNamespace(
-        kind="script",
-        steps=(types.SimpleNamespace(input_bindings={}),),
-        replay_inputs=(),
-        _operation_for_ref=lambda _ref: operation,
+    missing = ToolProvenanceSpec.model_construct(
+        kind="script", steps=(ReplayStep.model_construct(operation=operation),)
     )
     invalid_node = _fake_edit_node(typing.cast("typing.Any", missing))
     invalid_controller = _fake_edit_controller(invalid_node)
@@ -3231,40 +3228,48 @@ def test_manager_interpolation_promotion_pins_detached_replay_source(
         )
         # Legacy detached recipes keep their seed outside named replay inputs.
         node._replay_source_data = data
-        controller = manager._provenance_edit_controller
-        row = next(row for row in original.display_rows() if row.edit_ref is not None)
+        graph = manager._operations.graph
+        target = data.isel(eV=[0, 2, 4])
+        manager.add_imagetool(itool(target, manager=False, execute=False), show=False)
+        target_uid = manager._node_for_target(1).uid
+        before = manager._provenance_revisions.revision_ids
         if not source_available:
-            replay = controller._replay_candidate_result
+            monkeypatch.setattr(graph, "replay_seed", lambda _uid: None)
+        with contextlib.ExitStack() as undo:
 
-            def replay_and_close_source(*args, **kwargs):
-                result = replay(*args, **kwargs)
-                monkeypatch.setattr(node, "resolved_replay_source_data", lambda: None)
-                return result
+            def change():
+                return graph.change_operands(
+                    node.uid,
+                    None,
+                    "display",
+                    original,
+                    _ProvenanceStepRef("operation", operation_index=0),
+                    InterpolationFromInputOperation(),
+                    {"target": target_uid},
+                    undo,
+                )
 
-            monkeypatch.setattr(
-                controller, "_replay_candidate_result", replay_and_close_source
-            )
-            with pytest.raises(RuntimeError, match="input source is unavailable"):
-                controller._interpolation_named_input_spec(node, row, original)
-            return
-        promoted = controller._interpolation_named_input_spec(node, row, original)
-        assert promoted.root_input is not None
-        producer = promoted.root_input.parsed_provenance_spec()
-        assert producer is not None
-        assert len(producer.replay_inputs) == 1
-        captured = producer.replay_inputs[0]
-        assert not captured.follow_source
-        assert captured.node_uid is None
-        assert captured.revision_id is not None
-        xr.testing.assert_identical(
-            manager._provenance_revisions.resolve_data(captured.revision_id), data
-        )
-        copied = _exec_generated_code(promoted.display_code(), {"data": data})
-        xr.testing.assert_identical(copied[promoted.active_name], operation.apply(data))
-        rebuilt = manager._operations.graph.replay_program(
-            promoted, target_node_uid=node.uid
-        ).data
-        xr.testing.assert_identical(rebuilt, operation.apply(data))
+            if not source_available:
+                with pytest.raises(RuntimeError, match="Live provenance"):
+                    change()
+            else:
+                promoted = change()
+                producer = promoted.root_input.parsed_provenance_spec()
+                (captured,) = producer.replay_inputs
+                assert not captured.follow_source
+                assert captured.node_uid is None
+                xr.testing.assert_identical(
+                    manager._provenance_revisions.resolve_data(captured.revision_id),
+                    data,
+                )
+                expected = data.interp_like(target)
+                copied = _exec_generated_code(
+                    promoted.display_code(), {"data": data, "target": target}
+                )
+                xr.testing.assert_identical(copied[promoted.active_name], expected)
+                rebuilt = graph.replay_program(promoted, target_node_uid=node.uid).data
+                xr.testing.assert_identical(rebuilt, expected)
+        assert manager._provenance_revisions.revision_ids == before
 
 
 def _selection_for_edit(manager):
@@ -3391,29 +3396,6 @@ def test_manager_interpolation_promotion_keeps_parent_source_binding(
         target = manager._node_for_target(target_index)
         child = manager._node_for_target(child_uid)
         child.slicer_area.apply_filter_operation(display_filter)
-        row = next(
-            row
-            for row in source_spec.display_rows(scope="source")
-            if row.edit_ref is not None
-        )
-        promoted = manager._provenance_edit_controller._interpolation_named_input_spec(
-            child, row, source_spec
-        )
-        assert promoted.root_input is not None
-        producer = promoted.root_input.parsed_provenance_spec()
-        assert producer is not None
-        assert producer.replay_inputs[0].node_uid == parent.uid
-        assert producer.replay_inputs[0].data_role == "source"
-        assert producer.replay_inputs[0].follow_source
-        copied = _exec_generated_code(promoted.display_code(), {"data": data})
-        xr.testing.assert_identical(
-            copied[promoted.active_name], source_spec.apply(data)
-        )
-        rebuilt = manager._operations.graph.replay_program(
-            promoted, target_node_uid=child.uid
-        ).data
-        xr.testing.assert_identical(rebuilt, source_spec.apply(data))
-
         manual_values = np.linspace(-0.15, 0.15, 6)
 
         def accept_manual(dialog: imagetool_dialogs.InterpolationDialog) -> int:
@@ -3578,32 +3560,12 @@ def test_manager_bound_shift_edit_rejects_stale_model_state() -> None:
             operation,
         )
 
-    missing_binding_spec = types.SimpleNamespace(
-        steps=(types.SimpleNamespace(input_bindings={}),),
-        replay_inputs=(),
-    )
-    node = _fake_edit_node(typing.cast("typing.Any", missing_binding_spec))
-    with pytest.raises(RuntimeError, match="has no shift input"):
-        controller._edit_bound_shift_operation_row(
-            node,
-            row,
-            typing.cast("typing.Any", missing_binding_spec),
-            ref,
-            operation,
-        )
-
-    missing_input_spec = types.SimpleNamespace(
-        steps=(valid_step,),
-        replay_inputs=(),
-    )
-    with pytest.raises(RuntimeError, match="input is not available"):
-        controller._edit_bound_shift_operation_row(
-            node,
-            row,
-            typing.cast("typing.Any", missing_input_spec),
-            ref,
-            operation,
-        )
+    for stale_step in (ReplayStep.model_construct(operation=operation), valid_step):
+        missing = ToolProvenanceSpec.model_construct(kind="script", steps=(stale_step,))
+        with pytest.raises(RuntimeError, match="shift input"):
+            controller._edit_bound_shift_operation_row(
+                _fake_edit_node(missing), row, missing, ref, operation
+            )
 
 
 @pytest.mark.parametrize(
@@ -3667,6 +3629,9 @@ def test_manager_bound_shift_edit_rejects_invalid_dialog_selection(
     class _Dialog:
         shift_tool_selector = types.SimpleNamespace(current_uid=selected_uid)
 
+        def _bound_shift_operation(self):
+            return operation
+
         @property
         def uses_manager_shift(self) -> bool:
             return uses_manager_shift
@@ -3702,7 +3667,7 @@ def test_manager_bound_shift_edit_rejects_invalid_dialog_selection(
     ref = _ProvenanceStepRef("operation", operation_index=0)
     row = _ProvenanceDisplayRow(DerivationEntry("Shift", None), edit_ref=ref)
 
-    with pytest.raises((TypeError, RuntimeError), match=message):
+    with pytest.raises((TypeError, ValueError, RuntimeError), match=message):
         controller._edit_bound_shift_operation_row(
             node,
             row,
