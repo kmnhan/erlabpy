@@ -2356,6 +2356,58 @@ def test_copy_steps_identifies_inputs_that_share_one_revision(
             xr.testing.assert_identical(node.current_source_data(), target - (scan + 2))
 
 
+@pytest.mark.parametrize("branch", ["duplicate", "dependent"])
+def test_copy_steps_keeps_unselected_branch_of_shared_calculation(
+    manager_context, monkeypatch, branch
+):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "eV"))
+    target = scan + 100
+    with manager_context() as manager:
+
+        def derive(symbol, source, scalar=None, **others):
+            return manager._operations.submit(
+                ArithmeticOperation(symbol=symbol, scalar=scalar),
+                {"data": Follow(source), **others},
+                placement="detach",
+                output_name="derived",
+            )
+
+        manager.add_imagetool(_history_window(scan), show=False)
+        left = derive("*", manager._node_for_target(0).uid, 2)
+        if branch == "duplicate":
+            copy = manager.duplicate_imagetool(manager._node_for_target(left).index)
+            right = manager._node_for_target(copy).uid
+            other = scan * 2
+        else:
+            right = derive("+", left, 5)
+            other = scan * 2 + 5
+        result = derive("-", left, other=Follow(right))
+        destination = manager.add_imagetool(_history_window(target), show=False)
+        manager._set_metadata_node(manager._node_for_target(result))
+        # Select (A * 2) - B, leaving the steps that produced B unselected.
+        selected = []
+        for item in metadata_items(manager.metadata_derivation_list):
+            row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
+            if row and row.operation and row.script_input_path in ((), (0,)):
+                selected.append(item)
+        assert len(selected) == 2
+        select_metadata_items(manager, selected)
+        monkeypatch.setattr(
+            manager._provenance_edit_controller, "_show_unavailable", pytest.fail
+        )
+        copied, payload = _replay_selected_copy(manager, target, other=other)
+        expected = target * 2 - other
+        xr.testing.assert_identical(copied["derived"], expected)
+        manager.tree_view.clearSelection()
+        pasted = _paste_copied_steps(manager, destination, payload)
+        xr.testing.assert_identical(pasted, expected)
+        node = manager._node_for_target(destination)
+        graph = manager._operations.graph
+        assert graph.followed_entries(node.uid) == {right}
+
+
 def test_clipboard_keeps_one_shared_auxiliary_history(manager_context):
     scan = xr.DataArray(
         np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}
