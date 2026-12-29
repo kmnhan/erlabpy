@@ -6525,6 +6525,12 @@ class ProvenanceGraph:
 
         with ExitStack() as undo:
             checkpoints = tuple(self._stage_edit(item, undo) for item in programs)
+            for item in programs:
+                # A live input can capture another target for the first time.
+                # Only accept that first read if it kept the original snapshot.
+                uid = item.entry_id
+                if previous[uid] is None and self.current_input(item._target):
+                    previous[uid] = self._entries.get(uid)
             self._publish(
                 result,
                 targets=targets,
