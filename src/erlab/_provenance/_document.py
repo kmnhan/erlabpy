@@ -821,29 +821,37 @@ class SelectedSteps(_Record):
         operations = strip_partial_operation_groups(
             tuple(typing.cast("Application", row.producer).operation for row in calls)
         )
+        step = typing.cast("Application", chosen[result].producer)
+        while (key := step.inputs[0][1]) in chosen:
+            step = typing.cast("Application", chosen[key].producer)
+        # The target supplies one argument. Two windows or two roles can share
+        # a revision without referring to the same argument. Keep that revision
+        # for all other inputs, including any portable file history.
+        primary = step.origin("data")
+        argument = uuid.uuid4().hex
+        chosen[argument] = DataRevision(argument, None, False)
+        auxiliary: dict[str, str] = {}
         for row, op in zip(calls, operations, strict=True):
+            call = typing.cast("Application", row.producer)
+            inputs = []
+            for origin, parent in call.recorded_inputs():
+                if (
+                    parent == key
+                    and origin.source == primary.source
+                    and origin.pinned == primary.pinned
+                ):
+                    parent = argument
+                elif parent not in chosen and parent not in auxiliary:
+                    auxiliary[parent] = output_name(parent)
+                inputs.append((origin.slot, parent))
             chosen[row.revision_id] = replace(
-                row,
-                producer=replace(
-                    typing.cast("Application", row.producer), operation=op
-                ),
+                row, producer=replace(call, operation=op, inputs=tuple(inputs))
             )
-        key = result
-        while key in chosen:
-            key = typing.cast("Application", chosen[key].producer).inputs[0][1]
-        auxiliary = {
-            item.revision_id: output_name(item.revision_id)
-            for item in rows
-            if item.producer is None and item.revision_id != key
-        }
         imported = ()
         if auxiliary and portable is not None:
-            fallback = portable(auxiliary)
-            imported = ((fallback, auxiliary),)
-            if key not in fallback.revisions:
-                chosen[key] = DataRevision(key, None, False)
+            imported = ((portable(auxiliary), auxiliary),)
         else:
-            chosen.update((k, DataRevision(k, None, False)) for k in (*auxiliary, key))
+            chosen.update((k, DataRevision(k, None, False)) for k in auxiliary)
         history = RecordedHistory.capture(
             tuple(chosen.values()),
             {result: output_name(result)},

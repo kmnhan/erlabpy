@@ -1459,14 +1459,14 @@ def _replay_full_copy(sender, target, monkeypatch):
     return _exec_generated_code(copied.pop(), {"data": target})
 
 
-def _replay_selected_copy(sender, target):
+def _replay_selected_copy(sender, target, **inputs):
     clipboard = QtWidgets.QApplication.clipboard()
     clipboard.clear()
     sender._details_panel._copy_selected_derivation_code()
     mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
     payload = bytes(clipboard.mimeData().data(mime_type))
     assert payload
-    return _exec_generated_code(clipboard.text(), {"data": target}), payload
+    return _exec_generated_code(clipboard.text(), {"data": target, **inputs}), payload
 
 
 def _paste_copied_steps(receiver, index, payload):
@@ -2334,12 +2334,7 @@ def test_copy_steps_identifies_inputs_that_share_one_revision(
         assert application.inputs[0][1] == application.inputs[1][1]
         manager._set_metadata_node(result)
         select_metadata_rows(manager, _application_rows(manager))
-        clipboard = QtWidgets.QApplication.clipboard()
-        clipboard.clear()
-        manager._copy_selected_derivation_code()
-        copied = _exec_generated_code(clipboard.text(), {"data": target, "other": scan})
-        mime = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
-        payload = bytes(clipboard.mimeData().data(mime))
+        copied, payload = _replay_selected_copy(manager, target, other=scan)
         monkeypatch.setattr(
             manager._provenance_edit_controller,
             "_show_failed",
@@ -2355,9 +2350,8 @@ def test_copy_steps_identifies_inputs_that_share_one_revision(
             assert not graph.followed_entries(node.uid)
         else:
             assert list(graph.update_inputs(node.uid))[-1] == ("other", auxiliary)
-            manager._node_for_target(
-                auxiliary.entry_id
-            ).slicer_area.replace_source_data(scan + 2)
+            other = manager._node_for_target(auxiliary.entry_id)
+            other.slicer_area.replace_source_data(scan + 2)
             graph.refresh(node.uid)
             xr.testing.assert_identical(node.current_source_data(), target - (scan + 2))
 
