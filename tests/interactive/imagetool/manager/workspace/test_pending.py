@@ -38,9 +38,11 @@ from erlab._provenance._model import (
 from erlab._provenance._operations import (
     BoxcarFilterOperation,
     GaussianFilterOperation,
+    IselOperation,
     QSelAggregationOperation,
     SortCoordOrderOperation,
     SqueezeOperation,
+    TransposeOperation,
 )
 from erlab._provenance._revisions import (
     _ProvenanceRevisionStore,
@@ -2514,48 +2516,31 @@ def test_detached_pending_workspace_marks_only_promoted_1d_data(
             xr.testing.assert_identical(restored, expected)
 
 
-def test_pending_workspace_filter_validation(monkeypatch) -> None:
-    pending_cls = workspace_pending._PendingWorkspacePayloads
-    data = xr.DataArray(
-        np.arange(6, dtype=np.float64).reshape((2, 3)),
-        dims=("x", "y"),
-    )
+def test_pending_workspace_filter_validation() -> None:
+    data = xr.DataArray(np.arange(6, dtype=np.int16).reshape(2, 3), dims=("x", "y"))
+    ds = data.to_dataset(name=_persistence_constants.ITOOL_DATA_NAME)
 
-    assert pending_cls._apply_pending_workspace_filter(data, None) is data
+    def restore(payload, role="displayed"):
+        return (
+            workspace_pending._PendingWorkspacePayloads._restored_imagetool_source_data(
+                ds,
+                attrs={"itool_state": json.dumps({"filter_operation": payload})},
+                data_role=role,
+                name=None,
+            )
+        )
+
     with pytest.raises(TypeError, match="Invalid pending filter operation"):
-        pending_cls._apply_pending_workspace_filter(data, object())
+        restore("invalid")
+    with pytest.raises(ValueError, match="dimensions"):
+        restore(IselOperation(kwargs={"x": 0}).model_dump(mode="json"))
+    with pytest.raises(ValueError, match="shape"):
+        restore(IselOperation(kwargs={"x": slice(1)}).model_dump(mode="json"))
 
-    class _FakeOperation:
-        def __init__(self, result: xr.DataArray) -> None:
-            self._result = result
-
-        def apply(self, _data: xr.DataArray) -> xr.DataArray:
-            assert _data is data
-            return self._result
-
-    def _set_filter_result(result: xr.DataArray) -> None:
-        monkeypatch.setattr(
-            workspace_pending,
-            "parse_tool_provenance_operation",
-            lambda _payload: _FakeOperation(result),
-        )
-
-    _set_filter_result(data.mean("x"))
-    with pytest.raises(ValueError, match="changed data dimensions"):
-        pending_cls._apply_pending_workspace_filter(data, {})
-
-    _set_filter_result(
-        xr.DataArray(
-            np.arange(8, dtype=np.float64).reshape((2, 4)),
-            dims=("x", "y"),
-        )
-    )
-    with pytest.raises(ValueError, match="changed data shape"):
-        pending_cls._apply_pending_workspace_filter(data, {})
-
-    _set_filter_result(data.transpose("y", "x"))
-    filtered = pending_cls._apply_pending_workspace_filter(data, {})
-    xr.testing.assert_identical(filtered, data)
+    transpose = TransposeOperation(dims=("y", "x")).model_dump(mode="json")
+    for result in (restore(None), restore(transpose, "source"), restore(transpose)):
+        xr.testing.assert_identical(result, data.astype("float64"))
+        assert result.dtype == np.float64
 
 
 def test_manager_workspace_open_coalesces_pending_memory_wait_dialogs(
