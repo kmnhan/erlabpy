@@ -1060,6 +1060,29 @@ def test_console_plain_array_is_published_with_its_history(
         xr.testing.assert_identical(tools[1].data, replacement)
 
 
+def test_console_replacement_keeps_the_child_selection(manager_context):
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        uid = manager.add_imagetool_child(
+            itool(scan.T, manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=full_data(TransposeOperation(dims=("y", "x"))),
+            source_auto_update=True,
+        )
+        tools = manager_console.ToolsNamespace(manager)
+        child = tools[0].children[0]
+        child.replace(child * 2)
+        xr.testing.assert_identical(child.data, scan.T * 2)
+        graph = manager._operations.graph
+        assert graph.followed_entries(uid) == {tools[0].uid}
+        assert graph.auto_enabled(uid)
+        tools[0].replace(scan + 10)
+        manager._flush_idle_work(force=True)
+        xr.testing.assert_identical(child.data, (scan + 10).T * 2)
+
+
 def test_independent_replacement_discards_stale_inputs(manager_context) -> None:
     scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     with manager_context() as manager:

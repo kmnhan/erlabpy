@@ -6553,6 +6553,7 @@ def test_override_of_connected_child_follows_next_scan(
         manager._flush_idle_work(force=True)
         graph = manager._operations.graph
         xr.testing.assert_identical(child.current_public_data(), override)
+        assert not list(graph.recorded_inputs(uid))
         assert graph.live_sources(uid) == (source.uid,)
         assert graph.auto_enabled(uid)
         manager._data_replace([scan + 3], [index])

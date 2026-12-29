@@ -1094,10 +1094,11 @@ class _ProvenanceEditController:
 
     def _can_paste_native(self, node: _ManagedWindowNode) -> bool:
         """Keep an existing recipe or take the plain window as a new origin."""
-        if self._manager._operations.graph.has_recipe(node.uid):
+        graph = self._manager._operations.graph
+        if graph.has_recipe(node.uid):
             return True
-        if self._manager._operations.graph.declared_selection(node.uid) is not None:
-            return self._manager._operations.parent_selection(node) is not None
+        if graph.declared_selection(node.uid) is not None:
+            return graph.replacement_selection(node.uid) is not None
         spec = node.passive_displayed_provenance_spec
         return (
             spec is None

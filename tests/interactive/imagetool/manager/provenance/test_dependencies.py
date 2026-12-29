@@ -3759,6 +3759,42 @@ def test_hidden_program_uses_an_earlier_calculation_without_its_window(
             )
 
 
+def test_replacing_a_script_result_only_changes_the_displayed_scan(
+    manager_context, tmp_path
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        index = show_legacy_script_result(
+            manager,
+            scan * 2,
+            (0,),
+            operation_label="Double",
+            operation_code="derived = data_0 * 2",
+        )
+        node = manager._node_for_target(index)
+        node._set_source_auto_update(True)
+        manual = scan + 10
+        manager._data_replace([manual], [index])
+        manager._flush_idle_work(force=True)
+
+        for reopen in (False, True):
+            if reopen:
+                node = _reopen_history(manager, index, tmp_path / "manual.itws")
+                manager._flush_idle_work(force=True)
+            graph = manager._operations.graph
+            xr.testing.assert_identical(node.current_public_data(), manual)
+            assert not list(graph.recorded_inputs(node.uid))
+            assert tuple(graph.update_inputs(node.uid)) == (
+                ("data_0", Follow(manager._node_for_target(0).uid)),
+            )
+            assert graph.auto_enabled(node.uid)
+
+        manager._data_replace([scan + 3], [0])
+        manager._flush_idle_work(force=True)
+        xr.testing.assert_identical(node.current_public_data(), (scan + 3) * 2)
+
+
 def test_hidden_programs_follow_the_full_chain_before_first_use(
     manager_context, tmp_path, monkeypatch
 ):

@@ -2190,6 +2190,12 @@ class _ManagedOperations(QtCore.QObject):
         # still holds its earlier revision. Restore observation before binding it.
         sources = calculation.entry_ids
         if destination is not None:
+            if (
+                destination in sources
+                and (selected := self.graph.replacement_selection(destination))
+                is not None
+            ):
+                sources |= {selected.source.entry_id}
             sources |= {destination}
         with self.prepare_inputs() as rollback:
             for source in sources:
@@ -2239,24 +2245,6 @@ class _ManagedOperations(QtCore.QObject):
             preserve_display=input_role == "source",
         )
 
-    def parent_selection(
-        self,
-        node: _ManagedWindowNode,
-    ) -> tuple[str, tuple[ToolProvenanceOperation, ...]] | None:
-        """Keep editor callbacks and operations that need approval with their owner."""
-        selected = self.graph.declared_selection(node.uid)
-        if (
-            selected is None
-            or selected.source_kind is None
-            or any(
-                isinstance(step, ExtensionRoutineOperation)
-                or provenance_operation_requires_code_trust(step)
-                for step in selected.selection
-            )
-        ):
-            return None
-        return selected.source.entry_id, selected.selection
-
     def submit(
         self,
         operation: ToolProvenanceOperation,
@@ -2304,8 +2292,6 @@ class _ManagedOperations(QtCore.QObject):
         placements = {}
         reviewed = {}
         batch = len(targets) > 1
-        selections = {}
-        auto = {}
         for target in targets:
             inputs = {
                 binding.entry_id
@@ -2321,24 +2307,12 @@ class _ManagedOperations(QtCore.QObject):
                 raise ValueError("A child or replacement needs a destination window.")
             elif placement == "replace":
                 sources.add(destination)
-                node = self.manager._node_for_target(destination)
                 if (
                     destination in inputs
-                    and self.graph.declared_selection(destination) is not None
+                    and (selected := self.graph.replacement_selection(destination))
+                    is not None
                 ):
-                    selection = self.parent_selection(node)
-                    if selection is None:
-                        raise ValueError(
-                            "Replace would disconnect this source. "
-                            "Open the result in a new window."
-                        )
-                    if node.source_state != "fresh":
-                        raise ValueError(
-                            "Update this ImageTool before replacing its data."
-                        )
-                    sources.add(selection[0])
-                    selections[destination] = selection
-                    auto[destination] = node.source_auto_update
+                    sources.add(selected.source.entry_id)
             else:
                 # A placement alone must not capture an unrelated window.
                 self.manager._node_for_target(destination)
@@ -2388,13 +2362,9 @@ class _ManagedOperations(QtCore.QObject):
             )
 
         try:
-            with self.prepare_inputs() as rollback, ExitStack() as selected_inputs:
+            with self.prepare_inputs() as rollback:
                 for source in sources:
                     self.observe(self.manager._node_for_target(source), rollback)
-                for uid, (parent, selected) in selections.items():
-                    recipes[uid] = selected_inputs.enter_context(
-                        self.graph.bind_selection(uid, recipes[uid], parent, selected)
-                    )
                 self._placements.update(placements)
                 self.graph.submit(
                     recipes,
@@ -2402,7 +2372,6 @@ class _ManagedOperations(QtCore.QObject):
                     bind_code=bind_code if reviewed else None,
                     replace_existing=placement == "replace",
                     preserve_display=preserve_display,
-                    auto=auto,
                 )
                 rollback.pop_all()
         except BatchCalculationError as exc:

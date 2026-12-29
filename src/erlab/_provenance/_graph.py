@@ -2498,7 +2498,12 @@ class ProvenanceGraph:
                 changed = True
                 blocked |= state.unavailable
             absent, different = self._input_version_changes(item)
-            changed |= different
+            # A manual frame did not consume the parent selection.
+            changed |= different or (
+                item.source_kind is not None
+                and item.revision_id is None
+                and item.snapshot_token is None
+            )
             missing |= absent
             blocked |= absent and item.requires_live
         return missing, changed, blocked
@@ -2567,9 +2572,9 @@ class ProvenanceGraph:
             return views.get(used, used) == views.get(current, current)
         return False
 
-    def _bound_revision(self, binding: Follow | Pin) -> str:
+    def _bound_revision(self, binding: Binding) -> str:
         """Resolve the selected role, including its last revision in a closed entry."""
-        if isinstance(binding, Pin):
+        if not isinstance(binding, Follow):
             return binding.revision_id
         if (entry := self._entries.get(binding.entry_id)) is not None:
             if binding.output_id is not None:
@@ -3018,9 +3023,29 @@ class ProvenanceGraph:
                 and entry is not None
                 and (uid in self._declared or self._live_sources(uid))
             ):
-                # An override replaces the accepted value only. Its live
-                # calculation and automatic update choice belong to the entry.
-                result.retained_recipes[uid] = entry.recipe
+                # The new frame has no recorded inputs. Preserve only the
+                # calculation that the next Update should run.
+                if (selected := self.declared_selection(uid)) is not None:
+                    result.entries[uid] = replace(
+                        result.entries[uid],
+                        selection=replace(
+                            selected, revision_id=None, snapshot_token=None
+                        ),
+                    )
+                elif (
+                    entry.recipe is None
+                    and self._revisions[entry.source_revision_id].links
+                ):
+                    from erlab._provenance._model import _SourceViewOperation
+
+                    # A saved program lives on its revision. Keep it as an
+                    # earlier calculation when the frame takes its place.
+                    result.retained_recipes[uid] = Recipe.bind(
+                        _SourceViewOperation(source_kind="full_data"),
+                        EarlierStep(entry.source_revision_id),
+                    )
+                else:
+                    result.retained_recipes[uid] = entry.recipe
             else:
                 # A replacement of a file or detached array starts a new history.
                 replacements[uid] = None
@@ -3748,20 +3773,65 @@ class ProvenanceGraph:
             return Pin(revision_id)
         return EarlierStep(revision_id, PendingRecipe(recipe))
 
+    def replacement_selection(self, uid: str) -> DeclaredInput | None:
+        """Keep callbacks and selections requiring approval with their owner."""
+        from erlab._provenance._operations import ExtensionRoutineOperation
+        from erlab._provenance._trust import provenance_operation_requires_code_trust
+
+        selected = self.declared_selection(uid)
+        if (
+            selected is None
+            or selected.source_kind is None
+            or any(
+                isinstance(step, ExtensionRoutineOperation)
+                or provenance_operation_requires_code_trust(step)
+                for step in selected.selection
+            )
+        ):
+            return None
+        return selected
+
     def _previous_input(
-        self, entry: ImageToolEntry, role: ScriptInputDataRole
-    ) -> Pin | EarlierStep:
-        """Bind a past value while preserving what its next refresh will use."""
-        source = self._previous_step(entry.source_revision_id, entry.recipe)
-        if entry.recipe is None:
-            followed = self.followed_entries(entry.entry_id)
-            if entry.entry_id in self._declared or not all(
-                map(self.has_source, followed)
-            ):
-                raise ValueError(
-                    "Replace would disconnect this source. "
-                    "Open the result in a new window."
+        self,
+        entry: ImageToolEntry,
+        role: ScriptInputDataRole,
+        held: list[_VisibleRevision],
+    ) -> Binding:
+        """Keep the previous value and its calculation when replacing a result."""
+        uid = entry.entry_id
+        if (selected := self.replacement_selection(uid)) is not None:
+            if self.source_state(uid) != "fresh":
+                raise ValueError("Update this ImageTool before replacing its data.")
+            # The selected scan is already available. Record the steps without
+            # executing them again, including any filter the command read.
+            binding: Binding = selected.source
+            base = self._revisions[self._bound_revision(binding)]
+            steps = [*selected.selection, *self.checkpoint_steps(uid)]
+            key = entry.source_revision_id
+            if role == "displayed":
+                steps.extend(
+                    v._captured.operation for _, v in self._display_steps(entry)
                 )
+                key = entry.revision_id
+            for step in steps:
+                base = self._record_unary(base, uuid.uuid4().hex, step, binding)
+                self._revisions[base.record.revision_id] = base
+                binding = EarlierStep(base.record.revision_id)
+            if isinstance(binding, EarlierStep):
+                base.display_layout = self._revisions[key].display_layout
+                visible = self._displayed[key]
+                held.append(
+                    self._hold_visible(binding.revision_id, lambda: visible.data)
+                )
+            return binding
+        source = self._previous_step(entry.source_revision_id, entry.recipe)
+        if entry.recipe is None and (
+            uid in self._declared
+            or not all(map(self.has_source, self.followed_entries(uid)))
+        ):
+            raise ValueError(
+                "Replace would disconnect this source. Open the result in a new window."
+            )
         if role == "displayed":
             for key, view in self._display_steps(entry):
                 inputs = (("data", source),)
@@ -4110,64 +4180,8 @@ class ProvenanceGraph:
         )
         return self.current_revision(entry_id)
 
-    @contextmanager
-    def bind_selection(
-        self,
-        entry_id: str,
-        recipe: Recipe,
-        parent_id: str,
-        selection: Sequence[ToolProvenanceOperation],
-    ) -> Iterator[Recipe]:
-        """Use a known parent selection and the child's accepted view as earlier steps.
-
-        Hold the existing values until submission. A successful result keeps
-        the records. A failed calculation leaves both windows unchanged.
-        """
-        self._write_generation()
-        entry = self._entries[entry_id]
-        held: list[_VisibleRevision] = []
-        parent = Follow(parent_id)
-        base = self._revisions[self._bound_revision(parent)]
-        binding: Binding = parent
-
-        def stage(step: ToolProvenanceOperation) -> None:
-            nonlocal base, binding
-            key = uuid.uuid4().hex
-            base = self._record_unary(base, key, step, binding)
-            self._revisions[key] = base
-            binding = EarlierStep(key)
-
-        for operation in (*selection, *self.checkpoint_steps(entry_id)):
-            stage(operation)
-        source = binding
-        for _, view in self._display_steps(entry):
-            stage(view._captured.operation)
-        if binding is not source:
-            base.display_layout = self._revisions[entry.revision_id].display_layout
-
-        def hold(selected: Binding, key: str) -> None:
-            if isinstance(selected, EarlierStep):
-                # Retain the visible checkpoint for the lifetime of this step.
-                visible = self._displayed[key]
-                held.append(
-                    self._hold_visible(selected.revision_id, lambda: visible.data)
-                )
-
-        hold(source, entry.source_revision_id)
-        if binding is not source:
-            hold(binding, entry.revision_id)
-
-        def selected(operand: Binding) -> Binding:
-            if isinstance(operand, Follow) and operand.entry_id == entry_id:
-                return source if operand.role == "source" else binding
-            return operand
-
-        yield recipe._with_inputs(
-            tuple((slot, selected(value)) for slot, value in recipe._captured.inputs)
-        )
-
     def _replacement_recipe(
-        self, entry_id: str, recipe: Recipe | FileLoad
+        self, entry_id: str, recipe: Recipe | FileLoad, held: list[_VisibleRevision]
     ) -> Recipe | FileLoad:
         current = self._entries[entry_id]
         if not isinstance(recipe, Recipe):
@@ -4178,7 +4192,7 @@ class ProvenanceGraph:
             binding: (
                 Pin(self._bound_revision(binding))
                 if binding.output_id is not None
-                else self._previous_input(current, binding.role)
+                else self._previous_input(current, binding.role, held)
             )
             for binding in dict.fromkeys(b for _, b in recipe._captured.inputs)
             if isinstance(binding, Follow) and binding.entry_id == entry_id
@@ -4191,7 +4205,7 @@ class ProvenanceGraph:
         )
 
     def _replacement_bindings(
-        self, entry_id: str, sources: Iterable[Follow]
+        self, entry_id: str, sources: Iterable[Follow], held: list[_VisibleRevision]
     ) -> dict[Binding, Binding]:
         """Own just the paths from a captured descendant back to the target.
 
@@ -4212,12 +4226,14 @@ class ProvenanceGraph:
                 if binding.entry_id != entry_id and binding.entry_id not in descendants:
                     continue
                 prior = (
-                    self._previous_input(self._entries[binding.entry_id], binding.role)
+                    self._previous_input(
+                        self._entries[binding.entry_id], binding.role, held
+                    )
                     if binding.output_id is None
                     else Pin(self._bound_revision(binding))
                 )
                 owned[binding] = prior
-                if binding.entry_id != entry_id and isinstance(prior, EarlierStep):
+                if binding.entry_id != entry_id and not isinstance(prior, Pin):
                     order.add(binding, prior)
                     pending.append(prior)
             elif isinstance(binding, EarlierStep):
@@ -4247,6 +4263,7 @@ class ProvenanceGraph:
         self,
         entry_id: str,
         calculation: _ExpressionStep,
+        held: list[_VisibleRevision],
     ) -> tuple[
         tuple[_ExpressionStep, ...],
         dict[CapturedInput | _ExpressionStep, tuple[str, Binding]],
@@ -4271,7 +4288,11 @@ class ProvenanceGraph:
                 source = Follow(item.entry_id, item.role)
                 reads.setdefault(source, []).append(item)
 
-        owned = self._replacement_bindings(entry_id, reads) if entry_id in self else {}
+        owned = (
+            self._replacement_bindings(entry_id, reads, held)
+            if entry_id in self
+            else {}
+        )
         historical = False
         resolved: dict[CapturedInput | _ExpressionStep, tuple[str, Binding]] = {}
         for source, operands in reads.items():
@@ -4286,6 +4307,7 @@ class ProvenanceGraph:
                 binding: Binding = Pin(key)
                 if source in owned and key == current:
                     binding = owned[source]
+                    key = self._bound_revision(binding)
                 elif current is not None and source not in owned and key == followed:
                     binding = source
                     historical |= key != current
@@ -4311,8 +4333,9 @@ class ProvenanceGraph:
         if type(calculation) is not CapturedCalculation:
             raise TypeError("Expected an evaluated calculation")
 
+        held: list[_VisibleRevision] = []
         steps, resolved, historical = self._calculation_inputs(
-            entry_id, calculation._step
+            entry_id, calculation._step, held
         )
         result = _Evaluation(sources=self._revisions)
         captured = {}
@@ -4387,6 +4410,7 @@ class ProvenanceGraph:
         if preserve_display and not replace_existing:
             raise ValueError("Only an existing window has a display to preserve.")
         recipes: dict[str, Recipe | FileLoad | None] = {}
+        held: list[_VisibleRevision] = []
         for uid, request in requests.items():
             if not isinstance(request, Recipe | FileLoad):
                 raise TypeError("Expected an operation recipe or a file load")
@@ -4397,7 +4421,7 @@ class ProvenanceGraph:
                     uid, calculation_code_trust_entries(step.operation, step.code_owner)
                 )
             if replace_existing:
-                recipe = self._replacement_recipe(uid, recipe)
+                recipe = self._replacement_recipe(uid, recipe, held)
             else:
                 self._check_new_entry(uid)
             recipes[uid] = recipe
@@ -4515,6 +4539,7 @@ class ProvenanceGraph:
             # Build the final view directly on the accepted input. Returning to
             # its name and order also restores its identity for existing readers.
             steps = base.changes(name, dims)
+            original = stored
             key = stored.record.revision_id
             binding = self._previous_step(key, recipe)
             for step in steps:
@@ -4524,7 +4549,11 @@ class ProvenanceGraph:
                 )
                 stored.layout_input = base
                 binding = EarlierStep(key)
-            if not steps:
+            if steps:
+                parent, retained = stored.layout_base(stored.recipe, declared=False)
+                if parent is not original or retained is not recipe:
+                    raise ValueError("A layout change cannot replace a calculation.")
+            else:
                 result.revisions[key] = stored
             raw = shown = key, changed
             if view := self._revisions[entry.revision_id].display_filter:
@@ -7246,18 +7275,6 @@ class ProvenanceGraph:
             result.files.verify()
 
         validate()
-        for uid, recipe in result.retained_recipes.items():
-            if uid in recipes:
-                continue  # The user explicitly edited this history.
-            old = self._entries[uid]
-            if recipe is old.recipe:
-                continue  # An override preserves the complete next calculation.
-            old_source = self._revisions[old.source_revision_id]
-            new_source = result.revisions[result.entries[uid].source[0]]
-            before, pending = old_source.layout_base(old.recipe, declared=False)
-            after, retained = new_source.layout_base(recipe, declared=False)
-            if after is not before or retained is not pending:
-                raise ValueError("A layout change cannot replace a calculation.")
         update = result.registration or _Publication(self, result.revisions)
         for target, value in result.entries.items():
             old = self._entries.get(target)

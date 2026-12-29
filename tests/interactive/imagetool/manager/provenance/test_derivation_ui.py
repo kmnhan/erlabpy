@@ -6791,8 +6791,9 @@ def test_batch_rotate_failure_keeps_every_window(
         xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
 
 
+@pytest.mark.parametrize("replaced", ["parent", "child"])
 def test_replace_stale_child_explains_how_to_recover(
-    qtbot, interpolation_tools, monkeypatch
+    qtbot, interpolation_tools, monkeypatch, replaced
 ):
     manager, parent, _ = interpolation_tools
     original = parent.slicer_area.displayed_data
@@ -6803,7 +6804,15 @@ def test_replace_stale_child_explains_how_to_recover(
         source_spec=full_data(),
     )
     child = manager._child_node(uid)
-    parent.slicer_area.replace_source_data(original * 2)
+    if replaced == "parent":
+        parent.slicer_area.replace_source_data(original * 2)
+        displayed = original
+    else:
+        displayed = original * 2
+        manager._data_replace([displayed], [uid])
+        graph = manager._operations.graph
+        assert not list(graph.recorded_inputs(uid))
+        assert graph.followed_entries(uid) == {parent.uid}
     assert child.source_state == "stale"
     dialog = RotationDialog(child.slicer_area)
     qtbot.addWidget(dialog)
@@ -6823,9 +6832,12 @@ def test_replace_stale_child_explains_how_to_recover(
     assert update.isEnabled()
     assert update.text() in error.call_args.kwargs["informative_text"]
     assert child.has_source_binding
-    xr.testing.assert_identical(child.current_source_data(), original)
+    xr.testing.assert_identical(child.current_source_data(), displayed)
     update.click()
     assert child.source_state == "fresh"
+    xr.testing.assert_identical(
+        child.current_source_data(), parent.slicer_area.displayed_data
+    )
     dialog.accept()
     assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
     assert manager._operations.graph.followed_entries(uid) == {parent.uid}
