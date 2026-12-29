@@ -69,6 +69,7 @@ from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     metadata_derivation_texts,
     metadata_items,
+    open_netcdf_scans,
     publish_legacy_result,
     select_calculations,
     select_child_tool,
@@ -5023,3 +5024,129 @@ def test_paste_connected_calculations_keeps_every_branch(
         xr.testing.assert_identical(
             node.current_public_data(), expected(target, -shift)
         )
+
+
+def test_new_operation_uses_ordered_inputs_in_every_workflow(
+    manager_context, monkeypatch, tmp_path, qtbot
+):
+    """Register one ordinary call without teaching any host about its slots."""
+    from erlab._provenance import _model
+    from erlab._provenance._calls import Call, CallOperation, InputRef
+
+    _model._ensure_operation_catalog_loaded()
+    monkeypatch.setattr(_model, "_OPERATION_TYPES", _model._OPERATION_TYPES.copy())
+
+    class BoundValues(CallOperation):
+        op: typing.Literal["bound_values"] = "bound_values"
+
+        def input_slots(self):
+            return ("lower", "ceiling")
+
+        def invocation(self):
+            return Call.method(
+                "clip", kwargs={"min": InputRef("lower"), "max": InputRef("ceiling")}
+            )
+
+        def derivation_label(self):
+            return "Limit values"
+
+    def fail(_title, exc, **_):
+        raise exc
+
+    scan = xr.DataArray(
+        np.arange(12, dtype=np.float32).reshape(3, 4),
+        coords={"x": [0, 1, 2], "eV": [0.0, 0.25, 0.5, 0.75]},
+        name="scan",
+    )
+    limits = (scan + 3).rename("limits")
+    path = tmp_path / "limits.h5"
+    limits.to_netcdf(path, engine="h5netcdf")
+    target = 2 * scan - 3
+
+    def check(actual, data, bounds, *, scaled=False):
+        low = bounds - bounds.min("x")
+        if scaled:
+            low = low / low.max("x")
+        expected = data.copy(data=np.clip(data.values, low.values, bounds.values))
+        assert actual.dtype == expected.dtype
+        xr.testing.assert_identical(actual, expected)
+
+    with manager_context() as manager:
+        monkeypatch.setattr(manager._provenance_edit_controller, "_show_failed", fail)
+        manager.add_imagetool(_history_window(scan), show=False)
+        open_netcdf_scans(qtbot, manager, [path])
+        manager.add_imagetool(_history_window(target), show=False)
+        primary, aux = (manager._node_for_target(i) for i in range(2))
+        aux.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
+        uid = manager._operations.submit(
+            BoundValues(),
+            {
+                "ceiling": Follow(aux.uid, "source"),
+                "lower": Follow(aux.uid),
+                "data": Follow(primary.uid),
+            },
+            placement="detach",
+            output_name="bounded",
+        )
+        result = manager._node_for_target(uid)
+        check(result.current_source_data(), scan, limits)
+        graph = manager._operations.graph
+        for read in (graph.recorded_inputs, graph.update_inputs):
+            assert list(read(uid)) == [
+                ("data", Follow(primary.uid)),
+                ("lower", Follow(aux.uid)),
+                ("ceiling", Follow(aux.uid, "source")),
+            ]
+
+        manager._set_metadata_node(result)
+        select_metadata_rows(manager, _application_rows(manager))
+        clipboard = QtWidgets.QApplication.clipboard()
+        clipboard.clear()
+        manager._copy_selected_derivation_code()
+        payload = bytes(
+            clipboard.mimeData().data(
+                manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+            )
+        )
+        assert payload
+        copied = _exec_generated_code(
+            clipboard.text(),
+            {
+                "data": target,
+                "lower": limits - limits.min("x"),
+                "ceiling": limits,
+            },
+        )
+        check(copied["bounded"], target, limits)
+        manager.tree_view.clearSelection()
+        check(_paste_copied_steps(manager, 2, payload), target, limits)
+        duplicate = manager.duplicate_imagetool(2)
+        workspace = tmp_path / "bounds.itws"
+        dest = _reopen_history(manager, 2, workspace)
+        graph = manager._operations.graph
+        changed = NormalizeOperation(dims=("x",), mode="minmax")
+        manager.get_imagetool(1).slicer_area.apply_filter_operation(changed)
+        for node in (dest, manager._node_for_target(duplicate)):
+            assert graph.is_stale(node.uid)
+            assert manager._operations.update(node.uid)
+            check(node.current_source_data(), target, limits, scaled=True)
+
+    with manager_context() as receiver:
+        monkeypatch.setattr(receiver._provenance_edit_controller, "_show_failed", fail)
+        receiver.add_imagetool(_history_window(target), show=False)
+        check(_paste_copied_steps(receiver, 0, payload), target, limits)
+        assert receiver._workspace_controller.loading._load_workspace_file(
+            workspace,
+            replace=False,
+            associate=False,
+            mark_dirty=False,
+            select=False,
+        )
+        imported = receiver._node_for_target(3)
+        check(imported.current_source_data(), target, limits)
+        receiver.get_imagetool(2).slicer_area.apply_filter_operation(changed)
+        assert receiver._operations.graph.is_stale(imported.uid)
+        assert receiver._operations.update(imported.uid)
+        check(imported.current_source_data(), target, limits, scaled=True)

@@ -202,6 +202,58 @@ def test_manager_import_does_not_load_figure_dialog_widgets() -> None:
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+def test_manager_only_requests_calculations() -> None:
+    """Keep recipe construction, execution and operand selection in the graph."""
+    manager = pathlib.Path(erlab.interactive.imagetool.__file__).parent / "manager"
+    forbidden = {
+        "_Evaluation",
+        "_Publication",
+        "Recipe",
+        "PendingRecipe",
+        "EarlierStep",
+        "execute_replay_graph",
+        "replay_script_provenance",
+        "replay_file_provenance",
+        "rebuild_script_provenance",
+        "script_input_declarations",
+        "plan_inputs",
+        "selected_steps_spec",
+        "_emit_recorded_lineage",
+    }
+    # The UI can read these records for presentation. It cannot build new ones.
+    constructors = {
+        "Follow",
+        "Pin",
+        "Application",
+        "ToolInput",
+        "DeclaredInput",
+        "ReplayStep",
+    }
+    violations = []
+    for path in manager.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        calls = constructors | {"apply", "apply_with_inputs", "evaluate"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                "erlab._provenance"
+            ):
+                for item in node.names:
+                    if item.name in forbidden:
+                        violations.append((path.name, node.lineno, item.name))
+                    if item.name in constructors and item.asname:
+                        calls.add(item.asname)
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    name = node.func.attr
+                else:
+                    continue
+                if name in calls:
+                    violations.append((path.name, node.lineno, name))
+    assert not violations
+
+
 def test_provenance_layers_load_in_one_direction() -> None:
     code = textwrap.dedent(
         """
