@@ -6508,6 +6508,59 @@ def test_manager_selection_dialog_opens_child_at_cursor(
         )
 
 
+@pytest.mark.parametrize("count", [1, 2])
+def test_extend_selection_during_history_edit(manager_context, monkeypatch, count):
+    """A second selection method adds a step to the same live calculation."""
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(4, 5),
+        dims=("x", "eV"),
+        coords={"x": np.arange(4.0), "eV": np.arange(5.0)},
+    )
+
+    def add_range(dialog):
+        _set_selection_range(dialog, dim="eV", method="sel", start=1.0, stop=3.0)
+        return int(QtWidgets.QDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(SelectionDialog, "exec", add_range)
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = manager._node_for_target(0)
+        controller = manager._provenance_edit_controller
+        graph = manager._operations.graph
+        rows = []
+        for _ in range(count):
+            uid = manager._operations.submit(
+                IselOperation(kwargs={"x": slice(1, 4)}),
+                {"data": Follow(source.uid)},
+                placement="detach",
+                output_name="selected",
+            )
+            node = manager._tool_graph.nodes[uid]
+            row = next(
+                r
+                for r in node.derivation_display_rows
+                if r.application_id == graph.source_revision(uid)
+            )
+            rows.append((uid, row))
+
+        source.slicer_area.replace_source_data(scan + 100)
+        select_tools(manager, list(range(1, count + 1)))
+        if count == 1:
+            manager._set_metadata_node(node)
+        assert controller.can_edit_rows(rows) == (True, "")
+        controller.edit_rows(rows)
+        for uid, _ in rows:
+            result = manager._tool_graph.nodes[uid]
+            assert graph.followed_entries(uid) == {source.uid}
+            xr.testing.assert_identical(result.current_public_data(), scan[1:, 1:4])
+            assert graph.is_stale(uid)
+            assert len(graph.editable_history(uid)) == 2
+            graph.refresh(uid)
+            xr.testing.assert_identical(
+                result.current_public_data(), scan[1:, 1:4] + 100
+            )
+
+
 def test_manager_mixed_selection_reopen_preserves_result_if_last_step_fails(
     qtbot, manager_context, tmp_path, monkeypatch
 ) -> None:
