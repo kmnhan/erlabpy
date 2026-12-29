@@ -1690,9 +1690,11 @@ def test_selection_only_offers_its_own_steps_for_editing(
         )
         # A pending selection has only the steps it accepted. Editing the
         # parent's history must not insert a new operation in the child.
+        key = child.derivation_display_rows_cache_key
         manager._node_for_target(0).set_displayed_provenance(
             parent_spec.append_operations(AssignAttrsOperation(attrs={"edited": True}))
         )
+        assert child.derivation_display_rows_cache_key == key
         assert not any(
             isinstance(row.operation, (NormalizeOperation, AssignAttrsOperation))
             for row in child.derivation_display_rows

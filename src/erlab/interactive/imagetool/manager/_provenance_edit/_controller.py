@@ -1474,11 +1474,7 @@ class _ProvenanceEditController:
             return True, ""
         dialog_match = _dialog_match_for_operation_ref(spec, row.edit_ref)
         if dialog_match is None:
-            if (
-                row.application_id is not None
-                and operation.group is None
-                and not row.is_display_filter
-            ):
+            if operation.group is None and not row.is_display_filter:
                 return True, ""
             reason = _uneditable_operation_reason(operation)
             return False, reason or "No editing dialog is available for this step."
@@ -2162,7 +2158,7 @@ class _ProvenanceEditController:
                     self._operation_action_block(spec, ref, action=action),
                 )
                 target_replacements = restamp_operation_groups(replacements)
-                candidate = spec._replace_operation_range_ref(
+                candidate = spec._for_operation_edit(ref)._replace_operation_range_ref(
                     ref,
                     block_ref.start,
                     block_ref.stop,
@@ -3243,6 +3239,7 @@ class _ProvenanceEditController:
         spec = self._display_spec_for_row(node, row)
         if spec is None:
             raise RuntimeError("No provenance spec is available")
+        spec = spec._for_operation_edit(ref)
         operation = spec._operation_for_ref(ref)
         if operation is None:
             raise RuntimeError("Selected operation is not available")
@@ -3263,8 +3260,6 @@ class _ProvenanceEditController:
             return (replacement,)
         dialog_match = _dialog_match_for_operation_ref(spec, ref)
         if dialog_match is None:
-            if row.application_id is None:
-                raise RuntimeError("No editing dialog is available for this step")
             replacement = self._edited_bound_operation(operation)
             return None if replacement is None else (replacement,)
         replacements = self._edited_native_operations(
@@ -3297,6 +3292,7 @@ class _ProvenanceEditController:
             )
             operation = application.operation
         else:
+            spec = spec._for_operation_edit(ref)
             operation = spec._operation_for_ref(ref)
         if operation is None:
             raise RuntimeError("Selected operation is not available")
@@ -3341,12 +3337,20 @@ class _ProvenanceEditController:
             return
         dialog_match = _dialog_match_for_operation_ref(spec, ref)
         if dialog_match is None:
-            if row.application_id is None:
-                raise RuntimeError("No editing dialog is available for this step")
             replacement = self._edited_bound_operation(operation)
-            if replacement is not None:
+            if replacement is None:
+                return
+            if row.application_id is not None:
                 self._manager._operations.edit_steps(
                     (HistoryChange(node.uid, row.application_id, "edit", replacement),)
+                )
+            else:
+                candidate = spec._replace_operation_ref(ref, (replacement,))
+                self._validate_and_replace(
+                    node,
+                    row.scope,
+                    self._root_candidate_for_row(node, row, candidate),
+                    where="validating the edited calculation",
                 )
             return
         active: DisplayFilter | ToolProvenanceOperation | None = None

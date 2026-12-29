@@ -3509,14 +3509,6 @@ def test_manager_provenance_edit_controller_private_error_branches() -> None:
             typing.cast("typing.Any", _fake_edit_node(full_data())),
             operation_row,
         )
-    with pytest.raises(RuntimeError, match="No editing dialog"):
-        controller._edit_operation_row(
-            typing.cast(
-                "typing.Any",
-                _fake_edit_node(full_data(RenameOperation(name="renamed"))),
-            ),
-            operation_row,
-        )
 
 
 @pytest.mark.parametrize("chunked", [False, True])

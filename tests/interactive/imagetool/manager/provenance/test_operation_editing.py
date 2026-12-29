@@ -4451,14 +4451,6 @@ def test_manager_multi_operation_editor_rejects_stale_anchor() -> None:
             dataclasses.replace(row, edit_ref=missing_ref, replay_ref=missing_ref),
         )
 
-    uneditable_spec = full_data(TransposeOperation(dims=("x",)))
-    uneditable_node = _fake_edit_node(uneditable_spec)
-    with pytest.raises(RuntimeError):
-        _fake_edit_controller(uneditable_node)._edited_multiple_row_operations(
-            uneditable_node,
-            uneditable_spec.display_rows()[1],
-        )
-
 
 @pytest.mark.parametrize("schema7", [False, True], ids=["current", "released"])
 def test_edit_detached_python_uses_saved_input(

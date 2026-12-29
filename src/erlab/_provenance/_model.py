@@ -4295,6 +4295,16 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         else:
             return graph, output_name
 
+    def _for_operation_edit(self, ref: _ProvenanceStepRef) -> ToolProvenanceSpec:
+        """Bind a recognized one-input assignment only for a proposed edit."""
+        if (
+            ref.operation_index != 0
+            or (operation := self._named_input_expression(0)) is None
+        ):
+            return self
+        bound = self.model_copy(update={"primary_input": self.script_inputs[0].name})
+        return bound._replace_operation_ref(ref, (operation,))
+
     def _named_input_expression(self, index: int) -> ToolProvenanceOperation | None:
         """Recognize an assignment from a single named input without executing it."""
         from erlab._provenance._operations import ScriptCodeOperation
@@ -4304,6 +4314,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             or self.primary_input
             or self.seed_code
             or len(self.script_inputs) != 1
+            or not self.steps
         ):
             return None
         operation = self.steps[0].operation

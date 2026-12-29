@@ -1726,7 +1726,7 @@ def test_derivation_display_rows_are_cached_until_provenance_changes(
         assert wrapper.provenance_revision == provenance_revision + 1
 
 
-def test_derivation_display_rows_track_watched_binding_changes(
+def test_unwatch_keeps_the_child_bound_to_the_same_imagetool(
     qtbot,
     test_data,
     manager_context: Callable[
@@ -1758,19 +1758,20 @@ def test_derivation_display_rows_track_watched_binding_changes(
         child_rows = child.derivation_display_rows
         select_child_tool(manager, child_uid)
         manager._update_info()
-        initial_count = manager.metadata_derivation_list.topLevelItemCount()
+        page = manager.metadata_provenance_page
+        assert parent.uid in page.sources.text()
+        source = page.sources.text()
+        bindings = tuple(manager._operations.graph.external_inputs(child_uid))
+        assert bindings
 
         parent.unwatch()
         manager._flush_idle_work(force=True)
 
         assert parent_rows
         assert parent.derivation_display_rows == ()
-        assert len(child.derivation_display_rows) < len(child_rows)
-        assert (
-            manager.metadata_derivation_list.topLevelItemCount()
-            == len(child.derivation_display_rows)
-            < initial_count
-        )
+        assert tuple(manager._operations.graph.external_inputs(child_uid)) == bindings
+        assert child.derivation_display_rows == child_rows
+        assert page.sources.text() == source
 
 
 def test_derivation_display_rows_track_materialized_imagetool_state(

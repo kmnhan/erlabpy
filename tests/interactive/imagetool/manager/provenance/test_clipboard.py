@@ -119,6 +119,8 @@ def derivation_panel(qtbot, monkeypatch):
             _provenance_edit_controller=types.SimpleNamespace(
                 can_edit_row=can_edit_row or (lambda _row: (False, "")),
                 uses_code_editor=lambda _row: False,
+                current_input_owner=lambda _row: None,
+                can_open_input_row=lambda _row: (False, ""),
             ),
             _set_metadata_fields=lambda _fields: None,
             _update_metadata_pane=lambda: None,
@@ -898,6 +900,7 @@ def test_manager_metadata_script_input_labels_use_current_nodes(
         def __init__(self) -> None:
             QtCore.QObject.__init__(self)
             self.uid = "n16"
+            self._snapshot_token = self.uid
             self.parent_uid = None
             self._childtool_indices = []
 

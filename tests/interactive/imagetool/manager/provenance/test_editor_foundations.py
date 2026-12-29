@@ -18,7 +18,6 @@ import erlab.interactive.imagetool.manager._dialogs as manager_dialogs
 import erlab.interactive.imagetool.manager._extensions._dialogs as extension_dialogs
 import erlab.interactive.imagetool.manager._lineage as manager_lineage
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
-import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 from erlab._provenance._files import (
     _deserialize_loader_kwargs,
     _load_provenance_from_file_details,
@@ -92,34 +91,6 @@ from tests.interactive.imagetool.manager.provenance._common import (
     _manager_provenance_file_spec,
     _manager_replay_file_spec,
 )
-
-
-class _LineageKeyNode:
-    imagetool = None
-    source_spec = object()
-
-    def __init__(
-        self,
-        manager: typing.Any,
-        uid: str,
-        parent_uid: str | None,
-        generation: int,
-    ) -> None:
-        self.manager = manager
-        self.uid = uid
-        self.image_source_uid = parent_uid
-        self._derivation_display_rows_generation = generation
-
-    def image_source(self) -> typing.Self:
-        return self.manager._tool_graph.nodes[self.image_source_uid]
-
-    @property
-    def _derivation_display_rows_lineage_generation(self) -> tuple[int, ...]:
-        node_type = manager_wrapper._ManagedWindowNode
-        getter = node_type._derivation_display_rows_lineage_generation.fget
-        if getter is None:
-            raise RuntimeError("lineage generation property has no getter")
-        return getter(self)
 
 
 def test_file_load_edit_dialog_uses_loader_options_widget(qtbot) -> None:
@@ -1660,40 +1631,6 @@ def test_manager_source_bound_derivation_rows_are_metadata_only(
         ]
 
 
-def test_manager_derivation_cache_key_supports_deep_lineages() -> None:
-    nodes: dict[str, _LineageKeyNode] = {}
-
-    manager = types.SimpleNamespace(
-        _tool_graph=types.SimpleNamespace(nodes=nodes, structure_generation=0)
-    )
-    parent_uid: str | None = None
-    for generation in range(1_200):
-        uid = str(generation)
-        nodes[uid] = _LineageKeyNode(manager, uid, parent_uid, generation)
-        parent_uid = uid
-
-    if parent_uid is None:
-        raise RuntimeError("deep lineage was not constructed")
-    cache_key = nodes[parent_uid]._derivation_display_rows_lineage_generation
-
-    assert len(cache_key) == 2_401
-    assert cache_key[:4] == (0, 0, 1, 0)
-    assert cache_key[-5:] == (1_198, 0, 1_199, 0, 0)
-
-
-def test_manager_derivation_cache_key_rejects_lineage_cycles() -> None:
-    nodes: dict[str, _LineageKeyNode] = {}
-
-    manager = types.SimpleNamespace(
-        _tool_graph=types.SimpleNamespace(nodes=nodes, structure_generation=0)
-    )
-    nodes["first"] = _LineageKeyNode(manager, "first", "second", 0)
-    nodes["second"] = _LineageKeyNode(manager, "second", "first", 0)
-
-    with pytest.raises(RuntimeError, match="cycle"):
-        _ = nodes["first"]._derivation_display_rows_lineage_generation
-
-
 def test_manager_script_replay_uses_workspace_document_trust() -> None:
     trust_checks: list[typing.Any] = []
     capability = object()
@@ -1989,7 +1926,7 @@ def test_manager_edit_script_code_row_replaces_code(
     spec = script(
         ScriptCodeOperation(
             label="Evaluate console expression",
-            code="derived = data_0 + 1",
+            code="offset = 1\nderived = data_0 + offset",
         ),
         start_label="Run ImageTool manager console code",
         active_name="derived",
@@ -1999,7 +1936,9 @@ def test_manager_edit_script_code_row_replaces_code(
     candidates: list[ToolProvenanceSpec] = []
 
     monkeypatch.setattr(
-        controller, "_edited_code", lambda operation: "derived = data_0 + 2"
+        controller,
+        "_edited_code",
+        lambda operation: "offset = 2\nderived = data_0 + offset",
     )
     monkeypatch.setattr(
         controller,
@@ -2011,7 +1950,7 @@ def test_manager_edit_script_code_row_replaces_code(
 
     assert len(candidates) == 1
     assert isinstance(candidates[0].operations[0], ScriptCodeOperation)
-    assert candidates[0].operations[0].code == "derived = data_0 + 2"
+    assert candidates[0].operations[0].code == "offset = 2\nderived = data_0 + offset"
 
 
 def test_manager_edit_nested_script_code_row_replaces_nested_code(

@@ -5965,3 +5965,110 @@ def test_recorded_steps_open_the_exact_input(console_source, owner, qtbot, tmp_p
         manager._node_for_target(copy_uid).current_public_data(), -(scan + 10)
     )
     assert graph.current_revision(child_uid) == displayed
+
+
+def test_edit_saved_console_expression_before_denoising(
+    manager_context, accept_dialog, tmp_path, monkeypatch
+):
+    from erlab._provenance import Follow
+    from erlab._provenance._operations import DenoiseOperation, ImageDerivativeOperation
+    from erlab.analysis.image.ml import _denoise
+    from tests.interactive.imagetool.manager.helpers import legacy_script_provenance
+
+    monkeypatch.setattr(_denoise, "_load_session", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(
+        _denoise, "_predict", lambda session, image, tta, **kwargs: image
+    )
+    scan = xr.DataArray(
+        np.arange(64.0).reshape((8, 8)),
+        coords={"alpha": np.arange(8.0), "eV": np.arange(8.0)},
+    )
+    scan[2, 3] = np.nan
+    denoise = DenoiseOperation(resize=(8, 8), tta=False, num_threads=1)
+    smooth = GaussianFilterOperation(sigma={"alpha": 1.1, "eV": 0.6})
+    curve = ImageDerivativeOperation(
+        method="curvature1d", kwargs={"along": "alpha", "a0": 1.0}
+    )
+
+    def process(value):
+        return curve.apply(smooth.apply(denoise.apply(scan.fillna(value)).T))
+
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        source = legacy_script_provenance(
+            manager,
+            (0,),
+            operation_label="Evaluate console expression",
+            operation_code="derived = data_0.fillna(0)",
+            input_names=("data_0",),
+        ).append_operations(denoise)
+        data = denoise.apply(scan.fillna(0))
+        manager.add_imagetool(
+            itool(data, manager=False, execute=False),
+            show=False,
+            provenance_spec=source,
+        )
+        parent = manager._node_for_target(1)
+        parent.slicer_area.transpose_main_image()
+        ops = manager._operations
+        result = ops.submit(
+            smooth,
+            {"data": Follow(parent.uid)},
+            then=(curve,),
+            placement="replace",
+            destination=parent.uid,
+            output_name="derived",
+        )
+        tools = manager_console.ToolsNamespace(manager)
+        tools.itool((-tools[1]).clip(min=0.0), manager=True, execute=False)
+        workspace = manager._workspace_controller
+        path = tmp_path / "history.itws"
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        node = manager._node_for_target(result)
+        manager.get_imagetool(result)
+        manager._set_metadata_node(node)
+        editor = manager._provenance_edit_controller
+        rows = manager._details_panel._current_derivation_display_rows(node)
+        rows = [row for row in rows if row.operation is not None]
+        assert [row.operation.op for row in rows] == [
+            "fillna",
+            "denoise",
+            "gaussian_filter",
+            "image_derivative",
+        ]
+        assert all(editor.can_edit_row(row)[0] for row in rows)
+        xr.testing.assert_allclose(node.current_public_data(), process(0))
+
+        def edit(dialog):
+            assert dialog.code() == "data.fillna(0)"
+            dialog.code_edit.setPlainText("result = data.fillna(4)")
+
+        accept_dialog(lambda: editor.edit_row(rows[0]), pre_call=edit)
+        xr.testing.assert_allclose(node.current_public_data(), process(4))
+        edited_rows = manager._details_panel._current_derivation_display_rows(node)
+        fill = next(
+            row for row in edited_rows if getattr(row.operation, "op", None) == "fillna"
+        )
+        assert fill.operation.value == 4
+        assert editor.can_edit_row(fill)[0]
+        recorded = editor._display_spec_for_row(node, fill)
+        assert recorded.primary_input == "data_0"
+        assert recorded.operations[0].op == "fillna"
+        child = manager._node_for_target(2)
+        assert manager._operations.graph.is_stale(child.uid)
+        assert manager._operations.update(child.uid)
+        expected = (-process(4)).clip(min=0.0)
+        xr.testing.assert_allclose(child.current_public_data(), expected)
+        xr.testing.assert_allclose(
+            _replay_console_result(monkeypatch, manager, 2), expected
+        )
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        xr.testing.assert_allclose(
+            manager._node_for_target(2).current_public_data(), expected
+        )

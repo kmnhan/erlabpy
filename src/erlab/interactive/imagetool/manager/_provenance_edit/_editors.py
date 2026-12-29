@@ -101,10 +101,15 @@ def _edited_step_operation(
 
     body = ast.parse(code).body
     slots = operation.input_slots()
-    if len(body) == 1 and isinstance(body[0], ast.Expr):
-        native = operation_from_expression(body[0].value, slots=slots)
-        if native is not None and native.input_slots() == slots:
-            return native
+    match body:
+        case [ast.Expr(value=value)] | [
+            ast.Assign(targets=[ast.Name(id="result")], value=value)
+        ]:
+            native = operation_from_expression(value, slots=slots)
+        case _:
+            native = None
+    if native is not None and native.input_slots() == slots:
+        return native
     return PythonOperation(code=code, slots=slots)
 
 

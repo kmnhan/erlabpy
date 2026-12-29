@@ -11508,6 +11508,7 @@ def test_workspace_reader_layout_is_private(manager_context, tmp_path, shown, ch
     )
     if chunked:
         scan = scan.chunk({"x": (1, 2), "y": (1, 3), "z": (3, 2)})
+    scan = scan.rename(x="photoelectron_emission_angle", z="sample_rotation_angle")
     with manager_context() as manager:
         manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(scan, auto_compute=False), show=False
