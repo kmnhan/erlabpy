@@ -50,6 +50,9 @@ dependencies before opening a window. [Section 76](#76-freshness-before-first-us
 defines when a result needs an update, including before its first read.
 [Section 77](#77-accepted-results-and-window-layout) separates a change
 to the accepted array's layout from accepting a new calculation.
+[Section 78](#78-graph-ownership-and-editable-imagetool-history) covers
+incoming scans and editable history. [Section 79](#79-graph-ownership-at-publication)
+defines how the graph enforces those rules when it publishes a change.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -7045,6 +7048,60 @@ supplies adapters, schedules work and installs accepted results.
    bindings. Compare with section 77 at 64, 384 and 1,536 recorded and
    live inputs and with a large lazy volume. Keep visibility saves local
    and avoid reading arrays or checking code when inspecting status.
+
+### 79. Graph ownership at publication
+
+At `5fd9d1ae8`, a transpose after Duplicate can reconnect a copied slice
+to its original parent while Auto still follows the copy. An integer file
+with acquisition settings can replay with a different dtype from the one
+first displayed. Both errors can produce incorrect results marked current.
+
+**Rule.** The accepted revision identifies the exact operands of the
+displayed result. The entry defines the next update. The graph derives
+the reverse index from the final staged bindings before installation.
+A layout command cannot change those bindings or accept a calculation.
+The Manager collects choices, supplies values and installs accepted changes.
+
+1. **Regression tests first.** Duplicate a transposed slice, change the
+   copied parent's photon energy from 20 to 35 eV and check Update and
+   Auto. Edit an integer scan's acquisition settings and multiply 2,000
+   by 100. Copy and paste arithmetic with Python between the steps.
+   Run copied code after renaming a watched input. Replace a transposed
+   image with a volume. Distinguish recorded A − B from pending A − C.
+   Check visible history after a new frame and reopen. Count reads when
+   renaming a hidden lazy array.
+2. **Derive dependencies once.** Remove caller-supplied edge maps from
+   publication, Duplicate and restore. Resolve staged declarations, tool
+   inputs, outputs, recipes and checkpoints together. Check changed edges
+   for cycles before installation. Query recorded operands independently
+   of pending bindings. Preserve slot order, repeated operands and roles.
+3. **Record operation purpose.** Compose adjacent GUI changes from the
+   actual branch. Remove the layout cache's recipe. Distinguish calculations,
+   acquisition corrections, layout and storage at creation. Preserve
+   compatible named axes across frames. Keep explicit Python operations
+   editable and strict. Check filtered Undo and bounded view history.
+   Before proceeding, verify the copied branch through Update, Auto, Save,
+   Open and Import. Reject an inconsistent batch before exposing changes.
+4. **Admit each source once.** Normalize the selected array before applying
+   acquisition settings. Retain its original metadata, name and conversion
+   facts for replay and code generation. Keep live kernel connections
+   session-local. Apply the same frame rules before and after the first
+   read. Keep deferred data lazy.
+5. **Resolve selections once.** Use the recorded applications, including
+   intermediate layout changes, for selected Python and clipboard steps.
+   Preserve all selected calculations or explain why copying failed.
+   Require approval and isolation for pasted user code.
+6. **Install only what changed.** Update labels and graph identities on
+   Rename without opening hidden windows, reading pixels or redrawing the
+   image. Keep the existing atomic installation and rollback mechanism.
+
+Exercise the same contracts with files, watched and console inputs,
+linked windows, tools with multiple outputs, figures, extensions, closed
+sources, recovery, cancelled approval and superseded work. Execute generated
+Python. Test both Qt bindings. Compare visibility-only saves with
+`5fd9d1ae8` at 64, 384 and 1,536 recorded and live inputs. Keep graph
+work local to changed entries. Preserve section 60's display saves and
+section 71's execution policy.
 
 ## Review priorities
 
