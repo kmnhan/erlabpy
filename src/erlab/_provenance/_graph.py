@@ -708,6 +708,17 @@ class EvaluatedCalculation:
     inputs_changed: bool
     steps: tuple[ToolProvenanceOperation, ...] = ()
 
+    def checked_inputs(
+        self, supplied: Mapping[str, xr.DataArray]
+    ) -> Mapping[str, xr.DataArray]:
+        """Reject an editor constructed from different values or coordinates."""
+        if self.inputs.keys() != supplied.keys():
+            raise ValueError("Tool inputs differ from the selected operands")
+        for name, expected in self.inputs.items():
+            if not same_input(expected, supplied[name]):
+                raise ValueError(f"Tool input {name!r} differs from the selected data")
+        return self.inputs
+
     @property
     def report(self) -> xr.Dataset | None:
         return None if self.result is None else self.result.report

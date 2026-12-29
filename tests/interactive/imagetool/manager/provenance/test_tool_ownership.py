@@ -1463,7 +1463,16 @@ def test_external_derivative_cannot_claim_a_builtin_recipe(
 
 @pytest.mark.parametrize(
     "mismatch",
-    [None, "values", "name", "dtype", "coordinate_dtype", "signed_zero", "chunks"],
+    [
+        None,
+        "values",
+        "name",
+        "dtype",
+        "coordinate_dtype",
+        "signed_zero",
+        "chunks",
+        "order",
+    ],
 )
 def test_admission_checks_actual_selection(
     manager_context, qtbot, monkeypatch, mismatch
@@ -1477,6 +1486,8 @@ def test_admission_checks_actual_selection(
     selected = scan.isel(alpha=1)
     if mismatch == "values":
         selected = selected * 5
+    elif mismatch == "order":
+        selected = selected.T
     elif mismatch == "name":
         selected = selected.rename("other")
     elif mismatch == "chunks":

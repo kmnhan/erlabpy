@@ -2285,8 +2285,8 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
             self.refit_on_source_update_check, 10, 0, 1, 4
         )
 
-        if data.dims.index("eV") != 1:
-            data = data.T
+        self._input_dims = data.dims
+        data = data.transpose(..., "eV")
         self._data = checkpoint_data(data)
 
         self.y_dim: str = str(data.dims[0])
@@ -2389,9 +2389,8 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
     def _configure_data(self, data: xr.DataArray) -> None:
         if (data.ndim != 2) or ("eV" not in data.dims):
             raise ValueError("Data must be 2D and have an 'eV' dimension.")
-        if data.dims.index("eV") != 1:
-            data = data.T
-
+        self._input_dims = data.dims
+        data = data.transpose(..., "eV")
         self._data = data
         self.y_dim = str(data.dims[0])
 
@@ -2552,8 +2551,13 @@ class ResolutionTool(erlab.interactive.utils.ToolWindow):
             self._fit_signature_displayed = signature
             self.edc_fit.setData(x=curve["eV"].values, y=curve.values)
 
+    def _calculation_inputs(self) -> Mapping[str, xr.DataArray]:
+        # The plot shows energy horizontally. Admission must preserve the
+        # scan's original dimension order.
+        return {"data": self._data.transpose(*self._input_dims)}
+
     def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
-        self._data = inputs["data"]
+        self._data = inputs["data"].transpose(..., "eV")
 
     def _show_graph_progress(self, active: bool) -> None:
         self.go_btn.setDisabled(active)

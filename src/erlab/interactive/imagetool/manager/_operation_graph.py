@@ -28,7 +28,7 @@ from erlab._provenance import (
     Pin,
     ProvenanceGraph,
 )
-from erlab._provenance._checkpoint import protected_data, same_input
+from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
     SessionFile,
@@ -615,24 +615,6 @@ class _ManagedOperations(QtCore.QObject):
             else {name: node.uid for name, node in input_nodes.items()},
             observe=observe,
             rollback=rollback,
-        )
-
-    @staticmethod
-    def _bind_new_inputs(
-        tool: erlab.interactive.utils.ToolWindow,
-        resolved: Mapping[str, xr.DataArray],
-        rollback: ExitStack,
-    ) -> None:
-        """Bind the same values to the standalone editor before admitting it."""
-        arrays = dict(tool._calculation_inputs())
-        if any(data.dims != arrays[name].dims for name, data in resolved.items()):
-            resolved = tool.validate_update_inputs(resolved)
-        for name, expected in resolved.items():
-            if not same_input(expected, arrays[name]):
-                raise ValueError(f"Tool input {name!r} differs from the selected data")
-        rollback.callback(tool._bind_calculation_inputs, arrays)
-        tool._bind_calculation_inputs(
-            {key: protected_data(value) for key, value in resolved.items()}
         )
 
     def preview_snapshot(
@@ -2037,9 +2019,11 @@ class _ManagedOperations(QtCore.QObject):
                     node = placement.editor
                     if update.calculation is None or node.tool_window is None:
                         raise ValueError("The editor is no longer available")
-                    self._bind_new_inputs(
-                        node.tool_window, update.calculation.inputs, rollback
-                    )
+                    tool = node.tool_window
+                    initial = tool._calculation_inputs()
+                    accepted = update.calculation.checked_inputs(initial)
+                    rollback.callback(tool._bind_calculation_inputs, initial)
+                    tool._bind_calculation_inputs(accepted)
                     attachments[node] = node._prepare_tool_window(
                         node.tool_window, rollback
                     )
