@@ -5146,7 +5146,7 @@ class ProvenanceGraph:
         )
         return script(
             start_label="Start from parent data",
-            active_name=name,
+            active_name="derived" if name == "data" else name,
             root_input=ScriptInput(
                 name=name,
                 follow_source=False,

@@ -3673,6 +3673,13 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 "root_input": None,
                 "script_inputs": self.replay_inputs,
                 "primary_input": self.root_input.name,
+                # With only a root, the requested output name labels the
+                # result. The input is the sole value available to replay.
+                "active_name": (
+                    self.active_name
+                    if self.steps or self.script_inputs or self.active_name is None
+                    else self.root_input.name
+                ),
             }
         )
 

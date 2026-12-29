@@ -477,6 +477,25 @@ def test_provenance_model_registers_operations_in_fresh_process() -> None:
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+def test_explicit_input_can_have_a_different_output_name() -> None:
+    data = _base_data()
+    spec = script(
+        start_label="Use the displayed scan",
+        root_input=ScriptInput(name="data"),
+        active_name="derived",
+    )
+    result = replay_script_provenance(spec, {"data": data})
+    xr.testing.assert_identical(result, data)
+
+    # The first calculation must read data and leave it available to the caller.
+    edited = spec.append_operations(AssignAttrsOperation(attrs={"sample": "test"}))
+    code = edited.display_code()
+    assert code is not None
+    values = _exec_generated_code(code, {"data": data})
+    xr.testing.assert_identical(values["derived"], data.assign_attrs(sample="test"))
+    assert values["data"] is data
+
+
 def test_script_replay_keeps_unused_aliases_lazy() -> None:
     code = (
         "import sys\n"
