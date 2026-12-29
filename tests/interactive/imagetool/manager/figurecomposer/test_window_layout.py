@@ -8722,19 +8722,17 @@ def test_figure_composer_toolbar_axes_labels_offer_completion(qtbot, name) -> No
     assert not edit.document().isModified()
     assert _method_operations(tool, FigureMethodFamily.AXES, f"set_{name}") == ()
 
-    edit.setFocus()
-    qtbot.waitUntil(edit.hasFocus)
-    edit.completion_shortcut.activated.emit()
-    assert edit.completion_completer.completionCount() == len(
-        completion_values.LABEL_COMPLETIONS
-    )
-    qtbot.keyClick(edit.completer_popup, QtCore.Qt.Key.Key_Escape)
     qtbot.keyClicks(edit, "first")
     qtbot.keyClick(edit, QtCore.Qt.Key.Key_Return)
     qtbot.keyClicks(edit, "$E-E")
-    qtbot.waitUntil(edit.completer_popup.isVisible)
-    qtbot.keyClick(edit.completer_popup, QtCore.Qt.Key.Key_Return)
-    expected = f"first\n{completion_values.LABEL_COMPLETIONS[0]}"
+    # The editor test covers Return in the popup. Other CI workers can
+    # take focus from this dialog before the popup receives the key.
+    completer = edit.completion_completer
+    assert completer.completionPrefix() == "$E-E"
+    label = completer.currentCompletion()
+    assert label == completion_values.LABEL_COMPLETIONS[0]
+    completer.activated[str].emit(label)
+    expected = f"first\n{label}"
     assert edit.toPlainText() == expected
     (operation,) = _method_operations(tool, FigureMethodFamily.AXES, f"set_{name}")
     assert operation.method_args == (expected,)
@@ -8767,7 +8765,7 @@ def test_figure_composer_toolbar_label_completions_follow_settings(qtbot, name) 
     ]
 
     options["figure/label_completions"] = ["Updated label"]
-    edit.show_all_completions()
+    edit.completion_shortcut.activated.emit()
     assert edit.completion_model.stringList() == [
         *completion_values.LABEL_COMPLETIONS,
         "Updated label",
