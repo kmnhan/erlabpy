@@ -458,7 +458,14 @@ class _DataManipulationDialog(QtWidgets.QDialog):
 
     @property
     def data(self) -> xr.DataArray:
-        return self.slicer_area.displayed_data
+        area = self.slicer_area
+        if (
+            area._in_manager
+            and (manager := area._manager_instance) is not None
+            and (node := manager.node_from_slicer_area(area)) is not None
+        ):
+            return node.data_for_role("displayed")
+        return area.displayed_data
 
     @property
     def array_slicer(self) -> ArraySlicer:

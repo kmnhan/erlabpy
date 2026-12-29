@@ -745,7 +745,7 @@ class _StoreDialog(QtWidgets.QDialog):
             node = manager._node_for_target(target)
             if not node.is_imagetool:
                 raise TypeError(f"Target {target!r} is not an ImageTool")
-            data = manager.get_imagetool(target).slicer_area.displayed_data
+            data = node.data_for_role("displayed")
             self._target_uids.append(node.uid)
             path = manager._tool_graph.node_path(node)
             if path is None:  # pragma: no cover - registered targets have paths

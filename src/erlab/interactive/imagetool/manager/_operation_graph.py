@@ -1312,7 +1312,7 @@ class _ManagedOperations(QtCore.QObject):
 
     def submit_filters(
         self,
-        changes: Mapping[str, DisplayFilter | None],
+        changes: Mapping[str, ToolProvenanceOperation | DisplayFilter | None],
         *,
         update: bool = True,
         emit_edited: bool = True,
@@ -1325,7 +1325,7 @@ class _ManagedOperations(QtCore.QObject):
 
     def apply_filters(
         self,
-        changes: Mapping[str, DisplayFilter | None],
+        changes: Mapping[str, ToolProvenanceOperation | DisplayFilter | None],
         *,
         update: bool,
         emit_edited: bool,
@@ -1334,10 +1334,11 @@ class _ManagedOperations(QtCore.QObject):
         targets: dict[str, _ManagedWindowNode] = {}
         displays: list[Callable[[], None]] = []
 
-        def stage(uid: str, key: str, data: xr.DataArray | None) -> None:
+        def stage(
+            uid: str, key: str, view: DisplayFilter | None, data: xr.DataArray | None
+        ) -> None:
             node = targets[uid]
             area = node.slicer_area
-            view = changes[uid]
             if data is not None:
                 rollback.callback(self.revisions.discard_unpublished, key)
                 self.revisions.adopt_result(key, data, None, uid)
@@ -1358,7 +1359,11 @@ class _ManagedOperations(QtCore.QObject):
         ):
             for uid, view in changes.items():
                 node = self.manager._node_for_target(uid)
-                if view is None and not node.slicer_area.has_active_filter:
+                if (
+                    view is None
+                    and self.graph.filtered_checkpoint_id(uid) is None
+                    and not node.slicer_area.has_active_filter
+                ):
                     continue
                 self.observe(node, rollback)
                 renders.enter_context(
@@ -1650,11 +1655,11 @@ class _ManagedOperations(QtCore.QObject):
             label = None
             if batch:
                 source_binding = target.inputs["data"]
-                if not isinstance(source_binding, Follow):
-                    raise ValueError("A batch calculation needs a source window.")
-                label = self.manager._node_for_target(
-                    source_binding.entry_id
-                ).display_text
+                label = (
+                    self.manager._node_for_target(source_binding.entry_id).display_text
+                    if isinstance(source_binding, Follow)
+                    else self.input_label(source_binding)
+                )
             placements[uid] = _Placement(
                 destination if placement == "nest" else None,
                 None if placement == "replace" else target.window_options or {},

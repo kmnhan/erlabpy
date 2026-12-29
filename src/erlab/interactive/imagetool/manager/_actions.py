@@ -14,11 +14,7 @@ import erlab
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import _kspace_memory
-from erlab._provenance._graph import (
-    BatchCalculationError,
-    DisplayFilter,
-    notify_after_commit,
-)
+from erlab._provenance._graph import BatchCalculationError, notify_after_commit
 from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceOperation,
@@ -717,7 +713,7 @@ class _ActionsController:
             try:
                 node = self._manager._node_for_target(target)
                 area = self._manager.get_imagetool(target).slicer_area
-                data = area.displayed_data
+                data = node.data_for_role("displayed")
                 spec = dialog.source_spec_for_data(data)
                 self._validate_batch_operations(dialog, spec.operations)
                 for operation in spec.operations:
@@ -781,12 +777,7 @@ class _ActionsController:
             for target in targets:
                 self._manager.get_imagetool(target)
                 node = self._manager._node_for_target(target)
-                view = (
-                    None
-                    if operation is None
-                    else DisplayFilter(operation, node.slicer_area._data.dims)
-                )
-                plan[node.uid] = view
+                plan[node.uid] = operation
             error_text = "An error occurred while applying batch filter."
             self._manager._operations.submit_filters(plan)
         except Exception as exc:
@@ -1334,7 +1325,9 @@ class _ActionsController:
         if index is None:
             return None
         with contextlib.suppress(KeyError):
-            return self._manager.get_imagetool(index).slicer_area.displayed_data
+            node = self._manager._node_for_target(index)
+            if node.is_imagetool:
+                return node.data_for_role("displayed")
         return None
 
     def _send_imagetool_data(self, index_or_uid: int | str) -> None:
@@ -1760,8 +1753,14 @@ class _ActionsController:
     def node_from_slicer_area(
         self, slicer_area: erlab.interactive.imagetool.viewer.ImageSlicerArea
     ) -> _ImageToolWrapper | _ManagedWindowNode | None:
-        for node in self._manager._tool_graph.nodes.values():
-            if node.imagetool is not None and node.slicer_area is slicer_area:
+        window = slicer_area.window()
+        if isinstance(window, ImageTool) and window._managed_node is not None:
+            node = window._managed_node()
+            if (
+                node is not None
+                and self._manager._tool_graph.nodes.get(node.uid) is node
+                and node.slicer_area is slicer_area
+            ):
                 return node
         return None
 

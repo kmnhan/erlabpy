@@ -699,7 +699,7 @@ class ToolNamespace(_ConsoleDataHandleBase):
     @property
     def data(self) -> xr.DataArray:
         """Current :class:`xarray.DataArray` displayed by the ImageTool."""
-        return self.tool.slicer_area.displayed_data
+        return self._wrapper.data_for_role("displayed")
 
     @data.setter
     def data(self, value: xr.DataArray | _ConsoleDataHandleBase) -> None:
@@ -1081,7 +1081,7 @@ class ToolsNamespace:
     def selected_data(self) -> list[xr.DataArray]:
         """Current DataArrays from selected root or child ImageTools."""
         return [
-            self._manager.get_imagetool(target).slicer_area.displayed_data
+            self._manager._node_for_target(target).data_for_role("displayed")
             for target in self._manager._selected_imagetool_targets()
         ]
 

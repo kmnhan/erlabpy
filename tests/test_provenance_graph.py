@@ -7979,7 +7979,7 @@ def test_failed_display_batch_keeps_filters_and_followers(graph, failure):
         def apply(self, data):
             raise ValueError("filter failed")
 
-    def stage(uid, key, data):
+    def stage(uid, key, view, data):
         if failure == "staging" and uid == "C":
             raise ValueError("filter failed")
 

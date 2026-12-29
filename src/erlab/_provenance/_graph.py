@@ -4596,7 +4596,8 @@ class ProvenanceGraph:
         self,
         changes: Mapping[str, ToolProvenanceOperation | DisplayFilter | None],
         *,
-        stage: Callable[[str, str, xr.DataArray | None], None] | None = None,
+        stage: Callable[[str, str, DisplayFilter | None, xr.DataArray | None], None]
+        | None = None,
     ) -> dict[str, str]:
         """Run each accepted filter once from its graph source."""
         generation = self._write_generation()
@@ -4680,6 +4681,9 @@ class ProvenanceGraph:
                     stage(
                         uid,
                         keys[uid],
+                        copy.deepcopy(revisions[keys[uid]].display_filter)
+                        if uid in pending
+                        else None,
                         protected_data(displayed) if uid in pending else None,
                     )
                 except Exception as exc:
