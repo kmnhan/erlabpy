@@ -79,7 +79,7 @@ if typing.TYPE_CHECKING:
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import SelectedSteps, _ToolOperand
     from erlab._provenance._execution import InputPlan, ReplayResources, ReplayResult
-    from erlab._provenance._files import SessionFile
+    from erlab._provenance._files import SessionFile, _PreparedInputData
     from erlab._provenance._metadata import (
         AcquisitionContextField,
         ContextResolution,
@@ -2656,6 +2656,16 @@ class ProvenanceGraph:
         block = self._history_block(revision_id)
         return () if block is None else tuple(block[0][0].recorded_inputs())
 
+    def changes_storage_only(self, update: EvaluatedEntry) -> bool:
+        """Check if a storage step can keep existing figure references."""
+        producer = update.revision.producer
+        return (
+            isinstance(producer, Application)
+            and producer.operation.frame_action() == "storage"
+            and update.entry_id in self
+            and producer.inputs[0][1] == self.source_revision(update.entry_id)
+        )
+
     def layouts_between(self, first: str, last: str) -> tuple[str, ...]:
         """Include hidden view steps only on the exact recorded primary path."""
         chain: list[str] = []
@@ -3158,25 +3168,86 @@ class ProvenanceGraph:
         update.commit()
         return revision_id
 
-    def prepare_frame(
-        self, uid: str, data: xr.DataArray, *, independent: bool = False
-    ) -> xr.DataArray:
-        """Apply metadata from a released selection to a supplied override.
+    def _frame_origin(
+        self, prepared: _PreparedInputData
+    ) -> tuple[FileLoad | None, ToolProvenanceSpec | None]:
+        from erlab._provenance._files import (
+            _load_provenance_from_file_details,
+            _resolve_load_func,
+        )
+        from erlab._provenance._model import ReplayStep
 
-        The new values already replace the selection. Its metadata belongs to
-        the input, before any later steps owned by the current window.
-        """
+        path = prepared.file_path
+        if path is None:
+            return None, None
+        loader = prepared.load_func
+        if all(op.frame_action() == "storage" for op in prepared.operations):
+            resolved = _resolve_load_func(
+                loader,
+                source_input_dtype=prepared.source_dtype,
+                radian_coords=prepared.radian_coords,
+            )
+            if resolved is not None:
+                load = self.file_origin(str(path), resolved.replay_call())
+                if load is not None:
+                    return load, None
+
+        # Custom loaders and reductions keep their replay steps on the checkpoint.
+        return None, _load_provenance_from_file_details(
+            path,
+            loader,
+            source_input_dtype=prepared.source_dtype,
+            radian_coords=prepared.radian_coords,
+            replay_steps=tuple(
+                ReplayStep(operation=op, input_policy="current")
+                for op in prepared.operations
+            ),
+        )
+
+    def capture_frame(
+        self,
+        uid: str,
+        prepared: _PreparedInputData,
+        undo: ExitStack,
+        *,
+        independent: bool,
+        keep_display: bool,
+    ) -> CapturedCheckpoint:
+        """Admit a scan and its original file or selection before local view steps."""
+        from erlab._provenance._files import SessionFile
         from erlab._provenance._operations import (
             AssignAttrsOperation,
             AssignScalarCoordOperation,
         )
 
-        data = image_data(data)
+        store = self.checkpoints
+        if store is None:
+            raise ValueError("The workspace has no input store")
+        data = image_data(prepared.data)
+        # The incoming values already replace the released selection.
         if not independent and (selected := self.declared_selection(uid)) is not None:
             for step in selected.selection:
                 if isinstance(step, AssignAttrsOperation | AssignScalarCoordOperation):
                     data = step.apply(data)
-        return data
+        load, spec = self._frame_origin(prepared)
+        key = store.add(
+            data,
+            spec,
+            source_owner_uid=uid,
+            graph_owned=True,
+            backing=prepared.file_backing,
+        )
+        undo.callback(store.discard_unpublished, key)
+        return CapturedCheckpoint(
+            uid,
+            key,
+            store._captured_data(key),
+            file_load=load,
+            backing=prepared.file_backing,
+            preparation=prepared.operations if load is not None else (),
+            session_file=SessionFile.capture(prepared.file_path, prepared.load_func),
+            display=self.display_filter(uid) if keep_display else None,
+        )
 
     def receive_watch(self, watch: WatchedInput | None) -> None:
         """Associate a notebook variable with one incoming frame."""

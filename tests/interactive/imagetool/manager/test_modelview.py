@@ -22,6 +22,7 @@ import erlab.interactive.imagetool.manager._io as manager_io
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.imagetool.viewer_linking as imagetool_viewer_linking
 import erlab.interactive.imagetool.viewer_state as imagetool_viewer_state
+from erlab._provenance._files import _PreparedInputData
 from erlab._provenance._model import (
     FileDataSelection,
     ScriptInput,
@@ -4078,7 +4079,7 @@ def test_manager_file_open_uses_selected_dataset_variable(
     def _select_second(data, parent=None):
         assert parent is not None
         return (
-            imagetool_viewer_state._PreparedInputData(
+            _PreparedInputData(
                 data=data["second"],
                 selection=selection,
                 source_ndim=data["second"].ndim,

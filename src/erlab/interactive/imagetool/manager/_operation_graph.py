@@ -38,8 +38,6 @@ from erlab._provenance._files import (
     _capture_loader_file,
     _file_loader,
     _load_file_source_data,
-    _load_provenance_from_file_details,
-    _resolve_load_func,
     image_file_options,
     native_file_call,
 )
@@ -55,7 +53,6 @@ from erlab._provenance._graph import (
 from erlab._provenance._model import (
     FileLoadSource,
     FileReplayCall,
-    ReplayStep,
     ToolProvenanceSpec,
     failure_message,
 )
@@ -92,6 +89,7 @@ if typing.TYPE_CHECKING:
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
     from erlab._provenance._document import GraphDocument, RecordedHistory
+    from erlab._provenance._files import _PreparedInputData
     from erlab._provenance._graph import (
         DisplayFilter,
         EvaluatedCalculation,
@@ -110,17 +108,6 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
-    from erlab.interactive.imagetool.viewer_state import _PreparedInputData
-
-
-def _layout_input(revision: DataRevision) -> str | None:
-    """Return the unchanged source values behind a chunk or compute step."""
-    producer = revision.producer
-    if isinstance(producer, Application) and isinstance(
-        producer.operation, (ChunkOperation, ComputeOperation)
-    ):
-        return producer.inputs[0][1]
-    return None
 
 
 def _read_file(
@@ -1224,54 +1211,6 @@ class _ManagedOperations(QtCore.QObject):
     def installing(self, uid: str) -> bool:
         return uid in self._installing
 
-    def _opened_file(
-        self,
-        uid: str,
-        path: pathlib.Path,
-        prepared: _PreparedInputData,
-        pending: ExitStack,
-    ) -> tuple[FileLoad | None, ToolProvenanceSpec | None]:
-        """Keep a built-in array selection as a native file load."""
-        loader = prepared.load_func
-        load = None
-        if all(op.frame_action() == "storage" for op in prepared.operations):
-            resolved = _resolve_load_func(
-                loader,
-                source_input_dtype=prepared.source_dtype,
-                radian_coords=prepared.radian_coords,
-            )
-            if resolved is not None:
-                load = self.graph.file_origin(str(path), resolved.replay_call())
-                if load is not None and not prepared.operations:
-                    return load, None
-
-        # The displayed data can have a storage operation after its file load.
-        # Custom loaders and reductions keep their replay steps on the checkpoint.
-        spec = None
-        if load is None:
-            spec = _load_provenance_from_file_details(
-                path,
-                loader,
-                source_input_dtype=prepared.source_dtype,
-                radian_coords=prepared.radian_coords,
-                replay_steps=tuple(
-                    ReplayStep(operation=op, input_policy="current")
-                    for op in prepared.operations
-                ),
-            )
-        self._placements[uid] = _Placement(
-            None,
-            {
-                "file_path": path,
-                "load_func": loader,
-                "_file_backing": prepared.file_backing,
-                "preparation_operations": prepared.operations,
-            },
-            "derived",
-        )
-        pending.callback(self._placements.pop, uid)
-        return load, spec
-
     def replace_frames(
         self,
         incoming: Mapping[_ManagedWindowNode, _PreparedInputData],
@@ -1323,38 +1262,28 @@ class _ManagedOperations(QtCore.QObject):
                     continue
                 if mode != "independent":
                     self.observe(node, rollback)
-                data = self.graph.prepare_frame(
-                    uid, data, independent=mode == "independent"
+                frame = self.graph.capture_frame(
+                    uid,
+                    prepared if data is prepared.data else replace(prepared, data=data),
+                    rollback,
+                    independent=mode == "independent",
+                    keep_display=commit_watch is not None,
                 )
-                load = spec = None
-                if prepared.file_path is not None:
-                    load, spec = self._opened_file(
-                        uid, prepared.file_path, prepared, pending
+                frames.append(frame)
+                if prepared.file_path is not None and (
+                    frame.file_load is None or prepared.operations
+                ):
+                    self._placements[uid] = _Placement(
+                        None,
+                        {
+                            "file_path": prepared.file_path,
+                            "load_func": prepared.load_func,
+                            "_file_backing": prepared.file_backing,
+                            "preparation_operations": prepared.operations,
+                        },
+                        "derived",
                     )
-                key = self.revisions.add(
-                    data,
-                    spec,
-                    source_owner_uid=uid,
-                    graph_owned=True,
-                    backing=prepared.file_backing,
-                )
-                rollback.callback(self.revisions.discard_unpublished, key)
-                frames.append(
-                    CapturedCheckpoint(
-                        uid,
-                        key,
-                        self.revisions._captured_data(key),
-                        file_load=load,
-                        backing=prepared.file_backing,
-                        preparation=prepared.operations if load is not None else (),
-                        session_file=SessionFile.capture(
-                            prepared.file_path, prepared.load_func
-                        ),
-                        display=self.graph.display_filter(uid)
-                        if commit_watch is not None
-                        else None,
-                    )
-                )
+                    pending.callback(self._placements.pop, uid)
             self.graph.replace_frames(
                 frames,
                 mode=mode,
@@ -1522,15 +1451,6 @@ class _ManagedOperations(QtCore.QObject):
                 )
             )
             rollback.pop_all()
-
-    def layout_origin(self, key: str) -> str:
-        """Trace a source back through changes that keep all values and axes."""
-        while self.graph.has_revision(key):
-            previous = _layout_input(self.graph.revision(key))
-            if previous is None:
-                break
-            key = previous
-        return key
 
     def filter_checkpoint(
         self, uid: str, document: GraphDocument | None = None
@@ -2549,11 +2469,8 @@ class _ManagedOperations(QtCore.QObject):
                     raise
                 node = self.manager._node_for_target(uid)
             elif (
-                (destination is None or destination.layout is None)
-                and (layout_input := _layout_input(update.revision)) is not None
-                and uid in self.graph
-                and layout_input == self.graph.source_revision(uid)
-            ):
+                destination is None or destination.layout is None
+            ) and self.graph.changes_storage_only(update):
                 # Only the backing changed. Figures can keep their snapshot
                 # references. A recalculated filter gets its own display token below.
                 with (

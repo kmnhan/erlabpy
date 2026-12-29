@@ -18,20 +18,18 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 from erlab._provenance._files import (
+    _PreparedInputData,
     _processed_ndim,
     _reducible_shape,
     _selectable_file_variables,
 )
-from erlab._provenance._model import FileDataSelection, ToolProvenanceOperation
+from erlab._provenance._model import FileDataSelection
 
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Sequence
-    from pathlib import Path
 
     import qtawesome
 
-    from erlab._provenance import FileVersion
-    from erlab._provenance._files import _LoadFunc
     from erlab.interactive.imagetool.slicer import ArraySlicer, ArraySlicerState
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
 else:
@@ -42,19 +40,6 @@ else:
 logger = logging.getLogger(__name__)
 
 _SerializedFileDataSelection: typing.TypeAlias = int | dict[str, typing.Any]
-
-
-@dataclasses.dataclass(frozen=True)
-class _PreparedInputData:
-    data: xr.DataArray
-    selection: FileDataSelection
-    source_ndim: int
-    source_dtype: np.dtype[typing.Any]
-    operations: tuple[ToolProvenanceOperation, ...] = ()
-    file_path: Path | None = None
-    load_func: _LoadFunc | None = None
-    file_backing: FileVersion | None = None
-    radian_coords: tuple[str, ...] = ()
 
 
 class ColorMapState(typing.TypedDict):

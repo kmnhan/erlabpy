@@ -50,6 +50,7 @@ from erlab._provenance._files import (
     _convert_angles,
     _extension_loader_identity,
     _LoadFunc,
+    _PreparedInputData,
     _register_local_callable_loader,
     _resolve_load_func,
     _select_loaded_file_data,
@@ -132,7 +133,6 @@ from erlab.interactive.imagetool.viewer_state import (
     PlotItemState,
     _ColorMapSettings,
     _prepare_input_data,
-    _PreparedInputData,
     _processed_ndim,
 )
 

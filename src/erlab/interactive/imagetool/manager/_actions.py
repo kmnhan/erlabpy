@@ -54,10 +54,10 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._files import _PreparedInputData
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
-    from erlab.interactive.imagetool.viewer_state import _PreparedInputData
 
 logger = logging.getLogger(__name__)
 

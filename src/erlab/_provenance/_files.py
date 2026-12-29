@@ -26,6 +26,7 @@ from erlab._provenance._model import (
     FileLoadSource,
     FileReplayCall,
     ReplayStep,
+    ToolProvenanceOperation,
     ToolProvenanceSpec,
     file_load,
 )
@@ -1106,6 +1107,21 @@ def _load_provenance_from_file_details(
         ),
         steps=replay_steps,
     )
+
+
+@dataclass(frozen=True)
+class _PreparedInputData:
+    """One incoming frame and the loader choices supplied with it."""
+
+    data: xr.DataArray
+    selection: FileDataSelection
+    source_ndim: int
+    source_dtype: np.dtype[typing.Any]
+    operations: tuple[ToolProvenanceOperation, ...] = ()
+    file_path: Path | None = None
+    load_func: _LoadFunc | None = None
+    file_backing: FileVersion | None = None
+    radian_coords: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

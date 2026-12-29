@@ -39,7 +39,7 @@ from erlab._provenance._execution import (
     replay_file_provenance,
     replay_script_provenance,
 )
-from erlab._provenance._files import _register_local_callable_loader
+from erlab._provenance._files import _PreparedInputData, _register_local_callable_loader
 from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
@@ -4694,7 +4694,7 @@ def test_itool_file_open_uses_selected_dataset_variable(
     def _select_second(data, parent=None):
         assert parent is not None
         return (
-            imagetool_viewer_state._PreparedInputData(
+            _PreparedInputData(
                 data=data["second"],
                 selection=selection,
                 source_ndim=data["second"].ndim,
@@ -4912,13 +4912,13 @@ def test_itool_file_open_selection_branches(
         if selection == "cancel":
             return None
         return (
-            imagetool_viewer_state._PreparedInputData(
+            _PreparedInputData(
                 data=data["first"],
                 selection=FileDataSelection(kind="dataset_variable", value="first"),
                 source_ndim=data["first"].ndim,
                 source_dtype=np.dtype(data["first"].dtype),
             ),
-            imagetool_viewer_state._PreparedInputData(
+            _PreparedInputData(
                 data=data["second"],
                 selection=FileDataSelection(kind="dataset_variable", value="second"),
                 source_ndim=data["second"].ndim,
