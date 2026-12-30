@@ -160,6 +160,42 @@ def test_small_frame_has_one_value(manager_context, tmp_path, request, route):
         _assert_image(tools[0].data, frame)
 
 
+@pytest.mark.parametrize(
+    "route", ["open", "replace", "observed", "transpose-first", "transpose", "filter"]
+)
+def test_watched_integer_image_agrees_with_the_notebook(
+    manager_context, monkeypatch, route
+):
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        scan = _scan().astype("int16")
+        expected = scan.astype(float)
+        manager._data_watched_update(
+            "scan", "kernel", scan if route == "open" else _scan(19)
+        )
+        area = manager.get_imagetool(0).slicer_area
+        if route == "observed":
+            tools.itool(tools[0] + 1, manager=True, execute=False)
+        if route == "transpose-first":
+            area.transpose_main_image()
+        if route != "open":
+            manager._data_watched_update("scan", "kernel", scan)
+        if route == "transpose":
+            area.transpose_main_image()
+        if route.startswith("transpose"):
+            expected = expected.T
+        if route == "filter":
+            area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+            expected = expected - expected.min("x")
+
+        tools.itool(tools[0] * 5000, manager=True, execute=False)
+        result = tools[manager.ntools - 1]
+        _assert_image(result.data, expected * 5000)
+        code = copy_full_code_for_uid(monkeypatch, manager, result.uid)
+        exported = _exec_generated_code(code, {"scan": scan})
+        _assert_image(exported["derived"], expected * 5000)
+
+
 def test_viewer_accepts_the_graph_image_without_preparing_it_again(
     manager_context, monkeypatch, tmp_path
 ):
