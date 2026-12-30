@@ -2489,6 +2489,65 @@ def test_import_does_not_reconnect_an_input_in_an_older_branch(
         assert not graph.followed_entries(destination.uid)
 
 
+@pytest.mark.parametrize("saved_selection", [False, True])
+def test_open_program_input_keeps_the_native_selection(
+    manager_context, tmp_path, monkeypatch, saved_selection
+):
+    from erlab._provenance._model import selection
+
+    scan = xr.DataArray(np.arange(48.0).reshape(6, 8), dims=("x", "eV"))
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(scan), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool((tools[0] + 2) * 3, manager=True, execute=False)
+        selected = manager._lineage_controller._script_input_for_node(
+            manager._node_for_target(1),
+            name="signal",
+            source_spec=selection(ThinOperation(mode="global", factor=2)),
+        )
+        expected = ((scan + 2) * 3)[::2, ::2]
+        if saved_selection:
+            key = manager._provenance_revisions.add(expected)
+            selected = selected.model_copy(update={"resolved_revision_id": key})
+        program = script(
+            ScriptCodeOperation(label="Offset", code="result = signal + 2"),
+            start_label="Check input",
+            active_name="result",
+            script_inputs=(selected,),
+        )
+        result = manager.add_imagetool(
+            _history_window(expected + 2), show=False, provenance_spec=program
+        )
+        node = manager._node_for_target(result)
+        manager._set_metadata_node(node)
+        row = next(row for row in node.derivation_display_rows if row.recorded_input)
+        calls = []
+        apply = ThinOperation.apply
+
+        def count(self, data):
+            calls.append(data.shape)
+            return apply(self, data)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ThinOperation, "apply", count)
+            manager._provenance_edit_controller.open_input_row(row)
+        assert calls == ([] if saved_selection else [scan.shape])
+        opened = manager._node_for_target(manager._tool_graph.next_index - 1)
+        xr.testing.assert_identical(opened.current_public_data(), expected)
+        graph = manager._operations.graph
+        assert graph.has_recorded_derivation(opened.uid)
+        key = graph.current_revision(opened.uid)
+        assert graph.revision(key).producer.inputs == (("data", selected.revision_id),)
+        opened = _reopen_history(manager, opened.index, tmp_path / "input.itws")
+        output = manager._operations.output_name(opened.uid)
+        replay = _replay_full_copy(manager, scan, monkeypatch)
+        xr.testing.assert_identical(replay[output], expected)
+        manager._data_replace([scan + 10], [0])
+        assert manager._operations.graph.is_stale(opened.uid)
+        assert manager._operations.update(opened.uid)
+        xr.testing.assert_identical(opened.current_public_data(), expected + 30)
+
+
 def _copy_difference_with_python_input(sender, qtbot, path=None):
     from erlab._provenance._operations import ArithmeticOperation
 
