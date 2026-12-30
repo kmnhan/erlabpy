@@ -482,3 +482,42 @@ def test_filter_with_new_axes_after_paste(
         else:
             assert manager._operations.update(uid, reload=mode == "reload"), errors
         _assert_image(tools[1].data, (incoming - incoming.min("x")) * 2 + 2)
+
+
+def test_selected_filter_uses_the_new_image_axes(manager_context):
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        itool(_scan(), manager=True, execute=False)
+        area = manager._node_for_target(0).slicer_area
+        area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+        area.transpose_main_image()
+        payload = _copy_step(manager, 0)
+        incoming = _scan(6).expand_dims(z=[0, 1, 2], axis=1)
+        expected = incoming - incoming.min("x")
+        _check_selection(incoming, None, expected)
+        itool(incoming, manager=True, execute=False)
+        _paste(manager, 1, payload)
+        _assert_image(tools[1].data, expected)
+        selected = _provenance_step_clipboard_payload(
+            QtWidgets.QApplication.clipboard().mimeData()
+        )
+        assert len(selected.spec.selected) == 1
+
+
+def test_explicit_transpose_requires_the_requested_axes(manager_context, monkeypatch):
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        scan = _scan()
+        itool(scan, manager=True, execute=False)
+        tools.itool(tools[0].transpose("y", "x"), manager=True, execute=False)
+        graph = manager._operations.graph
+        uid = tools[1].uid
+        before = graph.current_revision(uid)
+        errors = []
+        monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
+        manager._data_replace([scan.expand_dims(z=[1, 2])], [0])
+        assert not manager._operations.update(uid)
+        assert len(errors) == 1
+        assert graph.current_revision(uid) == before
+        assert graph.is_stale(uid)
+        _assert_image(tools[1].data, scan.T)
