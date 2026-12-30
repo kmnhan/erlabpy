@@ -67,7 +67,11 @@ def _copy_step(manager, index):
     select_calculations(manager, -1)
     clipboard = QtWidgets.QApplication.clipboard()
     clipboard.clear()
-    manager._copy_selected_derivation_code()
+    menu = manager._build_metadata_derivation_menu()
+    action = manager._metadata_copy_selected_action
+    assert action in menu.actions()
+    assert action.isEnabled()
+    action.trigger()
     payload = clipboard.mimeData().data(_PROVENANCE_STEPS_CLIPBOARD_MIME)
     assert payload
     return bytes(payload)
@@ -298,6 +302,17 @@ def test_choose_operand_of_authored_program(
         _paste(manager, target, payload)
         _assert_image(ToolsNamespace(manager)[target].data, _scan() - scan)
         assert len(choices) == 1
+
+        # Cancel Copy without replacing the clipboard or pasting anything.
+        manager.tree_view.clearSelection()
+        select_tools(manager, [2])
+        manager._update_info()
+        select_calculations(manager, -1)
+        previous = QtWidgets.QApplication.clipboard()
+        previous.setText("keep")
+        monkeypatch.setattr(QtWidgets.QInputDialog, "getItem", lambda *_: ("", False))
+        manager._copy_selected_derivation_code()
+        assert previous.text() == "keep"
 
 
 @pytest.mark.parametrize(
