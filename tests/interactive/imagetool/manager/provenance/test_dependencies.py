@@ -438,6 +438,39 @@ def test_transfer_rebases_a_shared_revision_once(manager_context, tmp_path, tran
         xr.testing.assert_identical(reloaded.data, 4 * (data + 10))
 
 
+@pytest.mark.parametrize("previous", ["original", "missing", "other-file", "refresh"])
+def test_recover_edited_file_only_from_its_original_scan(tmp_path, previous):
+    from erlab._provenance._migration import LegacyGraph
+    from erlab._provenance._operations import ThinOperation
+
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "eV"))
+    path = tmp_path / "scan.nc"
+    program = _manager_replay_file_spec(path, ThinOperation(mode="global", factor=2))
+    store = _ProvenanceRevisionStore()
+    graph = ProvenanceGraph(checkpoints=store)
+    parent = None
+    if previous != "missing":
+        source = tmp_path / "other.nc" if previous == "other-file" else path
+        parent = store.add(scan, _manager_replay_file_spec(source))
+    result = scan[::2, ::2]
+    current = store.add(
+        result,
+        program,
+        primary_revision_id=parent,
+        primary_checkpoint_required=previous != "refresh",
+    )
+    graph.adopt_checkpoint("result", current, store._captured_data(current))
+    migrated = LegacyGraph(graph).recover({"result": current}, capture=pytest.fail)
+    if previous == "original":
+        assert migrated.entries["result"].source == current
+        assert migrated.revisions[current].operands == (("data", parent),)
+        assert migrated.revisions[parent].checkpointed
+    else:
+        assert migrated is None
+        assert graph.initial_program("result") == program
+    xr.testing.assert_identical(graph.data(current), result)
+
+
 def test_input_plan_rejects_missing_captured_input() -> None:
     graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
     captured = ScriptInput(name="data", revision_id="missing", follow_source=False)
