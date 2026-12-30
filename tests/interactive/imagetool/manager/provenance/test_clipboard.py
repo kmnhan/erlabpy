@@ -2110,7 +2110,13 @@ def test_manager_copied_partial_script_steps_keep_selected_output(
         xr.testing.assert_identical(copied["derived"], expected)
         assert "result" not in copied
         assert ".copy(" not in code
-        assert sum(isinstance(node, ast.Assign) for node in ast.parse(code).body) == 1
+        # The final dtype conversion can need a temporary. Do not emit
+        # a separate assignment for the program's seed or compute twice.
+        assert code.count("np.abs(") == 1
+        assert not any(
+            isinstance(node, ast.Assign) and isinstance(node.value, ast.Name)
+            for node in ast.parse(code).body
+        )
 
 
 @pytest.mark.parametrize("shift_name", ["shift", "offsets", "derived"])

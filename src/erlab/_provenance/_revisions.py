@@ -1003,7 +1003,6 @@ class _ProvenanceRevisionStore:
             operations = strip_partial_operation_groups(
                 tuple(step.operation for step in steps)
             )
-            last = rows[-1][2]
             selected_spec = selected_steps_spec(
                 tuple(
                     step.model_copy(update={"operation": operation})
@@ -1015,9 +1014,9 @@ class _ProvenanceRevisionStore:
                 if source_name is not None and prefix.seed_code
                 else None,
                 script_inputs=spec.replay_inputs,
-                image_output=last.revision_id is not None
+                image_output=rows[-1][2].revision_id is not None
                 or (
-                    (spec.image_output or not last.script_input_path)
+                    spec.image_output
                     and end.operation_index == len(spec.operations) - 1
                 ),
             )

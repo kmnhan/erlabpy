@@ -231,8 +231,9 @@ def _add_recorded_steps(
             raise ReplayGraphError(
                 f"Supply a notebook name for checkpointed revision {revision!r}."
             )
-        if selected and row.image_cast is not None:
-            # The destination can have a different dtype from the original.
+        if selected and (revision == output or row.image_cast is not None):
+            # Paste publishes the selected result even when it originally
+            # occurred inside a longer expression. Its input dtype can change.
             key = replay.add_image(key)
         elif (
             row.image_cast
