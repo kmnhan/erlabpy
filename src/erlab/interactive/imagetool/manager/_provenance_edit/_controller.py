@@ -1937,40 +1937,26 @@ class _ProvenanceEditController:
         path: pathlib.Path,
     ) -> tuple[_FileLoadBatchPeer | None, str]:
         graph = self._manager._operations.graph
-        used = {
-            revision.revision_id
-            for revision in graph.recorded_lineage(graph.current_revision(node.uid))
-        }
         target_path = _normalized_path(path)
-        pending = [node.uid]
-        visited = set()
-        matched: tuple[_ImageToolWrapper | _ManagedWindowNode, DataRevision] | None = (
-            None
-        )
-        while pending:
-            uid = pending.pop()
-            if uid in visited or uid not in graph:
+        matched = None
+        for uid, revision in graph.recorded_file_owners(node.uid):
+            file = revision.producer
+            if (
+                not isinstance(file, FileLoad)
+                or _normalized_path(pathlib.Path(file.source.path)) != target_path
+            ):
                 continue
-            visited.add(uid)
-            pending.extend(graph.followed_entries(uid))
-            owner = self._manager._tool_graph.nodes.get(uid)
-            if owner is None or not self._node_editable(owner):
-                continue
-            for revision in graph.owned_file_loads(uid):
-                file = revision.producer
-                if (
-                    not isinstance(file, FileLoad)
-                    or revision.revision_id not in used
-                    or _normalized_path(pathlib.Path(file.source.path)) != target_path
-                ):
-                    continue
-                if matched is not None:
-                    return None, "Select an individual file load in History."
-                matched = owner, revision
+            if matched is not None:
+                return None, "Select an individual file load in History."
+            matched = uid, revision
         if matched is None:
             return None, "This source was not recorded as an editable file-load step."
+        uid, revision = matched
+        owner = self._manager._tool_graph.nodes.get(uid)
+        if owner is None or not self._node_editable(owner):
+            return None, "The ImageTool that loaded this file is unavailable."
         return (
-            self._recorded_file_load_target(*matched),
+            self._recorded_file_load_target(owner, revision),
             "Select the current source file and update the recorded file-load step.",
         )
 

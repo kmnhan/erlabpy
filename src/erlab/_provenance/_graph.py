@@ -5881,6 +5881,28 @@ class ProvenanceGraph:
             )
         )
 
+    def recorded_file_owners(self, entry_id: str) -> Iterator[tuple[str, DataRevision]]:
+        """Find the owners of the files in the accepted result before any rebind."""
+        pending = [(entry_id, self.source_revision(entry_id))]
+        seen = set()
+        files: dict[str, set[str]] = {}
+        while pending:
+            owner, key = pending.pop()
+            if (owner, key) in seen:
+                continue
+            seen.add((owner, key))
+            for _, source, used, _ in self._recorded_step_inputs(key):
+                if isinstance(source, Follow) and used is not None:
+                    pending.append((source.entry_id, used))
+                elif isinstance(source, FileSource) and used is not None:
+                    files.setdefault(owner, set()).add(used)
+
+        # A closed or replaced owner can no longer edit the recorded load.
+        for owner, keys in files.items():
+            for revision in self.owned_file_loads(owner):
+                if revision.revision_id in keys:
+                    yield owner, revision
+
     def editable_history(self, entry_id: str) -> dict[str, HistoryStep]:
         """Locate the recorded calculations behind this entry's history rows."""
         steps = tuple(self._editable_steps(entry_id))

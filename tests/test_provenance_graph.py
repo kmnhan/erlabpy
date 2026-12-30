@@ -2151,6 +2151,9 @@ def test_reload_shares_live_producer_and_preserves_pinned_file_revision(file_gra
     p = graph.derive("P", Recipe.bind(Scale(5), Pin(f0)))
     xr.DataArray([10, 20]).to_netcdf(path, engine="h5netcdf")
 
+    # The same load is editable through both live branches, never through a pin.
+    assert list(graph.recorded_file_owners("C")) == [("F", graph.revision(f0))]
+    assert not list(graph.recorded_file_owners("P"))
     assert graph.plan_update("C", command="reload").pinned_inputs == (f0,)
     scope = tuple(graph.reload_sources("C"))
     assert scope.count(load.source) == 1
@@ -5417,6 +5420,10 @@ def test_edit_file_load_in_an_owned_auxiliary_input(file_graph):
     assert auxiliary.revision_id != graph.source_revision("fork")
     assert auxiliary.revision_id in graph.editable_history("fork")
     assert auxiliary.revision_id != grid
+    assert list(graph.recorded_file_owners("fork")) == [("fork", auxiliary)]
+    assert list(graph.recorded_file_owners("original")) == [
+        ("grid", graph.revision(grid))
+    ]
 
     graph.adopt_checkpoint("scan", "changed", xr.DataArray([7, 8]))
     different = path.with_name("different.nc")
