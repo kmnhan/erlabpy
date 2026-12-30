@@ -17040,29 +17040,6 @@ def test_displayed_data_restores_high_dimensional_nonuniform_source(
     win.close()
 
 
-def test_filter_helpers_reject_invalid_normalized_results(qtbot, monkeypatch) -> None:
-    data = xr.DataArray(
-        np.arange(9, dtype=float).reshape((3, 3)),
-        dims=["x", "y"],
-        coords={"x": np.arange(3, dtype=float), "y": np.arange(3, dtype=float)},
-    )
-    win = ImageTool(data)
-    qtbot.addWidget(win)
-
-    monkeypatch.setattr(
-        win.slicer_area,
-        "_expected_layout_shape",
-        lambda _source_data, _dims: (99, 99),
-    )
-    with pytest.raises(ValueError, match="shape does not match"):
-        win.slicer_area._normalize_filter_result_for_source_dims(
-            data,
-            data.copy(deep=True),
-            tuple(data.dims),
-        )
-    win.close()
-
-
 @pytest.mark.parametrize("nonuniform", [False, True])
 def test_apply_filter_operation_caches_dask_accepted_filter_lazily(
     qtbot, nonuniform

@@ -399,9 +399,6 @@ def _fake_edit_node(
             _accepted_filter_provenance_operation=active_filter.operation
             if active_filter
             else None,
-            _filter_operation_result_for_replacement=lambda data, operation: (
-                operation.apply(data)
-            ),
         ),
     )
     node.snapshot_token_for_role = lambda _role: node.snapshot_token

@@ -513,6 +513,17 @@ class DisplayFilter(ToolProvenanceOperation):
         return recorded_operation(operation)
 
     @classmethod
+    def bind(
+        cls, operation: ToolProvenanceOperation, dims: ProvenanceHashableTuple
+    ) -> DisplayFilter:
+        """Set the axis order only for a new filter."""
+        return (
+            operation
+            if isinstance(operation, cls)
+            else cls(operation=operation, input_dims=dims)
+        )
+
+    @classmethod
     def from_workspace(
         cls, payload: object, input_dims: object
     ) -> DisplayFilter | None:
@@ -544,7 +555,7 @@ class DisplayFilter(ToolProvenanceOperation):
             raise ValueError("DataArray shape does not match")
 
     def with_operation(self, operation: ToolProvenanceOperation) -> DisplayFilter:
-        return DisplayFilter(operation=operation, input_dims=self.input_dims)
+        return DisplayFilter.bind(operation, self.input_dims)
 
     def apply(
         self, data: xr.DataArray, *, routine_source: RoutineSource | None = None
@@ -567,7 +578,7 @@ class DisplayFilter(ToolProvenanceOperation):
     def derivation_label(self) -> str:
         return self.operation.derivation_label()
 
-    def _statement_replay_code(
+    def statement_code(
         self,
         input_name: str,
         *,
@@ -594,6 +605,8 @@ class DisplayFilter(ToolProvenanceOperation):
             f"{code}\n"
             f"{output_name} = {ordered}.transpose(*{input_name}.dims)"
         )
+
+    _statement_replay_code = statement_code
 
 
 def _local_operands(

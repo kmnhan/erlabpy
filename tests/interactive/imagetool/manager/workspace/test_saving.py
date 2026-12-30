@@ -8047,6 +8047,7 @@ def test_gold_output_keeps_pasted_steps_across_restore(
                     IselOperation(kwargs={"alpha": slice(0, 4)}),
                     GaussianFilterOperation(sigma={"eV": 0.03}),
                     start_label="Select and smooth the corrected spectrum",
+                    active_name="smoothed",
                 )
             )
         )
@@ -8087,7 +8088,7 @@ def test_gold_output_keeps_pasted_steps_across_restore(
         def check_export(data):
             code = copy_full_code_for_uid(monkeypatch, manager, corrected)
             actual = _exec_generated_code(code, {"reference": gold.copy(deep=True)})
-            xr.testing.assert_identical(actual["corrected"], data)
+            xr.testing.assert_identical(actual["smoothed"], data)
 
         if reopen:
             graph, node, tool = reopen_result()

@@ -186,7 +186,7 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
-from erlab._provenance._records import script_input_declarations
+from erlab._provenance._records import DisplayFilter, script_input_declarations
 from erlab._provenance._replay import (
     ReplayGraph,
     ReplayGraphError,
@@ -582,6 +582,9 @@ def _representative_structured_operations() -> tuple[ToolProvenanceOperation, ..
     return (
         ArithmeticOperation(symbol="+", scalar=2),
         ClipOperation(min=0),
+        DisplayFilter(
+            operation=NormalizeOperation(dims=("x",), mode="min"), input_dims=("x", "y")
+        ),
         ReductionOperation(method="std", dim="x"),
         UfuncOperation(name="sin"),
         SetItemOperation(key="temperature", value=4.0),

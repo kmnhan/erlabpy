@@ -14,6 +14,7 @@ compute,DataArray.compute
 concat,xarray.concat with an ordered list of input references including repetitions
 correct_with_edge,erlab.analysis.gold.correct_with_edge with fitted coefficients or a reviewed fit dataset
 denoise,erlab.analysis.image.ml.denoise
+display_filter,Apply the recorded operation in the saved axis order when the dimensions match and restore the input order
 divide_by_coord,erlab.analysis.transform.divide_by_coord
 drop_scalar_coords,erlab.analysis.transform.drop_scalar_coords
 extension_routine,Versioned erlab.extensions.run_routine with its registered routine and execution settings

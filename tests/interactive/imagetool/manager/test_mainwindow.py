@@ -13678,9 +13678,9 @@ def test_graph_interpolation_incompatible_reload_choices(
         rebuilt = source_data.interp_like(changed)
 
         evaluate = Mock(wraps=graph._evaluate_step)
-        display = Mock(wraps=graph._apply_display_steps)
+        display = Mock(wraps=graph._apply_display)
         monkeypatch.setattr(graph, "_evaluate_step", evaluate)
-        monkeypatch.setattr(graph, "_apply_display_steps", display)
+        monkeypatch.setattr(graph, "_apply_display", display)
 
         def reload_with(label):
             evaluate.reset_mock()

@@ -66,14 +66,9 @@ from erlab._provenance._model import (
     compose_full_provenance,
     full_data,
     has_file_load_source,
-    parse_tool_provenance_operation,
     require_live_source_spec,
 )
-from erlab._provenance._operations import (
-    ChunkOperation,
-    ComputeOperation,
-    TransposeOperation,
-)
+from erlab._provenance._operations import ChunkOperation, ComputeOperation
 from erlab._provenance._records import DisplayFilter
 from erlab._provenance._trust import provenance_requires_code_trust
 from erlab.extensions._api import _registered_script_capability_status
@@ -955,10 +950,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             "plotitem_states": [p._serializable_state for p in self.axes],
         }
         if include_filter and (view := self._recorded_filter) is not None:
-            state["filter_operation"] = view.operation.model_dump(mode="json")
-            state["filter_input_dims"] = TransposeOperation(
-                dims=view.input_dims
-            ).model_dump(mode="json")["dims"]
+            saved = view.model_dump(mode="json")
+            state["filter_operation"] = saved["operation"]
+            state["filter_input_dims"] = saved["input_dims"]
         return state
 
     def _set_state(
@@ -1580,22 +1574,12 @@ class ImageSlicerArea(QtWidgets.QWidget):
     ) -> xr.DataArray:
         """Validate a filter result and align it with the requested data layout."""
         DisplayFilter.validate_result(source_data, filtered)
-        filtered = self._data_aligned_to_dims(filtered, dims)
-        expected_shape = self._expected_layout_shape(source_data, dims)
-        if filtered.shape != expected_shape:
-            raise ValueError("DataArray shape does not match")
-        return filtered
+        return self._data_aligned_to_dims(filtered, dims)
 
     def _normalize_filter_result_for_dims(
         self, filtered: xr.DataArray, dims: tuple[Hashable, ...]
     ) -> xr.DataArray:
         return self._normalize_filter_result_for_source_dims(self._data, filtered, dims)
-
-    def _expected_layout_shape(
-        self, source_data: xr.DataArray, dims: tuple[Hashable, ...]
-    ) -> tuple[int, ...]:
-        aligned = self._data_aligned_to_dims(source_data, dims)
-        return tuple(aligned.sizes[dim] for dim in dims)
 
     @staticmethod
     def _data_aligned_to_dims(
@@ -1614,18 +1598,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             return data.transpose(*dims)
         return data
 
-    def _filtered_data_for_dims(
-        self, func: Callable[[xr.DataArray], xr.DataArray], dims: tuple[Hashable, ...]
-    ) -> xr.DataArray:
-        return self._normalize_filter_result_for_dims(
-            func(self._public_data(self._data)), dims
-        )
-
-    def _filtered_data_for_display(
-        self, func: Callable[[xr.DataArray], xr.DataArray]
-    ) -> xr.DataArray:
-        return self._filtered_data_for_dims(func, tuple(self._rendered_data.dims))
-
     def _filter_operation_result_for_data(
         self,
         data: xr.DataArray,
@@ -1636,10 +1608,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         routine_source = (
             None if manager is None else manager._extensions.execution.routine_source
         )
-        return self._normalize_filter_result_for_source_dims(
-            data,
-            view.apply(data, routine_source=routine_source),
-            dims,
+        return self._data_aligned_to_dims(
+            view.apply(data, routine_source=routine_source), dims
         )
 
     def _replacement_display_dims(self, data: xr.DataArray) -> tuple[Hashable, ...]:
@@ -1654,34 +1624,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             return tuple(self._rendered_data.dims)
         return tuple(validated.dims)
 
-    def _replacement_filter(
-        self, operation: ToolProvenanceOperation, data: xr.DataArray
-    ) -> DisplayFilter:
-        current = self._recorded_filter
-        if current is None:
-            return DisplayFilter(operation=operation, input_dims=data.dims)
-        return current.with_operation(operation)
-
-    def _filter_operation_result_for_replacement(
-        self,
-        data: xr.DataArray,
-        operation: ToolProvenanceOperation,
-    ) -> xr.DataArray:
-        view = self._replacement_filter(operation, data)
-        return self._filter_operation_result_for_data(
-            data,
-            view,
-            self._replacement_display_dims(data),
-        )
-
-    def _parse_filter_operation_state(
-        self,
-        payload: dict[str, typing.Any] | None,
-    ) -> ToolProvenanceOperation | None:
-        if payload is None:
-            return None
-        return parse_tool_provenance_operation(payload)
-
     def _restore_filter_operation_from_state(
         self,
         payload: dict[str, typing.Any] | None,
@@ -1689,23 +1631,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         input_dims: dict[str, typing.Any] | None = None,
         emit_edited: bool = False,
     ) -> None:
-        operation = self._parse_filter_operation_state(payload)
-        dims = (
-            TransposeOperation.model_validate({"dims": input_dims}).dims
-            if input_dims is not None
-            else self._data.dims
-        )
-        view = (
-            None
-            if operation is None
-            else DisplayFilter(
-                operation=operation,
-                input_dims=dims or self._data.dims,
-            )
-        )
+        view = DisplayFilter.from_workspace(payload, input_dims or self._data.dims)
         if view == self._recorded_filter and (
-            (operation is None and self._accepted_filter_data is None)
-            or (operation is not None and self._accepted_filter_data is not None)
+            (view is None) == (self._accepted_filter_data is None)
         ):
             return
         # A state change, Undo and Redo all request the same graph filter.
@@ -3727,15 +3655,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self.provenance_spec
         ):
             kwargs = {**kwargs, "auto_compute": False}
-        accepted_filter_operation = self._accepted_filter_provenance_operation
-        if accepted_filter_operation is None:
+        view = self._recorded_filter
+        if view is None:
             self._install_data(data, source_replaced=True, **kwargs)
             return
 
-        view = self._replacement_filter(accepted_filter_operation, data)
-        filtered = self._filter_operation_result_for_replacement(
-            data,
-            accepted_filter_operation,
+        filtered = self._filter_operation_result_for_data(
+            data, view, self._replacement_display_dims(data)
         )
         self._install_data(data, **kwargs)
         self._emit_change(self.sigSourceDataChanged)
@@ -3926,7 +3852,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
             )
             return
 
-        filtered = self._filtered_data_for_display(func)
+        filtered = self._normalize_filter_result_for_dims(
+            func(self._public_data(self._data)), tuple(self._rendered_data.dims)
+        )
         self._apply_filter_result(
             filtered,
             func,
@@ -3996,11 +3924,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         """Accept a filter or reset the view in a single undo step."""
         view = None
         if operation is not None:
-            view = (
-                operation
-                if isinstance(operation, DisplayFilter)
-                else DisplayFilter(operation=operation, input_dims=self._data.dims)
-            )
+            view = DisplayFilter.bind(operation, self._data.dims)
         elif self._recorded_filter is None:
             # Deselecting all axes after a preview leaves the source current.
             if self._applied_func is not None:
@@ -4090,7 +4014,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             )
             return
         self._apply_recorded_filter(
-            DisplayFilter(operation=operation, input_dims=self._data.dims),
+            DisplayFilter.bind(operation, self._data.dims),
             update=update,
             emit_edited=emit_edited,
             preview=preview,

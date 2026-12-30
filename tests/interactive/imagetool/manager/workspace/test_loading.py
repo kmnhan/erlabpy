@@ -62,6 +62,7 @@ from erlab._provenance._operations import (
     ThinOperation,
     TransposeOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab.interactive import _persistence_constants
 from erlab.interactive.angle_calculator._state import AngleCalculatorState
 from erlab.interactive.derivative import DerivativeTool
@@ -5618,7 +5619,9 @@ def test_hidden_result_exports_source_history_after_inputs_close(
         assert item.revision_id is not None
         assert spec._recording.revision(item.revision_id).producer.operation == sort
         displayed = tool.slicer_area.displayed_provenance_spec()
-        assert displayed.steps[-1].operation == smoothing
+        assert displayed.steps[-1].operation == DisplayFilter(
+            operation=smoothing, input_dims=scan.dims
+        )
         namespace = {"data": scan}
         exec(displayed.display_code(), namespace)  # noqa: S102
         xr.testing.assert_identical(namespace[displayed.active_name], expected)

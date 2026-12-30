@@ -1734,6 +1734,8 @@ def test_manager_multi_provenance_expansion_keeps_deferred_nodes_passive(
     )
 
     class DeferredNode:
+        recorded_display_filter = None
+
         def __init__(self, uid: str) -> None:
             self.uid = uid
             self.display_text = uid
@@ -8649,7 +8651,7 @@ def test_paste_preserves_live_interpolation(
         AssignAttrsOperation(attrs={"units": "counts"}),
         AssignAttrsOperation(attrs={"sample": "A"}),
     )
-    _set_provenance_steps_clipboard(steps)
+    _set_provenance_steps_clipboard(steps, active_name="annotated")
     manager._metadata_paste_steps_action.trigger()
     expected = shown.assign_attrs(units="counts", sample="A")
     xr.testing.assert_identical(node.slicer_area.displayed_data, expected)
@@ -8669,7 +8671,7 @@ def test_paste_preserves_live_interpolation(
     monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
     manager._metadata_copy_full_action.trigger()
     xr.testing.assert_identical(
-        _exec_generated_code(copied.pop(), namespace)["interpolated"], expected
+        _exec_generated_code(copied.pop(), namespace)["annotated"], expected
     )
 
     manager.metadata_provenance_page.update_button.click()
@@ -8681,6 +8683,7 @@ def test_paste_preserves_live_interpolation(
         updated.assign_attrs(units="counts", sample="A"),
     )
     assert not graph.is_stale(uid)
+    assert manager._operations.output_name(uid) == "annotated"
 
 
 @pytest.mark.parametrize("reload_file", [False, True], ids=["refresh", "reload"])

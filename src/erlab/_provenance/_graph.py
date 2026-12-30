@@ -4430,11 +4430,7 @@ class ProvenanceGraph:
         operation: ToolProvenanceOperation,
         dims: tuple[Hashable, ...],
     ) -> _StoredRevision:
-        view = (
-            operation
-            if isinstance(operation, DisplayFilter)
-            else DisplayFilter(operation=operation, input_dims=dims)
-        )
+        view = DisplayFilter.bind(operation, dims)
         return self._record_unary(base, key, view, binding)
 
     def _apply(
@@ -6269,9 +6265,7 @@ class ProvenanceGraph:
                 operation = change.operation
                 if operation is None:
                     raise ValueError("Editing a history step requires an operation")
-                if isinstance(applied.operation, DisplayFilter) and not isinstance(
-                    operation, DisplayFilter
-                ):
+                if isinstance(applied.operation, DisplayFilter):
                     operation = applied.operation.with_operation(operation)
                 changed = change.changed_inputs
                 slots = ("data", *operation.input_slots())
@@ -6808,12 +6802,8 @@ class ProvenanceGraph:
         view = None
         if edit._filter is not None:
             current = self.display_filter(uid)
-            view = (
-                edit._filter
-                if isinstance(edit._filter, DisplayFilter)
-                else DisplayFilter(operation=edit._filter, input_dims=data.dims)
-                if current is None
-                else current.with_operation(edit._filter)
+            view = DisplayFilter.bind(
+                edit._filter, current.input_dims if current is not None else data.dims
             )
         return CapturedCheckpoint(
             uid,

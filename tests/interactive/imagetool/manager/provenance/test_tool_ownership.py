@@ -3335,7 +3335,7 @@ def test_save_while_installing_waits_for_all_results(
                     raise RuntimeError("rejected after requesting save")
 
         monkeypatch.setattr(operations, "_install_row", interrupt)
-        monkeypatch.setattr(operations, "_update_failed", errors.append)
+        monkeypatch.setattr(operations.graph, "_update_failed", errors.append)
         (scan + 10).to_netcdf(path, engine="h5netcdf")
         nodes = source, manager._node_for_target(child)
         observed = []
@@ -3471,9 +3471,11 @@ def test_rejected_installation_keeps_image_history(
 
         monkeypatch.setattr(manager._operations, "_install_row", fail)
         errors = []
-        monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
+        monkeypatch.setattr(manager._operations.graph, "_update_failed", errors.append)
         manager.reload_selected()
-        assert len(errors) == 1
+        (error,) = errors
+        assert isinstance(error, RuntimeError)
+        assert str(error) == "failed to install"
         assert len(during) == failure
         for frame in during:
             for displayed, original in zip(frame, before, strict=True):
