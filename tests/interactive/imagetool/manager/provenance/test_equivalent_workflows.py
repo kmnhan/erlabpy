@@ -188,6 +188,66 @@ def test_add_published_masks(
         _check_export(manager, monkeypatch, index, expected)
 
 
+@pytest.mark.parametrize("origin", ["duplicate", "import", "recovery"])
+def test_use_a_restored_mask_twice(
+    manager_context, qtbot, tmp_path, inputs, monkeypatch, origin
+):
+    import shutil
+
+    import h5py
+
+    from erlab.interactive import _persistence_constants
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _current_workspace_payload_path,
+    )
+
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs[:1])
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] > 2, manager=True, execute=False)
+        path = tmp_path / "masks.itws"
+        workspace = manager._workspace_controller
+        if origin == "duplicate":
+            index = manager.duplicate_imagetool(1)
+        elif origin == "import":
+            workspace.saving._save_workspace_document(path)
+            assert workspace.loading._load_workspace_file(
+                path, replace=False, associate=False, mark_dirty=True, select=False
+            )
+            index = 3
+        else:
+            workspace.saving._save_workspace_document(path)
+            manager._data_replace([_scan(10)], [1])
+            workspace.saving._save_workspace_document(path)
+            damaged = shutil.copyfile(path, tmp_path / "damaged.itws")
+            key = _current_workspace_payload_path(damaged, "1")
+            with h5py.File(damaged, "r+") as store:
+                del store[key][_persistence_constants.ITOOL_DATA_NAME]
+            _open(manager, damaged)
+            index = 1
+
+        mask = tools[index]
+        total = manager.ntools
+        tools.itool(mask + mask, manager=True, execute=False)
+        graph = manager._operations.graph
+        uid = tools[total].uid
+
+        def check(scan):
+            _check_export(manager, monkeypatch, total, (scan > 2).astype(float) * 2)
+            revision = graph.current_revision(mask.uid)
+            assert [key for _, key in graph.next_inputs(uid)] == [revision, revision]
+            assert not graph.is_stale(uid)
+
+        check(_scan())
+        revised = tmp_path / "revised.nc"
+        _scan(-5).to_netcdf(revised, engine="h5netcdf")
+        revised.replace(inputs[0])
+        assert manager._operations.update(uid, reload=True)
+        check(_scan(-5))
+        if origin != "recovery":
+            _assert_image(tools[1].data, (_scan() > 2).astype(float))
+
+
 @pytest.mark.parametrize("index", [3, 4, 5, 6])
 def test_released_image_boundary(
     manager_context, released, tmp_path, monkeypatch, index
