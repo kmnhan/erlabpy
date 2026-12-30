@@ -35,6 +35,12 @@ unless specified below. Hide the windows before saving, except for MeshTool.
 - **console-derivative**. Double `np.arange(120.).reshape(10, 12) + 20`
   on `(x, y)` with the same console command. Open dtool from the image
   of the doubled scan and open its result in ImageTool.
+- **console-images**. Open `input-1.nc` and `input-5.nc` by their relative
+  paths with `xr.load_dataarray` and `engine="h5netcdf"`. Each file contains
+  `np.arange(20, dtype=np.float32).reshape(4, 5)` plus the number in its
+  name on (x, y). Use the console to open the difference, then
+  `tools[0] > 2`, `tools[3] + tools[3]`, `tools[0].astype("int16")` and
+  `tools[5] * 5000` as separate results.
 - **console-concat** and **concat-console**. Open the same scan and
   a second scan with 100 added. Double the first scan in the console
   and concatenate the original two windows with the default settings.

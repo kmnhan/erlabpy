@@ -154,6 +154,7 @@ COVERAGE_GROUPS: dict[str, tuple[str, ...]] = {
         "tests/interactive/imagetool/manager/provenance/test_clipboard.py",
         "tests/interactive/imagetool/manager/provenance/test_dependencies.py",
         "tests/interactive/imagetool/manager/provenance/test_editor_foundations.py",
+        "tests/interactive/imagetool/manager/provenance/test_equivalent_workflows.py",
         "tests/interactive/imagetool/manager/provenance/test_file_relinking.py",
         "tests/interactive/imagetool/manager/provenance/test_operation_editing.py",
         "tests/interactive/imagetool/manager/provenance/test_restore_transforms.py",

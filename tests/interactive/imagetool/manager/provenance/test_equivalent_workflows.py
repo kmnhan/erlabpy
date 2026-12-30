@@ -1,0 +1,325 @@
+"""Compare the same calculation across Manager workflows."""
+
+import numpy as np
+import pytest
+import xarray as xr
+from qtpy import QtCore, QtWidgets
+
+import erlab
+from erlab._provenance._model import full_data, script
+from erlab._provenance._operations import (
+    ArithmeticOperation,
+    NormalizeOperation,
+    ScriptCodeOperation,
+)
+from erlab.interactive._code_trust import _ui
+from erlab.interactive.imagetool import itool
+from erlab.interactive.imagetool.manager._console import ToolsNamespace
+from erlab.interactive.imagetool.manager._details_panel import (
+    _PROVENANCE_STEPS_CLIPBOARD_MIME,
+)
+from tests.interactive.imagetool.manager.helpers import (
+    _exec_generated_code,
+    copy_full_code_for_uid,
+    open_netcdf_scans,
+    select_calculations,
+    select_tools,
+)
+from tests.interactive.imagetool.manager.workspace._support import _released_workspace
+
+
+def _scan(start=1):
+    return xr.DataArray(
+        np.arange(20, dtype=np.float32).reshape(4, 5) + start,
+        coords={"x": np.arange(4.0), "y": np.arange(5.0)},
+        name="scan",
+    )
+
+
+def _open(manager, path):
+    assert manager._workspace_controller.loading._load_workspace_file(
+        path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+
+
+def _reopen(manager, path):
+    manager._workspace_controller.saving._save_workspace_document(path)
+    _open(manager, path)
+
+
+def _assert_image(actual, expected):
+    xr.testing.assert_identical(actual, expected)
+    assert actual.dtype == expected.dtype
+
+
+def _check_export(manager, monkeypatch, index, expected):
+    item = ToolsNamespace(manager)[index]
+    _assert_image(item.data, expected)
+    code = copy_full_code_for_uid(monkeypatch, manager, item.uid)
+    _assert_image(_exec_generated_code(code, {})["derived"], expected)
+
+
+def _copy_step(manager, index):
+    manager.tree_view.clearSelection()
+    select_tools(manager, [index])
+    manager._update_info()
+    select_calculations(manager, -1)
+    clipboard = QtWidgets.QApplication.clipboard()
+    clipboard.clear()
+    manager._copy_selected_derivation_code()
+    payload = clipboard.mimeData().data(_PROVENANCE_STEPS_CLIPBOARD_MIME)
+    assert payload
+    return bytes(payload)
+
+
+def _paste(manager, index, payload):
+    manager.tree_view.clearSelection()
+    select_tools(manager, [index])
+    mime = QtCore.QMimeData()
+    mime.setData(_PROVENANCE_STEPS_CLIPBOARD_MIME, payload)
+    QtWidgets.QApplication.clipboard().setMimeData(mime)
+    manager._paste_provenance_steps_from_clipboard()
+
+
+@pytest.fixture
+def inputs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    paths = [tmp_path / f"input-{i}.nc" for i in (1, 5)]
+    for path, start in zip(paths, (1, 5), strict=True):
+        _scan(start).to_netcdf(path, engine="h5netcdf")
+    return paths
+
+
+@pytest.fixture
+def released(inputs, tmp_path):
+    return _released_workspace(tmp_path, "v3.30.1-console-images")
+
+
+@pytest.mark.parametrize("route", ["open", "replace", "watch", "observed"])
+def test_small_frame_has_one_value(manager_context, tmp_path, request, route):
+    import dask
+    import dask.array as da
+    from dask.callbacks import Callback
+
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    erlab.interactive.options[option] = 256
+    frame = _scan(101).expand_dims(z=np.arange(4), axis=-1)
+    path = tmp_path / "detector.npy"
+    np.save(path, frame.values)
+    lazy = frame.copy(
+        data=da.from_delayed(
+            dask.delayed(np.load)(path), shape=frame.shape, dtype=frame.dtype
+        )
+    )
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        if route == "open":
+            itool(lazy, manager=True, execute=False)
+        elif route == "watch":
+            manager._data_watched_update("scan", "kernel", frame - 100)
+            manager._data_watched_update("scan", "kernel", lazy)
+        else:
+            itool(frame - 100, manager=True, execute=False)
+            if route == "observed":
+                tools.itool(tools[0] * 3, manager=True, execute=False)
+            itool(lazy, manager=True, execute=False, replace=0)
+        manager._flush_idle_work(force=True)
+        np.save(path, frame.values + 100)
+        area = manager.get_imagetool(0).slicer_area
+        tasks = []
+        with Callback(pretask=lambda key, *_: tasks.append(key)):
+            area.set_index(2, 3)
+            manager._flush_idle_work(force=True)
+        child = manager.ntools
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        _assert_image(tools[child].data, frame * 2)
+        assert not area.data_chunked
+        assert not tasks
+        _reopen(manager, tmp_path / "frame.itws")
+        _assert_image(tools[0].data, frame)
+
+
+@pytest.mark.parametrize("origin", ["native", "selection", "promoted"])
+def test_add_published_masks(
+    manager_context, qtbot, tmp_path, inputs, monkeypatch, origin
+):
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs[:1])
+        tools = ToolsNamespace(manager)
+        if origin == "native":
+            tools.itool(tools[0] > 2, manager=True, execute=False)
+            mask = tools[1]
+        else:
+            uid = manager.add_imagetool_child(
+                itool(_scan() > 2, manager=False, execute=False),
+                0,
+                show=False,
+                source_spec=full_data(ArithmeticOperation(symbol=">", scalar=2)),
+            )
+            mask = tools[0].children[0]
+            if origin == "promoted":
+                mask = tools[manager.promote_child_imagetool(uid)]
+        tools.itool(mask + mask, manager=True, execute=False)
+        index = manager.ntools - 1
+        expected = (_scan() > 2).astype(float) * 2
+        _check_export(manager, monkeypatch, index, expected)
+        _reopen(manager, tmp_path / "images.itws")
+        _check_export(manager, monkeypatch, index, expected)
+
+
+@pytest.mark.parametrize("index", [4, 6])
+def test_released_image_boundary(manager_context, released, monkeypatch, index):
+    with manager_context() as manager:
+        _open(manager, released)
+        expected = (
+            (_scan() > 2).astype(float) * 2
+            if index == 4
+            else _scan().astype(float) * 5000
+        )
+        _check_export(manager, monkeypatch, index, expected)
+
+
+@pytest.mark.parametrize("origin", ["native", "released", "transferred", "authored"])
+def test_paste_uses_target(
+    manager_context, qtbot, inputs, released, monkeypatch, origin
+):
+    monkeypatch.setattr(_ui, "confirm_code_trust", lambda *args, **kwargs: True)
+    if origin == "transferred":
+        with manager_context() as sender:
+            _open(sender, released)
+            payload = _copy_step(sender, 2)
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        if origin == "released":
+            _open(manager, released)
+        elif origin in ("native", "authored"):
+            open_netcdf_scans(qtbot, manager, inputs)
+            if origin == "native":
+                tools.itool(tools[0] - tools[1], manager=True, execute=False)
+            else:
+                item = manager._lineage_controller._script_input_for_node(
+                    manager._node_for_target(0), name="intensity"
+                )
+                spec = script(
+                    ScriptCodeOperation(label="Double", code="out = intensity * 2"),
+                    active_name="out",
+                    start_label="Scale",
+                    script_inputs=(item,),
+                )
+                manager.add_imagetool(
+                    itool(_scan() * 2, manager=False, execute=False),
+                    show=False,
+                    provenance_spec=spec,
+                )
+        if origin != "transferred":
+            payload = _copy_step(manager, 2)
+        target = _scan(-23)
+        index = manager.add_imagetool(
+            itool(target, manager=False, execute=False), show=False
+        )
+        _paste(manager, index, payload)
+        expected = target * 2 if origin == "authored" else target - _scan(5)
+        _assert_image(tools[index].data, expected)
+        if origin == "transferred":
+            return
+        graph = manager._operations.graph
+        uid = tools[index].uid
+        manager._data_replace([_scan(10)], [0])
+        assert not graph.is_stale(uid)
+        if origin != "authored":
+            manager._data_replace([_scan(20)], [1])
+            assert graph.is_stale(uid)
+            assert manager._operations.update(uid)
+            _assert_image(tools[index].data, target - _scan(20))
+
+
+@pytest.mark.parametrize("lifetime", ["open", "closed", "reopened"])
+def test_reload_shared_calculation_is_atomic(
+    manager_context, qtbot, tmp_path, monkeypatch, lifetime
+):
+    scan = _scan().expand_dims(z=np.arange(6), axis=-1)
+    path = tmp_path / "stack.nc"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tools.itool(tools[1] + 3, manager=True, execute=False)
+        tools.itool(tools[1].isel(z=4), manager=True, execute=False)
+        if lifetime != "open":
+            manager.remove_imagetool(1)
+            manager.remove_imagetool(0)
+        if lifetime == "reopened":
+            _reopen(manager, tmp_path / "stack.itws")
+        indices = list(manager._tool_graph.displayed_indices)[-2:]
+        graph = manager._operations.graph
+        uids = [tools[i].uid for i in indices]
+        before = [graph.current_revision(uid) for uid in uids]
+        revised = tmp_path / "next.nc"
+        (scan.isel(z=slice(0, 3)) + 30).to_netcdf(revised, engine="h5netcdf")
+        revised.replace(path)
+        errors = []
+        monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
+        monkeypatch.setattr(
+            manager._lineage_controller, "_choose_reload_commit", lambda _: "replace"
+        )
+        manager.tree_view.clearSelection()
+        select_tools(manager, indices)
+        manager.reload_selected()
+        assert len(errors) == 1
+        assert [graph.current_revision(uid) for uid in uids] == before
+        _assert_image(tools[indices[0]].data, scan * 2 + 3)
+        _assert_image(tools[indices[1]].data, (scan * 2).isel(z=4))
+
+
+@pytest.mark.parametrize("mode", ["update", "auto", "watch", "reload"])
+@pytest.mark.parametrize("transpose_first", [False, True])
+def test_filter_with_new_axes_after_paste(
+    manager_context, qtbot, inputs, tmp_path, monkeypatch, mode, transpose_first
+):
+    scan = _scan()
+    incoming = (scan + 5).expand_dims(z=[3.0, 4.0, 5.0], axis=-1)
+    with manager_context() as manager:
+        errors = []
+        monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
+        monkeypatch.setattr(
+            manager._lineage_controller, "_choose_reload_commit", lambda _: "replace"
+        )
+        if mode == "watch":
+            manager._data_watched_update("scan", "kernel", scan)
+        else:
+            open_netcdf_scans(qtbot, manager, inputs[:1])
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        target = manager._node_for_target(1)
+        area = target.slicer_area
+        if transpose_first:
+            area.transpose_main_image()
+        area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+        if not transpose_first:
+            area.transpose_main_image()
+        tools.itool(tools[0] + 2, manager=True, execute=False)
+        _paste(manager, 1, _copy_step(manager, 2))
+        _assert_image(tools[1].data, ((scan - scan.min("x")) * 2 + 2).T)
+        graph = manager._operations.graph
+        uid = target.uid
+        auto = mode in ("auto", "watch")
+        graph.set_auto(uid, enabled=auto)
+        if mode == "watch":
+            manager._data_watched_update("scan", "kernel", incoming)
+        elif mode == "reload":
+            revised = tmp_path / "updated.nc"
+            incoming.to_netcdf(revised, engine="h5netcdf")
+            revised.replace(inputs[0])
+        else:
+            manager._data_replace([incoming], [0])
+        if auto:
+            qtbot.wait_until(
+                lambda: not graph.is_stale(uid) or graph.auto_error(uid) is not None
+            )
+            assert graph.auto_error(uid) is None
+        else:
+            assert manager._operations.update(uid, reload=mode == "reload"), errors
+        _assert_image(tools[1].data, (incoming - incoming.min("x")) * 2 + 2)
