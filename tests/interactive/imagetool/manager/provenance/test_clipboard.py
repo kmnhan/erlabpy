@@ -157,6 +157,21 @@ def derivation_panel(qtbot, monkeypatch):
     return make_panel
 
 
+def _released_steps(spec):
+    mime = QtCore.QMimeData()
+    mime.setData(
+        manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME,
+        json.dumps(
+            {
+                "type": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
+                "version": 3,
+                "provenance_spec": spec.model_dump(mode="json"),
+            }
+        ).encode(),
+    )
+    return mime
+
+
 @pytest.mark.parametrize("expression", ["data_0 - data_1", "data_0 + data_0"])
 def test_released_clipboard_binds_the_used_operand(expression):
     # Version 3 used the output variable as a dummy primary. The actual
@@ -193,17 +208,7 @@ def test_released_clipboard_binds_the_used_operand(expression):
             ),
         ),
     )
-    mime = QtCore.QMimeData()
-    mime.setData(
-        manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME,
-        json.dumps(
-            {
-                "type": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
-                "version": 3,
-                "provenance_spec": spec.model_dump(mode="json"),
-            }
-        ).encode(),
-    )
+    mime = _released_steps(spec)
     payload = manager_details_panel._provenance_step_clipboard_payload(mime)
     assert payload is not None
     selected = payload.spec
@@ -235,17 +240,53 @@ def test_released_clipboard_rejects_an_incomplete_calculation(code):
         primary_input="out",
         script_inputs=tuple(ScriptInput(name=n) for n in ("out", "a", "b", "c")),
     )
-    mime = QtCore.QMimeData()
-    mime.setText(
-        json.dumps(
-            {
-                "type": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
-                "version": 3,
-                "provenance_spec": spec.model_dump(mode="json"),
-            }
-        )
-    )
+    mime = _released_steps(spec)
     assert manager_details_panel._provenance_step_clipboard_payload(mime) is None
+
+
+@pytest.mark.parametrize("include_prefix", [False, True])
+def test_released_clipboard_reuses_the_selected_input(
+    manager_context, approve_pasted_code, include_prefix
+):
+    double = script(
+        ScriptCodeOperation(label="Double", code="scaled = scan * 2"),
+        start_label="Double",
+        active_name="scaled",
+        primary_input="scan",
+        script_inputs=(ScriptInput(name="scan"),),
+    )
+    # A nested primary without a source window holds the preceding selection.
+    item = ScriptInput(
+        name="data",
+        provenance_spec=double.model_dump(mode="json") if include_prefix else None,
+    )
+    spec = script(
+        start_label="Concatenate",
+        active_name="out",
+        primary_input=item.name,
+        script_inputs=(item,),
+        steps=(
+            ReplayStep(
+                operation=ConcatOperation(input_count=2, dim="repeat"),
+                input_bindings={"other_0": item.name},
+            ),
+        ),
+    )
+    data = _provenance_paste_test_data().isel(z=0, drop=True)
+    value = data * 2 if include_prefix else data
+    expected = xr.concat([value, value], dim="repeat")
+    with manager_context() as manager:
+        itool(data, manager=True, execute=False)
+        mime = _released_steps(spec)
+        payload = manager_details_panel._provenance_step_clipboard_payload(mime)
+        assert payload is not None
+        name = "scan" if include_prefix else item.name
+        copied = _exec_generated_code(payload.spec.code(), {name: data})
+        xr.testing.assert_identical(copied["out"], expected)
+        QtWidgets.QApplication.clipboard().setMimeData(mime)
+        select_tools(manager, [0])
+        manager._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(ToolsNamespace(manager)[0].data, expected)
 
 
 def test_released_clipboard_keeps_resolved_input_fallback() -> None:
