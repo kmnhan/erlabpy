@@ -975,6 +975,22 @@ def test_released_signature_follows_the_saved_window(
         )
 
 
+def test_released_signature_covers_nested_images(
+    manager_context, tmp_path, isolated_workspace_notary
+):
+    path = _released_workspace(tmp_path, "v3.30.1-console-images")
+    saved = workspace_trust.workspace_code_trust_manifest(
+        _current_workspace_manifest(path)
+    )
+    assert any("data_3 + data_3" in entry.code for entry in saved.entries)
+    assert save_document_trust(new_document_trust(), saved)[1]
+    with manager_context() as manager:
+        assert _load_workspace(manager, path)
+        trust = manager._workspace_state.code_trust
+        assert _trust_uses_saved_signature(trust)
+        assert trust.manifest == current_workspace_code_trust_manifest(manager)
+
+
 def test_reindex_does_not_grant_approval_to_an_imported_copy(
     manager_context, unsigned_console_workspace, tmp_path, monkeypatch
 ):

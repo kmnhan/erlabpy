@@ -13,18 +13,24 @@ if typing.TYPE_CHECKING:
 
 
 @pytest.fixture
-def unsigned_console_workspace(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> pathlib.Path:
-    """Another test can sign the same console expression in a different file."""
+def isolated_workspace_notary(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path):
+    """Use an independent set of signatures for each workspace test."""
     from erlab.interactive._code_trust import _application
     from erlab.interactive._code_trust._notary import CodeTrustNotary
+
+    notary = CodeTrustNotary(tmp_path / "trust")
+    monkeypatch.setattr(_application, "_application_code_trust_notary", lambda: notary)
+
+
+@pytest.fixture
+def unsigned_console_workspace(
+    isolated_workspace_notary, tmp_path: pathlib.Path
+) -> pathlib.Path:
+    """Another test can sign the same console expression in a different file."""
     from tests.interactive.imagetool.manager.workspace._support import (
         _released_workspace,
     )
 
-    notary = CodeTrustNotary(tmp_path / "trust")
-    monkeypatch.setattr(_application, "_application_code_trust_notary", lambda: notary)
     return _released_workspace(tmp_path, "v3.30.1-console")
 
 
