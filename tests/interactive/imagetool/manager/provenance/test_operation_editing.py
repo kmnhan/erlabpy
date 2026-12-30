@@ -2283,7 +2283,9 @@ def test_native_file_load_editor_preserves_and_edits_explicit_chunks(
         assert graph.source_revision(node.uid) == updated
 
 
-@pytest.mark.parametrize("route", ["live_details", "branch_details", "branch_history"])
+@pytest.mark.parametrize(
+    "route", ["live_details", "pending_details", "branch_details", "branch_history"]
+)
 def test_file_details_edits_only_the_interpolation_file_load_owner(
     qtbot, manager_context, monkeypatch, tmp_path, route
 ) -> None:
@@ -2326,7 +2328,26 @@ def test_file_details_edits_only_the_interpolation_file_load_owner(
         owner = grid
         selected = original
 
-        if route != "live_details":
+        if route == "pending_details":
+            from erlab._provenance import Recipe
+
+            # The file in the accepted result belongs to grid. The next
+            # interpolation will use a different grid even if this edit succeeds.
+            other_path = tmp_path / "other-grid.nc"
+            fork_grid.to_netcdf(other_path, engine="h5netcdf")
+            open_netcdf_scans(qtbot, manager, [other_path])
+            alternate = manager._node_for_target(3)
+            manager._operations.observe(alternate)
+            graph.set_recipe(
+                original.uid,
+                Recipe.bind(
+                    graph.entry(original.uid).recipe.operation,
+                    Follow(source.uid),
+                    target=Follow(alternate.uid),
+                ),
+            )
+            assert grid.uid not in graph.followed_entries(original.uid)
+        elif route != "live_details":
             updated_path = tmp_path / "fork-grid.nc"
             fork_grid.to_netcdf(updated_path, engine="h5netcdf")
             updated_path.replace(path)
@@ -2375,9 +2396,18 @@ def test_file_details_edits_only_the_interpolation_file_load_owner(
         xr.testing.assert_identical(
             original.current_source_data(), scan.interp_like(grid_data)
         )
-        if route == "live_details":
+        if route in {"live_details", "pending_details"}:
             assert graph.is_stale(original.uid)
             xr.testing.assert_identical(grid.current_source_data(), new_grid)
+            if route == "pending_details":
+                assert graph.followed_entries(original.uid) == {
+                    source.uid,
+                    alternate.uid,
+                }
+                assert manager._operations.update(original.uid)
+                xr.testing.assert_identical(
+                    original.current_source_data(), scan.interp_like(fork_grid)
+                )
         else:
             assert graph.source_revision(grid.uid) == original_grid
             xr.testing.assert_identical(
