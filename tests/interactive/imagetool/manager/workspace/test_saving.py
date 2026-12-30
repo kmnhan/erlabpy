@@ -29,7 +29,7 @@ import erlab.interactive.imagetool.manager._workspace._state as workspace_state
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab._provenance import Follow, ProvenanceGraph
-from erlab._provenance._document import GraphDocument
+from erlab._provenance._document import GraphDocument, SelectedSteps
 from erlab._provenance._model import (
     FileDataSelection,
     ReplayStep,
@@ -8039,10 +8039,12 @@ def test_gold_output_keeps_pasted_steps_across_restore(
         corrected, edge = manager._child_node(editor)._childtool_indices
         select_child_tool(manager, corrected)
         manager._provenance_edit_controller.paste_steps(
-            script(
-                IselOperation(kwargs={"alpha": slice(0, 4)}),
-                GaussianFilterOperation(sigma={"eV": 0.03}),
-                start_label="Select and smooth the corrected spectrum",
+            SelectedSteps.from_program(
+                script(
+                    IselOperation(kwargs={"alpha": slice(0, 4)}),
+                    GaussianFilterOperation(sigma={"eV": 0.03}),
+                    start_label="Select and smooth the corrected spectrum",
+                )
             )
         )
         node = manager._child_node(corrected)

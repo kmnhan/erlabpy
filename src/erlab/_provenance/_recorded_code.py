@@ -369,6 +369,7 @@ def _emit_recorded_lineage(
     source_names: Mapping[str, str] | None = None,
     scripts: Mapping[str, ToolProvenanceSpec] | None = None,
     watched_sources: Mapping[str, WatchedInput] | None = None,
+    selected: bool = False,
 ) -> str:
     """Emit the recorded inputs and parameters of a retained revision.
 
@@ -408,7 +409,8 @@ def _emit_recorded_lineage(
         replay,
         output_name=output_name,
         input_name_overrides={keys[key]: name for key, name in names.items()},
-        include_framework_imports=True,
+        include_framework_imports=not selected
+        or sum(isinstance(row.producer, Application) for row in lineage) > 1,
         publish_output=True,
         preserve_extension_versions=True,
     )

@@ -16,7 +16,6 @@ import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, HistoryChange
-from erlab._provenance._document import SelectedSteps
 from erlab._provenance._files import _describe_file_load
 from erlab._provenance._graph import DisplayFilter, PreparedEdit
 from erlab._provenance._model import (
@@ -86,6 +85,7 @@ if typing.TYPE_CHECKING:
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
     from erlab._provenance._checkpoint import FileReads
+    from erlab._provenance._document import SelectedSteps
     from erlab._provenance._execution import ReplayResult
     from erlab._provenance._records import DeclaredInput
     from erlab._provenance._revisions import _BoundProvenanceRevision
@@ -430,7 +430,7 @@ class _ProvenanceEditController:
 
     def can_paste_steps(
         self,
-        spec: ToolProvenanceSpec | SelectedSteps | None,
+        spec: SelectedSteps | None,
     ) -> tuple[bool, str]:
         if spec is None:
             return False, "The clipboard does not contain copied ImageTool steps."
@@ -440,7 +440,7 @@ class _ProvenanceEditController:
 
     def paste_steps(
         self,
-        spec: ToolProvenanceSpec | SelectedSteps,
+        spec: SelectedSteps,
         *,
         source_graph_id: str | None = None,
     ) -> None:
@@ -505,39 +505,20 @@ class _ProvenanceEditController:
     def _paste_steps_into_node(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec | SelectedSteps,
+        spec: SelectedSteps,
         *,
         source_graph_id: str | None = None,
         review: Callable[[tuple[CodeTrustEntry, ...]], None] | None = None,
     ) -> None:
-        if review is not None and isinstance(spec, ToolProvenanceSpec):
-            review(provenance_code_trust_entries(spec, location_prefix="clipboard"))
         operations = self._manager._operations
         with operations.prepare_inputs() as undo:
-            bound = operations.graph.bind_paste(
-                node.uid,
+            operations.paste(
+                node,
                 spec,
                 undo=undo,
                 source_graph_id=source_graph_id,
-                label=self._manager._lineage_controller._input_label_for_node(node),
+                review=review,
             )
-            if isinstance(bound, SelectedSteps):
-                operations.paste(
-                    node,
-                    bound,
-                    undo=undo,
-                    source_graph_id=source_graph_id,
-                    review=review,
-                )
-            else:
-                self._apply_candidates(
-                    (
-                        _ProvenanceCandidate(
-                            node, "display", bound, retain_active_filter=False
-                        ),
-                    ),
-                    where="validating the pasted program",
-                )
             undo.pop_all()
 
     def can_delete_row(

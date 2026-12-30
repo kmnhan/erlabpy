@@ -16,6 +16,7 @@ import erlab.interactive.imagetool.manager._details_panel as manager_details_pan
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 from erlab._provenance import Follow, ProvenanceGraph, Recipe, _kspace_conversion
+from erlab._provenance._document import SelectedSteps
 from erlab._provenance._execution import (
     replay_file_provenance,
     replay_script_provenance,
@@ -49,6 +50,7 @@ from erlab._provenance._operations import (
     KspaceSetNormalOperation,
     KspaceWorkFunctionOperation,
     NormalizeOperation,
+    PythonOperation,
     QSelAggregationOperation,
     RenameOperation,
     ScriptCodeOperation,
@@ -151,6 +153,48 @@ def derivation_panel(qtbot, monkeypatch):
     return make_panel
 
 
+@pytest.mark.parametrize("expression", ["data_0 - data_1", "data_0 + data_0"])
+def test_released_clipboard_binds_the_used_operand(expression):
+    # Version 3 used the output variable as a dummy primary input.
+    names = (
+        ("derived", "data_0", "data_1")
+        if "data_1" in expression
+        else ("derived", "data_0")
+    )
+    spec = script(
+        ScriptCodeOperation(
+            label="Evaluate console expression", code=f"derived = {expression}"
+        ),
+        start_label="Apply selected provenance steps",
+        active_name="derived",
+        primary_input="derived",
+        script_inputs=tuple(ScriptInput(name=name) for name in names),
+    )
+    mime = QtCore.QMimeData()
+    mime.setData(
+        manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME,
+        json.dumps(
+            {
+                "type": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
+                "version": 3,
+                "provenance_spec": spec.model_dump(mode="json"),
+            }
+        ).encode(),
+    )
+    selected = manager_details_panel._provenance_step_clipboard_payload(mime).spec
+    inputs = selected.history.source_names(selected.lineage(), selected_only=True)
+    destination = xr.DataArray([10.0, 20.0])
+    other = xr.DataArray([1.0, 2.0])
+    namespace = {
+        name: destination if key == selected.primary else other
+        for key, name in inputs.items()
+    }
+    expected = destination - other if "data_1" in expression else destination * 2
+    xr.testing.assert_identical(
+        _exec_generated_code(selected.code(), namespace)["derived"], expected
+    )
+
+
 def test_released_clipboard_keeps_resolved_input_fallback() -> None:
     complete = script(
         start_label="Correction",
@@ -186,9 +230,15 @@ def test_released_clipboard_keeps_resolved_input_fallback() -> None:
     payload = manager_details_panel._provenance_step_clipboard_payload(mime)
     assert payload is not None
     data = xr.DataArray([10.0, 20.0, 30.0], dims="x")
-    result = replay_script_provenance(
-        payload.spec, {"data": data}, authorize=_authorize_execution
+    (correction,) = payload.spec.history.scripts.values()
+    xr.testing.assert_identical(
+        replay_script_provenance(correction, {}, authorize=_authorize_execution),
+        xr.DataArray([1.0, 2.0, 3.0], dims="x"),
     )
+    result = _exec_generated_code(
+        payload.spec.code(),
+        {"data": data, "correction": xr.DataArray([1.0, 2.0, 3.0], dims="x")},
+    )["derived"]
     xr.testing.assert_identical(result, xr.DataArray([11.0, 22.0, 33.0], dims="x"))
 
 
@@ -261,18 +311,14 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     )
     payload = manager_details_panel._provenance_step_clipboard_payload(mime_data)
     assert payload is not None
-    assert payload.steps == (
-        ReplayStep(operation=QSelAggregationOperation(dims=("z",))),
-    )
-    assert payload.spec.active_name == "derived"
-    assert payload.spec.replay_primary_input is None
-    assert payload.spec.replay_inputs == ()
+    assert payload.operations == (QSelAggregationOperation(dims=("z",)),)
+    assert payload.spec.output_name == "derived"
     assert payload.source_graph_id is None
 
     canonical_payload = {
         "type": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
         "version": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
-        "provenance_spec": payload.spec.model_dump(mode="json"),
+        "selection": payload.spec.model_dump(mode="json"),
         "source_graph_id": "source-graph",
     }
     canonical_mime_data = QtCore.QMimeData()
@@ -300,18 +346,14 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
     )
     v1_payload = manager_details_panel._provenance_step_clipboard_payload(v1_mime_data)
     assert v1_payload is not None
-    assert v1_payload.steps == (
-        ReplayStep(operation=QSelAggregationOperation(dims=("z",))),
-    )
-    assert v1_payload.spec.replay_primary_input is None
-    assert v1_payload.spec.replay_inputs == ()
+    assert v1_payload.operations == payload.operations
     assert v1_payload.source_graph_id is None
 
     text_mime_data = QtCore.QMimeData()
     text_mime_data.setText(json.dumps({**valid_payload, "active_name": "result"}))
     payload = manager_details_panel._provenance_step_clipboard_payload(text_mime_data)
     assert payload is not None
-    assert payload.spec.active_name == "result"
+    assert payload.spec.output_name == "result"
 
     plain_text_mime_data = QtCore.QMimeData()
     plain_text_mime_data.setText("derived = data")
@@ -357,17 +399,19 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
         {**valid_payload, "primary_input": 1},
         {**valid_payload, "source_manager_id": 1},
         {**valid_payload, "active_name": "not a name"},
-        {**canonical_payload, "provenance_spec": None},
-        {**canonical_payload, "provenance_spec": {}},
-        {**canonical_payload, "provenance_spec": {"kind": "unknown"}},
+        {**canonical_payload, "selection": None},
+        {**canonical_payload, "selection": {}},
         {
             **canonical_payload,
-            "provenance_spec": script(
-                start_label="Empty selection", active_name="derived"
-            ).model_dump(mode="json"),
+            "selection": {**canonical_payload["selection"], "primary": "absent"},
         },
         {
             **canonical_payload,
+            "selection": {**canonical_payload["selection"], "selected": []},
+        },
+        {
+            **canonical_payload,
+            "version": 3,
             "provenance_spec": full_data(
                 QSelAggregationOperation(dims=("z",))
             ).model_dump(mode="json"),
@@ -524,8 +568,13 @@ def test_manager_selected_derivation_step_payload_filters_rows(qtbot) -> None:
     manager._metadata_node_uid = None
     payload = controller._selected_derivation_step_payload()
     assert payload is not None
-    assert payload.steps == (bound_step,)
-    assert payload.spec.replay_primary_input == "data"
+    assert payload.operations == (bound_step.operation,)
+    selected = payload.spec.lineage()[-1]
+    assert selected.producer.inputs[0] == ("data", payload.spec.primary)
+    assert payload.spec.history.input_names[selected.revision_id] == {
+        "data": "data",
+        **bound_step.input_bindings,
+    }
 
 
 def test_manager_metadata_derivation_rows_render_as_tree(derivation_panel) -> None:
@@ -1071,10 +1120,12 @@ def test_manager_paste_steps_without_a_target(
     unavailable: list[str] = []
     monkeypatch.setattr(controller, "_show_unavailable", unavailable.append)
     controller.paste_steps(
-        script(
-            QSelAggregationOperation(dims=("x",)),
-            start_label="Copied average",
-            active_name="derived",
+        SelectedSteps.from_program(
+            script(
+                QSelAggregationOperation(dims=("x",)),
+                start_label="Copied average",
+                active_name="derived",
+            )
         ),
     )
     assert unavailable
@@ -1105,7 +1156,11 @@ def test_failed_paste_preserves_child_source(manager_context) -> None:
         with pytest.raises(erlab.extensions.ExtensionExecutionError):
             manager._provenance_edit_controller._paste_steps_into_node(
                 child,
-                script(bad_step, start_label="Missing routine", active_name="derived"),
+                SelectedSteps.from_program(
+                    script(
+                        bad_step, start_label="Missing routine", active_name="derived"
+                    )
+                ),
             )
         assert child.has_source_binding
         assert child.source_spec == original
@@ -1139,9 +1194,11 @@ def test_manager_paste_steps_targets_editable_imagetools_only() -> None:
 
     assert controller._paste_target_nodes() == [editable, pending]
     assert controller.can_paste_steps(
-        script(
-            AssignAttrsOperation(attrs={"copied": "yes"}),
-            start_label="Copied attribute",
+        SelectedSteps.from_program(
+            script(
+                AssignAttrsOperation(attrs={"copied": "yes"}),
+                start_label="Copied attribute",
+            )
         )
     ) == (True, "")
 
@@ -2000,16 +2057,10 @@ def test_manager_copied_nonuniform_steps_use_physical_inputs(
         )
         assert payload is not None
         assert payload.operations == operations
-        replay_spec = script(
-            start_label="Replay copied steps",
-            seed_code="derived = data",
-            active_name=payload.spec.active_name,
-            steps=payload.steps,
-        )
         xr.testing.assert_identical(
-            replay_script_provenance(
-                replay_spec, {"data": data}, authorize=_authorize_execution
-            ),
+            _exec_generated_code(payload.spec.code(), {"data": data})[
+                payload.spec.output_name
+            ],
             expected,
         )
 
@@ -2048,7 +2099,7 @@ def test_manager_copied_partial_script_steps_keep_selected_output(
         xr.testing.assert_identical(copied["derived"], expected)
         assert "result" not in copied
         assert ".copy(" not in code
-        assert len(ast.parse(code).body) == 1
+        assert sum(isinstance(node, ast.Assign) for node in ast.parse(code).body) == 1
 
 
 @pytest.mark.parametrize("shift_name", ["shift", "offsets", "derived"])
@@ -2133,15 +2184,16 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
             QtWidgets.QApplication.clipboard().mimeData()
         )
         assert payload is not None
-        assert len(payload.steps) == 1
-        assert isinstance(payload.steps[0].operation, ShiftFromInputOperation)
-        assert payload.steps[0].operation.negate is True
-        assert payload.steps[0].operation.along == "eV"
-        assert payload.steps[0].input_bindings == {"shift": shift_name}
-        assert payload.spec.replay_primary_input == "data"
-        assert {item.name for item in payload.spec.replay_inputs} == {
-            "data",
-            shift_name,
+        (recorded,) = payload.operations
+        assert recorded.model_dump_json() == operation.model_dump_json()
+        selected = payload.spec.lineage()[-1]
+        assert (
+            selected.producer.origin("shift").entry_id
+            == manager._node_for_target(shift_index).uid
+        )
+        assert payload.spec.history.input_names[selected.revision_id] == {
+            "data": "data",
+            "shift": shift_name,
         }
         assert payload.source_graph_id == manager._operations.graph.link_id
         assert not any(
@@ -3220,8 +3272,11 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
             QtWidgets.QApplication.clipboard().mimeData()
         )
         assert payload is not None
-        assert payload.steps[0].operation == operation
-        assert payload.steps[0].input_bindings == {"target": "target"}
+        assert payload.operations == (operation,)
+        selected = payload.spec.lineage()[-1]
+        assert (
+            payload.spec.history.input_names[selected.revision_id]["target"] == "target"
+        )
         expected = operation.apply_with_inputs(destination, {"target": grid})
         copied = _exec_generated_code(
             QtWidgets.QApplication.clipboard().text(),
@@ -3503,11 +3558,13 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             clipboard.mimeData()
         )
         assert payload is not None
-        assert payload.spec.replay_primary_input == "prepared"
-        assert payload.steps[0].input_bindings == {"shift": "correction"}
-        inputs = {item.name: item for item in payload.spec.replay_inputs}
-        assert inputs["correction"].revision_id == captured_revision
-        assert not inputs["correction"].follow_source
+        step = payload.spec.lineage()[-1]
+        assert payload.spec.history.input_names[step.revision_id] == {
+            "data": "prepared",
+            "shift": "correction",
+        }
+        assert dict(step.producer.inputs)["shift"] == captured_revision
+        assert step.producer.origin("shift").pinned
 
         select_metadata_rows(manager, separate_branch_rows)
         separate_code = manager._selected_derivation_code()
@@ -3695,38 +3752,12 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
             clipboard.mimeData()
         )
         assert payload is not None
-        assert [operation.model_dump_json() for operation in payload.operations] == [
-            operation.model_dump_json() for operation in (*operations, outer_operation)
-        ]
-        assert payload.spec.active_name == active_name
-        selected_spec = payload.spec
-        assert [
-            operation.model_dump_json() for operation in selected_spec.operations
-        ] == [outer_operation.model_dump_json()]
-        for operation in reversed(operations):
-            primary_input = next(
-                item
-                for item in selected_spec.script_inputs
-                if item.name == selected_spec.primary_input
-            )
-            assert primary_input.provenance_spec is not None
-            selected_spec = ToolProvenanceSpec.model_validate(
-                primary_input.provenance_spec
-            )
-            assert selected_spec.operations == (operation,)
-        extra_inputs = {
-            item.name: item
-            for item in payload.spec.replay_inputs
-            if item.name != payload.spec.replay_primary_input
-        }
-        if alias_seed:
-            assert not extra_inputs
-        else:
-            bound_name = payload.steps[-1].input_bindings["shift"]
-            assert extra_inputs.keys() == {bound_name}
-            captured_input = extra_inputs[bound_name]
-            assert captured_input.revision_id == correction_revision
-            assert not captured_input.follow_source
+        assert len(payload.operations) == depth + 1
+        assert payload.spec.output_name == active_name
+        last = payload.spec.lineage()[-1].producer
+        if not alias_seed:
+            assert dict(last.inputs)["shift"] == correction_revision
+            assert last.origin("shift").pinned
 
         target_data = data + 100.0
         target = manager.add_imagetool(
@@ -4205,12 +4236,14 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
 
         manager._provenance_edit_controller._paste_steps_into_node(
             node,
-            script(
-                start_label="Copied shift",
-                steps=(step,),
-                active_name="shifted",
-                primary_input="data",
-                script_inputs=(ScriptInput(name="data"), portable_shift),
+            SelectedSteps.from_program(
+                script(
+                    start_label="Copied shift",
+                    steps=(step,),
+                    active_name="shifted",
+                    primary_input="data",
+                    script_inputs=(ScriptInput(name="data"), portable_shift),
+                )
             ),
             source_graph_id="another-graph",
         )
@@ -4226,29 +4259,31 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
         shift_input = next(item for item in spec.script_inputs if item.name == "shift")
         assert shift_input.node_uid is None
         assert shift_input.node_snapshot_token is None
-        assert shift_input.parsed_provenance_spec() == _manager_replay_file_spec(
-            shift_path
-        )
+        assert manager._provenance_revisions.input_producer(
+            shift_input
+        ).file_load_source.path == str(shift_path)
 
         before_data = tool.slicer_area._data.copy(deep=True)
         before_spec = node.provenance_spec
         key = manager._operations.graph.current_revision(node.uid)
-        with pytest.raises(ValueError, match="no portable recorded provenance"):
+        with pytest.raises(ValueError, match="unavailable"):
             manager._provenance_edit_controller._paste_steps_into_node(
                 node,
-                script(
-                    start_label="Copied shift",
-                    steps=(step,),
-                    active_name="shifted",
-                    primary_input="data",
-                    script_inputs=(
-                        ScriptInput(name="data"),
-                        ScriptInput(
-                            name="shift",
-                            label="Unavailable shift",
-                            node_uid="foreign-shift",
+                SelectedSteps.from_program(
+                    script(
+                        start_label="Copied shift",
+                        steps=(step,),
+                        active_name="shifted",
+                        primary_input="data",
+                        script_inputs=(
+                            ScriptInput(name="data"),
+                            ScriptInput(
+                                name="shift",
+                                label="Unavailable shift",
+                                node_uid="foreign-shift",
+                            ),
                         ),
-                    ),
+                    )
                 ),
                 source_graph_id="another-graph",
             )
@@ -4485,11 +4520,14 @@ def test_manager_paste_steps_starts_from_public_target_data(
 
         manager._provenance_edit_controller._paste_steps_into_node(
             node,
-            script(
-                *operations,
-                start_label="Copied operations",
-                active_name="derived",
+            SelectedSteps.from_program(
+                script(
+                    *operations,
+                    start_label="Copied operations",
+                    active_name="derived",
+                )
             ),
+            review=lambda _entries: None,
         )
 
         xr.testing.assert_identical(tool.slicer_area._data, expected)
@@ -4785,7 +4823,8 @@ def test_manager_paste_structured_steps_preserves_source_binding(
 
 
 @pytest.mark.usefixtures("approve_pasted_code")
-def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
+def test_manager_paste_script_keeps_live_selection_and_rolls_back(
+    qtbot,
     monkeypatch: pytest.MonkeyPatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -4843,7 +4882,9 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
             QtWidgets.QApplication.clipboard().mimeData()
         )
         assert payload is not None
-        assert payload.operations == script_operations
+        python, average = payload.operations
+        assert script_operations[0].code in python.code
+        assert average == script_operations[1]
         copied = _exec_generated_code(
             QtWidgets.QApplication.clipboard().text(), {"data": data}
         )
@@ -4862,16 +4903,10 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         )
         xr.testing.assert_identical(child_tool.slicer_area._data, expected)
         assert child_node.source_spec is None
-        assert child_node.source_auto_update is False
-        pasted_code = child_node.displayed_provenance_spec.display_code()
-        assert pasted_code is not None
-        replay_namespace = _exec_generated_code(
-            pasted_code,
-            {"data": data.copy(deep=True)},
-        )
-        replayed = replay_namespace["result"]
-        assert isinstance(replayed, xr.DataArray)
+        assert child_node.source_auto_update
+        replayed = _replay_full_copy(manager, data, monkeypatch)["result"]
         xr.testing.assert_identical(replayed, expected)
+        qtbot.waitUntil(lambda: len(metadata_derivation_texts(manager)) >= 2)
         derivation = metadata_derivation_texts(manager)
         assert derivation[-2:] == ["Python", "Aggregate"]
         assert not any("Paste provenance steps" in label for label in derivation)
@@ -4956,7 +4991,7 @@ def test_copy_authored_code_with_a_transposed_display_filter(
         step = manager_details_panel._provenance_step_clipboard_payload(
             QtWidgets.QApplication.clipboard().mimeData()
         )
-        xr.testing.assert_identical(copied[step.spec.active_name], expected)
+        xr.testing.assert_identical(copied[step.spec.output_name], expected)
 
         def fail(_title, exc, **_kwargs):
             raise exc
@@ -4980,12 +5015,13 @@ def test_authored_paste_uses_the_accepted_display(manager_context, monkeypatch):
         program = script(
             ScriptCodeOperation(label="Offset", code="result = derived + 3"),
             start_label="Start from data",
-            seed_code="derived = data",
             active_name="result",
         )
         with monkeypatch.context() as patch:
             patch.setattr(node, "current_public_data", lambda: scan + 100)
-            manager._provenance_edit_controller._paste_steps_into_node(node, program)
+            manager._provenance_edit_controller._paste_steps_into_node(
+                node, SelectedSteps.from_program(program), review=lambda _entries: None
+            )
 
         expected = (scan - scan.min("x")) * 2 + 3
         xr.testing.assert_identical(node.current_public_data(), expected)
@@ -5077,27 +5113,14 @@ def test_manager_paste_script_steps_replays_from_current_output_name(
         dest_node = manager._tool_graph.root_wrappers[dest_index]
         assert dest_node.displayed_provenance_spec is not None
         pasted_spec = dest_node.displayed_provenance_spec
-        assert pasted_spec.operations == (copied_operation,)
-        primary = next(
-            item
-            for item in pasted_spec.script_inputs
-            if item.name == pasted_spec.primary_input
+        assert copied_operation.code in pasted_spec.operations[-1].code
+        applied = dest_node.graph.revision(
+            dest_node.graph.source_revision(dest_node.uid)
         )
-        assert primary.provenance_spec is not None
-        destination_spec = ToolProvenanceSpec.model_validate(primary.provenance_spec)
-        assert destination_spec.operations == dest_base_spec.operations
-        assert pasted_spec.steps[0].context_names == ("derived",)
+        assert isinstance(applied.producer.operation, PythonOperation)
+        assert dest_node.graph.has_revision(dict(applied.producer.inputs)["data"])
 
-        code = dest_node.displayed_provenance_spec.display_code()
-        assert code is not None
-        assert "Start from current ImageTool data" not in code
-        assert "derived = derived" not in code
-        replay_namespace = _exec_generated_code(
-            code,
-            {"data": data.copy(deep=True)},
-        )
-        replayed = replay_namespace["result"]
-        assert isinstance(replayed, xr.DataArray)
+        replayed = _replay_full_copy(manager, data, monkeypatch)["result"]
         xr.testing.assert_identical(replayed, expected)
 
 

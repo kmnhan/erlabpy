@@ -17,6 +17,7 @@ import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._widgets as manager_widgets
 from erlab._provenance import Application, FileLoad, Follow, Pin, _kspace_conversion
+from erlab._provenance._document import SelectedSteps
 from erlab._provenance._execution import ReplayResult
 from erlab._provenance._model import (
     DerivationEntry,
@@ -5422,9 +5423,8 @@ def test_manager_paste_detached_untrusted_script_propagates_cancel(
         active_name="derived",
     )
 
-    @contextlib.contextmanager
-    def block_local_edit(*_args, **_kwargs):
-        yield None
+    def cancel(_entries):
+        raise manager_widgets._TrustedProvenanceReplayCancelled
 
     with manager_context() as manager:
         if watched:
@@ -5435,9 +5435,10 @@ def test_manager_paste_detached_untrusted_script_propagates_cancel(
         before = node.current_public_data().copy(deep=True)
         revisions = manager._provenance_revisions.revision_ids
         bindings = node.snapshot_revision_bindings()
-        manager._workspace_controller.local_code_edit = block_local_edit
         with pytest.raises(manager_widgets._TrustedProvenanceReplayCancelled):
-            manager._provenance_edit_controller._paste_steps_into_node(node, local)
+            manager._provenance_edit_controller._paste_steps_into_node(
+                node, SelectedSteps.from_program(local), review=cancel
+            )
         xr.testing.assert_identical(node.current_public_data(), before)
         assert node.uid not in node.graph
         assert manager._provenance_revisions.revision_ids == revisions
@@ -5452,7 +5453,6 @@ def test_paste_cannot_replace_a_frame_received_during_code_approval(manager_cont
     program = script(
         ScriptCodeOperation(label="Offset", code="derived = derived + 3"),
         start_label="Start from data",
-        seed_code="derived = data",
         active_name="derived",
     )
     with manager_context() as manager:
@@ -5461,15 +5461,13 @@ def test_paste_cannot_replace_a_frame_received_during_code_approval(manager_cont
         tools.itool(tools[0] * 2, manager=True, execute=False)
         node = manager._node_for_target(0)
 
-        @contextlib.contextmanager
-        def approve(*args, **kwargs):
+        def approve(_entries):
             manager._data_watched_update("scan", "kernel", scan + 10)
-            with _authorize_local_edit(*args, **kwargs) as approval:
-                yield approval
 
-        manager._workspace_controller.local_code_edit = approve
         with pytest.raises(_SupersededEvaluation):
-            manager._provenance_edit_controller._paste_steps_into_node(node, program)
+            manager._provenance_edit_controller._paste_steps_into_node(
+                node, SelectedSteps.from_program(program), review=approve
+            )
         xr.testing.assert_identical(node.current_public_data(), scan + 10)
         assert node.graph.is_stale(manager._node_for_target(1).uid)
 

@@ -17,6 +17,7 @@ from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager._console import ToolsNamespace
 from erlab.interactive.imagetool.manager._details_panel import (
     _PROVENANCE_STEPS_CLIPBOARD_MIME,
+    _provenance_step_clipboard_payload,
 )
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
@@ -70,6 +71,20 @@ def _copy_step(manager, index):
     payload = clipboard.mimeData().data(_PROVENANCE_STEPS_CLIPBOARD_MIME)
     assert payload
     return bytes(payload)
+
+
+def _check_selection(target, other, expected):
+    clipboard = QtWidgets.QApplication.clipboard()
+    selected = _provenance_step_clipboard_payload(clipboard.mimeData()).spec
+    names = selected.history.source_names(selected.lineage(), selected_only=True)
+    namespace = {
+        name: target if key == selected.primary else other
+        for key, name in names.items()
+    }
+    _assert_image(
+        _exec_generated_code(clipboard.text(), namespace)[selected.output_name],
+        expected,
+    )
 
 
 def _paste(manager, index, payload):
@@ -188,10 +203,13 @@ def test_paste_uses_target(
     manager_context, qtbot, inputs, released, monkeypatch, origin
 ):
     monkeypatch.setattr(_ui, "confirm_code_trust", lambda *args, **kwargs: True)
+    target = _scan(-23)
+    expected = target * 2 if origin == "authored" else target - _scan(5)
     if origin == "transferred":
         with manager_context() as sender:
             _open(sender, released)
             payload = _copy_step(sender, 2)
+            _check_selection(target, _scan(5), expected)
     with manager_context() as manager:
         tools = ToolsNamespace(manager)
         if origin == "released":
@@ -217,12 +235,11 @@ def test_paste_uses_target(
                 )
         if origin != "transferred":
             payload = _copy_step(manager, 2)
-        target = _scan(-23)
+            _check_selection(target, _scan(5), expected)
         index = manager.add_imagetool(
             itool(target, manager=False, execute=False), show=False
         )
         _paste(manager, index, payload)
-        expected = target * 2 if origin == "authored" else target - _scan(5)
         _assert_image(tools[index].data, expected)
         if origin == "transferred":
             return
@@ -235,6 +252,90 @@ def test_paste_uses_target(
             assert graph.is_stale(uid)
             assert manager._operations.update(uid)
             _assert_image(tools[index].data, target - _scan(20))
+
+
+@pytest.mark.parametrize("left", ["left", "data"])
+def test_choose_operand_of_authored_program(
+    manager_context, inputs, qtbot, monkeypatch, left
+):
+    monkeypatch.setattr(_ui, "confirm_code_trust", lambda *args, **kwargs: True)
+    choices = []
+
+    def choose(_parent, _title, _label, names, *args, **kwargs):
+        choices.append(tuple(names))
+        return "right", True
+
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getItem", choose)
+    with manager_context() as manager:
+        monkeypatch.setattr(
+            manager._provenance_edit_controller, "_show_unavailable", pytest.fail
+        )
+        open_netcdf_scans(qtbot, manager, inputs)
+        operands = tuple(
+            manager._lineage_controller._script_input_for_node(
+                manager._node_for_target(i), name=name
+            )
+            for i, name in enumerate((left, "right"))
+        )
+        spec = script(
+            ScriptCodeOperation(label="Difference", code=f"out = {left} - right"),
+            active_name="out",
+            start_label="Custom difference",
+            script_inputs=operands,
+        )
+        manager.add_imagetool(
+            itool(_scan() - _scan(5), manager=False, execute=False),
+            show=False,
+            provenance_spec=spec,
+        )
+        payload = _copy_step(manager, 2)
+        assert choices == [(left, "right")]
+        scan = _scan(-23)
+        _check_selection(scan, _scan(), _scan() - scan)
+        target = manager.add_imagetool(
+            itool(scan, manager=False, execute=False), show=False
+        )
+        _paste(manager, target, payload)
+        _assert_image(ToolsNamespace(manager)[target].data, _scan() - scan)
+        assert len(choices) == 1
+
+
+@pytest.mark.parametrize("authored", [False, True])
+def test_paste_mask_between_calculations(manager_context, monkeypatch, authored):
+    monkeypatch.setattr(_ui, "confirm_code_trust", lambda *args, **kwargs: True)
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        if authored:
+            spec = script(
+                ScriptCodeOperation(label="Square", code="squared = derived ** 2"),
+                start_label="Square",
+                seed_code="derived = data",
+                active_name="squared",
+            )
+            manager.add_imagetool(
+                itool(_scan() ** 2, manager=False, execute=False),
+                show=False,
+                provenance_spec=spec,
+            )
+        else:
+            itool(_scan(), manager=True, execute=False)
+            tools[0].replace(tools[0] ** 2)
+        tools[0].replace(tools[0] > 9)
+        tools[0].replace(-tools[0])
+        source = manager._node_for_target(0)
+        manager._set_metadata_node(source)
+        manager.metadata_derivation_list.selectAll()
+        clipboard = QtWidgets.QApplication.clipboard()
+        clipboard.clear()
+        manager._copy_selected_derivation_code()
+        payload = bytes(clipboard.mimeData().data(_PROVENANCE_STEPS_CLIPBOARD_MIME))
+        assert payload
+        target = _scan(-7)
+        expected = -(target**2 > 9).astype(float)
+        _check_selection(target, None, expected)
+        itool(target, manager=True, execute=False)
+        _paste(manager, 1, payload)
+        _assert_image(tools[1].data, expected)
 
 
 @pytest.mark.parametrize("lifetime", ["open", "closed", "reopened"])

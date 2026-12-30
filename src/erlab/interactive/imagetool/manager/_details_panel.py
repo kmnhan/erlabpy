@@ -1329,8 +1329,20 @@ class _DetailsPanelController:
                     node, row
                 )
             rows.append((tuple(reversed(position)), uid, row, spec))
+
+        def choose(names: tuple[str, ...]) -> str | None:
+            name, ok = QtWidgets.QInputDialog.getItem(
+                self._manager,
+                "Copy Steps",
+                "Which input should Paste replace with the selected window?",
+                list(names),
+                0,
+                False,
+            )
+            return name if ok else None
+
         return self._manager._provenance_revisions.selected_steps(
-            rows, portable=portable
+            rows, portable=portable, choose=choose if portable else None
         )
 
     def _selected_derivation_code(self) -> str | None:
@@ -1359,8 +1371,10 @@ class _DetailsPanelController:
                 scopes = self._selected_derivation_scopes()
             except ReplayGraphError:
                 return None
-        return CopiedSteps.from_selection(
-            scopes, self._manager._operations.graph.link_id
+        return (
+            CopiedSteps(scopes, self._manager._operations.graph.link_id)
+            if isinstance(scopes, SelectedSteps)
+            else None
         )
 
     def _selected_derivation_row(
@@ -1491,7 +1505,6 @@ class _DetailsPanelController:
         menu.exec(viewport.mapToGlobal(pos))
 
     def _copy_selected_derivation_code(self) -> None:
-        revisions = self._manager._provenance_revisions
         try:
             scopes = self._selected_derivation_scopes(portable=True)
             if not scopes:
@@ -1499,7 +1512,9 @@ class _DetailsPanelController:
             code = (
                 scopes.code()
                 if isinstance(scopes, SelectedSteps)
-                else selected_provenance_code(scopes, input_store=revisions)
+                else selected_provenance_code(
+                    scopes, input_store=self._manager._provenance_revisions
+                )
             )
             payload = self._selected_derivation_step_payload(scopes)
         except ReplayGraphError as exc:
@@ -1513,19 +1528,11 @@ class _DetailsPanelController:
         if payload is None:
             erlab.interactive.utils.copy_to_clipboard(code)
             return
-        if isinstance(payload.spec, SelectedSteps):
-            contents = {"selection": payload.spec.model_dump(mode="json")}
-        else:
-            contents = {
-                "provenance_spec": revisions.portable_spec(payload.spec).model_dump(
-                    mode="json"
-                )
-            }
         payload_text = json.dumps(
             {
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
                 "version": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
-                **contents,
+                "selection": payload.spec.model_dump(mode="json"),
                 "source_graph_id": payload.source_graph_id,
             },
             separators=(",", ":"),

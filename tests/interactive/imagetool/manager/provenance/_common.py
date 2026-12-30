@@ -27,6 +27,7 @@ from erlab._provenance._model import (
     file_load,
     full_data,
     recipe,
+    script,
 )
 from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
@@ -243,15 +244,13 @@ def _set_provenance_steps_clipboard(
             "version": (
                 manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION
             ),
-            "provenance_spec": {
-                "kind": "script",
-                "start_label": "Apply selected provenance steps",
-                "active_name": active_name,
-                "steps": [
-                    ReplayStep(operation=operation).model_dump(mode="json")
-                    for operation in operations
-                ],
-            },
+            "selection": manager_details_panel.SelectedSteps.from_program(
+                script(
+                    *operations,
+                    start_label="Apply selected provenance steps",
+                    active_name=active_name,
+                )
+            ).model_dump(mode="json"),
             "source_graph_id": None,
         },
         separators=(",", ":"),

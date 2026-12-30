@@ -4424,15 +4424,36 @@ class ToolProvenanceSpec(pydantic.BaseModel):
 
     def _named_input_expression(self, index: int) -> ToolProvenanceOperation | None:
         """Recognize an assignment from a single named input without executing it."""
+        if index or self.primary_input or len(self.script_inputs) != 1:
+            return None
+        expr = self._assigned_expression()
+        return (
+            None
+            if expr is None
+            else operation_from_expression(expr, primary=self.script_inputs[0].name)
+        )
+
+    def _released_primary_input(self) -> str | None:
+        """Recover the operand of a released console or clipboard assignment."""
+        primary = self.replay_primary_input
+        if len(self.steps) != 1 or (expr := self._assigned_expression()) is None:
+            return primary
+        used = self._step_input_names(self.steps[0])
+        if primary in used or not used:
+            return primary
+        if len(used) == 1:
+            return used[0]
+        match expr:
+            case ast.BinOp(left=ast.Name(id=left), right=ast.Name(id=right)) if set(
+                used
+            ) == {left, right}:
+                return left
+        return None
+
+    def _assigned_expression(self) -> ast.expr | None:
         from erlab._provenance._operations import ScriptCodeOperation
 
-        if (
-            index
-            or self.primary_input
-            or self.seed_code
-            or len(self.script_inputs) != 1
-            or not self.steps
-        ):
+        if self.seed_code or not self.steps:
             return None
         operation = self.steps[0].operation
         if not isinstance(operation, ScriptCodeOperation) or not operation.code:
@@ -4445,9 +4466,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
             case [ast.Assign(targets=[ast.Name(id=name)], value=expr)] if (
                 name == self.active_name
             ):
-                return operation_from_expression(
-                    expr, primary=self.script_inputs[0].name
-                )
+                return expr
         return None
 
     def display_rows(

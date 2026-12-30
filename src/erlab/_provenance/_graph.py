@@ -2829,23 +2829,6 @@ class ProvenanceGraph:
             and producer.inputs[0][1] == self.source_revision(update.entry_id)
         )
 
-    def layouts_between(self, first: str, last: str) -> tuple[str, ...]:
-        """Include hidden view steps only on the exact recorded primary path."""
-        chain: list[str] = []
-        steps = self._history_applications(last)
-        while steps:
-            key = steps[0].inputs[0][1]
-            if key == first:
-                return tuple(reversed(chain))
-            steps = self._history_applications(key)
-            if len(steps) != 1 or steps[0].operation.frame_action() not in (
-                "layout",
-                "storage",
-            ):
-                break
-            chain.append(key)
-        return ()
-
     def source_view_input(self, revision_id: str) -> str | None:
         """Find the accepted array used unchanged by a direct result window."""
         stored = self._revisions.get(revision_id)
@@ -5115,50 +5098,6 @@ class ProvenanceGraph:
             undo.pop_all()
         return revision_id
 
-    def bind_paste(
-        self,
-        uid: str,
-        spec: SelectedSteps | ToolProvenanceSpec,
-        *,
-        undo: ExitStack,
-        source_graph_id: str | None,
-        label: str,
-    ) -> SelectedSteps | ToolProvenanceSpec:
-        """Bind both structured and authored clipboards to the accepted destination."""
-        from erlab._provenance._document import SelectedSteps, bind_pasted_program
-        from erlab._provenance._model import compose_full_provenance
-
-        if isinstance(spec, SelectedSteps):
-            return spec
-        self._observe_inputs((uid,), undo)
-        name = "derived"
-        if uid in self and self.checkpoints is not None:
-            name = self.checkpoints.output_name(self.current_revision(uid))
-        bound = bind_pasted_program(
-            spec,
-            local=source_graph_id == self.link_id,
-            destination_name=name,
-            destination=lambda item: self.named_input(
-                uid,
-                name=item.name,
-                label=label,
-                role=item.data_role,
-                selection=item.parsed_source_spec(),
-                detached=True,
-            ),
-        )
-        if isinstance(bound, SelectedSteps) or bound.replay_primary_input is not None:
-            return bound
-        # The program must read this display, including its filter. Never turn
-        # native operations back into steps in the pasted script.
-        parent = self._program_root(self._reader_key(uid, "displayed"))
-        composed = compose_full_provenance(
-            parent, bound, script_context_names=("data", "derived")
-        )
-        if composed is None:
-            raise ValueError("The clipboard has no operations")
-        return composed
-
     def _program_root(self, key: str) -> ToolProvenanceSpec:
         """Use an exact revision at the boundary of an external program."""
         from erlab._provenance._model import ScriptInput, script
@@ -5196,6 +5135,7 @@ class ProvenanceGraph:
             provenance_code_trust_entries,
         )
 
+        self._observe_inputs((entry_id,), undo)
         local = source_graph_id == self.link_id
         selection = selection.model_copy(deep=True)
         selected = selection.lineage()
@@ -5205,9 +5145,7 @@ class ProvenanceGraph:
             for row in selected
             if isinstance(row.producer, Application)
         }
-        primary = selection.selected[-1]
-        while primary in steps:
-            primary = steps[primary].inputs[0][1]
+        primary = selection.primary
         sources = set(self._replacement_sources(entry_id))
         if local:
             for app in steps.values():
@@ -5275,8 +5213,18 @@ class ProvenanceGraph:
         # Only missing inputs need their portable ancestry. Releasing the
         # old result must never change a live reference into a file read.
         def read(key: str) -> DataRevision:
-            if local and key in self._revisions:
-                return DataRevision(key, None, False)
+            if local:
+                if key in self._revisions:
+                    return DataRevision(key, None, False)
+                # A released program can retain a checkpoint after its
+                # original window and the live graph reader have closed.
+                if self.checkpoints is not None and self.checkpoints.has_data(key):
+                    data = self.checkpoints.graph_checkpoint(key)
+                    stored = CapturedCheckpoint(entry_id, key, data).stored_revision()
+                    self._revisions[key] = stored
+                    held.append(_VisibleRevision(stored, data))
+                    undo.callback(self._revisions.pop, key, None)
+                    return stored.record
             return history.revision(key)
 
         missing = (

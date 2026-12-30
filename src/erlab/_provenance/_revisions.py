@@ -820,42 +820,83 @@ class _ProvenanceRevisionStore:
         ],
         *,
         portable: bool,
+        choose: Callable[[tuple[str, ...]], str | None] | None = None,
     ) -> SelectedSteps | list[SelectedProvenanceScope]:
         """Cut the recorded graph once for both Python and Paste."""
         from erlab._provenance._replay import ReplayGraphError
 
         graph = self.graph
-        if rows and all(row.block_revision is not None for _, _, row, _ in rows):
-            if graph is None:
-                raise ReplayGraphError("The recorded calculation is unavailable.")
-            try:
-                return SelectedSteps.capture(
-                    graph,
-                    (
-                        (
-                            typing.cast("str", row.block_revision),
-                            typing.cast("int", ref.operation_index),
-                            row.script_input_path,
-                        )
-                        for _, _, row, _ in rows
-                        if (ref := row.replay_ref) is not None
-                    ),
-                    output_name=self.output_name,
-                    input_names=lambda key: {
-                        slot: label.name for slot, label in self.input_labels(key)
-                    },
-                    portable=self.recorded_history if portable else None,
+        native = [row for _, _, row, _ in rows if row.block_revision is not None]
+        programs = [item for item in rows if item[2].block_revision is None]
+        if not native:
+            return self._program_selection(programs, portable, choose)
+        if graph is None:
+            raise ReplayGraphError("The recorded calculation is unavailable.")
+
+        # A program can end at any input of the native selection. Attach
+        # its selected rows at that use, before walking the recorded edges.
+        prefixes = {}
+        while programs:
+            first = min(programs, key=lambda item: len(item[2].script_input_path))
+            path = first[2].script_input_path
+            branch = [
+                item
+                for item in programs
+                if item[2].script_input_path[: len(path)] == path
+            ]
+            programs = [
+                item
+                for item in programs
+                if item[2].script_input_path[: len(path)] != path
+            ]
+            part = self._program_selection(branch, portable, choose)
+            if not part:
+                return []
+            key = branch[-1][2].revision_id
+            if not isinstance(part, SelectedSteps) or key is None:
+                raise ReplayGraphError(
+                    "Select connected steps that produce one result."
                 )
-            except (ValueError, KeyError) as exc:
-                raise ReplayGraphError(str(exc)) from exc
+            prefixes[path, key] = part
+        try:
+            return SelectedSteps.capture(
+                graph,
+                (
+                    (
+                        typing.cast("str", row.block_revision),
+                        typing.cast("int", ref.operation_index),
+                        row.script_input_path,
+                    )
+                    for row in native
+                    if (ref := row.replay_ref) is not None
+                ),
+                prefixes=prefixes,
+                output_name=self.output_name,
+                input_names=lambda key: {
+                    slot: label.name for slot, label in self.input_labels(key)
+                },
+                portable=self.recorded_history if portable else None,
+            )
+        except (ValueError, KeyError) as exc:
+            raise ReplayGraphError(str(exc)) from exc
+
+    def _program_selection(
+        self,
+        rows: Sequence[
+            tuple[
+                tuple[int, ...], str, _ProvenanceDisplayRow, ToolProvenanceSpec | None
+            ]
+        ],
+        portable: bool,
+        choose: Callable[[tuple[str, ...]], str | None] | None,
+    ) -> SelectedSteps | list[SelectedProvenanceScope]:
+        from erlab._provenance._replay import ReplayGraphError
 
         selected: list[
             tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]
         ] = []
         selected_refs: dict[
-            tuple[
-                str, str, tuple[int, ...], _ProvenanceStepRef, str | None, str | None
-            ],
+            tuple[str, str, tuple[int, ...], _ProvenanceStepRef, str | None],
             ToolProvenanceSpec,
         ] = {}
         # Fragments of authored code keep their order in the program. Insert
@@ -864,8 +905,6 @@ class _ProvenanceRevisionStore:
             rows, key=lambda item: (*item[0], float("inf"))
         ):
             ref = typing.cast("_ProvenanceStepRef", row.replay_ref)
-            if row.block_revision is not None:
-                spec = self.recorded_spec(row.block_revision)
             if spec is None or (operation := spec._operation_for_ref(ref)) is None:
                 raise ReplayGraphError(
                     "The selected step has changed. Select it again."
@@ -881,7 +920,6 @@ class _ProvenanceRevisionStore:
                 row.script_input_path,
                 ref,
                 row.revision_id,
-                row.block_revision,
             )
             if identity in selected_refs:
                 if selected_refs[identity] != spec:
@@ -890,52 +928,40 @@ class _ProvenanceRevisionStore:
                     )
                 continue
             selected_refs[identity] = spec
-            if selected and selected[-1][0] == uid and row.block_revision is not None:
-                # Keep a hidden layout only when it connects two selected steps.
-                previous = selected[-1][2]
-                first = previous.block_revision or previous.revision_id
-                if first is not None and first != row.block_revision:
-                    if graph is None:
-                        raise ReplayGraphError("The recorded layout is unavailable.")
-                    layouts = graph.layouts_between(first, row.block_revision)
-                    for depth, key in enumerate(layouts):
-                        layout = self.recorded_spec(key)
-                        if layout is None:
-                            raise ReplayGraphError(
-                                "The recorded layout is unavailable."
-                            )
-                        link = replace(
-                            row,
-                            block_revision=key,
-                            revision_id=key,
-                            script_input_path=(
-                                *row.script_input_path,
-                                *((0,) * (len(layouts) - depth)),
-                            ),
-                            replay_ref=replace(ref, operation_index=0),
-                        )
-                        selected.append((uid, layout, link, layout.steps[0]))
-            if row.is_display_filter:
-                # Replay both axis changes with the filter.
-                for index, step in enumerate(spec.steps):
-                    replay = replace(
-                        row, replay_ref=replace(ref, operation_index=index)
-                    )
-                    selected.append((uid, spec, replay, step))
-                continue
             step = (
                 spec.steps[typing.cast("int", ref.operation_index)]
                 if spec.kind in {"script", "file"}
                 else ReplayStep(operation=operation)
             )
             selected.append((uid, spec, row, step))
-        return self._program_scopes(selected)
+        scopes = self._program_scopes(selected, choose)
+        if not scopes:
+            return []
+        if any(
+            scope.input_scopes.get(scope.spec.replay_primary_input or "") != i - 1
+            for i, scope in enumerate(scopes)
+            if i
+        ):
+            # Several independent notebook results have no single Paste target.
+            return scopes
+        try:
+            return SelectedSteps.from_scopes(
+                tuple(
+                    scope._replace(spec=self.portable_spec(scope.spec))
+                    if portable
+                    else scope
+                    for scope in scopes
+                )
+            )
+        except (KeyError, ValueError) as error:
+            raise ReplayGraphError(str(error)) from error
 
     def _program_scopes(
         self,
         program_steps: Sequence[
             tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]
         ],
+        choose: Callable[[tuple[str, ...]], str | None] | None,
     ) -> list[SelectedProvenanceScope]:
         """Connect the selected groups of an external or released program."""
         from erlab._provenance._replay import (
@@ -952,7 +978,6 @@ class _ProvenanceRevisionStore:
                     entry[0],
                     entry[2].scope,
                     entry[2].script_input_path,
-                    entry[2].block_revision,
                 ),
             )
         ]
@@ -969,6 +994,22 @@ class _ProvenanceRevisionStore:
             source_name = (
                 _direct_replay_source_name(prefix) if not prefix.operations else None
             )
+            if not prefix.operations and not prefix.seed_code and spec.replay_inputs:
+                source_name = spec.replay_primary_input
+                if source_name is None:
+                    names = tuple(
+                        dict.fromkeys(
+                            n
+                            for _, _, _, step in rows
+                            for n in spec._step_input_names(step)
+                        )
+                    )
+                    if len(names) == 1:
+                        source_name = names[0]
+                    elif names and (
+                        choose is None or (source_name := choose(names)) is None
+                    ):
+                        return []
             input_name = source_name or prefix.active_name or "data"
             output_name = (
                 spec._prefix_through_ref(
@@ -986,7 +1027,9 @@ class _ProvenanceRevisionStore:
                 ),
                 input_name=input_name,
                 output_name=output_name,
-                input_alias=prefix.active_name if source_name is not None else None,
+                input_alias=prefix.active_name
+                if source_name is not None and prefix.seed_code
+                else None,
                 script_inputs=spec.replay_inputs,
             )
 

@@ -11,6 +11,7 @@ from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
+from erlab._provenance._document import SelectedSteps
 from erlab._provenance._model import (
     FileDataSelection,
     ReplayStep,
@@ -2437,10 +2438,19 @@ def test_script_reads_shared_recorded_file_once(
                 copied = manager_details_panel._provenance_step_clipboard_payload(
                     QtWidgets.QApplication.clipboard().mimeData()
                 ).spec
+                from erlab._provenance._recorded_code import _emit_recorded_lineage
+
+                output = copied.output_name
+                code = _emit_recorded_lineage(
+                    copied.history.lineage(),
+                    output_name=output,
+                    source_names={copied.primary: "left"},
+                    scripts=copied.history.scripts,
+                )
             else:
                 portable = node.imagetool._portable_provenance(spec)
                 copied = parse_tool_provenance_spec(portable.model_dump(mode="json"))
-            code, output = copied.display_code(), copied.active_name
+                code, output = copied.display_code(), copied.active_name
         # Paste substitutes the destination for the selected primary input.
         values = {"left": scan} if export == "clipboard" else {}
         xr.testing.assert_equal(_exec_generated_code(code, values)[output], scan * 3)
@@ -2537,7 +2547,8 @@ def test_pasted_script_keeps_both_managers_recorded_files(
         node = receiver._node_for_target(0)
         receiver._provenance_edit_controller._paste_steps_into_node(
             node,
-            parse_tool_provenance_spec(copied),
+            SelectedSteps.from_program(parse_tool_provenance_spec(copied)),
+            review=lambda _entries: None,
             source_graph_id=sender_id,
         )
         expected = target + scan * 2
@@ -2553,8 +2564,7 @@ def test_pasted_script_keeps_both_managers_recorded_files(
         tools = ToolsNamespace(receiver)
         tools.itool(tools[0] + 1, manager=True, execute=False)
         continued = receiver._operations.portable_history(receiver._node_for_target(1))
-        (program,) = continued.scripts.values()
-        assert program.recorded_inputs is None
+        assert not continued.scripts
         assert len(continued.revisions) == 4
         output = continued.as_spec()
         code = output.display_code()
@@ -2563,7 +2573,7 @@ def test_pasted_script_keeps_both_managers_recorded_files(
         )
 
     restored = parse_tool_provenance_spec(saved)
-    assert len(restored.recorded_inputs.roots) == 2
+    assert len(restored._recording.revisions) == 3
     code = restored.display_code()
     assert code.count("read_file_version(") == 2
     xr.testing.assert_equal(

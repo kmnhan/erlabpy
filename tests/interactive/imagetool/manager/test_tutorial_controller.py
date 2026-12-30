@@ -254,7 +254,7 @@ def test_tutorial_sequence_has_stable_forward_only_ids(monkeypatch, qtbot) -> No
 
 def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -> None:
     from erlab._provenance import _kspace_conversion
-    from erlab._provenance._model import ReplayStep, stamp_operation_group
+    from erlab._provenance._model import stamp_operation_group
     from erlab._provenance._operations import (
         AffineCoordOperation,
         KspaceConvertOperation,
@@ -278,16 +278,19 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
         *grouped,
     )
 
+    def selection(operations):
+        return _details_panel.SelectedSteps.from_program(
+            erlab.interactive.imagetool.provenance.script(
+                *operations,
+                start_label="Apply selected provenance steps",
+                active_name="example_map",
+            )
+        )
+
     class _DetailsPanel:
         @staticmethod
         def _selected_derivation_step_payload():
-            return _details_panel.CopiedSteps(
-                spec=erlab.interactive.imagetool.provenance.script(
-                    *expected,
-                    start_label="Apply selected provenance steps",
-                    active_name="example_map",
-                ),
-            )
+            return _details_panel.CopiedSteps(selection(expected))
 
     manager._details_panel = _DetailsPanel()
     monkeypatch.setattr(controller, "_reusable_operations_selected", lambda: True)
@@ -296,15 +299,7 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
         payload = {
             "type": _details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
             "version": _details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
-            "provenance_spec": {
-                "kind": "script",
-                "start_label": "Apply selected provenance steps",
-                "active_name": "example_map",
-                "steps": [
-                    ReplayStep(operation=operation).model_dump(mode="json")
-                    for operation in operations
-                ],
-            },
+            "selection": selection(operations).model_dump(mode="json"),
         }
         mime_data = QtCore.QMimeData()
         mime_data.setData(

@@ -8,6 +8,7 @@ import pytest
 import xarray as xr
 
 import erlab
+from erlab._provenance._document import SelectedSteps
 from erlab._provenance._operations import BoxcarFilterOperation, ThinOperation
 from erlab._provenance._revisions import _RevisionCheckpointSource
 from erlab.interactive import _persistence_constants
@@ -55,8 +56,10 @@ def _thin_console_result(qtbot, manager, tools, action):
     elif action == "paste":
         manager._provenance_edit_controller._paste_steps_into_node(
             result,
-            script(
-                ThinOperation(mode="per_dim", factors={"eV": 2}), start_label="Scan"
+            SelectedSteps.from_program(
+                script(
+                    ThinOperation(mode="per_dim", factors={"eV": 2}), start_label="Scan"
+                )
             ),
         )
     else:
