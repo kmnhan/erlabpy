@@ -28,7 +28,7 @@ import xarray as xr
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
-from erlab._provenance._checkpoint import _read_versioned_file
+from erlab._provenance._checkpoint import _read_versioned_file, checkpoint_data
 from erlab._provenance._document import RecordedHistory
 from erlab._provenance._files import (
     _capture_loader_file,
@@ -452,6 +452,10 @@ class BaseImageTool(QtWidgets.QMainWindow):
         """
         managed = kwargs.get("_in_manager", False)
         data = self.slicer_area._persistence_data()
+        if kwargs.pop("_detach_workspace", False):
+            data = checkpoint_data(data)
+            for variable in (data.variable, *data.coords.variables.values()):
+                variable.encoding.pop("source", None)
         kwargs["state"] = self.slicer_area._slicer_state(include_filter=not managed)
         new_tool = self.__class__(data.copy(deep=False), **kwargs)
         if not managed:

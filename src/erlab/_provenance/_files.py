@@ -1118,6 +1118,10 @@ class _FileInput:
     call: FileReplayCall | None
 
 
+def _should_auto_compute(data: xr.DataArray, threshold_mb: int) -> bool:
+    return data.chunks is not None and data.nbytes < threshold_mb * 1_000_000
+
+
 @dataclass(frozen=True)
 class _PreparedInputData:
     """One incoming frame and the loader choices supplied with it."""
@@ -1138,7 +1142,7 @@ class _PreparedInputData:
             image_data(self.data, capture=capture), self.radian_coords
         )
         steps = self.operations
-        if data.chunks is not None and data.nbytes < threshold_mb * 1_000_000:
+        if _should_auto_compute(data, threshold_mb):
             data = data.compute()
             if self.file_path is not None:
                 from erlab._provenance._operations import ComputeOperation

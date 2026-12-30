@@ -14,6 +14,7 @@ import erlab
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.slicer
 from erlab._provenance import _kspace_memory
+from erlab._provenance._files import _should_auto_compute
 from erlab._provenance._graph import BatchCalculationError, notify_after_commit
 from erlab._provenance._model import (
     ScriptInput,
@@ -858,15 +859,28 @@ class _ActionsController:
     ) -> int | str:
         node = self._manager._node_for_target(target)
         new_target: int | str | None = None
+        detach = False
         try:
             if node.is_imagetool:
                 provenance_spec = node.persistence_provenance_spec
-                duplicated_window = self._manager.get_imagetool(target).duplicate(
+                window = self._manager.get_imagetool(target)
+                # An independent copy of a small scan can release the workspace.
+                # A copied revision still needs the original graph inputs.
+                detach = (
+                    bool(node._workspace_sources)
+                    and node.uid not in self._manager._operations.graph
+                    and _should_auto_compute(
+                        window.slicer_area._data,
+                        erlab.interactive.options.model.io.dask.compute_threshold,
+                    )
+                )
+                duplicated_window = window.duplicate(
                     _in_manager=True,
+                    _detach_workspace=detach,
                     _filter_checkpoint=self._manager._operations.filter_checkpoint(
                         node.uid
                     ),
-                    _accepted_image=node.uid in self._manager._operations.graph,
+                    _accepted_image=True,
                 )
                 if isinstance(node, _ImageToolWrapper):
                     new_target = self._manager.add_imagetool(
@@ -945,6 +959,7 @@ class _ActionsController:
             duplicated_node._workspace_sources = {
                 path: access.retain()
                 for path, access in node._workspace_sources.items()
+                if not detach
             }
             self._manager._workspace_controller._sync_node_workspace_sources(
                 duplicated_node
