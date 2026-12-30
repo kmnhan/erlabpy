@@ -450,7 +450,7 @@ def test_reload_shared_calculation_is_atomic(
         _assert_image(tools[indices[1]].data, (updated * 2).isel(z=4))
 
 
-@pytest.mark.parametrize("origin", ["manager", "window", "disk"])
+@pytest.mark.parametrize("origin", ["manager", "window", "disk", "tool", "tool-disk"])
 def test_reload_plans_the_accepted_read_once(
     qtbot, manager_context, monkeypatch, inputs, tmp_path, origin
 ):
@@ -460,6 +460,11 @@ def test_reload_plans_the_accepted_read_once(
         tools.itool(-tools[0], manager=True, execute=False)
         area = manager.get_imagetool(1).slicer_area
         select_tools(manager, [1])
+        if origin in ("tool", "tool-disk"):
+            area.images[0].open_in_dtool()
+            child = manager.get_childtool(
+                manager._node_for_target(1)._childtool_indices[0]
+            )
         updated = _scan(21)
         path = tmp_path / "updated.nc"
         updated.to_netcdf(path, engine="h5netcdf")
@@ -488,8 +493,14 @@ def test_reload_plans_the_accepted_read_once(
             manager.reload_selected()
         elif origin == "window":
             area.reload()
-        else:
+        elif origin == "disk":
             area._request_disk_reload()
+        else:
+            if origin == "tool":
+                assert child.reload_source_data()
+            else:
+                child._request_disk_reload()
+            _assert_image(child.tool_data, -updated.transpose(*child.tool_data.dims))
 
         _assert_image(tools[0].data, updated)
         _assert_image(tools[1].data, -updated)
