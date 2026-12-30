@@ -581,8 +581,9 @@ def test_reload_plans_the_accepted_read_once(
         assert calls == ["plan", "read"]
 
 
+@pytest.mark.parametrize("accept", [False, True])
 def test_disk_reload_waits_for_the_edited_calculation_before_confirmation(
-    qtbot, manager_context, inputs, monkeypatch
+    qtbot, manager_context, inputs, monkeypatch, accept
 ):
     from erlab._provenance._calculation import Calculation
 
@@ -612,15 +613,17 @@ def test_disk_reload_waits_for_the_edited_calculation_before_confirmation(
             active = graph.pending_request(editor)
             reviews.append((active, set(windows), set(files)))
             # Approval of a previous calculation cannot authorize its replacement.
-            return active is not None
+            return active is not None or accept
 
+        before = graph.current_revision(source.uid)
         monkeypatch.setattr(graph, "_read_file", read)
         graph.request_reloads((editor,), confirm=confirm)
         run()
         graph.finish_worker(job)
         qtbot.wait_until(lambda: bool(reads) or any(job is None for job, *_ in reviews))
-        assert not reads
+        assert reads == ([str(inputs[0])] if accept else [])
         assert reviews == [(None, {editor, source.uid}, {str(inputs[0])})]
+        assert (graph.current_revision(source.uid) != before) is accept
 
 
 def test_reload_discards_a_changed_request_before_reading(

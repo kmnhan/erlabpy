@@ -108,6 +108,8 @@ if typing.TYPE_CHECKING:
         _ProvenanceRevisionStore,
     )
 
+    _ConfirmReload = Callable[[Sequence[str], Sequence[str]], bool]
+
 
 DependencyStatus = typing.Literal["current", "changed", "missing"]
 
@@ -533,6 +535,7 @@ class _Update:
     also_open: tuple[str, ...] = ()
     automatic: bool = False
     submitted: _ToolStep | CheckpointStep | None = None
+    confirm: _ConfirmReload | None = None
 
 
 @dataclass(slots=True)
@@ -8039,7 +8042,7 @@ class ProvenanceGraph:
         *,
         reloaded: set[str] | None = None,
         continuations: Sequence[str] = (),
-        confirm: Callable[[Sequence[str], Sequence[str]], bool] | None = None,
+        confirm: _ConfirmReload | None = None,
     ) -> tuple[bool, bool]:
         """Report success and whether any dependents had to wait."""
         host = self._resources
@@ -8105,6 +8108,7 @@ class ProvenanceGraph:
                                     ),
                                 ),
                                 also_open=group.also_open,
+                                confirm=confirm,
                             )
                             success &= self._run_request(command, group.plan)
                     if uid not in done:
@@ -8172,7 +8176,7 @@ class ProvenanceGraph:
         reloaded: Collection[str] = (),
         children: Mapping[str, Mapping[str, bool]] | None = None,
         resources: ExitStack | None = None,
-        confirm: Callable[[Sequence[str], Sequence[str]], bool] | None = None,
+        confirm: _ConfirmReload | None = None,
     ) -> Iterator[_ReloadGroup]:
         """Resolve a selection once, including hidden and closed inputs."""
         for batch, prerequisites in self._reload_stages(targets):
@@ -8180,12 +8184,12 @@ class ProvenanceGraph:
             if self.needs_editor(uid):
                 yield _ReloadGroup(batch, frozenset(prerequisites[uid]), (), None)
                 continue
-            additional = tuple(
-                child
+            waiting = {
+                child: stage
                 for item in batch
                 for child, stage in (children or {}).get(item, {}).items()
-                if stage
-            )
+            }
+            additional = tuple(child for child, stage in waiting.items() if stage)
             if resources is not None and self._resources is not None:
                 for target in (*batch, *additional):
                     if target not in self:
@@ -8199,6 +8203,18 @@ class ProvenanceGraph:
                 reloaded_uids=reloaded,
                 resources=resources,
             )
+            if confirm is not None and self._running:
+                # One disk dialog covers this batch. A running editor can still
+                # change its scope. Queue the request, never its approval.
+                pending = _Update(
+                    uid,
+                    "reload",
+                    confirm=confirm,
+                    reloaded_uids=set(reloaded),
+                    additional=(*batch[1:], *waiting),
+                )
+                if self._wait_for_worker(pending, plan):
+                    raise CancelledError
             groups = tuple(plan.reload_groups(batch, prerequisites))
             if self._resources is not None:
                 windows: dict[str, None] = {}
@@ -9007,6 +9023,31 @@ class ProvenanceGraph:
             self.abort_tool(job.request)
         return self._run(_Update(uid, "refresh", submitted=edit))
 
+    def _wait_for_worker(
+        self, command: _Update, plan: _Plan, *, registering: bool = False
+    ) -> bool:
+        """Retain the request when one of its inputs has an unfinished edit."""
+        uid = command.entry_id
+        for target in plan.observed:
+            job = self._running.get(target)
+            if job is None:
+                continue
+            if registering:
+                raise ValueError("Cannot attach a tool while its source is running")
+            if command.submitted is not None and target != uid:
+                # Pinned operands do not depend on a parent's pending job.
+                # A change to the parent still invalidates our read set.
+                continue
+            # Wait for the editor to release its run before refreshing
+            # the same calculation. An edit can change the operation.
+            # Preserve manual requests when Auto joins the same work.
+            if command.automatic:
+                job.pending.waiting.setdefault(uid, command)
+            else:
+                job.pending.waiting[uid] = command
+            return True
+        return False
+
     def _run(
         self,
         command: _Update,
@@ -9064,23 +9105,9 @@ class ProvenanceGraph:
                 if any(self._entries[key].preview_unavailable for key in plan.blocked):
                     raise ValueError(_NO_TOOL_RESULT)
                 raise ValueError("Enable refitting or run the calculation in the tool")
-            for target in plan.observed:
-                job = self._running.get(target)
-                if job is None:
-                    continue
-                if registration is not None:
-                    raise ValueError("Cannot attach a tool while its source is running")
-                if command.submitted is not None and target != uid:
-                    # Pinned operands do not depend on a parent's pending job.
-                    # A change to the parent still invalidates our read set.
-                    continue
-                # Wait for the editor to release its run before refreshing
-                # the same calculation. An edit can change the operation.
-                # Preserve manual requests when Auto joins the same work.
-                if command.automatic:
-                    job.pending.waiting.setdefault(uid, command)
-                else:
-                    job.pending.waiting[uid] = command
+            if self._wait_for_worker(
+                command, plan, registering=registration is not None
+            ):
                 return None
             result = _Evaluation(sources=plan.sources, registration=registration)
             if registration is not None:
@@ -9172,7 +9199,13 @@ class ProvenanceGraph:
                 command.automatic and not self._entries[target].auto
             ):
                 continue
-            if target in self._stale or command.mode == "reload":
+            if command.confirm is not None:
+                self.request_reloads(
+                    (target, *command.additional),
+                    reloaded=command.reloaded_uids,
+                    confirm=command.confirm,
+                )
+            elif target in self._stale or command.mode == "reload":
                 self._run_request(command)
 
     def _run_request(self, command: _Update, plan: _Plan | None = None) -> bool:
