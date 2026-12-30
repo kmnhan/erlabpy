@@ -5439,29 +5439,9 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             )
         else:
             self.reload_data_action.setText("&Reload Data")
-            self._refresh_reload_tooltip()
-
-    def _refresh_reload_tooltip(self) -> str | None:
-        reason = None
-        if (node := self._managed_node) is not None:
-            try:
-                reason = node.reload_unavailable_reason()
-            except Exception:
-                logger.exception(
-                    "Could not check the reload source for %s", self.tool_name
-                )
-                reason = (
-                    "Could not check the source data. Reopen the source and try again."
-                )
-        elif self._input_resolver is None:
-            reason = (
-                "This tool does not have a recorded reload source. Reopen or "
-                "recreate it from reloadable ImageTool data to enable reload."
+            self.reload_data_action.setToolTip(
+                "Reload data from its saved files, parent, or inputs"
             )
-        self.reload_data_action.setToolTip(
-            reason or "Reload data from its saved files, parent, or inputs"
-        )
-        return reason
 
     def finalize_source_refresh(self) -> None:
         """Complete a callback tool's deferred input update."""
@@ -5629,9 +5609,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         if not qt_is_valid(self.reload_data_action) or (
             self._managed_node is None and self._input_resolver is None
         ):
-            return False
-        if (reason := self._refresh_reload_tooltip()) is not None:
-            _show_reload_unavailable_dialog(self, reason)
             return False
         if (node := self._managed_node) is not None:
             return node.reload_source_data()

@@ -9632,16 +9632,7 @@ def test_managed_child_tool_shows_reload_reason_without_reloadable_ancestor(
         assert reload_action.isVisible()
         assert not reload_action.isEnabled()
         assert not child.reload_source_data()
-        assert unavailable_reasons.pop() == reload_action.toolTip()
-
-        def unavailable():
-            raise RuntimeError("source closed")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(child_node, "reload_unavailable_reason", unavailable)
-            assert not child.reload_source_data()
-            assert unavailable_reasons.pop() == reload_action.toolTip()
-        assert not manager._reload_source_chain_for_child(child_uid)
+        assert unavailable_reasons == [child_node.reload_unavailable_reason()]
 
         updated = test_data.copy(deep=True)
         updated.data = np.asarray(updated.data) + 100.0

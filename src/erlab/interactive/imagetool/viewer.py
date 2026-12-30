@@ -3582,13 +3582,14 @@ class ImageSlicerArea(QtWidgets.QWidget):
             return data, kwargs, None
         raise RuntimeError("Data cannot be reloaded")
 
-    def _reload(self) -> bool:
-        """Reload the displayed data and return whether the reload succeeded."""
+    def _reload(self, *, explain: bool = False) -> bool:
+        """Run one reload request. The Manager reports its own failures."""
         if managed := self._managed_reload_target():
             manager, target = managed
-            return manager._reload_source_chain_for_child(
-                manager._node_for_target(target).uid
-            )
+            return manager._node_for_target(target).reload_source_data()
+        if explain and (reason := self._local_reload_unavailable_reason()) is not None:
+            erlab.interactive.utils._show_reload_unavailable_dialog(self, reason)
+            return False
         return self._reload_local()
 
     def _reload_local(self) -> bool:
@@ -3689,11 +3690,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         --------
         :attr:`reloadable`
         """
-        reason = self._reload_unavailable_reason()
-        if reason is not None:
-            erlab.interactive.utils._show_reload_unavailable_dialog(self, reason)
-            return
-        self._reload()
+        self._reload(explain=True)
 
     def update_values(
         self, values: npt.NDArray | xr.DataArray, update: bool = True

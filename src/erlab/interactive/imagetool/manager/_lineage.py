@@ -455,11 +455,6 @@ class _LineageController:
             return "The selected item is no longer available. Select an open item."
         return self._manager._operations.graph.reload_problem(uid)
 
-    def _reload_source_chain_for_child(self, uid: str) -> bool:
-        return self._reload_unavailable_reason_for_target(
-            uid
-        ) is None and self._reload_target(uid)
-
     def _reload_target(self, target: int | str) -> bool:
         uid = self._manager._node_for_target(target).uid
         success, _ = self._manager._operations.graph.request_reloads((uid,))

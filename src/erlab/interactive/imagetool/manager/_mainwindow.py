@@ -2629,10 +2629,6 @@ class ImageToolManager(_ImageToolManagerBase):
     def _reload_unavailable_reason_for_target(self, target: int | str) -> str | None:
         return self._lineage_controller._reload_unavailable_reason_for_target(target)
 
-    def _reload_source_chain_for_child(self, uid: str) -> bool:
-        """Reload the source chain requested by an attached ImageTool."""
-        return self._lineage_controller._reload_source_chain_for_child(uid)
-
     def show_selected_source_updates(self) -> None:
         self._lineage_controller.show_selected_source_updates()
 
