@@ -581,6 +581,48 @@ def test_reload_plans_the_accepted_read_once(
         assert calls == ["plan", "read"]
 
 
+def test_disk_reload_waits_for_the_edited_calculation_before_confirmation(
+    qtbot, manager_context, inputs, monkeypatch
+):
+    from erlab._provenance._calculation import Calculation
+
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs[:1])
+        manager.get_imagetool(0).slicer_area.images[0].open_in_dtool()
+        source = manager._node_for_target(0)
+        editor = source._childtool_indices[0]
+        graph = manager._operations.graph
+        jobs = []
+        with monkeypatch.context() as patch:
+            patch.setattr(Calculation, "synchronous", False)
+            patch.setattr(
+                graph, "_schedule_tool", lambda job, run: jobs.append((job, run))
+            )
+            graph.apply_tool(editor, *graph.tool_steps(editor))
+        ((job, run),) = jobs
+        reviews = []
+        reads = []
+        load = graph._read_file
+
+        def read(file, call):
+            reads.append(file.path)
+            return load(file, call)
+
+        def confirm(windows, files):
+            active = graph.pending_request(editor)
+            reviews.append((active, set(windows), set(files)))
+            # Approval of a previous calculation cannot authorize its replacement.
+            return active is not None
+
+        monkeypatch.setattr(graph, "_read_file", read)
+        graph.request_reloads((editor,), confirm=confirm)
+        run()
+        graph.finish_worker(job)
+        qtbot.wait_until(lambda: bool(reads) or any(job is None for job, *_ in reviews))
+        assert not reads
+        assert reviews == [(None, {editor, source.uid}, {str(inputs[0])})]
+
+
 def test_reload_discards_a_changed_request_before_reading(
     manager_context, qtbot, inputs, accept_dialog, monkeypatch
 ):
