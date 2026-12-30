@@ -276,6 +276,27 @@ def test_released_image_boundary(
         _check_export(manager, monkeypatch, index, expected)
 
 
+def test_reload_a_released_scan_after_its_dtype_changes(
+    manager_context, inputs, released, tmp_path, monkeypatch
+):
+    with manager_context() as manager:
+        _open(manager, released)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 5000, manager=True, execute=False)
+        index = manager.ntools - 1
+        # The released loader stored a relative name. The first Reload
+        # records the actual file version and the new image conversion.
+        scan = _scan().astype("int16")
+        updated = tmp_path / "updated.nc"
+        scan.to_netcdf(updated, engine="h5netcdf")
+        updated.replace(inputs[0])
+        assert manager._operations.update(tools[index].uid, reload=True)
+        expected = scan.astype(float) * 5000
+        _check_export(manager, monkeypatch, index, expected)
+        _reopen(manager, tmp_path / "reloaded.itws")
+        _check_export(manager, monkeypatch, index, expected)
+
+
 @pytest.mark.parametrize("origin", ["native", "released", "transferred", "authored"])
 def test_paste_uses_target(
     manager_context, qtbot, inputs, released, monkeypatch, origin
