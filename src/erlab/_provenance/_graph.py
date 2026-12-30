@@ -8222,12 +8222,15 @@ class ProvenanceGraph:
                 for group in groups:
                     if group.plan is None:
                         raise RuntimeError("Missing the selected calculations")
-                    scope = tuple(self._reload_scope(group.plan))
-                    paths = [item for item in scope if isinstance(item, str)]
-                    for key in group.entries:
-                        if issue := self._reload_problem(key, paths):
-                            self._resources.show_reload_problem(issue)
-                            raise CancelledError
+                    paths: dict[str, None] = {}
+                    for item in self._reload_scope(group.plan):
+                        if isinstance(item, str):
+                            paths[item] = None
+                        elif confirm is not None:
+                            windows[item.entry_id] = None
+                    if issue := self._reload_problem(group.entries, paths):
+                        self._resources.show_reload_problem(issue)
+                        raise CancelledError
                     if confirm is None:
                         continue
                     if not paths:
@@ -8236,12 +8239,7 @@ class ProvenanceGraph:
                             "inputs."
                         )
                         raise CancelledError
-                    windows.update(
-                        dict.fromkeys(
-                            item.entry_id for item in scope if isinstance(item, Follow)
-                        )
-                    )
-                    files.update(dict.fromkeys(paths))
+                    files.update(paths)
                 if (
                     confirm is not None
                     and (
@@ -8306,48 +8304,58 @@ class ProvenanceGraph:
         return next(self.reload_paths(uid), None) is not None
 
     def reload_problem(self, uid: str) -> str | None:
-        return self._reload_problem(uid, self.reload_paths(uid))
+        return self._reload_problem((uid,), self.reload_paths(uid))
 
-    def _reload_problem(self, uid: str, paths: Iterable[str]) -> str | None:
-        if self._resources is not None and (
-            problem := self._resources.extension_problem(uid)
-        ):
-            return problem
-        if not self.has_calculation(uid):
-            if (selection := self.declared_selection(uid)) is not None:
-                return self._reload_problem(selection.source.entry_id, paths)
-            if (inputs := self.editor_inputs(uid)) is not None:
-                if not inputs:
-                    return "This tool does not have recorded source inputs."
-                return self.plan_inputs(
-                    inputs, target_node_uid=uid, mode="reload"
-                ).unavailable_reason
-            spec = self.initial_program(uid)
-            if spec is None:
-                if (local := self._session_file(uid)) is not None:
-                    return (
-                        None
-                        if local.path.exists()
-                        else f"Restore the missing file {local.path!s}, then reload."
-                    )
-                return "This data does not have a reloadable source."
-            if (
-                spec.kind == "script"
-                and not spec.replay_inputs
-                and spec.file_load_source is None
+    def _reload_problem(
+        self, targets: Sequence[str], paths: Iterable[str]
+    ) -> str | None:
+        calculations = []
+        for uid in targets:
+            if self._resources is not None and (
+                problem := self._resources.extension_problem(uid)
             ):
-                return "This result has no recorded inputs."
-            return self.plan_inputs(
-                (), target_node_uid=uid, program=spec
-            ).unavailable_reason
-        has_file = False
-        for path in paths:
-            has_file = True
-            if not pathlib.Path(path).is_file():
-                return f"Restore the missing file {path!r}, then reload."
-        if not has_file and self.tracked_inputs(uid):
-            return "This tool has no reloadable source. Reopen the source data."
+                return problem
+            if self.has_calculation(uid):
+                calculations.append(self._entries[uid])
+            elif problem := self._initial_reload_problem(uid):
+                return problem
+        if calculations:
+            has_file = False
+            for path in paths:
+                has_file = True
+                if not pathlib.Path(path).is_file():
+                    return f"Restore the missing file {path!r}, then reload."
+            if not has_file and any(entry.tracked_inputs for entry in calculations):
+                return "This tool has no reloadable source. Reopen the source data."
         return None
+
+    def _initial_reload_problem(self, uid: str) -> str | None:
+        if (selection := self.declared_selection(uid)) is not None:
+            return self.reload_problem(selection.source.entry_id)
+        if (inputs := self.editor_inputs(uid)) is not None:
+            if not inputs:
+                return "This tool does not have recorded source inputs."
+            return self.plan_inputs(
+                inputs, target_node_uid=uid, mode="reload"
+            ).unavailable_reason
+        spec = self.initial_program(uid)
+        if spec is None:
+            if (local := self._session_file(uid)) is not None:
+                return (
+                    None
+                    if local.path.exists()
+                    else f"Restore the missing file {local.path!s}, then reload."
+                )
+            return "This data does not have a reloadable source."
+        if (
+            spec.kind == "script"
+            and not spec.replay_inputs
+            and spec.file_load_source is None
+        ):
+            return "This result has no recorded inputs."
+        return self.plan_inputs(
+            (), target_node_uid=uid, program=spec
+        ).unavailable_reason
 
     def _reload_route(self, entry_id: str) -> tuple[str, bool]:
         """Return the source and whether a selection can run in the same plan."""
