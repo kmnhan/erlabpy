@@ -445,6 +445,18 @@ def test_input_plan_rejects_missing_captured_input() -> None:
     assert plan.unavailable_reason is not None
 
 
+def test_input_plan_rejects_a_self_reference_and_a_closed_live_input():
+    graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
+    graph.add_source("owner", xr.DataArray([0.0]))
+    owner = ScriptInput(name="data", node_uid="owner")
+    assert graph.plan_inputs((owner,), target_node_uid="owner").unavailable_reason
+    assert not graph.plan_inputs((owner,), target_node_uid="other").unavailable_reason
+    graph.remove_entry("owner")
+    plan = graph.plan_inputs((owner,), target_node_uid="other", allow_recorded=False)
+    assert plan.unavailable_reason
+    assert not plan.actions
+
+
 def test_input_plan_checks_syntax_even_with_available_inputs() -> None:
     graph = ProvenanceGraph(checkpoints=_ProvenanceRevisionStore())
     graph.add_source("source", xr.DataArray([0.0]))
@@ -11934,6 +11946,46 @@ def test_hidden_rename_skips_image_reads(manager_context, request):
         assert not tasks
         assert node.current_source_data().name == "cut"
         assert node.current_source_data().chunks == scan.chunks
+
+
+def test_failed_promotion_restores_the_child_and_its_inputs(
+    manager_context, monkeypatch
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "eV"))
+    spec = full_data(AssignAttrsOperation(attrs={"sample": "A"}))
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        parent = manager._node_for_target(0)
+        uid = manager.add_imagetool_child(
+            itool(spec.apply(scan), manager=False, execute=False),
+            0,
+            show=False,
+            source_spec=spec,
+        )
+        graph = manager._operations.graph
+        child = manager._node_for_target(uid)
+        window = child.imagetool
+        before = graph.declared_inputs(uid)
+        assert before
+        assert graph.follows(uid, parent.uid)
+
+        def fail(*args):
+            raise RuntimeError("Cannot promote")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager._operations, "promote", fail)
+            with pytest.raises(RuntimeError, match="Cannot promote"):
+                manager.promote_child_imagetool(uid)
+
+        assert manager._child_node(uid) is child
+        assert child.imagetool is window
+        assert parent._childtool_indices == [uid]
+        assert manager.tree_view._model._row_index(uid).isValid()
+        assert graph.declared_inputs(uid) == before
+        manager._data_replace([scan + 10], [0])
+        assert graph.is_stale(uid)
+        assert manager._operations.update(uid)
+        xr.testing.assert_identical(child.current_source_data(), spec.apply(scan + 10))
 
 
 @pytest.mark.parametrize("origin", ["selection", "callback", "native"])

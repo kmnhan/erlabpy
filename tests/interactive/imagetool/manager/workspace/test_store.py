@@ -1495,6 +1495,57 @@ def test_revision_registration_rejects_ambiguous_checkpoints_and_inputs(
     assert not registry._data
 
 
+@pytest.mark.parametrize("keep_selected", [True, False])
+def test_recorded_input_applies_the_saved_selection_once(keep_selected):
+    data = xr.DataArray(np.arange(12.0), dims="x")
+    selected = data.thin(x=3)
+    store = _ProvenanceRevisionStore()
+    graph = ProvenanceGraph(checkpoints=store)
+    key = store.add(data)
+    source = full_data(ThinOperation(mode="global", factor=3))
+    item = ScriptInput(
+        name="cut",
+        revision_id=key,
+        resolved_revision_id=store.add(selected) if keep_selected else None,
+        source_spec=source,
+        fallback_role="resolved",
+        follow_source=False,
+    )
+    xr.testing.assert_identical(graph.resolve_recorded_input(item), selected)
+
+
+def test_checkpoint_layout_uses_only_metadata_for_a_hidden_image():
+    from dask.callbacks import Callback
+
+    store = _ProvenanceRevisionStore()
+    scan = xr.DataArray(np.ones((3, 4)), dims=("x", "y"), name="scan").chunk(x=1)
+
+    def open_payload(_path, _group, load):
+        assert not load
+        return scan
+
+    saved = store.add(
+        source=_RevisionCheckpointSource(
+            "saved.itws",
+            "/image",
+            open_payload,
+            is_revision_group=False,
+            in_memory=True,
+        )
+    )
+    captured = store.add(scan)
+    with Callback(pretask=lambda *_: pytest.fail("Read intensities for a label")):
+        for key in (saved, captured):
+            assert store.checkpoint_layout(key, pytest.fail) == (scan.name, scan.dims)
+
+    # A record with a program but no array cannot stand in for the window.
+    missing = store.add(spec=full_data(AssignAttrsOperation(attrs={"sample": "Au"})))
+    with pytest.raises(ValueError, match="no data checkpoint"):
+        store.graph_checkpoint(missing)
+    with pytest.raises(ValueError, match="Missing saved array"):
+        store.checkpoint_layout(missing, pytest.fail)
+
+
 def test_checkpoint_source_rebinds_reader_and_owner_together() -> None:
     calls = []
 

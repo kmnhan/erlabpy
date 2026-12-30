@@ -4708,6 +4708,44 @@ def test_manager_copy_paste_script_provenance_steps_detaches_and_rolls_back(
         assert child_node.source_spec is None
 
 
+@pytest.mark.usefixtures("approve_pasted_code")
+def test_copy_authored_code_with_a_transposed_display_filter(
+    manager_context, monkeypatch
+):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "eV"))
+    target = scan + 20
+    program = script(
+        ScriptCodeOperation(label="Square", code="squared = derived ** 2"),
+        start_label="Run code",
+        seed_code="derived = data",
+        active_name="squared",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(
+            _history_window(scan**2), show=False, provenance_spec=program
+        )
+        manager.add_imagetool(_history_window(target), show=False)
+        node = manager._node_for_target(0)
+        area = node.slicer_area
+        area.transpose_act.trigger()
+        area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+        manager._set_metadata_node(node)
+        manager.metadata_derivation_list.selectAll()
+        copied, payload = _replay_selected_copy(manager, target)
+        expected = (target**2 - (target**2).min("x")).T
+        step = manager_details_panel._provenance_step_clipboard_payload(
+            QtWidgets.QApplication.clipboard().mimeData()
+        )
+        xr.testing.assert_identical(copied[step.spec.active_name], expected)
+
+        def fail(_title, exc, **_kwargs):
+            raise exc
+
+        monkeypatch.setattr(manager._provenance_edit_controller, "_show_failed", fail)
+        manager.tree_view.clearSelection()
+        xr.testing.assert_identical(_paste_copied_steps(manager, 1, payload), expected)
+
+
 def test_authored_paste_uses_the_accepted_display(manager_context, monkeypatch):
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
     with manager_context() as manager:

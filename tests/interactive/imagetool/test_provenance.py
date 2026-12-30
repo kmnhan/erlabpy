@@ -952,6 +952,139 @@ def test_accepted_fit_public_code(operation, gold):
     xr.testing.assert_identical(namespace["fitted"], expected)
 
 
+def _polynomial_row(index=0, *, degree=1, **options):
+    return FitRow(
+        index=index,
+        fit_dim="x",
+        domain=None,
+        timeout=0.0,
+        model="PolynomialModel",
+        model_kwargs={"degree": degree},
+        parameters={f"c{i}": {"value": 1.0} for i in range(degree + 1)},
+        method="leastsq",
+        **options,
+    )
+
+
+@pytest.mark.parametrize("weighting", ["weights", "uncertainty"])
+def test_replay_normalized_fits_with_different_parameter_axes(weighting):
+    # The second row uses the first fit as the starting point but drops c2.
+    x = np.linspace(-1, 1, 21)
+    data = xr.DataArray([2 + x + x**2, 5 - x], coords={"angle": [0, 5], "x": x})
+    errors = xr.DataArray(1.5 + x, coords={"x": x})
+    weights = errors if weighting == "uncertainty" else 1 / errors
+    operation = FitRowsOperation(
+        row_dim="angle",
+        weighting=weighting,
+        rows=(
+            _polynomial_row(degree=2, normalize=True),
+            _polynomial_row(1, seeds=(0,), iterations=2, normalize=True),
+        ),
+    )
+    result = operation.calculate({"data": data, weighting: weights}, lambda: False)
+    names = {"data": "curve", weighting: "scale"}
+    values = {
+        "curve": data,
+        "scale": weights,
+        "np": np,
+        "xr": xr,
+        "erlab": erlab,
+        "era": erlab.analysis,
+    }
+    code = operation.replay_code(
+        "curve", output_name="table", bound_inputs={weighting: "scale"}
+    )
+    copied = _exec_generated_code(code, values)
+    xr.testing.assert_allclose(copied["table"], result.data)
+    for index, expected in enumerate(([2, 1, 1], [5, -1])):
+        curve = operation.figure_curve(result.fit, index)
+        np.testing.assert_allclose(
+            curve.modelfit_coefficients,
+            np.asarray(expected) / float(data.isel(angle=index).mean()),
+        )
+        plotted = _exec_generated_code(operation.figure_code(index, names), values)
+        xr.testing.assert_allclose(
+            plotted["result"].modelfit_coefficients, curve.modelfit_coefficients
+        )
+    with pytest.raises(ValueError, match="not fitted"):
+        operation.figure_code(2, names)
+
+
+def test_repeated_fit_requires_approval_before_calculation():
+    row = FitRow(
+        index=0,
+        fit_dim="x",
+        domain=None,
+        timeout=0.0,
+        model="PolynomialModel",
+        model_kwargs={"degree": 1},
+        parameters={"c0": {"value": 1.0}, "c1": {"expr": "2 * c0"}},
+        iterations=2,
+        execution_options={"keep_attrs": True},
+        method="leastsq",
+    )
+    op = FitRowsOperation(rows=(row,))
+    x = np.linspace(-1.0, 1.0, 21)
+    data = xr.DataArray(3.0 + 6.0 * x, coords={"x": x})
+    with pytest.raises(PermissionError):
+        op.apply(data)
+    with pytest.raises(PermissionError):
+        row.evaluate({"data": data}, None, {}, lambda: False, None)
+    entries = provenance_operation_code_trust_entries(op, location_prefix="operation")
+    result = op.apply_with_inputs(data, {}, authorization=_authorize_execution(entries))
+    code = op.statement_code("scan", output_name="fitted")
+    copied = _exec_generated_code(
+        code, {"scan": data, "xr": xr, "erlab": erlab, "era": erlab.analysis}
+    )
+    np.testing.assert_allclose(result, data, atol=1e-12)
+    xr.testing.assert_allclose(copied["fitted"], result)
+
+
+def test_saved_fit_rejects_inconsistent_rows_and_inputs():
+    first = _polynomial_row()
+    second = _polynomial_row(1, seeds=(0,))
+    with pytest.raises(ValidationError, match="single curve"):
+        FitRowsOperation(rows=(first, second))
+    with pytest.raises(ValidationError, match="index order"):
+        FitRowsOperation(row_dim="y", rows=(second, first))
+    with pytest.raises(ValidationError, match="same axes"):
+        FitRowsOperation(
+            row_dim="y", rows=(first, second.model_copy(update={"fit_dim": "energy"}))
+        )
+    with pytest.raises(ValidationError, match="starting curve"):
+        FitRowsOperation(row_dim="y", rows=(second,))
+
+    op = FitRowsOperation(row_dim="y", rows=(first, second), weighting="weights")
+    data = xr.DataArray(np.ones((2, 8)), dims=("y", "x"))
+    with pytest.raises(ValueError, match="axes"):
+        op.apply(data.rename(x="energy"))
+    with pytest.raises(ValueError, match="fitted rows"):
+        op.apply(data.isel(y=slice(1)))
+    with pytest.raises(ValueError, match="operands"):
+        op.apply(data)
+
+
+def test_completed_fits_require_the_submitted_settings():
+    from erlab._provenance._calculation import Calculation
+    from erlab._provenance._operations._rows import CompletedFits, FittedCurve
+
+    x = np.linspace(-1.0, 1.0, 11)
+    inputs = {"data": xr.DataArray(2 + x, coords={"x": x})}
+    row = _polynomial_row()
+    op = FitRowsOperation(rows=(row,))
+    curve = FittedCurve(op, inputs, lambda: False, None)
+    assert CompletedFits((curve,)).bind(Calculation(inputs, (op,))).previous
+    other = FitRowsOperation(rows=(_polynomial_row(normalize=True),))
+    with pytest.raises(ValueError, match="settings"):
+        CompletedFits((curve,)).bind(Calculation(inputs, (other,)))
+    with pytest.raises(ValueError, match="different input data"):
+        CompletedFits((curve,)).bind(Calculation({"data": inputs["data"] + 1}, (op,)))
+    on_grid = FitRowsOperation(row_dim="y", rows=(row,))
+    other = FittedCurve(on_grid, inputs, lambda: False, None)
+    with pytest.raises(ValueError, match="different inputs"):
+        CompletedFits((curve, other))
+
+
 def test_extension_routine_omits_code_without_a_registered_script() -> None:
     operation = next(
         operation

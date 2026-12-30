@@ -6516,6 +6516,95 @@ def accepted_samples(graph):
     return data, original, key, history
 
 
+def test_metadata_ignores_obsolete_assignments_and_unchanged_cells(graph):
+    from erlab._provenance._metadata import (
+        MetadataCellEdit,
+        MetadataField,
+        plan_assignments,
+    )
+    from erlab._provenance._operations import AssignAttrsOperation
+
+    scan = xr.DataArray([1.0], dims="x")
+    graph.add_source("scan", scan)
+    step = AssignAttrsOperation(attrs={"sample": "Au"})
+    key = graph.derive("image", Recipe.bind(step, Follow("scan")))
+    sample = MetadataField(kind="attribute", name="sample")
+    unchanged = MetadataCellEdit(sample, "Au")
+    revert = MetadataCellEdit(sample, revert=True)
+    assert plan_assignments(graph, "image", graph.data(key), [unchanged]) is None
+    for newer in (scan, scan.assign_attrs(sample="Ag")):
+        assert plan_assignments(graph, "image", newer, [revert]) is None
+    assert graph.current_revision("image") == key
+
+
+def test_terminal_editor_requires_compatible_coordinates_without_reading_intensities():
+    from dask.callbacks import Callback
+
+    from erlab._provenance._metadata import editor_coordinates
+    from erlab._provenance._operations import BoxcarFilterOperation, SortByOperation
+
+    scan = xr.DataArray(np.ones((4, 5)), dims=("x", "y")).chunk(x=1)
+    scan = scan.assign_coords(energy=scan * 2)
+    with Callback(pretask=lambda *_: pytest.fail("Read intensities to open an editor")):
+        for op in (
+            BoxcarFilterOperation(size={"eV": 3}),
+            SortByOperation(variables=("energy",)),
+        ):
+            assert editor_coordinates((op,), lambda: scan) is None
+        result = editor_coordinates(
+            (BoxcarFilterOperation(size={"x": 3}),), lambda: scan
+        )
+        assert result.dims == scan.dims
+        assert result.chunks == scan.chunks
+
+
+def test_copy_rejects_disconnected_calculations_and_stale_steps(
+    graph, accepted_samples
+):
+    from erlab._provenance._document import SelectedSteps
+    from erlab._provenance._operations import RenameOperation
+
+    _, _, key, _ = accepted_samples
+    other = graph.derive(
+        "sibling", Recipe.bind(RenameOperation(name="other"), Follow("scan"))
+    )
+
+    def select(*blocks):
+        return SelectedSteps.capture(
+            graph, blocks, output_name=lambda _: "result", input_names=lambda _: {}
+        )
+
+    with pytest.raises(ValueError, match="connected steps"):
+        select((key, 0, (0,)), (other, 0, (1,)))
+    with pytest.raises(ValueError, match="changed"):
+        select((key, 1, ()))
+    with pytest.raises(ValueError, match="Select a calculation"):
+        select()
+
+    # Check the same constraints after the data went through the clipboard.
+    copied = select((key, 0, ()))
+    payload = copied.model_dump(mode="json")
+    source = next(iter(set(payload["history"]["revisions"]) - set(payload["selected"])))
+    for extra, reason in ((copied.selected[-1], "one result"), (source, "connected")):
+        corrupt = dict(payload, selected=[extra, *copied.selected])
+        with pytest.raises(ValueError, match=reason):
+            SelectedSteps.model_validate(corrupt).lineage()
+
+
+def test_admit_portable_history_keeps_its_labels_and_fresh_ids(accepted_samples):
+    scan, original, key, history = accepted_samples
+    store = _ProvenanceRevisionStore()
+    receiver = ProvenanceGraph(checkpoints=store)
+    result = scan.thin(x=2)
+    current = store.add(result)
+    assert history.admit(receiver, "copy", current, None, None) == ()
+    assert receiver.current_revision("copy") == current != key
+    assert not receiver.has_revision(original)
+    xr.testing.assert_identical(receiver.data(current), result)
+    assert dict(store.input_labels(current))["data"].name == "scan"
+    assert not receiver.followed_entries("copy")
+
+
 def test_portable_history_uses_only_accepted_inputs(accepted_samples):
     from erlab._provenance._model import parse_tool_provenance_spec
 
