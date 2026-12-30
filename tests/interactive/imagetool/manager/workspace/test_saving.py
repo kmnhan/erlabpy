@@ -8010,6 +8010,7 @@ def _thin_in_place(manager, node):
     return manager._operations.graph.current_revision(node.uid)
 
 
+@pytest.mark.usefixtures("_collect_qt_cycles_before_refit")
 @pytest.mark.parametrize(
     ("promote", "auto", "reopen"),
     [
