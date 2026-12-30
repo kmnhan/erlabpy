@@ -2996,8 +2996,9 @@ def test_signed_workspace_materializes_unchanged_fit_payload(
 
 
 @pytest.mark.parametrize("hidden", [False, True], ids=["open", "pending"])
+@pytest.mark.parametrize("replace", [True, False], ids=["reopen", "import"])
 def test_signed_workspace_materializes_child_parent_source_code(
-    qtbot, tmp_path, manager_context, hidden
+    qtbot, tmp_path, manager_context, monkeypatch, hidden, replace
 ) -> None:
     reset_saved_code_trust(domain="erlab.workspace")
     workspace_path = tmp_path / "signed-child-parent-source.itws"
@@ -3066,14 +3067,33 @@ def test_signed_workspace_materializes_child_parent_source_code(
         workspace_path.unlink()
         workspace_path = copied
 
+    # The approval request must identify the tool that will own the result,
+    # including when the calculation runs before its window is registered.
+    locations = []
+    authorize = interactive_utils.issue_complete_execution_capability
+
+    def record_request(trust, entries):
+        locations.extend(entry.location for entry in entries)
+        return authorize(trust, entries)
+
+    monkeypatch.setattr(
+        interactive_utils, "issue_complete_execution_capability", record_request
+    )
     with manager_context() as manager:
-        assert _load_workspace(manager, workspace_path)
+        assert _load_workspace(manager, workspace_path, replace=replace)
         signed = manager._workspace_state.code_trust
-        assert _trust_uses_saved_signature(signed)
-        node = manager._child_node(child_uid)
+        if replace:
+            assert _trust_uses_saved_signature(signed)
+        else:
+            assert document_trust_has_trusted_lineage(signed)
+        (uid,) = manager._node_for_target(0)._childtool_indices
+        assert (uid == child_uid) == replace
+        node = manager._child_node(uid)
         if hidden:
             assert node.materialize_pending_workspace_payload()
 
+        assert locations
+        assert all(location.startswith(f"nodes/{uid}/") for location in locations)
         assert manager._workspace_state.code_trust == signed
         assert node.tool_window is not None
         assert node.tool_window._document_trust == signed

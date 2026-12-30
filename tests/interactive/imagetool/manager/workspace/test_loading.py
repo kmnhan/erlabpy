@@ -434,9 +434,9 @@ def test_workspace_reserved_uid_metadata_keeps_saved_target_mapping() -> None:
     )
 
 
-@pytest.mark.parametrize("replace", [True, False], ids=["open", "import"])
+@pytest.mark.parametrize("independent", [False, True], ids=["open", "import"])
 def test_workspace_uid_reservation_validates_manifest_and_requirement_uids(
-    replace,
+    independent,
 ) -> None:
     reserve = workspace_loading._WorkspaceLoader._reserve_workspace_uids
     requirement = _WorkspaceScriptRequirement(
@@ -459,19 +459,20 @@ def test_workspace_uid_reservation_validates_manifest_and_requirement_uids(
     reserved = reserve(
         manifest,
         workspace_loading._WorkspaceScriptState((requirement,)),
-        replace=replace,
+        independent=independent,
         selected_paths={"0"},
     )
     assert set(reserved) == {"used", "requirement-only"}
     assert len(set(reserved.values())) == 2
-    if replace:
+    if not independent:
         assert all(src == dest for src, dest in reserved.items())
     else:
         assert reserved.keys().isdisjoint(reserved.values())
 
     with pytest.raises(ValueError, match="duplicate node UID"):
         reserve(
-            {"nodes": [{"uid": "duplicate"}, {"uid": "duplicate"}]}, replace=replace
+            {"nodes": [{"uid": "duplicate"}, {"uid": "duplicate"}]},
+            independent=independent,
         )
 
 
