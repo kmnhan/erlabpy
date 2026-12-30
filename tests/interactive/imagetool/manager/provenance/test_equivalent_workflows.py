@@ -218,6 +218,33 @@ def test_duplicate_preserves_explicit_chunks(
         _assert_image(data, frame)
 
 
+def test_file_load_records_the_viewer_conversion(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    from erlab._provenance import _checkpoint
+
+    policy = _checkpoint.image_display_dtype
+    decisions = []
+
+    def record(dtype):
+        if dtype.kind == "i":
+            decisions.append(dtype)
+        return policy(dtype)
+
+    monkeypatch.setattr(_checkpoint, "image_display_dtype", record)
+    path = tmp_path / "scan.nc"
+    frame = _scan().astype("int16")
+    frame.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 5000, manager=True, execute=False)
+        _check_export(manager, monkeypatch, 1, frame.astype(float) * 5000)
+        _reopen(manager, tmp_path / "scan.itws")
+        _check_export(manager, monkeypatch, 1, frame.astype(float) * 5000)
+        assert decisions == [frame.dtype]
+
+
 def test_viewer_accepts_the_graph_image_without_preparing_it_again(
     manager_context, monkeypatch, tmp_path
 ):
