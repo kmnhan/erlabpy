@@ -2861,7 +2861,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if _accepted_image:
             if not isinstance(data, xr.DataArray):
                 raise TypeError("An accepted image must be a DataArray")
-            source, dtype = data, data.dtype
+            source, dtype = data, self._source_input_dtype
             radian_coords: tuple[str, ...] = ()
             operations = tuple(preparation_operations)
         else:

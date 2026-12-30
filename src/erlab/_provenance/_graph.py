@@ -3310,7 +3310,7 @@ class ProvenanceGraph:
             backing=prepared.file_backing,
             preparation=prepared.operations if load is not None else (),
             session_file=SessionFile.capture(prepared.file_path, prepared.load_func),
-            image_cast=needs_image_cast(prepared.source_dtype),
+            image_cast=prepared.source_dtype != prepared.data.dtype,
         )
 
     def receive_watch(self, watch: WatchedInput | None) -> None:
@@ -3569,7 +3569,7 @@ class ProvenanceGraph:
         key: str,
         *,
         image: bool,
-        input_dtype: np.dtype[typing.Any] | None,
+        image_cast: bool | None,
         spec: ToolProvenanceSpec | None,
         original: SourceLayout | None,
         layout_changed: bool,
@@ -3597,6 +3597,7 @@ class ProvenanceGraph:
                     uid,
                     original,
                     file_load=load,
+                    image_cast=image_cast,
                     backing=None if file is None else file.backing,
                     preparation=preparation,
                     file_data=file_data,
@@ -3619,7 +3620,7 @@ class ProvenanceGraph:
                 key,
                 store.graph_checkpoint(key),
                 file_load=None if selected else self.checkpoint_file(spec),
-                image_cast=needs_image_cast(input_dtype) if image else None,
+                image_cast=image_cast,
                 auto=self.auto_enabled(uid),
                 display=display,
                 rollback=rollback,
@@ -4183,6 +4184,7 @@ class ProvenanceGraph:
         original: SourceLayout,
         *,
         file_load: FileLoad | None = None,
+        image_cast: bool | None = None,
         backing: FileVersion | None = None,
         file_data: xr.DataArray | None = None,
         preparation: tuple[ToolProvenanceOperation, ...] = (),
@@ -4198,6 +4200,7 @@ class ProvenanceGraph:
                 entry_id,
                 *source,
                 file_load=file_load,
+                image_cast=image_cast,
                 backing=backing,
                 display=display,
                 rollback=rollback,
@@ -4227,7 +4230,7 @@ class ProvenanceGraph:
                 checkpoint_data(raw, backing=backing) if file_load is not None else raw
             )
             stored = _StoredRevision(
-                DataRevision(raw_key, file_load, True, backing),
+                DataRevision(raw_key, file_load, True, backing, image_cast=image_cast),
                 raw_key,
                 file_load,
                 owned,

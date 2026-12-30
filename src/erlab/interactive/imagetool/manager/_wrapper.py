@@ -1579,7 +1579,8 @@ class _ManagedWindowNode(QtCore.QObject):
         return _default_load_source_name(details.path)
 
     def _load_source_input_dtype(self) -> np.dtype[typing.Any] | None:
-        return None
+        tool = self.imagetool
+        return None if tool is None else tool.slicer_area._source_input_dtype
 
     @property
     def reloadable(self) -> bool:
@@ -3389,9 +3390,8 @@ class _ImageToolWrapper(_ManagedWindowNode):
         self._watched_source_uid: str | None = None
         self._watched_connected: bool = False
         self._source_input_ndim = source_input_ndim
-        self._source_input_dtype: np.dtype[typing.Any] | None = (
-            np.dtype(source_input_dtype) if source_input_dtype is not None else None
-        )
+        if source_input_dtype is not None and tool is not None:
+            tool.slicer_area._source_input_dtype = np.dtype(source_input_dtype)
         if watched_var is not None:
             self._watched_varname, self._watched_uid = watched_var
             self._watched_workspace_link_id = watched_workspace_link_id
@@ -3475,9 +3475,10 @@ class _ImageToolWrapper(_ManagedWindowNode):
     def set_source_input_dtype(self, dtype: np.dtype[typing.Any] | str | None) -> None:
         """Track the latest dtype of the root source before UI promotion."""
         dtype = np.dtype(dtype) if dtype is not None else None
-        if dtype == self._source_input_dtype:
+        tool = self.imagetool
+        if tool is None or dtype == tool.slicer_area._source_input_dtype:
             return
-        self._source_input_dtype = dtype
+        tool.slicer_area._source_input_dtype = dtype
         if self.watched:
             self._mark_provenance_changed()
         self.manager._mark_node_state_dirty(self.uid)
@@ -3485,9 +3486,6 @@ class _ImageToolWrapper(_ManagedWindowNode):
     @property
     def source_input_ndim(self) -> int | None:
         return self._source_input_ndim
-
-    def _load_source_input_dtype(self) -> np.dtype[typing.Any] | None:
-        return self._source_input_dtype
 
     def incoming_watch(self, variable: str, uid: str) -> WatchedInput:
         return WatchedInput(

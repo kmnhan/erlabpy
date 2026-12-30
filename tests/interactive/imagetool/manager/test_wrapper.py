@@ -116,7 +116,9 @@ def test_watched_source_dtype_change_marks_provenance_changed() -> None:
     node = types.SimpleNamespace(
         uid="watched",
         watched=True,
-        _source_input_dtype=None,
+        imagetool=types.SimpleNamespace(
+            slicer_area=types.SimpleNamespace(_source_input_dtype=None)
+        ),
         _mark_provenance_changed=lambda: changes.append(None),
         manager=types.SimpleNamespace(
             _mark_node_state_dirty=lambda uid: dirty.append(uid)
@@ -127,7 +129,7 @@ def test_watched_source_dtype_change_marks_provenance_changed() -> None:
         typing.cast("_ImageToolWrapper", node), np.dtype("int64")
     )
 
-    assert node._source_input_dtype == np.dtype("int64")
+    assert node.imagetool.slicer_area._source_input_dtype == np.dtype("int64")
     assert changes == [None]
     assert dirty == ["watched"]
 

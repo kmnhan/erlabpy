@@ -1142,7 +1142,7 @@ def test_console_replace_rejects_scalar_without_editing_window(manager_context) 
         spec = node.provenance_spec
         with pytest.raises(TypeError, match="DataArray"):
             handle.replace(1.0)
-        with pytest.raises(ValueError, match="No valid data for ImageTool"):
+        with pytest.raises(ValueError, match="dimensions"):
             handle.replace(handle.mean())
         assert node.snapshot_token == token
         assert node.provenance_spec == spec

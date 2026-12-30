@@ -866,7 +866,7 @@ class _ActionsController:
                     _filter_checkpoint=self._manager._operations.filter_checkpoint(
                         node.uid
                     ),
-                    _accepted_image=True,
+                    _accepted_image=node.uid in self._manager._operations.graph,
                 )
                 if isinstance(node, _ImageToolWrapper):
                     new_target = self._manager.add_imagetool(
