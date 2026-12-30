@@ -2118,7 +2118,7 @@ def test_native_file_load_dialog_edits_its_recorded_revision(
         original = graph.source_revision(node.uid)
         (original_load,) = graph.owned_file_loads(node.uid)
         assert isinstance(original_load.producer, FileLoad)
-        assert original_load.producer.call.cast_float64
+        assert original_load.image_cast
         xr.testing.assert_identical(
             node.current_source_data(), (scan + 100).T.astype(np.float64)
         )
@@ -2174,7 +2174,7 @@ def test_native_file_load_dialog_edits_its_recorded_revision(
         assert isinstance(applied.operation, TransposeOperation)
         (load,) = graph.owned_file_loads(node.uid)
         assert isinstance(load.producer, FileLoad)
-        assert load.producer.call.cast_float64
+        assert load.image_cast
         if action == "change_path":
             assert not failures
             assert graph.source_revision(node.uid) != original

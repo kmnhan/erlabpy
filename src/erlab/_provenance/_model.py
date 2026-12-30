@@ -3332,6 +3332,11 @@ class ToolProvenanceSpec(pydantic.BaseModel):
         )
     )
     steps: tuple[ReplayStep, ...] = ()
+    # A released ImageTool program has no recorded result dtype. Its output
+    # was an image regardless of whether it supplied another operation.
+    legacy_image: bool = pydantic.Field(
+        default=False, exclude_if=lambda value: not value
+    )
     recorded_inputs: RecordedHistory | None = pydantic.Field(
         default=None, exclude_if=lambda value: value is None
     )

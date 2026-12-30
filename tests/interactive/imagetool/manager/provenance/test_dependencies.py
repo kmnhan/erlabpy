@@ -4106,7 +4106,7 @@ def test_opening_a_file_replaces_the_result_before_notifying_readers(
         assert target.uid not in graph.followers(parent.uid)
         record = graph.revision(revision)
         assert isinstance(record.producer, FileLoad)
-        assert record.producer.call.cast_float64
+        assert record.image_cast
         assert record.backing is not None
         assert manager._operations.update(child.uid)
         xr.testing.assert_equal(child.current_source_data(), other.astype(float) * 3)

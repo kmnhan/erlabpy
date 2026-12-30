@@ -169,15 +169,17 @@ def test_add_published_masks(
         _check_export(manager, monkeypatch, index, expected)
 
 
-@pytest.mark.parametrize("index", [4, 6])
-def test_released_image_boundary(manager_context, released, monkeypatch, index):
+@pytest.mark.parametrize("index", [3, 4, 5, 6])
+def test_released_image_boundary(
+    manager_context, released, tmp_path, monkeypatch, index
+):
     with manager_context() as manager:
         _open(manager, released)
-        expected = (
-            (_scan() > 2).astype(float) * 2
-            if index == 4
-            else _scan().astype(float) * 5000
-        )
+        mask = (_scan() > 2).astype(float)
+        counts = _scan().astype(float)
+        expected = {3: mask, 4: mask * 2, 5: counts, 6: counts * 5000}[index]
+        _check_export(manager, monkeypatch, index, expected)
+        _reopen(manager, tmp_path / "migrated.itws")
         _check_export(manager, monkeypatch, index, expected)
 
 

@@ -1270,7 +1270,7 @@ class _ActionsController:
 
             self._manager._operations.replace_frames(
                 {wrapper: prepared},
-                watch=wrapper.incoming_watch(varname, uid, prepared.source_dtype),
+                watch=wrapper.incoming_watch(varname, uid),
                 commit_watch=commit_watch,
             )
         except Exception as exc:

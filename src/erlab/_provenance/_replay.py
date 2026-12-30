@@ -181,7 +181,10 @@ class _ReplayInputs:
         if key is None or self.store is None:
             return self.inline(item)
         if key not in self.scripts:
-            if self.store.has_native_producer(key):
+            if (
+                self.store.has_native_producer(key)
+                or self.store.watched_input(key) is not None
+            ):
                 self.roots[key] = self.store.output_name(key)
                 self.scripts[key] = None
             else:
@@ -1163,13 +1166,6 @@ def _compile_script_input(
     ):
         # This script is a checkpoint within the same recorded calculation.
         raw_key = replay_inputs.compiled[key]
-    elif (
-        display
-        and key is not None
-        and replay_inputs.store is not None
-        and (watch := replay_inputs.store.watched_input(key)) is not None
-    ):
-        raw_key = graph.add_watch(f"frame:{key}", key, watch)
     else:
         input_spec = replay_inputs.script(script_input)
         if input_spec is None:
@@ -1819,6 +1815,10 @@ def _compile_spec(
                 raise ReplayGraphError("Script provenance has no replay code")
             script_current_key = relay_key(active_key)
             current_name = active_name
+        if parsed.legacy_image:
+            script_current_key = graph.add_node(
+                f"{script_current_key}:image", "image", parents=(script_current_key,)
+            )
         if display:
             graph.add_alias(active_name, script_current_key)
         return script_current_key
@@ -3808,6 +3808,14 @@ def emit_replay_code(
                     f"{row.revision_id!r} (file {row.backing.path!r})."
                 )
             continue
+        elif node.kind == "image":
+            parent = names[node.parents[0]]
+            consume(node.parents)
+            append_code(
+                f"{name} = {parent} if {parent}.dtype == 'float32' else "
+                f"{parent}.astype('float64', copy=False)",
+                allowed_accesses=(parent,),
+            )
         elif node.kind == "watched_input":
             watch = node.payload["watch"]
             if names[node.parents[0]] != watch.variable:

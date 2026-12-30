@@ -351,7 +351,7 @@ def test_watched_frame_uses_the_accepted_filter(graph, variable):
     frame = xr.DataArray(3.0)
     graph.replace_frames(
         [CapturedCheckpoint("scan", "incoming", frame)],
-        watch=WatchedInput.incoming("scan", variable, "kernel", None, frame.dtype),
+        watch=WatchedInput("scan", variable, "kernel", None),
         on_commit=lambda: None,
     )
 
@@ -598,9 +598,8 @@ def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
     graph.derive("R", Recipe.bind(Scale(factor=3), Follow("F")))
     graph.derive("C", Recipe.bind(Add(), Follow("L"), other=Follow("R")))
     assert graph.revision(f0).producer.inputs == (("file", source.source_id),)
-    assert graph.revision(f0).producer.call == first.call.model_copy(
-        update={"cast_float64": True}
-    )
+    assert graph.revision(f0).producer.call == first.call
+    assert graph.revision(f0).image_cast
 
     second = FileLoad(
         source,
@@ -627,9 +626,8 @@ def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
     f1 = graph.entry("F").revision_id
     assert f0 != f1
     assert reads == [(str(path), "first"), (str(path), "second")]
-    assert graph.revision(f1).producer.call == second.call.model_copy(
-        update={"cast_float64": True}
-    )
+    assert graph.revision(f1).producer.call == second.call
+    assert graph.revision(f1).image_cast
     for name in ["L", "R"]:
         assert graph.revision(graph.entry(name).revision_id).producer.inputs == (
             ("data", f1),
@@ -668,7 +666,7 @@ def test_reusing_a_filter_keeps_its_image_dtype(graph, route):
     lineage = graph.recorded_lineage(key)
     values = {source: scan}
     for row in lineage[1:]:
-        values[row.revision_id] = row.producer.apply(values)
+        values[row.revision_id] = row.restore_image(row.producer.apply(values))
     code = _emit_recorded_lineage(
         lineage, source_names={source: "scan"}, output_name="result"
     )
@@ -2116,7 +2114,8 @@ def test_stale_result_uses_the_inputs_shown_in_its_command_plan(file_graph, comm
             assert original != b0
             recorded = graph.revision(original).producer
             assert recorded.source == load.source
-            assert recorded.call == load.call.model_copy(update={"cast_float64": True})
+            assert recorded.call == load.call
+            assert graph.revision(original).image_cast
             xr.testing.assert_identical(graph.data(b2), xr.DataArray([13, 24]))
             xr.testing.assert_identical(graph.data(c1), xr.DataArray([26, 48]))
             assert reads == [str(path), str(path)]

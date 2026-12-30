@@ -39,9 +39,10 @@ if typing.TYPE_CHECKING:
 
 
 def _add_recorded_file(
-    graph: ReplayGraph, revision_id: str, load: FileLoad, backing: FileVersion
+    graph: ReplayGraph, revision_id: str, row: DataRevision, backing: FileVersion
 ) -> None:
-    call = load.call
+    call = row.file_call()
+    load = typing.cast("FileLoad", row.producer)
     source = FileLoadSource(
         path=load.source.path,
         replay_call=call,
@@ -105,28 +106,18 @@ def _add_application(
     (_, primary), *others = producer.inputs
     primary = keys[primary]
     others = [(slot, keys[parent]) for slot, parent in others]
-    raw = f"{key}:raw" if producer.image_cast else key
     if producer.is_source_view and not final:
-        replay.add_node(raw, "relay", parents=(primary,))
+        replay.add_node(key, "relay", parents=(primary,))
     else:
         # The code emitter takes both the receiver and its source context.
         replay.add_node(
-            raw,
+            key,
             "operation",
             parents=(primary, primary, *(source for _, source in others)),
             payload={
                 "operation": producer.operation,
                 "input_bindings": tuple(others),
             },
-        )
-    if producer.image_cast:
-        from erlab._provenance._operations import Float64Operation
-
-        replay.add_node(
-            key,
-            "operation",
-            parents=(raw, raw),
-            payload={"operation": Float64Operation(), "input_bindings": ()},
         )
 
 
@@ -220,11 +211,11 @@ def _add_recorded_steps(
                         payload={"name": "checkpoint", "checkpoint": row},
                     )
                     continue
-            _add_recorded_file(replay, key, producer, row.backing)
+            _add_recorded_file(replay, key, row, row.backing)
         elif watched_sources and revision in watched_sources:
             replay.add_watch(key, revision, watched_sources[revision])
         elif scripts and (script_source := scripts.get(revision)):
-            keys[revision] = _compile_spec(
+            key = _compile_spec(
                 replay,
                 script_source,
                 display=replay.display,
@@ -239,6 +230,20 @@ def _add_recorded_steps(
             raise ReplayGraphError(
                 f"Supply a notebook name for checkpointed revision {revision!r}."
             )
+        if (
+            row.image_cast
+            and revision not in names
+            and not isinstance(producer, FileLoad)
+        ):
+            from erlab._provenance._operations import Float64Operation
+
+            key = replay.add_node(
+                f"{key}:image",
+                "operation",
+                parents=(key, key),
+                payload={"operation": Float64Operation(), "input_bindings": ()},
+            )
+        keys[revision] = key
     return keys
 
 

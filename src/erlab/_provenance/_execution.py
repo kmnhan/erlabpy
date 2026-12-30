@@ -239,6 +239,10 @@ def execute_replay_graph(
         elif node.kind == "live_input":
             live = typing.cast("xr.DataArray", node.payload["data"])
             data = live.copy(deep=False)
+        elif node.kind == "image":
+            from erlab._provenance._checkpoint import image_data
+
+            data = image_data(values[node.parents[0]])
         elif node.kind == "relay" or node.kind == "source_view":
             data = values[node.parents[0]].copy(deep=False)
         elif node.kind == "operation":

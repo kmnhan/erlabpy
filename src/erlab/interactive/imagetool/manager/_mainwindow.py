@@ -1365,7 +1365,6 @@ class ImageToolManager(_ImageToolManagerBase):
                 wrapper.incoming_watch(
                     wrapper._watched_varname,
                     wrapper._watched_uid,
-                    wrapper._source_input_dtype,
                 )
             )
         self._operations.observe_source(wrapper)

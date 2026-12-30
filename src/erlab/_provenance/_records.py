@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 import pydantic
 import xarray as xr
 
-from erlab._provenance._checkpoint import editable_data, needs_image_cast, readonly_data
+from erlab._provenance._checkpoint import editable_data, readonly_data
 from erlab._provenance._model import (
     ScriptInputDataRole,
     ToolProvenanceOperation,
@@ -23,8 +23,6 @@ if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
-
-    import numpy as np
 
     from erlab._provenance._checkpoint import FileVersion
     from erlab._provenance._model import FileReplayCall, ScriptInput, ToolProvenanceSpec
@@ -365,16 +363,13 @@ class _RecipeData:
     origins: tuple[InputOrigin, ...]
     code_owner: str | None = field(compare=False)
 
-    def application(
-        self, inputs: tuple[tuple[str, str], ...], *, image: bool = False
-    ) -> Application:
+    def application(self, inputs: tuple[tuple[str, str], ...]) -> Application:
         """Keep the same operation and owner when the input revisions change."""
         return Application(
             self.operation,
             inputs,
             self.origins,
             code_owner=self.code_owner,
-            image_cast=False if image else None,
         )
 
 
@@ -588,9 +583,6 @@ class Application:
     operation: ToolProvenanceOperation
     inputs: tuple[tuple[str, str], ...]
     origins: tuple[InputOrigin, ...] = ()
-    # None identifies an intermediate. A published image records whether
-    # this revision needed conversion, even when the answer was no.
-    image_cast: bool | None = field(default=None, kw_only=True)
     code_owner: str | None = field(default=None, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -657,20 +649,17 @@ class Application:
             )
             if not isinstance(result, xr.DataArray):
                 raise TypeError("An operation must produce a DataArray")
-        return result.astype("float64") if self.image_cast else result
+        return result
 
     def code(self, names: Mapping[str, str], *, output_name: str) -> str:
         """Emit the applied step using names for its exact input revisions."""
         (_, primary), *others = self.inputs
-        code = self.operation.replay_code(
+        return self.operation.replay_code(
             names[primary],
             output_name=output_name,
             bound_inputs={slot: names[node] for slot, node in others},
             reserved_names=(*names.values(), output_name),
         )
-        if self.image_cast:
-            code += f'\n{output_name} = {output_name}.astype("float64")'
-        return code
 
 
 @dataclass(frozen=True)
@@ -709,24 +698,12 @@ class FileLoad:
 
 @dataclass(frozen=True)
 class WatchedInput:
-    """The live variable and conversion accepted with one notebook frame."""
+    """The live variable that supplied one notebook frame."""
 
     entry_id: str
     variable: str
     uid: str
     name: str | None
-    cast_float64: bool
-
-    @classmethod
-    def incoming(
-        cls,
-        entry_id: str,
-        variable: str,
-        uid: str,
-        name: str | None,
-        dtype: np.dtype[typing.Any] | None,
-    ) -> WatchedInput:
-        return cls(entry_id, variable, uid, name, needs_image_cast(dtype))
 
     def can_reference(self) -> bool:
         """Unsafe variable names still supply frames but require a name on export."""
@@ -742,10 +719,7 @@ class WatchedInput:
             return False
 
     def expression(self) -> str:
-        value = self.variable
-        if self.cast_float64:
-            value += ".astype(np.float64)"
-        return f"{value}.rename({self.name!r})"
+        return f"{self.variable}.rename({self.name!r})"
 
 
 @dataclass(frozen=True)
@@ -754,6 +728,31 @@ class DataRevision:
     producer: Application | FileLoad | None
     checkpointed: bool
     backing: FileVersion | None = None
+    # None is an intermediate. An image records conversion even if it was a no-op.
+    image_cast: bool | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        # Standalone file metadata carries its own conversion on admission.
+        # A graph load replays only the reader. Its accepted image owns the cast.
+        if isinstance(load := self.producer, FileLoad) and load._captured.cast_float64:
+            if self.image_cast is None:
+                object.__setattr__(self, "image_cast", True)
+            object.__setattr__(
+                self, "producer", FileLoad(load.source, load._captured.loader_call())
+            )
+
+    def file_call(self) -> FileReplayCall:
+        """Include the accepted conversion when exporting a standalone loader."""
+        if not isinstance(self.producer, FileLoad):
+            raise TypeError("This revision is not a file load")
+        call = self.producer.call
+        return (
+            call.model_copy(update={"cast_float64": True}) if self.image_cast else call
+        )
+
+    def restore_image(self, data: xr.DataArray) -> xr.DataArray:
+        """Restore the accepted dtype after repeating the recorded calculation."""
+        return data.astype("float64") if self.image_cast else data
 
     @property
     def history_output_name(self) -> str | None:

@@ -1220,7 +1220,7 @@ def image_file_options(
         return {
             "file_path": pathlib.Path(load.source.path),
             "load_func": _file_loader(load.call),
-            "_file_call": load.call,
+            "_file_call": revision.file_call(),
             "_file_backing": revision.backing,
             **({"_restore_file_checkpoint": True} if restoring else {}),
         }

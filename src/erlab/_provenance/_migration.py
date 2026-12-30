@@ -83,7 +83,14 @@ def parse_legacy_history(
                     update={"provenance_spec": nested.model_dump(mode="json")}
                 )
         inputs.append(item)
-    return spec.with_replay_inputs(inputs)
+    spec = spec.with_replay_inputs(inputs)
+    if (
+        spec.kind == "script"
+        and spec.start_label == "Run ImageTool manager console code"
+    ):
+        # Keep the approved statements and their input bindings intact.
+        return spec.model_copy(update={"legacy_image": True})
+    return spec
 
 
 @dataclass(frozen=True)

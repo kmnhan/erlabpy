@@ -168,9 +168,7 @@ class _RecordedRevision(_Record):
             if isinstance(producer, Application)
             else (),
             backing=record.backing,
-            image_cast=producer.image_cast
-            if isinstance(producer, Application)
-            else None,
+            image_cast=record.image_cast,
             **fields,
         )
 
@@ -188,7 +186,6 @@ class _RecordedRevision(_Record):
             call.operation,
             self.operands,
             origins=tuple(map(_load_origin, self.origins)),
-            image_cast=self.image_cast,
             code_owner=call.code_owner,
         )
 
@@ -434,7 +431,9 @@ class RecordedHistory(_Record):
                 producer = FileLoad(step.source, step.call)
             else:
                 producer = None
-        return DataRevision(key, producer, False, saved.backing)
+        return DataRevision(
+            key, producer, False, saved.backing, image_cast=saved.image_cast
+        )
 
     def admit(
         self,
@@ -670,7 +669,9 @@ class RecordedHistory(_Record):
                 scripts[key] = detached_script(self.scripts[old], keys)
             else:
                 raise ValueError("Reload needs a file for every recorded input.")
-            rows.append(DataRevision(key, producer, False, backing))
+            rows.append(
+                replace(row, revision_id=key, producer=producer, backing=backing)
+            )
         return RecordedHistory.capture(
             tuple(rows),
             {keys[root]: self.roots[root]},
@@ -857,7 +858,10 @@ class SelectedSteps(_Record):
         argument = uuid.uuid4().hex
         records = [DataRevision(argument, None, False)]
         auxiliary: dict[str, str] = {}
-        for (copy_id, call), op in zip(calls.items(), operations, strict=True):
+        for ((original, _), copy_id), op in zip(
+            shared.items(), operations, strict=True
+        ):
+            call = calls[copy_id]
             edges = []
             for origin, parent in call.recorded_inputs():
                 if (
@@ -870,8 +874,11 @@ class SelectedSteps(_Record):
                     auxiliary[parent] = output_name(parent)
                 edges.append((origin.slot, parent))
             records.append(
-                DataRevision(
-                    copy_id, replace(call, operation=op, inputs=tuple(edges)), False
+                replace(
+                    graph.revision(original),
+                    revision_id=copy_id,
+                    checkpointed=False,
+                    producer=replace(call, operation=op, inputs=tuple(edges)),
                 )
             )
         imported = ()
@@ -1640,7 +1647,6 @@ class GraphDocument(_Record):
                         for slot, value in saved_revision.operands
                     ),
                     code_owner=call.code_owner,
-                    image_cast=saved_revision.image_cast,
                     origins=tuple(
                         _load_origin(item).remap(window)
                         for item in saved_revision.origins
@@ -1665,7 +1671,13 @@ class GraphDocument(_Record):
                     "A workspace display filter needs a recorded calculation"
                 )
             records[key] = _StoredRevision(
-                DataRevision(key, producer, checkpointed, backing),
+                DataRevision(
+                    key,
+                    producer,
+                    checkpointed,
+                    backing,
+                    image_cast=saved_revision.image_cast,
+                ),
                 owner_id(saved_revision.producer_id),
                 stored_recipe,
                 CheckpointReader(key, checkpoint) if checkpointed else None,
