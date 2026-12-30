@@ -2489,6 +2489,82 @@ def test_import_does_not_reconnect_an_input_in_an_older_branch(
         assert not graph.followed_entries(destination.uid)
 
 
+@pytest.mark.parametrize("file_source", [False, True], ids=["seed", "file"])
+def test_paste_with_an_authored_auxiliary_in_another_manager(
+    manager_context, tmp_path, qtbot, monkeypatch, file_source
+):
+    from erlab._provenance._operations import ArithmeticOperation
+    from erlab.interactive._code_trust import _ui
+
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "eV"))
+    target = scan + 40
+    reference = scan + 5
+    with manager_context() as sender:
+        sender.add_imagetool(_history_window(scan), show=False)
+        if file_source:
+            path = tmp_path / "reference.nc"
+            scan.to_netcdf(path, engine="h5netcdf")
+            open_netcdf_scans(qtbot, sender, [path])
+            operand = sender._lineage_controller._script_input_for_node(
+                sender._node_for_target(1), name="background"
+            )
+            program = script(
+                ScriptCodeOperation(label="Offset", code="reference = background + 5"),
+                start_label="Reference scan",
+                script_inputs=(operand,),
+                active_name="reference",
+            )
+        else:
+            program = script(
+                seed_code=(
+                    "reference = xr.DataArray(np.arange(6.0).reshape(2, 3), "
+                    "dims=('x', 'eV')) + 5"
+                ),
+                start_label="Reference scan",
+                active_name="reference",
+            )
+        index = sender.add_imagetool(
+            _history_window(reference), show=False, provenance_spec=program
+        )
+        result = sender._operations.submit(
+            ArithmeticOperation(symbol="-"),
+            {
+                "data": Follow(sender._node_for_target(0).uid),
+                "other": Follow(sender._node_for_target(index).uid),
+            },
+            placement="detach",
+            output_name="difference",
+        )
+        sender._set_metadata_node(sender._node_for_target(result))
+        select_metadata_rows(sender, [_application_rows(sender)[-1]])
+        copied, payload = _replay_selected_copy(sender, target, other=reference)
+        expected = target - reference
+        xr.testing.assert_identical(copied["difference"], expected)
+
+    with manager_context() as receiver:
+        receiver.add_imagetool(_history_window(target), show=False)
+        approvals = []
+
+        def review(_parent, manifest, **kwargs):
+            approvals.append(manifest)
+            return len(approvals) == 2
+
+        def fail(_title, exc, **kwargs):
+            raise exc
+
+        monkeypatch.setattr(_ui, "confirm_code_trust", review)
+        monkeypatch.setattr(receiver._provenance_edit_controller, "_show_failed", fail)
+        xr.testing.assert_identical(_paste_copied_steps(receiver, 0, payload), target)
+        assert len(approvals) == 1
+        xr.testing.assert_identical(_paste_copied_steps(receiver, 0, payload), expected)
+        assert len(approvals) == 2
+        node = _reopen_history(receiver, 0, tmp_path / "pasted.itws")
+        assert not receiver._operations.graph.followed_entries(node.uid)
+        xr.testing.assert_identical(node.current_public_data(), expected)
+        replay = _replay_full_copy(receiver, target, monkeypatch)
+        xr.testing.assert_identical(replay["difference"], expected)
+
+
 @pytest.mark.parametrize("portable", [True, False], ids=["file", "memory"])
 def test_copy_steps_then_open_another_workspace_in_the_same_manager(
     manager_context, tmp_path, qtbot, monkeypatch, portable
