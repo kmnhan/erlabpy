@@ -300,12 +300,39 @@ def test_choose_operand_of_authored_program(
         assert len(choices) == 1
 
 
-@pytest.mark.parametrize("authored", [False, True])
-def test_paste_mask_between_calculations(manager_context, monkeypatch, authored):
+@pytest.mark.parametrize(
+    "origin", ["native", "authored-prefix", "authored", "released"]
+)
+def test_paste_mask_between_calculations(
+    manager_context, monkeypatch, released, origin
+):
     monkeypatch.setattr(_ui, "confirm_code_trust", lambda *args, **kwargs: True)
     with manager_context() as manager:
         tools = ToolsNamespace(manager)
-        if authored:
+        index = 0
+        target = _scan(-7)
+        if origin == "released":
+            _open(manager, released)
+            index = 3
+        elif origin == "authored":
+            itool(_scan(), manager=True, execute=False)
+            item = manager._lineage_controller._script_input_for_node(
+                manager._node_for_target(0), name="scan"
+            )
+            # The first statement defines a local variable in the same program.
+            spec = script(
+                ScriptCodeOperation(label="Offset", code="offset = scan + 1"),
+                ScriptCodeOperation(label="Mask", code="mask = offset > 3"),
+                start_label="Mask",
+                active_name="mask",
+                script_inputs=(item,),
+            )
+            index = manager.add_imagetool(
+                itool(_scan() > 2, manager=False, execute=False),
+                show=False,
+                provenance_spec=spec,
+            )
+        elif origin == "authored-prefix":
             spec = script(
                 ScriptCodeOperation(label="Square", code="squared = derived ** 2"),
                 start_label="Square",
@@ -320,9 +347,13 @@ def test_paste_mask_between_calculations(manager_context, monkeypatch, authored)
         else:
             itool(_scan(), manager=True, execute=False)
             tools[0].replace(tools[0] ** 2)
-        tools[0].replace(tools[0] > 9)
-        tools[0].replace(-tools[0])
-        source = manager._node_for_target(0)
+        if origin in ("native", "authored-prefix"):
+            tools[index].replace(tools[index] > 9)
+            mask = target**2 > 9
+        else:
+            mask = target > 2
+        tools[index].replace(-tools[index])
+        source = manager._node_for_target(index)
         manager._set_metadata_node(source)
         manager.metadata_derivation_list.selectAll()
         clipboard = QtWidgets.QApplication.clipboard()
@@ -330,12 +361,13 @@ def test_paste_mask_between_calculations(manager_context, monkeypatch, authored)
         manager._copy_selected_derivation_code()
         payload = bytes(clipboard.mimeData().data(_PROVENANCE_STEPS_CLIPBOARD_MIME))
         assert payload
-        target = _scan(-7)
-        expected = -(target**2 > 9).astype(float)
+        expected = -mask.astype(float)
         _check_selection(target, None, expected)
-        itool(target, manager=True, execute=False)
-        _paste(manager, 1, payload)
-        _assert_image(tools[1].data, expected)
+        dest = manager.add_imagetool(
+            itool(target, manager=False, execute=False), show=False
+        )
+        _paste(manager, dest, payload)
+        _assert_image(tools[dest].data, expected)
 
 
 @pytest.mark.parametrize("lifetime", ["open", "closed", "reopened"])
