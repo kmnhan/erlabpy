@@ -5179,7 +5179,7 @@ class ProvenanceGraph:
         *,
         source_graph_id: str | None,
         undo: ExitStack,
-        bind_code: Callable[[str, tuple[CodeTrustEntry, ...]], None],
+        bind_code: Callable[[tuple[CodeTrustEntry, ...]], None],
     ) -> None:
         """Replace the selected primary operand and bind all other slots by origin."""
         from erlab._provenance._document import detached_script, script_input_revisions
@@ -5222,6 +5222,7 @@ class ProvenanceGraph:
                 strict=True,
             )
         )
+        code: list[CodeTrustEntry] = []
         held: list[_VisibleRevision] = []
         # Each branch enters the existing evaluation plan once. Temporary
         # revision IDs are replaced with the actual IDs during evaluation.
@@ -5310,11 +5311,10 @@ class ProvenanceGraph:
                     tuple((source, Pin(source), ref) for source, ref in bindings),
                 )
                 intermediates[pin] = CheckpointStep(bindings, program, spec)
-                bind_code(
-                    entry_id,
+                code.extend(
                     provenance_code_trust_entries(
                         spec, location_prefix=program_location(new)
-                    ),
+                    )
                 )
                 continue
             recipe: Recipe | FileLoad
@@ -5332,11 +5332,10 @@ class ProvenanceGraph:
                     bindings,
                     origins=_fixed_origins(producer.origins),
                 )
-                bind_code(
-                    entry_id,
+                code.extend(
                     calculation_code_trust_entries(
                         recipe._captured.operation, recipe._captured.code_owner
-                    ),
+                    )
                 )
             ref = planned[key] = EarlierStep(uuid.uuid4().hex, PendingRecipe(recipe))
             intermediates[ref] = recipe
@@ -5351,6 +5350,11 @@ class ProvenanceGraph:
         plan.recorded_files.update(files)
         images.discard(output)
         plan.images.update(images)
+        if code:
+            # Review only programs this paste will run. A live operand can
+            # also have a portable history that never enters the plan.
+            bind_code(tuple(code))
+            self._check_current(plan)
         result = self._evaluate(plan)
         self._publish(
             result, targets=(entry_id,), check_current=lambda: self._check_current(plan)

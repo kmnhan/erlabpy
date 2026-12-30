@@ -81,7 +81,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
@@ -453,21 +453,24 @@ class _ProvenanceEditController:
             self._show_unavailable(paste_reason)
             return
         targets = self._paste_target_nodes()
-        # A Manager ID can resolve live inputs, but it cannot authenticate
-        # clipboard contents. Review the exact program once for all targets.
-        entries = (
-            spec.code_entries()
-            if isinstance(spec, SelectedSteps)
-            else provenance_code_trust_entries(spec, location_prefix="clipboard")
-        )
-        if entries and not trust_ui.confirm_code_trust(
-            self._manager,
-            create_manifest("erlab.clipboard", 1, entries),
-            document_name="Selection",
-            object_name="manager_paste_code_review_dialog",
-            window_title="Review Pasted Code",
-        ):
-            return
+        reviewed: set[bytes] = set()
+
+        def review(entries: tuple[CodeTrustEntry, ...]) -> None:
+            # The same selection can have several destinations. A matching
+            # document ID can resolve inputs but cannot grant code approval.
+            needed = tuple(e for e in entries if e.execution_identity() not in reviewed)
+            if not needed:
+                return
+            if not trust_ui.confirm_code_trust(
+                self._manager,
+                create_manifest("erlab.clipboard", 1, needed),
+                document_name="Selection",
+                object_name="manager_paste_code_review_dialog",
+                window_title="Review Pasted Code",
+            ):
+                raise _TrustedProvenanceReplayCancelled
+            reviewed.update(e.execution_identity() for e in needed)
+
         failures: list[tuple[_ImageToolWrapper | _ManagedWindowNode, Exception]] = []
         pasted_count = 0
         for node in targets:
@@ -476,7 +479,7 @@ class _ProvenanceEditController:
                     node,
                     spec,
                     source_graph_id=source_graph_id,
-                    reviewed_entries=entries,
+                    review=review,
                 )
             except _TrustedProvenanceReplayCancelled:
                 return
@@ -509,8 +512,10 @@ class _ProvenanceEditController:
         spec: ToolProvenanceSpec | SelectedSteps,
         *,
         source_graph_id: str | None = None,
-        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
+        review: Callable[[tuple[CodeTrustEntry, ...]], None] | None = None,
     ) -> None:
+        if review is not None and isinstance(spec, ToolProvenanceSpec):
+            review(provenance_code_trust_entries(spec, location_prefix="clipboard"))
         operations = self._manager._operations
         with operations.prepare_inputs() as undo:
             bound = operations.graph.bind_paste(
@@ -526,7 +531,7 @@ class _ProvenanceEditController:
                     bound,
                     undo=undo,
                     source_graph_id=source_graph_id,
-                    reviewed_entries=reviewed_entries,
+                    review=review,
                 )
             else:
                 self._apply_candidates(

@@ -1473,11 +1473,11 @@ def _replay_selected_copy(sender, target, **inputs):
     return _exec_generated_code(clipboard.text(), {"data": target, **inputs}), payload
 
 
-def _paste_copied_steps(receiver, index, payload):
+def _paste_copied_steps(receiver, index, payload, *others):
     if isinstance(index, str):
         select_child_tool(receiver, index)
     else:
-        select_tools(receiver, [index])
+        select_tools(receiver, [index, *others])
     mime = QtCore.QMimeData()
     mime.setData(manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME, payload)
     QtWidgets.QApplication.clipboard().setMimeData(mime)
@@ -2489,73 +2489,117 @@ def test_import_does_not_reconnect_an_input_in_an_older_branch(
         assert not graph.followed_entries(destination.uid)
 
 
-@pytest.mark.parametrize("file_source", [False, True], ids=["seed", "file"])
-def test_paste_reviews_only_the_authored_input_it_needs(
-    manager_context, tmp_path, qtbot, monkeypatch, file_source
-):
+def _copy_difference_with_python_input(sender, qtbot, path=None):
     from erlab._provenance._operations import ArithmeticOperation
-    from erlab.interactive._code_trust import _ui
 
     scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "eV"))
     target = scan + 40
     reference = scan + 5
-    with manager_context() as sender:
-        sender.add_imagetool(_history_window(scan), show=False)
-        if file_source:
-            path = tmp_path / "reference.nc"
-            scan.to_netcdf(path, engine="h5netcdf")
-            open_netcdf_scans(qtbot, sender, [path])
-            operand = sender._lineage_controller._script_input_for_node(
-                sender._node_for_target(1), name="background"
-            )
-            program = script(
-                ScriptCodeOperation(label="Offset", code="reference = background + 5"),
-                start_label="Reference scan",
-                script_inputs=(operand,),
-                active_name="reference",
-            )
-        else:
-            program = script(
-                seed_code=(
-                    "reference = xr.DataArray(np.arange(6.0).reshape(2, 3), "
-                    "dims=('x', 'eV')) + 5"
-                ),
-                start_label="Reference scan",
-                active_name="reference",
-            )
-        index = sender.add_imagetool(
-            _history_window(reference), show=False, provenance_spec=program
+    sender.add_imagetool(_history_window(scan), show=False)
+    if path is not None:
+        scan.to_netcdf(path, engine="h5netcdf")
+        open_netcdf_scans(qtbot, sender, [path])
+        operand = sender._lineage_controller._script_input_for_node(
+            sender._node_for_target(1), name="background"
         )
-        result = sender._operations.submit(
-            ArithmeticOperation(symbol="-"),
-            {
-                "data": Follow(sender._node_for_target(0).uid),
-                "other": Follow(sender._node_for_target(index).uid),
-            },
-            placement="detach",
-            output_name="difference",
+        program = script(
+            ScriptCodeOperation(label="Offset", code="reference = background + 5"),
+            start_label="Reference scan",
+            script_inputs=(operand,),
+            active_name="reference",
         )
-        sender._set_metadata_node(sender._node_for_target(result))
-        select_metadata_rows(sender, [_application_rows(sender)[-1]])
-        copied, payload = _replay_selected_copy(sender, target, other=reference)
-        expected = target - reference
-        xr.testing.assert_identical(copied["difference"], expected)
+    else:
+        program = script(
+            seed_code=(
+                "reference = xr.DataArray(np.arange(6.0).reshape(2, 3), "
+                "dims=('x', 'eV')) + 5"
+            ),
+            start_label="Reference scan",
+            active_name="reference",
+        )
+    index = sender.add_imagetool(
+        _history_window(reference), show=False, provenance_spec=program
+    )
+    result = sender._operations.submit(
+        ArithmeticOperation(symbol="-"),
+        {
+            "data": Follow(sender._node_for_target(0).uid),
+            "other": Follow(sender._node_for_target(index).uid),
+        },
+        placement="detach",
+        output_name="difference",
+    )
+    sender._set_metadata_node(sender._node_for_target(result))
+    select_metadata_rows(sender, [_application_rows(sender)[-1]])
+    copied, payload = _replay_selected_copy(sender, target, other=reference)
+    expected = target - reference
+    xr.testing.assert_identical(copied["difference"], expected)
+    return index, target, expected, payload
 
-        # The live operand is already available. Its portable script is only
-        # needed if Paste cannot read the accepted array.
+
+def test_paste_uses_a_live_input_without_reviewing_its_portable_code(
+    manager_context, qtbot, monkeypatch
+):
+    from erlab.interactive._code_trust import _ui
+
+    with manager_context() as sender:
+        index, target, expected, payload = _copy_difference_with_python_input(
+            sender, qtbot
+        )
         destination = sender.add_imagetool(_history_window(target), show=False)
-        with monkeypatch.context() as local:
-            local.setattr(
-                _ui,
-                "confirm_code_trust",
-                lambda *args, **kwargs: pytest.fail("Unused code reached review"),
-            )
-            xr.testing.assert_identical(
-                _paste_copied_steps(sender, destination, payload), expected
-            )
+        monkeypatch.setattr(
+            _ui,
+            "confirm_code_trust",
+            lambda *args, **kwargs: pytest.fail("Unused code reached review"),
+        )
+        xr.testing.assert_identical(
+            _paste_copied_steps(sender, destination, payload), expected
+        )
         assert sender._operations.graph.followed_entries(
             sender._node_for_target(destination).uid
         ) == {sender._node_for_target(index).uid}
+
+
+def test_paste_keeps_an_incoming_frame_during_portable_input_review(
+    manager_context, qtbot, monkeypatch
+):
+    from erlab._provenance._graph import _SupersededEvaluation
+    from erlab.interactive._code_trust import _ui
+
+    with manager_context() as sender:
+        _, target, _, payload = _copy_difference_with_python_input(sender, qtbot)
+
+    with manager_context() as receiver:
+        target = target.rename("scan")
+        receiver._data_watched_update("scan", "kernel", target)
+        incoming = target + 10
+
+        def approve(*args, **kwargs):
+            receiver._data_watched_update("scan", "kernel", incoming)
+            return True
+
+        def fail(_title, exc, **kwargs):
+            raise exc
+
+        monkeypatch.setattr(_ui, "confirm_code_trust", approve)
+        monkeypatch.setattr(receiver._provenance_edit_controller, "_show_failed", fail)
+        with pytest.raises(_SupersededEvaluation):
+            _paste_copied_steps(receiver, 0, payload)
+        xr.testing.assert_identical(
+            receiver._node_for_target(0).current_public_data(), incoming
+        )
+
+
+@pytest.mark.parametrize("file_source", [False, True], ids=["seed", "file"])
+def test_paste_reviews_only_the_authored_input_it_needs(
+    manager_context, tmp_path, qtbot, monkeypatch, file_source
+):
+    from erlab.interactive._code_trust import _ui
+
+    with manager_context() as sender:
+        _, target, expected, payload = _copy_difference_with_python_input(
+            sender, qtbot, tmp_path / "reference.nc" if file_source else None
+        )
 
     with manager_context() as receiver:
         receiver.add_imagetool(_history_window(target), show=False)
@@ -2587,7 +2631,17 @@ def test_paste_reviews_only_the_authored_input_it_needs(
         xr.testing.assert_identical(destination.current_public_data(), target)
         assert graph.revision_ids == revisions
         assert store.revision_ids == checkpoints
-        xr.testing.assert_identical(_paste_copied_steps(receiver, 0, payload), expected)
+        # Approve this program once for both targets, even though each
+        # destination must have independent input and approval identities.
+        peer = receiver.add_imagetool(_history_window(target + 10), show=False)
+        xr.testing.assert_identical(
+            _paste_copied_steps(receiver, 0, payload, peer), expected
+        )
+        other = receiver._node_for_target(peer)
+        xr.testing.assert_identical(other.current_public_data(), expected + 10)
+        assert graph.current_revision(other.uid) != graph.current_revision(
+            destination.uid
+        )
         assert len(approvals) == 3
         node = _reopen_history(receiver, 0, tmp_path / "pasted.itws")
         assert not receiver._operations.graph.followed_entries(node.uid)

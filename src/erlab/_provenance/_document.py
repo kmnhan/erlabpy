@@ -63,7 +63,6 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
-    from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._replay import ReplayStore, SelectedProvenanceScope
 
 
@@ -923,26 +922,6 @@ class SelectedSteps(_Record):
             output_name=self.output_name,
             source_names=self.history.source_names(rows, selected_only=True),
         )
-
-    def code_entries(self) -> tuple[CodeTrustEntry, ...]:
-        from erlab._provenance._trust import (
-            calculation_code_trust_entries,
-            provenance_code_trust_entries,
-        )
-
-        entries = []
-        for row in self.history.lineage():
-            if isinstance(row.producer, Application):
-                entries.extend(
-                    calculation_code_trust_entries(
-                        row.producer.operation, row.producer.code_owner
-                    )
-                )
-            elif program := self.history.scripts.get(row.revision_id):
-                entries.extend(
-                    provenance_code_trust_entries(program, location_prefix="clipboard")
-                )
-        return tuple(entries)
 
 
 @dataclass(frozen=True)

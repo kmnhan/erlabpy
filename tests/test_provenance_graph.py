@@ -6659,6 +6659,42 @@ def test_copy_rejects_disconnected_calculations_and_stale_steps(
             SelectedSteps.model_validate(corrupt).lineage()
 
 
+def test_portable_program_cannot_substitute_an_unrelated_local_scan(accepted_samples):
+    from erlab._provenance._model import ScriptInput, script
+
+    scan, original, _, history = accepted_samples
+    history.scripts[original] = script(
+        seed_code="scan = source * 2",
+        start_label="Double",
+        script_inputs=(
+            ScriptInput(name="source", node_uid="foreign", revision_id="missing"),
+        ),
+        active_name="scan",
+    )
+    store = _ProvenanceRevisionStore()
+    receiver = ProvenanceGraph(checkpoints=store)
+    receiver.add_source("foreign", scan + 100)
+    result = scan.thin(x=2)
+    current = store.add(result)
+    held = store.revision_ids
+    # Keep the supplied checkpoint if the program's actual input did not travel.
+    assert history.admit(receiver, "copy", current, None, None) is None
+    assert "copy" not in receiver
+    assert not receiver.followers("foreign")
+    assert store.revision_ids == held
+    xr.testing.assert_identical(store._captured_data(current), result)
+
+
+def test_portable_calculation_rejects_an_unrelated_code_owner(accepted_samples):
+    from erlab._provenance._document import RecordedHistory
+
+    _, _, _, history = accepted_samples
+    saved = history.model_dump(mode="json")
+    saved["calculations"][0]["code_owner"] = "foreign"
+    with pytest.raises(ValueError, match="code owner"):
+        RecordedHistory.model_validate(saved)
+
+
 def test_admit_portable_history_keeps_its_labels_and_fresh_ids(accepted_samples):
     scan, original, key, history = accepted_samples
     store = _ProvenanceRevisionStore()

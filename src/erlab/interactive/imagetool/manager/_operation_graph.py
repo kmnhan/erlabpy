@@ -1553,10 +1553,16 @@ class _ManagedOperations(QtCore.QObject):
         *,
         undo: ExitStack,
         source_graph_id: str | None,
-        reviewed_entries: tuple[CodeTrustEntry, ...],
+        review: Callable[[tuple[CodeTrustEntry, ...]], None] | None,
     ) -> None:
+        def bind_code(entries: tuple[CodeTrustEntry, ...]) -> None:
+            if review is None:
+                raise CancelledError("Pasted code needs approval.")
+            review(entries)
+            self._placements[node.uid] = replace(placement, reviewed_entries=entries)
+
         root = selection.selected[-1]
-        self._placements[node.uid] = _Placement(
+        placement = self._placements[node.uid] = _Placement(
             None,
             {},
             selection.output_name,
@@ -1568,14 +1574,7 @@ class _ManagedOperations(QtCore.QObject):
                 selection,
                 source_graph_id=source_graph_id,
                 undo=undo,
-                bind_code=functools.partial(
-                    self._bind_review,
-                    {
-                        node.uid: {
-                            entry.execution_identity() for entry in reviewed_entries
-                        }
-                    },
-                ),
+                bind_code=bind_code,
             )
         finally:
             self._placements.pop(node.uid, None)
