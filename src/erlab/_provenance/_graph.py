@@ -5672,11 +5672,14 @@ class ProvenanceGraph:
         entry_id: str,
         steps: Sequence[ToolProvenanceOperation],
         *,
+        accepted: tuple[str, xr.DataArray] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         bind_code: Callable[[str, tuple[CodeTrustEntry, ...]], None] | None = None,
     ) -> None:
-        """Keep intermediate revisions in history and publish only the last step."""
-        previous, data = result.entries[entry_id].value()
+        """Record each step. Only a retained selection already has a final value."""
+        previous, data = (
+            result.entries[entry_id].value() if accepted is None else accepted
+        )
         binding = (
             self._previous_step(previous, result.retained_recipes.pop(entry_id))
             if entry_id in result.retained_recipes
@@ -5699,7 +5702,8 @@ class ProvenanceGraph:
                         application.operation, application.code_owner
                     ),
                 )
-            data = self._apply(result, application, {previous: data})
+            if accepted is None:
+                data = self._apply(result, application, {previous: data})
             result.revisions[key] = stored
             previous = key
             binding = EarlierStep(key)
@@ -6590,8 +6594,22 @@ class ProvenanceGraph:
             copies[uid] = self._previous_step(uid, recipe)
         raise KeyError(key)
 
-    def open_recorded(self, entry_id: str, revision_id: str) -> None:
-        """Give an exact earlier result its own editable window."""
+    def open_recorded(self, entry_id: str, source: str | ScriptInput) -> bool:
+        """Open a native result with its selection. Return False for external data."""
+        selection = None
+        if isinstance(source, str):
+            revision_id = source
+        elif (key := source.resolved_revision_id) is not None and self.has_producer(
+            key
+        ):
+            revision_id = key
+        elif (key := source.producer_revision_id) is not None and self.has_producer(
+            key
+        ):
+            revision_id = key
+            selection = source
+        else:
+            return False
         self._write_generation()
         self._check_new_entry(entry_id)
         host = self._resources
@@ -6600,7 +6618,7 @@ class ProvenanceGraph:
             self._observe_inputs((ref.source.entry_id for ref in refs), undo)
             recipe = self._copy_recipe(revision_id)
             plan, result, stale = self._retain_history(
-                entry_id, _RetainedCalculation(revision_id, recipe)
+                entry_id, _RetainedCalculation(revision_id, recipe), selection=selection
             )
 
             def check_current() -> None:
@@ -6616,21 +6634,43 @@ class ProvenanceGraph:
                 check_current=check_current,
             )
             undo.pop_all()
+        return True
 
     def _retain_history(
-        self, uid: str, target: _RetainedCalculation
+        self,
+        uid: str,
+        target: _RetainedCalculation,
+        *,
+        selection: ScriptInput | None = None,
     ) -> tuple[_Plan, _Evaluation, bool]:
         """Restore the exact selected revision and its pending input bindings."""
         stored = self._revisions[target.revision_id]
         plan = self._plan(Pin(target.revision_id))
         plan.observed[uid] = self._entries.get(uid), self._stale.get(uid)
-        result = self._evaluate(plan)
-        raw = result.values[plan.root]
-        result.revisions[raw[0]] = stored
-        result.entries[uid] = _EntryResult(raw, raw)
+        spec = selection.parsed_source_spec() if selection is not None else None
+        selected = None if selection is None else selection.resolved_revision_id
+        if (
+            spec is not None
+            and spec.operations
+            and selected is not None
+            and self.checkpoints is not None
+            and self.checkpoints.has_data(selected)
+        ):
+            # The program already captured the selected value. Preserve the
+            # native history without reading or evaluating its parent again.
+            result = _Evaluation(sources=plan.sources)
+            accepted = (target.revision_id, self.checkpoints._captured_data(selected))
+        else:
+            result = self._evaluate(plan)
+            raw = result.values[plan.root]
+            result.entries[uid] = _EntryResult(raw, raw)
+            accepted = None
+        result.revisions[target.revision_id] = stored
         result.retained_recipes[uid] = target.recipe
-        if isinstance(stored.record.producer, Application) and needs_image_cast(
-            raw[1].dtype
+        if spec is not None and spec.operations:
+            self._apply_unary_steps(result, uid, spec.operations, accepted=accepted)
+        elif isinstance(stored.record.producer, Application) and needs_image_cast(
+            result.entries[uid].value()[1].dtype
         ):
             # The same intermediate may still supply a Boolean or integer
             # operand elsewhere. Only this new view is an image.

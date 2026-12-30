@@ -626,17 +626,19 @@ class _ManagedOperations(QtCore.QObject):
             None if spec is None else self.revisions.portable_spec(spec)
         )
 
-    def open_recorded(self, revision_id: str) -> str:
-        """Open a separate window on an accepted input without reloading its files."""
+    def open_recorded(self, source: str | ScriptInput) -> str | None:
+        """Open a separate window on an accepted native calculation."""
         uid = self.manager._next_node_uid()
-        self._placements[uid] = _Placement(
-            None, {}, self.revisions.output_name(revision_id)
+        name = (
+            self.revisions.output_name(source)
+            if isinstance(source, str)
+            else source.name
         )
+        self._placements[uid] = _Placement(None, {}, name)
         try:
-            self.graph.open_recorded(uid, revision_id)
+            return uid if self.graph.open_recorded(uid, source) else None
         finally:
             self._placements.pop(uid)
-        return uid
 
     def portable_history(self, node: _ManagedWindowNode) -> RecordedHistory | None:
         """Detach the source. The window saves its display filter separately."""

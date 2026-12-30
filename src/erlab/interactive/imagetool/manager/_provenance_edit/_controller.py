@@ -237,12 +237,8 @@ class _ProvenanceEditController:
             self._show_unavailable("Select one provenance input.")
             return
         operations = self._manager._operations
-        key = item.resolved_revision_id
-        if key is None and item.source_spec is None:
-            key = item.revision_id
         try:
-            if key is not None and operations.graph.has_producer(key):
-                uid = operations.open_recorded(key)
+            if (uid := operations.open_recorded(item)) is not None:
                 self._manager.reveal_nodes((uid,))
                 return
             data = operations.graph.resolve_recorded_input(item)
