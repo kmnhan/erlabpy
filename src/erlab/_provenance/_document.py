@@ -1197,11 +1197,12 @@ def _python_step(
     from erlab._provenance._code import _script_codes_output_name
     from erlab._provenance._operations import PythonOperation, ScriptCodeOperation
 
-    code = "\n".join(
+    statements = [
         typing.cast("ScriptCodeOperation", step.operation).code or "" for step in steps
-    )
-    if not code:
+    ]
+    if not all(line.strip() for line in statements):
         raise ValueError("The Python code is missing.")
+    code = "\n".join(statements)
     names = tuple(
         dict.fromkeys(n for step in steps for n in program._step_input_names(step))
     )

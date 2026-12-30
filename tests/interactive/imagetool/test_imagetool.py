@@ -5533,6 +5533,9 @@ def test_itool_save_preserves_filter_state_and_exports_displayed_data(
     qtbot.addWidget(restored)
     xarray.testing.assert_identical(restored.slicer_area.data, expected)
     xarray.testing.assert_identical(restored.slicer_area._data, data)
+    live = restored.slicer_area.displayed_live_source_spec(full_data())
+    assert live is not None
+    xr.testing.assert_identical(live.apply(data), expected)
     display_spec = restored.slicer_area.displayed_provenance_spec(full_data())
     assert display_spec is not None
     code = display_spec.display_code()

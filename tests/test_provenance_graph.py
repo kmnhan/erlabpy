@@ -10032,7 +10032,7 @@ def test_workspace_tracks_readers_without_retaining_their_owners(graph):
 
 
 @pytest.mark.parametrize(
-    "damage", ["layout", "recipe", "calculation", "source", "axes"]
+    "damage", ["layout", "recipe", "calculation", "source", "axes", "nested", "operand"]
 )
 def test_workspace_rejects_inconsistent_display_filter(graph, damage):
     from erlab._provenance._document import GraphDocument
@@ -10048,8 +10048,17 @@ def test_workspace_rejects_inconsistent_display_filter(graph, damage):
     shown = graph.set_display_operation("scan", view)
     saved = GraphDocument.capture(graph).model_dump(mode="json")
     row = saved["revisions"][shown]
+    operation = saved["calculations"][row["calculation"]]["operation"]
+    if damage in ("nested", "operand"):
+        from erlab._provenance._operations import ShiftFromInputOperation
+
+        invalid = view if damage == "nested" else ShiftFromInputOperation(along="x")
+        operation["operation"] = invalid.model_dump(mode="json")
+        with pytest.raises(ValueError, match="one operation"):
+            GraphDocument.model_validate(saved)
+        return
     if damage == "layout":
-        del saved["calculations"][row["calculation"]]["operation"]["input_dims"]
+        del operation["input_dims"]
         with pytest.raises(ValueError, match="input_dims"):
             GraphDocument.model_validate(saved)
         return
