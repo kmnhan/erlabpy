@@ -88,13 +88,8 @@ def parse_legacy_history(
         spec.kind == "script"
         and spec.start_label == "Run ImageTool manager console code"
     ):
-        # Keep the approved statements and their input bindings intact.
-        return spec.model_copy(
-            update={
-                "image_output": True,
-                "primary_input": spec._released_primary_input(),
-            }
-        )
+        # An input chosen for Paste must not change the saved program.
+        return spec.model_copy(update={"image_output": True})
     return spec
 
 

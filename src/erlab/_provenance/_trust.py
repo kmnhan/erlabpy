@@ -344,9 +344,12 @@ def provenance_replay_graph_code_trust_entries(
             if key not in inherited_keys:
                 inherited_keys.add(key)
                 pending.extend(nodes_by_key[key].parents)
+    # A dtype conversion at an image boundary has no position in the signed
+    # program. Adding one must not renumber the code of a later calculation.
+    recorded = (node for node in graph.nodes if node.kind != "image")
     return tuple(
         entry
-        for index, node in enumerate(graph.nodes)
+        for index, node in enumerate(recorded)
         if node.key not in inherited_keys
         for entry in provenance_replay_node_code_trust_entries(
             node,

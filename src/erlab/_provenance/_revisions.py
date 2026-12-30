@@ -995,7 +995,11 @@ class _ProvenanceRevisionStore:
                 _direct_replay_source_name(prefix) if not prefix.operations else None
             )
             if not prefix.operations and not prefix.seed_code and spec.replay_inputs:
-                source_name = spec.replay_primary_input
+                source_name = (
+                    spec._released_primary_input()
+                    if spec.image_output
+                    else spec.replay_primary_input
+                )
                 if source_name is None:
                     names = tuple(
                         dict.fromkeys(
