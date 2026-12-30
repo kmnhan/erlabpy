@@ -23,6 +23,7 @@ from erlab._provenance._model import (
 )
 from erlab._provenance._trust import (
     code_location,
+    program_location,
     provenance_code_trust_entries,
     provenance_operation_code_trust_entries,
 )
@@ -259,7 +260,7 @@ def _node_code_trust_entries(
             # A program can be both displayed and retained by a subsequent step.
             # Inspect both representations under the same owner.
             inventory.programs.extend(
-                (_revision_location(revision.producer_id), spec) for spec in specs
+                (program_location(revision.producer_id), spec) for spec in specs
             )
             specs = []
     located_specs = [(f"{path}/provenance", spec) for spec in specs]
@@ -297,10 +298,6 @@ def node_location(uid: str) -> str:
     return f"nodes/{uid}"
 
 
-def _revision_location(revision_id: str) -> str:
-    return f"revisions/{revision_id}/provenance"
-
-
 def displayed_program(manager: ImageToolManager, uid: str) -> str | None:
     """Get the owner of a recorded program while its result is displayed."""
     graph = manager._operations.graph
@@ -314,7 +311,7 @@ def displayed_program(manager: ImageToolManager, uid: str) -> str | None:
 def provenance_location(manager: ImageToolManager, uid: str) -> str:
     program = displayed_program(manager, uid)
     return (
-        _revision_location(program)
+        program_location(program)
         if program is not None
         else f"{node_location(uid)}/provenance"
     )
@@ -379,11 +376,11 @@ def _history_code_trust_entries(
         if spec is None:
             continue
         if document is None:
-            yield from inventory.inspect(spec, _revision_location(revision_id))
+            yield from inventory.inspect(spec, program_location(revision_id))
         else:
             revision = document.revisions.get(revision_id)
             owner = revision_id if revision is None else revision.producer_id
-            owned.append((_revision_location(owner), spec))
+            owned.append((program_location(owner), spec))
     # A stale window can still retain another revision of the same program.
     # Sign each owner's code once, in a stable order, without merging copies.
     seen: set[bytes] = set()
@@ -623,7 +620,7 @@ def owned_provenance_code_trust_entries(
             entry.document_identity()
             for entry in provenance_code_trust_entries(
                 record.provenance_spec,
-                location_prefix=_revision_location(record.revision_id),
+                location_prefix=program_location(record.revision_id),
                 include_inputs=False,
             )
             if entry.execution_identity() in authored.get(record.source_owner_uid, ())

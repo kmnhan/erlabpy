@@ -68,6 +68,7 @@ from erlab._provenance._revisions import (
 from erlab._provenance._trust import (
     calculation_code_trust_entries,
     code_owner_id,
+    program_location,
     provenance_code_trust_entries,
     selection_code_trust_entries,
 )
@@ -930,7 +931,6 @@ class _ManagedOperations(QtCore.QObject):
         window: bool = False,
     ) -> tuple[CodeTrustEntry, ...]:
         from erlab.interactive.imagetool.manager._workspace._trust import (
-            _revision_location,
             locate_replay_code_entries,
             provenance_location,
         )
@@ -943,7 +943,7 @@ class _ManagedOperations(QtCore.QObject):
             entries,
             location_prefix=provenance_location(self.manager, owner)
             if window
-            else _revision_location(owner),
+            else program_location(owner),
             skip_producer=skip,
         )
 

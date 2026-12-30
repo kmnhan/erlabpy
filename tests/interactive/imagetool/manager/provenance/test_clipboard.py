@@ -2547,17 +2547,32 @@ def test_paste_with_an_authored_auxiliary_in_another_manager(
 
         def review(_parent, manifest, **kwargs):
             approvals.append(manifest)
-            return len(approvals) == 2
+            return len(approvals) > 1
 
         def fail(_title, exc, **kwargs):
             raise exc
 
+        def reject(*args, **kwargs):
+            raise RuntimeError("window rejected the output")
+
         monkeypatch.setattr(_ui, "confirm_code_trust", review)
         monkeypatch.setattr(receiver._provenance_edit_controller, "_show_failed", fail)
+        destination = receiver._node_for_target(0)
+        receiver._operations.observe(destination)
+        graph = receiver._operations.graph
+        store = receiver._provenance_revisions
+        revisions, checkpoints = graph.revision_ids, store.revision_ids
         xr.testing.assert_identical(_paste_copied_steps(receiver, 0, payload), target)
         assert len(approvals) == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(destination, "_install_graph_source", reject)
+            with pytest.raises(RuntimeError, match="window rejected"):
+                _paste_copied_steps(receiver, 0, payload)
+        xr.testing.assert_identical(destination.current_public_data(), target)
+        assert graph.revision_ids == revisions
+        assert store.revision_ids == checkpoints
         xr.testing.assert_identical(_paste_copied_steps(receiver, 0, payload), expected)
-        assert len(approvals) == 2
+        assert len(approvals) == 3
         node = _reopen_history(receiver, 0, tmp_path / "pasted.itws")
         assert not receiver._operations.graph.followed_entries(node.uid)
         xr.testing.assert_identical(node.current_public_data(), expected)

@@ -153,6 +153,11 @@ def provenance_operation_code_trust_entries(
     return () if inspect is None else inspect(operation, location_prefix)
 
 
+def program_location(owner: str) -> str:
+    """Identify a stored program independently of the window that runs it."""
+    return f"revisions/{owner}/provenance"
+
+
 def calculation_code_trust_entries(
     operation: ToolProvenanceOperation, owner: str | None
 ):

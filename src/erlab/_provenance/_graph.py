@@ -750,6 +750,7 @@ class CheckpointStep:
 class _ProgramResult:
     """Keep an external result and its reviewed sources in the evaluation."""
 
+    owner: str | None
     spec: ToolProvenanceSpec | None
     staged: _ProvenanceRevisionStore | None
     check: Callable[[], None]
@@ -5169,7 +5170,12 @@ class ProvenanceGraph:
         bind_code: Callable[[str, tuple[CodeTrustEntry, ...]], None],
     ) -> None:
         """Replace the selected primary operand and bind all other slots by origin."""
+        from erlab._provenance._document import detached_script, script_input_revisions
         from erlab._provenance._model import restamp_operation_groups
+        from erlab._provenance._trust import (
+            program_location,
+            provenance_code_trust_entries,
+        )
 
         local = source_graph_id == self.link_id
         selection = selection.model_copy(deep=True)
@@ -5207,7 +5213,8 @@ class ProvenanceGraph:
         held: list[_VisibleRevision] = []
         # Each branch enters the existing evaluation plan once. Temporary
         # revision IDs are replaced with the actual IDs during evaluation.
-        planned: dict[str, EarlierStep] = {}
+        planned: dict[str, EarlierStep | Pin] = {}
+        intermediates: dict[EarlierStep | Pin, Recipe | FileLoad | CheckpointStep] = {}
         images: set[Binding] = set()
         files: dict[Binding, FileVersion] = {}
         previous: dict[Follow, Binding] = {}
@@ -5225,8 +5232,8 @@ class ProvenanceGraph:
                 return source
             return None
 
-        def resolve(origin: InputOrigin, key: str, *, chosen: bool) -> Binding:
-            if chosen and (follow := live_input(origin, key)) is not None:
+        def resolve(origin: InputOrigin | None, key: str) -> Binding:
+            if origin is not None and (follow := live_input(origin, key)) is not None:
                 if follow.entry_id != entry_id:
                     return follow
                 if follow not in previous:
@@ -5237,7 +5244,7 @@ class ProvenanceGraph:
             if key in planned:
                 return planned[key]
             if local and key in self._revisions:
-                if origin.pinned or not chosen:
+                if origin is None or origin.pinned:
                     return Pin(key)
                 return self._revisions[key].recorded_input()
             raise ValueError(
@@ -5258,11 +5265,45 @@ class ProvenanceGraph:
             for origin, key in app.recorded_inputs()
             if key not in steps and live_input(origin, key) is None
         )
-        for row in itertools.chain(recorded_ancestry(missing, read), selected):
+
+        def script_parents(key: str) -> Iterator[str]:
+            if (local and key in self._revisions) or key not in history.scripts:
+                return
+            for source in script_input_revisions(history.scripts[key]):
+                if source in history.revisions:
+                    yield source
+
+        earlier = recorded_ancestry(missing, read, checkpoint_inputs=script_parents)
+        for row in itertools.chain(earlier, selected):
             key = row.revision_id
             producer = row.producer
             chosen = key in steps
             if producer is None:
+                if (local and key in self._revisions) or key not in history.scripts:
+                    continue
+                # A portable program owns its input revisions. It must not
+                # inherit a live window or code approval from the sender.
+                sources_by_id = {source: source for source in script_parents(key)}
+                spec = detached_script(history.scripts[key], sources_by_id)
+                bindings = tuple(
+                    (source, resolve(None, source)) for source in sources_by_id
+                )
+                new = uuid.uuid4().hex
+                pin = planned[key] = Pin(new)
+                program = CheckpointProgram(
+                    entry_id,
+                    new,
+                    new,
+                    False,
+                    tuple((source, Pin(source), ref) for source, ref in bindings),
+                )
+                intermediates[pin] = CheckpointStep(bindings, program, spec)
+                bind_code(
+                    entry_id,
+                    provenance_code_trust_entries(
+                        spec, location_prefix=program_location(new)
+                    ),
+                )
                 continue
             recipe: Recipe | FileLoad
             if isinstance(producer, FileLoad):
@@ -5271,7 +5312,7 @@ class ProvenanceGraph:
                 recipe = FileLoad(self.file_source(producer.source.path), producer.call)
             else:
                 bindings = tuple(
-                    (origin.slot, resolve(origin, source, chosen=chosen))
+                    (origin.slot, resolve(origin if chosen else None, source))
                     for origin, source in producer.recorded_inputs()
                 )
                 recipe = Recipe._from_snapshot(
@@ -5286,16 +5327,15 @@ class ProvenanceGraph:
                     ),
                 )
             ref = planned[key] = EarlierStep(uuid.uuid4().hex, PendingRecipe(recipe))
+            intermediates[ref] = recipe
             if isinstance(producer, FileLoad) and row.backing is not None:
                 files[ref] = row.backing
             elif isinstance(producer, Application) and producer.image_cast is not None:
                 images.add(ref)
-        output = planned.pop(selection.selected[-1])
-        root = typing.cast("PendingRecipe", output.pending).recipe
-        self._check_recipe(entry_id, root)
-        plan = self._plan(
-            Follow(entry_id), recipe=root, intermediates=tuple(planned.values())
-        )
+        output = planned[selection.selected[-1]]
+        root = typing.cast("Recipe", intermediates.pop(output))
+        self.check_sources(entry_id, self._sources(root, intermediates=intermediates))
+        plan = self._plan(Follow(entry_id), recipe=root, intermediates=intermediates)
         plan.recorded_files.update(files)
         images.discard(output)
         plan.images.update(images)
@@ -8505,6 +8545,7 @@ class ProvenanceGraph:
         *,
         staged: Mapping[str, _StoredRevision] | None = None,
         entries: Mapping[str, ImageToolEntry] | None = None,
+        intermediates: Collection[EarlierStep | Pin] = (),
     ) -> dict[str, set[str]]:
         """Find entries followed directly or through an earlier producing step."""
         sources: dict[str, set[str]] = {}
@@ -8517,7 +8558,11 @@ class ProvenanceGraph:
                 sources.setdefault(binding.entry_id, set()).add(binding.selector)
             elif isinstance(binding, Pin):
                 key = binding.revision_id
-                if key not in self._revisions and (staged is None or key not in staged):
+                if (
+                    key not in self._revisions
+                    and (staged is None or key not in staged)
+                    and binding not in intermediates
+                ):
                     raise KeyError(key)
             elif not isinstance(binding, EarlierStep):
                 raise TypeError(f"Invalid refresh binding {binding!r}")
@@ -9551,7 +9596,6 @@ class ProvenanceGraph:
     def _stage_programs(
         self,
         result: _Evaluation,
-        owners: Mapping[str, str],
         undo: ExitStack,
         views: ExitStack,
     ) -> None:
@@ -9572,7 +9616,7 @@ class ProvenanceGraph:
                 spec=program.spec,
                 revision_id=key,
                 graph_owned=True,
-                source_owner_uid=owners.get(key, store.owner(result.previous[key])),
+                source_owner_uid=program.owner,
                 program_id=(
                     stored.producer_id
                     if program.spec is not None and program.spec.kind == "script"
@@ -9697,8 +9741,7 @@ class ProvenanceGraph:
                 installed.append(views.enter_context(install_peers))
                 check_current()
             if undo is not None:
-                owners = {value.source[0]: uid for uid, value in result.entries.items()}
-                self._stage_programs(result, owners, undo, views)
+                self._stage_programs(result, undo, views)
             if self._install is not None and result.entries:
                 published = {
                     key
@@ -10230,7 +10273,8 @@ class ProvenanceGraph:
         root: Binding,
         *,
         recipe: Recipe | FileLoad | None = None,
-        intermediates: Sequence[EarlierStep] = (),
+        intermediates: Mapping[EarlierStep | Pin, Recipe | FileLoad | CheckpointStep]
+        | None = None,
         mode: _Mode = "displayed",
         edits: dict[EarlierStep, _EditedCalculation] | None = None,
         reloaded_uids: Collection[str] = (),
@@ -10246,7 +10290,9 @@ class ProvenanceGraph:
         dependencies: dict[Binding, tuple[Binding, ...]] = {}
         sources: dict[str, _StoredRevision] = {}
         observed: dict[str, tuple[ImageToolEntry | None, _Stale | None]] = {}
-        temporary = {ref.revision_id for ref in intermediates}
+        temporary = (
+            {ref.revision_id for ref in intermediates} if intermediates else set()
+        )
         if recipe is not None:
             # Pending edits can pin inputs that Replace does not evaluate.
             sources.update(
@@ -10257,11 +10303,8 @@ class ProvenanceGraph:
         images: set[Binding] = set()
         recorded_files: dict[Binding, FileVersion] = {}
         requested: dict[Binding, _Action] = {root: recipe} if recipe is not None else {}
-        requested.update(
-            (ref, ref.pending.recipe)
-            for ref in intermediates
-            if ref.pending is not None
-        )
+        if intermediates:
+            requested.update(intermediates.items())
         if isinstance(submitted, CheckpointStep):
             requested[root] = submitted
         elif submitted is not None:
@@ -10626,6 +10669,11 @@ class ProvenanceGraph:
         store = self.checkpoints
         program = step.program
         uid = program.entry_id
+        owner = (
+            uid
+            if uid is not None or store is None
+            else store.owner(program.revision_id)
+        )
         spec = step.spec
         authorize = functools.partial(self._approval, approvals=result.approvals)
         staged = None
@@ -10693,7 +10741,7 @@ class ProvenanceGraph:
                     spec,
                     store,
                     resolve,
-                    uid=uid if uid is not None else store.owner(program.revision_id),
+                    uid=owner,
                     routine_source=self._routine_source,
                     host=host,
                     owner=program.producer_id,
@@ -10713,6 +10761,7 @@ class ProvenanceGraph:
                 capture[0]()
 
         result.programs[key] = _ProgramResult(
+            owner,
             spec,
             staged,
             check,
@@ -10725,12 +10774,23 @@ class ProvenanceGraph:
         self, result: _Evaluation, binding: Binding, step: CheckpointStep
     ) -> None:
         """Stage the same program against the graph's selected input revisions."""
-        key = uuid.uuid4().hex
+        key = binding.revision_id if isinstance(binding, Pin) else uuid.uuid4().hex
         inputs = {}
         for _, source in step.inputs:
             revision, value = result.values[source]
             inputs[source] = revision, readonly_data(value)
         data = protected_data(image_data(self._read_program(result, key, step, inputs)))
+        if isinstance(binding, Pin):
+            # Paste evaluates this detached input once, in the same plan as
+            # its consumer. No previous window or revision exists to replace.
+            parents = tuple(
+                result.revisions.get(k) or result.sources[k] for k, _ in inputs.values()
+            )
+            result.revisions[key] = _StoredRevision(
+                DataRevision(key, None, True), key, None, data, parents
+            )
+            result.values[binding] = key, data
+            return
         if isinstance(binding, Follow):
             previous = self._revisions[self.source_revision(binding.entry_id)]
         else:
@@ -10774,7 +10834,7 @@ class ProvenanceGraph:
             result.values[binding] = key, data
             return
 
-        uid = typing.cast("Follow", binding).entry_id
+        uid = binding.entry_id
         raw = key, data
         result.entries[uid] = _EntryResult(raw, raw)
         selection = step.snapshot

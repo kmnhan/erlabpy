@@ -1027,7 +1027,9 @@ def program_resolver(
     """Resolve each occurrence by its binding, including in nested programs."""
 
     def resolve(item: ScriptInput) -> ResolvedReplayInput | None:
-        source = script_input_binding(item)
+        source: Binding | None = script_input_binding(item)
+        if source is None and (key := item.producer_revision_id) is not None:
+            source = Pin(key)
         binding = None if source is None else planned.get(source)
         if binding is not None and binding in values:
             return program_input(item, binding, values[binding])

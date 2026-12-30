@@ -925,16 +925,24 @@ class SelectedSteps(_Record):
         )
 
     def code_entries(self) -> tuple[CodeTrustEntry, ...]:
-        from erlab._provenance._trust import calculation_code_trust_entries
-
-        return tuple(
-            entry
-            for row in self.history.lineage()
-            if isinstance(row.producer, Application)
-            for entry in calculation_code_trust_entries(
-                row.producer.operation, row.producer.code_owner
-            )
+        from erlab._provenance._trust import (
+            calculation_code_trust_entries,
+            provenance_code_trust_entries,
         )
+
+        entries = []
+        for row in self.history.lineage():
+            if isinstance(row.producer, Application):
+                entries.extend(
+                    calculation_code_trust_entries(
+                        row.producer.operation, row.producer.code_owner
+                    )
+                )
+            elif program := self.history.scripts.get(row.revision_id):
+                entries.extend(
+                    provenance_code_trust_entries(program, location_prefix="clipboard")
+                )
+        return tuple(entries)
 
 
 @dataclass(frozen=True)
