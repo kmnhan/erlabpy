@@ -60,11 +60,11 @@ def _check_export(manager, monkeypatch, index, expected):
     _assert_image(_exec_generated_code(code, {})["derived"], expected)
 
 
-def _copy_step(manager, index):
+def _copy_step(manager, index, step=-1):
     manager.tree_view.clearSelection()
     select_tools(manager, [index])
     manager._update_info()
-    select_calculations(manager, -1)
+    select_calculations(manager, step)
     clipboard = QtWidgets.QApplication.clipboard()
     clipboard.clear()
     menu = manager._build_metadata_derivation_menu()
@@ -186,6 +186,20 @@ def test_add_published_masks(
         _check_export(manager, monkeypatch, index, expected)
         _reopen(manager, tmp_path / "images.itws")
         _check_export(manager, monkeypatch, index, expected)
+
+
+def test_select_the_mask_inside_an_expression(manager_context):
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        itool(_scan(), manager=True, execute=False)
+        tools.itool((tools[0] > 2) * 5, manager=True, execute=False)
+        payload = _copy_step(manager, 1, 0)
+        target = _scan(-3)
+        expected = (target > 2).astype(float)
+        _check_selection(target, None, expected)
+        itool(target, manager=True, execute=False)
+        _paste(manager, 2, payload)
+        _assert_image(tools[2].data, expected)
 
 
 @pytest.mark.parametrize("origin", ["duplicate", "import", "recovery"])
