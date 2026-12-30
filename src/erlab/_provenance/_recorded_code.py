@@ -173,6 +173,7 @@ def _add_recorded_steps(
     *,
     output: str | None,
     names: Mapping[str, str],
+    selected: bool = False,
     scripts: Mapping[str, ToolProvenanceSpec] | None = None,
     watched_sources: Mapping[str, WatchedInput] | None = None,
     external_inputs: Mapping[str, xr.DataArray] | None = None,
@@ -230,7 +231,10 @@ def _add_recorded_steps(
             raise ReplayGraphError(
                 f"Supply a notebook name for checkpointed revision {revision!r}."
             )
-        if (
+        if selected and row.image_cast is not None:
+            # The destination can have a different dtype from the original.
+            key = replay.add_image(key)
+        elif (
             row.image_cast
             and revision not in names
             and not isinstance(producer, FileLoad)
@@ -401,6 +405,7 @@ def _emit_recorded_lineage(
         lineage,
         output=revision_id,
         names=names,
+        selected=selected,
         scripts=scripts,
         watched_sources=watched_sources,
     )

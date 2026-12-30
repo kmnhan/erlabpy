@@ -91,7 +91,7 @@ def parse_legacy_history(
         # Keep the approved statements and their input bindings intact.
         return spec.model_copy(
             update={
-                "legacy_image": True,
+                "image_output": True,
                 "primary_input": spec._released_primary_input(),
             }
         )

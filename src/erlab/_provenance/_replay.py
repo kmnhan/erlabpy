@@ -304,6 +304,9 @@ class ReplayGraph:
             and (name is None or node.payload["name"] == name)
         )
 
+    def add_image(self, key: str) -> str:
+        return self.add_node(f"{key}:image", "image", parents=(key,))
+
     def add_watch(self, key: str, revision: str, watch: WatchedInput) -> str:
         """Name an external frame and apply its recorded conversion for display."""
         source = self.add_node(
@@ -1815,10 +1818,8 @@ def _compile_spec(
                 raise ReplayGraphError("Script provenance has no replay code")
             script_current_key = relay_key(active_key)
             current_name = active_name
-        if parsed.legacy_image:
-            script_current_key = graph.add_node(
-                f"{script_current_key}:image", "image", parents=(script_current_key,)
-            )
+        if parsed.image_output:
+            script_current_key = graph.add_image(script_current_key)
         if display:
             graph.add_alias(active_name, script_current_key)
         return script_current_key
@@ -4203,6 +4204,7 @@ def selected_steps_spec(
     input_name: str,
     output_name: str,
     input_alias: str | None = None,
+    image_output: bool = False,
     script_inputs: Sequence[ScriptInput] = (),
 ) -> ToolProvenanceSpec:
     """Build a selected scope with explicit inputs and its original bindings."""
@@ -4227,6 +4229,7 @@ def selected_steps_spec(
         kind="script",
         start_label="Apply selected provenance steps",
         active_name=output_name,
+        image_output=image_output,
         primary_input=input_name,
         script_inputs=tuple(
             recorded_inputs.get(name, ScriptInput(name=name)) for name in input_names

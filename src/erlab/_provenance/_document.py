@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import typing
 import uuid
 from collections import defaultdict
@@ -957,14 +958,13 @@ class SelectedSteps(_Record):
             current_name = receiver or "data"
             if start is None:
                 names[primary] = {"data": current_name}
-            for step in program.steps:
-                if step.legacy_context is not None:
-                    raise ValueError("Select a complete calculation.")
+            for block in _selected_blocks(program):
+                step = block[0]
                 op = step.operation
                 labels = dict(step.input_bindings)
                 if isinstance(op, ScriptCodeOperation):
                     op, labels = _python_step(
-                        program, step, current_name if receiver else "derived"
+                        program, block, current_name if receiver else "derived"
                     )
                 elif not op.live_applicable and not op.input_slots():
                     raise ValueError(
@@ -1018,6 +1018,8 @@ class SelectedSteps(_Record):
                 selected.append(current)
                 current_name = program.active_name or "derived"
                 role = "displayed"
+            if program.image_output:
+                rows[current] = replace(rows[current], image_cast=False)
             outputs.append(current)
         if not selected:
             raise ValueError("Select a calculation to copy.")
@@ -1176,23 +1178,47 @@ class CopiedSteps:
         return cls(SelectedSteps.from_program(spec))
 
 
+def _selected_blocks(
+    program: ToolProvenanceSpec,
+) -> typing.Iterator[tuple[ReplayStep, ...]]:
+    """Keep consecutive Python statements in one scope."""
+    from erlab._provenance._operations import ScriptCodeOperation
+
+    if any(step.legacy_context is not None for step in program.steps):
+        raise ValueError("Select a complete calculation.")
+    for python, steps in itertools.groupby(
+        program.steps, lambda step: isinstance(step.operation, ScriptCodeOperation)
+    ):
+        if python:
+            yield tuple(steps)
+        else:
+            for step in steps:
+                yield (step,)
+
+
 def _python_step(
-    program: ToolProvenanceSpec, step: ReplayStep, receiver: str
+    program: ToolProvenanceSpec, steps: tuple[ReplayStep, ...], receiver: str
 ) -> tuple[ToolProvenanceOperation, dict[str, str]]:
     """Keep the original statements in the editable Python operation."""
     from erlab._provenance._code import _script_codes_output_name
     from erlab._provenance._operations import PythonOperation, ScriptCodeOperation
 
-    code = typing.cast("ScriptCodeOperation", step.operation).code
+    code = "\n".join(
+        typing.cast("ScriptCodeOperation", step.operation).code or "" for step in steps
+    )
     if not code:
         raise ValueError("The Python code is missing.")
-    names = program._step_input_names(step)
+    names = tuple(
+        dict.fromkeys(n for step in steps for n in program._step_input_names(step))
+    )
     output = _script_codes_output_name(
         (code,), active_name=program.active_name or "derived", current_name=receiver
     )
     if output is None:
         raise ValueError("The selected code has no result.")
-    aliases = dict.fromkeys((receiver, *step.context_names), "data")
+    aliases = dict.fromkeys(
+        (receiver, *(n for step in steps for n in step.context_names)), "data"
+    )
     slots = {}
     for name in names:
         if name in aliases:

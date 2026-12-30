@@ -60,7 +60,11 @@ from erlab._provenance._operations import (
     ThinOperation,
     TransposeOperation,
 )
-from erlab._provenance._records import DeclaredInput, script_input_declarations
+from erlab._provenance._records import (
+    DeclaredInput,
+    DisplayFilter,
+    script_input_declarations,
+)
 from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import replace_data
@@ -1710,8 +1714,6 @@ def test_copy_reopened_coordinate_steps_without_the_final_reduction(
 
 
 def _check_transposed_filter_copy(sender, target, operation, full_copy):
-    from erlab._provenance._records import DisplayFilter
-
     # The user's transpose is separate. The filter retains its input order.
     display = (DisplayFilter(operation=operation, input_dims=target.dims),)
     assert full_copy.operations[2:-1] == display
@@ -1805,8 +1807,6 @@ def test_copy_reopened_transform_after_display_filter(
             QtWidgets.QApplication.clipboard().mimeData()
         )
         assert copied is not None
-        from erlab._provenance._records import DisplayFilter
-
         filters = [
             step.operation
             for step in copied.operations
@@ -4810,7 +4810,7 @@ def test_manager_paste_structured_steps_preserves_source_binding(
         _, *steps = graph.recorded_lineage(graph.current_revision(child_uid))
         assert [step.producer.operation for step in steps] == [
             *child_base_spec.operations,
-            filter_operation,
+            DisplayFilter(operation=filter_operation, input_dims=child_data.dims),
             copied_operation,
         ]
 
