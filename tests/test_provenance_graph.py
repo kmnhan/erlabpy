@@ -2007,7 +2007,7 @@ def test_local_paste_uses_the_live_file_after_releasing_the_copied_result(file_g
         graph.paste(
             "target",
             selection,
-            source_graph_id=graph.clipboard_id,
+            source_graph_id=graph.link_id,
             undo=undo,
             bind_code=lambda *_: None,
         )

@@ -221,7 +221,7 @@ class _DataIngressController:
         watched_metadata = dict(watched_metadata or {})
         if watched_var is not None:
             watched_metadata.setdefault(
-                "workspace_link_id", self._manager._workspace_state.link_id
+                "workspace_link_id", self._manager._operations.graph.link_id
             )
 
         embedded_load_selection: FileDataSelection | None = None

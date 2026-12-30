@@ -399,7 +399,7 @@ def test_workspace_uid_reservation_includes_failed_requirement_nodes() -> None:
     }
 
     uid_map = workspace_loading._WorkspaceLoader._reserve_workspace_uids(
-        manifest, scripts, replace=False
+        manifest, scripts, independent=True
     )
     scripts.rebase_nodes(uid_map)
 
@@ -712,7 +712,7 @@ def test_workspace_import_failure_restores_previous_script_state(
             loader._from_h5py_workspace_file(
                 tmp_path / "workspace.itws",
                 {"nodes": [], "root_order": []},
-                replace=False,
+                mode="import",
                 mark_dirty=True,
                 incoming_extension_state=workspace_state._WorkspaceScriptState(
                     (incoming,)
@@ -831,7 +831,7 @@ def test_extension_only_workspace_import_marks_document_dirty(
         assert loader._from_h5py_workspace_file(
             tmp_path / "extension-only.itws",
             manifest,
-            replace=False,
+            mode="import",
             mark_dirty=True,
             incoming_extension_state=incoming_scripts,
         )
@@ -845,7 +845,7 @@ def test_extension_only_workspace_import_marks_document_dirty(
         assert loader._from_h5py_workspace_file(
             tmp_path / "extension-only.itws",
             manifest,
-            replace=False,
+            mode="import",
             mark_dirty=True,
             incoming_extension_state=incoming_scripts,
         )
@@ -1873,7 +1873,7 @@ def test_manager_workspace_import_does_not_restore_manager_layout(
 
         manifest = _current_workspace_manifest(import_fname)
         assert manager._workspace_controller.loading._from_h5py_workspace_file(
-            import_fname, manifest, replace=False, mark_dirty=True
+            import_fname, manifest, mode="import", mark_dirty=True
         )
         assert (
             manager._workspace_controller.saving._workspace_layout_snapshot()
@@ -2270,7 +2270,7 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             source_snapshot_token=root_source_marker,
             created_time=root_created,
             watched_var=("root_data", "watch-root-uid"),
-            watched_workspace_link_id=manager._workspace_state.link_id,
+            watched_workspace_link_id=manager._operations.graph.link_id,
             watched_source_label="notebook-a",
             watched_source_uid="kernel-a",
             watched_connected=False,
@@ -2494,7 +2494,7 @@ def test_manager_workspace_roundtrip_restores_full_serializable_state(
             workspace_format._current_workspace_schema_version()
         )
         assert manifest["root_order"] == [1, 0]
-        assert manifest["workspace_link_id"] == manager._workspace_state.link_id
+        assert manifest["workspace_link_id"] == manager._operations.graph.link_id
         assert manifest["loader_state"] == expected_snapshot["loader_state"]
         assert manifest["standalone_apps"] == expected_snapshot["standalone_apps"]
 
@@ -2955,7 +2955,7 @@ def test_manager_workspace_import_does_not_restore_standalone_apps(
 
         manifest = _current_workspace_manifest(fname)
         assert manager._workspace_controller.loading._from_h5py_workspace_file(
-            fname, manifest, replace=False, mark_dirty=True
+            fname, manifest, mode="import", mark_dirty=True
         )
         assert ptable.hv_edit.text() == "30"
         assert ptable.selected_atomic_numbers == (1,)
@@ -3730,7 +3730,7 @@ def test_manager_from_h5py_workspace_manifest_validation(
     with manager_context() as manager:
         with pytest.raises(TypeError, match="missing node ordering"):
             manager._workspace_controller.loading._from_h5py_workspace_file(
-                fname, {}, replace=False, mark_dirty=False
+                fname, {}, mode="import", mark_dirty=False
             )
         with pytest.raises(ValueError, match="no loadable nodes"):
             manager._workspace_controller.loading._from_h5py_workspace_file(
@@ -3743,7 +3743,7 @@ def test_manager_from_h5py_workspace_manifest_validation(
                     ],
                     "root_order": [],
                 },
-                replace=False,
+                mode="import",
                 mark_dirty=False,
             )
         with pytest.raises(ValueError, match="duplicate node path '0'"):
@@ -3756,7 +3756,7 @@ def test_manager_from_h5py_workspace_manifest_validation(
                         {"path": "0", "kind": "tool"},
                     ],
                 },
-                replace=False,
+                mode="import",
                 mark_dirty=False,
             )
         with pytest.raises(ValueError, match="no loadable root nodes"):
@@ -3766,7 +3766,7 @@ def test_manager_from_h5py_workspace_manifest_validation(
                     "nodes": [{"path": "0/childtools/tool", "kind": "tool"}],
                     "root_order": [],
                 },
-                replace=False,
+                mode="import",
                 mark_dirty=False,
             )
 
@@ -3800,7 +3800,7 @@ def test_manager_from_h5py_workspace_restores_empty_workspace(
         assert manager._workspace_controller.loading._from_h5py_workspace_file(
             fname,
             manifest,
-            replace=True,
+            mode="open",
             mark_dirty=False,
         )
         qtbot.wait_until(
@@ -3841,7 +3841,7 @@ def test_manager_from_h5py_workspace_falls_back_after_fast_read_error(
         )
 
         assert manager._workspace_controller.loading._from_h5py_workspace_file(
-            fname, manifest, replace=True, mark_dirty=False
+            fname, manifest, mode="open", mark_dirty=False
         )
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
@@ -3950,7 +3950,7 @@ def test_manager_from_h5py_workspace_logs_restore_failure(
             pytest.raises(ValueError, match="No workspace windows") as exc_info,
         ):
             manager._workspace_controller.loading._from_h5py_workspace_file(
-                fname, manifest, replace=True, mark_dirty=False
+                fname, manifest, mode="open", mark_dirty=False
             )
         assert isinstance(exc_info.value.__cause__, RuntimeError)
         assert str(exc_info.value.__cause__) == "load failed"
@@ -4769,7 +4769,7 @@ def test_manager_h5py_workspace_load_decodes_manifest_attrs_once(
         monkeypatch.setattr(loader, "_load_workspace_imagetool_dataset", _record_load)
 
         assert loader._from_h5py_workspace_file(
-            fname, manifest, replace=True, mark_dirty=False
+            fname, manifest, mode="open", mark_dirty=False
         )
         assert len(decoded_payloads) == (1 if attrs_mode == "missing" else 2)
         if attrs_mode != "invalid":
@@ -4852,7 +4852,7 @@ def test_manager_h5py_workspace_load_defers_hidden_imagetool_refresh_and_profile
         assert manager._workspace_controller.loading._from_h5py_workspace_file(
             fname,
             manifest,
-            replace=True,
+            mode="open",
             mark_dirty=False,
             profiler=profiler,
         )
@@ -5299,7 +5299,7 @@ def test_import_cannot_borrow_a_missing_checkpoint(manager_context, tmp_path):
         assert row.pop("checkpoint_object_id")
         with pytest.raises(ValueError, match="missing graph checkpoints"):
             controller.loading._from_h5py_workspace_file(
-                incoming, manifest, replace=False, mark_dirty=True
+                incoming, manifest, mode="import", mark_dirty=True
             )
         assert manager.ntools == 1
         assert operations.graph.current_revision(node.uid) == current
@@ -5344,7 +5344,7 @@ def test_imported_replacement_history_follows_the_imported_scan(
             manager.add_imagetool(window(scan + 100), uid=node["uid"], show=False)
             assert "current_revision_id" not in node
         assert manager._workspace_controller.loading._from_h5py_workspace_file(
-            path, manifest, replace=False, mark_dirty=True
+            path, manifest, mode="import", mark_dirty=True
         )
         imported = manager._node_for_target(2)
         aggregate = manager._node_for_target(3)

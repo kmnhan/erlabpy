@@ -5311,7 +5311,7 @@ def test_manager_reload_helper_status_dialog_and_workspace_branches(
         manager._lineage_controller._rebase_loaded_workspace_dependency_refs(
             {old_parent_uid: 0, derived_wrapper.uid: 2, "missing": "missing"},
             uid_map={},
-            replace=False,
+            independent=True,
         )
         rebased_spec = derived_wrapper.provenance_spec
         assert rebased_spec is not None

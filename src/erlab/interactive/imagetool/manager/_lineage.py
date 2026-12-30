@@ -247,7 +247,7 @@ class _LineageController:
         loaded_targets_by_uid: Mapping[str, int | str],
         *,
         uid_map: dict[str, str],
-        replace: bool,
+        independent: bool,
         fork_revisions: Mapping[str, _ProvenanceRevision] | None = None,
         document: GraphDocument | None = None,
     ) -> Mapping[str, str]:
@@ -265,10 +265,7 @@ class _LineageController:
         if document is not None:
             sources.update(document.window_ids())
         for uid in sources - loaded_targets_by_uid.keys() - uid_map.keys():
-            uid_map[uid] = uid if replace else uuid.uuid4().hex
-        if replace:
-            for uid in uid_map.keys() - loaded_targets_by_uid.keys():
-                self._manager._tool_graph.consume_uid(uid)
+            uid_map[uid] = uuid.uuid4().hex if independent else uid
         if not fork_revisions and all(old == new for old, new in uid_map.items()):
             return {}
         return self._rebase_node_dependency_refs(

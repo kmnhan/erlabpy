@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib.metadata
 import io
 import json
@@ -3542,6 +3543,7 @@ def test_signed_imagetool_history_checks_conflicting_legacy_copy(
             show=False,
         )
         original = current_workspace_code_trust_manifest(manager)
+        original_uid = manager._node_for_target(0).uid
         manager._workspace_controller.saving._save_workspace_document(workspace)
         assert _trust_uses_saved_signature(manager._workspace_state.code_trust)
         older = tmp_path / "older.itws"
@@ -3572,8 +3574,17 @@ def test_signed_imagetool_history_checks_conflicting_legacy_copy(
         assert _load_workspace(manager, older, replace=False)
         assert not document_trust_is_trusted(manager._workspace_state.code_trust)
         manager.get_imagetool(0)
-        assert current_workspace_code_trust_manifest(manager).entries == saved.entries
+        uid = manager._node_for_target(0).uid
+        assert uid != original_uid
+        (entry,) = saved.entries
+        imported = current_workspace_code_trust_manifest(manager)
+        assert imported.entries == (
+            dataclasses.replace(
+                entry, location=entry.location.replace(original_uid, uid)
+            ),
+        )
         controller = manager._workspace_controller
+        assert controller.issue_code_execution_capability(imported.entries) is None
         assert controller.issue_code_execution_capability(saved.entries) is None
 
 

@@ -303,8 +303,6 @@ class _WorkspaceScriptState:
 class _WorkspaceStateSnapshot(typing.TypedDict):
     path: pathlib.Path | None
     document_id: str
-    link_id: str
-    node_uid_counter: int
     structure_modified: bool
     dirty_added: frozenset[str]
     dirty_data: frozenset[str]
@@ -334,7 +332,6 @@ class _ManagerWorkspaceState:
     def __init__(self) -> None:
         self.path: pathlib.Path | None = None
         self.document_id: str = uuid.uuid4().hex
-        self.link_id: str = uuid.uuid4().hex
         self.loading_depth: int = 0
         self.saving_depth: int = 0
         self.structure_modified: bool = False
@@ -497,12 +494,10 @@ class _ManagerWorkspaceState:
         finally:
             self.loading_depth -= 1
 
-    def snapshot(self, *, node_uid_counter: int) -> _WorkspaceStateSnapshot:
+    def snapshot(self) -> _WorkspaceStateSnapshot:
         return {
             "path": self.path,
             "document_id": self.document_id,
-            "link_id": self.link_id,
-            "node_uid_counter": node_uid_counter,
             "structure_modified": self.structure_modified,
             "dirty_added": frozenset(self.dirty_added),
             "dirty_data": frozenset(self.dirty_data),
@@ -529,7 +524,6 @@ class _ManagerWorkspaceState:
     def restore(self, snapshot: _WorkspaceStateSnapshot) -> set[str]:
         self.path = snapshot["path"]
         self.document_id = snapshot["document_id"]
-        self.link_id = snapshot["link_id"]
         self.structure_modified = snapshot["structure_modified"]
         self.dirty_added = set(snapshot["dirty_added"])
         self.dirty_data = set(snapshot["dirty_data"])

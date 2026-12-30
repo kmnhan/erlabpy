@@ -2143,7 +2143,7 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
             "data",
             shift_name,
         }
-        assert payload.source_graph_id == manager._operations.graph.clipboard_id
+        assert payload.source_graph_id == manager._operations.graph.link_id
         assert not any(
             isinstance(item, ScriptCodeOperation) for item in payload.operations
         )
@@ -2508,6 +2508,19 @@ def test_copy_steps_then_open_another_workspace_in_the_same_manager(
         else:
             manager.add_imagetool(_history_window(auxiliary), show=False)
         reference_id = manager._node_for_target(1).uid
+        current = tmp_path / "current.itws"
+        manager._workspace_controller.saving._save_workspace_document(current)
+
+    with manager_context() as manager:
+        # A released document can use the same window IDs as another document.
+        manager.add_imagetool(_history_window(target), show=False)
+        manager.add_imagetool(
+            _history_window(scan + 1000), uid=reference_id, show=False
+        )
+        manager._workspace_controller.saving._save_workspace_document(previous)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            current, replace=True, associate=True, mark_dirty=False, select=False
+        )
         result = manager._operations.submit(
             ArithmeticOperation(symbol="-"),
             {
@@ -2522,13 +2535,6 @@ def test_copy_steps_then_open_another_workspace_in_the_same_manager(
         copied, payload = _replay_selected_copy(manager, target, other=auxiliary)
         expected = target - auxiliary
         xr.testing.assert_identical(copied["difference"], expected)
-        # A released document can use the same window IDs as another document.
-        with manager_context() as other:
-            other.add_imagetool(_history_window(target), show=False)
-            other.add_imagetool(
-                _history_window(scan + 1000), uid=reference_id, show=False
-            )
-            other._workspace_controller.saving._save_workspace_document(previous)
         assert manager._workspace_controller.loading._load_workspace_file(
             previous, replace=True, associate=True, mark_dirty=False, select=False
         )

@@ -193,6 +193,8 @@ class _ManagedOperations(QtCore.QObject):
         self,
         manager: ImageToolManager,
         revisions: _ProvenanceRevisionStore | None = None,
+        *,
+        link_id: str | None = None,
     ) -> None:
         super().__init__()
         self._completed.connect(
@@ -206,6 +208,7 @@ class _ManagedOperations(QtCore.QObject):
         )
         self._deferred_updates: list[Callable[[], None]] = []
         self.graph = ProvenanceGraph(
+            link_id=link_id,
             read_file=_read_file,
             install=self._install,
             checkpoints=self.revisions,
@@ -291,9 +294,11 @@ class _ManagedOperations(QtCore.QObject):
         self.manager._queue_idle_work(("graph-update", id(self), id(callback)), run)
 
     @contextmanager
-    def replace_workspace(self, revisions: _ProvenanceRevisionStore) -> Iterator[None]:
+    def replace_workspace(
+        self, revisions: _ProvenanceRevisionStore, *, link_id: str | None
+    ) -> Iterator[None]:
         """Activate a separate graph and checkpoint store for the incoming document."""
-        incoming = _ManagedOperations(self.manager, revisions)
+        incoming = _ManagedOperations(self.manager, revisions, link_id=link_id)
         self.manager._operations = incoming
         try:
             yield

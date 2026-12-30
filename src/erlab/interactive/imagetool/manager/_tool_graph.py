@@ -5,6 +5,7 @@ from __future__ import annotations
 __all__ = ["_ManagerToolGraph"]
 
 import typing
+import uuid
 
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
 from erlab.interactive.imagetool.manager._wrapper import (
@@ -34,7 +35,6 @@ class _ManagerToolGraph:
         self._imagetool_count: int = 0
         self._structure_generation: int = 0
         self._node_changed_callback = node_changed_callback
-        self._node_uid_counter: int = 0
 
     @property
     def ntools(self) -> int:
@@ -52,26 +52,11 @@ class _ManagerToolGraph:
     def next_index(self) -> int:
         return max(self.root_wrappers.keys(), default=-1) + 1
 
-    @property
-    def uid_counter(self) -> int:
-        return self._node_uid_counter
-
-    def restore_uid_counter(self, value: int) -> None:
-        self._node_uid_counter = int(value)
-
     def next_uid(self, preferred: str | None = None) -> str:
+        # A branch opened from an older save can reuse positions, never identities.
         if preferred is not None and preferred not in self.nodes:
-            self.consume_uid(preferred)
             return preferred
-        while True:
-            uid = f"n{self._node_uid_counter}"
-            self._node_uid_counter += 1
-            if uid not in self.nodes:
-                return uid
-
-    def consume_uid(self, uid: str) -> None:
-        if uid.startswith("n") and uid[1:].isdigit():
-            self._node_uid_counter = max(self._node_uid_counter, int(uid[1:]) + 1)
+        return uuid.uuid4().hex
 
     def node(self, target: int | str) -> _ImageToolWrapper | _ManagedWindowNode:
         if isinstance(target, int):

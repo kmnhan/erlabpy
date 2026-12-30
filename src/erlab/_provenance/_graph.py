@@ -2130,6 +2130,7 @@ class ProvenanceGraph:
     def __init__(
         self,
         *,
+        link_id: str | None = None,
         read_file: Callable[
             [FileSource, FileReplayCall],
             xr.DataArray | tuple[xr.DataArray, FileVersion],
@@ -2154,8 +2155,8 @@ class ProvenanceGraph:
         ]
         | None = None,
     ) -> None:
-        # Window references on the clipboard are live only in this graph.
-        self.clipboard_id = uuid.uuid4().hex
+        # The workspace persists this ID for live clipboard and notebook links.
+        self.link_id = link_id or uuid.uuid4().hex
         self._read_file = read_file
         self._install = install
         self._owner = threading.get_ident()
@@ -4721,7 +4722,7 @@ class ProvenanceGraph:
         self._auto_pending.clear()
         for uid in tuple(self._running):
             self._drop_job(uid)
-        self.clipboard_id = uuid.uuid4().hex
+        self.link_id = uuid.uuid4().hex
         self._auto_errors.clear()
         self._stale.clear()
         self._followers.clear()
@@ -5115,7 +5116,7 @@ class ProvenanceGraph:
             name = self.checkpoints.output_name(self.current_revision(uid))
         bound = bind_pasted_program(
             spec,
-            local=source_graph_id == self.clipboard_id,
+            local=source_graph_id == self.link_id,
             destination_name=name,
             destination=lambda item: self.named_input(
                 uid,
@@ -5170,7 +5171,7 @@ class ProvenanceGraph:
         """Replace the selected primary operand and bind all other slots by origin."""
         from erlab._provenance._model import restamp_operation_groups
 
-        local = source_graph_id == self.clipboard_id
+        local = source_graph_id == self.link_id
         selection = selection.model_copy(deep=True)
         selected = selection.lineage()
         history = selection.history

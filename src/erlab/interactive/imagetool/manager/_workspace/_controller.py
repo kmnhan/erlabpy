@@ -88,9 +88,6 @@ if typing.TYPE_CHECKING:
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool._mainwindow import ImageTool
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._workspace._state import (
-        _WorkspaceStateSnapshot,
-    )
     from erlab.interactive.imagetool.manager._wrapper import (
         _ImageToolWrapper,
         _ManagedWindowNode,
@@ -2361,11 +2358,6 @@ class _WorkspaceController:
         self._send_workspace_posted_events(QtCore.QEvent.Type.MetaCall)
         for _ in range(3):
             QtWidgets.QApplication.processEvents()
-
-    def _workspace_state_snapshot(self) -> _WorkspaceStateSnapshot:
-        return self._manager._workspace_state.snapshot(
-            node_uid_counter=self._manager._tool_graph.uid_counter
-        )
 
     def _install_workspace_save_shortcut(
         self, widget: QtWidgets.QWidget, *, rollback: contextlib.ExitStack | None = None

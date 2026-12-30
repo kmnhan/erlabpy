@@ -981,7 +981,7 @@ def test_workspace_rejects_competing_filter_settings(tmp_path, manager_context):
         )
         with pytest.raises(ValueError, match="filter"):
             controller.loading._from_h5py_workspace_file(
-                path, manifest, replace=False, mark_dirty=True
+                path, manifest, mode="import", mark_dirty=True
             )
         assert manager.ntools == 1
 
@@ -1037,7 +1037,7 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
                 graph, "data", lambda key: pytest.fail(f"Read {key} during import")
             )
             assert controller.loading._from_h5py_workspace_file(
-                path, manifest, replace=False, mark_dirty=True
+                path, manifest, mode="import", mark_dirty=True
             )
         assert manager.ntools == 2
         assert graph.is_virtual(filtered)
@@ -2022,7 +2022,7 @@ def test_workspace_state_snapshot_isolates_saved_manifest() -> None:
     state = workspace_state._ManagerWorkspaceState()
     state.saved_manifest = {"nodes": [{"uid": "saved", "payload_path": "/saved"}]}
     state.saved_extension_object_ids = frozenset({"extension-source"})
-    snapshot = state.snapshot(node_uid_counter=1)
+    snapshot = state.snapshot()
 
     state.saved_manifest["nodes"][0]["payload_path"] = "/changed"
     state.saved_extension_object_ids = frozenset()

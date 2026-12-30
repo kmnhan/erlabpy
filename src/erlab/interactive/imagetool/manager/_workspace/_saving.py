@@ -997,7 +997,7 @@ class _WorkspaceSaver:
             root_order=self._workspace_root_indices(),
             nodes=self._workspace_node_manifest_entries(),
             erlab_version=str(erlab.__version__),
-            workspace_link_id=self._manager._workspace_state.link_id,
+            workspace_link_id=self._manager._operations.graph.link_id,
         )
         manifest.update(self._workspace_metadata_snapshot())
         manifest["extension_requirements"] = scripts.requirement_manifest_value(

@@ -2526,7 +2526,7 @@ def test_pasted_script_keeps_both_managers_recorded_files(
             qtbot, sender, tmp_path / "first.nc", scan
         )
         copied = result.imagetool._portable_provenance(spec).model_dump(mode="json")
-        sender_id = sender._operations.graph.clipboard_id
+        sender_id = sender._operations.graph.link_id
 
     target = scan + 100
     path = tmp_path / "second.nc"

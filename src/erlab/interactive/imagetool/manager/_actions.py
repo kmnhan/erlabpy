@@ -824,9 +824,7 @@ class _ActionsController:
 
     def _duplicate_target(self, target: int | str) -> int | str:
         self._materialize_duplicate_subtree(target)
-        workspace_state_snapshot = self._manager._workspace_state.snapshot(
-            node_uid_counter=self._manager._tool_graph.uid_counter
-        )
+        workspace_state_snapshot = self._manager._workspace_state.snapshot()
         duplicated: int | str | None = None
         uid_map: dict[str, str] = {}
         with self._manager._workspace_controller.local_provenance_change(
@@ -1325,7 +1323,7 @@ class _ActionsController:
     def _watch_info(self) -> dict[str, typing.Any]:
         """Return watched-variable metadata used by notebook reconnect workflows."""
         return {
-            "workspace_link_id": self._manager._workspace_state.link_id,
+            "workspace_link_id": self._manager._operations.graph.link_id,
             "watched": [
                 wrapper.watched_metadata()
                 for wrapper in self._manager._tool_graph.root_wrappers.values()

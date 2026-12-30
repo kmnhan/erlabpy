@@ -296,9 +296,7 @@ def test_manager_duplicate_mark_failure_restores_workspace_state(
             show=False,
         )
         original_uids = set(manager._tool_graph.nodes)
-        original_workspace_state = manager._workspace_state.snapshot(
-            node_uid_counter=manager._tool_graph.uid_counter
-        )
+        original_workspace_state = manager._workspace_state.snapshot()
         original_mark_node_added = manager._mark_node_added
         mark_calls = 0
 
@@ -315,12 +313,7 @@ def test_manager_duplicate_mark_failure_restores_workspace_state(
         with pytest.raises(RuntimeError, match="mark failed"):
             manager.duplicate_imagetool(0)
 
-        current_workspace_state = manager._workspace_state.snapshot(
-            node_uid_counter=manager._tool_graph.uid_counter
-        )
-        current_workspace_state["node_uid_counter"] = original_workspace_state[
-            "node_uid_counter"
-        ]
+        current_workspace_state = manager._workspace_state.snapshot()
         assert mark_calls == 2
         assert manager.ntools == 1
         assert set(manager._tool_graph.nodes) == original_uids

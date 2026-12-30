@@ -92,6 +92,8 @@ else:
     h5py = _lazy.load("h5py")
 
 logger = logging.getLogger(__name__)
+_LoadMode = typing.Literal["open", "import", "restore"]
+
 _WORKSPACE_LOAD_TIMING_ENV = "ERLAB_WORKSPACE_LOAD_TIMING"
 _WORKSPACE_LOAD_SUFFIX_ERROR = "ImageTool workspace files must use the .itws extension"
 
@@ -994,7 +996,7 @@ class _WorkspaceLoader:
         self,
         incoming_path: str | os.PathLike[str] | None,
     ) -> _WorkspaceReplaceBackup:
-        snapshot = self._controller._workspace_state_snapshot()
+        snapshot = self._manager._workspace_state.snapshot()
         metadata = self._controller.saving._workspace_metadata_snapshot()
         current_path = self._manager._workspace_state.path
         sources = tuple(
@@ -1055,7 +1057,7 @@ class _WorkspaceLoader:
     def _workspace_node_load(
         self,
         *,
-        replace: bool,
+        mode: _LoadMode,
         workspace_path: str | os.PathLike[str] | None,
         manifest: Mapping[str, typing.Any] | None,
         profiler: _WorkspaceLoadProfiler,
@@ -1063,6 +1065,9 @@ class _WorkspaceLoader:
         selected_paths: Collection[str] | None = None,
     ) -> Iterator[dict[str, str]]:
         """Commit workspace nodes and their checkpoint sources together."""
+        # Rollback rebuilds windows against the retained document. It does
+        # not need another backup or new identities for the restored rows.
+        replace = mode == "open"
         incoming_graph = (
             None
             if manifest is None
@@ -1108,8 +1113,11 @@ class _WorkspaceLoader:
                 for entry in manifest.get("provenance_revisions", ())
             )
         )
+        link_id = manifest.get("workspace_link_id") if manifest else None
         transaction = (
-            previous_operations.replace_workspace(incoming_revisions)
+            previous_operations.replace_workspace(
+                incoming_revisions, link_id=str(link_id) if link_id else None
+            )
             if replace
             else contextlib.nullcontext()
         )
@@ -1129,20 +1137,10 @@ class _WorkspaceLoader:
                                 self._manager._workspace_state.advance_document_identity()
                                 self._manager.remove_all_tools()
                                 self._controller._drain_workspace_restore_events()
-                            manifest_link_id = (
-                                None
-                                if manifest is None
-                                else manifest.get("workspace_link_id")
-                            )
-                            self._manager._workspace_state.link_id = (
-                                str(manifest_link_id)
-                                if manifest_link_id
-                                else uuid.uuid4().hex
-                            )
                         reserved = self._reserve_workspace_uids(
                             manifest,
                             incoming_extension_state,
-                            replace=replace,
+                            independent=mode == "import",
                             selected_paths=selected_paths,
                         )
                         if incoming_graph is None:
@@ -1202,7 +1200,6 @@ class _WorkspaceLoader:
     def _restore_workspace_state_snapshot(
         self, snapshot: _WorkspaceStateSnapshot
     ) -> None:
-        self._manager._tool_graph.restore_uid_counter(snapshot["node_uid_counter"])
         dirty_uids = self._manager._workspace_state.restore(snapshot)
         self._manager._acquisition_context.refresh_ui()
         if self._manager._workspace_state.path is not None:
@@ -1619,7 +1616,7 @@ class _WorkspaceLoader:
         manifest: Mapping[str, typing.Any] | None,
         incoming_scripts: _WorkspaceScriptState | None = None,
         *,
-        replace: bool,
+        independent: bool,
         selected_paths: Collection[str] | None = None,
     ) -> dict[str, str]:
         """Keep saved identities on Open and allocate independent ones on Import.
@@ -1642,7 +1639,7 @@ class _WorkspaceLoader:
         if incoming_scripts is not None:
             for requirement in incoming_scripts.requirements:
                 incoming.update(requirement.referencing_nodes)
-        return {uid: uid if replace else uuid.uuid4().hex for uid in incoming}
+        return {uid: uuid.uuid4().hex if independent else uid for uid in incoming}
 
     def _record_workspace_loaded_node_target(
         self,
@@ -2136,7 +2133,7 @@ class _WorkspaceLoader:
         targets: Mapping[str, int | str],
         manifest: Mapping[str, typing.Any] | None,
         *,
-        replace: bool,
+        independent: bool,
         uid_map: dict[str, str],
         legacy_payloads: Mapping[str, workspace_revisions.LegacyPayload] | None = None,
     ) -> None:
@@ -2152,13 +2149,13 @@ class _WorkspaceLoader:
         # outside the graph can still share the original recorded arrays.
         copies = (
             incoming
-            if document is not None and not replace
+            if document is not None and independent
             else incoming & operations.graph.revision_ids
         )
         revision_map = lineage._rebase_loaded_workspace_dependency_refs(
             targets,
             uid_map=uid_map,
-            replace=replace,
+            independent=independent,
             fork_revisions=operations.revisions.fork_sources(copies)
             | self._incoming_histories,
             document=document,
@@ -2194,7 +2191,7 @@ class _WorkspaceLoader:
             nodes,
             uid_map,
             ids,
-            independent=not replace,
+            independent=independent,
             reports=self._incoming_reports,
             checkpoint_ids=(
                 row["revision_id"]
@@ -2208,7 +2205,7 @@ class _WorkspaceLoader:
         fname: str | os.PathLike[str],
         manifest: Mapping[str, typing.Any],
         *,
-        replace: bool,
+        mode: _LoadMode,
         mark_dirty: bool,
         selected_paths: set[str] | None = None,
         profiler: _WorkspaceLoadProfiler | None = None,
@@ -2474,7 +2471,7 @@ class _WorkspaceLoader:
                 self._manager, "Loading workspace..."
             ) as workspace_load_dialog,
             self._workspace_node_load(
-                replace=replace,
+                mode=mode,
                 workspace_path=fname,
                 manifest=manifest,
                 profiler=profiler,
@@ -2489,7 +2486,7 @@ class _WorkspaceLoader:
                 incoming_extension_state.rebase_nodes(reserved_uids)
                 extension_scripts_changed = self._install_extension_scripts(
                     incoming_extension_state,
-                    replace=replace,
+                    replace=mode == "open",
                 )
             loaded_count = 0
             for root_path in root_paths:
@@ -2504,16 +2501,16 @@ class _WorkspaceLoader:
                 self._restore_workspace_dependencies(
                     loaded_targets_by_uid,
                     manifest,
-                    replace=replace,
+                    independent=mode == "import",
                     uid_map=reserved_uids,
                     legacy_payloads=legacy_payloads,
                 )
                 legacy_payloads.clear()
                 self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
-            if replace:
+            if mode == "open":
                 with profiler.stage("link/layout restore"):
                     self._restore_workspace_metadata(manifest)
-            if mark_dirty and not replace and extension_scripts_changed:
+            if mark_dirty and mode == "import" and extension_scripts_changed:
                 self._controller._mark_workspace_structure_dirty(
                     "Imported extension scripts"
                 )
@@ -2542,22 +2539,11 @@ class _WorkspaceLoader:
         self._manager.remove_all_tools()
         self._controller._drain_workspace_restore_events()
         _, generation = workspace_arrays._read_workspace_header(path)
-        if generation is not None:
-            self._from_h5py_workspace_file(
-                path,
-                generation.manifest,
-                replace=False,
-                mark_dirty=False,
-            )
-        else:
-            tree = workspace_arrays.open_workspace_datatree(path, chunks=None)
-            self._from_datatree(
-                tree,
-                replace=False,
-                mark_dirty=False,
-                select=False,
-                workspace_file_path=path,
-            )
+        if generation is None:
+            raise ValueError("The workspace backup no longer has a saved generation.")
+        self._from_h5py_workspace_file(
+            path, generation.manifest, mode="restore", mark_dirty=False
+        )
         self._controller._drain_workspace_restore_events()
 
     def _recoverable_pending_images(
@@ -2691,7 +2677,7 @@ class _WorkspaceLoader:
                     self._manager, "Loading workspace..."
                 ),
                 self._workspace_node_load(
-                    replace=replace,
+                    mode="open" if replace else "import",
                     workspace_path=workspace_file_path,
                     manifest=manifest,
                     profiler=profiler,
@@ -2731,7 +2717,7 @@ class _WorkspaceLoader:
                     self._restore_workspace_dependencies(
                         loaded_targets_by_uid,
                         manifest,
-                        replace=replace,
+                        independent=not replace,
                         uid_map=reserved_uids,
                     )
                     self._restore_workspace_link_groups(manifest, loaded_targets_by_uid)
@@ -3138,7 +3124,7 @@ class _WorkspaceLoader:
             with (
                 self._controller._workspace_load_context(),
                 self._workspace_node_load(
-                    replace=True,
+                    mode="open",
                     workspace_path=access.path,
                     manifest=None,
                     profiler=profiler,
@@ -3309,7 +3295,7 @@ class _WorkspaceLoader:
                             load=lambda: self._from_h5py_workspace_file(
                                 access.path,
                                 current_manifest,
-                                replace=replace,
+                                mode="open" if replace else "import",
                                 mark_dirty=mark_dirty,
                                 selected_paths=selected_paths,
                                 profiler=profiler,

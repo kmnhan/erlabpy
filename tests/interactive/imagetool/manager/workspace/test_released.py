@@ -681,7 +681,7 @@ def test_selected_import_of_migrated_duplicate_keeps_its_own_sources(
         with monkeypatch.context() as patch:
             patch.setattr(_RevisionCheckpointSource, "read_data", _reject_read)
             assert controller.loading._from_h5py_workspace_file(
-                saved, manifest, replace=False, mark_dirty=True, selected_paths=selected
+                saved, manifest, mode="import", mark_dirty=True, selected_paths=selected
             )
             scan, result = (
                 node
@@ -1713,7 +1713,7 @@ def test_hidden_mesh_output_keeps_updates_in_graph_free_exports(
         assert controller.loading._from_h5py_workspace_file(
             saved,
             _current_workspace_manifest(saved),
-            replace=False,
+            mode="import",
             mark_dirty=True,
             selected_paths={"0", f"0/childtools/{editor}", node_path},
         )
@@ -1759,7 +1759,7 @@ def test_failed_replace_keeps_callback_settings_with_matching_window_ids(
         assert not graph.has_recipe(uid)
         with pytest.raises(ValueError, match="revision"):
             controller.loading._from_h5py_workspace_file(
-                incoming, manifest, replace=True, mark_dirty=False
+                incoming, manifest, mode="open", mark_dirty=False
             )
         restored = manager._child_node(uid)
         assert restored.source_state == "stale"

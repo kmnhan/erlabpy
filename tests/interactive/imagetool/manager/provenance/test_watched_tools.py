@@ -223,7 +223,7 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
             {},
             watched_var=("data", "watch:stable-data"),
             watched_metadata={
-                "workspace_link_id": manager._workspace_state.link_id,
+                "workspace_link_id": manager._operations.graph.link_id,
                 "source_label": "notebook-a",
                 "source_uid": "kernel-a",
                 "connected": True,
@@ -231,7 +231,7 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
         )
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
-        workspace_link_id = manager._workspace_state.link_id
+        workspace_link_id = manager._operations.graph.link_id
         tree = manager._workspace_controller.saving._to_datatree()
         manifest, _, _ = manager._workspace_controller.saving._workspace_manifest()
         tree.attrs["imagetool_workspace_schema_version"] = 4
@@ -250,7 +250,7 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
 
         manager.remove_all_tools()
         qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-        manager._workspace_state.link_id = "different-workspace-link"
+        manager._operations.graph.link_id = "different-workspace-link"
 
         manager._workspace_controller.loading._load_workspace_node(
             typing.cast("xr.DataTree", tree["0"])
@@ -280,7 +280,7 @@ def test_manager_workspace_roundtrip_preserves_watched_binding(
         manager._workspace_controller.loading._from_datatree(
             tree, replace=True, select=False
         )
-        assert manager._workspace_state.link_id == workspace_link_id
+        assert manager._operations.graph.link_id == workspace_link_id
 
 
 @pytest.mark.parametrize("replace", [True, False], ids=["reopen", "import"])

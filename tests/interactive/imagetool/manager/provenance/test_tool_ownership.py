@@ -1794,7 +1794,7 @@ def test_gold_editor_cannot_supply_another_report(calculation, tmp_path, visible
     before = manager._operations.graph.entry_ids
     with pytest.raises(ValueError, match="Duplicate calculation"):
         controller.loading._from_h5py_workspace_file(
-            path, manifest, replace=False, mark_dirty=True
+            path, manifest, mode="import", mark_dirty=True
         )
     assert manager._operations.graph.entry_ids == before
 
@@ -1844,7 +1844,7 @@ def test_tool_cannot_change_a_graph_input_at_import(calculation, tmp_path, chang
     before = manager._operations.graph.entry_ids
     with pytest.raises(ValueError, match="input"):
         controller.loading._from_h5py_workspace_file(
-            path, manifest, replace=False, mark_dirty=True
+            path, manifest, mode="import", mark_dirty=True
         )
     assert manager._operations.graph.entry_ids == before
 

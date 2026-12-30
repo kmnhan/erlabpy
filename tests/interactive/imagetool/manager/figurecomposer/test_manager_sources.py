@@ -284,7 +284,7 @@ def test_manager_figure_source_row_refresh_updates_only_selected_source(
             {"first": updated_first, "second": original_second},
         )
         assert isinstance(namespace["fig"], Figure)
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -465,7 +465,7 @@ def test_manager_figure_refresh_sources_updates_live_sources_and_skips_detached(
         assert figure_tool.tool_status.operations == operations
         assert not figure_tool.source_panel.source_status_label.isHidden()
         assert figure_tool._operation_render_errors == {}
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -807,7 +807,7 @@ def test_manager_figure_action_add_source_only_keeps_recipe_steps(
             "first",
             "second",
         }
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -956,7 +956,7 @@ def test_figure_sources_add_button_adds_imagetool_sources(
 
         assert len(figure_tool.tool_status.operations) == operation_count
         assert {source.name for source in figure_tool.source_states()} == {"first"}
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid not in snapshot["dirty_data"]
         assert figure_uid not in snapshot["dirty_state"]
 
@@ -975,7 +975,7 @@ def test_figure_sources_add_button_adds_imagetool_sources(
         xr.testing.assert_identical(
             figure_tool.source_data()["second"], second.rename("second")
         )
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -1026,7 +1026,7 @@ def test_manager_figure_source_add_reports_partial_rejection(
         xr.testing.assert_identical(figure_tool.source_data()["second"], second)
         assert figure_tool.tool_status.operations == original_operations
         assert not figure_tool.source_panel.source_status_label.isHidden()
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -1039,7 +1039,7 @@ def test_manager_figure_source_add_reports_partial_rejection(
         )
         assert figure_tool.tool_status.operations == original_operations
         assert not figure_tool.source_panel.source_status_label.isHidden()
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -1085,7 +1085,7 @@ def test_manager_rejected_source_update_does_not_mark_dirty_or_add_step(
         )
         xr.testing.assert_identical(figure_tool.source_data()["data"], original_data)
         assert not figure_tool.source_panel.source_status_label.isHidden()
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid not in snapshot["dirty_data"]
         assert figure_uid not in snapshot["dirty_state"]
 
@@ -1099,7 +1099,7 @@ def test_manager_rejected_source_update_does_not_mark_dirty_or_add_step(
         xr.testing.assert_identical(figure_tool.source_data()["data"], original_data)
         assert figure_tool.tool_status.operations == original_operations
         assert not figure_tool.source_panel.source_status_label.isHidden()
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid not in snapshot["dirty_data"]
         assert figure_uid not in snapshot["dirty_state"]
 
@@ -1247,7 +1247,7 @@ def test_manager_figure_remove_unused_source_persists_workspace(
         assert source.name not in {
             source.name for source in figure_tool.source_states()
         }
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 

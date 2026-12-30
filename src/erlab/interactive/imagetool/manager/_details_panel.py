@@ -1360,7 +1360,7 @@ class _DetailsPanelController:
             except ReplayGraphError:
                 return None
         return CopiedSteps.from_selection(
-            scopes, self._manager._operations.graph.clipboard_id
+            scopes, self._manager._operations.graph.link_id
         )
 
     def _selected_derivation_row(
