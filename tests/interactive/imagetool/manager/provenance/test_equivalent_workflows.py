@@ -196,6 +196,28 @@ def test_watched_integer_image_agrees_with_the_notebook(
         _assert_image(exported["derived"], expected * 5000)
 
 
+@pytest.mark.parametrize("observed", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_duplicate_preserves_explicit_chunks(
+    manager_context, tmp_path, observed, reopen
+):
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        frame = _scan().chunk({"x": 3})
+        manager.add_imagetool(
+            itool(frame, manager=False, execute=False, auto_compute=False), show=False
+        )
+        if observed:
+            tools.itool(tools[0] + 1, manager=True, execute=False)
+        if reopen:
+            _reopen(manager, tmp_path / "chunks.itws")
+
+        copy = manager.duplicate_imagetool(0)
+        data = manager.get_imagetool(copy).slicer_area._data
+        assert data.chunks == frame.chunks
+        _assert_image(data, frame)
+
+
 def test_viewer_accepts_the_graph_image_without_preparing_it_again(
     manager_context, monkeypatch, tmp_path
 ):
