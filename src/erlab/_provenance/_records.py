@@ -54,15 +54,22 @@ def check_output_id(identifier: str) -> None:
 HistoryStep: typing.TypeAlias = typing.Literal["operation", "file", "internal"]
 
 
-@dataclass(frozen=True)
+_OptionalText: typing.TypeAlias = typing.Annotated[
+    str | None, pydantic.Field(exclude_if=lambda text: text is None)
+]
+
+
+@dataclass(frozen=True, slots=True)
 class Follow:
     """Follow the source, display or a named result of a tool."""
 
     entry_id: str
-    role: ScriptInputDataRole = "displayed"
-    output_id: str | None = None
+    role: typing.Annotated[
+        ScriptInputDataRole, pydantic.Field(exclude_if=lambda role: role == "displayed")
+    ] = "displayed"
+    output_id: _OptionalText = None
     # A view of the primary result can have its own editable calculation.
-    view_id: str | None = None
+    view_id: _OptionalText = None
 
     def __post_init__(self) -> None:
         check_id(self.entry_id)
@@ -90,20 +97,28 @@ class DeclaredInput:
     """A live input before the graph has a calculation for its reader."""
 
     source: Follow
-    revision_id: str | None = None
-    snapshot_token: str | None = None
-    name: str | None = None
-    requires_live: bool = False
+    revision_id: _OptionalText = None
+    snapshot_token: _OptionalText = None
+    name: _OptionalText = None
+    requires_live: typing.Annotated[
+        bool, pydantic.Field(exclude_if=lambda required: not required)
+    ] = False
     # A released ImageTool can supply the calculation before either array
     # is read. Keep the same operation types as a tool's selected input.
-    selection: tuple[
-        typing.Annotated[
-            pydantic.SerializeAsAny[ToolProvenanceOperation],
-            pydantic.BeforeValidator(parse_tool_provenance_operation),
+    selection: typing.Annotated[
+        tuple[
+            typing.Annotated[
+                pydantic.SerializeAsAny[ToolProvenanceOperation],
+                pydantic.BeforeValidator(parse_tool_provenance_operation),
+            ],
+            ...,
         ],
-        ...,
+        pydantic.Field(exclude_if=lambda steps: not steps),
     ] = field(default=(), hash=False)
-    source_kind: typing.Literal["full_data", "public_data", "selection"] | None = None
+    source_kind: typing.Annotated[
+        typing.Literal["full_data", "public_data", "selection"] | None,
+        pydantic.Field(exclude_if=lambda kind: kind is None),
+    ] = None
 
     def __post_init__(self) -> None:
         if self.selection or self.source_kind is not None:
@@ -350,10 +365,16 @@ class _RecipeData:
     origins: tuple[InputOrigin, ...]
     code_owner: str | None = field(compare=False)
 
-    def application(self, inputs: tuple[tuple[str, str], ...]) -> Application:
+    def application(
+        self, inputs: tuple[tuple[str, str], ...], *, image: bool = False
+    ) -> Application:
         """Keep the same operation and owner when the input revisions change."""
         return Application(
-            self.operation, inputs, self.origins, code_owner=self.code_owner
+            self.operation,
+            inputs,
+            self.origins,
+            code_owner=self.code_owner,
+            image_cast=False if image else None,
         )
 
 

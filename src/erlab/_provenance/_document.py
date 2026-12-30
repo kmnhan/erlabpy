@@ -1522,7 +1522,11 @@ class GraphDocument(_Record):
             declarations={
                 uid: replace(
                     reader,
-                    inputs=copy.deepcopy(reader.inputs, calls.memo),
+                    # Only selection operations contain mutable parameters.
+                    inputs=tuple(
+                        copy.deepcopy(item, calls.memo) if item.selection else item
+                        for item in reader.inputs
+                    ),
                     auto=uid not in graph._entries and reader.auto,
                 )
                 for uid, reader in graph._declared.items()

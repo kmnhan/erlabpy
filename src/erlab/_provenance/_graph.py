@@ -429,15 +429,25 @@ class _StoredRevision:
     watch: WatchedInput | None = None
     session_file: SessionFile | None = None
 
+    def _mark_image(self, cast: bool) -> None:
+        producer = self.record.producer
+        if isinstance(producer, Application) and producer.image_cast is not cast:
+            self.record = replace(
+                self.record, producer=replace(producer, image_cast=cast)
+            )
+
+    def reuse_image(self, original: _StoredRevision) -> None:
+        """Reused pixels retain the conversion of the accepted calculation."""
+        producer = original.record.producer
+        self._mark_image(
+            isinstance(producer, Application) and bool(producer.image_cast)
+        )
+
     def prepare_image(self, data: xr.DataArray) -> xr.DataArray:
         """Normalize this staged image before any other calculation reads it."""
-        prepared = image_data(data)
-        producer = self.record.producer
-        if isinstance(producer, Application):
-            self.record = replace(
-                self.record, producer=replace(producer, image_cast=prepared is not data)
-            )
-        return data if prepared is data else protected_data(prepared)
+        prepared = image_data(data, capture=True)
+        self._mark_image(prepared is not data)
+        return protected_data(prepared)
 
     @property
     def replayable(self) -> bool:
@@ -484,7 +494,7 @@ class FilterPreview:
     """A private filter result kept alive only while its preview is shown."""
 
     _source: _StoredRevision
-    _view: DisplayFilter
+    _result: _StoredRevision
     _data: xr.DataArray = field(repr=False)
 
     @property
@@ -3374,7 +3384,7 @@ class ProvenanceGraph:
         store = self.checkpoints
         if store is None:
             raise ValueError("The workspace has no input store")
-        data = image_data(prepared.data)
+        data = image_data(prepared.data, capture=True)
         # The incoming values already replace the released selection.
         if not independent and (selected := self.declared_selection(uid)) is not None:
             for step in selected.selection:
@@ -4489,6 +4499,7 @@ class ProvenanceGraph:
             if isinstance(binding, EarlierStep):
                 base.display_layout = self._revisions[key].display_layout
                 visible = self._displayed[key]
+                base.reuse_image(visible.stored)
                 held.append(
                     self._hold_visible(binding.revision_id, lambda: visible.data)
                 )
@@ -4568,7 +4579,7 @@ class ProvenanceGraph:
                 {application.inputs[0][1]: data}, routine_source=self._routine_source
             )
         DisplayFilter.validate_result(source, data)
-        return steps[-1].prepare_image(protected_data(data))
+        return steps[-1].prepare_image(data)
 
     def _prepare_filter(
         self, entry: ImageToolEntry, operation: ToolProvenanceOperation | DisplayFilter
@@ -4590,7 +4601,7 @@ class ProvenanceGraph:
         steps, raw = self._prepare_filter(entry, view)
         result = FilterPreview(
             self._revisions[entry.source_revision_id],
-            copy.deepcopy(view),
+            steps[-1],
             self._apply_display_steps(steps, raw),
         )
         self._filter_previews[entry_id] = result
@@ -4603,8 +4614,9 @@ class ProvenanceGraph:
         if (
             preview is not None
             and preview._source is self._revisions[entry.source_revision_id]
-            and preview._view == steps[-1].display_filter
+            and preview._result.display_filter == steps[-1].display_filter
         ):
+            steps[-1].reuse_image(preview._result)
             return preview._data
         return self._apply_display_steps(steps, raw)
 
@@ -5631,6 +5643,7 @@ class ProvenanceGraph:
                     stages = self._record_display(
                         stored, binding, uuid.uuid4().hex, view, dims
                     )
+                    stages[-1].reuse_image(display.stored)
                     result.revisions.update((s.record.revision_id, s) for s in stages)
                     shown = stages[-1].record.revision_id, filtered
             result.entries[uid] = _EntryResult(raw, shown, rename=rename)
@@ -5682,7 +5695,7 @@ class ProvenanceGraph:
                         application.operation, application.code_owner
                     ),
                 )
-            data = protected_data(self._apply(result, application, {previous: data}))
+            data = self._apply(result, application, {previous: data})
             result.revisions[key] = stored
             previous = key
             binding = EarlierStep(key)
@@ -6909,7 +6922,7 @@ class ProvenanceGraph:
                     previous, result.data, edit._metadata, spec, source_owner_uid=uid
                 )
             else:
-                data = image_data(result.data)
+                data = image_data(result.data, capture=True)
                 if host is not None and host.input_ndim(uid) == 1:
                     data = mark_promoted_1d_source(data)
                 if data.chunks is not None and not ChunkOperation.is_final_step(spec):
@@ -10642,7 +10655,7 @@ class ProvenanceGraph:
                     f"Recorded input {recorded_file.path!r} changed during edit."
                 )
             backing = recorded_file
-        prepared = image_data(array)
+        prepared = image_data(array, capture=True)
         cast = prepared is not array
         if cast != step._captured.cast_float64:
             step = FileLoad(
@@ -10779,7 +10792,9 @@ class ProvenanceGraph:
         for _, source in step.inputs:
             revision, value = result.values[source]
             inputs[source] = revision, readonly_data(value)
-        data = protected_data(image_data(self._read_program(result, key, step, inputs)))
+        data = protected_data(
+            image_data(self._read_program(result, key, step, inputs), capture=True)
+        )
         if isinstance(binding, Pin):
             # Paste evaluates this detached input once, in the same plan as
             # its consumer. No previous window or revision exists to replace.
@@ -10926,7 +10941,7 @@ class ProvenanceGraph:
                 (slot, result.values[source][0])
                 for slot, source in step._captured.inputs
             )
-            producer = step._captured.application(inputs)
+            producer = step._captured.application(inputs, image=image)
             if (
                 mode in ("refresh", "reload")
                 and isinstance(owner, Follow)
@@ -10944,12 +10959,12 @@ class ProvenanceGraph:
                 )
                 work = _Work(ToolRequest(owner.entry_id, ()), calculation)
                 yield work
-                data = protected_data(work.future.result().data)
+                data = work.future.result().data
             else:
                 values = dict(
                     result.values[source] for _, source in step._captured.inputs
                 )
-                data = protected_data(self._apply(result, producer, values))
+                data = self._apply(result, producer, values)
             # The accepted earlier step supersedes its old revision. A pin
             # still names an explicit checkpoint and a Follow stays live.
             rebound = tuple(
@@ -10984,6 +10999,8 @@ class ProvenanceGraph:
             result.previous[revision_id] = previous.record.revision_id
         if image:
             data = result.revisions[revision_id].prepare_image(data)
+        elif isinstance(step, Recipe):
+            data = protected_data(data)
         result.values[binding] = (revision_id, data)
 
     def _stage_revision(

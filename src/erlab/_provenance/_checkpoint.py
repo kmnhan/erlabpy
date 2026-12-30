@@ -36,9 +36,18 @@ def needs_image_cast(dtype: np.dtype | str | None) -> bool:
     return dtype.kind in "buifc" and dtype != image_display_dtype(dtype)
 
 
-def image_data(data: xr.DataArray) -> xr.DataArray:
+def image_data(data: xr.DataArray, *, capture: bool = False) -> xr.DataArray:
     """Prepare an ImageTool array without changing the dtype inside an expression."""
-    return data.astype(np.float64) if needs_image_cast(data.dtype) else data
+    if not needs_image_cast(data.dtype):
+        return data
+    if capture and data.variable._in_memory and type(data.data) is np.ndarray:
+        # Convert straight into the graph's private buffer. Like DataArray.astype,
+        # keep the coordinates and attributes but drop the old storage encoding.
+        values = _ReadOnlyBuffer.capture(data.data, np.dtype(np.float64))
+        variable = data.variable.copy(deep=False, data=values)
+        variable.encoding = {}
+        return data._replace(variable)
+    return data.astype(np.float64)
 
 
 @dataclass(frozen=True)
@@ -305,13 +314,20 @@ class _ReadOnlyBuffer:
 
     _root: np.ndarray
 
-    def __init__(self, values: np.ndarray) -> None:
+    def __init__(self, values: np.ndarray, dtype: np.dtype | None = None) -> None:
         # Export a byte view of our sole private allocation, including for non-native
         # dtypes. DLPack keeps it alive without exposing the writable producer.
-        flat = np.asarray(values).flatten(order="A").view(np.uint8)
+        owned = np.array(values, dtype=dtype, order="A", copy=True)
+        flat = owned.ravel(order="A").view(np.uint8)
         root = np.from_dlpack(flat)
         root.setflags(write=False)
         object.__setattr__(self, "_root", root)
+
+    @classmethod
+    def capture(cls, values: np.ndarray, dtype: np.dtype) -> np.ndarray:
+        order: typing.Literal["F", "C"] = "F" if values.flags.f_contiguous else "C"
+        buffer = np.asarray(cls(values, dtype))
+        return np.frombuffer(buffer, dtype=dtype).reshape(values.shape, order=order)
 
     @property
     def __array_interface__(self) -> dict[str, typing.Any]:
@@ -334,13 +350,10 @@ def _immutable_values(
         layout = (values.ctypes.data, values.dtype, values.shape, values.strides)
         if (saved := memo.get(layout)) is not None:
             return saved[1].view(values.dtype)
-    order: typing.Literal["F", "C"] = "F" if values.flags.f_contiguous else "C"
     if values.nbytes >= _NUMERIC_BUFFER_MIN_BYTES and values.dtype.kind in "biufc":
-        buffer = np.asarray(_ReadOnlyBuffer(values))
-        result = np.frombuffer(buffer, dtype=values.dtype).reshape(
-            values.shape, order=order
-        )
+        result = _ReadOnlyBuffer.capture(values, values.dtype)
     else:
+        order: typing.Literal["F", "C"] = "F" if values.flags.f_contiguous else "C"
         result = np.asarray(_OwnedBytesArray(values, order))
     if memo is not None:
         # Keep the original alive while its address is in use.
