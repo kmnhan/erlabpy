@@ -339,8 +339,9 @@ def test_paste_mask_between_calculations(manager_context, monkeypatch, authored)
 
 
 @pytest.mark.parametrize("lifetime", ["open", "closed", "reopened"])
+@pytest.mark.parametrize("slices", [3, 6])
 def test_reload_shared_calculation_is_atomic(
-    manager_context, qtbot, tmp_path, monkeypatch, lifetime
+    manager_context, qtbot, tmp_path, monkeypatch, lifetime, slices
 ):
     scan = _scan().expand_dims(z=np.arange(6), axis=-1)
     path = tmp_path / "stack.nc"
@@ -361,20 +362,75 @@ def test_reload_shared_calculation_is_atomic(
         uids = [tools[i].uid for i in indices]
         before = [graph.current_revision(uid) for uid in uids]
         revised = tmp_path / "next.nc"
-        (scan.isel(z=slice(0, 3)) + 30).to_netcdf(revised, engine="h5netcdf")
+        updated = scan.isel(z=slice(0, slices)) + 30
+        updated.to_netcdf(revised, engine="h5netcdf")
         revised.replace(path)
+        independent = tmp_path / "independent.nc"
+        _scan().to_netcdf(independent, engine="h5netcdf")
+        open_netcdf_scans(qtbot, manager, [independent])
+        separate = list(manager._tool_graph.displayed_indices)[-1]
+        _scan(10).to_netcdf(revised, engine="h5netcdf")
+        revised.replace(independent)
+        reads = []
+        read = graph._read_file
+
+        def counted(source, call):
+            reads.append(source.path)
+            return read(source, call)
+
+        monkeypatch.setattr(graph, "_read_file", counted)
         errors = []
         monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
         monkeypatch.setattr(
             manager._lineage_controller, "_choose_reload_commit", lambda _: "replace"
         )
         manager.tree_view.clearSelection()
-        select_tools(manager, indices)
+        select_tools(manager, [*indices, separate])
         manager.reload_selected()
-        assert len(errors) == 1
-        assert [graph.current_revision(uid) for uid in uids] == before
-        _assert_image(tools[indices[0]].data, scan * 2 + 3)
-        _assert_image(tools[indices[1]].data, (scan * 2).isel(z=4))
+        _assert_image(tools[separate].data, _scan(10))
+        assert sorted(reads) == sorted((str(path), str(independent)))
+        after = [graph.current_revision(uid) for uid in uids]
+        if slices < 5:
+            assert len(errors) == 1
+            assert after == before
+            updated = scan
+        else:
+            assert not errors
+            assert (
+                len({graph.revision(key).producer.inputs[0][1] for key in after}) == 1
+            )
+        _assert_image(tools[indices[0]].data, updated * 2 + 3)
+        _assert_image(tools[indices[1]].data, (updated * 2).isel(z=4))
+
+
+def test_reload_discards_a_changed_request_before_reading(
+    manager_context, qtbot, inputs, accept_dialog, monkeypatch
+):
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs)
+        tools = ToolsNamespace(manager)
+        tools.itool(-tools[0], manager=True, execute=False)
+        graph = manager._operations.graph
+        key = graph.current_revision(tools[2].uid)
+        monkeypatch.setattr(
+            graph, "_read_file", lambda *_: pytest.fail("superseded file read")
+        )
+        errors = []
+        monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
+
+        def change(box):
+            assert inputs[0].name in box.informativeText()
+            assert inputs[1].name not in box.informativeText()
+            manager.rename_imagetool(0, "New scan")
+            box.defaultButton().click()
+
+        accept_dialog(
+            lambda: manager._lineage_controller.reload_selected(disk_targets=(2,)),
+            accept_call=change,
+        )
+        assert graph.current_revision(tools[2].uid) == key
+        assert graph.is_stale(tools[2].uid)
+        _assert_image(tools[2].data, -_scan())
 
 
 @pytest.mark.parametrize("mode", ["update", "auto", "watch", "reload"])
