@@ -3384,7 +3384,7 @@ class ProvenanceGraph:
         store = self.checkpoints
         if store is None:
             raise ValueError("The workspace has no input store")
-        data = image_data(prepared.data, capture=True)
+        data = prepared.data
         # The incoming values already replace the released selection.
         if not independent and (selected := self.declared_selection(uid)) is not None:
             for step in selected.selection:

@@ -1067,6 +1067,7 @@ class _ManagedOperations(QtCore.QObject):
         incoming: Mapping[_ManagedWindowNode, _PreparedInputData],
         *,
         mode: typing.Literal["override", "replace", "independent"] = "override",
+        auto_compute: bool = True,
         watch: WatchedInput | None = None,
         commit_watch: Callable[[], None] | None = None,
     ) -> None:
@@ -1093,23 +1094,26 @@ class _ManagedOperations(QtCore.QObject):
             ExitStack() as pending,
             ExitStack() as rollback,
         ):
+            threshold = (
+                erlab.interactive.options.model.io.dask.compute_threshold
+                if auto_compute
+                else 0
+            )
             for node, prepared in incoming.items():
                 uid = node.uid
-                data = prepared.data
                 if watch is not None and watch.entry_id == uid:
-                    from erlab.interactive.imagetool.viewer import _display_source
-
-                    data = _display_source(data.rename(watch.name), auto_compute=True)
+                    prepared = replace(prepared, data=prepared.data.rename(watch.name))
+                prepared = prepared.for_image(threshold, capture=True)
                 if mode != "independent" and not self.graph.needs_capture(uid):
                     # No calculation has read this scan. Preserve lazy acquisition.
                     self.manager.get_imagetool(uid)
-                    unobserved[uid] = data
+                    unobserved[uid] = prepared.data
                     continue
                 if mode != "independent":
                     self.observe(node, rollback)
                 frame = self.graph.capture_frame(
                     uid,
-                    prepared if data is prepared.data else replace(prepared, data=data),
+                    prepared,
                     rollback,
                     independent=mode == "independent",
                 )

@@ -8,7 +8,7 @@ import pathlib
 import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import xarray as xr
@@ -18,6 +18,7 @@ from erlab._provenance._checkpoint import (
     FileVersion,
     _guard_file_variables,
     _read_versioned_file,
+    image_data,
     needs_image_cast,
 )
 from erlab._provenance._code import _provenance_value_code
@@ -1130,6 +1131,20 @@ class _PreparedInputData:
     load_func: _LoadFunc | None = None
     file_backing: FileVersion | None = None
     radian_coords: tuple[str, ...] = ()
+
+    def for_image(self, threshold_mb: int, *, capture: bool) -> _PreparedInputData:
+        """Apply the display policy before a reader decides to retain the frame."""
+        data = _convert_angles(
+            image_data(self.data, capture=capture), self.radian_coords
+        )
+        steps = self.operations
+        if data.chunks is not None and data.nbytes < threshold_mb * 1_000_000:
+            data = data.compute()
+            if self.file_path is not None:
+                from erlab._provenance._operations import ComputeOperation
+
+                steps += (ComputeOperation(),)
+        return self if data is self.data else replace(self, data=data, operations=steps)
 
 
 @dataclass(frozen=True)

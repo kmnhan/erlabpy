@@ -35,7 +35,6 @@ from erlab._provenance._checkpoint import (
     _needs_file_guard,
     _read_versioned_file,
     has_deferred_variables,
-    image_data,
     protected_data,
 )
 from erlab._provenance._execution import (
@@ -47,7 +46,6 @@ from erlab._provenance._execution import (
 )
 from erlab._provenance._files import (
     _capture_loader_file,
-    _convert_angles,
     _extension_loader_identity,
     _FileInput,
     _LoadFunc,
@@ -214,20 +212,6 @@ def _angle_coords(data: xr.DataArray, rad2deg: bool | Iterable[str]) -> tuple[st
     return tuple(
         d for d in ("phi", "theta", "beta", "alpha", "chi", "xi") if d in data.dims
     )
-
-
-def _display_source(
-    data: xr.DataArray, *, auto_compute: bool, radian_coords: tuple[str, ...] = ()
-) -> xr.DataArray:
-    data = _convert_angles(image_data(data), radian_coords)
-    if (
-        auto_compute
-        and data.chunks is not None
-        and data.nbytes * 1e-6
-        < erlab.interactive.options.model.io.dask.compute_threshold
-    ):
-        return data.compute()
-    return data
 
 
 def _manager_command(command):
@@ -2963,7 +2947,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._file_path = pathlib.Path(file_path) if file_path is not None else None
 
         self._load_func = _input_loader(load_func)
-        self._load_preparation_operations = tuple(preparation_operations)
 
         if hasattr(self, "_array_slicer") and hasattr(self, "_data"):
             n_cursors_old = self.n_cursors
@@ -2993,17 +2976,27 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._file_input = (
             None if _file_backing is None else _FileInput(_file_backing, call)
         )
-        source = _display_source(
-            data.copy(deep=False),
+        image = replace(
+            prepared,
+            data=data.copy(deep=False),
             radian_coords=radian_coords,
-            auto_compute=auto_compute,
+            file_path=self._file_path,
+            operations=tuple(preparation_operations),
+        ).for_image(
+            erlab.interactive.options.model.io.dask.compute_threshold
+            if auto_compute
+            else 0,
+            capture=self._in_manager,
         )
-        if data.chunks is not None and source.chunks is None:
-            if self._file_path is not None:
-                self._load_preparation_operations += (ComputeOperation(),)
-            if data_resource_closer is not None:
-                data_resource_closer()
-                data_resource_closer = None
+        source = image.data
+        self._load_preparation_operations = image.operations
+        if (
+            data.chunks is not None
+            and source.chunks is None
+            and data_resource_closer is not None
+        ):
+            data_resource_closer()
+            data_resource_closer = None
 
         self._data = (
             protected_data(source) if self._in_manager else source.copy(deep=False)
@@ -3213,28 +3206,17 @@ class ImageSlicerArea(QtWidgets.QWidget):
             if _file_backing is not None:
                 _file_backing.verify()
             prepared = _single_input(data, self)
-            radian_coords = _angle_coords(prepared.data, rad2deg)
-            source = _display_source(
-                prepared.data, radian_coords=radian_coords, auto_compute=auto_compute
-            )
-            steps = tuple(preparation_operations) or prepared.operations
-            if (
-                file_path is not None
-                and prepared.data.chunks is not None
-                and source.chunks is None
-            ):
-                steps += (ComputeOperation(),)
             frame = replace(
                 prepared,
-                data=source,
-                operations=steps,
+                operations=tuple(preparation_operations) or prepared.operations,
                 file_path=None if file_path is None else pathlib.Path(file_path),
                 load_func=_input_loader(load_func),
                 file_backing=_file_backing,
-                radian_coords=radian_coords,
+                radian_coords=_angle_coords(prepared.data, rad2deg),
             )
             manager._operations.replace_frames(
                 {node: frame},
+                auto_compute=auto_compute,
                 mode="independent" if file_path is not None else "replace",
             )
         else:

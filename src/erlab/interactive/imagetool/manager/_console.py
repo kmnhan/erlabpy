@@ -731,7 +731,9 @@ class ToolNamespace(_ConsoleDataHandleBase):
             from erlab.interactive.imagetool.viewer import _single_input
 
             manager._operations.replace_frames(
-                {self._wrapper: _single_input(value, area)}, mode="independent"
+                {self._wrapper: _single_input(value, area)},
+                mode="independent",
+                auto_compute=False,
             )
         area.sigDataEdited.emit()
 
