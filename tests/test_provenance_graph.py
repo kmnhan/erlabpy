@@ -639,47 +639,72 @@ def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
     )
 
 
-@pytest.mark.parametrize("route", ["preview", "derive"])
-def test_publish_mask_once_and_replay_the_visible_dtype(graph, monkeypatch, route):
-    from erlab._provenance._checkpoint import _ReadOnlyBuffer
+@pytest.mark.parametrize("route", ["preview", "rename", "transpose"])
+def test_reusing_a_filter_keeps_its_image_dtype(graph, route):
     from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._operations import RenameOperation, TransposeOperation
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     class Mask(CallOperation):
         def invocation(self):
             return Call.method("astype", args=("bool",))
 
-    # Both the mask and the displayed image exceed the large buffer threshold.
+    scan = xr.DataArray([[0.0, 2.0, 3.0], [1.0, 0.0, 4.0]], dims=("x", "eV"))
+    source = graph.add_source("scan", scan)
+    expected = (scan != 0).astype("float64")
+    view = DisplayFilter(Mask(), scan.dims)
+    if route == "preview":
+        preview = graph.preview_filter("scan", view)
+        xr.testing.assert_identical(preview.data, expected)
+    graph.set_display_operation("scan", view)
+    if route == "rename":
+        graph.apply_layout({"scan": RenameOperation(name="occupied")})
+        expected = expected.rename("occupied")
+    if route == "transpose":
+        graph.apply_layout({"scan": TransposeOperation(dims=("eV", "x"))})
+        expected = expected.T
+
+    key = graph.current_revision("scan")
+    lineage = graph.recorded_lineage(key)
+    values = {source: scan}
+    for row in lineage[1:]:
+        values[row.revision_id] = row.producer.apply(values)
+    code = _emit_recorded_lineage(
+        lineage, source_names={source: "scan"}, output_name="result"
+    )
+    namespace = {"scan": scan}
+    exec(code, namespace)  # noqa: S102
+    for data in graph.data(key), values[key], namespace["result"]:
+        xr.testing.assert_identical(data, expected)
+        assert data.dtype == np.float64
+
+
+def test_capture_image_after_converting_the_result(graph, monkeypatch):
+    from erlab._provenance._checkpoint import _ReadOnlyBuffer
+
+    # Both the raw result and the displayed image exceed the buffer threshold.
     scan = xr.DataArray(
-        np.eye(1024, dtype="float32"),
+        np.arange(1024**2, dtype="int32").reshape(1024, 1024).T,
         dims=("x", "eV"),
         coords={"x": np.arange(1024, dtype="int32")},
         attrs={"units": "counts"},
     )
-    source = graph.add_source("scan", scan)
-    expected = scan.astype("float64")
-    if route == "preview":
-        view = DisplayFilter(Mask(), scan.dims)
-        preview = graph.preview_filter("scan", view)
-        xr.testing.assert_identical(preview.data, expected)
-        key = graph.set_display_operation("scan", view)
-    else:
-        allocations = []
-        capture = _ReadOnlyBuffer.__init__
+    graph.add_source("scan", scan)
+    allocations = []
+    capture = _ReadOnlyBuffer.__init__
 
-        def count(owner, values, *args, **kwargs):
-            capture(owner, values, *args, **kwargs)
-            allocations.append(owner._root.nbytes)
+    def count(owner, values, *args, **kwargs):
+        capture(owner, values, *args, **kwargs)
+        allocations.append(owner._root.nbytes)
 
-        monkeypatch.setattr(_ReadOnlyBuffer, "__init__", count)
-        key = graph.derive("out", Recipe.bind(Mask(), Follow("scan")))
-        assert allocations == [expected.nbytes]
-    applied = graph.revision(key).producer
-    namespace = {"scan": scan}
-    exec(applied.code({source: "scan"}, output_name="result"), namespace)  # noqa: S102
-    for data in graph.data(key), applied.apply({source: scan}), namespace["result"]:
-        xr.testing.assert_identical(data, expected)
-        assert data.dtype == np.float64
-        assert data.x.dtype == np.int32
+    monkeypatch.setattr(_ReadOnlyBuffer, "__init__", count)
+    key = graph.derive("out", Recipe.bind(Scale(2), Follow("scan")))
+    expected = (scan * 2).astype("float64")
+    assert allocations == [expected.nbytes]
+    result = graph.data(key)
+    xr.testing.assert_identical(result, expected)
+    assert result.dtype == np.float64
+    assert result.x.dtype == np.int32
 
 
 def test_ordered_slots_and_applied_code_with_repeated_input(graph) -> None:
