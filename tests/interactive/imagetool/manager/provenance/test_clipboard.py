@@ -3574,6 +3574,11 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
         }
         assert dict(step.producer.inputs)["shift"] == captured_revision
         assert step.producer.origin("shift").pinned
+        copied_shift = bytes(
+            clipboard.mimeData().data(
+                manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+            )
+        )
 
         select_metadata_rows(manager, separate_branch_rows)
         separate_code = _copy_selected_code(manager)
@@ -3593,10 +3598,7 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             erlab.interactive.imagetool.ImageTool(target_data, _in_manager=True),
             show=False,
         )
-        manager.tree_view.clearSelection()
-        select_tools(manager, [target])
-        manager._update_info()
-        manager._paste_provenance_steps_from_clipboard()
+        _paste_copied_steps(manager, target, copied_shift)
         target_node = manager._node_for_target(target)
         xr.testing.assert_identical(
             target_node.data_for_role("source"),
