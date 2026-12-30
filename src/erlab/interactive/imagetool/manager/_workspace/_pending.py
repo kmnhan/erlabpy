@@ -1055,7 +1055,7 @@ class _PendingWorkspacePayloads:
                     else:
                         state = copy.deepcopy(node.slicer_area.state)
                         data = ds[_persistence_constants.ITOOL_DATA_NAME].rename(name)
-                        node.slicer_area._install_data(data, auto_compute=False)
+                        node.slicer_area._install_data(data, _accepted_image=True)
                         node.slicer_area.state = state
                     node.clear_pending_workspace_payload()
                     node.update_title()

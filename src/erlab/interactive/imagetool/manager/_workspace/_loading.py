@@ -1317,11 +1317,6 @@ class _WorkspaceLoader:
             }
             if profiler is not None:
                 tool_kwargs["_workspace_load_profiler"] = profiler
-            if (
-                _persistence_constants.ITOOL_DATA_NAME in ds
-                and ds[_persistence_constants.ITOOL_DATA_NAME].chunks is not None
-            ):
-                tool_kwargs["auto_compute"] = False
             legacy_name = _legacy_saved_title_data_name(ds, parsed_provenance_spec)
             if legacy_name is not None:
                 ds = ds.copy(deep=False)
@@ -3089,7 +3084,7 @@ class _WorkspaceLoader:
                     payload_path=payload_paths.get(node.uid)
                     or self._controller.saving._workspace_payload_path(node.uid),
                 )
-                slicer_area._install_data(data, auto_compute=False)
+                slicer_area._install_data(data, _accepted_image=True)
                 slicer_area._set_state(
                     state,
                     filter_checkpoint=self._manager._operations.filter_checkpoint(
@@ -3155,7 +3150,7 @@ class _WorkspaceLoader:
                                 ),
                             )
                             self._manager.add_imagetool(
-                                ImageTool(data, _in_manager=True, auto_compute=False),
+                                ImageTool(data, _in_manager=True, _accepted_image=True),
                                 show=False,
                             )
                     except Exception as exc:

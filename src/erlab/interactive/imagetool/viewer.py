@@ -411,6 +411,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         plotdata_cls=None,
         options_model: AppOptions | None = None,
         _in_manager: bool = False,
+        _accepted_image: bool = False,
         _defer_initial_update: bool = True,
         _defer_state_refresh: bool = False,
         _defer_secondary_plots: bool = False,
@@ -597,6 +598,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             rad2deg=rad2deg,
             _file_backing=_file_backing,
             _file_call=_file_call,
+            _accepted_image=_accepted_image,
             file_path=file_path,
             load_func=load_func,
             preparation_operations=preparation_operations,
@@ -2837,10 +2839,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
         _file_backing: FileVersion | None = None,
         _file_call: FileReplayCall | None = None,
         _restore_file_checkpoint: bool = False,
+        _accepted_image: bool = False,
         _keep_layout: bool = True,
     ) -> None:
-        """Install a standalone array or a view staged by the graph or workspace."""
-        input_resource_closer = (
+        """Prepare incoming data or install the exact image accepted by the graph."""
+        data_resource_closer = (
             _repeatable_xarray_resource_closer(data)
             if isinstance(data, xr.DataArray)
             else None
@@ -2853,16 +2856,46 @@ class ImageSlicerArea(QtWidgets.QWidget):
             ):
                 _file_backing.verify()
             data = _guard_file_variables(data, _file_backing)
-        prepared = _single_input(data, self)
-        if not preparation_operations:
-            preparation_operations = prepared.operations
-        data_resource_closer = (
-            _repeatable_xarray_resource_closer(prepared.data) or input_resource_closer
-        )
+        path = pathlib.Path(file_path) if file_path is not None else None
+        loader = _input_loader(load_func)
+        if _accepted_image:
+            if not isinstance(data, xr.DataArray):
+                raise TypeError("An accepted image must be a DataArray")
+            source, dtype = data, data.dtype
+            radian_coords: tuple[str, ...] = ()
+            operations = tuple(preparation_operations)
+        else:
+            frame = _single_input(data, self)
+            data = frame.data
+            dtype = frame.source_dtype
+            data_resource_closer = (
+                _repeatable_xarray_resource_closer(data) or data_resource_closer
+            )
+            radian_coords = _angle_coords(data, rad2deg)
+            preparation_operations = preparation_operations or frame.operations
+            image = replace(
+                frame,
+                data=data.copy(deep=False),
+                radian_coords=radian_coords,
+                file_path=path,
+                operations=tuple(preparation_operations),
+            ).for_image(
+                erlab.interactive.options.model.io.dask.compute_threshold
+                if auto_compute
+                else 0,
+                capture=self._in_manager,
+            )
+            source, operations = image.data, image.operations
+            if (
+                data.chunks is not None
+                and source.chunks is None
+                and data_resource_closer is not None
+            ):
+                data_resource_closer()
+                data_resource_closer = None
 
-        self._file_path = pathlib.Path(file_path) if file_path is not None else None
-
-        self._load_func = _input_loader(load_func)
+        self._file_path = path
+        self._load_func = loader
 
         if hasattr(self, "_array_slicer") and hasattr(self, "_data"):
             n_cursors_old = self.n_cursors
@@ -2874,11 +2907,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         else:
             n_cursors_old = 1
 
-        data = prepared.data
-        self._source_input_dtype = prepared.source_dtype
-        self._source_input_layout = SourceLayout(data.name, data.dims)
-        # Graph results and reloaded arrays already have the recorded units.
-        radian_coords = _angle_coords(data, rad2deg)
+        self._source_input_dtype = dtype
+        self._source_input_layout = SourceLayout(source.name, source.dims)
+        self._load_preparation_operations = operations
         call = _file_call
         self._radian_coords = radian_coords if call is None else call.radian_coords
         if call is None and _file_backing is not None and not preparation_operations:
@@ -2892,28 +2923,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._file_input = (
             None if _file_backing is None else _FileInput(_file_backing, call)
         )
-        image = replace(
-            prepared,
-            data=data.copy(deep=False),
-            radian_coords=radian_coords,
-            file_path=self._file_path,
-            operations=tuple(preparation_operations),
-        ).for_image(
-            erlab.interactive.options.model.io.dask.compute_threshold
-            if auto_compute
-            else 0,
-            capture=self._in_manager,
-        )
-        source = image.data
-        self._load_preparation_operations = image.operations
-        if (
-            data.chunks is not None
-            and source.chunks is None
-            and data_resource_closer is not None
-        ):
-            data_resource_closer()
-            data_resource_closer = None
-
         self._data = (
             protected_data(source) if self._in_manager else source.copy(deep=False)
         )
@@ -3036,7 +3045,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         def restore() -> None:
             # The controls still show the accepted state.
             with QtCore.QSignalBlocker(self), QtCore.QSignalBlocker(self.array_slicer):
-                self._install_data(source, auto_compute=False, source_replaced=True)
+                self._install_data(source, _accepted_image=True, source_replaced=True)
                 if view is not None and filtered is not None:
                     self._apply_filter_result(
                         filtered, view.apply, update=False, view=view, accept=True
@@ -4261,7 +4270,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             state.pop("filter_operation", None)
         if data.dims != self._data.dims:
             data = data.transpose(*self._data.dims, transpose_coords=True)
-        self._install_data(data, auto_compute=False)
+        self._install_data(data, _accepted_image=True)
         self.state = state
 
     @QtCore.Slot(int, int)

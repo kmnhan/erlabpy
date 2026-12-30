@@ -1183,7 +1183,7 @@ class _ManagedOperations(QtCore.QObject):
                         layout = area._uncaptured_layout()
                         area._install_data(
                             self.graph.prepare_snapshot(change, layout),
-                            auto_compute=False,
+                            _accepted_image=True,
                             source_replaced=True,
                             _keep_layout=False,
                         )
@@ -2329,8 +2329,8 @@ class _ManagedOperations(QtCore.QObject):
         kwargs = {
             "_in_manager": True,
             "_defer_initial_update": False,
-            "auto_compute": False,
             **options,
+            "_accepted_image": True,
         }
         return erlab.interactive.imagetool.ImageTool(
             protected_data(update.data), **kwargs

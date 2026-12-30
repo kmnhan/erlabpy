@@ -860,14 +860,13 @@ class _ActionsController:
         new_target: int | str | None = None
         try:
             if node.is_imagetool:
-                graph = self._manager._operations.graph
                 provenance_spec = node.persistence_provenance_spec
                 duplicated_window = self._manager.get_imagetool(target).duplicate(
                     _in_manager=True,
                     _filter_checkpoint=self._manager._operations.filter_checkpoint(
                         node.uid
                     ),
-                    auto_compute=node.uid not in graph,
+                    _accepted_image=True,
                 )
                 if isinstance(node, _ImageToolWrapper):
                     new_target = self._manager.add_imagetool(

@@ -2894,7 +2894,7 @@ class _ManagedWindowNode(QtCore.QObject):
             self.slicer_area._install_data(
                 data,
                 source_replaced=True,
-                auto_compute=False,
+                _accepted_image=True,
                 _keep_layout=False,
                 **(file_options or {}),
             )
