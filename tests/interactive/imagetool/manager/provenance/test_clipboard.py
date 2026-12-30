@@ -220,6 +220,34 @@ def test_released_clipboard_binds_the_used_operand(expression):
     )
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        ("out = a * (b + c)",),  # No unique operand to replace.
+        (None, "out = a * 2"),  # Part of the calculation is missing.
+    ],
+)
+def test_released_clipboard_rejects_an_incomplete_calculation(code):
+    spec = script(
+        *(ScriptCodeOperation(label="Calculate", code=line) for line in code),
+        start_label="Apply selected provenance steps",
+        active_name="out",
+        primary_input="out",
+        script_inputs=tuple(ScriptInput(name=n) for n in ("out", "a", "b", "c")),
+    )
+    mime = QtCore.QMimeData()
+    mime.setText(
+        json.dumps(
+            {
+                "type": manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
+                "version": 3,
+                "provenance_spec": spec.model_dump(mode="json"),
+            }
+        )
+    )
+    assert manager_details_panel._provenance_step_clipboard_payload(mime) is None
+
+
 def test_released_clipboard_keeps_resolved_input_fallback() -> None:
     complete = script(
         start_label="Correction",
@@ -573,8 +601,15 @@ def test_manager_copy_checks_the_selected_rows(qtbot) -> None:
     assert not controller._can_copy_selection()
 
     manager._metadata_node_uid = "node"
-    for invalid in (missing_operation_row, non_copyable_script_row):
-        selected_items = [item(script_row_a), item(invalid)]
+    unavailable = _ProvenanceDisplayRow(
+        DerivationEntry("Discarded", None),
+        replay_ref=operation_ref,
+        block_revision="removed",
+    )
+    for invalid in (missing_operation_row, non_copyable_script_row, unavailable):
+        selected_items = [item(invalid)]
+        assert not controller._can_copy_selection()
+        selected_items.append(item(script_row_a))
         assert not controller._can_copy_selection()
 
     selected_items = [item(script_row_a), item(script_row_b)]
