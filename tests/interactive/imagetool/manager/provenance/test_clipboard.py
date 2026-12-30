@@ -159,12 +159,19 @@ def derivation_panel(qtbot, monkeypatch):
 
 @pytest.mark.parametrize("expression", ["data_0 - data_1", "data_0 + data_0"])
 def test_released_clipboard_binds_the_used_operand(expression):
-    # Version 3 used the output variable as a dummy primary input.
-    names = (
-        ("derived", "data_0", "data_1")
-        if "data_1" in expression
-        else ("derived", "data_0")
-    )
+    # Version 3 used the output variable as a dummy primary. The actual
+    # operands kept their own histories even when only the last row was copied.
+    source = _manager_replay_file_spec(pathlib.Path("scan.nc"))
+    if "data_1" in expression:
+        inputs = (source, source)
+    else:
+        mask = script(
+            ScriptCodeOperation(label="Mask", code="derived = scan > 2"),
+            start_label="Mask",
+            active_name="derived",
+            script_inputs=(ScriptInput(name="scan"),),
+        )
+        inputs = (mask,)
     spec = script(
         ScriptCodeOperation(
             label="Evaluate console expression", code=f"derived = {expression}"
@@ -172,7 +179,19 @@ def test_released_clipboard_binds_the_used_operand(expression):
         start_label="Apply selected provenance steps",
         active_name="derived",
         primary_input="derived",
-        script_inputs=tuple(ScriptInput(name=name) for name in names),
+        script_inputs=(
+            ScriptInput(name="derived"),
+            *(
+                ScriptInput(
+                    name=f"data_{i}",
+                    node_uid=f"n{i}",
+                    revision_id=f"r{i}",
+                    resolved_revision_id=f"r{i}",
+                    provenance_spec=origin.model_dump(mode="json"),
+                )
+                for i, origin in enumerate(inputs)
+            ),
+        ),
     )
     mime = QtCore.QMimeData()
     mime.setData(
@@ -185,13 +204,15 @@ def test_released_clipboard_binds_the_used_operand(expression):
             }
         ).encode(),
     )
-    selected = manager_details_panel._provenance_step_clipboard_payload(mime).spec
-    inputs = selected.history.source_names(selected.lineage(), selected_only=True)
+    payload = manager_details_panel._provenance_step_clipboard_payload(mime)
+    assert payload is not None
+    selected = payload.spec
+    names = selected.history.source_names(selected.lineage(), selected_only=True)
     destination = xr.DataArray([10.0, 20.0])
     other = xr.DataArray([1.0, 2.0])
     namespace = {
         name: destination if key == selected.primary else other
-        for key, name in inputs.items()
+        for key, name in names.items()
     }
     expected = destination - other if "data_1" in expression else destination * 2
     xr.testing.assert_identical(
