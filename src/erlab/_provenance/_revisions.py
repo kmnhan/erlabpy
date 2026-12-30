@@ -929,7 +929,7 @@ class _ProvenanceRevisionStore:
 
         # A nested argument can be shown at each use. Keep its first position
         # in execution order even when it appears again after another branch.
-        distinct = {}
+        distinct: dict[tuple[Hashable, ...], _SelectedRow] = {}
         for item in sorted(program_steps, key=lambda item: (*item[0], float("inf"))):
             _, uid, row, spec = item
             key = uid, row.scope, row.script_input_path, row.replay_ref, row.revision_id

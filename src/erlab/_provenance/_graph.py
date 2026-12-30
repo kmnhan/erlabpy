@@ -8045,14 +8045,18 @@ class ProvenanceGraph:
         host = self._resources
         if host is None:
             raise RuntimeError("An interactive reload requires an active workspace")
-        selected: dict[str, list[str]] = {}
+        # A selected slice joins its source's transaction. Outputs from an
+        # editor have to wait for its callback before they can be refreshed.
+        selected: dict[str, dict[str, bool]] = {}
         for uid in targets:
-            root = self.reload_target(uid)
-            children = selected.setdefault(root, [])
+            root, stage = self._reload_route(uid)
+            children = selected.setdefault(root, {})
             if uid != root:
-                children.append(uid)
+                children[uid] = stage
         if continuations:
-            selected[next(iter(selected))].extend(continuations)
+            root = next(iter(selected))
+            for uid in continuations:
+                selected[root][uid] = self._reload_route(uid) == (root, True)
 
         done = set() if reloaded is None else reloaded
         unchanged: set[str] = set()
@@ -8120,22 +8124,6 @@ class ProvenanceGraph:
             return False, False
         return success and not skipped, skipped
 
-    def reload_selections(
-        self, roots: Collection[str], targets: Sequence[str]
-    ) -> tuple[str, ...]:
-        """Include selected slices in the transaction that updates their source."""
-        staged = []
-        for target in targets:
-            uid = target
-            while uid not in roots:
-                operand = self.declared_selection(uid)
-                if operand is None or operand.source.output_id is not None:
-                    break
-                uid = operand.source.entry_id
-            else:
-                staged.append(target)
-        return tuple(staged)
-
     def _reload_stages(
         self, targets: Collection[str]
     ) -> Iterator[tuple[tuple[str, ...], dict[str, set[str]]]]:
@@ -8147,26 +8135,24 @@ class ProvenanceGraph:
         selected = set(targets)
         sources = self._source_dependencies(targets)
         inputs: dict[str, set[str]] = {}
+        stages: dict[str, int] = {}
+        # Only order calls into the host. The plan groups shared calculations.
         for uid in TopologicalSorter(sources).static_order():
-            inputs[uid] = set()
+            parents: set[str] = set()
             for key in sources[uid]:
                 if key in selected:
-                    inputs[uid].add(key)
+                    parents.add(key)
                 else:
-                    inputs[uid].update(inputs[key])
-
-        # Only order the calls into the host here. The execution plan
-        # decides which calculations in a stage share a transaction.
-        stages: dict[str, int] = {}
-        order = TopologicalSorter({uid: inputs[uid] for uid in targets})
-        for uid in order.static_order():
-            stages[uid] = max(
-                (
-                    stages[key] + (key not in editors and uid in editors)
-                    for key in inputs[uid]
-                ),
-                default=0,
-            )
+                    parents.update(inputs[key])
+            inputs[uid] = parents
+            if uid in selected:
+                stages[uid] = max(
+                    (
+                        stages[key] + (key not in editors and uid in editors)
+                        for key in parents
+                    ),
+                    default=0,
+                )
         batch: list[str] = []
         for uid in sorted(stages, key=lambda item: (stages[item], item not in editors)):
             if uid in editors:
@@ -8184,7 +8170,7 @@ class ProvenanceGraph:
         targets: Collection[str],
         *,
         reloaded: Collection[str] = (),
-        children: Mapping[str, list[str]] | None = None,
+        children: Mapping[str, Mapping[str, bool]] | None = None,
         resources: ExitStack | None = None,
         confirm: Callable[[Sequence[str], Sequence[str]], bool] | None = None,
     ) -> Iterator[_ReloadGroup]:
@@ -8194,10 +8180,12 @@ class ProvenanceGraph:
             if self.needs_editor(uid):
                 yield _ReloadGroup(batch, frozenset(prerequisites[uid]), (), None)
                 continue
-            waiting = tuple(
-                child for item in batch for child in (children or {}).get(item, ())
+            additional = tuple(
+                child
+                for item in batch
+                for child, stage in (children or {}).get(item, {}).items()
+                if stage
             )
-            additional = self.reload_selections(batch, waiting)
             if resources is not None and self._resources is not None:
                 for target in (*batch, *additional):
                     if target not in self:
@@ -8345,14 +8333,20 @@ class ProvenanceGraph:
             return "This tool has no reloadable source. Reopen the source data."
         return None
 
-    def reload_target(self, entry_id: str) -> str:
-        """Find the window that can reload a not-yet-evaluated selection."""
+    def _reload_route(self, entry_id: str) -> tuple[str, bool]:
+        """Return the source and whether a selection can run in the same plan."""
+        stage = True
         while not self.has_calculation(entry_id):
             operand = self.declared_selection(entry_id)
             if operand is None:
                 break
+            stage &= operand.source.output_id is None
             entry_id = operand.source.entry_id
-        return entry_id
+        return entry_id, stage
+
+    def reload_target(self, entry_id: str) -> str:
+        """Find the window that can reload a not-yet-evaluated selection."""
+        return self._reload_route(entry_id)[0]
 
     def plan_update(
         self, entry_id: str, *, command: typing.Literal["refresh", "reload"]
