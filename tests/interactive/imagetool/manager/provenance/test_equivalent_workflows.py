@@ -450,6 +450,52 @@ def test_reload_shared_calculation_is_atomic(
         _assert_image(tools[indices[1]].data, (updated * 2).isel(z=4))
 
 
+@pytest.mark.parametrize("origin", ["manager", "window", "disk"])
+def test_reload_plans_the_accepted_read_once(
+    qtbot, manager_context, monkeypatch, inputs, tmp_path, origin
+):
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs[:1])
+        tools = ToolsNamespace(manager)
+        tools.itool(-tools[0], manager=True, execute=False)
+        area = manager.get_imagetool(1).slicer_area
+        select_tools(manager, [1])
+        updated = _scan(21)
+        path = tmp_path / "updated.nc"
+        updated.to_netcdf(path, engine="h5netcdf")
+        path.replace(inputs[0])
+
+        graph = manager._operations.graph
+        plan = graph._plan
+        read = graph._read_file
+        calls = []
+
+        def count(*args, **kwargs):
+            if kwargs.get("mode") == "reload" and "read" not in calls:
+                calls.append("plan")
+            return plan(*args, **kwargs)
+
+        def load(*args, **kwargs):
+            calls.append("read")
+            return read(*args, **kwargs)
+
+        monkeypatch.setattr(graph, "_plan", count)
+        monkeypatch.setattr(graph, "_read_file", load)
+        monkeypatch.setattr(
+            manager._lineage_controller, "confirm_disk_reload", lambda *_: True
+        )
+        if origin == "manager":
+            manager.reload_selected()
+        elif origin == "window":
+            area.reload()
+        else:
+            area._request_disk_reload()
+
+        _assert_image(tools[0].data, updated)
+        _assert_image(tools[1].data, -updated)
+        assert calls == ["plan", "read"]
+
+
 def test_reload_discards_a_changed_request_before_reading(
     manager_context, qtbot, inputs, accept_dialog, monkeypatch
 ):
