@@ -160,6 +160,38 @@ def test_small_frame_has_one_value(manager_context, tmp_path, request, route):
         _assert_image(tools[0].data, frame)
 
 
+def test_viewer_accepts_the_graph_image_without_preparing_it_again(
+    manager_context, monkeypatch, tmp_path
+):
+    from erlab._provenance._files import _PreparedInputData
+
+    prepare = _PreparedInputData.for_image
+    received = []
+
+    def record(frame, *args, **kwargs):
+        received.append(frame.data.dtype)
+        return prepare(frame, *args, **kwargs)
+
+    monkeypatch.setattr(_PreparedInputData, "for_image", record)
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        for i in range(3):
+            frame = _scan(i).astype("int16")
+            itool(frame, manager=True, execute=False, replace=0 if i else None)
+            _assert_image(tools[0].data, frame.astype(float))
+            if i == 1:
+                tools.itool(tools[0] > 3, manager=True, execute=False)
+
+        assert manager._operations.update(tools[1].uid)
+        manager.get_imagetool(1).slicer_area.transpose_main_image()
+        duplicate = manager.duplicate_imagetool(1)
+        expected = (frame > 3).astype(float).T
+        _assert_image(tools[duplicate].data, expected)
+        _reopen(manager, tmp_path / "accepted.itws")
+        _assert_image(tools[1].data, expected)
+        assert received == [np.dtype("int16")] * 3
+
+
 @pytest.mark.parametrize("origin", ["native", "selection", "promoted"])
 def test_add_published_masks(
     manager_context, qtbot, tmp_path, inputs, monkeypatch, origin
