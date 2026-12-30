@@ -2490,7 +2490,7 @@ def test_import_does_not_reconnect_an_input_in_an_older_branch(
 
 
 @pytest.mark.parametrize("file_source", [False, True], ids=["seed", "file"])
-def test_paste_with_an_authored_auxiliary_in_another_manager(
+def test_paste_reviews_only_the_authored_input_it_needs(
     manager_context, tmp_path, qtbot, monkeypatch, file_source
 ):
     from erlab._provenance._operations import ArithmeticOperation
@@ -2540,6 +2540,22 @@ def test_paste_with_an_authored_auxiliary_in_another_manager(
         copied, payload = _replay_selected_copy(sender, target, other=reference)
         expected = target - reference
         xr.testing.assert_identical(copied["difference"], expected)
+
+        # The live operand is already available. Its portable script is only
+        # needed if Paste cannot read the accepted array.
+        destination = sender.add_imagetool(_history_window(target), show=False)
+        with monkeypatch.context() as local:
+            local.setattr(
+                _ui,
+                "confirm_code_trust",
+                lambda *args, **kwargs: pytest.fail("Unused code reached review"),
+            )
+            xr.testing.assert_identical(
+                _paste_copied_steps(sender, destination, payload), expected
+            )
+        assert sender._operations.graph.followed_entries(
+            sender._node_for_target(destination).uid
+        ) == {sender._node_for_target(index).uid}
 
     with manager_context() as receiver:
         receiver.add_imagetool(_history_window(target), show=False)
