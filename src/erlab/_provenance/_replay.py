@@ -67,6 +67,10 @@ class ReplayGraphError(Exception):
     """Raised when provenance cannot be compiled, emitted, or replayed."""
 
 
+class InputChoiceRequired(ReplayGraphError):
+    """The selected code can be copied after the user chooses an operand."""
+
+
 def _run_script(
     codes: tuple[str, ...],
     active_name: str,

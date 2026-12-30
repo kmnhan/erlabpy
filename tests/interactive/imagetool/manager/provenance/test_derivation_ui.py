@@ -555,23 +555,23 @@ def test_manager_copy_selected_scopes_preserves_notebook_namespace(
                 selected.append(row_index)
         assert len(selected) == (4 if raw_globals else 3)
         select_metadata_rows(manager, selected)
-        code = manager._selected_derivation_code()
-        menu = manager._details_panel._build_metadata_derivation_menu()
+        menu = manager._build_metadata_derivation_menu()
         assert menu is not None
-        assert manager._metadata_copy_selected_action.isEnabled() is not opaque
+        action = manager._metadata_copy_selected_action
+        assert action.isEnabled() is not opaque
         if opaque:
-            assert code is None
             select_metadata_rows(manager, [selected[-1]])
-            code = manager._selected_derivation_code()
-            menu = manager._details_panel._build_metadata_derivation_menu()
-            assert menu is not None
-            assert manager._metadata_copy_selected_action.isEnabled()
-            assert code is not None
+            manager._build_metadata_derivation_menu()
+            assert action.isEnabled()
+        clipboard = QtWidgets.QApplication.clipboard()
+        clipboard.clear()
+        action.trigger()
+        code = clipboard.text()
+        if opaque:
             namespace = {"offsets": offsets}
             exec(code, namespace)  # noqa: S102
             xr.testing.assert_identical(namespace["correction"], offsets * 2)
             return
-        assert code is not None
         namespace = {"data": data, "offsets": offsets}
         exec(code, namespace)  # noqa: S102
         xr.testing.assert_identical(
@@ -3786,7 +3786,7 @@ def test_details_source_menu_opens_exact_selected_input(qtbot, available: bool) 
         metadata_derivation_list=tree,
         _provenance_edit_controller=controller,
         _selected_derivation_target_rows=lambda: (("owner", row),),
-        _selected_derivation_code=lambda: None,
+        _selected_derivation_items=list,
     )
     for name in (
         "edit_step",

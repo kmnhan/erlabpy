@@ -221,6 +221,7 @@ class ImageToolManager(_ImageToolManagerBase):
     _sigCloseResolved = QtCore.Signal(bool)  #: Emitted when a close request finishes.
     _sigReloadLinkers = QtCore.Signal()  #: Emitted when linker state needs refreshing
 
+    _sigStepsCopied = QtCore.Signal(object)
     _sigDataReplaced = QtCore.Signal()  #: :meta private:
     # Source selectors use this signal to refresh their choices after replacement.
 
@@ -1982,9 +1983,6 @@ class ImageToolManager(_ImageToolManagerBase):
 
     def _selected_derivation_items(self) -> list[QtWidgets.QTreeWidgetItem]:
         return self._details_panel._selected_derivation_items()
-
-    def _selected_derivation_code(self) -> str | None:
-        return self._details_panel._selected_derivation_code()
 
     def _selected_derivation_row(
         self,

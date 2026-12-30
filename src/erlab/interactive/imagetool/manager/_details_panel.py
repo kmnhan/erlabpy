@@ -38,6 +38,7 @@ from erlab._provenance._recorded_code import (
     recorded_code,
 )
 from erlab._provenance._replay import (
+    InputChoiceRequired,
     ReplayGraphError,
     SelectedProvenanceScope,
     compile_replay_graph,
@@ -1329,6 +1330,8 @@ class _DetailsPanelController:
                     node, row
                 )
             rows.append((tuple(reversed(position)), uid, row, spec))
+        if not rows:
+            return []
 
         def choose(names: tuple[str, ...]) -> str | None:
             name, ok = QtWidgets.QInputDialog.getItem(
@@ -1345,37 +1348,30 @@ class _DetailsPanelController:
             rows, portable=portable, choose=choose if portable else None
         )
 
-    def _selected_derivation_code(self) -> str | None:
+    def _selection_code(
+        self, scopes: SelectedSteps | list[SelectedProvenanceScope]
+    ) -> str | None:
+        if isinstance(scopes, SelectedSteps):
+            return scopes.code()
+        return (
+            selected_provenance_code(
+                scopes, input_store=self._manager._provenance_revisions
+            )
+            or None
+        )
+
+    def _can_copy_selection(self) -> bool:
         try:
             scopes = self._selected_derivation_scopes()
-            if not scopes:
-                return None
-            if isinstance(scopes, SelectedSteps):
-                return scopes.code()
-            return (
-                selected_provenance_code(
-                    scopes,
-                    input_store=self._manager._provenance_revisions,
-                )
-                or None
+            # Only separate notebook results need a namespace check. Emit
+            # the code for a bound calculation when the user chooses Copy.
+            return isinstance(scopes, SelectedSteps) or bool(
+                scopes and self._selection_code(scopes)
             )
+        except InputChoiceRequired:
+            return True
         except ReplayGraphError:
-            return None
-
-    def _selected_derivation_step_payload(
-        self,
-        scopes: SelectedSteps | list[SelectedProvenanceScope] | None = None,
-    ) -> CopiedSteps | None:
-        if scopes is None:
-            try:
-                scopes = self._selected_derivation_scopes()
-            except ReplayGraphError:
-                return None
-        return (
-            CopiedSteps(scopes, self._manager._operations.graph.link_id)
-            if isinstance(scopes, SelectedSteps)
-            else None
-        )
+            return False
 
     def _selected_derivation_row(
         self,
@@ -1469,10 +1465,9 @@ class _DetailsPanelController:
         menu.addAction(self._manager._metadata_revert_step_action)
         menu.addSeparator()
 
-        selected_code = (
-            self._manager._selected_derivation_code() if include_row_actions else None
+        self._manager._metadata_copy_selected_action.setEnabled(
+            include_row_actions and self._can_copy_selection()
         )
-        self._manager._metadata_copy_selected_action.setEnabled(bool(selected_code))
         menu.addAction(self._manager._metadata_copy_selected_action)
         clipboard = QtWidgets.QApplication.clipboard()
         paste_payload = _provenance_step_clipboard_payload(
@@ -1509,14 +1504,7 @@ class _DetailsPanelController:
             scopes = self._selected_derivation_scopes(portable=True)
             if not scopes:
                 return
-            code = (
-                scopes.code()
-                if isinstance(scopes, SelectedSteps)
-                else selected_provenance_code(
-                    scopes, input_store=self._manager._provenance_revisions
-                )
-            )
-            payload = self._selected_derivation_step_payload(scopes)
+            code = self._selection_code(scopes)
         except ReplayGraphError as exc:
             self._manager._provenance_edit_controller._show_unavailable(str(exc))
             return
@@ -1525,9 +1513,13 @@ class _DetailsPanelController:
                 "Cannot copy all the selected calculations."
             )
             return
-        if payload is None:
-            erlab.interactive.utils.copy_to_clipboard(code)
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is None:
             return
+        if not isinstance(scopes, SelectedSteps):
+            clipboard.setText(code)
+            return
+        payload = CopiedSteps(scopes, self._manager._operations.graph.link_id)
         payload_text = json.dumps(
             {
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
@@ -1542,10 +1534,8 @@ class _DetailsPanelController:
             _PROVENANCE_STEPS_CLIPBOARD_MIME, payload_text.encode("utf-8")
         )
         mime_data.setText(code)
-        clipboard = QtWidgets.QApplication.clipboard()
-        if clipboard is None:
-            return
         clipboard.setMimeData(mime_data)
+        self._manager._sigStepsCopied.emit(payload)
 
     def _paste_provenance_steps_from_clipboard(self) -> None:
         clipboard = QtWidgets.QApplication.clipboard()

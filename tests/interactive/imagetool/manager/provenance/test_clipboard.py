@@ -452,7 +452,7 @@ def test_manager_provenance_step_clipboard_payload_validation() -> None:
         )
 
 
-def test_manager_selected_derivation_step_payload_filters_rows(qtbot) -> None:
+def test_manager_copy_checks_the_selected_rows(qtbot) -> None:
     tree = QtWidgets.QTreeWidget()
     qtbot.addWidget(tree)
 
@@ -546,21 +546,21 @@ def test_manager_selected_derivation_step_payload_filters_rows(qtbot) -> None:
     )
 
     manager._metadata_node_uid = None
-    assert controller._selected_derivation_step_payload() is None
+    assert not controller._can_copy_selection()
 
     manager._metadata_node_uid = "missing"
-    assert controller._selected_derivation_step_payload() is None
+    assert not controller._can_copy_selection()
 
     manager._metadata_node_uid = "node"
     for invalid in (missing_operation_row, non_copyable_script_row):
         selected_items = [item(script_row_a), item(invalid)]
-        assert controller._selected_derivation_step_payload() is None
+        assert not controller._can_copy_selection()
 
     selected_items = [item(script_row_a), item(script_row_b)]
-    assert controller._selected_derivation_step_payload() is None
+    assert not controller._can_copy_selection()
 
     selected_items = [item(bound_row_a), item(bound_row_b)]
-    assert controller._selected_derivation_step_payload() is None
+    assert not controller._can_copy_selection()
 
     common_item = item(bound_row_a)
     common_item.setData(
@@ -570,12 +570,12 @@ def test_manager_selected_derivation_step_payload_filters_rows(qtbot) -> None:
     )
     selected_items = [common_item]
     manager._metadata_node_uid = None
-    payload = controller._selected_derivation_step_payload()
-    assert payload is not None
-    assert payload.operations == (bound_step.operation,)
-    selected = payload.spec.lineage()[-1]
-    assert selected.producer.inputs[0] == ("data", payload.spec.primary)
-    assert payload.spec.history.input_names[selected.revision_id] == {
+    selection = controller._selected_derivation_scopes()
+    assert isinstance(selection, SelectedSteps)
+    selected = selection.lineage()[-1]
+    assert selected.producer.operation == bound_step.operation
+    assert selected.producer.inputs[0] == ("data", selection.primary)
+    assert selection.history.input_names[selected.revision_id] == {
         "data": "data",
         **bound_step.input_bindings,
     }
@@ -1524,14 +1524,22 @@ def _replay_full_copy(sender, target, monkeypatch):
     return _exec_generated_code(copied.pop(), {"data": target})
 
 
-def _replay_selected_copy(sender, target, **inputs):
+def _copy_selected_code(manager):
     clipboard = QtWidgets.QApplication.clipboard()
     clipboard.clear()
-    sender._details_panel._copy_selected_derivation_code()
+    manager._copy_selected_derivation_code()
+    code = clipboard.text()
+    assert code
+    return code
+
+
+def _replay_selected_copy(sender, target, **inputs):
+    code = _copy_selected_code(sender)
+    clipboard = QtWidgets.QApplication.clipboard()
     mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
     payload = bytes(clipboard.mimeData().data(mime_type))
     assert payload
-    return _exec_generated_code(clipboard.text(), {"data": target, **inputs}), payload
+    return _exec_generated_code(code, {"data": target, **inputs}), payload
 
 
 def _paste_copied_steps(receiver, index, payload, *others):
@@ -2094,8 +2102,7 @@ def test_manager_copied_partial_script_steps_keep_selected_output(
         select_tools(manager, [index])
         manager._update_info()
         select_calculations(manager, *selected_rows)
-        code = manager._selected_derivation_code()
-        assert code is not None
+        code = _copy_selected_code(manager)
         copied = _exec_generated_code(code, {"data": data, "np": np})
         expected = np.abs(data) + 1
         if len(selected_rows) > 1:
@@ -2965,8 +2972,7 @@ def test_copy_concat_of_selected_thin_inputs(manager_context):
         manager._update_info()
         tree = manager.metadata_derivation_list
         select_metadata_items(manager, metadata_items(tree))
-        code = manager._selected_derivation_code()
-        assert code
+        code = _copy_selected_code(manager)
         # Each Thin step calls its input "data". The third branch reuses
         # the first scan. Only the second branch needs a new caller input.
         copied = _exec_generated_code(code, {"data": scan, "data_2": scan + 20})
@@ -3090,8 +3096,7 @@ def test_copy_reopened_successive_shifts_keeps_both_corrections(
         rows = _application_rows(manager)
         assert len(rows) == 2
         select_metadata_rows(manager, rows)
-        code = manager._selected_derivation_code()
-        assert code
+        code = _copy_selected_code(manager)
         copied = _exec_generated_code(
             code, {"data": scan, "shift": first, "shift_2": second}
         )
@@ -3571,14 +3576,17 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
         assert step.producer.origin("shift").pinned
 
         select_metadata_rows(manager, separate_branch_rows)
-        separate_code = manager._selected_derivation_code()
-        assert separate_code is not None
+        separate_code = _copy_selected_code(manager)
         separate_results = _exec_generated_code(
             separate_code, {"sample": data, "offsets": offsets}
         )
         xr.testing.assert_identical(separate_results["prepared"], prepared)
         xr.testing.assert_identical(separate_results["correction"], correction)
-        assert manager._details_panel._selected_derivation_step_payload() is None
+        assert (
+            not QtWidgets.QApplication.clipboard()
+            .mimeData()
+            .hasFormat(manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME)
+        )
 
         target_data = prepared + 100.0
         target = manager.add_imagetool(
@@ -3744,14 +3752,11 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
                 rows.append(index)
         assert len(rows) == depth + 1
         select_metadata_rows(manager, rows)
-        code = manager._selected_derivation_code()
-        assert code is not None
+        code = _copy_selected_code(manager)
         copied = _exec_generated_code(code, {"data": data, shift_name: correction})
         xr.testing.assert_identical(copied[active_name], expected)
         assert copied[active_name].dims == ("x", "eV")
-        manager._copy_selected_derivation_code()
         clipboard = QtWidgets.QApplication.clipboard()
-        assert clipboard.text() == code
         payload = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
         )
@@ -3885,8 +3890,7 @@ def test_manager_copied_branches_keep_display_order(
             monkeypatch.setattr(
                 manager, "_selected_derivation_items", lambda: items[::-1]
             )
-        code = manager._selected_derivation_code()
-        assert code is not None
+        code = _copy_selected_code(manager)
         events: list[str] = []
         copied = _exec_generated_code(
             code, {input_name: data, "offsets": offsets, "events": events}
@@ -3894,7 +3898,11 @@ def test_manager_copied_branches_keep_display_order(
         assert events == ["A", "X", "B"]
         xr.testing.assert_identical(copied["derived"], expected)
         xr.testing.assert_identical(copied["correction"], offsets * 2)
-        assert manager._details_panel._selected_derivation_step_payload() is None
+        assert (
+            not QtWidgets.QApplication.clipboard()
+            .mimeData()
+            .hasFormat(manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME)
+        )
 
 
 def test_manager_copied_nested_scopes_preserve_outputs_across_generated_aliases(
@@ -3971,8 +3979,7 @@ def test_manager_copied_nested_scopes_preserve_outputs_across_generated_aliases(
             ):
                 rows.append(index)
         select_metadata_rows(manager, rows)
-        code = manager._selected_derivation_code()
-        assert code is not None
+        code = _copy_selected_code(manager)
         namespace = _exec_generated_code(code, {"source": source, "offsets": offsets})
 
         xr.testing.assert_identical(namespace["data"], source + 1 + offsets * 20)
@@ -4038,8 +4045,7 @@ def test_manager_copied_nested_scopes_publish_swapped_inputs_together(
                 rows.append(row_index)
         assert len(rows) == 3
         select_metadata_rows(manager, rows)
-        code = manager._selected_derivation_code()
-        assert code is not None
+        code = _copy_selected_code(manager)
         namespace = _exec_generated_code(code, {"source": source, "offsets": offsets})
 
         xr.testing.assert_identical(namespace["result"], source + 1 - offsets * 2)
@@ -4103,8 +4109,7 @@ def test_manager_copied_bound_operation_runs_selected_input_history_first(
                 rows.append(row_index)
         assert len(rows) == 2
         select_metadata_rows(manager, rows)
-        code = manager._selected_derivation_code()
-        assert code is not None
+        code = _copy_selected_code(manager)
         namespace = _exec_generated_code(code, {"data": source, "offsets": offsets})
 
         xr.testing.assert_identical(
@@ -4181,9 +4186,12 @@ def test_manager_copied_auxiliary_precedes_reused_bound_input(
                 auxiliary_selected = True
         assert len(rows) == 3
         select_metadata_rows(manager, rows)
-        code = manager._selected_derivation_code()
-        assert code is not None
-        assert manager._details_panel._selected_derivation_step_payload() is None
+        code = _copy_selected_code(manager)
+        assert (
+            not QtWidgets.QApplication.clipboard()
+            .mimeData()
+            .hasFormat(manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME)
+        )
         events: list[str] = []
         original_shift = erlab.analysis.transform.shift
 

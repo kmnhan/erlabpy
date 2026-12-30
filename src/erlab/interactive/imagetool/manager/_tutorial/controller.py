@@ -33,6 +33,7 @@ from erlab.interactive.imagetool.manager._tutorial.framework import (
 )
 
 if typing.TYPE_CHECKING:
+    from erlab._provenance._document import CopiedSteps
     from erlab._provenance._model import ToolProvenanceOperation
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
@@ -153,7 +154,6 @@ class _TutorialController(TourController):
         self._expected_reveal_uid: str | None = None
         self._revealed_uid: str | None = None
         self._reveal_action: QtGui.QAction | None = None
-        self._operations_copied = False
         self._copied_reusable_operations: tuple[ToolProvenanceOperation, ...] | None = (
             None
         )
@@ -176,9 +176,7 @@ class _TutorialController(TourController):
         self._generation_signals.published.connect(self._file_published)
         self._generation_signals.completed.connect(self._generation_completed)
         self._generation_signals.failed.connect(self._generation_failed)
-        self._manager._metadata_copy_selected_action.triggered.connect(
-            self._operations_copy_triggered
-        )
+        self._manager._sigStepsCopied.connect(self._steps_copied)
 
     @property
     def steps(self) -> tuple[TourStep, ...]:
@@ -519,9 +517,7 @@ class _TutorialController(TourController):
             self._loader_context.__exit__(None, None, None)
             self._loader_context_entered = False
         with contextlib.suppress(RuntimeError, TypeError):
-            self._manager._metadata_copy_selected_action.triggered.disconnect(
-                self._operations_copy_triggered
-            )
+            self._manager._sigStepsCopied.disconnect(self._steps_copied)
         if self._reveal_action is not None:
             with contextlib.suppress(RuntimeError, TypeError):
                 self._reveal_action.triggered.disconnect(self._manager_reveal_triggered)
@@ -2548,19 +2544,12 @@ class _TutorialController(TourController):
         self._show_uid(self._raw_cut_uid())
 
     def _prepare_operations_copy(self) -> None:
-        self._operations_copied = False
         self._copied_reusable_operations = None
         self._show_converted_map_provenance()
 
-    def _operations_copy_triggered(self) -> None:
-        payload = self._manager._details_panel._selected_derivation_step_payload()
-        self._operations_copied = bool(
-            payload is not None and self._reusable_operations_selected()
-        )
+    def _steps_copied(self, payload: CopiedSteps) -> None:
         self._copied_reusable_operations = (
-            payload.operations
-            if self._operations_copied and payload is not None
-            else None
+            payload.operations if self._reusable_operations_selected() else None
         )
         self.notify_state_changed()
 
@@ -2592,11 +2581,10 @@ class _TutorialController(TourController):
         return None if clipboard is None else clipboard.dataChanged
 
     def _provenance_steps_on_clipboard(self) -> bool:
-        operations = self._clipboard_provenance_operations()
-        return bool(
-            self._operations_copied
-            and operations is not None
-            and operations == self._copied_reusable_operations
+        return (
+            self._copied_reusable_operations is not None
+            and self._clipboard_provenance_operations()
+            == self._copied_reusable_operations
         )
 
     def _paste_operations_event_predicate(

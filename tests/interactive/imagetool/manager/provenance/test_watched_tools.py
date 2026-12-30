@@ -2038,17 +2038,14 @@ def test_manager_dntool_image_menu_source_and_result(qtbot, manager_context, tmp
                     denoise_rows.append(index)
         assert len(denoise_rows) == 1
         select_metadata_rows(manager, denoise_rows)
-        code = manager._selected_derivation_code()
-        assert code is not None
-        namespace = _exec_generated_code(code, {"data": tool.tool_data})
-        xr.testing.assert_identical(namespace["denoised"], tool.result)
         menu = manager._build_metadata_derivation_menu()
         assert menu is not None
         assert manager._metadata_copy_selected_action.isEnabled()
         assert manager._metadata_edit_step_action.isEnabled()
         manager._metadata_copy_selected_action.trigger()
         clipboard = QtWidgets.QApplication.clipboard()
-        assert clipboard.text() == code
+        namespace = _exec_generated_code(clipboard.text(), {"data": tool.tool_data})
+        xr.testing.assert_identical(namespace["denoised"], tool.result)
         copied = manager_details_panel._provenance_step_clipboard_payload(
             clipboard.mimeData()
         )

@@ -23,6 +23,8 @@ class _WorkspaceController:
 
 
 class _Manager(QtWidgets.QWidget):
+    _sigStepsCopied = QtCore.Signal(object)
+
     def __init__(self) -> None:
         super().__init__()
         self._workspace_controller = _WorkspaceController()
@@ -287,12 +289,7 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
             )
         )
 
-    class _DetailsPanel:
-        @staticmethod
-        def _selected_derivation_step_payload():
-            return _details_panel.CopiedSteps(selection(expected))
-
-    manager._details_panel = _DetailsPanel()
+    copied = _details_panel.CopiedSteps(selection(expected))
     monkeypatch.setattr(controller, "_reusable_operations_selected", lambda: True)
 
     def set_operations(operations) -> None:
@@ -309,13 +306,13 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
         QtWidgets.QApplication.clipboard().setMimeData(mime_data)
 
     set_operations(expected)
-    controller._operations_copy_triggered()
+    manager._sigStepsCopied.emit(copied)
     assert controller._provenance_steps_on_clipboard()
 
     QtWidgets.QApplication.clipboard().setText("unrelated clipboard text")
     assert not controller._provenance_steps_on_clipboard()
 
-    controller._operations_copy_triggered()
+    manager._sigStepsCopied.emit(copied)
     assert not controller._provenance_steps_on_clipboard()
     set_operations(expected)
     assert controller._provenance_steps_on_clipboard()
@@ -332,7 +329,7 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
             *grouped,
         )
     )
-    controller._operations_copy_triggered()
+    manager._sigStepsCopied.emit(copied)
     assert not controller._provenance_steps_on_clipboard()
 
     set_operations(
@@ -342,11 +339,11 @@ def test_tutorial_clipboard_requires_the_copied_operations(monkeypatch, qtbot) -
             expected[2].model_copy(update={"method": "nearest"}),
         )
     )
-    controller._operations_copy_triggered()
+    manager._sigStepsCopied.emit(copied)
     assert not controller._provenance_steps_on_clipboard()
 
     set_operations(expected)
-    controller._operations_copy_triggered()
+    manager._sigStepsCopied.emit(copied)
     assert controller._provenance_steps_on_clipboard()
     assert controller._paste_operations_event_predicate(menu, event)
     QtWidgets.QApplication.clipboard().clear()

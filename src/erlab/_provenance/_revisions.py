@@ -77,6 +77,10 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._records import WatchedInput
     from erlab._provenance._replay import SelectedProvenanceScope
 
+    _SelectedRow = tuple[
+        tuple[int, ...], str, _ProvenanceDisplayRow, ToolProvenanceSpec | None
+    ]
+
 
 class _InputLabel(typing.NamedTuple):
     """Presentation of a recorded input. The graph owns its identity and role."""
@@ -813,11 +817,7 @@ class _ProvenanceRevisionStore:
 
     def selected_steps(
         self,
-        rows: Sequence[
-            tuple[
-                tuple[int, ...], str, _ProvenanceDisplayRow, ToolProvenanceSpec | None
-            ]
-        ],
+        rows: Sequence[_SelectedRow],
         *,
         portable: bool,
         choose: Callable[[tuple[str, ...]], str | None] | None = None,
@@ -835,24 +835,28 @@ class _ProvenanceRevisionStore:
 
         # A program can end at any input of the native selection. Attach
         # its selected rows at that use, before walking the recorded edges.
+        branches: dict[tuple[int, ...], list[_SelectedRow]] = {}
+        # A prefix sorts immediately before all of its descendants.
+        path = None
+        for item in sorted(programs, key=lambda item: item[2].script_input_path):
+            current = item[2].script_input_path
+            if path is None or current[: len(path)] != path:
+                path = current
+                branches[path] = []
+            branches[path].append(item)
         prefixes = {}
-        while programs:
-            first = min(programs, key=lambda item: len(item[2].script_input_path))
-            path = first[2].script_input_path
-            branch = [
-                item
-                for item in programs
-                if item[2].script_input_path[: len(path)] == path
-            ]
-            programs = [
-                item
-                for item in programs
-                if item[2].script_input_path[: len(path)] != path
-            ]
+        for path, branch in branches.items():
             part = self._program_selection(branch, portable, choose)
             if not part:
                 return []
-            key = branch[-1][2].revision_id
+            key = next(
+                (
+                    row.revision_id
+                    for _, _, row, _ in branch
+                    if row.script_input_path == path and row.revision_id is not None
+                ),
+                None,
+            )
             if not isinstance(part, SelectedSteps) or key is None:
                 raise ReplayGraphError(
                     "Select connected steps that produce one result."
@@ -882,59 +886,13 @@ class _ProvenanceRevisionStore:
 
     def _program_selection(
         self,
-        rows: Sequence[
-            tuple[
-                tuple[int, ...], str, _ProvenanceDisplayRow, ToolProvenanceSpec | None
-            ]
-        ],
+        rows: Sequence[_SelectedRow],
         portable: bool,
         choose: Callable[[tuple[str, ...]], str | None] | None,
     ) -> SelectedSteps | list[SelectedProvenanceScope]:
         from erlab._provenance._replay import ReplayGraphError
 
-        selected: list[
-            tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]
-        ] = []
-        selected_refs: dict[
-            tuple[str, str, tuple[int, ...], _ProvenanceStepRef, str | None],
-            ToolProvenanceSpec,
-        ] = {}
-        # Fragments of authored code keep their order in the program. Insert
-        # each nested input immediately before the step that consumes it.
-        for _, uid, row, spec in sorted(
-            rows, key=lambda item: (*item[0], float("inf"))
-        ):
-            ref = typing.cast("_ProvenanceStepRef", row.replay_ref)
-            if spec is None or (operation := spec._operation_for_ref(ref)) is None:
-                raise ReplayGraphError(
-                    "The selected step has changed. Select it again."
-                )
-            entry = operation.derivation_entry()
-            if not entry.copyable or not entry.code:
-                raise ReplayGraphError(
-                    f"Cannot copy the selected step {entry.label!r}."
-                )
-            identity = (
-                uid,
-                row.scope,
-                row.script_input_path,
-                ref,
-                row.revision_id,
-            )
-            if identity in selected_refs:
-                if selected_refs[identity] != spec:
-                    raise ReplayGraphError(
-                        "Selected rows refer to different provenance scopes"
-                    )
-                continue
-            selected_refs[identity] = spec
-            step = (
-                spec.steps[typing.cast("int", ref.operation_index)]
-                if spec.kind in {"script", "file"}
-                else ReplayStep(operation=operation)
-            )
-            selected.append((uid, spec, row, step))
-        scopes = self._program_scopes(selected, choose)
+        scopes = self._program_scopes(rows, choose)
         if not scopes:
             return []
         if any(
@@ -958,24 +916,33 @@ class _ProvenanceRevisionStore:
 
     def _program_scopes(
         self,
-        program_steps: Sequence[
-            tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]
-        ],
+        program_steps: Sequence[_SelectedRow],
         choose: Callable[[tuple[str, ...]], str | None] | None,
     ) -> list[SelectedProvenanceScope]:
         """Connect the selected groups of an external or released program."""
         from erlab._provenance._replay import (
+            InputChoiceRequired,
             ReplayGraphError,
             SelectedProvenanceScope,
             selected_steps_spec,
         )
 
+        # A nested argument can be shown at each use. Keep its first position
+        # in execution order even when it appears again after another branch.
+        distinct = {}
+        for item in sorted(program_steps, key=lambda item: (*item[0], float("inf"))):
+            _, uid, row, spec = item
+            key = uid, row.scope, row.script_input_path, row.replay_ref, row.revision_id
+            if distinct.setdefault(key, item)[3] != spec:
+                raise ReplayGraphError(
+                    "Selected rows refer to different provenance scopes"
+                )
         groups = [
             tuple(group)
             for _key, group in itertools.groupby(
-                program_steps,
+                distinct.values(),
                 key=lambda entry: (
-                    entry[0],
+                    entry[1],
                     entry[2].scope,
                     entry[2].script_input_path,
                 ),
@@ -983,13 +950,30 @@ class _ProvenanceRevisionStore:
         ]
         selected: list[SelectedProvenanceScope] = []
         for group_index, rows in enumerate(groups):
-            spec = rows[0][1]
-            if any(entry[1] != spec for entry in rows[1:]):
+            _, uid, row, spec = rows[0]
+            if spec is None or any(item[3] != spec for item in rows[1:]):
                 raise ReplayGraphError(
                     "Selected rows refer to different provenance scopes"
                 )
+            steps = []
+            for _, _, member, _ in rows:
+                ref = member.replay_ref
+                if ref is None or (operation := spec._operation_for_ref(ref)) is None:
+                    raise ReplayGraphError(
+                        "The selected step has changed. Select it again."
+                    )
+                entry = operation.derivation_entry()
+                if not entry.copyable or not entry.code:
+                    raise ReplayGraphError(
+                        f"Cannot copy the selected step {entry.label!r}."
+                    )
+                steps.append(
+                    spec.steps[typing.cast("int", ref.operation_index)]
+                    if spec.kind in {"script", "file"}
+                    else ReplayStep(operation=operation)
+                )
             prefix = spec._prefix_before_ref(
-                typing.cast("_ProvenanceStepRef", rows[0][2].replay_ref)
+                typing.cast("_ProvenanceStepRef", row.replay_ref)
             )
             source_name = (
                 _direct_replay_source_name(prefix) if not prefix.operations else None
@@ -1003,32 +987,27 @@ class _ProvenanceRevisionStore:
                 if source_name is None:
                     names = tuple(
                         dict.fromkeys(
-                            n
-                            for _, _, _, step in rows
-                            for n in spec._step_input_names(step)
+                            n for step in steps for n in spec._step_input_names(step)
                         )
                     )
                     if len(names) == 1:
                         source_name = names[0]
-                    elif names and (
-                        choose is None or (source_name := choose(names)) is None
-                    ):
-                        return []
+                    elif names:
+                        if choose is None:
+                            raise InputChoiceRequired
+                        if (source_name := choose(names)) is None:
+                            return []
             input_name = source_name or prefix.active_name or "data"
-            output_name = (
-                spec._prefix_through_ref(
-                    typing.cast("_ProvenanceStepRef", rows[-1][2].replay_ref)
-                ).active_name
-                or "derived"
-            )
+            end = typing.cast("_ProvenanceStepRef", rows[-1][2].replay_ref)
+            output_name = spec._prefix_through_ref(end).active_name or "derived"
             operations = strip_partial_operation_groups(
-                tuple(step.operation for _uid, _spec, _row, step in rows)
+                tuple(step.operation for step in steps)
             )
             last = rows[-1][2]
             selected_spec = selected_steps_spec(
                 tuple(
-                    entry[3].model_copy(update={"operation": operation})
-                    for entry, operation in zip(rows, operations, strict=True)
+                    step.model_copy(update={"operation": operation})
+                    for step, operation in zip(steps, operations, strict=True)
                 ),
                 input_name=input_name,
                 output_name=output_name,
@@ -1039,17 +1018,13 @@ class _ProvenanceRevisionStore:
                 image_output=last.revision_id is not None
                 or (
                     (spec.image_output or not last.script_input_path)
-                    and last.replay_ref is not None
-                    and last.replay_ref.operation_index == len(spec.operations) - 1
+                    and end.operation_index == len(spec.operations) - 1
                 ),
             )
 
-            uid, _original, row, _step = rows[0]
             input_scopes: dict[str, int] = {}
             for index in range(group_index - 1, -1, -1):
-                previous_uid, _previous_spec, previous_row, _previous_step = groups[
-                    index
-                ][0]
+                _, previous_uid, previous_row, _ = groups[index][0]
                 if previous_uid != uid or previous_row.scope != row.scope:
                     continue
                 path = previous_row.script_input_path
