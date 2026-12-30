@@ -908,16 +908,21 @@ class SelectedSteps(_Record):
         while current is not None:
             if current.kind != "script" or current.seed_code is not None:
                 raise ValueError("Select calculation steps without their input loader.")
+            # Only the original primary could link selected scopes. A
+            # recovered console operand may have its own, unselected history.
+            receiver = current._released_primary_input()
+            if receiver != current.replay_primary_input:
+                chain.append(current.model_copy(update={"primary_input": receiver}))
+                break
             chain.append(current)
-            primary = next(
+            current = next(
                 (
-                    item
+                    item.parsed_provenance_spec()
                     for item in current.replay_inputs
-                    if item.name == current.replay_primary_input
+                    if item.name == receiver and item.node_uid is None
                 ),
                 None,
             )
-            current = None if primary is None else primary.parsed_provenance_spec()
         return cls.from_scopes(
             tuple(
                 SelectedProvenanceScope(
@@ -1113,11 +1118,6 @@ class CopiedSteps:
             spec = parse_tool_provenance_spec(payload.get("provenance_spec"))
             if spec is None or spec.kind != "script" or not spec.steps:
                 return None
-            # The released clipboard used the output name as a placeholder
-            # even when the code read only the original operands.
-            spec = spec.model_copy(
-                update={"primary_input": spec._released_primary_input()}
-            )
             return cls(SelectedSteps.from_program(spec))
         if version == 1:
             operations_payload = payload.get("operations")
@@ -1134,8 +1134,6 @@ class CopiedSteps:
             primary_input = payload.get("primary_input")
             if primary_input is not None and not isinstance(primary_input, str):
                 return None
-            if primary_input is not None:
-                ScriptInput(name=primary_input)
             script_inputs = parse_script_inputs(raw_inputs)
             names = {item.name for item in script_inputs}
             if len(names) != len(script_inputs) or primary_input in names:
@@ -1150,7 +1148,11 @@ class CopiedSteps:
                 "active_name": active_name,
                 "primary_input": primary_input,
                 "script_inputs": (
-                    *((ScriptInput(name=primary_input),) if primary_input else ()),
+                    *(
+                        (ScriptInput(name=primary_input),)
+                        if primary_input is not None
+                        else ()
+                    ),
                     *script_inputs,
                 ),
                 "steps": raw_steps,
@@ -1167,14 +1169,6 @@ class CopiedSteps:
                     )
                 }
             )
-        else:
-            available_names = names | ({primary_input} if primary_input else set())
-            if any(
-                name not in available_names
-                for step in spec.steps
-                for name in step.input_bindings.values()
-            ):
-                return None
         return cls(SelectedSteps.from_program(spec))
 
 

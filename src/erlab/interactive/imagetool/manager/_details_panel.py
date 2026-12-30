@@ -164,11 +164,7 @@ def _provenance_step_clipboard_payload(
         if payload.get("type") != _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE:
             return None
         return CopiedSteps.from_payload(payload)
-    except (
-        TypeError,
-        ValueError,
-        json.JSONDecodeError,
-    ):
+    except (TypeError, ValueError):
         return None
 
 
