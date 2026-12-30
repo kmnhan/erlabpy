@@ -193,7 +193,7 @@ _PARTS = {
     "cov-qt-manager-operations": 14,
     "cov-qt-manager-mainwindow": 4,
     "cov-qt-manager-workspace": 9,
-    "cov-qt-manager-provenance-console": 6,
+    "cov-qt-manager-provenance-console": 7,
     "cov-qt-ux": 2,
 }
 
