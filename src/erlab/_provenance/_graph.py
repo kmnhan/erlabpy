@@ -4734,6 +4734,8 @@ class ProvenanceGraph:
         self._write_generation()
         if not path:
             raise ValueError("A file source needs a path")
+        # Use the same path as FileVersion before a relative loader is retained.
+        path = os.path.abspath(path)
         source = self._files.get(path)
         if source is None:
             source = FileSource(uuid.uuid4().hex, path)
@@ -6053,8 +6055,7 @@ class ProvenanceGraph:
             raise TypeError("The recorded step is not a file load.")
         if not path:
             raise ValueError("A file source needs a path")
-        path = os.path.abspath(path)
-        same_path = path == os.path.abspath(recorded.source.path)
+        same_path = os.path.abspath(path) == recorded.source.path
         if same_path and _setting_key(call.loader_call()) == _setting_key(
             recorded._captured.loader_call()
         ):
@@ -10378,9 +10379,10 @@ class ProvenanceGraph:
                     else binding.revision_id
                 )
                 record = self._revisions[revision_id].record
-                if isinstance(record.producer, FileLoad) and os.path.abspath(
-                    step.source.path
-                ) == os.path.abspath(record.producer.source.path):
+                if (
+                    isinstance(record.producer, FileLoad)
+                    and step.source.path == record.producer.source.path
+                ):
                     if record.backing is None:
                         raise ValueError(
                             "Reload the source to record its version before editing."
