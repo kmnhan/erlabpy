@@ -7275,6 +7275,245 @@ calculation. Keep the existing evaluation, publication and rollback paths.
    scans, processes and workspace traversals. Review the final diff and
    evidence independently before recommending merge.
 
+#### Implementation and verification
+
+The plan landed in `78cb4dba7`. The tests in `0e4a37d72` reproduced the
+seven failures on `2bd47e622` before the first production change.
+
+- **Copy and Paste** use the same selection of operations. The graph
+  identifies each use by its input path and position. It evaluates
+  shared steps once. Two uses of one array can have different sources
+  or roles. Paste requests approval only for programs it will run.
+  Changing an input during review invalidates the plan. A mixed test
+  runs copied Python for arithmetic, Shift, Interpolate, Concatenate
+  and approved Python. It pastes the steps, reopens the workspace and
+  changes the offsets.
+- **ImageTool** and dependent calculations receive the same image values.
+  The graph records the conversion for replay and copied Python,
+  including when it reuses a preview. After Reload, 2,001 × 100 gave
+  200,100. Adding two published masks gave 2. An intermediate mask
+  stayed Boolean. New frames keep compatible filters and discard
+  obsolete axis orders from the viewer.
+- **Promote** uses one graph decision for the prompt and the change.
+  The graph records inputs before the first read. A native slice retains
+  its inputs and Auto. External selections and callback outputs keep
+  their recorded data when detached. Open retains the saved identities.
+  Import remaps them, including references to closed windows. Open Input
+  keeps the native selection editable and uses the saved values when
+  available.
+- **Watch** associates the notebook variable with one incoming frame.
+  Writing back revokes that reference. Two unread Dask frames ran no
+  tasks. The first capture ran 65 and the second read ran none. The
+  graph freezes a new frame once when a reader needs to retain it.
+- The **Manager** supplies resources, asks for approval and installs
+  the accepted values. The graph plans calculations, edits, metadata
+  changes and reloads. A test operation takes three ordered inputs
+  including two roles of one file. Copy, Paste, Duplicate, Update,
+  Open and Import work without adding a branch for the operation in
+  the Manager.
+
+At `5e12e7996`, 1,218 graph and provenance cases passed. A separate
+set of 414 cases passed under each Qt binding, including the clipboard
+and released workspace suites. An additional check permuted the selected
+rows in 192 cases with shared and separate scans, both input roles and
+float32 and float64 data. It compared executed Python, Paste,
+subscriptions and Update across 384 document round trips. Another
+32 cases used portable file inputs in a different graph.
+
+The final review found that Edit File Load could lose the recorded owner
+after the user chose another interpolation grid for the next Update.
+The test in `1f4abdfc3` reproduced it. At `820734009` the graph follows
+the recorded inputs to the owner. Editing that file leaves the current
+interpolation intact and Update still uses the new grid. All 76 file and
+editor cases passed under PyQt6 and PySide6. Ruff, mypy on `src` and
+`scripts`, and the test partition check passed. All 73 remote checks
+passed on that commit, including 92.87% patch coverage.
+
+Workspaces through schema 7 and clipboard versions 1–3 retain their
+readers. Clipboard version 4 carries selected applications. Development
+schema 8 stores complete input declarations in place of selection versions.
+Workspaces with the earlier development record require separate conversion.
+
+Compared with `2bd47e622`, production code shrank by 147 lines overall.
+The graph module grew by 2,738 lines as calculation decisions moved out
+of the Manager. Its size remains a maintenance cost.
+
+#### Workspace timings
+
+Each pair compares `2bd47e622` / `820734009`. Both ran on an M1 Pro
+with 16 GB of memory, Python 3.14.3 and PyQt6 offscreen. Use the
+[benchmark setup](../../scripts/benchmarks/provenance/README.md)
+with an archive for each build. Copy only `display.py` from the new
+build to the old one. In each archive, run
+`python -P -m scripts.benchmarks.provenance.display recorded 24`.
+Use both `recorded` and `live` with widths 1, 6 and 24.
+Each signed workspace contains 64 Python results. Recorded inputs
+have separate arrays. Live inputs share source windows. The window
+setup and inputs differ from the measurements in section 79.
+
+Each case used four fresh processes per build and reversed the order for
+two trials. Each run measured Save As, Open, Reopen and 32 saves after
+alternating Show and Hide. All runs here used the final code. An earlier
+comparison overlapped local tests and is excluded. Visibility measures
+Save through completion. GUI measures the time to return control to
+the event loop. Both use 112 saves after four warmup saves per process.
+Times are medians in ms except the 95th percentile (p95). File sizes
+are in MB.
+
+| Inputs | MB | Save As | Open | Reopen | Visibility | p95 | GUI |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recorded, 64 | 0.97 / 0.97 | 200 / 202 | 12,219 / 13,278 | 11,804 / 12,692 | 4.44 / 4.46 | 7.49 / 6.48 | 0.91 / 0.89 |
+| Recorded, 384 | 4.11 / 4.11 | 686 / 730 | 12,049 / 17,831 | 11,671 / 14,947 | 4.45 / 7.27 | 18.43 / 38.51 | 0.91 / 1.14 |
+| Recorded, 1,536 | 13.71 / 13.71 | 2,387 / 2,205 | 15,188 / 12,165 | 14,403 / 17,704 | 7.42 / 6.52 | 19.21 / 18.11 | 1.28 / 1.12 |
+| Live, 64 | 0.48 / 0.51 | 125 / 143 | 11,868 / 12,637 | 11,970 / 11,677 | 3.89 / 4.50 | 4.99 / 9.18 | 0.78 / 0.87 |
+| Live, 384 | 0.79 / 0.88 | 173 / 153 | 12,764 / 12,449 | 12,329 / 12,450 | 4.40 / 4.59 | 13.31 / 16.94 | 0.88 / 0.92 |
+| Live, 1,536 | 1.71 / 2.08 | 509 / 568 | 32,930 / 25,974 | 23,171 / 24,241 | 6.72 / 5.18 | 41.03 / 48.45 | 1.16 / 1.05 |
+
+All 768 visibility saves per build used the incremental path, including
+the warmup saves. The final visibility and data matched the window.
+System load varied. For example, at 384 recorded inputs the section 80
+medians were 16.71, 10.66, 5.26 and 4.37 ms. The four runs on the
+previous build gave 12.06, 4.14, 4.21 and 4.40 ms.
+
+#### Paired visibility saves
+
+To compare the builds under similar loads, keep one process per build
+open. In each process run the same probe with 132 saves. Pause before
+each Save and let one process finish before the other starts. Alternate
+which process saves first. Repeat with fresh processes in reverse order.
+Exclude four warmup saves per process. Each row uses 256 pairs.
+
+All values are in ms. CPU measures process time from submission through
+completion. For the last two columns, subtract the previous build's time
+from the section 80 time in each pair, then take the median. A positive
+value means that section 80 took longer.
+
+| Case | Visibility | p95 | GUI | CPU | Paired wall change | Paired CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recorded, 64 | 5.10 / 5.04 | 6.85 / 6.68 | 0.94 / 0.87 | 4.89 / 4.81 | -0.11 | +0.14 |
+| Recorded, 384 | 5.05 / 5.18 | 6.21 / 6.39 | 0.88 / 0.89 | 4.85 / 4.81 | +0.62 | -0.40 |
+| Recorded, 1,536 | 5.51 / 5.56 | 7.10 / 7.23 | 0.97 / 0.96 | 5.13 / 5.23 | +0.79 | -0.05 |
+| Live, 64 | 4.90 / 4.98 | 6.68 / 6.43 | 0.85 / 0.95 | 4.64 / 4.77 | -0.47 | -0.45 |
+| Live, 384 | 5.62 / 5.62 | 7.55 / 8.05 | 0.98 / 1.00 | 5.32 / 5.35 | +0.65 | +0.37 |
+| Live, 1,536 | 5.77 / 5.69 | 9.41 / 9.84 | 1.00 / 1.02 | 5.37 / 5.36 | -0.15 | +0.07 |
+| 54 entries, 3.70 GB | 6.07 / 6.07 | 7.05 / 6.94 | 1.38 / 1.35 | 5.76 / 5.71 | +0.08 | +0.02 |
+
+With 1,536 recorded inputs, section 80 took longer in 131 of 256 pairs.
+The middle half of the changes ranged from −1.95 to +1.90 ms. The mean
+change was +0.04 ms. With 1,536 live inputs, section 80 took longer in
+124 pairs. The mean change was −0.51 ms. These results support the same
+incremental save cost within the variation of this test. They do not
+establish a time limit for an individual save.
+
+Complete live declarations increase the size of the initial workspace.
+With 1,536 live inputs, the file also grew by 0.76 / 1.10 MB during the
+first four saves as the store established independent recovery copies.
+After warmup, each synthetic file ended one byte smaller, and the
+3.70 GB files ended at the same size. Every file had zero net growth
+over its last 64 saves.
+
+For the largest synthetic cases, repeat the test with one Manager
+running at a time and `--saves 100`. Each build ran once per case.
+Start with the previous build for recorded inputs and section 80 for
+live inputs. These times in ms use 96 saves per build after warmup.
+
+| Inputs | Save As | Open | Reopen | Visibility | p95 | GUI |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recorded, 1,536 | 2,082 / 2,028 | 13,097 / 11,566 | 11,635 / 10,835 | 3.84 / 3.56 | 4.29 / 4.21 | 0.76 / 0.70 |
+| Live, 1,536 | 278 / 294 | 16,109 / 16,365 | 15,158 / 15,569 | 3.45 / 3.75 | 4.24 / 4.87 | 0.67 / 0.74 |
+
+The 3.70 GB workspace has 54 entries. Each run used a fresh copy. For
+section 80 the benchmark converted the input declarations on a private
+copy of the earlier development file. The probe checked the signature
+and blocked stored Python. No code from the workspace ran. An older
+1.03 GB file had no readable generation on either build and is excluded.
+
+In four runs per build under varying load, median Open took 2.66 / 3.97 s
+and the first Save took 5.21 / 5.24 s. The next 68 saves per build took
+6.50 / 10.56 ms with p95 of 16.06 / 26.53 ms. In the paired check, Open
+took 2.09 and 1.94 s before section 80 and 2.09 and 1.98 s after it.
+The first Save still checked embedded figure data. It took 4.86 and
+3.02 s before and 3.24 and 2.84 s after. Only this first Save used the
+full path. The paired table gives the results after warmup.
+
+#### Graph cost and live updates
+
+For `graph`, change the refresh loop from 17 to 513 iterations. The
+first refresh counts the work. Time the remaining 512 refreshes. Both
+builds visited five inputs and evaluated four operations per update.
+The two branches shared their parent. Neither build opened an unrelated
+dataset. Two runs gave these median refresh times in ms.
+
+| Entries | Before | Section 80 | Retained bytes before / after |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 0.62, 0.57 | 0.67, 0.59 | 388,992 / 369,345 |
+| 10,000 | 0.60, 0.65 | 0.64, 0.69 | 3,738,448 / 3,538,801 |
+
+The probe starts with 24 integers. Section 80 now converts the first
+image to float64. A separate comparison at 1,000 entries varied dtype
+and reversed the order of the builds. Median CPU time on the calling
+thread over four runs was 0.603 / 0.614 ms for int64, 0.606 / 0.605 ms
+for float64 and 0.578 / 0.616 ms for float32. Disabling conversion in
+a disposable control gave 0.589 ms for int64 and left the output in
+the wrong dtype. This test measures a small, fixed branch. It does not
+bound the cost of converting an arbitrary image.
+
+Run `live` four times with the build order reversed twice. Values below
+are for pre-redesign main (`9b62b1e34`) / `2bd47e622` / `820734009`.
+The probe grows both inputs over 24 measured pairs. It checks the result
+after each pair or once at the end. The columns show median throughput
+and the median of each timing statistic over the four runs. Worst is
+the longest observed cursor gap. All times are in ms.
+
+| Update | Pairs/s | Time per pair | Cursor gap | Gap p95 | Worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| End | 11.8 / 20.7 / 24.3 | 77.4 / 48.4 / 41.6 | 48.7 / 38.8 / 37.4 | 133.0 / 48.9 / 41.6 | 205.6 / 70.9 / 149.0 |
+| Each pair | 7.5 / 13.9 / 16.4 | 122.2 / 71.0 / 60.1 | 81.7 / 58.5 / 54.7 | 152.1 / 77.2 / 61.5 | 601.2 / 153.9 / 156.2 |
+| Auto | – / 14.3 / 15.2 | – / 69.5 / 66.1 | – / 24.9 / 19.8 | – / 61.7 / 54.2 | – / 296.4 / 285.4 |
+| End, filtered | 12.4 / 19.3 / 18.1 | 77.8 / 43.3 / 47.4 | 41.0 / 37.9 / 39.1 | 106.0 / 63.2 / 53.7 | 320.3 / 297.4 / 222.4 |
+| Each pair, filtered | 8.9 / 13.5 / 15.5 | 112.3 / 70.0 / 64.0 | 74.5 / 55.8 / 57.8 | 136.3 / 85.8 / 65.7 | 236.5 / 174.3 / 229.6 |
+| Auto, filtered | – / 14.2 / 15.2 | – / 69.0 / 65.3 | – / 37.0 / 18.3 | – / 56.8 / 54.2 | – / 341.9 / 231.0 |
+
+With and without a filter, Auto queued at most one update and published
+one result per burst of three pairs. With 64 stale readers, replacing
+one scan 60 times required 360 row lookups on both builds. None of
+those lookups visited a stale reader. Renaming a hidden window
+read no signal values.
+
+#### Arrays and resource use
+
+Use the same three builds in the same order.
+
+- `arrays` measured a 64 MiB scan and a sparse 32 GiB scan. Main read
+  all 16 signal chunks in the small scan at capture. The probe stopped
+  its larger run at the first unrelated read. Both PR builds read zero
+  signal chunks at capture or metadata inspection and four for one
+  plane. On the large scan, reading the plane took 10.97 / 10.94 ms and
+  rendering it took 7.67 / 8.18 ms on the two PR builds.
+- `persistence` ran twice with six measured cycles and twice with
+  `--cycles 12 --footprint`. Each process first completed one warmup
+  cycle. The median Save, Reopen, Refresh and retry times in ms were
+  113 / 112 / 114, 322 / 329 / 330, 17.4 / 10.3 / 10.9 and
+  33.3 / 32.5 / 33.4. Each compacted file kept four payloads and was
+  about 2.34 MB. The probe tracked 8 / 4 / 4 unique signal buffers.
+  No tracked arrays, jobs or cached revisions remained after close
+  in any of the 36 cycles per build.
+- Maximum resident memory was 512 / 539 / 509 MiB. The median after
+  close was 465 / 462 / 446 MiB and median handle counts were
+  37 / 36 / 36. In the two longer runs the section 80 process used
+  405 and 395 MiB of physical memory after warmup and 405 and 391 MiB
+  after the last close.
+- `extensions` checked validation, one cold call and 25 warm calls
+  in two processes per build. Pre-redesign main ran the routine in the
+  Manager process. Both PR builds run user code in a separate process.
+  Median validation times were 7 / 576 / 605 ms. Cold calls took
+  9 / 547 / 615 ms and warm calls took 2.69 / 2.25 / 2.28 ms. The first
+  calls on section 80 took 554 and 676 ms. The increase in active
+  memory was 62 / 238 / 245 MiB.
+  On section 80 the worker exited after 30.3 s idle or within 0.44 s of
+  shutdown. Cold startup is still expensive. Native calculations do not
+  start this process.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
