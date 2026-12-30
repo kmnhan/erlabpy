@@ -2154,15 +2154,17 @@ def test_reload_shares_live_producer_and_preserves_pinned_file_revision(file_gra
     assert list(graph.recorded_file_owners("C")) == [("F", graph.revision(f0))]
     assert not list(graph.recorded_file_owners("P"))
     assert graph.plan_update("C", command="reload").pinned_inputs == (f0,)
-    scope = tuple(graph.reload_sources("C"))
-    assert scope.count(load.source) == 1
+    (group,) = graph.plan_reloads(("C",))
+    scope = tuple(graph._reload_scope(group.plan))
+    assert scope.count(load.source.path) == 1
     assert {item.entry_id for item in scope if isinstance(item, Follow)} == {
         "F",
         "R",
         "L",
         "C",
     }
-    assert tuple(graph.reload_sources("P")) == (Follow("P"),)
+    (pinned,) = graph.plan_reloads(("P",))
+    assert tuple(graph._reload_scope(pinned.plan)) == (Follow("P"),)
     assert len(reads) == 1
     for request in range(2):
         c = graph.reload("C")

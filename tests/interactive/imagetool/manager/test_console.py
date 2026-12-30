@@ -6031,7 +6031,7 @@ def test_closed_console_source_keeps_its_data_without_update_controls(
 
     accept_dialog(result.show_source_update_dialog, accept_call=close)
     warnings = _record_reload_unavailable_dialog(monkeypatch)
-    assert not manager._lineage_controller.confirm_disk_reload([result.uid])
+    assert not manager._lineage_controller.reload_selected(disk_targets=[result.uid])
     assert len(warnings) == 1
     xr.testing.assert_identical(result.current_public_data(), -scan)
     xr.testing.assert_identical(_replay_console_result(monkeypatch, manager, 1), -scan)

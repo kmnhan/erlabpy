@@ -380,7 +380,7 @@ def test_reload_shared_calculation_is_atomic(
 
         monkeypatch.setattr(graph, "_read_file", counted)
         errors = []
-        monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
+        monkeypatch.setattr(graph, "_update_failed", errors.append)
         monkeypatch.setattr(
             manager._lineage_controller, "_choose_reload_commit", lambda _: "replace"
         )
@@ -416,7 +416,7 @@ def test_reload_discards_a_changed_request_before_reading(
             graph, "_read_file", lambda *_: pytest.fail("superseded file read")
         )
         errors = []
-        monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
+        monkeypatch.setattr(graph, "_update_failed", errors.append)
 
         def change(box):
             assert inputs[0].name in box.informativeText()
@@ -442,7 +442,7 @@ def test_filter_with_new_axes_after_paste(
     incoming = (scan + 5).expand_dims(z=[3.0, 4.0, 5.0], axis=-1)
     with manager_context() as manager:
         errors = []
-        monkeypatch.setattr(manager._operations, "_update_failed", errors.append)
+        monkeypatch.setattr(manager._operations.graph, "_update_failed", errors.append)
         monkeypatch.setattr(
             manager._lineage_controller, "_choose_reload_commit", lambda _: "replace"
         )

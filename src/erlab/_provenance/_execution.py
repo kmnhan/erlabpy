@@ -65,7 +65,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._files import SessionFile
-    from erlab._provenance._graph import ProvenanceGraph, _ReloadGroup
+    from erlab._provenance._graph import ProvenanceGraph
     from erlab._provenance._model import ScriptInputDataRole, ToolProvenanceOperation
     from erlab._provenance._operations import ExtensionRoutineOperation
     from erlab._provenance._records import Binding, DeclaredInput, RoutineSource
@@ -128,7 +128,6 @@ class ReplayResources(typing.Protocol):
         reloaded_uids: set[str] | None = None,
         automatic: bool = False,
         if_needed: bool = False,
-        group: _ReloadGroup | None = None,
         continuations: tuple[str, ...] = (),
     ) -> bool: ...
     def validate_image(self, data: xr.DataArray) -> None: ...

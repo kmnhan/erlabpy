@@ -910,6 +910,7 @@ class _ReloadGroup:
     entries: tuple[str, ...]
     prerequisites: frozenset[str]
     also_open: tuple[str, ...]
+    plan: _Plan | None
 
 
 @dataclass(frozen=True)
@@ -995,6 +996,75 @@ class _Plan:
             ):
                 waiting.add(key)
         return all(Follow(uid) in waiting for uid in selected)
+
+    def reload_groups(
+        self, targets: Collection[str], prerequisites: Mapping[str, set[str]]
+    ) -> Iterator[_ReloadGroup]:
+        """Partition the resolved work. Reading a pin does not join publications."""
+        if len(targets) == 1:
+            (uid,) = targets
+            yield _ReloadGroup((uid,), frozenset(prerequisites.get(uid, ())), (), self)
+            return
+        requested = {Follow(uid) for uid in targets}
+        links: dict[Binding, set[Binding]] = {}
+        dependent: set[Binding] = set()
+        positions = {}
+        for index, (key, step) in enumerate(self.steps):
+            positions[key] = index
+            links.setdefault(key, set())
+            for source in _step_inputs(step):
+                links[key].add(source)
+                if not isinstance(source, Pin):
+                    links[source].add(key)
+                if source in requested or source in dependent:
+                    dependent.add(key)
+
+        # Walk both ways through shared reads. Include a pin and its
+        # recorded ancestry in each group that consumes it.
+        for uid in targets:
+            if Follow(uid) not in requested:
+                continue
+            pending: list[Binding] = [Follow(uid)]
+            members: set[Binding] = set()
+            while pending:
+                key = pending.pop()
+                if key not in members:
+                    members.add(key)
+                    pending.extend(links[key])
+            steps = tuple(
+                self.steps[i] for i in sorted(map(positions.__getitem__, members))
+            )
+            entries = tuple(
+                key.entry_id
+                for key, _ in steps
+                if isinstance(key, Follow) and key in requested
+            )
+            requested.difference_update(members)
+            external = frozenset(
+                parent for key in entries for parent in prerequisites.get(key, ())
+            ).difference(entries)
+            observed = {
+                key.entry_id: self.observed[key.entry_id]
+                for key in members
+                if isinstance(key, Follow)
+            }
+            plan = replace(
+                self,
+                root=Follow(entries[0]),
+                steps=steps,
+                observed=observed,
+                blocked=tuple(key for key in self.blocked if key in observed),
+            )
+            yield _ReloadGroup(
+                entries,
+                external,
+                tuple(
+                    item
+                    for item in entries[1:]
+                    if Follow(item) not in dependent and not prerequisites.get(item)
+                ),
+                plan,
+            )
 
     def describe(self, graph: ProvenanceGraph) -> UpdatePlan:
         entries: dict[str, None] = {}
@@ -8059,7 +8129,6 @@ class ProvenanceGraph:
         reload: bool,
         automatic: bool,
         if_needed: bool,
-        group: _ReloadGroup | None,
         continuations: tuple[str, ...],
         reloaded_uids: set[str] | None,
     ) -> bool:
@@ -8067,6 +8136,11 @@ class ProvenanceGraph:
         host = self._resources
         if host is None:
             raise RuntimeError("An interactive update requires an active workspace")
+        if reload and not self.needs_editor(uid):
+            success, _ = self.request_reloads(
+                (uid,), reloaded=reloaded_uids, continuations=continuations
+            )
+            return success
         if not self.has_calculation(uid):
             if if_needed and self.source_state(uid) == "fresh":
                 return True
@@ -8107,31 +8181,10 @@ class ProvenanceGraph:
                     reloaded=set() if reloaded_uids is None else reloaded_uids,
                 )
 
-        additional: tuple[str, ...] = ()
-        if group is not None:
-            additional = (
-                *group.entries[1:],
-                *self.reload_selections(group.entries, continuations),
-            )
         with host.prepare_inputs() as observations:
-            for target in (uid, *additional):
-                if target not in self:
-                    host.observe_input(target, observations)
-            if not reload:
-                return self.refresh(uid, automatic=automatic) is not None
-            if (problem := self.reload_problem(uid)) is not None:
-                host.show_reload_problem(problem)
-                return False
-            return (
-                self.reload(
-                    uid,
-                    choose_destination=host.choose_destination,
-                    reloaded_uids=reloaded_uids,
-                    additional=additional,
-                    also_open=() if group is None else group.also_open,
-                )
-                is not None
-            )
+            if uid not in self:
+                host.observe_input(uid, observations)
+            return self.refresh(uid, automatic=automatic) is not None
 
     def _request_input(
         self, kind: str, uid: str, target: str, reloaded: set[str]
@@ -8227,6 +8280,7 @@ class ProvenanceGraph:
         *,
         reloaded: set[str] | None = None,
         continuations: Sequence[str] = (),
+        confirm: Callable[[Sequence[str], Sequence[str]], bool] | None = None,
     ) -> tuple[bool, bool]:
         """Report success and whether any dependents had to wait."""
         host = self._resources
@@ -8244,28 +8298,67 @@ class ProvenanceGraph:
         done = set() if reloaded is None else reloaded
         unchanged: set[str] = set()
         success, skipped = True, False
-        for group in self.plan_reloads(selected):
-            if not unchanged.isdisjoint(group.prerequisites):
-                unchanged.update(group.entries)
-                skipped = True
-                continue
-            uid = group.entries[0]
-            waiting = tuple(child for key in group.entries for child in selected[key])
-            if uid not in done and not host.update(
-                uid, reload=True, group=group, continuations=waiting, reloaded_uids=done
-            ):
-                success = False
-                if self.deferred_editor(uid) is not None:
+        try:
+            with host.prepare_inputs() as resources:
+                for group in self.plan_reloads(
+                    selected,
+                    reloaded=done,
+                    children=selected,
+                    resources=resources,
+                    confirm=confirm,
+                ):
+                    if not unchanged.isdisjoint(group.prerequisites):
+                        unchanged.update(group.entries)
+                        skipped = True
+                        continue
+                    uid = group.entries[0]
+                    waiting = tuple(
+                        child for key in group.entries for child in selected[key]
+                    )
+                    if uid not in done:
+                        if group.plan is None:
+                            if not host.update(
+                                uid,
+                                reload=True,
+                                continuations=waiting,
+                                reloaded_uids=done,
+                            ):
+                                success = False
+                                if self.deferred_editor(uid) is not None:
+                                    for child in waiting:
+                                        self.queue_source_refresh(uid, child)
+                        else:
+                            command = _Update(
+                                uid,
+                                "reload",
+                                choose_destination=host.choose_destination,
+                                reloaded_uids=done,
+                                additional=(
+                                    *group.entries[1:],
+                                    *(
+                                        child
+                                        for child in waiting
+                                        if child in group.plan.observed
+                                    ),
+                                ),
+                                also_open=group.also_open,
+                            )
+                            success &= self._run_request(command, group.plan)
+                    if uid not in done:
+                        # A new window leaves the original sources unchanged.
+                        unchanged.update(group.entries)
+                        skipped |= bool(waiting)
+                        continue
                     for child in waiting:
-                        self.queue_source_refresh(uid, child)
-            if uid not in done:
-                # Opening a new result did not update any of the original sources.
-                unchanged.update(group.entries)
-                skipped |= bool(waiting)
-                continue
-            for child in waiting:
-                if child not in done:
-                    success &= host.update(child, if_needed=True)
+                        if child not in done:
+                            success &= host.update(child, if_needed=True)
+        except CancelledError:
+            return False, False
+        except CycleError:
+            raise
+        except Exception as exc:
+            self._report_failure(_Update(next(iter(selected)), "reload"), exc)
+            return False, False
         return success and not skipped, skipped
 
     def reload_selections(
@@ -8284,21 +8377,18 @@ class ProvenanceGraph:
                 staged.append(target)
         return tuple(staged)
 
-    def plan_reloads(self, targets: Collection[str]) -> tuple[_ReloadGroup, ...]:
-        """Order selected sources before results and group shared calculations."""
+    def _reload_stages(
+        self, targets: Collection[str]
+    ) -> Iterator[tuple[tuple[str, ...], dict[str, set[str]]]]:
+        """Finish an editor callback before planning its readers."""
+        editors = {uid for uid in targets if self.needs_editor(uid)}
+        if not editors:
+            yield tuple(targets), {}
+            return
         selected = set(targets)
-        native = {uid for uid in targets if not self.needs_editor(uid)}
         sources = self._source_dependencies(targets)
-
-        # Collapse unselected paths to their nearest selected prerequisites.
-        # Many views can share a long path. Visit that path once.
         inputs: dict[str, set[str]] = {}
-        shared = set(native)
         for uid in TopologicalSorter(sources).static_order():
-            if uid in self or (
-                uid not in selected and not shared.isdisjoint(sources[uid])
-            ):
-                shared.add(uid)
             inputs[uid] = set()
             for key in sources[uid]:
                 if key in selected:
@@ -8306,63 +8396,99 @@ class ProvenanceGraph:
                 else:
                     inputs[uid].update(inputs[key])
 
-        # Preserve the order of independent selections. A host callback that
-        # consumes a graph result must finish before the next graph command.
-        sorter = TopologicalSorter[str](dict.fromkeys(targets, ()))
-        for uid in targets:
-            sorter.add(uid, *inputs[uid])
-        order = tuple(sorter.static_order())
-        stage: dict[str, int] = {}
-        readers: dict[tuple[int, str], str] = {}
-        links: dict[str, set[str]] = {uid: set() for uid in order}
-        for uid in order:
-            stage[uid] = max(
+        # Only order the calls into the host here. The execution plan
+        # decides which calculations in a stage share a transaction.
+        stages: dict[str, int] = {}
+        order = TopologicalSorter({uid: inputs[uid] for uid in targets})
+        for uid in order.static_order():
+            stages[uid] = max(
                 (
-                    stage[key] + (key in native and uid not in native)
+                    stages[key] + (key not in editors and uid in editors)
                     for key in inputs[uid]
                 ),
                 default=0,
             )
-            if uid not in native:
+        batch: list[str] = []
+        for uid in sorted(stages, key=lambda item: (stages[item], item not in editors)):
+            if uid in editors:
+                if batch:
+                    yield tuple(batch), inputs
+                    batch.clear()
+                yield (uid,), inputs
+            else:
+                batch.append(uid)
+        if batch:
+            yield tuple(batch), inputs
+
+    def plan_reloads(
+        self,
+        targets: Collection[str],
+        *,
+        reloaded: Collection[str] = (),
+        children: Mapping[str, list[str]] | None = None,
+        resources: ExitStack | None = None,
+        confirm: Callable[[Sequence[str], Sequence[str]], bool] | None = None,
+    ) -> Iterator[_ReloadGroup]:
+        """Resolve a selection once, including hidden and closed inputs."""
+        for batch, prerequisites in self._reload_stages(targets):
+            uid = batch[0]
+            if self.needs_editor(uid):
+                yield _ReloadGroup(batch, frozenset(prerequisites[uid]), (), None)
                 continue
-            pending = [uid]
-            while pending:
-                key = pending.pop()
-                if key not in shared:
-                    continue
-                at = stage[uid], key
-                if at in readers:
-                    owner = readers[at]
-                    if owner != uid:
-                        links[uid].add(owner)
-                        links[owner].add(uid)
-                    continue
-                readers[at] = uid
-                if key == uid or key not in selected:
-                    pending.extend(sources[key])
-
-        groups: dict[str, list[str]] = {}
-        roots: dict[str, str] = {}
-        for uid in sorted(order, key=lambda key: (stage[key], key in native)):
-            if uid not in roots:
-                pending = [uid]
-                while pending:
-                    member = pending.pop()
-                    if member not in roots:
-                        roots[member] = uid
-                        pending.extend(links[member])
-            groups.setdefault(roots[uid], []).append(uid)
-
-        return tuple(
-            _ReloadGroup(
-                tuple(group),
-                frozenset(
-                    key for uid in group for key in inputs[uid] if roots[key] != root
-                ),
-                tuple(uid for uid in group[1:] if not inputs[uid]),
+            waiting = tuple(
+                child for item in batch for child in (children or {}).get(item, ())
             )
-            for root, group in groups.items()
-        )
+            additional = self.reload_selections(batch, waiting)
+            if resources is not None and self._resources is not None:
+                for target in (*batch, *additional):
+                    if target not in self:
+                        self._resources.observe_input(target, resources)
+            plan = self._plan(
+                Follow(uid),
+                additional=tuple(
+                    Follow(key) for key in reversed((*batch[1:], *additional))
+                ),
+                mode="reload",
+                reloaded_uids=reloaded,
+                resources=resources,
+            )
+            groups = tuple(plan.reload_groups(batch, prerequisites))
+            if self._resources is not None:
+                windows: dict[str, None] = {}
+                files: dict[str, None] = {}
+                for group in groups:
+                    if group.plan is None:
+                        raise RuntimeError("Missing the selected calculations")
+                    scope = tuple(self._reload_scope(group.plan))
+                    paths = [item for item in scope if isinstance(item, str)]
+                    for key in group.entries:
+                        if issue := self._reload_problem(key, paths):
+                            self._resources.show_reload_problem(issue)
+                            raise CancelledError
+                    if confirm is None:
+                        continue
+                    if not paths:
+                        self._resources.show_reload_problem(
+                            "This item has no source file. Use Update for changed "
+                            "inputs."
+                        )
+                        raise CancelledError
+                    windows.update(
+                        dict.fromkeys(
+                            item.entry_id for item in scope if isinstance(item, Follow)
+                        )
+                    )
+                    files.update(dict.fromkeys(paths))
+                if (
+                    confirm is not None
+                    and (
+                        len(windows) != len(batch)
+                        or any(self.dependency_status(key) is not None for key in batch)
+                    )
+                    and not confirm(tuple(windows), tuple(files))
+                ):
+                    raise CancelledError
+            yield from groups
 
     def _session_file(self, uid: str) -> SessionFile | None:
         if uid in self:
@@ -8371,59 +8497,62 @@ class ProvenanceGraph:
             return None
         return self._resources.initial_file(uid)
 
-    def reload_scope(self, uid: str) -> Iterator[Follow | str]:
-        """Resolve file names for imported programs in the graph's reload plan."""
-        store = self.checkpoints
+    def _reload_scope(self, plan: _Plan) -> Iterator[Follow | str]:
+        """Describe only the reads and publications in this request."""
+        for binding, step in plan.steps:
+            if isinstance(binding, Pin) or isinstance(step, Pin):
+                continue
+            if isinstance(binding, Follow):
+                yield binding
+            if isinstance(step, FileLoad):
+                yield step.source.path
+            elif isinstance(step, CheckpointStep):
+                if step.session_file is not None:
+                    yield str(step.session_file.path)
+                elif self.checkpoints is not None and step.spec is not None:
+                    # Only an external program can own additional file reads.
+                    # Bound inputs already have their own steps in this plan.
+                    bound = {name for name, _ in step.inputs}
+                    used = {
+                        id(item)
+                        for item in step.spec.replay_inputs
+                        if item.name in bound
+                    }
 
-        def skip_recorded(item: ScriptInput) -> bool:
-            # A fixed input keeps its saved value. A live one uses the graph.
-            return not item.follow_source or (
-                item.node_uid is not None
-                and (
-                    self.has_source(item.node_uid)
-                    or self.open_input(Follow(item.node_uid, item.data_role))
-                )
-            )
+                    def resolved(item: ScriptInput, used: set[int] = used) -> bool:
+                        return not item.follow_source or id(item) in used
 
-        for source in self.reload_sources(uid):
-            if isinstance(source, FileSource):
-                yield source.path
-            elif isinstance(source, EarlierStep):
-                if store is not None:
-                    yield from store.file_paths(
-                        source.revision_id, skip_producer=skip_recorded
+                    yield from self.checkpoints.file_paths(
+                        step.spec, skip_producer=resolved
                     )
-            else:
-                yield source
-                if (
-                    store is None
-                    or self.has_recipe(source.entry_id)
-                    or self.declared_selection(source.entry_id) is not None
-                ):
-                    continue
-                spec = self.initial_program(source.entry_id)
-                if (
-                    spec is None
-                    and (local := self._session_file(source.entry_id)) is not None
-                ):
-                    yield str(local.path)
-                else:
-                    yield from store.file_paths(spec, skip_producer=skip_recorded)
 
     def reload_paths(self, uid: str) -> Iterator[str]:
-        return (item for item in self.reload_scope(uid) if isinstance(item, str))
+        """Preview file names without materializing an unopened window."""
+        uid = self.reload_target(uid)
+        if uid in self:
+            plan = self._plan(Follow(uid), mode="reload")
+            yield from (
+                item for item in self._reload_scope(plan) if isinstance(item, str)
+            )
+        elif (local := self._session_file(uid)) is not None:
+            yield str(local.path)
+        elif self.checkpoints is not None:
+            yield from self.checkpoints.file_paths(self.initial_program(uid))
 
     def has_reload_file(self, uid: str) -> bool:
         return next(self.reload_paths(uid), None) is not None
 
     def reload_problem(self, uid: str) -> str | None:
+        return self._reload_problem(uid, self.reload_paths(uid))
+
+    def _reload_problem(self, uid: str, paths: Iterable[str]) -> str | None:
         if self._resources is not None and (
             problem := self._resources.extension_problem(uid)
         ):
             return problem
         if not self.has_calculation(uid):
             if (selection := self.declared_selection(uid)) is not None:
-                return self.reload_problem(selection.source.entry_id)
+                return self._reload_problem(selection.source.entry_id, paths)
             if (inputs := self.editor_inputs(uid)) is not None:
                 if not inputs:
                     return "This tool does not have recorded source inputs."
@@ -8449,54 +8578,13 @@ class ProvenanceGraph:
                 (), target_node_uid=uid, program=spec
             ).unavailable_reason
         has_file = False
-        for path in self.reload_paths(uid):
+        for path in paths:
             has_file = True
             if not pathlib.Path(path).is_file():
                 return f"Restore the missing file {path!r}, then reload."
         if not has_file and self.tracked_inputs(uid):
             return "This tool has no reloadable source. Reopen the source data."
         return None
-
-    def reload_sources(
-        self, entry_id: str
-    ) -> Iterator[Follow | EarlierStep | FileSource]:
-        """Identify the windows, saved programs and files in a disk reload.
-
-        Use the same bindings as execution. A pinned input never reads its
-        original file. Readers without a calculation follow their declarations.
-        """
-        pending = [entry_id]
-        visited: set[str] = set()
-        while pending:
-            uid = pending.pop()
-            if uid in visited:
-                continue
-            if not self.has_calculation(uid):
-                visited.add(uid)
-                yield Follow(uid)
-                pending.extend(self._live_sources(uid))
-                continue
-            plan = self._plan(
-                Follow(uid), recipe=self._entries[uid].recipe, mode="reload"
-            )
-            for binding, step in plan.steps:
-                if isinstance(binding, Pin):
-                    continue
-                if isinstance(step, FileLoad):
-                    yield step.source
-                if isinstance(binding, Follow):
-                    key = binding.entry_id
-                    if key not in visited:
-                        if isinstance(step, Pin) and self.has_recipe(key):
-                            continue
-                        visited.add(key)
-                        yield Follow(key)
-                        if not self.has_calculation(key):
-                            pending.extend(self._live_sources(key))
-                elif not isinstance(step, Pin) and not self.has_producer(
-                    binding.revision_id
-                ):
-                    yield binding
 
     def reload_target(self, entry_id: str) -> str:
         """Find the window that can reload a not-yet-evaluated selection."""
@@ -9167,7 +9255,11 @@ class ProvenanceGraph:
         return self._run(_Update(uid, "refresh", submitted=edit))
 
     def _run(
-        self, command: _Update, *, registration: _Publication | None = None
+        self,
+        command: _Update,
+        *,
+        registration: _Publication | None = None,
+        planned: _Plan | None = None,
     ) -> str | None:
         """Plan once, retaining every shared read until the command finishes."""
         uid = command.entry_id
@@ -9185,18 +9277,36 @@ class ProvenanceGraph:
             # The plan can register more releases after an asynchronous step.
             # Transfer the stack itself, including callbacks registered later.
             resources = cleanup.enter_context(ExitStack())
-            plan = self._plan(
-                Follow(uid),
-                recipe=None if uid in command.reloaded_uids else recipe,
-                mode=command.mode,
-                reloaded_uids=command.reloaded_uids,
-                additional=tuple(map(Follow, command.additional)),
-                submitted=command.submitted,
-                registration=registration,
-                resources=resources,
-            )
-            if self._generation != generation:
-                self._check_current(plan)
+            if planned is None:
+                plan = self._plan(
+                    Follow(uid),
+                    recipe=None if uid in command.reloaded_uids else recipe,
+                    mode=command.mode,
+                    reloaded_uids=command.reloaded_uids,
+                    additional=tuple(map(Follow, command.additional)),
+                    submitted=command.submitted,
+                    registration=registration,
+                    resources=resources,
+                )
+                if self._generation != generation:
+                    self._check_current(plan)
+            else:
+                # A confirmation dialog or an earlier independent group can
+                # change an input. Never substitute an unreviewed calculation.
+                self._check_current(planned)
+                plan = planned
+                plan.steps = tuple(
+                    (
+                        key,
+                        replace(
+                            step,
+                            observed=resources.enter_context(step.observed.pop_all()),
+                        ),
+                    )
+                    if isinstance(step, CheckpointStep) and step.observed is not None
+                    else (key, step)
+                    for key, step in plan.steps
+                )
             if plan.blocked:
                 if any(self._entries[key].preview_unavailable for key in plan.blocked):
                     raise ValueError(_NO_TOOL_RESULT)
@@ -9310,10 +9420,16 @@ class ProvenanceGraph:
             ):
                 continue
             if target in self._stale or command.mode == "reload":
-                try:
-                    self._run(command)
-                except Exception as exc:
-                    self._report_failure(command, exc)
+                self._run_request(command)
+
+    def _run_request(self, command: _Update, plan: _Plan | None = None) -> bool:
+        try:
+            return self._run(command, planned=plan) is not None
+        except CancelledError:
+            return False
+        except Exception as exc:
+            self._report_failure(command, exc)
+            return False
 
     def _report_failure(
         self, command: _Update, exc: Exception, waiting: Iterable[_Update] = ()

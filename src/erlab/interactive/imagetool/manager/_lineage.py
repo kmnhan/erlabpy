@@ -14,7 +14,6 @@ from qtpy import QtCore, QtWidgets
 import erlab
 import erlab.interactive._figurecomposer._source_storage as figure_source_storage
 import erlab.interactive.imagetool.slicer
-from erlab._provenance import Follow
 from erlab._provenance._execution import file_load_source_status
 from erlab._provenance._model import (
     ScriptInput,
@@ -422,30 +421,8 @@ class _LineageController:
             attrs.update(updates)
             node.update_pending_workspace_payload_attrs(attrs)
 
-    def confirm_disk_reload(self, uids: Sequence[str]) -> bool:
+    def confirm_disk_reload(self, windows: Sequence[str], files: Sequence[str]) -> bool:
         """Name the files and results of a derived reload before reading data."""
-        graph = self._manager._operations.graph
-        files: dict[str, None] = {}
-        windows: dict[str, None] = {}
-        for uid in uids:
-            found = False
-            for source in self._manager._operations.graph.reload_scope(uid):
-                if isinstance(source, Follow):
-                    windows[source.entry_id] = None
-                else:
-                    files[source] = None
-                    found = True
-            if not found:
-                erlab.interactive.utils._show_reload_unavailable_dialog(
-                    self._manager,
-                    "This item has no source file. Use Update for changed inputs.",
-                )
-                return False
-        if not any(graph.dependency_status(uid) is not None for uid in uids) and len(
-            windows
-        ) == len(uids):
-            return True
-
         nodes = self._manager._tool_graph.nodes
         names = [nodes[key].display_text for key in windows if key in nodes]
         dialog = QtWidgets.QMessageBox(self._manager)
@@ -461,9 +438,7 @@ class _LineageController:
         dialog.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
         dialog.setDefaultButton(reload_button)
         dialog.exec()
-        return dialog.clickedButton() is reload_button and all(
-            key in nodes for key in uids
-        )
+        return dialog.clickedButton() is reload_button
 
     def request_disk_reload(self) -> None:
         self.reload_selected(
@@ -548,17 +523,21 @@ class _LineageController:
         )
         if not targets:
             return False
-        for target in targets:
-            if problem := self._reload_unavailable_reason_for_target(target):
-                erlab.interactive.utils._show_reload_unavailable_dialog(
-                    self._manager, problem
-                )
-                return False
-        uids = tuple(self._manager._node_for_target(target).uid for target in targets)
-        if disk_targets is not None and not self.confirm_disk_reload(uids):
+        try:
+            uids = tuple(
+                self._manager._node_for_target(target).uid for target in targets
+            )
+        except KeyError:
+            erlab.interactive.utils._show_reload_unavailable_dialog(
+                self._manager,
+                "The selected item is no longer available. Select an open item.",
+            )
             return False
         try:
-            _, skipped = self._manager._operations.graph.request_reloads(uids)
+            success, skipped = self._manager._operations.graph.request_reloads(
+                uids,
+                confirm=self.confirm_disk_reload if disk_targets is not None else None,
+            )
         except CycleError:
             erlab.interactive.utils._show_reload_unavailable_dialog(
                 self._manager,
@@ -572,7 +551,7 @@ class _LineageController:
                 "Reload their original inputs to update them.",
                 5000,
             )
-        return True
+        return success or skipped
 
     @staticmethod
     def _reload_incompatibility_details(

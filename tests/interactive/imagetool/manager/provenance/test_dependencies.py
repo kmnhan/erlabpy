@@ -4580,7 +4580,9 @@ def test_selected_script_results_dedupe_nested_file_reload(
         manager.tree_view.selectionModel().clearSelection()
         select_tools(manager, derived_targets)
         monkeypatch.setattr(
-            manager._operations, "_update_failed", lambda exc: pytest.fail(str(exc))
+            manager._operations.graph,
+            "_update_failed",
+            lambda exc: pytest.fail(str(exc)),
         )
         manager.reload_selected()
 
@@ -9892,7 +9894,9 @@ def test_reload_after_closing_a_reloaded_calculation(
             updated = scan + delta
             updated.to_netcdf(path, engine="h5netcdf")
             monkeypatch.setattr(
-                manager._operations, "_update_failed", lambda exc: pytest.fail(str(exc))
+                manager._operations.graph,
+                "_update_failed",
+                lambda exc: pytest.fail(str(exc)),
             )
             assert manager._lineage_controller._reload_target(index)
             xr.testing.assert_identical(tools[index].data, updated * 2 + 5)

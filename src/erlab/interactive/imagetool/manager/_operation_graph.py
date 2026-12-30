@@ -95,7 +95,6 @@ if typing.TYPE_CHECKING:
         EvaluatedCalculation,
         FilterPreview,
         ToolRequest,
-        _ReloadGroup,
     )
     from erlab._provenance._model import (
         ScriptInput,
@@ -2404,7 +2403,6 @@ class _ManagedOperations(QtCore.QObject):
         reloaded_uids: set[str] | None = None,
         automatic: bool = False,
         if_needed: bool = False,
-        group: _ReloadGroup | None = None,
         continuations: tuple[str, ...] = (),
     ) -> bool:
         if uid not in self.manager._tool_graph.nodes:
@@ -2416,7 +2414,6 @@ class _ManagedOperations(QtCore.QObject):
                 reloaded_uids=reloaded_uids,
                 automatic=automatic,
                 if_needed=if_needed,
-                group=group,
                 continuations=continuations,
             ):
                 return False

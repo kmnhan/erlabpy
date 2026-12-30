@@ -4206,7 +4206,9 @@ def test_grouped_reload_through_legacy_slice(
         changed.to_netcdf(temporary, engine="h5netcdf")
         temporary.replace(path)
         monkeypatch.setattr(
-            manager._operations, "_update_failed", lambda exc: pytest.fail(str(exc))
+            manager._operations.graph,
+            "_update_failed",
+            lambda exc: pytest.fail(str(exc)),
         )
         manager.reload_selected()
 

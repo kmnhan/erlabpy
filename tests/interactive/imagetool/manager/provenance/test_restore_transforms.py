@@ -2218,7 +2218,9 @@ def test_reload_reads_a_deferred_result_once_before_publication(
         )
         initial = store.revision_ids
         failures = []
-        monkeypatch.setattr(manager._operations, "_update_failed", failures.append)
+        monkeypatch.setattr(
+            manager._operations.graph, "_update_failed", failures.append
+        )
         updated = manager._lineage_controller._reload_target(index)
         if unavailable:
             assert not updated
@@ -2281,7 +2283,9 @@ def test_reloaded_fallback_captures_exist_before_publication(
                 raise OSError("Could not open result")
 
             monkeypatch.setattr(manager, "_register_root_wrapper", reject)
-            monkeypatch.setattr(manager._operations, "_update_failed", failures.append)
+            monkeypatch.setattr(
+                manager._operations.graph, "_update_failed", failures.append
+            )
         monkeypatch.setattr(
             manager._lineage_controller,
             "_prompt_incompatible_reload_commit",

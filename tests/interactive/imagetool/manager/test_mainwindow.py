@@ -9941,7 +9941,7 @@ def test_manager_reload_selected_skips_child_refresh_when_parent_reload_fails(
         )
         failures = []
         operations = manager._operations
-        monkeypatch.setattr(operations, "_update_failed", failures.append)
+        monkeypatch.setattr(operations.graph, "_update_failed", failures.append)
 
         def fail_read(*args):
             raise OSError("failed to read the new scan")
