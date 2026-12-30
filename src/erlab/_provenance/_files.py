@@ -19,7 +19,6 @@ from erlab._provenance._checkpoint import (
     _guard_file_variables,
     _read_versioned_file,
     image_data,
-    needs_image_cast,
 )
 from erlab._provenance._code import _provenance_value_code
 from erlab._provenance._model import (
@@ -848,7 +847,7 @@ def _extension_loader_load_code(
 def _resolve_load_func(
     load_func: _LoadFunc | None,
     *,
-    source_input_dtype: np.dtype[typing.Any] | str | None = None,
+    cast_float64: bool = False,
     radian_coords: tuple[str, ...] = (),
     previous: FileReplayCall | None = None,
 ) -> _ResolvedLoadFunc | None:
@@ -861,9 +860,7 @@ def _resolve_load_func(
             "load_func must use a FileDataSelection; integer and mapping "
             "selections are only supported while migrating persisted state"
         )
-    if previous is None:
-        cast_float64 = needs_image_cast(source_input_dtype)
-    else:
+    if previous is not None:
         cast_float64 = previous.cast_float64
         radian_coords = previous.radian_coords
     if isinstance(loader, str):
@@ -1020,13 +1017,13 @@ def _load_source_details_from_file(
     file_path: Path,
     load_func: _LoadFunc | None,
     *,
-    source_input_dtype: np.dtype[typing.Any] | str | None = None,
+    cast_float64: bool = False,
     previous: FileReplayCall | None = None,
 ) -> _LoadSourceDetails:
     """Build manager metadata details from ImageTool file-load state."""
     resolved = _resolve_load_func(
         load_func,
-        source_input_dtype=source_input_dtype,
+        cast_float64=cast_float64,
         previous=previous,
     )
     return _load_source_details(file_path, load_func, resolved)
@@ -1075,7 +1072,7 @@ def _load_provenance_from_file_details(
     file_path: Path,
     load_func: _LoadFunc | None,
     *,
-    source_input_dtype: np.dtype[typing.Any] | str | None = None,
+    cast_float64: bool = False,
     radian_coords: tuple[str, ...] = (),
     previous: FileReplayCall | None = None,
     replay_steps: Sequence[ReplayStep] = (),
@@ -1083,7 +1080,7 @@ def _load_provenance_from_file_details(
     """Build replay provenance whose seed reloads the current data from disk."""
     resolved = _resolve_load_func(
         load_func,
-        source_input_dtype=source_input_dtype,
+        cast_float64=cast_float64,
         radian_coords=radian_coords,
         previous=previous,
     )

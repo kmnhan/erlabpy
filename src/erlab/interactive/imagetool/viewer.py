@@ -1458,6 +1458,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
             for dim in self._data.dims
         )
 
+    @property
+    def _source_image_cast(self) -> bool | None:
+        """Report the conversion already made for a scan awaiting its first reader."""
+        if self._source_input_dtype is None:
+            return None
+        return self._source_input_dtype != self._data.dtype
+
     def _uncaptured_layout(self) -> tuple[ToolProvenanceOperation, ...]:
         """Report the view of a scan before the graph has captured its first frame."""
         return self._source_input_layout.changes(
@@ -2907,6 +2914,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         else:
             n_cursors_old = 1
 
+        self._data = (
+            protected_data(source) if self._in_manager else source.copy(deep=False)
+        )
         self._source_input_dtype = dtype
         self._source_input_layout = SourceLayout(source.name, source.dims)
         self._load_preparation_operations = operations
@@ -2915,16 +2925,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if call is None and _file_backing is not None and not preparation_operations:
             resolved = _resolve_load_func(
                 self._load_func,
-                source_input_dtype=self._source_input_dtype,
+                cast_float64=bool(self._source_image_cast),
                 radian_coords=self._radian_coords,
             )
             if resolved is not None:
                 call = resolved.replay_call()
         self._file_input = (
             None if _file_backing is None else _FileInput(_file_backing, call)
-        )
-        self._data = (
-            protected_data(source) if self._in_manager else source.copy(deep=False)
         )
         self._data_resource_closer = data_resource_closer
         self._obj_shares_data_values = True

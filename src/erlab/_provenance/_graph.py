@@ -3234,7 +3234,7 @@ class ProvenanceGraph:
         return revision_id
 
     def _frame_origin(
-        self, prepared: _PreparedInputData
+        self, prepared: _PreparedInputData, *, image_cast: bool
     ) -> tuple[FileLoad | None, ToolProvenanceSpec | None]:
         from erlab._provenance._files import (
             _load_provenance_from_file_details,
@@ -3249,7 +3249,7 @@ class ProvenanceGraph:
         if all(op.frame_action() == "storage" for op in prepared.operations):
             resolved = _resolve_load_func(
                 loader,
-                source_input_dtype=prepared.source_dtype,
+                cast_float64=image_cast,
                 radian_coords=prepared.radian_coords,
             )
             if resolved is not None:
@@ -3261,7 +3261,7 @@ class ProvenanceGraph:
         return None, _load_provenance_from_file_details(
             path,
             loader,
-            source_input_dtype=prepared.source_dtype,
+            cast_float64=image_cast,
             radian_coords=prepared.radian_coords,
             replay_steps=tuple(
                 ReplayStep(operation=op, input_policy="current")
@@ -3293,7 +3293,8 @@ class ProvenanceGraph:
             for step in selected.selection:
                 if isinstance(step, AssignAttrsOperation | AssignScalarCoordOperation):
                     data = step.apply(data)
-        load, spec = self._frame_origin(prepared)
+        image_cast = prepared.source_dtype != prepared.data.dtype
+        load, spec = self._frame_origin(prepared, image_cast=image_cast)
         key = store.add(
             data,
             spec,
@@ -3310,7 +3311,7 @@ class ProvenanceGraph:
             backing=prepared.file_backing,
             preparation=prepared.operations if load is not None else (),
             session_file=SessionFile.capture(prepared.file_path, prepared.load_func),
-            image_cast=prepared.source_dtype != prepared.data.dtype,
+            image_cast=image_cast,
         )
 
     def receive_watch(self, watch: WatchedInput | None) -> None:

@@ -1528,7 +1528,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 return _load_source_details_from_file(
                     file_path,
                     self.slicer_area._load_func,
-                    source_input_dtype=self._load_source_input_dtype(),
+                    cast_float64=bool(self.slicer_area._source_image_cast),
                 )
         return self._pending_workspace_load_source_details()
 
@@ -1553,7 +1553,6 @@ class _ManagedWindowNode(QtCore.QObject):
         return _load_source_details_from_file(
             pathlib.Path(file_path),
             restored_loader(load_func),
-            source_input_dtype=self._load_source_input_dtype(),
         )
 
     def load_source_code(self, *, assign: str = "data") -> str | None:
@@ -1577,10 +1576,6 @@ class _ManagedWindowNode(QtCore.QObject):
         if details is None:
             return None
         return _default_load_source_name(details.path)
-
-    def _load_source_input_dtype(self) -> np.dtype[typing.Any] | None:
-        tool = self.imagetool
-        return None if tool is None else tool.slicer_area._source_input_dtype
 
     @property
     def reloadable(self) -> bool:

@@ -762,11 +762,7 @@ class _ManagedOperations(QtCore.QObject):
             uid,
             source_key,
             image=node.is_imagetool,
-            image_cast=(
-                None
-                if area is None or area._source_input_dtype is None
-                else area._source_input_dtype != area._data.dtype
-            ),
+            image_cast=None if area is None else area._source_image_cast,
             spec=node.provenance_spec,
             original=None if area is None else area._source_input_layout,
             layout_changed=area is not None and bool(area._uncaptured_layout()),

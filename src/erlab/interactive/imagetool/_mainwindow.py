@@ -288,7 +288,7 @@ class BaseImageTool(QtWidgets.QMainWindow):
             file_path,
             self.slicer_area._load_func,
             previous=origin.call if origin is not None else None,
-            source_input_dtype=self.slicer_area._source_input_dtype,
+            cast_float64=bool(self.slicer_area._source_image_cast),
             radian_coords=self.slicer_area._radian_coords,
             replay_steps=replay_steps,
         )

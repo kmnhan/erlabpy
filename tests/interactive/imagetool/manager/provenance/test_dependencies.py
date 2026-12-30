@@ -4096,7 +4096,7 @@ def test_opening_a_file_replaces_the_result_before_notifying_readers(
                     graph.current_revision(target.uid),
                     graph.followed_entries(target.uid),
                     child.source_state,
-                    target._load_source_input_dtype(),
+                    target.slicer_area._source_input_dtype,
                 )
             )
 
