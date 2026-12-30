@@ -1222,7 +1222,8 @@ def test_manager_duplicate_filtered_child_records_filter_once(
         assert [op.op for op in duplicated_node.source_spec.operations] == []
         displayed_source = duplicated_node.displayed_source_spec
         assert displayed_source is not None
-        assert [op.op for op in displayed_source.operations] == ["gaussian_filter"]
+        (view,) = displayed_source.operations
+        assert view.operation == operation
         display_code = duplicated_node.displayed_provenance_spec.display_code()
         assert display_code is not None
         assert display_code.count("gaussian_filter") == 1
@@ -1281,7 +1282,8 @@ def test_manager_workspace_roundtrip_filtered_child_records_filter_once(
         loaded_node = manager._child_node(child_uid)
         displayed_source = loaded_node.displayed_source_spec
         assert displayed_source is not None
-        assert [op.op for op in displayed_source.operations] == ["gaussian_filter"]
+        (view,) = displayed_source.operations
+        assert view.operation == operation
 
         updated = data + 10.0
         with qtbot.wait_signal(manager._sigDataReplaced):
@@ -8438,10 +8440,9 @@ def test_manager_replace_transform_on_filtered_source_child_keeps_live_source(
         graph = manager._operations.graph
         assert graph.followed_entries(child_uid) == {manager._node_for_target(0).uid}
         _, *steps = graph.recorded_lineage(graph.current_revision(child_uid))
-        assert [step.producer.operation.op for step in steps] == [
-            "gaussian_filter",
-            "qsel_aggregate",
-        ]
+        filtered, averaged = steps
+        assert filtered.producer.operation.operation == operation
+        assert averaged.producer.operation.op == "qsel_aggregate"
 
         updated = data + 10.0
         with qtbot.wait_signal(manager._sigDataReplaced):

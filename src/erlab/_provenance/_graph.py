@@ -49,6 +49,7 @@ from erlab._provenance._records import (
     Binding,
     DataRevision,
     DeclaredInput,
+    DisplayFilter,
     EarlierStep,
     FileLoad,
     FileSource,
@@ -62,7 +63,6 @@ from erlab._provenance._records import (
     ToolInput,
     WatchedInput,
     _fixed_origins,
-    apply_operation,
     check_id,
     check_output_id,
     recorded_operation,
@@ -174,118 +174,6 @@ class ToolOutputChange:
     setting: Hashable
     before: ToolOutputEdit
     after: ToolOutputEdit
-
-
-@dataclass(frozen=True)
-class DisplayFilter:
-    """The filter and its input dimension order."""
-
-    operation: ToolProvenanceOperation
-    input_dims: tuple[Hashable, ...]
-
-    def __post_init__(self) -> None:
-        from erlab._provenance._trust import provenance_operation_requires_code_trust
-
-        if provenance_operation_requires_code_trust(self.operation):
-            raise TypeError(
-                "Operations that can execute stored Python cannot be used as "
-                "display filters"
-            )
-        object.__setattr__(self, "operation", recorded_operation(self.operation))
-
-    @classmethod
-    def from_workspace(
-        cls, payload: object, input_dims: object
-    ) -> DisplayFilter | None:
-        """Read a saved filter without opening an image."""
-        from erlab._provenance._model import parse_tool_provenance_operation
-        from erlab._provenance._operations import TransposeOperation
-
-        if payload is None:
-            return None
-        if not isinstance(payload, dict):
-            raise TypeError("Invalid pending filter operation")
-        dims = (
-            ()
-            if input_dims is None
-            else TransposeOperation.model_validate({"dims": input_dims}).dims
-        )
-        return cls(parse_tool_provenance_operation(payload), dims or ())
-
-    @classmethod
-    def restore_image(
-        cls, data: xr.DataArray, payload: object, input_dims: object
-    ) -> xr.DataArray:
-        """Prepare a saved image for a reader before its window opens."""
-        data = image_data(data)
-        saved = cls.from_workspace(payload, input_dims)
-        if saved is None:
-            return data
-        result = saved.for_dims(data.dims).apply(data)
-        cls.validate_result(data, result)
-        if result.dims != data.dims:
-            result = result.transpose(*data.dims)
-        return image_data(result)
-
-    @staticmethod
-    def validate_result(source: xr.DataArray, result: xr.DataArray) -> None:
-        """Keep the dimensions and sizes of a filtered image."""
-        if source.sizes != result.sizes:
-            if source.ndim != result.ndim or set(source.dims) != set(result.dims):
-                raise ValueError("DataArray dimensions do not match")
-            raise ValueError("DataArray shape does not match")
-
-    def for_dims(self, dims: tuple[Hashable, ...]) -> DisplayFilter:
-        """Keep the filter's order only when the new input has the same axes."""
-        return (
-            self
-            if self.input_dims == dims or set(self.input_dims) == set(dims)
-            else replace(self, input_dims=dims)
-        )
-
-    def apply(
-        self, data: xr.DataArray, *, routine_source: RoutineSource | None = None
-    ) -> xr.DataArray:
-        if data.dims != self.input_dims:
-            data = data.transpose(*self.input_dims)
-        with operation_context(self.operation):
-            return apply_operation(self.operation, data, routine_source=routine_source)
-
-    def steps(self, dims: tuple[Hashable, ...]) -> tuple[ToolProvenanceOperation, ...]:
-        if dims == self.input_dims:
-            return (self.operation,)
-        from erlab._provenance._operations import TransposeOperation
-
-        return (
-            TransposeOperation(dims=self.input_dims),
-            self.operation,
-            TransposeOperation(dims=dims),
-        )
-
-    @classmethod
-    def from_steps(
-        cls,
-        layout: tuple[Hashable, ...] | typing.Literal["transposed"],
-        steps: tuple[Application, ...],
-    ) -> DisplayFilter:
-        """Use the accepted operation and input layout."""
-        if layout == "transposed":
-            from erlab._provenance._operations import TransposeOperation
-
-            setup, applied, restore = steps
-            if (
-                not isinstance(setup.operation, TransposeOperation)
-                or not isinstance(restore.operation, TransposeOperation)
-                or setup.operation.dims is None
-                or restore.operation.dims is None
-                or set(setup.operation.dims) != set(restore.operation.dims)
-            ):
-                raise ValueError("Invalid display filter axis order")
-            dims = setup.operation.dims
-        else:
-            (applied,) = steps
-            dims = layout
-        return cls(applied.operation, dims)
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
@@ -409,9 +297,6 @@ class _StoredRevision:
     checkpoint: _Payload | None
     # Keep exact inputs and earlier steps for as long as this revision is reachable.
     parents: tuple[_StoredRevision, ...]
-    # The first transpose already records the input order of a three-step view.
-    display_layout: tuple[Hashable, ...] | typing.Literal["transposed"] | None = None
-
     # Only used to restore an exact identity on Undo. The operations themselves
     # describe the layout after replay, Duplicate and workspace reads.
     layout_input: SourceLayout | None = None
@@ -453,34 +338,14 @@ class _StoredRevision:
             return EarlierStep(self.record.revision_id)
         return Pin(self.record.revision_id)
 
-    def display_applications(self) -> tuple[Application, ...]:
-        if self.display_layout is None:
-            return ()
-        current = self
-
-        def application(key: str) -> Application | None:
-            nonlocal current
-            if key != current.record.revision_id:
-                parent = next(
-                    (p for p in current.parents if p.record.revision_id == key), None
-                )
-                if parent is None:
-                    return None
-                current = parent
-            step = current.record.producer
-            return step if isinstance(step, Application) else None
-
-        return recorded_display(
-            self.record.revision_id, self.display_layout, application
-        )
-
     @property
     def display_filter(self) -> DisplayFilter | None:
-        if self.display_layout is None:
-            return None
-        return DisplayFilter.from_steps(
-            self.display_layout, self.display_applications()
-        )
+        applied = self.record.producer
+        if isinstance(applied, Application) and isinstance(
+            applied.operation, DisplayFilter
+        ):
+            return applied.operation
+        return None
 
 
 @dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
@@ -1272,7 +1137,7 @@ class CapturedCheckpoint:
     revision_id: str
     data: xr.DataArray | CheckpointReader
     file_load: FileLoad | None = None
-    display: ToolProvenanceOperation | DisplayFilter | None = None
+    display: ToolProvenanceOperation | None = None
     backing: FileVersion | None = None
     inputs: tuple[DeclaredInput, ...] = ()
     # A restored checkpoint can have exactly the same inputs as a new selection.
@@ -1427,22 +1292,6 @@ def checkpoint_history(
             return tuple(reversed(steps))
         key = applied.inputs[0][1]
     raise ValueError("Cycle in the recorded image history")
-
-
-def recorded_display(
-    key: str,
-    layout: tuple[Hashable, ...] | typing.Literal["transposed"],
-    lookup: Callable[[str], Application | None],
-) -> tuple[Application, ...]:
-    """Follow the recorded operands, including any changes of axis order."""
-    steps = []
-    for _ in range(3 if layout == "transposed" else 1):
-        applied = lookup(key)
-        if applied is None or len(applied.inputs) != 1:
-            raise ValueError("Invalid display filter calculation")
-        steps.append(applied)
-        key = applied.inputs[0][1]
-    return tuple(reversed(steps))
 
 
 def recorded_group(
@@ -2846,7 +2695,7 @@ class ProvenanceGraph:
     def has_display_filter(self, revision_id: str) -> bool:
         """Check the recorded display, even after a later step consumes it."""
         stored = self._revisions.get(revision_id)
-        return stored is not None and stored.display_layout is not None
+        return stored is not None and stored.display_filter is not None
 
     def _history_applications(self, revision_id: str) -> tuple[Application, ...]:
         """Share sealed calls with the revision store, including intermediate steps."""
@@ -2856,9 +2705,6 @@ class ProvenanceGraph:
         producer = record.producer
         if not isinstance(producer, Application):
             return ()
-        stored = self._revisions[revision_id]
-        if stored.display_layout is not None:
-            return stored.display_applications()
         marker = producer.operation.group
         if marker is None or marker.index != marker.size - 1:
             return (producer,)
@@ -3638,7 +3484,7 @@ class ProvenanceGraph:
         *,
         file_load: FileLoad | None = None,
         backing: FileVersion | None = None,
-        display: ToolProvenanceOperation | DisplayFilter | None = None,
+        display: ToolProvenanceOperation | None = None,
         rollback: ExitStack | None = None,
         auto: bool = False,
         image_cast: bool | None = None,
@@ -3727,7 +3573,7 @@ class ProvenanceGraph:
         file: _FileInput | None,
         preparation: tuple[ToolProvenanceOperation, ...],
         file_data: xr.DataArray | None,
-        display: ToolProvenanceOperation | DisplayFilter | None,
+        display: ToolProvenanceOperation | None,
         rollback: ExitStack | None,
     ) -> tuple[str, ...]:
         """Accept external data once. A declared source already owns its bindings."""
@@ -3788,7 +3634,7 @@ class ProvenanceGraph:
         lineage: tuple[DataRevision, ...],
         *,
         revision_ids: Mapping[str, str],
-        display: ToolProvenanceOperation | DisplayFilter | None = None,
+        display: ToolProvenanceOperation | None = None,
         rollback: ExitStack | None = None,
     ) -> None:
         """Import detached history without connecting to any live window.
@@ -4338,7 +4184,7 @@ class ProvenanceGraph:
         file_data: xr.DataArray | None = None,
         preparation: tuple[ToolProvenanceOperation, ...] = (),
         source: tuple[str, xr.DataArray],
-        display: ToolProvenanceOperation | DisplayFilter | None,
+        display: ToolProvenanceOperation | None,
         rollback: ExitStack | None = None,
     ) -> None:
         """Admit a source and its layout together on first use."""
@@ -4407,7 +4253,7 @@ class ProvenanceGraph:
         stored: _StoredRevision,
         owned: xr.DataArray | CheckpointReader,
         *,
-        display: ToolProvenanceOperation | DisplayFilter | None = None,
+        display: ToolProvenanceOperation | None = None,
         auto: bool = False,
         ancestors: Sequence[_StoredRevision] = (),
         publication: _Publication | None = None,
@@ -4426,16 +4272,14 @@ class ProvenanceGraph:
         if display is not None:
             if isinstance(owned, CheckpointReader):
                 owned = owned()
-            staged = self._record_display(
+            shown = self._record_display(
                 stored,
                 Pin(source_id) if stored.recipe is None else EarlierStep(source_id),
                 uuid.uuid4().hex,
                 display,
                 owned.dims,
             )
-            values = self._apply_display_steps(staged, owned)
-            ancestors = (*ancestors, *staged[:-1])
-            shown = staged[-1]
+            values = self._apply_display(shown, owned)
         revision_id = shown.record.revision_id
         if entry_id not in self._entries:
             self._check_new_entry(entry_id)
@@ -4548,16 +4392,14 @@ class ProvenanceGraph:
             steps = [*selected.selection, *self.checkpoint_steps(uid)]
             key = entry.source_revision_id
             if role == "displayed":
-                steps.extend(
-                    v._captured.operation for _, v in self._display_steps(entry)
-                )
                 key = entry.revision_id
+                if view := self.display_filter(uid):
+                    steps.append(view)
             for step in steps:
                 base = self._record_unary(base, uuid.uuid4().hex, step, binding)
                 self._revisions[base.record.revision_id] = base
                 binding = EarlierStep(base.record.revision_id)
             if isinstance(binding, EarlierStep):
-                base.display_layout = self._revisions[key].display_layout
                 visible = self._displayed[key]
                 base.reuse_image(visible.stored)
                 held.append(
@@ -4572,47 +4414,28 @@ class ProvenanceGraph:
             raise ValueError(
                 "Replace would disconnect this source. Open the result in a new window."
             )
-        if role == "displayed":
-            for key, view in self._display_steps(entry):
-                inputs = (("data", source),)
-                if view._captured.inputs != inputs:
-                    view = view._with_inputs(inputs)
-                source = self._previous_step(key, view)
+        if role == "displayed" and entry.revision_id != entry.source_revision_id:
+            view = typing.cast("Recipe", self._revisions[entry.revision_id].recipe)
+            inputs = (("data", source),)
+            if view._captured.inputs != inputs:
+                view = view._with_inputs(inputs)
+            return self._previous_step(entry.revision_id, view)
         return source
-
-    def _display_steps(self, entry: ImageToolEntry) -> list[tuple[str, Recipe]]:
-        steps: list[tuple[str, Recipe]] = []
-        key = entry.revision_id
-        while key != entry.source_revision_id:
-            stored = self._revisions[key]
-            steps.append((key, typing.cast("Recipe", stored.recipe)))
-            key = typing.cast("Application", stored.record.producer).inputs[0][1]
-        steps.reverse()
-        return steps
 
     def _record_display(
         self,
         base: _StoredRevision,
         binding: Pin | EarlierStep,
         key: str,
-        operation: ToolProvenanceOperation | DisplayFilter,
+        operation: ToolProvenanceOperation,
         dims: tuple[Hashable, ...],
-    ) -> list[_StoredRevision]:
+    ) -> _StoredRevision:
         view = (
             operation
             if isinstance(operation, DisplayFilter)
-            else DisplayFilter(operation, dims)
+            else DisplayFilter(operation=operation, input_dims=dims)
         )
-        view = view.for_dims(dims)
-        steps = view.steps(dims)
-        staged: list[_StoredRevision] = []
-        for i, step in enumerate(steps):
-            target = key if i == len(steps) - 1 else uuid.uuid4().hex
-            base = self._record_unary(base, target, step, binding)
-            staged.append(base)
-            binding = EarlierStep(target)
-        staged[-1].display_layout = view.input_dims if len(steps) == 1 else "transposed"
-        return staged
+        return self._record_unary(base, key, view, binding)
 
     def _apply(
         self,
@@ -4629,66 +4452,64 @@ class ProvenanceGraph:
             routine_source=self._routine_source,
         )
 
-    def _apply_display_steps(
-        self, steps: Sequence[_StoredRevision], data: xr.DataArray
+    def _apply_display(
+        self, stored: _StoredRevision, data: xr.DataArray
     ) -> xr.DataArray:
-        source = data
-        for step in steps:
-            application = typing.cast("Application", step.record.producer)
-            data = application.apply(
+        application = typing.cast("Application", stored.record.producer)
+        return stored.prepare_image(
+            application.apply(
                 {application.inputs[0][1]: data}, routine_source=self._routine_source
             )
-        DisplayFilter.validate_result(source, data)
-        return steps[-1].prepare_image(data)
+        )
 
     def _prepare_filter(
-        self, entry: ImageToolEntry, operation: ToolProvenanceOperation | DisplayFilter
-    ) -> tuple[list[_StoredRevision], xr.DataArray]:
+        self, entry: ImageToolEntry, operation: ToolProvenanceOperation
+    ) -> tuple[_StoredRevision, xr.DataArray]:
         base_id = entry.source_revision_id
         raw = self._displayed[base_id].data
-        steps = self._record_display(
+        filtered = self._record_display(
             self._revisions[base_id],
             self._previous_step(base_id, entry.recipe),
             uuid.uuid4().hex,
             operation,
             raw.dims,
         )
-        return steps, raw
+        return filtered, raw
 
     def preview_filter(self, entry_id: str, view: DisplayFilter) -> FilterPreview:
         """Calculate a preview without publishing it or invalidating readers."""
         entry = self._entries[entry_id]
-        steps, raw = self._prepare_filter(entry, view)
+        filtered, raw = self._prepare_filter(entry, view)
         result = FilterPreview(
             self._revisions[entry.source_revision_id],
-            steps[-1],
-            self._apply_display_steps(steps, raw),
+            filtered,
+            self._apply_display(filtered, raw),
         )
         self._filter_previews[entry_id] = result
         return result
 
     def _calculate_filter(
-        self, entry: ImageToolEntry, steps: list[_StoredRevision], raw: xr.DataArray
+        self, entry: ImageToolEntry, filtered: _StoredRevision, raw: xr.DataArray
     ) -> xr.DataArray:
         preview = self._filter_previews.pop(entry.entry_id, None)
         if (
             preview is not None
             and preview._source is self._revisions[entry.source_revision_id]
-            and preview._result.display_filter == steps[-1].display_filter
+            and preview._result.display_filter == filtered.display_filter
         ):
-            steps[-1].reuse_image(preview._result)
+            filtered.reuse_image(preview._result)
             return preview._data
-        return self._apply_display_steps(steps, raw)
+        return self._apply_display(filtered, raw)
 
     def set_display_operation(
-        self, entry_id: str, operation: ToolProvenanceOperation | DisplayFilter | None
+        self, entry_id: str, operation: ToolProvenanceOperation | None
     ) -> str:
         """Publish a filter or restore the source."""
         return self.set_display_operations({entry_id: operation})[entry_id]
 
     def set_display_operations(
         self,
-        changes: Mapping[str, ToolProvenanceOperation | DisplayFilter | None],
+        changes: Mapping[str, ToolProvenanceOperation | None],
         *,
         stage: Callable[[str, str, DisplayFilter | None, xr.DataArray | None], None]
         | None = None,
@@ -4698,7 +4519,7 @@ class ProvenanceGraph:
         entries = {uid: self._entries[uid] for uid in changes}
         keys: dict[str, str] = {}
         revisions: dict[str, _StoredRevision] = {}
-        pending: dict[str, tuple[list[_StoredRevision], xr.DataArray]] = {}
+        pending: dict[str, tuple[_StoredRevision, xr.DataArray]] = {}
         updates: dict[str, tuple[xr.DataArray, xr.DataArray]] = {}
         for uid, operation in changes.items():
             entry = entries[uid]
@@ -4710,12 +4531,10 @@ class ProvenanceGraph:
                     updates[uid] = (raw, raw)
                 continue
             staged, raw = self._prepare_filter(entry, operation)
-            key = staged[-1].record.revision_id
-            for step in staged:
-                target = step.record.revision_id
-                if target in self._revisions or target in revisions:
-                    raise ValueError("An accepted filter needs its own revision ID")
-                revisions[target] = step
+            key = staged.record.revision_id
+            if key in self._revisions or key in revisions:
+                raise ValueError("An accepted filter needs its own revision ID")
+            revisions[key] = staged
             keys[uid] = key
             pending[uid] = (staged, raw)
 
@@ -4732,15 +4551,15 @@ class ProvenanceGraph:
         ) as directory:
             batch = {}
             try:
-                for index, (uid, (steps, raw)) in enumerate(pending.items()):
+                for index, (uid, (filtered, raw)) in enumerate(pending.items()):
                     if directory is None:
                         updates[uid] = (
                             raw,
-                            self._calculate_filter(entries[uid], steps, raw),
+                            self._calculate_filter(entries[uid], filtered, raw),
                         )
                     else:
                         batch[uid] = _BatchFilterResult(
-                            self._calculate_filter(entries[uid], steps, raw),
+                            self._calculate_filter(entries[uid], filtered, raw),
                             pathlib.Path(directory) / f"{index}.npy",
                         )
                 for uid, item in batch.items():
@@ -5651,7 +5470,7 @@ class ProvenanceGraph:
             if not steps:
                 result.revisions[key] = stored
             raw = shown = key, changed
-            if view := self._revisions[entry.revision_id].display_filter:
+            if view := self.display_filter(uid):
                 # Keep the accepted pixels. A changed filter has its own identity.
                 display = self._displayed[entry.revision_id]
                 filtered: _Payload = (
@@ -5664,17 +5483,17 @@ class ProvenanceGraph:
                     and base.displayed is not None
                     and (original := self._revisions.get(base.displayed)) is not None
                     and original.display_filter == view
-                    and original.display_applications()[0].inputs[0][1] == key
+                    and isinstance(original.record.producer, Application)
+                    and original.record.producer.inputs[0][1] == key
                 ):
                     result.revisions[base.displayed] = original
                     shown = base.displayed, filtered
                 else:
-                    stages = self._record_display(
-                        stored, binding, uuid.uuid4().hex, view, dims
-                    )
-                    stages[-1].reuse_image(display.stored)
-                    result.revisions.update((s.record.revision_id, s) for s in stages)
-                    shown = stages[-1].record.revision_id, filtered
+                    target = uuid.uuid4().hex
+                    stage = self._record_unary(stored, target, view, binding)
+                    stage.reuse_image(display.stored)
+                    result.revisions[target] = stage
+                    shown = target, filtered
             result.entries[uid] = _EntryResult(raw, shown, rename=rename)
             result.retained_recipes[uid] = (
                 None if uid in self._declared else stored.recipe if steps else recipe
@@ -5735,16 +5554,11 @@ class ProvenanceGraph:
         raw = previous, result.revisions[previous].prepare_image(data)
         result.entries[entry_id] = _EntryResult(raw, raw)
 
-    def display_filter_revision(self, entry_id: str) -> str | None:
-        """Find the editable operation between any changes of axis order."""
-        steps = self._display_steps(self._entries[entry_id])
-        return steps[len(steps) // 2][0] if steps else None
-
     def display_filter_for_edit(
         self, entry_id: str, revision_id: str
     ) -> DisplayFilter | None:
         """Only the current display uses the live viewer for preview and undo."""
-        if revision_id != self.display_filter_revision(entry_id):
+        if revision_id != self.filtered_checkpoint_id(entry_id):
             return None
         return self.display_filter(entry_id)
 
@@ -5756,6 +5570,8 @@ class ProvenanceGraph:
         return entry.revision_id
 
     def display_filter(self, entry_id: str) -> DisplayFilter | None:
+        if entry_id not in self and self._resources is not None:
+            return self._resources.initial_filter(entry_id)
         key = self.filtered_checkpoint_id(entry_id)
         return (
             None if key is None else copy.deepcopy(self._revisions[key].display_filter)
@@ -5936,11 +5752,8 @@ class ProvenanceGraph:
         }
         for key in self._owned_file_load_ids(entry_id, steps):
             history[key] = "file"
-        filter_revision = self.display_filter_revision(entry_id)
-        for revision, _ in self._display_steps(self._entries[entry_id]):
-            history[revision] = (
-                "operation" if revision == filter_revision else "internal"
-            )
+        if (key := self.filtered_checkpoint_id(entry_id)) is not None:
+            history[key] = "operation"
         return history
 
     def _operation_groups(
@@ -6252,21 +6065,6 @@ class ProvenanceGraph:
             entry_id, revision_id, "edit", file_load=FileLoad(source, call)
         )
 
-    def _filter_layouts(
-        self, revision_id: str, steps: Sequence[_OwnedApplication]
-    ) -> Iterator[tuple[_OwnedApplication, ...]]:
-        """Include both layout steps when removing or retaining an earlier filter."""
-        for last in steps:
-            middle = last.earlier.get("data")
-            if middle is None or middle.revision_id != revision_id:
-                continue
-            stored = self._revisions[last.key.revision_id]
-            if stored.display_layout != "transposed":
-                continue
-            owned = {step.key: step for step in steps}
-            filtered = owned[middle]
-            yield owned[filtered.earlier["data"]], filtered, last
-
     def reorderable_steps(self, entry_id: str) -> tuple[str, ...]:
         """Return the window's unary steps, stopping at a separate input or edit."""
         entry = self._entries[entry_id]
@@ -6283,9 +6081,6 @@ class ProvenanceGraph:
                 or not isinstance(applied, Application)
                 or len(applied.inputs) != 1
                 or applied.is_source_view
-                # A consumed filter is a unary step. Axis changes around
-                # a filter must stay together.
-                or stored.display_layout == "transposed"
             ):
                 break
             steps.append(key)
@@ -6428,12 +6223,6 @@ class ProvenanceGraph:
             group[-1].key: group
             for group in self._operation_groups(change.revision_id, steps)
         }
-        if change.action != "edit":
-            for layout in self._filter_layouts(change.revision_id, steps):
-                last = layout[-1]
-                if change.action == "revert":
-                    return _RetainedCalculation(last.key.revision_id, last.future)
-                groups[last.key] = layout
         if change.operation_block and change.action != "edit":
             raise ValueError("The operation group changed. Reopen the editor.")
         if change.action == "revert" and any(
@@ -6480,6 +6269,10 @@ class ProvenanceGraph:
                 operation = change.operation
                 if operation is None:
                     raise ValueError("Editing a history step requires an operation")
+                if isinstance(applied.operation, DisplayFilter) and not isinstance(
+                    operation, DisplayFilter
+                ):
+                    operation = applied.operation.with_operation(operation)
                 changed = change.changed_inputs
                 slots = ("data", *operation.input_slots())
                 recorded = Recipe._from_snapshot(
@@ -6737,7 +6530,7 @@ class ProvenanceGraph:
         self,
         result: _Evaluation,
         uid: str,
-        view: DisplayFilter | ToolProvenanceOperation | None,
+        view: ToolProvenanceOperation | None,
     ) -> None:
         """Apply the accepted filter in the dimension order it originally used."""
         if view is None:
@@ -6749,11 +6542,11 @@ class ProvenanceGraph:
             if uid in result.retained_recipes
             else stored.recorded_input()
         )
-        stages = self._record_display(
-            stored, binding, uuid.uuid4().hex, view, raw[1].dims
+        key = uuid.uuid4().hex
+        filtered = result.revisions[key] = self._record_display(
+            stored, binding, key, view, raw[1].dims
         )
-        shown = stages[-1].record.revision_id, self._apply_display_steps(stages, raw[1])
-        result.revisions.update((stage.record.revision_id, stage) for stage in stages)
+        shown = key, self._apply_display(filtered, raw[1])
         result.entries[uid] = _EntryResult(raw, shown)
 
     def _check_recipes(self, recipes: Mapping[str, Recipe | FileLoad | None]) -> None:
@@ -6846,14 +6639,6 @@ class ProvenanceGraph:
             uid, scope, candidate, display=None if view is None else view.operation
         )
 
-    def _filter_steps(self, uid: str) -> tuple[ToolProvenanceOperation, ...]:
-        if uid in self:
-            stored = self._revisions[self.current_revision(uid)]
-            return tuple(step.operation for step in stored.display_applications())
-        return (
-            () if self._resources is None else self._resources.initial_filter_steps(uid)
-        )
-
     def selection_history(self, uid: str) -> ToolProvenanceSpec | None:
         """Expose exactly the accepted steps after the source selection."""
         selected = self.declared_selection(uid)
@@ -6861,8 +6646,8 @@ class ProvenanceGraph:
         if spec is not None:
             if steps := self.checkpoint_steps(uid):
                 spec = spec.append_operations(*steps)
-            for operation in self._filter_steps(uid):
-                spec = spec.append_display_operation(operation)
+            if view := self.display_filter(uid):
+                spec = spec.append_display_operation(view)
         return spec
 
     def active_filter_ref(
@@ -6873,15 +6658,11 @@ class ProvenanceGraph:
         """Locate the accepted display filter within a proposed history."""
         from erlab._provenance._model import _ProvenanceStepRef
 
-        steps = self._filter_steps(uid)
-        if steps:
-            operations = spec.operations
-            for start in range(len(operations) - len(steps), -1, -1):
-                if operations[start : start + len(steps)] == steps:
-                    # A filter is either the sole step or lies between two transposes.
-                    return _ProvenanceStepRef(
-                        "operation", operation_index=start + len(steps) // 2
-                    )
+        view = self.display_filter(uid)
+        if view is not None:
+            for index, operation in reversed(list(enumerate(spec.operations))):
+                if operation == view:
+                    return _ProvenanceStepRef("operation", operation_index=index)
         return None
 
     def _split_active_filter(
@@ -6901,21 +6682,7 @@ class ProvenanceGraph:
         if active_operation is None:
             return spec, None
         index = typing.cast("int", active_ref.operation_index)
-        start, stop = index, index + 1
-        steps = self._filter_steps(uid)
-        operations = spec.operations
-        # Remove the layout transposes with the filter, including when its
-        # parameters changed in the candidate spec.
-        if (
-            len(steps) == 3
-            and index > 0
-            and stop < len(operations)
-            and operations[index - 1] == steps[0]
-            and operations[stop] == steps[2]
-        ):
-            start -= 1
-            stop += 1
-        base_spec = spec._replace_operation_range_ref(active_ref, start, stop, ())
+        base_spec = spec._replace_operation_range_ref(active_ref, index, index + 1, ())
         return base_spec, active_operation
 
     def prepare_edit(
@@ -7042,9 +6809,11 @@ class ProvenanceGraph:
         if edit._filter is not None:
             current = self.display_filter(uid)
             view = (
-                DisplayFilter(edit._filter, data.dims)
+                edit._filter
+                if isinstance(edit._filter, DisplayFilter)
+                else DisplayFilter(operation=edit._filter, input_dims=data.dims)
                 if current is None
-                else replace(current, operation=edit._filter).for_dims(data.dims)
+                else current.with_operation(edit._filter)
             )
         return CapturedCheckpoint(
             uid,
@@ -7082,15 +6851,15 @@ class ProvenanceGraph:
             if uid in targets:
                 raise ValueError("Select one history step per ImageTool.")
             entry = self._entries[uid]
-            view = self._revisions[entry.revision_id].display_filter
-            if change.revision_id == self.display_filter_revision(uid):
+            view = self.display_filter(uid)
+            if change.revision_id == self.filtered_checkpoint_id(uid):
                 if change.action == "revert":
                     raise ValueError("Already at this provenance step.")
                 edits = _RetainedCalculation(entry.source_revision_id, entry.recipe)
                 if change.action == "delete":
                     view = None
                 elif view is not None and change.operation is not None:
-                    view = replace(view, operation=change.operation)
+                    view = view.with_operation(change.operation)
                 else:
                     raise ValueError("Editing a display filter requires an operation")
             else:
@@ -9974,7 +9743,6 @@ class ProvenanceGraph:
             stored = result.revisions[key]
             original = edit.original_id or edited.revision_id
             result.previous[key] = original
-            stored.display_layout = self._revisions[original].display_layout
             rebuilt.add(key)
             if isinstance(edit.next, FileLoad):
                 stored.recipe = edit.next
@@ -10774,7 +10542,7 @@ class ProvenanceGraph:
                 if plan.mode != "displayed" and self.source_revision(
                     uid
                 ) != self.current_revision(uid):
-                    view = self._revisions[self.current_revision(uid)].display_filter
+                    view = self.display_filter(uid)
                     if view is not None:
                         self._restore_history_display(result, uid, view)
                         result.values[binding] = result.entries[uid].value(
@@ -11016,7 +10784,7 @@ class ProvenanceGraph:
                 )
         if selection is not None and (steps := self.checkpoint_steps(uid)):
             self._apply_unary_steps(result, uid, steps)
-        view = self._revisions[self.current_revision(uid)].display_filter
+        view = self.display_filter(uid)
         self._restore_history_display(result, uid, view)
         evaluated = result.entries[uid]
         result.entries[uid] = replace(evaluated, selection=selection)
@@ -11149,7 +10917,6 @@ class ProvenanceGraph:
                 if isinstance(binding, Follow)
                 else result.sources[binding.revision_id]
             )
-            result.revisions[revision_id].display_layout = previous.display_layout
             result.previous[revision_id] = previous.record.revision_id
         if image:
             data = result.revisions[revision_id].prepare_image(data)

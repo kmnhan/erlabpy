@@ -6653,7 +6653,7 @@ def test_workspace_approval_observes_the_committed_edit(manager_context, monkeyp
 
 @pytest.mark.parametrize("action", ["restore", "clear"])
 def test_window_installs_the_graph_filter(manager_context, monkeypatch, action):
-    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._records import DisplayFilter
 
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
     with manager_context() as manager:
@@ -6666,7 +6666,9 @@ def test_window_installs_the_graph_filter(manager_context, monkeypatch, action):
         op = BoxcarFilterOperation(size={"x": 3})
         if action == "restore":
             # A saved filter can refer to an earlier scan's dimension order.
-            operations.submit_filters({node.uid: DisplayFilter(op, ("a", "b"))})
+            operations.submit_filters(
+                {node.uid: DisplayFilter(operation=op, input_dims=("a", "b"))}
+            )
             expected = op.apply(scan)
         else:
             area.apply_filter_operation(op)

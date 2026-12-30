@@ -2530,7 +2530,7 @@ def test_pending_workspace_filter_validation() -> None:
             )
         )
 
-    with pytest.raises(TypeError, match="Invalid pending filter operation"):
+    with pytest.raises(TypeError, match="mappings"):
         restore("invalid")
     with pytest.raises(ValueError, match="dimensions"):
         restore(IselOperation(kwargs={"x": 0}).model_dump(mode="json"))

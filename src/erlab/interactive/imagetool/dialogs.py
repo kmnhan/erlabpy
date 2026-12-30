@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import dataclasses
 import functools
 import math
 import operator
@@ -121,7 +120,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, Sequence
 
     from erlab._code_trust import CodeTrustEntry
-    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._records import DisplayFilter
     from erlab.interactive.imagetool.manager import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
     from erlab.interactive.imagetool.plot_items import ItoolPolyLineROI
@@ -1105,7 +1104,7 @@ class DataFilterDialog(_DataManipulationDialog):
             )
         operation = self.filter_operation()
         view = (
-            dataclasses.replace(self._editing_filter, operation=operation)
+            self._editing_filter.with_operation(operation)
             if self._editing_filter is not None and operation is not None
             else None
         )

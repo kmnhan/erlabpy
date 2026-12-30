@@ -17,7 +17,6 @@ import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
 from erlab._provenance import Application, FileLoad, HistoryChange
 from erlab._provenance._files import _describe_file_load
-from erlab._provenance._graph import DisplayFilter, PreparedEdit
 from erlab._provenance._model import (
     DerivationEntry,
     ScriptInput,
@@ -40,6 +39,7 @@ from erlab._provenance._operations import (
     ScriptCodeOperation,
     ShiftFromInputOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab._provenance._revisions import _same_bound_provenance
 from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive._code_trust import _ui as trust_ui
@@ -87,6 +87,7 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._checkpoint import FileReads
     from erlab._provenance._document import SelectedSteps
     from erlab._provenance._execution import ReplayResult
+    from erlab._provenance._graph import PreparedEdit
     from erlab._provenance._records import DeclaredInput
     from erlab._provenance._revisions import _BoundProvenanceRevision
     from erlab.extensions import RoutineDescriptor
@@ -770,7 +771,7 @@ class _ProvenanceEditController:
             graph = self._manager._operations.graph
             if revision in (
                 graph.current_revision(node.uid),
-                graph.display_filter_revision(node.uid),
+                graph.filtered_checkpoint_id(node.uid),
             ):
                 return False, "Already at this provenance step."
             group = graph.operation_group(node.uid, revision)
@@ -2424,7 +2425,7 @@ class _ProvenanceEditController:
                     where="validating the edited calculation",
                 )
             return
-        active: DisplayFilter | ToolProvenanceOperation | None = None
+        active: ToolProvenanceOperation | None = None
         if row.application_id is not None:
             active = graph.display_filter_for_edit(node.uid, row.application_id)
         elif (
@@ -2854,14 +2855,17 @@ class _ProvenanceEditController:
         if isinstance(dialog, dialogs.DataFilterDialog):
             if len(operations) != 1:
                 raise ValueError("Filter edit dialogs can only restore one operation")
-            dialog.restore_filter_operation(operations[0])
+            if isinstance(operations[0], DisplayFilter):
+                dialog._restore_display_filter(operations[0])
+            else:
+                dialog.restore_filter_operation(operations[0])
             return
         raise TypeError("Provenance edits require a transform or filter dialog")
 
     def _edit_active_filter(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
-        operation: ToolProvenanceOperation | DisplayFilter,
+        operation: ToolProvenanceOperation,
         dialog_cls: type[dialogs._DataManipulationDialog],
     ) -> None:
         if not node.materialize_pending_workspace_payload():

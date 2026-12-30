@@ -1146,8 +1146,8 @@ def test_run_functions_validate_lookup_and_results(
 def test_registered_backend_runs_pinned_source_and_reports_absence(
     tmp_path: pathlib.Path,
 ) -> None:
-    from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._operations import ExtensionRoutineOperation
+    from erlab._provenance._records import DisplayFilter
 
     owner = "test-public-capability-resolver"
     source_path = tmp_path / "lab.py"
@@ -1244,7 +1244,7 @@ def load_value(path: pathlib.Path) -> xr.DataArray:
             parameters={},
         )
         with xr.set_options(keep_attrs=True):
-            view = DisplayFilter(operation, data.dims)
+            view = DisplayFilter(operation=operation, input_dims=data.dims)
         with xr.set_options(keep_attrs=False):
             xr.testing.assert_identical(
                 view.apply(data), xr.DataArray([2], dims="x", attrs=data.attrs)

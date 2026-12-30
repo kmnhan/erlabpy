@@ -58,9 +58,10 @@ if typing.TYPE_CHECKING:
     import os
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
-    from erlab._provenance._graph import DisplayFilter, ProvenanceGraph
+    from erlab._provenance._graph import ProvenanceGraph
     from erlab._provenance._model import ToolOutputEdit
     from erlab._provenance._operations import ImageToolSelectionSourceBinding
+    from erlab._provenance._records import DisplayFilter
     from erlab._provenance._replay import ReplayGraph
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess

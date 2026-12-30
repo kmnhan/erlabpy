@@ -30,6 +30,7 @@ from erlab._provenance._operations import (
     ScriptCodeOperation,
     SortByOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
@@ -1143,7 +1144,9 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         )
     assert controller.can_edit_row(sort_row) == (True, "")
 
-    active_filter = QSelAggregationOperation(dims=("x",))
+    active_filter = DisplayFilter(
+        operation=QSelAggregationOperation(dims=("x",)), input_dims=("x", "y")
+    )
     active_filter_spec = script(
         ScriptCodeOperation(
             label="Create derived data",

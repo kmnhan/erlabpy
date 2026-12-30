@@ -68,7 +68,12 @@ if typing.TYPE_CHECKING:
     from erlab._provenance._graph import ProvenanceGraph
     from erlab._provenance._model import ScriptInputDataRole, ToolProvenanceOperation
     from erlab._provenance._operations import ExtensionRoutineOperation
-    from erlab._provenance._records import Binding, DeclaredInput, RoutineSource
+    from erlab._provenance._records import (
+        Binding,
+        DeclaredInput,
+        DisplayFilter,
+        RoutineSource,
+    )
     from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.extensions._api import _CapabilityStatus
 
@@ -98,7 +103,7 @@ class ReplayResources(typing.Protocol):
     """Physical inputs and approval locations for recorded programs."""
 
     def initial_file(self, uid: str) -> SessionFile | None: ...
-    def initial_filter_steps(self, uid: str) -> tuple[ToolProvenanceOperation, ...]: ...
+    def initial_filter(self, uid: str) -> DisplayFilter | None: ...
     def initial_program(
         self, uid: str, *, displayed: bool = False
     ) -> ToolProvenanceSpec | None: ...

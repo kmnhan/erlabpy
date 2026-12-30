@@ -54,6 +54,7 @@ from erlab._provenance._operations import (
     ShiftFromInputOperation,
     ThinOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import FigureComposerTool, FigureSourceState
@@ -1015,7 +1016,9 @@ def test_workspace_reimport_keeps_replaced_filter_virtual(
         store = manager._provenance_revisions
         assert graph.is_virtual(filtered)
         assert not store.has_data(filtered)
-        assert store.recorded_spec(filtered).operations == (normalize,)
+        assert store.recorded_spec(filtered).operations == (
+            DisplayFilter(operation=normalize, input_dims=scan.dims),
+        )
         assert store.get(filtered).provenance_spec is None
         assert graph.display_filter(uid) is None
         xr.testing.assert_identical(graph.data(filtered), normalize.apply(scan))

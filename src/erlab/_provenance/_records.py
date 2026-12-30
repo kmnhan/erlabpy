@@ -10,8 +10,10 @@ from dataclasses import dataclass, field, replace
 import pydantic
 import xarray as xr
 
-from erlab._provenance._checkpoint import editable_data, readonly_data
+from erlab._provenance._checkpoint import editable_data, image_data, readonly_data
 from erlab._provenance._model import (
+    DerivationEntry,
+    ProvenanceHashableTuple,
     ScriptInputDataRole,
     ToolProvenanceOperation,
     parse_tool_provenance_operation,
@@ -20,7 +22,7 @@ from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import can_store_code, code_owner_id
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -487,6 +489,113 @@ def recorded_operation(operation: ToolProvenanceOperation) -> ToolProvenanceOper
     return operation
 
 
+class DisplayFilter(ToolProvenanceOperation):
+    """Apply a filter in its original dimension order when the axes still match."""
+
+    history_output_name: typing.ClassVar[str] = "derived"
+    op: typing.Literal["display_filter"] = "display_filter"
+    operation: pydantic.SerializeAsAny[ToolProvenanceOperation]
+    input_dims: ProvenanceHashableTuple
+
+    @pydantic.field_validator("operation", mode="before")
+    @classmethod
+    def _filter(cls, value: typing.Any) -> ToolProvenanceOperation:
+        from erlab._provenance._trust import provenance_operation_requires_code_trust
+
+        operation = parse_tool_provenance_operation(value)
+        if isinstance(operation, cls) or operation.input_slots():
+            raise ValueError("A display filter requires one operation on the image.")
+        if provenance_operation_requires_code_trust(operation):
+            raise TypeError(
+                "Operations that can execute stored Python cannot be used as "
+                "display filters"
+            )
+        return recorded_operation(operation)
+
+    @classmethod
+    def from_workspace(
+        cls, payload: object, input_dims: object
+    ) -> DisplayFilter | None:
+        """Read a saved filter without opening an image."""
+        if payload is None:
+            return None
+        return cls.model_validate(
+            {
+                "operation": payload,
+                "input_dims": () if input_dims is None else input_dims,
+            }
+        )
+
+    @classmethod
+    def restore_image(
+        cls, data: xr.DataArray, payload: object, input_dims: object
+    ) -> xr.DataArray:
+        """Prepare a saved image for a reader before its window opens."""
+        data = image_data(data)
+        saved = cls.from_workspace(payload, input_dims)
+        return data if saved is None else image_data(saved.apply(data))
+
+    @staticmethod
+    def validate_result(source: xr.DataArray, result: xr.DataArray) -> None:
+        """Keep the dimensions and sizes of a filtered image."""
+        if source.sizes != result.sizes:
+            if source.ndim != result.ndim or set(source.dims) != set(result.dims):
+                raise ValueError("DataArray dimensions do not match")
+            raise ValueError("DataArray shape does not match")
+
+    def with_operation(self, operation: ToolProvenanceOperation) -> DisplayFilter:
+        return DisplayFilter(operation=operation, input_dims=self.input_dims)
+
+    def apply(
+        self, data: xr.DataArray, *, routine_source: RoutineSource | None = None
+    ) -> xr.DataArray:
+        from erlab._provenance._model import operation_context
+
+        source = data
+        if data.dims != self.input_dims and set(data.dims) == set(self.input_dims):
+            data = data.transpose(*self.input_dims)
+        with operation_context(self.operation):
+            result = apply_operation(
+                self.operation, data, routine_source=routine_source
+            )
+            self.validate_result(source, result)
+        return result if result.dims == source.dims else result.transpose(*source.dims)
+
+    def derivation_entry(self) -> DerivationEntry:
+        return self.operation.derivation_entry()
+
+    def derivation_label(self) -> str:
+        return self.operation.derivation_label()
+
+    def _statement_replay_code(
+        self,
+        input_name: str,
+        *,
+        output_name: str,
+        source_name: str | None = None,
+        reserved_names: Collection[str] = (),
+    ) -> str:
+        from erlab._provenance._code import _provenance_value_code
+        from erlab._provenance._model import ToolProvenanceSpec
+
+        ordered = ToolProvenanceSpec.available_input_name(
+            "filter_input", {input_name, output_name, *reserved_names}
+        )
+        dims = _provenance_value_code(self.input_dims)
+        code = self.operation.replay_code(
+            ordered,
+            output_name=ordered,
+            source_name=source_name,
+            reserved_names=reserved_names,
+        )
+        return (
+            f"{ordered} = {input_name}.transpose(*{dims}) "
+            f"if set({input_name}.dims) == set({dims}) else {input_name}\n"
+            f"{code}\n"
+            f"{output_name} = {ordered}.transpose(*{input_name}.dims)"
+        )
+
+
 def _local_operands(
     operation: ToolProvenanceOperation,
     data: xr.DataArray,
@@ -542,6 +651,8 @@ def apply_operation(
     """Run the operation on private operands. User routines own their interpreter."""
     from erlab._provenance._operations import ExtensionRoutineOperation
 
+    if isinstance(operation, DisplayFilter):
+        return operation.apply(data, routine_source=routine_source)
     call = copy.deepcopy(operation)
     if type(call) is ExtensionRoutineOperation and routine_source is not None:
         from erlab.extensions._routine import run_recorded_routine

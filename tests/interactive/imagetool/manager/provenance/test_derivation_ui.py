@@ -77,6 +77,7 @@ from erlab._provenance._operations import (
     ThinOperation,
     UniformInterpolationOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab._provenance._trust import script_replay_source_input_names
 from erlab.interactive.imagetool import itool
@@ -2465,7 +2466,7 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
         graph = manager._operations.graph
         raw, filtered, edited = graph.recorded_lineage(graph.current_revision(root.uid))
         xr.testing.assert_identical(graph.data(raw.revision_id), source)
-        assert filtered.producer.operation == normalize
+        assert filtered.producer.operation.operation == normalize
         assert edited.producer.inputs == (("data", filtered.revision_id),)
         expected = normalize.apply(source).assign_attrs(pasted=True)
         xr.testing.assert_identical(tool.slicer_area._data, expected)
@@ -5558,7 +5559,8 @@ def test_chunk_keeps_parent_selection_and_filter(qtbot, interpolation_tools, aut
     assert child.source_auto_update == auto
     *_, chunk, filtered = graph.recorded_lineage(graph.current_revision(uid))
     assert chunk.producer.operation.op == "chunk"
-    assert filtered.producer.operation == normalize
+    assert filtered.producer.operation == graph.display_filter(uid)
+    assert graph.display_filter(uid).operation == normalize
     updated = scan**2
     parent.slicer_area.replace_source_data(updated)
     if not auto:
@@ -6972,7 +6974,7 @@ def test_rotate_replace_preserves_a_legacy_live_child(
             graph.current_revision(uid)
         )
         assert root.revision_id == graph.current_revision(source.uid)
-        assert filtered.producer.operation.op == "normalize"
+        assert filtered.producer.operation.operation.op == "normalize"
         assert rotated_scan.producer.operation == operation
     assert child.source_auto_update
     updated = (original**2).rename(original.name)
@@ -7867,7 +7869,9 @@ def test_filter_dialog_only_updates_display_followers(
 
         shown = graph.current_revision(source.uid)
         producer = graph.revision(shown).producer
-        assert producer.operation == operation
+        assert producer.operation == DisplayFilter(
+            operation=operation, input_dims=raw.dims
+        )
         assert producer.inputs == (("data", raw_id),)
         assert graph.is_stale(selected_uid)
         check_source()
@@ -7992,7 +7996,7 @@ def test_edit_reopened_display_filter_from_recorded_history(
             manager.get_imagetool(uid)
         graph = manager._operations.graph
         source_id = graph.source_revision(node.uid)
-        filter_id = graph.display_filter_revision(node.uid)
+        filter_id = graph.filtered_checkpoint_id(node.uid)
         manager._set_metadata_node(node)
         editor = manager._provenance_edit_controller
         rows = [row for row in node.derivation_display_rows if row.application_id]
@@ -8014,10 +8018,7 @@ def test_edit_reopened_display_filter_from_recorded_history(
 
         accept_dialog(lambda: editor.edit_row(row), pre_call=edit)
         assert graph.source_revision(node.uid) == source_id
-        assert (
-            graph.revision(graph.display_filter_revision(node.uid)).producer.operation
-            == replacement
-        )
+        assert graph.display_filter(node.uid).operation == replacement
         area = node.slicer_area
         xr.testing.assert_identical(area.displayed_data, edited)
         area.undo_act.trigger()
@@ -8148,7 +8149,7 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     exported = _exec_generated_code(copied.pop(), namespace)
     xr.testing.assert_identical(exported["interpolated"], expected)
 
-    filter_id = graph.display_filter_revision(result.uid)
+    filter_id = graph.filtered_checkpoint_id(result.uid)
     assert graph.display_filter_for_edit(result.uid, filter_id).operation == filtered
 
     saved_data, state = area.persistence_data_and_state()
@@ -8180,9 +8181,7 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     )
     edited = GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5})
     saved_source = graph.source_revision(result.uid)
-    graph.edit_application(
-        result.uid, graph.display_filter_revision(result.uid), edited
-    )
+    graph.edit_application(result.uid, graph.filtered_checkpoint_id(result.uid), edited)
     assert graph.source_revision(result.uid) == saved_source
     xr.testing.assert_identical(
         area.displayed_data, edited.apply(refreshed).transpose(*expected.dims)
@@ -8269,10 +8268,10 @@ def test_authored_edit_of_filtered_stale_interpolation(
                 for i, revision in enumerate(lineage)
                 if revision.revision_id == current
             )
-            assert [r.producer.operation.op for r in lineage[source_index + 1 :]] == (
-                ["transpose", "normalize", "transpose"]
-                if edit == "transpose"
-                else ["normalize"]
+            (filtered,) = lineage[source_index + 1 :]
+            assert filtered.producer.operation == DisplayFilter(
+                operation=NormalizeOperation(dims=("x",), mode="min"),
+                input_dims=grid.dims,
             )
             expected = expected - expected.min("x")
         else:

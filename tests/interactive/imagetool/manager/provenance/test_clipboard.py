@@ -1710,13 +1710,10 @@ def test_copy_reopened_coordinate_steps_without_the_final_reduction(
 
 
 def _check_transposed_filter_copy(sender, target, operation, full_copy):
-    # Copying the entire chain keeps the intervening transpose. Copying the
-    # filter alone includes only its own changes in axis order.
-    display = (
-        TransposeOperation(dims=target.dims),
-        operation,
-        TransposeOperation(dims=target.T.dims),
-    )
+    from erlab._provenance._records import DisplayFilter
+
+    # The user's transpose is separate. The filter retains its input order.
+    display = (DisplayFilter(operation=operation, input_dims=target.dims),)
     assert full_copy.operations[2:-1] == display
     rows = _application_rows(sender)
     assert len(rows) == 3  # Thin, Gaussian Filter, Coarsen
@@ -1808,7 +1805,14 @@ def test_copy_reopened_transform_after_display_filter(
             QtWidgets.QApplication.clipboard().mimeData()
         )
         assert copied is not None
-        assert copied.operations.count(operation) == (1 if role == "displayed" else 0)
+        from erlab._provenance._records import DisplayFilter
+
+        filters = [
+            step.operation
+            for step in copied.operations
+            if isinstance(step, DisplayFilter)
+        ]
+        assert filters == ([operation] if role == "displayed" else [])
         if transpose and role == "displayed":
             _check_transposed_filter_copy(sender, target, operation, copied)
         assert node.imagetool is None

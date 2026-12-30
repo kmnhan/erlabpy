@@ -16,6 +16,7 @@ from erlab._provenance._operations import (
     PythonOperation,
     ScriptCodeOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab.interactive.imagetool import _kspace_ui, dialogs
 from erlab.interactive.imagetool.manager._dialogs import _ConcatDialog
 
@@ -435,6 +436,8 @@ def _validate_operation_editor_contract() -> None:
 def _dialog_class_for_operation(
     operation: ToolProvenanceOperation,
 ) -> type[dialogs._DataManipulationDialog] | None:
+    if isinstance(operation, DisplayFilter):
+        operation = operation.operation
     return _standalone_editor_dialog_class_for_operation_type(type(operation))
 
 

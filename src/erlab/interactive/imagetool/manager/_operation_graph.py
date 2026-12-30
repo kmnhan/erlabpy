@@ -91,7 +91,6 @@ if typing.TYPE_CHECKING:
     )
     from erlab._provenance._files import _PreparedInputData
     from erlab._provenance._graph import (
-        DisplayFilter,
         EvaluatedCalculation,
         FilterPreview,
         ToolRequest,
@@ -101,7 +100,7 @@ if typing.TYPE_CHECKING:
         ScriptInputDataRole,
         ToolProvenanceOperation,
     )
-    from erlab._provenance._records import ToolInput, WatchedInput
+    from erlab._provenance._records import DisplayFilter, ToolInput, WatchedInput
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
@@ -650,7 +649,7 @@ class _ManagedOperations(QtCore.QObject):
         node: _ManagedWindowNode,
         displayed_data: xr.DataArray | None = None,
         rollback: ExitStack | None = None,
-    ) -> tuple[str, ToolProvenanceOperation | DisplayFilter | None]:
+    ) -> tuple[str, ToolProvenanceOperation | None]:
         view = node.recorded_display_filter
         source = node.revision_id_for_role(
             "displayed" if view is None else "source",
@@ -828,11 +827,9 @@ class _ManagedOperations(QtCore.QObject):
         area = node.slicer_area
         return SessionFile.capture(area._file_path, area._load_func)
 
-    def initial_filter_steps(self, uid: str) -> tuple[ToolProvenanceOperation, ...]:
+    def initial_filter(self, uid: str) -> DisplayFilter | None:
         node = self.manager._tool_graph.nodes.get(uid)
-        if node is None or node.imagetool is None:
-            return ()
-        return node.slicer_area._display_filter_steps()
+        return None if node is None else node.recorded_display_filter
 
     def initial_program(
         self, uid: str, *, displayed: bool = False
@@ -1327,7 +1324,7 @@ class _ManagedOperations(QtCore.QObject):
 
     def submit_filters(
         self,
-        changes: Mapping[str, ToolProvenanceOperation | DisplayFilter | None],
+        changes: Mapping[str, ToolProvenanceOperation | None],
         *,
         update: bool = True,
         emit_edited: bool = True,
@@ -1340,7 +1337,7 @@ class _ManagedOperations(QtCore.QObject):
 
     def apply_filters(
         self,
-        changes: Mapping[str, ToolProvenanceOperation | DisplayFilter | None],
+        changes: Mapping[str, ToolProvenanceOperation | None],
         *,
         update: bool,
         emit_edited: bool,

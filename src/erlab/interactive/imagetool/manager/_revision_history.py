@@ -18,6 +18,7 @@ from erlab._provenance._revisions import application_inputs
 if typing.TYPE_CHECKING:
     from collections.abc import Callable
 
+    from erlab._provenance._records import DisplayFilter
     from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 
 
@@ -89,8 +90,8 @@ def history_rows(
             ids = (*(step.inputs[0][1] for step in steps[1:]), current)
             filtered = graph.has_display_filter(current)
             if filtered:
-                middle = len(steps) // 2
-                visible = ((middle, steps[middle].operation),)
+                view = typing.cast("DisplayFilter", steps[0].operation)
+                visible = ((0, view.operation),)
             else:
                 visible = ToolProvenanceSpec._streamlined_operation_refs(
                     tuple(step.operation for step in steps)

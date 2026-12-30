@@ -56,12 +56,7 @@ from erlab._provenance._files import (
     _serialize_loader_kwargs,
     restored_loader,
 )
-from erlab._provenance._graph import (
-    DisplayFilter,
-    FilterPreview,
-    SourceLayout,
-    notify_after_commit,
-)
+from erlab._provenance._graph import FilterPreview, SourceLayout, notify_after_commit
 from erlab._provenance._model import (
     FileDataSelection,
     FileReplayCall,
@@ -79,6 +74,7 @@ from erlab._provenance._operations import (
     ComputeOperation,
     TransposeOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab._provenance._trust import provenance_requires_code_trust
 from erlab.extensions._api import _registered_script_capability_status
 from erlab.interactive import _shortcut_sequences
@@ -1537,14 +1533,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         view = self._recorded_filter
         return None if view is None else view.operation
 
-    def _display_filter_steps(self) -> tuple[ToolProvenanceOperation, ...]:
-        view = self._recorded_filter
-        return (
-            ()
-            if view is None
-            else view.steps(self._public_source_dims_for_current_layout())
-        )
-
     def _set_accepted_filter(
         self, view: DisplayFilter | None, data: xr.DataArray | None
     ) -> None:
@@ -1571,8 +1559,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         source_spec = require_live_source_spec(base_spec)
         if source_spec is None:
             return None
-        for operation in self._display_filter_steps():
-            source_spec = source_spec.append_display_operation(operation)
+        if self._recorded_filter is not None:
+            source_spec = source_spec.append_display_operation(self._recorded_filter)
         return source_spec
 
     def _accepted_data_for_dims(self, dims: tuple[Hashable, ...]) -> xr.DataArray:
@@ -1671,8 +1659,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
     ) -> DisplayFilter:
         current = self._recorded_filter
         if current is None:
-            return DisplayFilter(operation, data.dims)
-        return replace(current, operation=operation).for_dims(data.dims)
+            return DisplayFilter(operation=operation, input_dims=data.dims)
+        return current.with_operation(operation)
 
     def _filter_operation_result_for_replacement(
         self,
@@ -1711,8 +1699,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
             None
             if operation is None
             else DisplayFilter(
-                operation,
-                dims or self._data.dims,
+                operation=operation,
+                input_dims=dims or self._data.dims,
             )
         )
         if view == self._recorded_filter and (
@@ -3868,10 +3856,9 @@ class ImageSlicerArea(QtWidgets.QWidget):
         view = self._recorded_filter
         if view is None:
             return base_spec
-        steps = view.steps(self._public_source_dims_for_current_layout())
         if base_spec is not None and (history := base_spec._recording):
-            return history.append(steps, "derived")
-        return compose_full_provenance(base_spec, full_data(*steps))
+            return history.append((view,), "derived")
+        return compose_full_provenance(base_spec, full_data(view))
 
     def apply_func(
         self,
@@ -4000,7 +3987,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _accept_display_filter(
         self,
-        operation: ToolProvenanceOperation | DisplayFilter | None,
+        operation: ToolProvenanceOperation | None,
         *,
         reuse_preview: bool = False,
         update: bool = True,
@@ -4012,7 +3999,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             view = (
                 operation
                 if isinstance(operation, DisplayFilter)
-                else DisplayFilter(operation, self._data.dims)
+                else DisplayFilter(operation=operation, input_dims=self._data.dims)
             )
         elif self._recorded_filter is None:
             # Deselecting all axes after a preview leaves the source current.
@@ -4103,7 +4090,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             )
             return
         self._apply_recorded_filter(
-            DisplayFilter(operation, self._data.dims),
+            DisplayFilter(operation=operation, input_dims=self._data.dims),
             update=update,
             emit_edited=emit_edited,
             preview=preview,

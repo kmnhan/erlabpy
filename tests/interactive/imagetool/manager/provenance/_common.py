@@ -29,6 +29,7 @@ from erlab._provenance._model import (
     recipe,
     script,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 from erlab.interactive.imagetool import itool
@@ -365,7 +366,7 @@ def _fake_edit_node(
     source_spec: ToolProvenanceSpec | None = None,
     source_display_spec: ToolProvenanceSpec | None = None,
     image_source_uid: str | None = None,
-    active_filter: ToolProvenanceOperation | None = None,
+    active_filter: DisplayFilter | None = None,
 ) -> types.SimpleNamespace:
     node = types.SimpleNamespace(
         uid=uid,
@@ -393,8 +394,11 @@ def _fake_edit_node(
         displayed_source_spec=source_display_spec,
         source_auto_update=True,
         materialize_pending_workspace_payload=lambda: True,
+        recorded_display_filter=active_filter,
         slicer_area=types.SimpleNamespace(
-            _accepted_filter_provenance_operation=active_filter,
+            _accepted_filter_provenance_operation=active_filter.operation
+            if active_filter
+            else None,
             _filter_operation_result_for_replacement=lambda data, operation: (
                 operation.apply(data)
             ),
@@ -402,9 +406,4 @@ def _fake_edit_node(
     )
     node.snapshot_token_for_role = lambda _role: node.snapshot_token
     node._window_data = lambda _role: node.current_source_data()
-    node.slicer_area._display_filter_steps = lambda: (
-        (node.slicer_area._accepted_filter_provenance_operation,)
-        if node.slicer_area._accepted_filter_provenance_operation is not None
-        else ()
-    )
     return node

@@ -68,6 +68,7 @@ from erlab._provenance._operations import (
     TransposeOperation,
     UniformInterpolationOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab.interactive._figurecomposer import (
     FigureAxesSelectionState,
     FigureComposerTool,
@@ -5604,7 +5605,9 @@ def test_batch_filter_applies_in_place_only(
             shown = graph.current_revision(node.uid)
             producer = graph.revision(shown).producer
             assert producer.inputs == (("data", source_ids[index]),)
-            assert producer.operation == operation
+            assert producer.operation == DisplayFilter(
+                operation=operation, input_dims=sources[index].dims
+            )
             assert (area.displayed_data.chunks is not None) == use_dask
             xr.testing.assert_identical(area._data, sources[index])
             xr.testing.assert_identical(area.data, expected[index])

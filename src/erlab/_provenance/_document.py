@@ -15,18 +15,15 @@ import pydantic
 from erlab._provenance._checkpoint import FileVersion  # noqa: TC001 - Pydantic field
 from erlab._provenance._graph import (
     CheckpointReader,
-    DisplayFilter,
     ProvenanceGraph,
     _PendingReader,
     _Publication,
     _StoredRevision,
     checkpoint_history,
     recorded_ancestry,
-    recorded_display,
 )
 from erlab._provenance._model import (
     FileReplayCall,
-    ProvenanceHashable,
     ReplayStep,
     ScriptInput,
     ScriptInputDataRole,
@@ -41,6 +38,7 @@ from erlab._provenance._records import (
     Application,
     Binding,
     DataRevision,
+    DisplayFilter,
     EarlierStep,
     FileLoad,
     FileSource,
@@ -192,9 +190,6 @@ class _RecordedRevision(_Record):
 class _Revision(_RecordedRevision):
     producer_id: _Id
     recipe: pydantic.NonNegativeInt | None
-    display_layout: (
-        tuple[ProvenanceHashable, ...] | typing.Literal["transposed"] | None
-    ) = pydantic.Field(default=None, exclude_if=lambda layout: layout is None)
     # An imported standalone result has values, but its inputs can be
     # historical references without arrays in this workspace.
     checkpointed: bool
@@ -439,7 +434,7 @@ class RecordedHistory(_Record):
         graph: ProvenanceGraph,
         uid: str,
         source_key: str,
-        display: DisplayFilter | ToolProvenanceOperation | None,
+        display: ToolProvenanceOperation | None,
         observation: ExitStack | None,
     ) -> tuple[str, ...] | None:
         """Bind a portable calculation to fresh IDs or keep its external program."""
@@ -834,16 +829,15 @@ class SelectedSteps(_Record):
             ids = (*(step.inputs[0][1] for step in steps[1:]), key)
             if not 0 <= index < len(ids):
                 raise ValueError("The selected step has changed. Select it again.")
-            for i in range(len(steps)) if graph.has_display_filter(key) else (index,):
-                member = ids[i]
-                step = steps[i]
-                inputs = tuple(
-                    (slot, operand(path, n, parent))
-                    for n, (slot, parent) in enumerate(step.inputs)
-                )
-                result = selected[path, member] = include(member, step, inputs)
-                if i == 0:
-                    names[result] = input_names(key)
+            member = ids[index]
+            step = steps[index]
+            inputs = tuple(
+                (slot, operand(path, n, parent))
+                for n, (slot, parent) in enumerate(step.inputs)
+            )
+            result = selected[path, member] = include(member, step, inputs)
+            if index == 0:
+                names[result] = input_names(key)
         if not calls:
             raise ValueError("Select a calculation to copy.")
         consumed = {parent for call in calls.values() for _, parent in call.inputs}
@@ -1403,25 +1397,17 @@ class GraphDocument(_Record):
         if displayed is None:
             return None
 
-        def application(key: str) -> Application | None:
-            row = self.revisions[key]
-            if row.calculation is None or row.recipe is None:
-                return None
+        row = self.revisions[displayed]
+        if row.calculation is not None and row.recipe is not None:
             call = self.calculations[row.calculation]
             if (
-                not isinstance(call, _Call)
-                or self.recipes[row.recipe].calculation != row.calculation
+                isinstance(call, _Call)
+                and isinstance(call.operation, DisplayFilter)
+                and self.recipes[row.recipe].calculation == row.calculation
+                and row.operands == (("data", self.entries[uid].source),)
             ):
-                return None
-            return row.application(call)
-
-        layout = self.revisions[displayed].display_layout
-        if layout is None:
-            raise ValueError("Missing workspace display filter layout")
-        steps = recorded_display(displayed, layout, application)
-        if steps[0].inputs[0][1] != self.entries[uid].source:
-            raise ValueError("Invalid workspace display filter source")
-        return DisplayFilter.from_steps(layout, steps)
+                return call.operation
+        raise ValueError("Invalid workspace display filter")
 
     @classmethod
     def capture(cls, graph: ProvenanceGraph) -> typing.Self:
@@ -1475,7 +1461,6 @@ class GraphDocument(_Record):
                 producer_id=stored.producer_id,
                 recipe=recipe(stored.recipe),
                 checkpointed=stored.record.checkpointed,
-                display_layout=stored.display_layout,
             )
         return cls(
             calculations=calls.values,
@@ -1663,12 +1648,6 @@ class GraphDocument(_Record):
             ):
                 raise ValueError("Workspace file version refers to a different path")
             checkpointed = saved_revision.checkpointed
-            if saved_revision.display_layout is not None and not isinstance(
-                producer, Application
-            ):
-                raise ValueError(
-                    "A workspace display filter needs a recorded calculation"
-                )
             records[key] = _StoredRevision(
                 DataRevision(
                     key,
@@ -1681,7 +1660,6 @@ class GraphDocument(_Record):
                 stored_recipe,
                 CheckpointReader(key, checkpoint) if checkpointed else None,
                 (),
-                saved_revision.display_layout,
             )
             parents = {revision(v) for _, v in saved_revision.operands}
             if stored_recipe is not None:

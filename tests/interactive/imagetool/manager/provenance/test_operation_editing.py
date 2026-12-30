@@ -69,6 +69,7 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab._provenance._trust import (
     provenance_code_trust_entries,
     provenance_operation_code_trust_entries,
@@ -790,7 +791,7 @@ def test_edited_selection_runs_its_filter_once(manager_context, monkeypatch):
         xr.testing.assert_equal(node.data_for_role("source"), original.apply(scan))
 
         candidate = provenance_edit_controller._ProvenanceCandidate(
-            node, "source", selection(new, normalize)
+            node, "source", selection(new, graph.display_filter(node.uid))
         )
         calls = []
         apply = NormalizeOperation.apply
@@ -803,7 +804,7 @@ def test_edited_selection_runs_its_filter_once(manager_context, monkeypatch):
         declare = Mock(wraps=graph.declare_inputs)
         monkeypatch.setattr(graph, "declare_inputs", declare)
         # A stale window description cannot remove a filter from a selection.
-        monkeypatch.setattr(node.slicer_area, "_display_filter_steps", lambda: ())
+        monkeypatch.setattr(node.slicer_area, "_recorded_filter", None)
         editor._apply_candidates((candidate,), where="Edit")
         # The view must not infer the input again from its tree position.
         declare.assert_not_called()
@@ -995,7 +996,9 @@ def test_legacy_history_keeps_filtered_input_after_graph_closes(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
         graph = manager._operations.graph
-        assert graph.revision(filtered).producer.operation == normalize
+        assert graph.revision(filtered).producer.operation == DisplayFilter(
+            operation=normalize, input_dims=scan.dims
+        )
         xr.testing.assert_identical(graph.data(filtered), normalize.apply(scan))
         manager.remove_all_tools()
         assert not graph.revision_ids
@@ -1149,7 +1152,8 @@ def test_filtered_replacement_edit_and_paste_after_reopen(
         assert inputs == [original]
         (code,) = copied
         replay = _exec_generated_code(code, {"scan": scan})
-        xr.testing.assert_identical(replay["aggregated"], expected)
+        assert manager._operations.output_name(uid) == "derived"
+        xr.testing.assert_identical(replay["derived"], expected)
 
         graph.refresh(uid)
         refreshed = normalize.apply(updated.thin(z=2)).qsel.sum("x")
@@ -6233,10 +6237,11 @@ def test_selection_edit_keeps_the_filter_and_its_input_order(manager_context):
         assert spec is not None
         ref = graph.active_filter_ref(node.uid, spec)
         assert ref is not None
-        assert spec._operation_for_ref(ref) == active
+        view = DisplayFilter(operation=active, input_dims=data.dims)
+        assert spec._operation_for_ref(ref) == view
         base, applied = graph._split_active_filter(node.uid, spec)
-        assert applied == active
-        assert active not in base.operations
+        assert applied == view
+        assert view not in base.operations
         assert not base.operations or base.operations[-1] != spec.operations[-1]
 
 

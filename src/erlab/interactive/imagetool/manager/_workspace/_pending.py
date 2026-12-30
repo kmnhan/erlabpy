@@ -23,8 +23,8 @@ import erlab.interactive.imagetool.manager._workspace._arrays as workspace_array
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.imagetool.viewer_linking
-from erlab._provenance._graph import DisplayFilter
 from erlab._provenance._model import ScriptInputDataRole, mark_promoted_1d_source
+from erlab._provenance._records import DisplayFilter
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import _serialization
 from erlab.interactive.imagetool._colorlevels import resolve_image_levels

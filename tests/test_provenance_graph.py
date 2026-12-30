@@ -14,6 +14,7 @@ from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Reci
 from erlab._provenance._calculation import Calculation, CalculationResult
 from erlab._provenance._calls import Call, CallOperation
 from erlab._provenance._graph import CheckpointLink, Installation
+from erlab._provenance._model import ToolProvenanceOperation
 from erlab._provenance._operations import GoldFitOperation
 from erlab._provenance._records import DeclaredInput, ToolInput
 from erlab._provenance._revisions import _ProvenanceRevisionStore
@@ -25,15 +26,11 @@ def _checkpoints(inputs):
     return store
 
 
-@dataclass(frozen=True)
-class Scale:
+class Scale(ToolProvenanceOperation):
     factor: int
 
-    def frame_action(self):
-        return None
-
-    def input_slots(self):
-        return ()
+    def __init__(self, factor: int):
+        super().__init__(factor=factor)
 
     def apply(self, data):
         return self.factor * data
@@ -639,9 +636,9 @@ def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
 
 @pytest.mark.parametrize("route", ["preview", "rename", "transpose"])
 def test_reusing_a_filter_keeps_its_image_dtype(graph, route):
-    from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._operations import RenameOperation, TransposeOperation
     from erlab._provenance._recorded_code import _emit_recorded_lineage
+    from erlab._provenance._records import DisplayFilter
 
     class Mask(CallOperation):
         def invocation(self):
@@ -650,7 +647,7 @@ def test_reusing_a_filter_keeps_its_image_dtype(graph, route):
     scan = xr.DataArray([[0.0, 2.0, 3.0], [1.0, 0.0, 4.0]], dims=("x", "eV"))
     source = graph.add_source("scan", scan)
     expected = (scan != 0).astype("float64")
-    view = DisplayFilter(Mask(), scan.dims)
+    view = DisplayFilter(operation=Mask(), input_dims=scan.dims)
     if route == "preview":
         preview = graph.preview_filter("scan", view)
         xr.testing.assert_identical(preview.data, expected)
@@ -918,8 +915,8 @@ def test_checkpoint_callback_cannot_mutate_a_stored_operand(graph, monkeypatch):
 @pytest.mark.parametrize("route", ["derive", "editor", "filter", "selection", "parent"])
 def test_failed_call_cannot_change_the_input_metadata(graph, route):
     from erlab._provenance._calls import InputRef
-    from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._model import apply_live_operations
+    from erlab._provenance._records import DisplayFilter
 
     def edit(data):
         data.attrs["labels"].append("edited")
@@ -952,7 +949,9 @@ def test_failed_call_cannot_change_the_input_metadata(graph, route):
                 op,
             )
         elif route == "filter":
-            graph.preview_filter("scan", DisplayFilter(op, data.dims))
+            graph.preview_filter(
+                "scan", DisplayFilter(operation=op, input_dims=data.dims)
+            )
         else:
             apply_live_operations(
                 data, (op,), sort_coords=False, routine_source=None, authorization=None
@@ -4022,7 +4021,7 @@ def test_reverting_an_input_reconciles_only_affected_followers(graph, action):
     if action == "revert_step":
         graph.change_history([HistoryChange("scan", scan, "revert")])
     elif action == "delete_filter":
-        key = graph.display_filter_revision("scan")
+        key = graph.filtered_checkpoint_id("scan")
         graph.change_history([HistoryChange("scan", key, "delete")])
     else:
         graph.set_display_operation("scan", None)
@@ -8154,9 +8153,8 @@ def test_observer_failure_keeps_the_commit_and_auto(action, caplog):
 @pytest.mark.parametrize("change", ["none", "source", "operation", "axes", "cancel"])
 def test_only_reuse_a_filter_for_its_exact_calculation(graph, monkeypatch, change):
     import weakref
-    from dataclasses import replace
 
-    from erlab._provenance._graph import DisplayFilter
+    from erlab._provenance._records import DisplayFilter
 
     evaluated = []
     apply = Scale.apply
@@ -8168,7 +8166,7 @@ def test_only_reuse_a_filter_for_its_exact_calculation(graph, monkeypatch, chang
     monkeypatch.setattr(Scale, "apply", record)
     raw = xr.DataArray([[2.0, 3.0]], dims=("x", "y"))
     key = graph.add_source("scan", raw)
-    view = DisplayFilter(Scale(3), ("y", "x"))
+    view = DisplayFilter(operation=Scale(3), input_dims=("y", "x"))
     preview = graph.preview_filter("scan", view)
     shown = preview.data
     xr.testing.assert_identical(shown, raw * 3)
@@ -8179,9 +8177,9 @@ def test_only_reuse_a_filter_for_its_exact_calculation(graph, monkeypatch, chang
         raw = raw + 5
         graph.adopt_checkpoint("scan", "new", raw)
     elif change == "operation":
-        view = replace(view, operation=Scale(5))
+        view = view.with_operation(Scale(5))
     elif change == "axes":
-        view = replace(view, input_dims=raw.dims)
+        view = DisplayFilter(operation=view.operation, input_dims=raw.dims)
     elif change == "cancel":
         ref = weakref.ref(preview)
         del preview
@@ -8334,14 +8332,16 @@ def test_normalize_history_distinguishes_transform_and_display(graph):
     for key in (result, display):
         assert graph.history_output_name(key) == "derived"
         (application,), _ = graph.history_block(key)
-        assert application.operation == normalize
+        assert application.operation == (
+            graph.display_filter("scan") if key == display else normalize
+        )
         assert application.inputs == (("data", source),)
 
 
 def test_recorded_display_history_keeps_original_order_after_reset(graph):
     from erlab._provenance._document import GraphDocument
-    from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._operations import GaussianFilterOperation, ThinOperation
+    from erlab._provenance._records import DisplayFilter
 
     data = xr.DataArray(
         np.random.default_rng(77).normal(size=(11, 13)).astype(np.float32),
@@ -8350,7 +8350,7 @@ def test_recorded_display_history_keeps_original_order_after_reset(graph):
     )
     source = graph.add_source("scan", data.T)
     operation = GaussianFilterOperation(sigma={"x": 1.0, "y": 1.5})
-    view = DisplayFilter(operation, data.dims)
+    view = DisplayFilter(operation=operation, input_dims=data.dims)
     shown = graph.set_display_operation("scan", view)
     graph.derive(
         "child", Recipe.bind(ThinOperation(mode="global", factor=2), Follow("scan"))
@@ -8375,7 +8375,8 @@ def test_recorded_display_history_keeps_original_order_after_reset(graph):
     assert restored.has_display_filter(shown)
     steps, _ = restored.history_block(shown)
     assert steps[0].inputs == (("data", source),)
-    assert tuple(step.operation for step in steps) == view.steps(data.T.dims)
+    (step,) = steps
+    assert step.operation == view
     assert restored.revision(restored.current_revision("child")).producer.inputs == (
         ("data", shown),
     )
@@ -8384,8 +8385,8 @@ def test_recorded_display_history_keeps_original_order_after_reset(graph):
 @pytest.mark.parametrize("action", ["edit", "revert", "delete"])
 def test_consumed_display_keeps_its_axes_during_history_changes(graph, action):
     from erlab._provenance import HistoryChange
-    from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._operations import GaussianFilterOperation, ThinOperation
+    from erlab._provenance._records import DisplayFilter
 
     scan = xr.DataArray(
         np.random.default_rng(77).normal(size=(22, 13)).astype(np.float32),
@@ -8397,21 +8398,14 @@ def test_consumed_display_keeps_its_axes_during_history_changes(graph, action):
     last = ThinOperation(mode="per_dim", factors={"y": 2})
     graph.derive("result", Recipe.bind(first, Follow("scan")))
     operation = GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5})
-    view = DisplayFilter(operation, scan.dims)
+    view = DisplayFilter(operation=operation, input_dims=scan.dims)
     graph.set_display_operation("result", view)
     graph.replace("result", Recipe.bind(last, Follow("result")))
 
-    def filter_revision():
-        return next(
-            key
-            for key in graph.editable_history("result")
-            if isinstance(
-                graph.revision(key).producer.operation, GaussianFilterOperation
-            )
-        )
-
     graph.refresh("result")
-    key = filter_revision()
+    (key,) = [
+        key for key in graph.editable_history("result") if graph.has_display_filter(key)
+    ]
     assert graph.display_filter_for_edit("result", key) is None
     replacement = GaussianFilterOperation(sigma={"x": 3.0, "y": 2.0})
     graph.change_history(
@@ -8437,8 +8431,8 @@ def test_consumed_display_keeps_its_axes_during_history_changes(graph, action):
                 expected = expected.thin(y=2)
                 shown = graph.revision(current).producer.inputs[0][1]
             steps, _ = graph.history_block(shown)
-            assert len(steps) == 3
-            assert steps[1].operation == active
+            (step,) = steps
+            assert step.operation == view.with_operation(active)
             assert graph.has_display_filter(shown)
         xr.testing.assert_identical(graph.data(current), expected)
 
@@ -10042,19 +10036,24 @@ def test_workspace_tracks_readers_without_retaining_their_owners(graph):
 )
 def test_workspace_rejects_inconsistent_display_filter(graph, damage):
     from erlab._provenance._document import GraphDocument
-    from erlab._provenance._graph import DisplayFilter
     from erlab._provenance._operations import AssignAttrsOperation, TransposeOperation
+    from erlab._provenance._records import DisplayFilter
 
     data = xr.DataArray([[1, 2], [3, 4]], dims=("x", "y"))
     graph.add_source("scan", data)
     other = graph.add_source("other", data + 1)
-    view = DisplayFilter(AssignAttrsOperation(attrs={"view": 1}), data.T.dims)
+    view = DisplayFilter(
+        operation=AssignAttrsOperation(attrs={"view": 1}), input_dims=data.T.dims
+    )
     shown = graph.set_display_operation("scan", view)
     saved = GraphDocument.capture(graph).model_dump(mode="json")
     row = saved["revisions"][shown]
     if damage == "layout":
-        del row["display_layout"]
-    elif damage == "recipe":
+        del saved["calculations"][row["calculation"]]["operation"]["input_dims"]
+        with pytest.raises(ValueError, match="input_dims"):
+            GraphDocument.model_validate(saved)
+        return
+    if damage == "recipe":
         row["recipe"] = None
     elif damage == "calculation":
         applied = row["operands"][0][1]
@@ -10141,12 +10140,13 @@ def test_workspace_document_owns_its_operation_settings(graph):
         checkpoint=graph.data,
     )
     document.calculations[document.revisions[key].calculation].operation.attrs.clear()
-    document.calculations[document.revisions[shown].calculation].operation.attrs.clear()
-    assert document.revisions[shown].display_layout == ("x",)
+    view = document.display_filter("out")
+    view.operation.attrs.clear()
+    assert view.input_dims == ("x",)
     assert document.display_filter("out").operation.attrs == {}
     for owner in (graph, restored):
         assert owner.revision(key).producer.operation.attrs == {"kind": "raw"}
-        assert owner.revision(shown).producer.operation.attrs == {"view": 1}
+        assert owner.revision(shown).producer.operation == owner.display_filter("out")
         assert owner.display_filter_for_edit("out", shown).operation.attrs == {
             "view": 1
         }
