@@ -11449,7 +11449,7 @@ def test_rebuilt_tool_input_captures_follow_adoption(
                 assert tool.script_inputs == (binding,)
             else:
                 replacement = (
-                    manager._operations.replace_workspace(store.copy())
+                    manager._operations.replace_workspace(store.copy(), link_id=None)
                     if outcome == "rebind"
                     else contextlib.nullcontext()
                 )

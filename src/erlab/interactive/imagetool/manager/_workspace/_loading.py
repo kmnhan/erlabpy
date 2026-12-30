@@ -1470,7 +1470,12 @@ class _WorkspaceLoader:
             )
             return target
 
-        uid = self._manager._next_node_uid(saved_uid)
+        reserved_uid = (
+            saved_uid
+            if saved_uid is None or reserved_uids is None
+            else reserved_uids.get(saved_uid, saved_uid)
+        )
+        uid = self._manager._next_node_uid(reserved_uid)
         entry_locator = functools.partial(
             self._controller._locate_tool_code_trust_entries,
             uid=uid,
@@ -1513,16 +1518,11 @@ class _WorkspaceLoader:
                     )
                 )
             with _workspace_load_stage(profiler, "tool manager registration"):
-                reserved_uid = (
-                    saved_uid
-                    if saved_uid is None or reserved_uids is None
-                    else reserved_uids.get(saved_uid, saved_uid)
-                )
                 if parent_target is None:
                     target = self._manager.add_figuretool(
                         tool,
                         show=_workspace_dataset_window_visible(ds, "tool"),
-                        uid=reserved_uid,
+                        uid=uid,
                         snapshot_token=ds.attrs.get("manager_node_snapshot_token"),
                         source_snapshot_token=ds.attrs.get(
                             "manager_node_source_snapshot_token"
@@ -1536,7 +1536,7 @@ class _WorkspaceLoader:
                         parent_target,
                         input_nodes=None,
                         show=_workspace_dataset_window_visible(ds, "tool"),
-                        uid=reserved_uid,
+                        uid=uid,
                         snapshot_token=ds.attrs.get("manager_node_snapshot_token"),
                         source_snapshot_token=ds.attrs.get(
                             "manager_node_source_snapshot_token"
