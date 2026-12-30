@@ -7580,6 +7580,104 @@ unread Dask work with automatic computation disabled, no cursor tasks
 after a small automatic load, at most one pending Auto request per burst
 and a single evaluation of each shared Reload step.
 
+#### Results for section 81
+
+The first [workflow tests](../../tests/interactive/imagetool/manager/provenance/test_equivalent_workflows.py)
+at `7130b08f7` reproduced all five failures on the section 80 code.
+Of 24 cases, 15 failed and nine controls passed. All 64 cases passed
+at `45705cafb`. The tests execute exported Python and compare results
+with independent xarray expressions. They check dtype, values, dimensions,
+coordinates, names and attributes.
+
+| Decision | Check |
+| --- | --- |
+| Prepare the incoming frame | Open, Replace and Watch kept the first value at 101 after the file changed. The first reader returned 202. Moving the cursor started no Dask tasks. Duplicate kept explicit chunks with and without a prior reader. |
+| Bind the operands | Pasting A − B on C gave C − B (−28). Changing A left the result current. Changing the linked B made it stale. For ambiguous Python, Copy prompted once for the input to replace. |
+| Publish the image | Adding two published masks gave 2. The same comparison inside an expression stayed Boolean. Exporting a watched or released integer scan gave 35,000 instead of −30,536. |
+| Reload a selection | Removing a slice preserved both related results. The independent file still reloaded. Open, closed and restored calculations read each shared file once. Cancelling or changing the request during confirmation prevented file reads. |
+| Apply the display filter | Both transpose orders agreed after adding an axis for Update, Auto, Watch and Reload. An explicit transpose rejected a mismatched dimension list. |
+
+Open and Reload each chose the integer conversion once. Copy and
+restore reused that choice. Reload checked two files once each for
+twelve results, down from 24 checks. Renaming a hidden image read
+no signal data. With automatic computation disabled, unused watched frames
+started no Dask tasks.
+
+The full PyQt6 run passed 15,039 tests and skipped 15 platform, CUDA
+or optional dependency cases. Both bindings passed the same 5,119 tests
+in the 22 changed test modules. One extended PySide6 run crashed while
+Qt changed focus during garbage collection. The GoldTool test now uses
+the existing cleanup before fitting. All 1,030 tests passed in the same
+order. Ruff, mypy for source and scripts, the CI partition check, the
+HTML build and all 74 GitHub checks passed at `45705cafb`.
+
+The graph binds the selected operands for both Copy and Paste. Reload
+uses the same resolved steps for confirmation, grouping and execution.
+A filter records its input order without synthetic transposes.
+The clipboard reader converts versions 1–3 on input. Version 4 carries
+the bound selection. Compared with `a7c3d1279`, the Manager has 61 fewer lines,
+`_graph.py` has 107 fewer and production code has five fewer overall.
+
+#### Visibility saves
+
+The [display benchmark](../../scripts/benchmarks/provenance/display.py)
+ran on an M1 Pro with 16 GB of memory, Python 3.14.3 and offscreen
+PyQt6. Each row compares `2bd47e622` / `a7c3d1279` / `45705cafb`.
+The three builds took turns running first, second and third. Each
+process reopened the signed workspace twice, changed one window's
+visibility and saved 68 times. The table combines 192 observations
+per build and case after four warmup saves per process. Times measure
+Save through completion in ms. The last column gives the 95th percentile.
+
+| Inputs | Median | p95 |
+| --- | ---: | ---: |
+| Live, 64 | 3.17 / 3.24 / 3.34 | 3.73 / 3.84 / 4.62 |
+| Live, 384 | 3.32 / 3.63 / 3.59 | 3.95 / 4.64 / 4.59 |
+| Live, 1,536 | 3.47 / 3.67 / 3.62 | 4.44 / 4.90 / 4.64 |
+| Recorded, 64 | 3.21 / 3.41 / 3.51 | 3.78 / 4.10 / 4.28 |
+| Recorded, 384 | 3.54 / 3.46 / 3.51 | 5.04 / 5.11 / 5.11 |
+| Recorded, 1,536 | 3.47 / 3.23 / 3.31 | 4.82 / 3.76 / 4.07 |
+
+All 3,672 saves used the incremental path, including warmup. Compared
+with `a7c3d1279`, the median changed by −0.05 to +0.10 ms. The largest
+increase in p95 was about 0.8 ms for 64 live inputs.
+
+#### Paired saves for section 81
+
+The paired comparison used one process per build and alternated
+which build saved first. A second run used fresh processes in reverse
+order. Each row includes 256 pairs after warmup and compares
+`a7c3d1279` / `45705cafb` in ms. The last column gives the median of
+the differences within each pair. A positive change means section 81
+took longer.
+
+| Inputs | Median | p95 | Paired change |
+| --- | ---: | ---: | ---: |
+| Live, 64 | 4.00 / 3.95 | 7.27 / 6.62 | −0.05 |
+| Live, 384 | 4.00 / 3.96 | 5.05 / 4.74 | 0.00 |
+| Live, 1,536 | 4.08 / 4.18 | 6.63 / 5.59 | −0.02 |
+| Recorded, 64 | 3.79 / 3.75 | 4.55 / 4.57 | −0.02 |
+| Recorded, 384 | 3.74 / 3.74 | 4.44 / 4.35 | +0.03 |
+| Recorded, 1,536 | 3.70 / 3.71 | 4.88 / 4.64 | +0.03 |
+
+All 3,168 saves used the incremental path. The increase in p95 for
+64 live inputs did not repeat in the paired comparison. The median
+paired change stayed between −0.05 and +0.03 ms across all six cases.
+These measurements apply to visibility changes on this machine.
+
+#### Work and memory
+
+The [graph benchmark](../../scripts/benchmarks/provenance/graph.py) visited five
+entries and ran four calculations at both sizes. Across three runs the
+median refresh times were 0.58 ms at 1,000 entries and 0.55 ms at 10,000
+on both `a7c3d1279` and `45705cafb`. The [live probe](../../scripts/benchmarks/provenance/live.py)
+queued one Auto update and published once per burst with and without
+a filter. Both builds read zero signal chunks at capture and four for
+one plane of the 64 MiB and sparse 32 GiB arrays. In 12 measured
+[persistence cycles](../../scripts/benchmarks/provenance/persistence.py)
+per build, closing the workspace released all tracked arrays, jobs
+and cached revisions.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
