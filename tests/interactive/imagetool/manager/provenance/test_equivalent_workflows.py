@@ -524,6 +524,43 @@ def test_reload_shared_calculation_is_atomic(
         _assert_image(tools[indices[1]].data, (updated * 2).isel(z=4))
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_reload_checks_each_shared_file_once(
+    manager_context, qtbot, inputs, monkeypatch, closed
+):
+    import pathlib
+
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs)
+        tools = ToolsNamespace(manager)
+        for result in (tools[0] - tools[1], tools[0] + tools[1]):
+            tools.itool(result, manager=True, execute=False)
+        if closed:
+            manager.remove_imagetool(1)
+            manager.remove_imagetool(0)
+        graph = manager._operations.graph
+        expected = {tools[index].uid for index in ([2, 3] if closed else range(4))}
+        checked = []
+        reviewed = []
+        is_file = pathlib.Path.is_file
+
+        def check(path, *args, **kwargs):
+            if path in inputs:
+                checked.append(path)
+            return is_file(path, *args, **kwargs)
+
+        def cancel(windows, paths):
+            reviewed.append((set(windows), sorted(paths)))
+            return False
+
+        monkeypatch.setattr(pathlib.Path, "is_file", check)
+        monkeypatch.setattr(graph, "_read_file", lambda *_: pytest.fail("cancelled"))
+        ok, _ = graph.request_reloads((tools[2].uid, tools[3].uid), confirm=cancel)
+        assert not ok
+        assert reviewed == [(expected, sorted(map(str, inputs)))]
+        assert sorted(checked) == sorted(inputs)
+
+
 @pytest.mark.parametrize("origin", ["manager", "window", "disk", "tool", "tool-disk"])
 def test_reload_plans_the_accepted_read_once(
     qtbot, manager_context, monkeypatch, inputs, tmp_path, origin
