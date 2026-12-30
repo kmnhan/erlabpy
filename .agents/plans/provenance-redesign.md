@@ -56,6 +56,8 @@ defines how the graph enforces those rules when it publishes a change.
 [Section 80](#80-graph-ownership-from-request-to-installation) extends that
 boundary to the original request, the arrays read by calculations and the
 values installed in the windows.
+[Section 81](#81-single-ownership-of-calculation-semantics) removes the
+remaining differences between equivalent workflows.
 
 **Workspace compatibility runs in one direction.** The current Manager
 must open workspaces from supported releases and reopen its own saves.
@@ -7513,6 +7515,70 @@ Use the same three builds in the same order.
   On section 80 the worker exited after 30.3 s idle or within 0.44 s of
   shutdown. Cold startup is still expensive. Native calculations do not
   start this process.
+
+### 81. Single ownership of calculation semantics
+
+Review at `a7c3d1279` found five cases where a second interpretation
+changed the accepted array, the exported result or the scope of Reload.
+Decide once per incoming frame, selected operand, published revision or
+execution request. A new evaluation can make a new decision. A reader of
+an accepted result must use the recorded decision.
+
+1. **Start with failing tests.** Commit the five regressions before changing
+   production code. Give each case a working control. Use actual Manager
+   commands and independent xarray expressions. Execute the copied Python.
+   - Overwrite the backing file after replacing a small Dask frame. Expect
+     101 after reopening and 202 in the first dependent result. Compare
+     Open, Replace and watched updates with and without an existing reader.
+   - Paste A − B on C. Expect −28, including across Managers and from a
+     released workspace. Change the original and auxiliary inputs separately.
+   - Add two published masks. Expect 2 for native and external selections
+     and after promotion. For a released integer image expect 35,000
+     instead of −30,536. Keep a mask inside an expression Boolean.
+   - Reload two results of one calculation after a file loses a slice.
+     One reader fails. Both keep their revisions with the source open,
+     closed and closed before saving and reopening.
+   - Normalize along x, transpose and paste an operation. Add a dimension.
+     Compare with transposing before normalization for Update, Auto,
+     watched frames and Reload. An explicit transpose remains strict.
+2. **Admit frames and images once.** Use the same preparation for Open,
+   Replace and Watch. Honor automatic computation and explicit chunks.
+   Retaining a checkpoint must not choose the displayed storage policy.
+   Move the image conversion from the application to the revision.
+   Prepare images before dependent calculations read them. Replay and
+   export consume the recorded conversion at each image boundary. Retain
+   a checkpoint if a released producer cannot be recovered reliably.
+3. **Bind one selection.** Keep ordered arguments, roles and repeated uses
+   in the recorded selection. Use it for Python and Paste. Recover a
+   known released expression once. Preserve authored Python and its
+   approval. Require an explicit choice for an ambiguous input. Remove
+   native reconstruction through scripts and the second Manager dispatch.
+4. **Plan Reload once.** Resolve the selected targets together, including
+   closed inputs. Derive confirmation, shared work and transaction groups
+   from the steps to execute. Keep independent groups separate. Recheck
+   after approval and before publication. Reuse the evaluator, workers and
+   rollback. Delete the parallel grouping and file discovery traversals.
+5. **Retain a filter as one operation.** Record its input order. Resolve
+   compatible axes when evaluating the filter, including after Replace.
+   Remove synthetic transposes, their sentinel and reconstruction.
+6. **Check ownership.** Audit requests forward and readers backward.
+   Delete redundant paths. Keep released readers at admission. Add no
+   execution engine, dependency index, persistent plan cache or development
+   format fallback. Reduce production code overall.
+7. **Verify across workflows.** Combine origins, lifecycle, history,
+   persistence, update mode and storage in targeted pairs under both Qt
+   bindings. Check values, dtype, coordinates, names, attributes, recorded
+   and next inputs, Auto, errors, cancellation and superseded work. Include
+   Duplicate, Import, recovery and cases outside the original reproductions.
+   Review the diff and run the full checks and CI.
+
+Compare visibility saves at 64, 384 and 1,536 inputs against `a7c3d1279`
+and the section 80 baseline. Preserve incremental saves and comparable
+median and p95. A four-operation branch at 1,000 and 10,000 entries takes
+five visits and four evaluations. Require no hidden Rename reads, no
+unread Dask work with automatic computation disabled, no cursor tasks
+after a small automatic load, at most one pending Auto request per burst
+and a single evaluation of each shared Reload step.
 
 ## Review priorities
 
