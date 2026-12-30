@@ -22,7 +22,6 @@ from erlab._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager._workspace import _format
 from scripts.benchmarks.provenance._manager import manager_context
-from tests.interactive.imagetool.manager.helpers import legacy_script_inputs
 
 
 def _events():
@@ -50,9 +49,12 @@ def _prepare(manager, kind, width, rows):
     owners = ()
     if kind == "live":
         sources = [scan() for _ in names]
-        indices = [add(data) for data in sources]
-        inputs = legacy_script_inputs(manager, indices, input_names=names)
-        owners = tuple(manager._node_for_target(i).uid for i in indices)
+        nodes = [manager._node_for_target(add(data)) for data in sources]
+        inputs = tuple(
+            manager._lineage_controller._script_input_for_node(node, name=name)
+            for node, name in zip(nodes, names, strict=True)
+        )
+        owners = tuple(node.uid for node in nodes)
 
     def average(sources, inputs):
         spec = script(
@@ -200,7 +202,7 @@ if __name__ == "__main__":
     if args.windows < 1 or args.saves < 5:
         parser.error("Use at least one window and five saves.")
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    app.setQuitOnLastWindowClosed(False)
+    QtWidgets.QApplication.setQuitOnLastWindowClosed(False)
     with tempfile.TemporaryDirectory() as temp, manager_context() as manager:
         result = _measure(
             manager,
