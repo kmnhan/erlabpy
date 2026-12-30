@@ -639,6 +639,49 @@ def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
     )
 
 
+@pytest.mark.parametrize("route", ["preview", "derive"])
+def test_publish_mask_once_and_replay_the_visible_dtype(graph, monkeypatch, route):
+    from erlab._provenance._checkpoint import _ReadOnlyBuffer
+    from erlab._provenance._graph import DisplayFilter
+
+    class Mask(CallOperation):
+        def invocation(self):
+            return Call.method("astype", args=("bool",))
+
+    # Both the mask and the displayed image exceed the large buffer threshold.
+    scan = xr.DataArray(
+        np.eye(1024, dtype="float32"),
+        dims=("x", "eV"),
+        coords={"x": np.arange(1024, dtype="int32")},
+        attrs={"units": "counts"},
+    )
+    source = graph.add_source("scan", scan)
+    expected = scan.astype("float64")
+    if route == "preview":
+        view = DisplayFilter(Mask(), scan.dims)
+        preview = graph.preview_filter("scan", view)
+        xr.testing.assert_identical(preview.data, expected)
+        key = graph.set_display_operation("scan", view)
+    else:
+        allocations = []
+        capture = _ReadOnlyBuffer.__init__
+
+        def count(owner, values, *args, **kwargs):
+            capture(owner, values, *args, **kwargs)
+            allocations.append(owner._root.nbytes)
+
+        monkeypatch.setattr(_ReadOnlyBuffer, "__init__", count)
+        key = graph.derive("out", Recipe.bind(Mask(), Follow("scan")))
+        assert allocations == [expected.nbytes]
+    applied = graph.revision(key).producer
+    namespace = {"scan": scan}
+    exec(applied.code({source: "scan"}, output_name="result"), namespace)  # noqa: S102
+    for data in graph.data(key), applied.apply({source: scan}), namespace["result"]:
+        xr.testing.assert_identical(data, expected)
+        assert data.dtype == np.float64
+        assert data.x.dtype == np.int32
+
+
 def test_ordered_slots_and_applied_code_with_repeated_input(graph) -> None:
     from erlab._provenance._operations import ConcatOperation
 
@@ -10383,6 +10426,8 @@ def test_update_checks_new_axes_before_publishing(graph, choice):
 
 
 def test_document_owns_inputs_before_reading_an_image():
+    import json
+
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._model import full_data
     from erlab._provenance._operations import AssignAttrsOperation
@@ -10412,9 +10457,15 @@ def test_document_owns_inputs_before_reading_an_image():
             ),
         ),
     )
-    doc = GraphDocument.model_validate_json(
-        GraphDocument.capture(graph).model_dump_json()
-    )
+    saved = GraphDocument.capture(graph).model_dump_json()
+    plot = json.loads(saved)["declarations"]["plot"]
+    assert plot["inputs"][0] == {
+        "source": {"entry_id": "source"},
+        "name": "left",
+        "snapshot_token": frame,
+        "requires_live": True,
+    }
+    doc = GraphDocument.model_validate_json(saved)
     restored = ProvenanceGraph(snapshot_token=lambda uid, role: frame)
     doc.restore(
         restored,
