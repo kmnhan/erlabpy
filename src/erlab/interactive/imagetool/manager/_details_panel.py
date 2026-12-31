@@ -2060,17 +2060,11 @@ class _DetailsPanelController:
         targets = (*imagetool_targets, *selection_children)
         reload_action = self._manager.reload_action
         paths = (
-            [
-                next(
-                    self._manager._operations.graph.reload_paths(
-                        self._manager._node_for_target(target).uid
-                    ),
-                    None,
-                )
-                for target in targets
-            ]
+            self._manager._operations.graph.reload_preview(
+                tuple(self._manager._node_for_target(target).uid for target in targets)
+            )
             if not self._manager._selected_figure_uids()
-            else []
+            else ()
         )
         reload_relevant = bool(paths) and all(paths)
         reload_action.setVisible(reload_relevant)

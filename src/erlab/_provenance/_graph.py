@@ -43,7 +43,7 @@ from erlab._provenance._checkpoint import (
     readonly_data,
     same_input,
 )
-from erlab._provenance._model import failure_message, operation_context
+from erlab._provenance._model import FileLoadSource, failure_message, operation_context
 from erlab._provenance._records import (
     Application,
     Binding,
@@ -97,6 +97,7 @@ if typing.TYPE_CHECKING:
         _ProvenanceStepRef,
     )
     from erlab._provenance._operations import (
+        ExtensionRoutineOperation,
         ImageToolSelectionSourceBinding,
         RenameOperation,
         TransposeOperation,
@@ -776,9 +777,42 @@ def _producer_outputs(
 class _ReloadScope:
     """The windows and files reached by one disk request, in plan order."""
 
+    resources: ReplayResources | None = None
     windows: dict[str, None] = field(default_factory=dict)
     files: dict[str, None] = field(default_factory=dict)
     derived: bool = False
+    checked: set[tuple[str, str, str, str]] = field(default_factory=set)
+    issue: str | None = None
+
+    def check(self, step: ToolProvenanceOperation | FileLoad | FileLoadSource) -> None:
+        """Look up only the extensions the selected calculation will call."""
+        if self.resources is None or self.issue is not None:
+            return
+        kind: typing.Literal["routine", "loader"]
+        if isinstance(step, FileLoad | FileLoadSource):
+            call = step._captured if isinstance(step, FileLoad) else step.replay_call
+            if call is None or call.kind != "extension_loader":
+                return
+            script, digest, kind, name = (
+                call.target,
+                typing.cast("str", call.source_hash),
+                "loader",
+                typing.cast("str", call.capability_id),
+            )
+        elif getattr(step, "op", None) == "extension_routine":
+            routine = typing.cast("ExtensionRoutineOperation", step)
+            script, digest, kind, name = (
+                routine.script_name,
+                routine.source_hash,
+                "routine",
+                routine.routine_id,
+            )
+        else:
+            return
+        key = script, digest, kind, name
+        if key not in self.checked:
+            self.checked.add(key)
+            self.issue = self.resources.extension_problem(script, digest, kind, name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -7709,10 +7743,11 @@ class ProvenanceGraph:
         from erlab._provenance._replay import ResolvedReplayInput
         from erlab._provenance._trust import script_replay_source_input_names
 
-        if self._resources is not None and (
-            reason := self._resources.extension_problem(uid)
-        ):
-            return reason
+        extensions = _ReloadScope(self._resources)
+        for operation in spec.operations:
+            extensions.check(operation)
+        if extensions.issue is not None:
+            return extensions.issue
         if spec.kind == "file" or spec.file_load_source is not None:
             reason = self.file_problem(spec, "this step")
             if reason or spec.kind == "file":
@@ -8208,7 +8243,7 @@ class ProvenanceGraph:
                 if confirm is not None and any(map(self.needs_editor, selected)):
                     # An editor accepts its inputs between native batches. Review
                     # the entire selection before even the first batch can run.
-                    scope = _ReloadScope()
+                    scope = _ReloadScope(self._resources)
                     for uid, children in selected.items():
                         scope.windows.update(dict.fromkeys(children))
                         if uid not in scope.windows and (
@@ -8377,12 +8412,14 @@ class ProvenanceGraph:
                     raise CancelledError
             groups = tuple(plan.reload_groups(batch, prerequisites))
             if self._resources is not None:
-                scope = _ReloadScope()
+                scope = _ReloadScope(self._resources)
                 for group in groups:
                     if group.plan is None:
                         raise RuntimeError("Missing the selected calculations")
                     paths = self._collect_reload(group.plan, scope)
-                    if issue := self._reload_problem(group.entries, paths):
+                    if issue := scope.issue or self._reload_problem(
+                        group.entries, paths
+                    ):
                         self._resources.show_reload_problem(issue)
                         raise CancelledError
                     if confirm is not None and not paths:
@@ -8403,8 +8440,9 @@ class ProvenanceGraph:
             return None
         return self._resources.initial_file(uid)
 
-    def _step_files(self, step: _Action) -> Iterator[str]:
+    def _step_files(self, step: _Action, scope: _ReloadScope) -> Iterator[str]:
         if isinstance(step, FileLoad):
+            scope.check(step)
             yield step.source.path
         elif isinstance(step, CheckpointStep):
             if step.session_file is not None:
@@ -8420,29 +8458,53 @@ class ProvenanceGraph:
             def resolved(item: ScriptInput, used: set[int] = used) -> bool:
                 return not item.follow_source or id(item) in used
 
-            yield from self.checkpoints.file_paths(step.spec, skip_producer=resolved)
+            for item in self.checkpoints.history(step.spec, skip_producer=resolved):
+                scope.check(item)
+                if isinstance(item, FileLoad):
+                    yield item.source.path
+                elif isinstance(item, FileLoadSource):
+                    yield item.path
 
     def _collect_reload(self, plan: _Plan, scope: _ReloadScope) -> dict[str, None]:
         paths: dict[str, None] = {}
         for outputs, step in plan.steps:
-            if isinstance(outputs[0], Pin) or isinstance(step, Pin):
+            binding = outputs[0]
+            if isinstance(binding, Pin):
+                # Most pins already have a value. A standalone result can
+                # instead require reconstruction of an omitted operand.
+                if isinstance(step, Application):
+                    scope.check(step.operation)
+                elif isinstance(step, tuple) and callable(step[1]):
+                    producer = plan.sources[binding.revision_id].record.producer
+                    if isinstance(producer, FileLoad):
+                        scope.check(producer)
+                continue
+            if isinstance(step, Pin):
                 continue
             for key in outputs:
                 if isinstance(key, Follow):
                     scope.windows[key.entry_id] = None
             if isinstance(step, Recipe):
+                scope.check(step._captured.operation)
                 scope.derived |= step._captured.operation.frame_action() not in (
                     "layout",
                     "storage",
                 )
             elif isinstance(step, _ToolStep):
                 scope.derived = True
+                for operand in step.entry.tracked_inputs:
+                    if not operand.target:
+                        for operation in operand.selection:
+                            scope.check(operation)
+                applied = self.tool_application(step.entry.entry_id)
+                for operation in self._tool_calculation_steps(step, applied) or ():
+                    scope.check(operation)
             elif isinstance(step, CheckpointStep) and step.spec is not None:
                 scope.derived |= step.spec.kind != "file" or any(
                     item.operation.frame_action() not in ("layout", "storage")
                     for item in step.spec.steps
                 )
-            for path in self._step_files(step):
+            for path in self._step_files(step, scope):
                 paths[path] = None
         scope.files.update(paths)
         return paths
@@ -8452,7 +8514,7 @@ class ProvenanceGraph:
     ) -> str | None:
         """Include declared callback operands as well as accepted calculations."""
         if scope is None:
-            scope = _ReloadScope()
+            scope = _ReloadScope(self._resources)
         uid = self.reload_target(uid)
         scope.windows[uid] = None
         if (inputs := self.editor_inputs(uid)) is not None:
@@ -8466,7 +8528,7 @@ class ProvenanceGraph:
         else:
             paths = dict.fromkeys(self._initial_paths(uid))
             scope.files.update(paths)
-        return self._reload_problem((uid,), paths)
+        return scope.issue or self._reload_problem((uid,), paths)
 
     def _initial_paths(self, uid: str) -> Iterator[str]:
         if (local := self._session_file(uid)) is not None:
@@ -8488,6 +8550,31 @@ class ProvenanceGraph:
         else:
             yield from self._initial_paths(uid)
 
+    def reload_preview(self, targets: Sequence[str]) -> tuple[str | None, ...]:
+        """Find a first file per selected result in one topological pass."""
+        roots = tuple(map(self.reload_target, targets))
+        paths: dict[Binding, str | None] = {}
+        selected = []
+        for uid in dict.fromkeys(roots):
+            if uid in self and not self.needs_editor(uid):
+                selected.append(Follow(uid))
+            else:
+                paths[Follow(uid)] = next(self.reload_paths(uid), None)
+        if selected:
+            plan = self._plan(selected[0], additional=selected[1:], mode="reload")
+            preview = _ReloadScope()
+            for outputs, step in plan.steps:
+                if isinstance(outputs[0], Pin) or isinstance(step, Pin):
+                    continue
+                path = next(
+                    (paths[key] for key in _step_inputs(step) if paths.get(key)), None
+                )
+                if path is None:
+                    path = next(self._step_files(step, preview), None)
+                for key in outputs:
+                    paths[key] = path
+        return tuple(paths.get(Follow(uid)) for uid in roots)
+
     def has_reload_file(self, uid: str) -> bool:
         return next(self.reload_paths(uid), None) is not None
 
@@ -8496,10 +8583,6 @@ class ProvenanceGraph:
     ) -> str | None:
         calculations = []
         for uid in targets:
-            if self._resources is not None and (
-                problem := self._resources.extension_problem(uid)
-            ):
-                return problem
             if self.has_calculation(uid):
                 calculations.append(self._entries[uid])
             elif problem := self._initial_reload_problem(uid):
@@ -9473,6 +9556,21 @@ class ProvenanceGraph:
             approvals.extend(entries)
         return capability
 
+    def _tool_calculation_steps(
+        self, step: _ToolStep, applied: Application | None
+    ) -> tuple[ToolProvenanceOperation, ...] | None:
+        entry = step.entry
+        operations = step.operations
+        if (
+            step.operations is None
+            and applied is not None
+            and entry.recalculate
+            and not entry.preview_unavailable
+        ):
+            _, setup = self._tool_setup(applied, entry.tracked_inputs)
+            operations = (*setup, applied.operation)
+        return operations
+
     def _evaluate_tool(
         self, uid: str, step: _ToolStep, evaluation: _Evaluation
     ) -> Iterator[_Work]:
@@ -9494,15 +9592,7 @@ class ProvenanceGraph:
                     item, raw, approvals=evaluation.approvals
                 )
             inputs.append(item)
-        operations = step.operations
-        if (
-            step.operations is None
-            and applied is not None
-            and entry.recalculate
-            and not entry.preview_unavailable
-        ):
-            _, setup = self._tool_setup(applied, entry.tracked_inputs)
-            operations = (*setup, applied.operation)
+        operations = self._tool_calculation_steps(step, applied)
         calculation = None
         if operations:
             operands = tool_operands(inputs, operations[-1].input_slots())
@@ -10120,7 +10210,11 @@ class ProvenanceGraph:
         self, operands: Collection[Pin | EarlierStep], scope: _ReloadScope | None
     ) -> str | None:
         plan, _ = self._retained_plan(operands, set())
-        paths = self._collect_reload(plan, scope or _ReloadScope())
+        if scope is None:
+            scope = _ReloadScope(self._resources)
+        paths = self._collect_reload(plan, scope)
+        if scope.issue:
+            return scope.issue
         for path in paths:
             if not pathlib.Path(path).is_file():
                 return f"Restore the missing file {path!r}, then reload."

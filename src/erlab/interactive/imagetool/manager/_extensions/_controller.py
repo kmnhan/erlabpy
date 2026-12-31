@@ -1513,19 +1513,6 @@ class _ExtensionController(QtCore.QObject):
         )
         return tuple(self._resolve_requirement(item) for item in requirements)
 
-    def unavailable_reason_for_node(self, node_uid: str) -> str | None:
-        """Return why extension-dependent replay is disabled for one node."""
-        for requirement in self.collect_workspace_requirements():
-            if node_uid not in requirement.referencing_nodes:
-                continue
-            resolved = self._resolve_requirement(requirement)
-            if resolved.state != "ready":
-                return (
-                    f"Extension {requirement.script_name!r} is {resolved.state}. "
-                    "Open Workspace Requirements for details."
-                )
-        return None
-
     def _resolve_requirement(
         self, requirement: _WorkspaceScriptRequirement
     ) -> _ResolvedWorkspaceRequirement:

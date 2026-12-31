@@ -846,8 +846,20 @@ class _ManagedOperations(QtCore.QObject):
             else node.persistence_provenance_spec
         )
 
-    def extension_problem(self, uid: str) -> str | None:
-        return self.manager._extensions.unavailable_reason_for_node(uid)
+    def extension_problem(
+        self,
+        script: str,
+        digest: str,
+        kind: typing.Literal["routine", "loader"],
+        name: str,
+    ) -> str | None:
+        status = self.manager._extensions.capability_status(script, digest, kind, name)
+        if status == "ready":
+            return None
+        return (
+            f"Extension {script!r} is unavailable ({status}). "
+            "Open Workspace Requirements for details."
+        )
 
     def file_problem(self, spec: ToolProvenanceSpec, label: str) -> str | None:
         return self.manager._lineage_controller._file_load_source_unavailable_reason(

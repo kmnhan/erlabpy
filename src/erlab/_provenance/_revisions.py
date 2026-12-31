@@ -1432,9 +1432,12 @@ class _ProvenanceRevisionStore:
         source: str | ToolProvenanceSpec | Iterable[ScriptInput] | None,
         *,
         primary_only: bool = False,
+        skip_producer: Callable[[ScriptInput], bool] | None = None,
     ) -> Iterator[ToolProvenanceOperation | FileLoad | FileLoadSource]:
         """Read each recorded operation once, including the inputs to Python."""
-        for _, step in self.walk_history(source, primary_only=primary_only):
+        for _, step in self.walk_history(
+            source, primary_only=primary_only, skip_producer=skip_producer
+        ):
             if isinstance(step, ScriptInput):
                 if relative := step.parsed_source_spec():
                     yield from relative.operations
