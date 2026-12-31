@@ -889,13 +889,19 @@ _FrameKey = typing.TypeVar("_FrameKey")
 
 def incoming_frames(
     steps: Iterable[tuple[tuple[_FrameKey, ...], _Action | ToolProvenanceSpec | None]],
-) -> set[_FrameKey]:
-    """Apply the threshold at the end of each file's local layout, before filters."""
-    from erlab._provenance._model import ToolProvenanceSpec
+    *,
+    requested: Iterable[_FrameKey] = (),
+) -> tuple[set[_FrameKey], dict[_FrameKey, _FrameKey]]:
+    """Locate complete frames and the branches that still need their raw input."""
+    from erlab._provenance._document import script_input_revisions
+    from erlab._provenance._model import ToolProvenanceSpec, _SourceViewOperation
 
     frames: set[_FrameKey] = set()
-    internal: set[object] = set()
+    consumed: set[object] = set(requested)
+    extended: dict[_FrameKey, _FrameKey] = {}
     for outputs, step in steps:
+        if isinstance(step, CheckpointStep | _ToolStep):
+            consumed.update(_step_inputs(step))
         if isinstance(step, CheckpointStep) and step.session_file is None:
             step = step.spec
         if isinstance(step, FileLoad | CheckpointStep) or (
@@ -910,16 +916,30 @@ def incoming_frames(
             call = step._captured if isinstance(step, Recipe) else step
             action = call.operation.frame_action()
             parent = call.inputs[0][1]
-            if action and not isinstance(parent, Follow) and parent in frames:
-                internal.add(parent)
+            if (
+                (action or isinstance(call.operation, _SourceViewOperation))
+                and not isinstance(parent, Follow)
+                and parent in frames
+            ):
+                extended.update(
+                    dict.fromkeys(outputs, typing.cast("_FrameKey", parent))
+                )
                 if action != "storage":
                     frames.update(outputs)
-    return frames.difference(internal)
+            else:
+                consumed.update(key for _, key in call.inputs)
+        elif isinstance(step, ToolProvenanceSpec):
+            consumed.update(script_input_revisions(step))
+    # A shared file can feed both an ordinary calculation and a local layout.
+    # Only the former consumes a complete frame. The latter needs the raw chunks.
+    return frames.difference(extended.values()), {
+        child: parent for child, parent in extended.items() if parent in consumed
+    }
 
 
 @dataclass
 class _Plan:
-    root: Binding
+    requested: tuple[Binding, ...]
     mode: _Mode
     steps: tuple[tuple[tuple[Binding, ...], _Action], ...]
     sources: dict[str, _StoredRevision]
@@ -928,7 +948,11 @@ class _Plan:
     images: set[Binding]
     recorded_files: dict[Binding, FileVersion]
     blocked: tuple[str, ...]
-    computed: set[Binding] = field(default_factory=set)
+    computed: set[Binding]
+
+    @property
+    def root(self) -> Binding:
+        return self.requested[0]
 
     def stale_checkpoints(self) -> tuple[str, ...]:
         return tuple(
@@ -1003,7 +1027,7 @@ class _Plan:
             observed = {key.entry_id: self.observed[key.entry_id] for key in followers}
             plan = replace(
                 self,
-                root=Follow(entries[0]),
+                requested=tuple(map(Follow, entries)),
                 steps=steps,
                 observed=observed,
                 blocked=tuple(key for key in self.blocked if key in observed),
@@ -10654,6 +10678,7 @@ class ProvenanceGraph:
             )
         images: set[Binding] = set()
         recorded_files: dict[Binding, FileVersion] = {}
+        computed: set[Binding] = set()
         requested: dict[Binding, _Action] = {root: recipe} if recipe is not None else {}
         if intermediates:
             requested.update(intermediates.items())
@@ -10810,7 +10835,11 @@ class ProvenanceGraph:
                     if isinstance(binding, Follow)
                     else binding.revision_id
                 )
-                producer_id = self._revisions[revision_id].producer_id
+                previous = self._revisions[revision_id]
+                # Only a fresh file read can change an accepted storage choice.
+                if mode != "reload" and previous.record.computed:
+                    computed.add(binding)
+                producer_id = previous.producer_id
                 producer_ids[binding] = producer_id
                 identity = producer_id, binding in images, recorded_files.get(binding)
                 producers.setdefault(identity, []).append(binding)
@@ -10849,7 +10878,7 @@ class ProvenanceGraph:
                     for sibling in outputs:
                         shared[sibling] = ()
         return _Plan(
-            root,
+            (root, *additional),
             mode,
             tuple(steps),
             sources,
@@ -10858,6 +10887,7 @@ class ProvenanceGraph:
             images,
             recorded_files,
             tuple(blocked),
+            computed,
         )
 
     def _evaluate(
@@ -10883,11 +10913,15 @@ class ProvenanceGraph:
         """Pause before a worker, then continue with its staged result."""
         threshold = 0
         compute = plan.computed
+        branches: dict[Binding, Binding] = {}
+        raw_frames: dict[Binding, EarlierStep] = {}
         if plan.mode == "reload":
             if self._resources is not None:
                 threshold = self._resources.compute_threshold()
             if threshold:
-                compute = incoming_frames(plan.steps)
+                compute, branches = incoming_frames(
+                    plan.steps, requested=plan.requested
+                )
             # Closed file selections can share a scan even when their recipes
             # are separate programs. Keep single-use scans out of the cache.
             paths = Counter(
@@ -10898,6 +10932,7 @@ class ProvenanceGraph:
             result.files.shared_scans = {
                 path: {} for path, count in paths.items() if count > 1
             }
+        shared = set(branches.values())
         generation = self._generation
         for outputs, step in plan.steps:
             binding = outputs[0]
@@ -10948,7 +10983,8 @@ class ProvenanceGraph:
                 self._evaluate_checkpoint(
                     result, binding, step, threshold if binding in compute else 0
                 )
-                continue
+                if binding not in shared:
+                    continue
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
                 values = {node: result.values[Pin(node)][1] for _, node in step.inputs}
@@ -10958,6 +10994,12 @@ class ProvenanceGraph:
                     plan.sources[revision_id].record.restore_image(value),
                 )
             else:
+                if (
+                    isinstance(step, Recipe)
+                    and binding in branches
+                    and (source := raw_frames.get(branches[binding]))
+                ):
+                    step = step._with_inputs((("data", source),))
                 try:
                     yield from self._evaluate_step(
                         result,
@@ -10981,6 +11023,21 @@ class ProvenanceGraph:
                     )
                     raise MissingFileSource(step.source, displayed, exc) from exc
             for binding in outputs:
+                if binding in shared:
+                    from erlab._provenance._files import _should_auto_compute
+
+                    key, value = result.values[binding]
+                    if _should_auto_compute(value, threshold):
+                        source = raw_frames[binding] = EarlierStep(key)
+                        result.values[source] = key, value
+                        view = self._program_view(source)
+                        ready = self._stage_revision(
+                            result,
+                            view,
+                            view._captured.application((("data", key),)),
+                            computed=True,
+                        )
+                        result.values[binding] = ready, protected_data(value.compute())
                 if (
                     isinstance(binding, Follow)
                     and binding.role == "displayed"

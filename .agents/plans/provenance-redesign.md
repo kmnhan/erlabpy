@@ -7789,6 +7789,27 @@ went first for both Show and Hide. The median paired difference ranged
 from −0.07 to +0.16 ms across the six cases. The workload and machine
 affect these timings. The tests enforce the work counts.
 
+#### Shared file inputs and confirmed Reload selections
+
+Independent checks at `00c38e3f9` exposed two gaps in the preceding results.
+The first regression run reproduced 11 failures and passed five controls
+on each Qt binding. The follow-up checks include the next Update, a second
+Reload, nested callbacks and a pending worker.
+
+- A file revision can supply a complete image to one operand and the input
+  to Chunk on another. Keep the raw array for local layout operations.
+  When these uses meet, give the complete image its own source view. Apply
+  the size threshold to that view. Record the choice so Update and exported
+  Python use the same chunks. Check both operand orders with open and
+  closed inputs, after reopening a workspace and in a standalone ImageTool.
+- Keep the confirmed files and window IDs for the duration of the request.
+  Check the entire native plan after the dialog. After each callback, check
+  the next plan against the confirmed selection before reading. This also
+  applies to retained calculations and additional callbacks. A changed
+  selection stops further work. An editor that has already accepted an
+  update keeps it. Wait for any pending calculation in the selection
+  before asking for confirmation.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

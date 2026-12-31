@@ -629,18 +629,13 @@ def reload_recorded_history(
 ) -> tuple[xr.DataArray, ToolProvenanceSpec]:
     """Read fresh files for an exported ImageTool using the native frame policy."""
     from erlab._provenance._files import _should_auto_compute
-    from erlab._provenance._graph import incoming_frames
 
-    history = recorded.for_reload()
+    history, frames = recorded.for_reload()
     spec = history.as_spec()
     graph = compile_replay_graph(
         spec, trusted_user_code=True, structured_file_replay=True
     )
     keys = graph._recorded[id(history)]
-    frames = incoming_frames(
-        ((row.revision_id,), row.producer or history.scripts.get(row.revision_id))
-        for row in history.lineage()
-    )
     prepared = {keys[key]: key for key in frames}
 
     def accept(key: str, data: xr.DataArray) -> None:

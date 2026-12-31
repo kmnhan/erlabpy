@@ -21,6 +21,7 @@ from erlab._provenance._graph import (
     _Publication,
     _StoredRevision,
     checkpoint_history,
+    incoming_frames,
     recorded_ancestry,
 )
 from erlab._provenance._model import (
@@ -648,16 +649,24 @@ class RecordedHistory(_Record):
             tuple(rows), {key: name}, input_names=self.input_names, scripts=self.scripts
         ).as_spec()
 
-    def for_reload(self) -> RecordedHistory:
+    def for_reload(self) -> tuple[RecordedHistory, set[str]]:
         """Bind a new set of revisions to the files selected by an explicit Reload."""
         from erlab._provenance._files import _capture_loader_file, _file_loader
+        from erlab._provenance._model import _SourceViewOperation
 
         (root,) = self.roots
+        lineage = self.lineage(root)
+        frames, branches = incoming_frames(
+            ((row.revision_id,), row.producer or self.scripts.get(row.revision_id))
+            for row in lineage
+        )
+        shared = set(branches.values())
+        raw: dict[str, str] = {}
         keys: dict[str, str] = {}
         rows = []
         scripts = {}
         files: dict[str, FileVersion] = {}
-        for row in self.lineage(root):
+        for row in lineage:
             old = row.revision_id
             key = keys[old] = uuid.uuid4().hex
             producer = row.producer
@@ -672,7 +681,10 @@ class RecordedHistory(_Record):
                     files[path] = version
                 backing = files[path]
             elif isinstance(producer, Application):
-                inputs = tuple((slot, keys[parent]) for slot, parent in producer.inputs)
+                inputs = tuple(
+                    (slot, raw[parent] if old in branches else keys[parent])
+                    for slot, parent in producer.inputs
+                )
                 producer = replace(producer, inputs=inputs)
             elif old in self.scripts:
                 scripts[key] = detached_script(
@@ -689,12 +701,22 @@ class RecordedHistory(_Record):
                     computed=False,
                 )
             )
-        return RecordedHistory.capture(
+            if old in shared:
+                raw[old] = key
+                view = Application(
+                    _SourceViewOperation(source_kind="full_data"), (("data", key),)
+                )
+                keys[old] = uuid.uuid4().hex
+                rows.append(DataRevision(keys[old], view, False))
+        history = RecordedHistory.capture(
             tuple(rows),
             {keys[root]: self.roots[root]},
             scripts=scripts,
-            input_names={keys[k]: v for k, v in self.input_names.items() if k in keys},
+            input_names={
+                raw.get(k, keys[k]): v for k, v in self.input_names.items() if k in keys
+            },
         )
+        return history, {keys[k] for k in frames | shared}
 
     def as_spec(self) -> ToolProvenanceSpec:
         """Expose the final operation through the public tool interface."""
