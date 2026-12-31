@@ -2368,6 +2368,155 @@ def _history_window(data):
     return itool(data, manager=False, execute=False)
 
 
+def _copy_calculations(manager, index):
+    manager.tree_view.clearSelection()
+    select_tools(manager, [index])
+    manager._update_info()
+    rows = [
+        item
+        for item in metadata_items(manager.metadata_derivation_list)
+        if item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE).operation
+    ]
+    select_metadata_items(manager, rows)
+    clipboard = QtWidgets.QApplication.clipboard()
+    clipboard.clear()
+    menu = manager._build_metadata_derivation_menu()
+    action = manager._metadata_copy_selected_action
+    assert action.isEnabled()
+    trigger_menu_action(menu, action)
+    assert clipboard.mimeData().hasFormat(
+        manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+    )
+    return clipboard.text()
+
+
+@pytest.mark.parametrize(
+    ("b_index", "c_index"), [(1, 2), (2, 1)], ids=["B-first", "C-first"]
+)
+@pytest.mark.parametrize("auto", [False, True], ids=["update", "auto"])
+def test_paste_uses_the_same_input_for_both_destinations(
+    manager_context, qtbot, b_index, c_index, auto
+):
+    a = xr.DataArray(np.full((3, 4), 11.0), dims=("x", "y"), name="scan")
+    b = xr.full_like(a, 5)
+    c = xr.full_like(a, -23)
+    with manager_context() as manager:
+        for scan in (a, b, c) if b_index < c_index else (a, c, b):
+            manager.add_imagetool(_history_window(scan), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] - tools[b_index], manager=True, execute=False)
+        code = _copy_calculations(manager, 3)
+        copied = _exec_generated_code(code, {"data": c, "other": b})
+        xr.testing.assert_identical(copied["derived"], c - b)
+        graph = manager._operations.graph
+        b_image, c_image = tools[b_index], tools[c_index]
+        original = graph.current_revision(b_image.uid)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [1, 2])
+        manager._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(b_image.data, b - b)
+        xr.testing.assert_identical(c_image.data, c - b)
+        assert not graph.followed_entries(b_image.uid)
+        assert graph.followed_entries(c_image.uid) == {b_image.uid}
+        assert not graph.is_stale(b_image.uid)
+        assert graph.is_stale(c_image.uid)
+        recorded = graph.revision(graph.source_revision(c_image.uid)).producer
+        assert dict(recorded.inputs)["other"] == original
+        assert dict(graph.update_inputs(c_image.uid))["other"] == Follow(b_image.uid)
+        revised = graph.current_revision(b_image.uid)
+        assert dict(graph.next_inputs(c_image.uid))["other"] == revised
+        if auto:
+            graph.set_auto(c_image.uid, enabled=True)
+            qtbot.wait_until(lambda: not graph.is_stale(c_image.uid))
+        else:
+            assert manager._operations.update(c_image.uid)
+        xr.testing.assert_identical(c_image.data, c - (b - b))
+        assert not graph.is_stale(c_image.uid)
+        refreshed = graph.revision(graph.source_revision(c_image.uid)).producer
+        assert dict(refreshed.inputs)["other"] == revised
+        xr.testing.assert_identical(tools[3].data, a - b)
+        assert graph.is_stale(tools[3].uid)
+
+
+@pytest.mark.usefixtures("approve_pasted_code")
+@pytest.mark.parametrize("operand", ["repeated", "secondary", "primary"])
+@pytest.mark.parametrize("route", ["copy", "paste"])
+def test_copy_selected_released_mask_in_native_calculation(
+    manager_context, tmp_path, monkeypatch, operand, route
+):
+    from tests.interactive.imagetool.manager.workspace._support import (
+        _released_workspace,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    scan = xr.DataArray(
+        np.arange(20, dtype=np.float32).reshape(4, 5),
+        coords={"x": np.arange(4.0), "y": np.arange(5.0)},
+        name="scan",
+    )
+    for offset in (1, 5):
+        (scan + offset).to_netcdf(f"input-{offset}.nc", engine="h5netcdf")
+    path = _released_workspace(tmp_path, "v3.30.1-console-images")
+    target = scan - 7
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        tools = ToolsNamespace(manager)
+        mask = tools[3]
+        xr.testing.assert_identical(mask.data, (scan + 1 > 2).astype(float))
+        index = manager.ntools
+        if operand == "repeated":
+            total = mask + mask
+            expected = (target > 2).astype(float) * 2
+        elif operand == "secondary":
+            total = tools[1] + mask
+            expected = target + (scan + 1 > 2).astype(float)
+        else:
+            total = mask + tools[1]
+            expected = (target > 2).astype(float) + (scan + 5)
+        tools.itool(total, manager=True, execute=False)
+        code = _copy_calculations(manager, index)
+        if route == "copy":
+            payload = manager_details_panel._provenance_step_clipboard_payload(
+                QtWidgets.QApplication.clipboard().mimeData()
+            )
+            selection = payload.spec
+            names = selection.history.source_names(
+                selection.lineage(), selected_only=True
+            )
+            other = scan + (5 if operand == "primary" else 1)
+            namespace = {
+                name: target if key == selection.primary else other
+                for key, name in names.items()
+            }
+            copied = _exec_generated_code(code, namespace)
+            xr.testing.assert_identical(copied["derived"], expected)
+            assert len(names) == (1 if operand == "repeated" else 2)
+            return
+
+        def fail_paste(_title, error, **_kwargs):
+            raise error
+
+        monkeypatch.setattr(
+            manager._provenance_edit_controller, "_show_failed", fail_paste
+        )
+        destination = manager.add_imagetool(_history_window(target), show=False)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [destination])
+        manager._paste_provenance_steps_from_clipboard()
+        xr.testing.assert_identical(tools[destination].data, expected)
+        graph = manager._operations.graph
+        expected_sources = {
+            "primary": {tools[1].uid},
+            "secondary": {tools[0].uid},
+            "repeated": set(),
+        }
+        assert (
+            graph.followed_entries(tools[destination].uid) == expected_sources[operand]
+        )
+
+
 def test_selected_addition_uses_current_alignment(manager_context, monkeypatch):
     left = xr.DataArray(
         np.arange(6.0).reshape(2, 3), coords={"y": [0, 1], "x": [0, 1, 2]}

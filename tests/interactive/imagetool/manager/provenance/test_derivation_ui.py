@@ -124,6 +124,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 from tests.interactive.imagetool.manager.helpers import (
     metadata_items,
+    open_netcdf_scans,
     publish_legacy_result,
     select_calculations,
     select_child_tool,
@@ -258,6 +259,100 @@ def test_reopened_results_share_unchanged_chunked_scan(
             (item,) = manager._node_for_target(index).provenance_spec.replay_inputs
             assert item.revision_id == original
         _assert_arrays_stored_once(workspace, scan)
+
+
+@pytest.mark.parametrize("menu", ["imagetool", "manager"])
+def test_detached_arithmetic_reload_confirms_before_reading(
+    manager_context, qtbot, tmp_path, monkeypatch, menu
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.h5"
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 3, manager=True, execute=False)
+        changed = (scan + 10).assign_coords(x=[1.0, 2.0, 3.0])
+        changed.to_netcdf(path, engine="h5netcdf")
+        lineage = manager._lineage_controller
+        monkeypatch.setattr(
+            lineage, "_prompt_incompatible_reload_commit", lambda _: "new"
+        )
+        tools[1].tool.slicer_area.reload()
+        graph = manager._operations.graph
+        fork = tools[2]
+        assert not graph.followed_entries(fork.uid)
+        xr.testing.assert_identical(fork.data, changed * 3)
+        latest = changed - 7
+        latest.to_netcdf(path, engine="h5netcdf")
+        if menu == "manager":
+            manager.tree_view.clearSelection()
+            select_tools(manager, [2])
+            manager._update_actions()
+            action = manager.reload_action
+        else:
+            fork.tool.menuBar().menu_dict["fileMenu"].aboutToShow.emit()
+            action = fork.tool.slicer_area.reload_act
+        assert action.isVisible()
+        assert action.isEnabled()
+
+        read = Mock(wraps=graph._read_file)
+        confirm = Mock(return_value=False)
+        monkeypatch.setattr(graph, "_read_file", read)
+        monkeypatch.setattr(lineage, "confirm_disk_reload", confirm)
+        action.trigger()
+        confirm.assert_called_once_with((fork.uid,), (str(path),))
+        read.assert_not_called()
+        xr.testing.assert_identical(fork.data, changed * 3)
+        confirm.return_value = True
+        action.trigger()
+        assert confirm.call_count == 2
+        read.assert_called_once()
+        xr.testing.assert_identical(fork.data, latest * 3)
+        xr.testing.assert_identical(tools[0].data, scan)
+        xr.testing.assert_identical(tools[1].data, scan * 3)
+        assert not graph.followed_entries(fork.uid)
+
+
+def test_selection_reload_preflight_only_visits_requested_calculations(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.h5"
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        tools = ToolsNamespace(manager)
+        for index in range(4):
+            tools.itool(tools[index] + 1, manager=True, execute=False)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [1, 2, 3])
+        graph = manager._operations.graph
+        plan = Mock(wraps=graph._plan)
+        scans = Mock(wraps=manager._extensions.collect_workspace_requirements)
+        confirm = Mock(return_value=False)
+        monkeypatch.setattr(graph, "_plan", plan)
+        monkeypatch.setattr(
+            manager._extensions, "collect_workspace_requirements", scans
+        )
+        monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        manager._update_actions()
+        assert manager.reload_action.isEnabled()
+        manager.reload_action.trigger()
+        confirm.assert_called_once()
+        windows, files = confirm.call_args.args
+        assert set(windows) == {tools[index].uid for index in range(4)}
+        assert files == (str(path),)
+        # At most one plan for the preview and one for the actual command.
+        reloads = [
+            call for call in plan.call_args_list if call.kwargs.get("mode") == "reload"
+        ]
+        assert len(reloads) <= 2
+        scans.assert_not_called()
 
 
 @pytest.mark.parametrize("inline", [False, True])

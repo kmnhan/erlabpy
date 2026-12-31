@@ -5356,6 +5356,57 @@ def test_callback_refreshes_through_an_earlier_calculation(
             assert graph.dependency_status(uid) == "current"
 
 
+@pytest.mark.parametrize("menu", ["tool", "manager", "shortcut"])
+def test_callback_reload_confirms_both_files_before_reading(
+    manager_context, qtbot, tmp_path, monkeypatch, menu
+):
+    paths = [tmp_path / name for name in ("scan.nc", "weights.nc")]
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    weights = (scan * 2).rename("weights")
+    scan.to_netcdf(paths[0], engine="h5netcdf")
+    weights.to_netcdf(paths[1], engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, paths)
+        tool = _ManagedSumTool(scan, weights)
+        uid = manager.add_childtool(
+            tool, script_inputs={"data": 0, "weights": 1}, show=False
+        )
+        manager.tree_view.clearSelection()
+        select_child_tool(manager, uid)
+        if menu == "manager":
+            manager._update_actions()
+            action = manager.reload_action
+        else:
+            if menu == "tool":
+                tool._tool_file_menu.aboutToShow.emit()
+            action = tool.reload_data_action
+        assert action.isVisible()
+        assert action.isEnabled()
+        updated = scan + 10, weights - 3
+        for path, data in zip(paths, updated, strict=True):
+            data.to_netcdf(path, engine="h5netcdf")
+        reads = _track_scan_reads(manager, monkeypatch)
+        reviews = []
+        source, secondary = (manager._node_for_target(index) for index in (0, 1))
+        files = sorted(map(str, paths))
+
+        def confirm(windows, paths):
+            reviews.append((set(windows), sorted(paths), reads.copy()))
+            return accept
+
+        monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        for accept in (False, True):
+            action.trigger()
+            assert reviews == [({uid, source.uid, secondary.uid}, files, [])]
+            reviews.clear()
+            assert sorted(reads) == (files if accept else [])
+            left, right = updated if accept else (scan, weights)
+            xr.testing.assert_identical(source.current_source_data(), left)
+            xr.testing.assert_identical(secondary.current_source_data(), right)
+            xr.testing.assert_identical(tool.tool_data, left + right)
+            assert tool.source_state == "fresh"
+
+
 def test_callback_reloads_a_scan_once_for_direct_and_earlier_inputs(
     manager_context, qtbot, tmp_path, monkeypatch
 ):
@@ -11840,6 +11891,114 @@ def test_workspace_reader_layout_is_private(manager_context, tmp_path, shown, ch
                 xr.testing.assert_identical(bound, expected)
                 assert area.displayed_data.chunks == bound.chunks == scan.chunks
             _reopen_history(manager, 0, path)
+
+
+@pytest.mark.parametrize("command", ["replace", "reload"])
+@pytest.mark.parametrize(
+    ("storage", "rows", "next_rows"),
+    [
+        ("auto", 128, 512),
+        ("auto", 512, 128),
+        ("chunk", 512, 128),
+        ("compute", 512, 640),
+    ],
+)
+def test_fresh_frame_storage_after_duplicate_and_reopen(
+    qtbot,
+    manager_context,
+    tmp_path,
+    monkeypatch,
+    request,
+    command,
+    storage,
+    rows,
+    next_rows,
+):
+    def scan(height):
+        return xr.DataArray(
+            np.arange(height * 256.0).reshape(height, 256), dims=("x", "y"), name="scan"
+        )
+
+    original, incoming = scan(rows), scan(next_rows) + 5
+    path = tmp_path / "scan.h5"
+    original.to_netcdf(path, engine="h5netcdf")
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    with manager_context() as manager:
+        erlab.interactive.options[option] = 1
+        reader = _MultiFileHandler(
+            manager, [path], xr.open_dataarray, {"engine": "h5netcdf", "chunks": {}}
+        )
+        with qtbot.waitSignal(reader.sigFinished):
+            reader.start()
+        area = manager.get_imagetool(0).slicer_area
+        assert area.data_chunked == (original.nbytes >= 1_000_000)
+        if storage == "chunk":
+            area._set_chunks({"x": 32})
+        elif storage == "compute":
+            area.compute_act.trigger()
+
+        def check(data, expected):
+            chunks = None
+            if storage == "chunk":
+                chunks = expected.chunk({"x": 32}).chunks
+            elif storage == "auto" and expected.nbytes >= 1_000_000:
+                chunks = expected.chunk().chunks
+            assert data.chunks == chunks
+            xr.testing.assert_identical(data.compute(), expected)
+
+        # The accepted layout must survive a different threshold during exact replay.
+        erlab.interactive.options[option] = 0 if original.nbytes < 1_000_000 else 2
+        copy = manager.duplicate_imagetool(0)
+        check(manager.get_imagetool(copy).slicer_area.displayed_data, original)
+        _reopen_history(manager, copy, tmp_path / "layout.itws")
+        area = manager.get_imagetool(copy).slicer_area
+        check(area.displayed_data, original)
+        erlab.interactive.options[option] = 1
+        if command == "replace":
+            area.replace_source_data(incoming.chunk())
+        else:
+            replacement = tmp_path / "updated.h5"
+            incoming.to_netcdf(replacement, engine="h5netcdf")
+            replacement.replace(path)
+            monkeypatch.setattr(
+                manager._lineage_controller,
+                "_prompt_incompatible_reload_commit",
+                lambda _: "replace",
+            )
+            area.reload()
+        check(area.displayed_data, incoming)
+        graph = manager._operations.graph
+        uid = manager._node_for_target(copy).uid
+        check(graph.data(graph.current_revision(uid)), incoming)
+
+
+def test_disabled_auto_compute_on_replacement_of_computed_file(
+    manager_context, tmp_path, request
+):
+    import dask.array as da
+    from dask import delayed
+
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    scan = xr.DataArray(np.arange(24.0).reshape(6, 4), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        erlab.interactive.options[option] = 1
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        area = manager.get_imagetool(0).slicer_area
+        _open_in_place(area, path, chunked=True)
+        assert not area.data_chunked
+        values = da.from_delayed(
+            delayed(np.add)(scan.values, 5), shape=scan.shape, dtype=scan.dtype
+        )
+        incoming = scan.copy(data=values).chunk({"x": 2})
+        area.replace_source_data(incoming, auto_compute=False)
+        assert area.displayed_data.chunks == incoming.chunks
+        xr.testing.assert_identical(area.displayed_data.compute(), scan + 5)
 
 
 @pytest.mark.parametrize("in_place", [False, True])

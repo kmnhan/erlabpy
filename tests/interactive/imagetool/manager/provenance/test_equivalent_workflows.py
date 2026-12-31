@@ -597,6 +597,100 @@ def test_paste_mask_between_calculations(
         _assert_image(tools[dest].data, expected)
 
 
+def _duplicate_with_two_views(manager, *, transpose=True, copy_first=False):
+    tools = ToolsNamespace(manager)
+    tools.itool(tools[0] * 2, manager=True, execute=False)
+    copy = manager.duplicate_imagetool(1)
+    manager.get_imagetool(1).slicer_area.apply_filter_operation(
+        NormalizeOperation(dims=("x",), mode="min")
+    )
+    if transpose:
+        manager.get_imagetool(copy).slicer_area.transpose_main_image()
+    if copy_first:
+        root = QtCore.QModelIndex()
+        assert manager.tree_view._model._apply_moves(None, [(2, 1)], root, root)
+    return tools
+
+
+@pytest.mark.parametrize("mode", ["update", "auto", "watch"])
+def test_update_keeps_the_duplicates_own_display(manager_context, qtbot, mode):
+    with manager_context() as manager:
+        if mode == "watch":
+            manager._data_watched_update("scan", "kernel", _scan())
+        else:
+            itool(_scan(), manager=True, execute=False)
+        tools = _duplicate_with_two_views(manager)
+        tools.itool(tools[2] - tools[1], manager=True, execute=False)
+        graph = manager._operations.graph
+        for i in (1, 2, 3):
+            graph.set_auto(tools[i].uid, enabled=mode != "update")
+        scan = _scan(11) ** 2
+        if mode == "watch":
+            manager._data_watched_update("scan", "kernel", scan)
+        else:
+            manager._data_replace([scan], [0])
+        uid = tools[3].uid
+        if mode == "update":
+            assert graph.is_stale(uid)
+            assert manager._operations.update(uid)
+        else:
+            qtbot.wait_until(lambda: not graph.is_stale(uid))
+        filtered = (scan - scan.min("x")) * 2
+        _assert_image(tools[1].data, filtered)
+        _assert_image(tools[2].data, scan.T * 2)
+        _assert_image(tools[3].data, scan.T * 2 - filtered)
+        assert not any(graph.is_stale(tools[i].uid) for i in (1, 2, 3))
+
+
+@pytest.mark.parametrize("copy_first", [False, True])
+def test_reload_duplicate_views_after_reopen(
+    manager_context, qtbot, inputs, tmp_path, accept_dialog, copy_first
+):
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs[:1])
+        tools = _duplicate_with_two_views(manager, copy_first=copy_first)
+        for reopen, scan in ((False, _scan(11) ** 2), (True, _scan(21) ** 2)):
+            if reopen:
+                _reopen(manager, tmp_path / "views.itws")
+            manager.tree_view.clearSelection()
+            select_tools(manager, [1, 2])
+            assert manager.tree_view.selected_imagetool_indices == (
+                [2, 1] if copy_first else [1, 2]
+            )
+            revised = tmp_path / "next.nc"
+            scan.to_netcdf(revised, engine="h5netcdf")
+            revised.replace(inputs[0])
+            accept_dialog(manager.reload_action.trigger)
+            _assert_image(tools[1].data, (scan - scan.min("x")) * 2)
+            _assert_image(tools[2].data, scan.T * 2)
+
+
+@pytest.mark.parametrize("copy_first", [False, True])
+def test_open_as_new_keeps_both_independent_duplicates(
+    manager_context, qtbot, inputs, tmp_path, accept_dialog, copy_first
+):
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs[:1])
+        tools = _duplicate_with_two_views(
+            manager, transpose=False, copy_first=copy_first
+        )
+        graph = manager._operations.graph
+        before = [graph.entry(tools[i].uid) for i in range(3)]
+        manager.tree_view.clearSelection()
+        select_tools(manager, [1, 2])
+        scan = _scan(11).isel(x=slice(1, None)) ** 2
+        revised = tmp_path / "next.nc"
+        scan.to_netcdf(revised, engine="h5netcdf")
+        revised.replace(inputs[0])
+        # Confirm the read, then accept Open as New for the changed coordinates.
+        accept_dialog(manager.reload_action.trigger, chained_dialogs=2)
+        assert manager.ntools == 5
+        assert [graph.entry(tools[i].uid) for i in range(3)] == before
+        original, copy = (4, 3) if copy_first else (3, 4)
+        _assert_image(tools[original].data, (scan - scan.min("x")) * 2)
+        _assert_image(tools[copy].data, scan * 2)
+
+
 @pytest.mark.parametrize("lifetime", ["open", "closed", "reopened"])
 @pytest.mark.parametrize("slices", [3, 6])
 def test_reload_shared_calculation_is_atomic(

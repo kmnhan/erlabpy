@@ -102,8 +102,10 @@ from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     open_netcdf_scans,
     publish_legacy_result,
+    select_calculations,
     select_tools,
     set_transform_launch_mode,
+    trigger_menu_action,
 )
 from tests.interactive.imagetool.manager.provenance._common import (
     _add_file_replay_tool,
@@ -4731,6 +4733,75 @@ def test_exported_python_edit_isolates_writes_and_local_names():
     xr.testing.assert_identical(namespace["combined"], xr.DataArray([3, 2]))
     xr.testing.assert_identical(namespace["apply_step"], xr.DataArray([1, 2]))
     xr.testing.assert_identical(namespace["apply_step_"], xr.DataArray([3, 4]))
+
+
+@pytest.mark.parametrize("route", ["full", "selected", "paste"])
+def test_edited_expression_keeps_the_original_for_the_next_step(
+    manager_context, accept_dialog, monkeypatch, route
+):
+    from erlab.interactive._code_trust import _ui
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    source = xr.DataArray(np.full((3, 4), 4.0), dims=("x", "y"), name="scan")
+    expected = source.clip(min=0, max=2) + source
+    monkeypatch.setattr(_ui, "confirm_code_trust", lambda *_args, **_kwargs: True)
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(source.copy(), manager=False, execute=False), show=False
+        )
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [1])
+        manager._update_info()
+        select_calculations(manager, 0)
+
+        def edit(dialog):
+            assert isinstance(dialog, provenance_editors._ScriptCodeEditDialog)
+            dialog.code_edit.setPlainText("np.clip(data, 0, 2, out=data.values)")
+
+        menu = manager._build_metadata_derivation_menu()
+        action = manager._metadata_edit_step_action
+        assert action.isEnabled()
+        accept_dialog(lambda: trigger_menu_action(menu, action), pre_call=edit)
+        xr.testing.assert_identical(tools[0].data, source)
+        tools.itool(tools[1] + tools[0], manager=True, execute=False)
+        xr.testing.assert_identical(tools[2].data, expected)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [2])
+        manager._update_info()
+        select_calculations(manager, 0, 1)
+        menu = manager._build_metadata_derivation_menu()
+        if route == "full":
+            copied = []
+            monkeypatch.setattr(
+                erlab.interactive.utils, "copy_to_clipboard", copied.append
+            )
+            monkeypatch.setattr(
+                manager._details_panel, "_checkpoint_name", lambda *_: "data"
+            )
+            trigger_menu_action(menu, manager._metadata_copy_full_action)
+            code = copied.pop()
+        else:
+            clipboard = QtWidgets.QApplication.clipboard()
+            clipboard.clear()
+            trigger_menu_action(menu, manager._metadata_copy_selected_action)
+            code = clipboard.text()
+        original = source.copy()
+        if route == "paste":
+            index = manager.add_imagetool(
+                itool(original, manager=False, execute=False), show=False
+            )
+            manager.tree_view.clearSelection()
+            select_tools(manager, [index])
+            manager._paste_provenance_steps_from_clipboard()
+            result = tools[index].data
+            assert not manager._operations.graph.followed_entries(tools[index].uid)
+        else:
+            result = _exec_generated_code(code, {"data": original})["derived"]
+        xr.testing.assert_identical(result, expected)
+        xr.testing.assert_identical(original, source)
+        xr.testing.assert_identical(tools[0].data, source)
 
 
 @pytest.mark.parametrize(

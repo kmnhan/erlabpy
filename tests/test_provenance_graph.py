@@ -7907,6 +7907,113 @@ def test_reload_destination_conflict_preserves_independent_publication(
     xr.testing.assert_identical(graph.data(fork), xr.DataArray(19))
 
 
+@pytest.mark.parametrize("targets", [("scan", "cut"), ("cut", "scan")])
+def test_duplicate_file_read_rolls_back_both_views_on_failure(file_graph, targets):
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._operations import IselOperation, NormalizeOperation
+
+    graph, path, load, reads = file_graph
+    graph.derive("scan", load)
+    EntryBranch(graph, {"scan": "cut"}).attach({})
+    graph.replace("cut", Recipe.bind(IselOperation(kwargs={"dim_0": 1}), Follow("cut")))
+    graph.set_display_operation("scan", NormalizeOperation(dims=("dim_0",), mode="min"))
+    before = [graph.entry(uid) for uid in targets]
+    (group,) = graph.plan_reloads(targets)
+    assert set(group.entries) == set(targets)
+
+    # A shorter scan can update the first view but has no second sample.
+    xr.DataArray([10.0]).to_netcdf(path, engine="h5netcdf")
+    with pytest.raises(IndexError):
+        graph.reload(targets[0], additional=targets[1:])
+    assert reads == [str(path)] * 2
+    assert [graph.entry(uid) for uid in targets] == before
+
+    scan = xr.DataArray([7.0, 11.0])
+    scan.to_netcdf(path, engine="h5netcdf")
+    graph.reload(targets[0], additional=targets[1:])
+    assert reads == [str(path)] * 3
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("scan")), scan - scan.min()
+    )
+    xr.testing.assert_identical(
+        graph.data(graph.current_revision("cut")), scan.isel(dim_0=1)
+    )
+    assert group.also_open == group.entries[1:]
+
+
+@pytest.mark.parametrize("original", ["raw", "filter", "transpose", "both"])
+@pytest.mark.parametrize("copy", ["raw", "filter", "transpose", "both"])
+@pytest.mark.parametrize("original_role", ["source", "displayed"])
+@pytest.mark.parametrize("copy_role", ["source", "displayed"])
+@pytest.mark.parametrize("copy_first", [False, True])
+def test_duplicate_views_keep_independent_operands(
+    graph, original, copy, original_role, copy_role, copy_first
+):
+    from erlab._provenance._duplicate import EntryBranch
+    from erlab._provenance._operations import (
+        ArithmeticOperation,
+        NormalizeOperation,
+        TransposeOperation,
+    )
+
+    scan = xr.DataArray(
+        np.arange(12, dtype=np.float32).reshape(3, 4),
+        coords={"x": [1, 2, 3], "y": [4, 5, 6, 7]},
+        name="scan",
+    )
+    graph.add_source("scan", scan)
+    graph.derive("original", Recipe.bind(Scale(2), Follow("scan")))
+    EntryBranch(graph, {"original": "copy"}).attach({})
+    views = {"original": (original, "x"), "copy": (copy, "y")}
+    for uid, (view, dim) in views.items():
+        if view in ("transpose", "both"):
+            graph.apply_layout({uid: TransposeOperation()})
+        if view in ("filter", "both"):
+            graph.set_display_operation(
+                uid, NormalizeOperation(dims=(dim,), mode="min")
+            )
+
+    left, right = Follow("original", original_role), Follow("copy", copy_role)
+    if copy_first:
+        left, right = right, left
+    graph.derive(
+        "difference", Recipe.bind(ArithmeticOperation(symbol="-"), left, other=right)
+    )
+    slots = (("data", left), ("other", right))
+    for frame, update in enumerate((graph.refresh, graph.reload), start=1):
+        incoming = (scan + frame) ** 2
+        graph.adopt_checkpoint("scan", f"frame{frame}", incoming)
+        assert graph.is_stale("difference")
+        with patch.object(
+            Scale, "apply", autospec=True, side_effect=Scale.apply
+        ) as run:
+            key = update("difference")
+        run.assert_called_once()
+
+        expected = {}
+        revisions = {}
+        for uid, (view, dim) in views.items():
+            raw = incoming.T * 2 if view in ("transpose", "both") else incoming * 2
+            shown = raw - raw.min(dim) if view in ("filter", "both") else raw
+            expected[Follow(uid, "source")] = raw
+            expected[Follow(uid)] = shown
+            revisions[Follow(uid, "source")] = graph.source_revision(uid)
+            revisions[Follow(uid)] = graph.current_revision(uid)
+            xr.testing.assert_identical(graph.data(graph.source_revision(uid)), raw)
+            xr.testing.assert_identical(graph.data(graph.current_revision(uid)), shown)
+            assert not graph.is_stale(uid)
+        xr.testing.assert_identical(graph.data(key), expected[left] - expected[right])
+        used = tuple((slot, revisions[source]) for slot, source in slots)
+        assert (
+            graph.revision(key).producer.inputs
+            == graph.next_inputs("difference")
+            == used
+        )
+        assert tuple(graph.recorded_inputs("difference")) == slots
+        assert tuple(graph.update_inputs("difference")) == slots
+        assert not graph.is_stale("difference")
+
+
 @pytest.mark.parametrize("edited", [False, True])
 def test_repeated_producer_compares_nested_coordinate_selections(
     graph, monkeypatch, edited
