@@ -7810,6 +7810,64 @@ Reload, nested callbacks and a pending worker.
   update keeps it. Wait for any pending calculation in the selection
   before asking for confirmation.
 
+### 83. Exclusive graph ownership
+
+Baseline `c8805b1f2`. The native graph binds operands, evaluates calculations
+and accepts revisions. Consumers supply external inputs, choose destinations
+and present accepted values. The notebook renderer cannot execute a graph.
+Released documents and public replay functions enter through adapters.
+
+0. **Independent tests first.** Reproduce all eight problems before changing
+   production code. Compare with independent array expressions and passing
+   controls. Save the baseline work counts and timings. Review each milestone
+   before starting the next and record the evidence below.
+1. **A. Ordered operands.** Keep each input origin and applied revision
+   together. Select the same ordered uses for Paste and Python, including
+   distinct windows that share a revision, repeated names and fixed values.
+   Admit a live auxiliary selection as operations on the raw input. A
+   resolved fallback already supplies the selected array. Check a reversed
+   correction, a selected plane, and A − B + C after B and C diverge.
+   Remove revision-only binding and redundant code generation.
+2. **B. Incoming images and standalone Reload.** Use one image policy for
+   fresh frames, including dropped layouts and explicit storage. Stage
+   each shared raw read once. Give an eager branch a view where another
+   branch needs the raw chunks. Keep independent opens distinct. Admit
+   portable calculations to the native evaluator without a Manager. Retire
+   the standalone history rewrite and value observer. Verify 2,001 × 100
+   after a float32 file becomes int16, the reverse conversion, consecutive
+   reloads, storage, read counts, closed windows and workspace restoration.
+3. **C. One executable graph.** Retain the public replay functions and
+   released readers. Admit their calculations and opaque Python blocks
+   with their approved owners, namespace and operand order. Remove the
+   second graph interpreter, rebuild pass and execution through emitted
+   notebook code. Preserve multiline literals in copied Python. Verify
+   exclusion of both bad detector channels, isolation, cancellation,
+   authorization, intermediate lifetime, migration and exact replay.
+4. **D. Callback inputs.** Resolve all named inputs, including closed
+   inputs, in the graph. Supply the values to a callback together. Remove
+   per-operand dispatch and separate retained evaluation. Preserve Reload
+   intent and confirmed scope across real callback and worker pauses.
+   Check participating file versions before invocation and acceptance.
+   Keep unrelated groups independent. A rejected callback cannot publish
+   descendants. Arbitrary external side effects cannot be rolled back.
+   Verify nested closed weights, a file replacement between reads,
+   deferred completion, failure, Auto and manual requests through both menus.
+5. **E. Ownership and performance.** Restrict consumers to permitted
+   interfaces and test the boundary with unavailable alternative paths.
+   Exercise deliberately incorrect implementations in temporary copies.
+   Have independent reviewers challenge the corrected workflows. Compare
+   the combined production diff including replacements. Target at least
+   600 net lines removed without moving the complexity to another module.
+   Add no persistent cache, parallel operand registry or second scheduler.
+
+Measure Reload through confirmation on branches and chains of 16, 32 and
+64. Keep the graph work at five visits and four evaluations for 1,000 and
+10,000 entries. Compare signed incremental visibility saves at 64, 384
+and 1,536 inputs. Check live acquisition, eager and lazy arrays, memory
+and file opens. Alternate baseline and candidate runs under the same
+conditions. Use both Qt bindings for affected workflows. Run repository
+checks and check CI on the pushed head.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
