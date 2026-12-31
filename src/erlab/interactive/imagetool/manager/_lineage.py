@@ -469,18 +469,6 @@ class _LineageController:
         """Let one graph request plan all prerequisites of a manual update."""
         return self._manager._operations.update(uid, if_needed=True)
 
-    def _resume_pending_source_refreshes(
-        self,
-        uid: str,
-        *,
-        require_self_refresh: bool = False,
-    ) -> bool:
-        return self._manager._operations.graph.resume_source_refreshes(
-            uid,
-            self._manager._operations.update,
-            require_self_refresh=require_self_refresh,
-        )
-
     def show_selected(self) -> None:
         """Show selected windows."""
         index_list = self._manager._selected_imagetool_targets()

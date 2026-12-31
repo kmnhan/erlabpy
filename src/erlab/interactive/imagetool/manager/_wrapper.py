@@ -2912,52 +2912,13 @@ class _ManagedWindowNode(QtCore.QObject):
 
     def _handle_tool_data_changed(self) -> None:
         """Handle sigDataChanged from tools that use output callbacks."""
-        manager = self.manager
-        if self._suspend_descendant_signal_propagation:
-            return
-        if manager._operations.graph.source_refresh_queued(self.uid, self.uid):
-            manager._queue_idle_work(
-                ("tool-source-rerun", self.uid),
-                functools.partial(self._resume_tool_source_refresh, self.uid),
-            )
-            return
+        if not self._suspend_descendant_signal_propagation:
+            self.graph.editor_changed(self.uid, self._publish_tool_data)
+
+    def _publish_tool_data(self) -> None:
         self._sync_tool_provenance_revision()
-        manager._mark_node_data_dirty(self.uid)
+        self.manager._mark_node_data_dirty(self.uid)
         self._advance_snapshot_token(defer_refresh=True)
-        self._queue_tool_data_refresh()
-
-    def _queue_tool_data_refresh(self) -> None:
-        self.manager._queue_idle_work(
-            ("tool-data-refresh", self.uid),
-            functools.partial(self._flush_tool_data_changed, self.uid),
-        )
-
-    def _resume_tool_source_refresh(self, uid: str) -> None:
-        """Resume a queued self-refresh after its prior callback has returned."""
-        if uid != self.uid:
-            return
-        manager = self._manager()
-        if manager is None or not erlab.interactive.utils.qt_is_valid(manager):
-            return
-        if manager._tool_graph.nodes.get(self.uid) is not self:
-            return
-        if manager._lineage_controller._resume_pending_source_refreshes(self.uid):
-            return
-        self._handle_tool_data_changed()
-
-    def _flush_tool_data_changed(self, uid: str) -> None:
-        if uid != self.uid:
-            return
-        manager = self._manager()
-        if manager is None or not erlab.interactive.utils.qt_is_valid(manager):
-            return
-        if manager._tool_graph.nodes.get(self.uid) is not self:
-            return
-        tool_window = self.tool_window
-        if tool_window is None:
-            return
-        if self.graph.source_state(uid) == "fresh":
-            manager._lineage_controller._resume_pending_source_refreshes(self.uid)
 
     @QtCore.Slot(bool)
     def _handle_tool_source_refresh_aborted(self, resume_pending: bool) -> None:
@@ -2977,7 +2938,7 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         if self._suspend_descendant_signal_propagation:
             return
-        manager._lineage_controller._resume_pending_source_refreshes(
+        self.graph.resume_source_refreshes(
             self.uid,
             require_self_refresh=True,
         )

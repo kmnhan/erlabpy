@@ -528,6 +528,20 @@ _ReloadDestination: typing.TypeAlias = Callable[
 ]
 
 
+@dataclass(slots=True, eq=False)
+class _Request:
+    """Share accepted results across the groups of one user action."""
+
+    done: set[str] = field(default_factory=set)
+    approved: _ReloadScope | None = None
+    reads: dict[str, FileReads] = field(default_factory=dict)
+    pending: set[str] = field(default_factory=set)
+
+    def accept(self, entries: Iterable[str], files: FileReads) -> None:
+        self.done.update(entries)
+        self.reads.update(dict.fromkeys(entries, files))
+
+
 @dataclass(frozen=True, slots=True)
 class _Update:
     """Keep the requested selection and destination policy across worker pauses."""
@@ -536,15 +550,13 @@ class _Update:
     mode: typing.Literal["refresh", "reload"]
     is_cancelled: Callable[[], bool] | None = None
     choose_destination: _ReloadDestination | None = None
-    reloaded_uids: set[str] = field(default_factory=set)
+    request: _Request = field(default_factory=_Request)
     additional: tuple[str, ...] = ()
     also_open: tuple[str, ...] = ()
     automatic: bool = False
     submitted: _ToolStep | CheckpointStep | None = None
     confirm: _ConfirmReload | None = None
-    approved: _ReloadScope | None = None
     editor: InputPlan | None = None
-    reads: dict[str, FileReads] | None = None
 
 
 @dataclass(slots=True)
@@ -561,11 +573,7 @@ class _PreparedUpdate:
 
     def committed(self) -> None:
         """Finish the whole command before notifying any of its views."""
-        self.command.reloaded_uids.update(self.result.entries)
-        if self.command.reads is not None:
-            self.command.reads.update(
-                dict.fromkeys(self.result.entries, self.result.files)
-            )
+        self.command.request.accept(self.result.entries, self.result.files)
         self.resources.close()
 
     def inputs_current(self, graph: ProvenanceGraph) -> bool:
@@ -833,7 +841,6 @@ class _ReloadScope:
     derived: bool = False
     checked: set[tuple[str, str, str, str]] = field(default_factory=set)
     issue: str | None = None
-    confirm: _ConfirmReload | None = None
 
     def require_covered(self, current: _ReloadScope) -> None:
         """Reject any file or window added after confirmation."""
@@ -2194,6 +2201,9 @@ class _Publication:
             if graph._source_state_changed is not None:
                 for uid in dict.fromkeys(self.notify):
                     notify_after_commit(graph._source_state_changed, uid)
+        for uid in self.accepted:
+            if uid in graph._pending_refreshes and not graph.needs_editor(uid):
+                graph._post(functools.partial(graph._resume_if_fresh, uid))
         if self.auto:
             graph._queue_auto(self.auto)
 
@@ -8163,7 +8173,6 @@ class ProvenanceGraph:
         if_needed: bool,
         continuations: tuple[str, ...],
         reloaded_uids: set[str] | None,
-        approved: _ReloadScope | None = None,
     ) -> bool:
         """Use the accepted calculation or the entry's initial declaration."""
         host = self._resources
@@ -8174,7 +8183,6 @@ class ProvenanceGraph:
                 (uid,),
                 reloaded=reloaded_uids,
                 continuations=continuations,
-                approved=approved,
             )
             return success
         if not self.has_calculation(uid):
@@ -8216,11 +8224,9 @@ class ProvenanceGraph:
                             "reload" if reload else "refresh",
                             automatic=automatic,
                             additional=continuations,
-                            reloaded_uids=set()
-                            if reloaded_uids is None
-                            else reloaded_uids,
-                            approved=approved,
-                            reads={},
+                            request=_Request(
+                                set() if reloaded_uids is None else reloaded_uids
+                            ),
                         )
                     )
                 )
@@ -8233,9 +8239,13 @@ class ProvenanceGraph:
     def _refresh_editor(self, command: _Update) -> bool | None:
         """Run only opaque prerequisites separately. Native operands share one plan."""
         host = self._resources
-        uid, done = command.entry_id, command.reloaded_uids
+        uid, request = command.entry_id, command.request
+        done, approved = request.done, request.approved
         if uid in done:
             return True
+        if uid in request.pending:
+            # This request already supplied the inputs. Only its readers wait.
+            return None
         if host is None or uid in self._updating_editors or not host.open_window(uid):
             return False
         if host.editor_busy(uid):
@@ -8254,7 +8264,7 @@ class ProvenanceGraph:
             ):
                 self.discard_source_refreshes((uid,), failed=True)
                 return False
-            scope = _ReloadScope(host) if command.approved is not None else None
+            scope = _ReloadScope(host) if approved is not None else None
             batch = self.plan_inputs(
                 inputs,
                 target_node_uid=uid,
@@ -8262,9 +8272,9 @@ class ProvenanceGraph:
                 mode=command.mode,
                 scope=scope,
             )
-            if command.approved is not None and scope is not None:
+            if approved is not None and scope is not None:
                 scope.windows[uid] = None
-                command.approved.require_covered(scope)
+                approved.require_covered(scope)
             if batch.unavailable_reason:
                 self.discard_source_refreshes((uid,), failed=True)
                 return False
@@ -8303,10 +8313,10 @@ class ProvenanceGraph:
                     done if command.mode == "reload" else None,
                     resources,
                 )
-                if command.approved is not None:
+                if approved is not None:
                     actual = _ReloadScope()
                     self._collect_reload(plan, actual)
-                    command.approved.require_covered(actual)
+                    approved.require_covered(actual)
                 batch = batch._replace(
                     operands={
                         source: selected[operand]
@@ -8342,7 +8352,6 @@ class ProvenanceGraph:
         reloaded: set[str] | None = None,
         continuations: Sequence[str] = (),
         confirm: _ConfirmReload | None = None,
-        approved: _ReloadScope | None = None,
     ) -> tuple[bool, bool]:
         """Report success and whether any dependents had to wait."""
         host = self._resources
@@ -8363,17 +8372,14 @@ class ProvenanceGraph:
 
         done = set() if reloaded is None else reloaded
         unchanged: set[str] = set()
-        callbacks = any(map(self.needs_editor, selected))
-        reads: dict[str, FileReads] | None = {} if callbacks else None
+        request = _Request(done)
         success, skipped = True, False
         try:
             with host.prepare_inputs() as resources:
-                if approved is not None:
-                    confirm = approved.confirm
-                elif confirm is not None and callbacks:
+                if confirm is not None and any(map(self.needs_editor, selected)):
                     # An editor accepts its inputs between native batches. Review
                     # the entire selection before even the first batch can run.
-                    scope = _ReloadScope(self._resources, confirm=confirm)
+                    scope = _ReloadScope(self._resources)
                     for uid, children in selected.items():
                         scope.windows.update(dict.fromkeys(children))
                         if uid not in scope.windows and (
@@ -8389,7 +8395,7 @@ class ProvenanceGraph:
                             targets[0],
                             "reload",
                             confirm=confirm,
-                            reloaded_uids=set(done),
+                            request=request,
                             additional=(*targets[1:], *continuations),
                         )
                         if self._wait_for_worker(pending, scope.windows):
@@ -8400,14 +8406,14 @@ class ProvenanceGraph:
                         or version != self.workspace_version
                     ):
                         return False, False
-                    approved = scope
+                    request.approved = scope
                 for group in self.plan_reloads(
                     selected,
                     reloaded=done,
                     children=selected,
                     resources=resources,
-                    confirm=confirm,
-                    approved=approved,
+                    confirm=confirm if request.approved is None else None,
+                    approved=request.approved,
                 ):
                     if not unchanged.isdisjoint(group.prerequisites):
                         unchanged.update(group.entries)
@@ -8421,10 +8427,8 @@ class ProvenanceGraph:
                         command = _Update(
                             uid,
                             "reload",
-                            reloaded_uids=done,
-                            reads=reads,
+                            request=request,
                             additional=waiting,
-                            approved=approved,
                         )
                         if group.plan is None:
                             accepted = self._refresh_editor(command)
@@ -8441,7 +8445,6 @@ class ProvenanceGraph:
                                     ),
                                 ),
                                 also_open=group.also_open,
-                                confirm=confirm,
                             )
                             accepted = self._run_request(command, group.plan)
                         success &= bool(accepted)
@@ -8453,6 +8456,8 @@ class ProvenanceGraph:
                         # A new window leaves the original sources unchanged.
                         unchanged.update(group.entries)
                         skipped |= bool(waiting)
+                        continue
+                    if group.plan is None:
                         continue
                     for child in waiting:
                         if child not in done:
@@ -8549,7 +8554,7 @@ class ProvenanceGraph:
                     uid,
                     "reload",
                     confirm=confirm,
-                    reloaded_uids=set(reloaded),
+                    request=_Request(set(reloaded)),
                     additional=(*batch[1:], *waiting),
                 )
                 if self._wait_for_worker(pending, plan.observed):
@@ -8857,7 +8862,7 @@ class ProvenanceGraph:
                 "reload",
                 is_cancelled,
                 choose_destination,
-                set() if reloaded_uids is None else reloaded_uids,
+                _Request(set() if reloaded_uids is None else reloaded_uids),
                 tuple(additional),
                 tuple(additional if also_open is None else also_open),
             )
@@ -8991,10 +8996,15 @@ class ProvenanceGraph:
         pending.resources.close()
         if pending.command.editor is not None:
             self.discard_source_refreshes((pending.command.entry_id,), failed=True)
-        if retry:
-            self._post_waiting(pending.waiting)
-        elif pending.waiting:
-            self.discard_source_refreshes(pending.waiting, failed=True)
+        later = {
+            uid: other
+            for uid, other in pending.waiting.items()
+            if retry and other.request is not pending.command.request
+        }
+        self.discard_source_refreshes(
+            pending.waiting.keys() - later.keys(), failed=True
+        )
+        self._post_waiting(later)
 
     def _drop_job(self, uid: str) -> None:
         if (job := self._running.get(uid)) is not None:
@@ -9166,16 +9176,36 @@ class ProvenanceGraph:
     def pop_source_refreshes(self, blocker_uid: str) -> dict[str, _Update]:
         return self._pending_refreshes.pop(blocker_uid, {})
 
+    def editor_changed(self, uid: str, publish: Callable[[], None]) -> None:
+        """Publish only the latest accepted callback before releasing its readers."""
+        if self.source_refresh_queued(uid, uid):
+            # A later gesture superseded this callback. Wait for its cleanup
+            # before starting the rerun. Keep the result if the rerun fails.
+            def rerun() -> None:
+                if self.needs_capture(uid) and not self.resume_source_refreshes(uid):
+                    publish()
+
+            self._post(rerun)
+            return
+        publish()
+        if uid in self._pending_refreshes:
+            self._post(functools.partial(self._resume_if_fresh, uid))
+
+    def _resume_if_fresh(self, uid: str) -> None:
+        if uid in self._pending_refreshes and self.source_state(uid) == "fresh":
+            self.resume_source_refreshes(uid)
+
     def resume_source_refreshes(
-        self,
-        uid: str,
-        request: Callable[[str], bool],
-        *,
-        require_self_refresh: bool = False,
+        self, uid: str, *, require_self_refresh: bool = False
     ) -> bool:
         """Resume the manual requests and any Auto requests that are still needed."""
-        pending = self.pop_source_refreshes(uid)
+        if self._resources is None:
+            return False
+        request = self._resources.update
+        pending = self._pending_refreshes.get(uid, {})
         rerun = pending.pop(uid, None)
+        if not pending:
+            self._pending_refreshes.pop(uid, None)
         if (
             rerun
             and rerun.automatic
@@ -9184,7 +9214,7 @@ class ProvenanceGraph:
         ):
             rerun = None  # Undo restored the accepted inputs.
         if rerun is None and require_self_refresh:
-            self.discard_source_refreshes(pending)
+            self.discard_source_refreshes((uid,))
             return False
         if rerun is not None:
             if (
@@ -9192,20 +9222,20 @@ class ProvenanceGraph:
                 and all(c.automatic for c in pending.values())
                 and not self.auto_enabled(uid)
             ):
+                self.discard_source_refreshes((uid,))
                 if not self.has_calculation(uid):
                     self.set_checkpoint_stale(uid, stale=True)
                 return False
             accepted = (
                 self._refresh_editor(rerun) if rerun.mode == "reload" else request(uid)
             )
-            if not accepted:
-                if accepted is None or self.deferred_editor(uid) is not None:
-                    for target, command in pending.items():
-                        self.queue_source_refresh(uid, target, command=command)
-                    return True
-                self.discard_source_refreshes(pending)
-                return False
-        for target, command in pending.items():
+            # Its own publication releases all readers, including the ones
+            # already waiting when the second request arrived.
+            if accepted or accepted is None or self.deferred_editor(uid) is not None:
+                return True
+            self.discard_source_refreshes((uid,))
+            return False
+        for target, command in self.pop_source_refreshes(uid).items():
             if (
                 command.mode != "reload"
                 and self.needs_editor(target)
@@ -9216,7 +9246,7 @@ class ProvenanceGraph:
                 self._refresh_editor(command)
             else:
                 request(target)
-        return rerun is not None
+        return False
 
     def source_refresh_queued(self, blocker_uid: str, target_uid: str) -> bool:
         return target_uid in self._pending_refreshes.get(blocker_uid, ())
@@ -9508,6 +9538,11 @@ class ProvenanceGraph:
                 continue
             if registering:
                 raise ValueError("Cannot attach a tool while its source is running")
+            if (
+                job.pending.command.request is command.request
+                and uid == job.pending.command.entry_id
+            ):
+                return True
             if command.submitted is not None and target != uid:
                 # Pinned operands do not depend on a parent's pending job.
                 # A change to the parent still invalidates our read set.
@@ -9553,9 +9588,9 @@ class ProvenanceGraph:
             if planned is None:
                 plan = self._plan(
                     Follow(uid),
-                    recipe=None if uid in command.reloaded_uids else recipe,
+                    recipe=None if uid in command.request.done else recipe,
                     mode=command.mode,
-                    reloaded_uids=command.reloaded_uids,
+                    reloaded_uids=command.request.done,
                     additional=tuple(map(Follow, command.additional)),
                     submitted=command.submitted,
                     registration=registration,
@@ -9589,13 +9624,15 @@ class ProvenanceGraph:
             ):
                 return None
             result = _Evaluation(sources=plan.sources, registration=registration)
-            if command.reads:
+            if planned is None and command.request.approved is not None:
+                actual = _ReloadScope()
+                self._collect_reload(plan, actual)
+                command.request.approved.require_covered(actual)
+            if reads := command.request.reads:
                 used = set(plan.observed)
                 if command.editor is not None:
                     used.update(command.editor.live_uids)
-                for previous in {
-                    command.reads[key] for key in used if key in command.reads
-                }:
+                for previous in {reads[key] for key in used if key in reads}:
                     result.files.include(previous)
                 result.files.verify()
             if registration is not None:
@@ -9691,6 +9728,8 @@ class ProvenanceGraph:
 
     def _resume_waiting(self, waiting: Mapping[str, _Update]) -> None:
         for target, command in waiting.items():
+            if target in command.request.done:
+                continue
             if command.editor is not None:
                 self._refresh_editor(command)
                 continue
@@ -9698,7 +9737,7 @@ class ProvenanceGraph:
                 if self.needs_capture(target):
                     self.request_reloads(
                         (target, *command.additional),
-                        reloaded=command.reloaded_uids,
+                        reloaded=command.request.done,
                         confirm=command.confirm,
                     )
                 continue
@@ -10403,30 +10442,35 @@ class ProvenanceGraph:
             ),
         )
 
-        def commit(current: ProvenanceGraph | None) -> None:
+        request = command.request
+
+        @contextmanager
+        def publish(current: ProvenanceGraph | None) -> Iterator[None]:
             if current is None or current.checkpoints is None:
                 raise CancelledError("The workspace changed during the update.")
             try:
                 files.verify()
             except OSError as exc:
-                self.discard_source_refreshes((uid,), failed=True)
                 self._report_failure(command, exc)
                 raise CancelledError from exc
             current.checkpoints.merge(revisions)
-            command.reloaded_uids.add(uid)
-            if command.reads is not None:
-                command.reads[uid] = files
+            yield  # Install the inputs, revision and snapshot token together.
+            request.pending.discard(uid)
+            if not current.source_refresh_queued(uid, uid):
+                request.accept((uid,), files)
+                for waiting in current._pending_refreshes.get(uid, {}).values():
+                    if waiting.request is not request:
+                        waiting.request.accept((uid,), files)
 
         files.verify()
-        if host.apply_editor_inputs(uid, values, refreshed, commit):
-            self.resume_source_refreshes(uid, host.update)
-            for child in command.additional:
-                if child not in command.reloaded_uids:
-                    host.update(child, if_needed=True)
-            return True
+        # The callback now has these inputs. Only a later change needs Auto.
+        self._auto_pending.pop(uid, None)
+        request.pending.add(uid)
+        for child in command.additional:
+            self.queue_source_refresh(uid, child)
+        if host.apply_editor_inputs(uid, values, refreshed, publish):
+            return uid in request.done
         if host.editor_busy(uid):
-            for child in command.additional:
-                self.queue_source_refresh(uid, child)
             return False
         self.discard_source_refreshes((uid,), failed=True)
         raise CancelledError

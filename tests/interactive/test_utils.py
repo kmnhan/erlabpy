@@ -8386,6 +8386,13 @@ def test_tool_window_input_commit_follows_acceptance(qtbot, outcome: str) -> Non
     qtbot.addWidget(tool)
     tool.set_script_inputs((binding,), primary_input="data")
     committed: list[str] = []
+
+    @contextlib.contextmanager
+    def publish(name):
+        yield
+        assert tool.script_inputs == (refreshed,)
+        committed.append(name)
+
     if outcome == "reject":
         tool.update_inputs = lambda _inputs: False
     elif outcome == "fail":
@@ -8399,13 +8406,13 @@ def test_tool_window_input_commit_follows_acceptance(qtbot, outcome: str) -> Non
             tool._apply_inputs(
                 {"data": data + 1},
                 (refreshed,),
-                on_commit=lambda: committed.append("first"),
+                publication_context=lambda: publish("first"),
             )
     else:
         assert not tool._apply_inputs(
             {"data": data + 1},
             (refreshed,),
-            on_commit=lambda: committed.append("first"),
+            publication_context=lambda: publish("first"),
         )
     assert not committed
     if outcome == "accept":
@@ -8418,7 +8425,7 @@ def test_tool_window_input_commit_follows_acceptance(qtbot, outcome: str) -> Non
         assert not tool._apply_inputs(
             {"data": data + 2},
             (refreshed,),
-            on_commit=lambda: committed.append("second"),
+            publication_context=lambda: publish("second"),
         )
         tool.finish_deferred_update()
         assert committed == ["second"]
@@ -8461,7 +8468,7 @@ def test_tool_window_failed_input_commit_discards_transaction(
         raise CancelledError
 
     accepted = tool._apply_inputs(
-        {"data": data + 1}, (refreshed,), on_commit=fail_commit
+        {"data": data + 1}, (refreshed,), publication_context=fail_commit
     )
     assert accepted is False
     if failure != "cancel":
@@ -8493,7 +8500,9 @@ def test_tool_window_terminal_state_releases_deferred_input_callback(
     tool.set_script_inputs((binding,), primary_input="data", auto_update=True)
     committed: list[None] = []
     assert not tool._apply_inputs(
-        {"data": data + 1}, (refreshed,), on_commit=lambda: committed.append(None)
+        {"data": data + 1},
+        (refreshed,),
+        publication_context=lambda: contextlib.nullcontext(committed.append(None)),
     )
     tool._source_refresh_rerun_requested = True
     if terminal == "close":

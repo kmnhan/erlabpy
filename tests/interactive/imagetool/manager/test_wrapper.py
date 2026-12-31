@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 import datetime
 import json
@@ -206,7 +207,9 @@ def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
         _mark_provenance_changed=lambda **_kwargs: None,
     )
 
-    def commit() -> None:
+    @contextlib.contextmanager
+    def commit():
+        yield
         changed.append("commit")
 
     state = erlab.interactive.utils._ToolInputState(
@@ -236,7 +239,8 @@ def test_wrapper_applies_tool_owned_script_inputs(qtbot) -> None:
     assert tool._input_state() == state
     assert tool.active_script_inputs == (replacement, replacement)
     assert changed == [None]
-    tool._input_state().pending.commit()
+    with tool._input_state().pending.publication_context():
+        pass
     assert changed == [None, "commit"]
 
 

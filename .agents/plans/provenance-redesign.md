@@ -8046,6 +8046,20 @@ selection. Executed Python and replay now agree on these cases. The
 generated code protects aliased inputs on visible writes. It cannot
 infer arbitrary side effects inside a user function.
 
+**Review of C.** The graph now keeps the confirmation, pending callbacks
+and accepted reads for one request. A second visit to a deferred parent
+waits for its result. A later gesture can still request a new read.
+The publication context finishes after the input revision and token
+are installed. The Manager no longer runs a second queue of readers.
+
+The first review repeated Reload through a sibling and allowed Auto to
+run during a deferred callback. Both cases started extra work. A new
+callback now consumes its pending Auto notification and the latest
+publication releases the waiting children. A retained editor can finish
+in its current workspace after a rebind. The 27 focused PyQt6 checks,
+87 PySide6 checks and 15 rebind and deferred cases on each binding
+passed. Continue with cost measurements and independent challenges.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

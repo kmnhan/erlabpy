@@ -138,7 +138,7 @@ class ReplayResources(typing.Protocol):
         uid: str,
         resolved: dict[str, xr.DataArray],
         refreshed: tuple[ScriptInput, ...],
-        commit: Callable[[ProvenanceGraph | None], None],
+        publish: Callable[[ProvenanceGraph | None], AbstractContextManager[None]],
     ) -> bool: ...
     def prepare_inputs(self) -> AbstractContextManager[ExitStack]: ...
     def choose_destination(

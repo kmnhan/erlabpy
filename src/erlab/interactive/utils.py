@@ -3532,7 +3532,6 @@ class _AcceptedCalculation:
 @dataclass(frozen=True)
 class _ToolInputTransaction:
     script_inputs: tuple[ScriptInput, ...]
-    commit: Callable[[], None] | None = None
     publication_context: Callable[[], contextlib.AbstractContextManager[object]] = (
         contextlib.nullcontext
     )
@@ -5455,9 +5454,11 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             return False
         try:
             self._commit_source_refresh(transaction)
-        except CancelledError:
-            # Let both provenance contexts roll back before reporting rejection.
-            return False
+        except Exception as exc:
+            self.abort_source_refresh(resume_pending=False)
+            if isinstance(exc, CancelledError):
+                return False
+            raise
         return True
 
     def _commit_source_refresh(self, transaction: _ToolInputTransaction) -> None:
@@ -5468,12 +5469,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             self._input_provenance_change(transaction.script_inputs),
             self._coalesce_provenance_changes(),
         ):
-            try:
-                if transaction.commit is not None:
-                    transaction.commit()
-            except Exception:
-                self.abort_source_refresh(resume_pending=False)
-                raise
             with self._provenance_mutation(
                 changed=transaction.script_inputs != self._script_inputs
             ):
@@ -5701,7 +5696,6 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         inputs: Mapping[str, xr.DataArray],
         refreshed_script_inputs: Sequence[ScriptInput] = (),
         *,
-        on_commit: Callable[[], None] | None = None,
         publication_context: Callable[[], contextlib.AbstractContextManager[object]] = (
             contextlib.nullcontext
         ),
@@ -5729,7 +5723,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
             self._discard_input_transaction()
             self._source_refreshing = True
             self._pending_input_transaction = _ToolInputTransaction(
-                refreshed_inputs, on_commit, publication_context
+                refreshed_inputs, publication_context
             )
             try:
                 return self.update_inputs(validated)

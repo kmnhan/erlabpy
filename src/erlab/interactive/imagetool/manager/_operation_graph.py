@@ -248,14 +248,6 @@ class _ManagedOperations(QtCore.QObject):
                 and (node := self.manager._tool_graph.nodes.get(uid)) is not None
             ):
                 node.refresh_source_status()
-                if (
-                    node.is_imagetool
-                    and self.graph.has_pending_refreshes
-                    and node.source_state == "fresh"
-                ):
-                    self.manager._lineage_controller._resume_pending_source_refreshes(
-                        uid
-                    )
 
         self.graph.dispatch(notify)
 
@@ -2348,27 +2340,25 @@ class _ManagedOperations(QtCore.QObject):
         uid: str,
         resolved: dict[str, xr.DataArray],
         refreshed: tuple[ScriptInput, ...],
-        commit: Callable[[ProvenanceGraph | None], None],
+        publish: Callable[[ProvenanceGraph | None], AbstractContextManager[None]],
     ) -> bool:
         node = self.manager._child_node(uid)
         tool = node.tool_window
         if tool is None or self.manager._operations is not self:
             return False
 
-        def accept() -> None:
-            commit(
-                node.graph
-                if self.manager._tool_graph.nodes.get(uid) is node
-                and node.tool_window is tool
-                else None
-            )
+        @contextmanager
+        def accept() -> Iterator[None]:
+            current = self.manager._tool_graph.nodes.get(uid)
+            with (
+                self.manager._workspace_controller.local_provenance_change(),
+                publish(
+                    node.graph if current is node and node.tool_window is tool else None
+                ),
+            ):
+                yield
 
-        updated = tool._apply_inputs(
-            resolved,
-            refreshed,
-            on_commit=accept,
-            publication_context=self.manager._workspace_controller.local_provenance_change,
-        )
+        updated = tool._apply_inputs(resolved, refreshed, publication_context=accept)
         node._sync_input_readers()
         node._notify_change(_ManagedNodeChange.ROW)
         return updated

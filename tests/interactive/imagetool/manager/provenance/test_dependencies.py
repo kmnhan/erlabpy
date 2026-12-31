@@ -5618,6 +5618,7 @@ def test_selected_callbacks_share_a_deferred_parent(
         assert manager.reload_action.isEnabled()
         manager.reload_action.trigger()
         assert parent.pending_inputs is not None
+        manager._flush_idle_work(force=True)
         assert child.update_calls == 0
         if selection == "independent":
             xr.testing.assert_identical(fetch(2), other)
@@ -5639,6 +5640,54 @@ def test_selected_callbacks_share_a_deferred_parent(
             assert sibling.source_state == "fresh"
         assert reviews == [(files, [])]
         assert sorted(reads) == sorted(files)
+        assert not manager._operations.graph.has_pending_refreshes
+
+
+@pytest.mark.parametrize("later", ["parent", "same child", "sibling"])
+def test_later_reload_releases_waiting_children_once(
+    manager_context, qtbot, tmp_path, monkeypatch, later
+):
+    path, weights_path = tmp_path / "scan.nc", tmp_path / "weights.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        weights = _open_scan(manager, qtbot, weights_path)
+        parent = _DeferredManagedSumTool(scan + weights)
+        uid = manager.add_childtool(
+            parent, script_inputs={"data": 0, "weights": 1}, show=False
+        )
+        children = [_ManagedUnaryTool(scan + weights) for _ in range(2)]
+        for child in children:
+            manager.add_childtool(child, script_inputs={"data": uid}, show=False)
+            child._set_source_auto_update(False)
+        parent._set_source_auto_update(False)
+        reviews = []
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "confirm_disk_reload",
+            lambda windows, files: reviews.append(set(files)) or True,
+        )
+        reads = _track_scan_reads(manager, monkeypatch)
+        (scan + 10).to_netcdf(path, engine="h5netcdf")
+        children[0].reload_data_action.trigger()
+        assert parent.pending_inputs is not None
+        target = {"parent": parent, "same child": children[0], "sibling": children[1]}[
+            later
+        ]
+        target.reload_data_action.trigger()
+        assert len(reads) == 2
+        parent.finish_deferred_update()
+        manager._flush_idle_work(force=True)
+        assert parent.update_calls == 2
+        assert not any(child.update_calls for child in children)
+        parent.finish_deferred_update()
+        wait_for_idle_work(qtbot, manager)
+        assert parent.update_calls == 2
+        files = {str(path), str(weights_path)}
+        assert reviews == [files, files]
+        assert sorted(reads) == sorted([*files, *files])
+        assert children[0].update_calls == 1
+        assert children[1].update_calls == int(later == "sibling")
+        xr.testing.assert_identical(children[0].tool_data, scan + 10 + weights)
         assert not manager._operations.graph.has_pending_refreshes
 
 

@@ -2705,7 +2705,7 @@ def test_manager_idle_queue_perf_timing_logs(
         )
 
 
-def test_childtool_data_changed_deduplicates_descendant_refresh(
+def test_childtool_data_changed_coalesces_view_updates(
     qtbot,
     monkeypatch,
     test_data,
@@ -2726,13 +2726,7 @@ def test_childtool_data_changed_deduplicates_descendant_refresh(
         )
         manager._workspace_controller._mark_workspace_clean()
 
-        resumed_uids: list[str] = []
         refreshed_uids: list[str | None] = []
-        monkeypatch.setattr(
-            manager._lineage_controller,
-            "_resume_pending_source_refreshes",
-            lambda changed_uid: resumed_uids.append(changed_uid),
-        )
         monkeypatch.setattr(
             manager.tree_view,
             "refresh",
@@ -2745,14 +2739,12 @@ def test_childtool_data_changed_deduplicates_descendant_refresh(
         child_node._handle_tool_data_changed()
 
         assert manager._workspace_state.dirty_data == {uid}
-        assert resumed_uids == []
         assert refreshed_uids == []
         assert manager._interaction_gate.has_work(("snapshot-token-refresh", uid))
-        assert manager._interaction_gate.has_work(("tool-data-refresh", uid))
+        assert not manager._operations.graph.has_pending_refreshes
 
         manager._flush_idle_work(force=True)
 
-        assert resumed_uids == [uid]
         assert refreshed_uids == [uid]
 
 
