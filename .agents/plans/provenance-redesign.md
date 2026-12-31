@@ -7970,6 +7970,53 @@ completion and releases temporary operands. Mixed Python steps also
 need an explicit representation so they can run without executing
 generated notebook code.
 
+### 84. Single ownership of calculation decisions
+
+Start at `521ad1a05`. Give each decision one owner in the native graph.
+Keep exact replay distinct from a deliberate read of a new file version.
+Do not add a scheduler, persistent cache, second graph or compatibility
+path for development builds. Reduce the combined production code.
+
+0. **Independent regressions first.** Reproduce the six failures before
+   production changes. Use public calculations, executed Python and actual
+   windows as controls. Compare with main where it supports the workflow.
+   Review each milestone before moving on.
+1. **A. Fresh images.** Admit recorded files to the same frame plan on
+   standalone Reload and Manager Reload. Convert incoming image data before
+   scientific operations. Adapt layout and storage once, at the affected
+   step. Remove the viewer correction and fresh reads through exact replay.
+   Check integer Gaussian filtering followed by thinning, dropped chunk
+   axes, repeated reads, failed Reload, import, save and reopen. Keep
+   original readers, selection, approval, exact replay and offline restore.
+   Share raw and eager views within one evaluation.
+2. **B. Operand binding.** Bind each external use once, including the
+   choice of raw or already selected input. Apply a selector only to a raw
+   value. Check live and closed sources, shared revisions, pins, reversals,
+   distinct planes and repeated names. Use one ordered name walk for
+   admission and Copy Steps. Bind every slot before rebinding an output.
+   Remove the independent selection walk. Compare Paste, replay and
+   executed Python for shadowed names, partial selections and mixed code.
+   Keep explicit aliases within a private scope and protect caller inputs.
+3. **C. Request completion.** Keep one confirmed request through workers,
+   callbacks and dependent updates. Join a shared prerequisite within that
+   request. Preserve later gestures and independent groups. Accept the
+   inputs and revision and update the publication token before releasing
+   dependents. Remove duplicate resume loops and request reconstruction.
+   Check selected parents, siblings, mixed workers, both Auto settings,
+   stale or closed inputs, failure and supersession. Count confirmations,
+   reads, jobs and publications as well as checking values and freshness.
+4. **D. Cost and deletion.** Remove discarded copies and repeated eager
+   reads. Measure input capture, file reads, Copy Steps, Reload through
+   confirmation at 16, 32 and 64 windows, live acquisition, lazy planes
+   and graph work at 1,000 and 10,000 entries. Compare signed incremental
+   saves at 64, 384 and 1,536 inputs. Alternate baseline and candidate.
+   Check the combined diff and remaining callers.
+5. **E. Independent challenge.** Review the corrected paths from both
+   directions. In temporary copies break the cast, binding, selector,
+   publication order and request identity. Check that the tests detect
+   each change. Validate both Qt bindings and repository checks. Record
+   measurements, limits and CI results on the PR.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
