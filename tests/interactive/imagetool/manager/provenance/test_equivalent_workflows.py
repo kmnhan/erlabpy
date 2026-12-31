@@ -399,8 +399,8 @@ def test_reload_export_uses_incoming_dtype(
     _assert_image(replayed, expected)
 
 
-def _open_chunked_scan(qtbot, manager, path):
-    options = {"engine": "h5netcdf", "chunks": {"y": 2}}
+def _open_chunked_scan(qtbot, manager, path, *, chunks=None):
+    options = {"engine": "h5netcdf", "chunks": {"y": 2} if chunks is None else chunks}
     reader = _MultiFileHandler(manager, [path], xr.open_dataarray, options)
     with qtbot.wait_signal(reader.sigFinished):
         reader.start()
@@ -587,6 +587,51 @@ def test_reload_selection_reuses_the_full_image(
         _assert_image(actual, expected)
         assert actual.chunks == expected.chunks
         assert len(reads) == 3
+
+
+@pytest.mark.parametrize("view", ["closed", "export"])
+@pytest.mark.parametrize("layout", ["contiguous", "shared", "split"])
+def test_reload_shares_only_required_scan_chunks(
+    manager_context, qtbot, tmp_path, monkeypatch, request, view, layout
+):
+    path = tmp_path / "scan.nc"
+    scan = _scan().expand_dims(pol=np.arange(4.0), beta=np.arange(2.0))
+    scan.to_netcdf(path, engine="h5netcdf")
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    erlab.interactive.options[option] = 0
+    with manager_context() as manager:
+        chunks = {"contiguous": {}, "shared": {"y": 2}, "split": {"y": 2, "pol": 1}}
+        _open_chunked_scan(qtbot, manager, path, chunks=chunks[layout])
+        tools = ToolsNamespace(manager)
+        source = tools[0] if layout == "contiguous" else tools[0].qsel.mean("y")
+        tools.itool(
+            source.isel(pol=0) - source.isel(pol=1), manager=True, execute=False
+        )
+        if view == "export":
+            exported = tmp_path / "difference.itool"
+            tools[1].tool.to_file(exported)
+            tool = ImageTool.from_file(exported)
+            qtbot.addWidget(tool)
+        else:
+            manager.remove_imagetool(0)
+        erlab.interactive.options[option] = 1
+        updated = (scan * (scan.pol + 2)).rename("scan")
+        _replace_scan(path, updated)
+        reads = _count_scan_reads(monkeypatch)
+        if view == "export":
+            assert tool.slicer_area._reload()
+            actual = tool.slicer_area.displayed_data
+        else:
+            assert manager._operations.update(tools[1].uid, reload=True)
+            actual = tools[1].data
+        expected = updated if layout == "contiguous" else updated.qsel.mean("y")
+        _assert_image(actual, expected.isel(pol=0) - expected.isel(pol=1))
+        if layout == "contiguous":
+            assert sorted(read[0] for read in reads) == [0, 1]
+        else:
+            assert len(reads) == (6 if layout == "split" else 3)
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["duplicate", "independent"])

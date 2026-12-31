@@ -5605,6 +5605,8 @@ def test_selected_callbacks_share_a_deferred_parent(
             return True
 
         monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        # An observer can run a nested Qt event loop during publication.
+        parent.sigDataChanged.connect(lambda: manager._flush_idle_work(force=True))
         child.sigDataChanged.connect(
             lambda: publications.append(child.script_inputs[0])
         )

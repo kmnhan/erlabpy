@@ -3230,18 +3230,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _direct_reloadable(self) -> bool:
         """Return whether direct file metadata can reload the current source."""
-        if (
-            self._file_path is None
-            or not self._file_path.exists()
-            or self._load_func is None
-            or (
-                not callable(self._load_func[0])
-                and self._load_func[0] not in erlab.io.loaders
-            )
-        ):
-            return False
-        extension_status = self._direct_extension_loader_status()
-        return extension_status is None or extension_status == "ready"
+        return (
+            self._file_path is not None
+            and self._direct_reload_unavailable_reason() is None
+        )
 
     def _direct_extension_loader_status(self) -> _CapabilityStatus | None:
         """Return the current state of the pinned direct loader, if applicable.
@@ -3284,15 +3276,13 @@ class ImageSlicerArea(QtWidgets.QWidget):
         extension_status_resolver = (
             None if manager is None else manager._extensions.capability_status
         )
-        return can_reload_without_trust(
-            self.provenance_spec,
-            extension_status_resolver=extension_status_resolver,
-        ) or (
-            self._stored_code_authorizer is not None
-            and can_reload_with_trusted_code(
-                self.provenance_spec,
-                extension_status_resolver=extension_status_resolver,
-            )
+        check = (
+            can_reload_without_trust
+            if self._stored_code_authorizer is None
+            else can_reload_with_trusted_code
+        )
+        return check(
+            self.provenance_spec, extension_status_resolver=extension_status_resolver
         )
 
     def _direct_reload_unavailable_reason(self) -> str | None:
@@ -3418,30 +3408,18 @@ class ImageSlicerArea(QtWidgets.QWidget):
             extension_status_resolver=extension_status_resolver,
         ):
             return None
-        if provenance_requires_code_trust(provenance_spec):
-            if (
-                self._stored_code_authorizer is not None
-                and can_reload_with_trusted_code(
-                    provenance_spec,
-                    extension_status_resolver=extension_status_resolver,
-                )
-            ):
+        needs_approval = provenance_requires_code_trust(provenance_spec)
+        if needs_approval and can_reload_with_trusted_code(
+            provenance_spec, extension_status_resolver=extension_status_resolver
+        ):
+            if self._stored_code_authorizer is not None:
                 return None
-            if can_reload_with_trusted_code(
-                provenance_spec,
-                extension_status_resolver=extension_status_resolver,
-            ):
-                return (
-                    "This data includes recorded code that standalone ImageTool "
-                    "does not execute. Open it in ImageTool Manager to review the "
-                    "code and reload the data."
-                )
             return (
-                "This data was created from recorded script steps that cannot "
-                "be reloaded automatically from the saved provenance. Reopen "
-                "or recreate it from reloadable inputs to enable reload."
+                "This data includes recorded code that standalone ImageTool "
+                "does not execute. Open it in ImageTool Manager to review the "
+                "code and reload the data."
             )
-        if provenance_spec.kind == "script":
+        if needs_approval or provenance_spec.kind == "script":
             return (
                 "This data was created from recorded script steps that cannot be "
                 "reloaded automatically from the saved provenance. Reopen or "
@@ -3511,6 +3489,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         authorize: Callable[[tuple[typing.Any, ...]], object | None] | None = None,
     ) -> tuple[xr.DataArray, dict[str, typing.Any], ToolProvenanceSpec | None]:
         """Prepare data, file metadata and any new history before publication."""
+        direct = self._direct_reloadable()
         spec = self.provenance_spec
         if spec is not None:
             needs_approval = provenance_requires_code_trust(spec)
@@ -3519,10 +3498,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     "Recorded code requires authorization from ImageTool Manager"
                 )
             if (
-                needs_approval
-                or spec.kind == "script"
-                or spec.steps
-                or not self._direct_reloadable()
+                needs_approval or spec.kind == "script" or spec.steps or not direct
             ) and self._provenance_reloadable():
                 manager = self._manager_instance if self._in_manager else None
                 extensions = None if manager is None else manager._extensions
@@ -3542,14 +3518,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     {"auto_compute": False} if history is not None else {},
                     history,
                 )
-            if (
-                not self._direct_reloadable()
-                and (source := spec.file_load_source) is not None
-            ):
+            if not direct and (source := spec.file_load_source) is not None:
                 if file_load_source_status(spec) == "missing-file":
                     raise FileNotFoundError(pathlib.Path(source.path))
                 raise RuntimeError("Data cannot be reloaded from provenance")
-        if self._direct_reloadable():
+        if direct:
             kwargs: dict[str, typing.Any] = {"file_path": self._file_path}
             version = None
             if self._file_path is not None and self._load_func is not None:
@@ -3584,36 +3557,26 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _reload_local(self) -> bool:
         """Read this window's own file or a standalone saved calculation."""
-        direct_reloadable = self._direct_reloadable()
         provenance_spec = self.provenance_spec
+        authorizer = self._stored_code_authorizer
         if (
-            provenance_spec is not None
+            authorizer is None
+            and provenance_spec is not None
             and provenance_requires_code_trust(provenance_spec)
-            and self._stored_code_authorizer is None
         ):
             return False
         authorization_blocked = False
 
         def authorize(entries: tuple[typing.Any, ...]) -> object | None:
             nonlocal authorization_blocked
-            if self._stored_code_authorizer is None:
-                authorization_blocked = True
-                return None
-            capability = self._stored_code_authorizer(entries)
+            capability = authorizer(entries) if authorizer is not None else None
             authorization_blocked = capability is None
             return capability
 
-        execution_authorizer = (
-            authorize
-            if provenance_spec is not None
-            and provenance_requires_code_trust(provenance_spec)
-            and self._stored_code_authorizer is not None
-            else None
-        )
-        if direct_reloadable or self._provenance_reloadable():
+        if self._direct_reloadable() or self._provenance_reloadable():
             try:
                 data, kwargs, history = self._fetch_reload_data(
-                    authorize=execution_authorizer
+                    authorize=authorize if authorizer is not None else None
                 )
                 window = typing.cast(
                     "erlab.interactive.imagetool.ImageTool", self.window()

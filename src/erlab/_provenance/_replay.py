@@ -40,6 +40,7 @@ from erlab._provenance._code import (
     _validate_script_replay_code,
 )
 from erlab._provenance._model import (
+    _EMPTY_SELECTIONS,
     ReplayStep,
     ScriptInput,
     ToolProvenanceSpec,
@@ -884,69 +885,86 @@ def _add_file_load_node(
     )
 
 
+def _compile_operation(
+    graph: _ProgramBuilder,
+    step: ReplayStep,
+    parent: str,
+    contexts: dict[int, str],
+    previous_policy: str | None,
+    *,
+    receiver: str | None = None,
+    bindings: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the input view and all slots before the output can replace a name."""
+    legacy = step.legacy_context
+    context = parent
+    policy = step.input_policy
+    if legacy is not None:
+        if legacy.index not in contexts:
+            policy = legacy.input_policy
+        context = contexts.setdefault(legacy.index, parent)
+    if policy in {"current", "restored"} and (legacy or policy != previous_policy):
+        kind = "full_data" if policy == "current" else "public_data"
+        parent = graph.add_node(
+            _canonical_key("source_view", {"parent": parent, "source_kind": kind}),
+            "source_view",
+            parents=(parent,),
+            payload={"source_kind": kind},
+        )
+        if legacy is None:
+            context = parent
+    inputs: tuple[tuple[str, str], ...] = ()
+    if step.input_bindings:
+        if bindings is None:
+            raise ReplayGraphError("A named input needs a script scope")
+        try:
+            inputs = tuple(
+                (slot, bindings[step.input_bindings[slot]])
+                for slot in step.operation.input_slots()
+            )
+        except KeyError as exc:
+            raise ReplayGraphError(
+                f"Bound replay input {exc.args[0]!r} is unavailable"
+            ) from exc
+    payload = {
+        "input_bindings": inputs,
+        "legacy_parent_context": legacy is not None,
+        "operation": step.operation,
+    }
+    return graph.add_node(
+        _canonical_key(
+            "operation",
+            {
+                **payload,
+                "operation": step.operation.model_dump(mode="json"),
+                "parent": parent,
+                "context": context,
+            },
+        ),
+        "operation",
+        parents=(parent, context, *(key for _, key in inputs)),
+        payload={**payload, "receiver": receiver, "input_names": step.input_bindings},
+    )
+
+
 def _compile_replay_steps(
     graph: _ProgramBuilder,
     current_key: str,
-    replay_steps: Sequence[typing.Any],
+    replay_steps: Sequence[ReplayStep],
     *,
     display: bool,
 ) -> str:
-    legacy_context_keys: dict[int, str] = {}
-    previous_input_policy: str | None = None
+    contexts: dict[int, str] = {}
+    previous: str | None = None
     for step in replay_steps:
-        operation = step.operation
-        context_key = current_key
-        input_policy = step.input_policy
-        if step.legacy_context is not None:
-            legacy_index = step.legacy_context.index
-            if legacy_index not in legacy_context_keys:
-                legacy_context_keys[legacy_index] = current_key
-                input_policy = step.legacy_context.input_policy
-            else:
-                input_policy = None
-            context_key = legacy_context_keys[legacy_index]
-        if input_policy in {"current", "restored"} and (
-            step.legacy_context is not None or previous_input_policy != input_policy
+        if (
+            not display
+            or step.operation.derivation_entry().code not in _EMPTY_SELECTIONS
         ):
-            source_kind = "full_data" if input_policy == "current" else "public_data"
-            current_key = graph.add_node(
-                _canonical_key(
-                    "source_view",
-                    {"parent": current_key, "source_kind": source_kind},
-                ),
-                "source_view",
-                parents=(current_key,),
-                payload={"source_kind": source_kind},
+            current_key = _compile_operation(
+                graph, step, current_key, contexts, previous
             )
-            if step.legacy_context is None:
-                context_key = current_key
-        if display:
-            entry = operation.derivation_entry()
-            if entry.code in {
-                "derived = derived.isel()",
-                "derived = derived.qsel()",
-                "derived = derived.sel()",
-            }:
-                previous_input_policy = step.input_policy
-                continue
-        current_key = graph.add_node(
-            _canonical_key(
-                "operation",
-                {
-                    "context": context_key,
-                    "legacy_parent_context": step.legacy_context is not None,
-                    "operation": operation.model_dump(mode="json"),
-                    "parent": current_key,
-                },
-            ),
-            "operation",
-            parents=(current_key, context_key),
-            payload={
-                "operation": operation,
-                "legacy_parent_context": step.legacy_context is not None,
-            },
-        )
-        previous_input_policy = step.input_policy
+        previous = step.input_policy
     return current_key
 
 
@@ -1639,16 +1657,15 @@ def _compile_spec(
             operation = step.operation
             if step.context_names:
                 apply_context_binding(step.context_names)
+            # Hiding a view must not merge private Python scopes across it.
+            if pending_codes and index not in continuations:
+                flush_script()
+            if display and operation.derivation_entry().code in _EMPTY_SELECTIONS:
+                previous_input_policy = step.input_policy
+                continue
             if getattr(operation, "op", None) == "script_code":
                 script_operation = typing.cast("ScriptCodeOperation", operation)
                 operation_code = typing.cast("str", script_operation.code)
-                if display and operation_code in {
-                    "derived = derived.isel()",
-                    "derived = derived.qsel()",
-                    "derived = derived.sel()",
-                }:
-                    previous_input_policy = step.input_policy
-                    continue
                 pending_codes.append(operation_code)
                 accesses, _rebindings = _code_name_accesses(operation_code)
                 external_names = caller_names & accesses
@@ -1665,72 +1682,13 @@ def _compile_spec(
                 previous_input_policy = None
                 continue
 
-            bound_input_keys: tuple[tuple[str, str], ...] = ()
-            if step.input_bindings:
-                context_key = ensure_script_current_key()
-                try:
-                    bound_input_keys = tuple(
-                        (slot, bindings[step.input_bindings[slot]])
-                        for slot in operation.input_slots()
-                    )
-                except KeyError as exc:
-                    raise ReplayGraphError(
-                        f"Bound replay input {exc.args[0]!r} is unavailable"
-                    ) from exc
-            elif step.input_policy is not None or step.legacy_context is not None:
-                current_key = context_key = ensure_script_current_key()
-                input_policy = step.input_policy
-                if step.legacy_context is not None:
-                    legacy_index = step.legacy_context.index
-                    if legacy_index not in legacy_context_keys:
-                        legacy_context_keys[legacy_index] = current_key
-                        input_policy = step.legacy_context.input_policy
-                    else:
-                        input_policy = None
-                    context_key = legacy_context_keys[legacy_index]
-                if input_policy in {"current", "restored"} and (
-                    step.legacy_context is not None
-                    or previous_input_policy != input_policy
-                ):
-                    source_kind = (
-                        "full_data" if input_policy == "current" else "public_data"
-                    )
-                    current_key = graph.add_node(
-                        _canonical_key(
-                            "source_view",
-                            {"parent": current_key, "source_kind": source_kind},
-                        ),
-                        "source_view",
-                        parents=(current_key,),
-                        payload={"source_kind": source_kind},
-                    )
-                    if step.legacy_context is None:
-                        context_key = current_key
-                script_current_key = current_key
-                bindings[typing.cast("str", current_name)] = script_current_key
-            else:
-                context_key = script_current_key or ""
-
-            if display:
-                entry = operation.derivation_entry()
-                if entry.code in {
-                    "derived = derived.isel()",
-                    "derived = derived.qsel()",
-                    "derived = derived.sel()",
-                }:
-                    previous_input_policy = step.input_policy
-                    continue
-                if getattr(operation, "op", None) == "source_view":
-                    # A whole plot can be the only step from a named input to
-                    # a different output name. Keep that name when hiding the view.
-                    if index == len(parsed.steps) - 1:
-                        ensure_script_current_key()
-                        current_name = active_name
-                    previous_input_policy = step.input_policy
-                    continue
-
-            if pending_codes and index not in continuations:
-                flush_script()
+            if display and getattr(operation, "op", None) == "source_view":
+                # Keep the final output name when hiding a whole-array view.
+                if index == len(parsed.steps) - 1:
+                    ensure_script_current_key()
+                    current_name = active_name
+                previous_input_policy = step.input_policy
+                continue
 
             if pending_codes:
                 pending_output_name = _script_codes_output_name(
@@ -1740,9 +1698,7 @@ def _compile_spec(
                 )
                 if pending_output_name is None:  # pragma: no cover - validation guard.
                     raise ReplayGraphError("Script provenance has no replay code")
-                if pending_output_name in _REPLAY_FRAMEWORK_IMPORTS:
-                    context_key = ensure_script_current_key()
-                else:
+                if pending_output_name not in _REPLAY_FRAMEWORK_IMPORTS:
                     if structured_file_replay and not display:
                         block: str | Application = Application.from_inputs(
                             operation, (("data", pending_output_name),)
@@ -1763,37 +1719,18 @@ def _compile_spec(
                     continue
 
             current_key = ensure_script_current_key()
-            if step.input_policy is None and step.legacy_context is None:
-                context_key = current_key
             final = index == len(parsed.steps) - 1
             operation_name = operation.replay_step_output_name(final=final) or (
                 active_name if final else current_name or active_name
             )
-            operation_parents = (
+            script_current_key = _compile_operation(
+                graph,
+                step,
                 current_key,
-                context_key,
-                *(key for _slot, key in bound_input_keys),
-            )
-            script_current_key = graph.add_node(
-                _canonical_key(
-                    "operation",
-                    {
-                        "input_bindings": bound_input_keys,
-                        "context": context_key,
-                        "legacy_parent_context": step.legacy_context is not None,
-                        "operation": operation.model_dump(mode="json"),
-                        "parent": current_key,
-                    },
-                ),
-                "operation",
-                parents=operation_parents,
-                payload={
-                    "receiver": current_name,
-                    "input_names": step.input_bindings,
-                    "input_bindings": bound_input_keys,
-                    "operation": operation,
-                    "legacy_parent_context": step.legacy_context is not None,
-                },
+                legacy_context_keys,
+                previous_input_policy,
+                receiver=current_name,
+                bindings=bindings,
             )
             previous_input_policy = step.input_policy
             current_name = operation_name

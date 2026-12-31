@@ -1901,12 +1901,23 @@ def test_rebuild_recipe_does_not_copy_unused_resolved_inputs(
 
 
 def test_rebuild_named_inputs_keep_independent_values() -> None:
-    source = xr.DataArray(np.arange(6.0), dims="x")
+    copies = []
+
+    class Signal(np.ndarray):
+        def __deepcopy__(self, memo):
+            return self.copy()
+
+        def copy(self, *args, **kwargs):
+            copies.append(self.nbytes)
+            return super().copy(*args, **kwargs)
+
+    source = xr.DataArray(np.arange(6.0).view(Signal), dims="x")
     owners = tuple(ScriptInput(name=name, node_uid=name) for name in ("left", "right"))
     resolved, _rebuilt = resolve_script_inputs(
         owners,
         live_input_resolver=lambda item: ResolvedReplayInput(source, item),
     )
+    assert copies == [source.nbytes, source.nbytes]
     assert not np.shares_memory(resolved["left"].data, source.data)
     assert not np.shares_memory(resolved["left"].data, resolved["right"].data)
     resolved["left"].values[:] = -1.0
@@ -3892,6 +3903,38 @@ def test_operations_after_the_last_python_block_run_in_order():
     xr.testing.assert_identical(
         _exec_generated_code(code, {"scan": scan})["derived"], expected
     )
+
+
+@pytest.mark.parametrize("view", ["empty selection", "public data"])
+def test_hidden_selection_keeps_python_scopes_separate(view) -> None:
+    left = xr.DataArray([1.0, 2.0], dims="x")
+    right = xr.DataArray([10.0, 20.0], dims="x")
+    spec = script(
+        start_label="Combine scans",
+        active_name="result",
+        primary_input="left",
+        script_inputs=(ScriptInput(name="left"), ScriptInput(name="right")),
+        steps=(
+            ReplayStep(
+                operation=ScriptCodeOperation(
+                    label="Adjust", code="aux = right\naux[:] = 0\nleft = left + aux"
+                )
+            ),
+            ReplayStep(operation=IselOperation(), input_policy="current")
+            if view == "empty selection"
+            else ReplayStep.from_source_spec(public_data())[0],
+            ReplayStep(
+                operation=ScriptCodeOperation(label="Add", code="result = left + right")
+            ),
+        ),
+    )
+    inputs = {"left": left, "right": right}
+    expected = left + right
+    replayed = replay_script_provenance(spec, inputs, authorize=_authorize_execution)
+    xr.testing.assert_identical(replayed, expected)
+    code = spec.display_code()
+    assert code
+    xr.testing.assert_identical(_exec_generated_code(code, inputs)["result"], expected)
 
 
 def test_interleaved_operation_uses_private_script_namespace() -> None:

@@ -149,8 +149,6 @@ class ReplayResources(typing.Protocol):
         self,
         uid: str,
         *,
-        reload: bool = False,
-        reloaded_uids: set[str] | None = None,
         automatic: bool = False,
         if_needed: bool = False,
         continuations: tuple[str, ...] = (),
@@ -322,6 +320,16 @@ class _NativeProgram(_ProgramBuilder):
         authorize: ExecutionAuthorizer | None,
         authorization: object | None = None,
     ) -> xr.DataArray:
+        output = self.run(routine_source, authorize, authorization)
+        return detach_borrowed(output, self.borrowed)
+
+    def run(
+        self,
+        routine_source: RoutineSource | None,
+        authorize: ExecutionAuthorizer | None,
+        authorization: object | None = None,
+    ) -> xr.DataArray:
+        """Run the program. Only a result that leaves this module needs a copy."""
         from erlab._provenance._graph import ProvenanceGraph, _Plan
 
         if self.output_key is None:
@@ -345,8 +353,7 @@ class _NativeProgram(_ProgramBuilder):
         result = graph._evaluate(plan, files=self.files)
         if self.verify:
             self.files.verify()
-        output = result.values[plan.root][1]
-        return detach_borrowed(output, self.borrowed)
+        return result.values[plan.root][1]
 
 
 def _replay(
@@ -611,6 +618,8 @@ def reload_provenance(
         ), None
 
     source = document.file_load_source
+    cache = None
+    cache_key = ""
 
     def read(
         origin: FileSource, call: FileReplayCall
@@ -623,12 +632,6 @@ def reload_provenance(
         if native_file_call(call) is not None:
             loader, kwargs, _ = _file_loader(call)
             backing = _capture_loader_file(origin.path, loader, kwargs)
-        cache = (
-            None
-            if files is None or call.kind == "extension_loader"
-            else files.shared_scans.get(origin.path)
-        )
-        cache_key = call.model_dump_json() if cache is not None else ""
         if cache is not None and cache_key in cache:
             value = cache[cache_key]
         else:
@@ -664,6 +667,10 @@ def reload_provenance(
         name = document.active_name or "derived"
         root = "file"
         load = FileLoad(graph.file_source(source.path), call.loader_call())
+        if files is not None and call.kind != "extension_loader":
+            cache = files.shared_scans.get(source.path)
+            if cache is not None:
+                cache_key = load._captured.model_dump_json()
         steps.append(((EarlierStep(root),), load))
         for index, saved in enumerate(document.steps):
             recipe = Recipe.bind(saved.operation, EarlierStep(root))
@@ -717,6 +724,7 @@ def reload_provenance(
         images=images,
         threshold=threshold_mb,
         temporary=True,
+        shared_scan=None if cache is None else (cache, "chunk:" + cache_key),
     )
     result = graph._evaluate(plan, files=files)
     if files is None:
@@ -1003,7 +1011,7 @@ def resolve_script_inputs(
     capture = program.capture = _InputCapture(
         program.input_boundaries, _capture_input_revision, input_store, script_inputs
     )
-    program.evaluate(routine_source=routine_source, authorize=authorize)
+    program.run(routine_source, authorize)
     return (
         {item.name: capture.resolved[id(item)] for item in script_inputs},
         capture.spec(spec).script_inputs,

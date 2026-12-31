@@ -8060,6 +8060,30 @@ in its current workspace after a rebind. The 27 focused PyQt6 checks,
 87 PySide6 checks and 15 rebind and deferred cases on each binding
 passed. Continue with cost measurements and independent challenges.
 
+**Review of D and E.** Resolving an input now stops after capturing its
+private value. A 64 MiB input used 64 MiB of peak traced allocations,
+down from 128 MiB. Two readers of one small reduction now read three
+source chunks instead of six. A contiguous file can still serve less
+than one block. Restrict sharing to a single reduction block below the
+compute threshold. Direct selections read planes 0 and 1 only. Split
+planes stay lazy. No cache survives the evaluation.
+
+Use the same operation compiler for named and positional steps. Hiding
+an empty selection or whole-array view must preserve the Python scope on
+each side. A retained callback now finishes publication inside the same
+command queue as native steps. A nested dialog cannot release children
+early. If the file changes between two confirmed requests, reject the
+old read and allow the later request to finish. Check all other inputs
+against their original file versions.
+
+The independent challenge changed one decision at a time in temporary
+copies. The tests detected a missing cast, stale bindings in both replay
+and Paste, a skipped selector, caller mutation, early publication and
+a new request after a worker pause. Early publication broke seven of
+18 cases. Losing the request started duplicate jobs in three. All 18
+passed with a modal dialog on both Qt bindings after the correction.
+The PR records the final paired timings and CI results.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

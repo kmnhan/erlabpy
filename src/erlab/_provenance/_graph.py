@@ -958,6 +958,7 @@ class _Plan:
     threshold: int | None = None
     temporary: bool = False
     program: _NativeProgram | None = None
+    shared_scan: tuple[dict[str, xr.DataArray], str] | None = None
 
     def frame_consumers(
         self,
@@ -8178,12 +8179,9 @@ class ProvenanceGraph:
         host = self._resources
         if host is None:
             raise RuntimeError("An interactive update requires an active workspace")
-        if reload and not self.needs_editor(uid):
-            success, _ = self.request_reloads(
-                (uid,),
-                reloaded=reloaded_uids,
-                continuations=continuations,
-            )
+        if reload:
+            request = _Request(reloaded_uids) if reloaded_uids is not None else None
+            success, _ = self.request_reloads((uid,), request=request)
             return success
         if not self.has_calculation(uid):
             if if_needed and self.source_state(uid) == "fresh":
@@ -8209,7 +8207,7 @@ class ProvenanceGraph:
                 if parent in self and self.entry(parent).preview_unavailable:
                     self.set_checkpoint_stale(uid, stale=True, unavailable=True)
                     return False
-            if (not reload or self.needs_editor(uid)) and not host.open_window(uid):
+            if not host.open_window(uid):
                 if not automatic and not self.auto_blockers(uid):
                     self.set_checkpoint_stale(uid, stale=True, unavailable=True)
                 return False
@@ -8221,12 +8219,9 @@ class ProvenanceGraph:
                     self._refresh_editor(
                         _Update(
                             uid,
-                            "reload" if reload else "refresh",
+                            "refresh",
                             automatic=automatic,
                             additional=continuations,
-                            request=_Request(
-                                set() if reloaded_uids is None else reloaded_uids
-                            ),
                         )
                     )
                 )
@@ -8349,8 +8344,7 @@ class ProvenanceGraph:
         self,
         targets: Sequence[str],
         *,
-        reloaded: set[str] | None = None,
-        continuations: Sequence[str] = (),
+        request: _Request | None = None,
         confirm: _ConfirmReload | None = None,
     ) -> tuple[bool, bool]:
         """Report success and whether any dependents had to wait."""
@@ -8365,14 +8359,10 @@ class ProvenanceGraph:
             children = selected.setdefault(root, {})
             if uid != root:
                 children[uid] = stage
-        if continuations:
-            root = next(iter(selected))
-            for uid in continuations:
-                selected[root][uid] = self._reload_route(uid) == (root, True)
 
-        done = set() if reloaded is None else reloaded
+        request = request or _Request()
+        done = request.done
         unchanged: set[str] = set()
-        request = _Request(done)
         success, skipped = True, False
         try:
             with host.prepare_inputs() as resources:
@@ -8396,7 +8386,7 @@ class ProvenanceGraph:
                             "reload",
                             confirm=confirm,
                             request=request,
-                            additional=(*targets[1:], *continuations),
+                            additional=tuple(targets[1:]),
                         )
                         if self._wait_for_worker(pending, scope.windows):
                             return False, False
@@ -8409,11 +8399,10 @@ class ProvenanceGraph:
                     request.approved = scope
                 for group in self.plan_reloads(
                     selected,
-                    reloaded=done,
+                    request=request,
                     children=selected,
                     resources=resources,
-                    confirm=confirm if request.approved is None else None,
-                    approved=request.approved,
+                    confirm=confirm,
                 ):
                     if not unchanged.isdisjoint(group.prerequisites):
                         unchanged.update(group.entries)
@@ -8516,13 +8505,14 @@ class ProvenanceGraph:
         self,
         targets: Collection[str],
         *,
-        reloaded: Collection[str] = (),
+        request: _Request | None = None,
         children: Mapping[str, Mapping[str, bool]] | None = None,
         resources: ExitStack | None = None,
         confirm: _ConfirmReload | None = None,
-        approved: _ReloadScope | None = None,
     ) -> Iterator[_ReloadGroup]:
         """Resolve a selection once, including hidden and closed inputs."""
+        request = request or _Request()
+        approved = request.approved
         for batch, prerequisites in self._reload_stages(targets):
             uid = batch[0]
             if self.needs_editor(uid):
@@ -8544,17 +8534,17 @@ class ProvenanceGraph:
                     Follow(key) for key in reversed((*batch[1:], *additional))
                 ),
                 mode="reload",
-                reloaded_uids=reloaded,
+                reloaded_uids=request.done,
                 resources=resources,
             )
-            if confirm is not None and self._running:
+            if approved is None and confirm is not None and self._running:
                 # One disk dialog covers this batch. A running editor can still
                 # change its scope. Queue the request, never its approval.
                 pending = _Update(
                     uid,
                     "reload",
                     confirm=confirm,
-                    request=_Request(set(reloaded)),
+                    request=request,
                     additional=(*batch[1:], *waiting),
                 )
                 if self._wait_for_worker(pending, plan.observed):
@@ -9737,7 +9727,7 @@ class ProvenanceGraph:
                 if self.needs_capture(target):
                     self.request_reloads(
                         (target, *command.additional),
-                        reloaded=command.request.done,
+                        request=command.request,
                         confirm=command.confirm,
                     )
                 continue
@@ -10454,17 +10444,20 @@ class ProvenanceGraph:
                 self._report_failure(command, exc)
                 raise CancelledError from exc
             current.checkpoints.merge(revisions)
-            yield  # Install the inputs, revision and snapshot token together.
-            request.pending.discard(uid)
-            if not current.source_refresh_queued(uid, uid):
-                request.accept((uid,), files)
-                for waiting in current._pending_refreshes.get(uid, {}).values():
-                    if (prior := waiting.request) is not request:
-                        # A later gesture replaced this parent and any shared
-                        # inputs it reread. Keep receipts for independent inputs.
-                        prior.done.add(uid)
-                        for key in prior.done.intersection(request.reads):
-                            prior.reads[key] = request.reads[key]
+            # A signal handler can run a modal dialog. Queue nested commands
+            # until every reader can observe the accepted revision and token.
+            with current._ordered_commands():
+                yield
+                request.pending.discard(uid)
+                if not current.source_refresh_queued(uid, uid):
+                    request.accept((uid,), files)
+                    for waiting in current._pending_refreshes.get(uid, {}).values():
+                        if (prior := waiting.request) is not request:
+                            # A later gesture replaced this parent and any shared
+                            # inputs it reread. Keep receipts for independent inputs.
+                            prior.done.add(uid)
+                            for key in prior.done.intersection(request.reads):
+                                prior.reads[key] = request.reads[key]
 
         files.verify()
         # The callback now has these inputs. Only a later change needs Auto.
@@ -11067,6 +11060,10 @@ class ProvenanceGraph:
                 if count > 1:
                     result.files.shared_scans.setdefault(path, {})
         program = plan.program
+        shared_scan = plan.shared_scan
+        selections: Mapping[Binding, int] = (
+            Counter(source for source, _ in layouts.values()) if layouts else {}
+        )
         remaining: Counter[Binding] = Counter()
         if plan.temporary:
             remaining.update(plan.requested)
@@ -11213,6 +11210,36 @@ class ProvenanceGraph:
                 self._finish_frame(
                     result, outputs, raw, ready, raw_frames, threshold, eager
                 )
+            elif (
+                binding in frames
+                and binding not in raw
+                and (shared_scan is not None or selections.get(binding, 0) > 1)
+            ):
+                import dask.array
+
+                from erlab._provenance._files import _should_auto_compute
+                from erlab._provenance._operations import QSelAggregationOperation
+
+                # A single reduction block serves all selections. A direct file
+                # slice can read less than a block, even for a contiguous array.
+                key, value = result.values[binding]
+                if (
+                    isinstance(step, Recipe)
+                    and isinstance(step._captured.operation, QSelAggregationOperation)
+                    and _should_auto_compute(value, threshold)
+                    and isinstance(signal := value.data, dask.array.Array)
+                    and signal.npartitions == 1
+                ):
+                    saved = shared_scan[0].get(shared_scan[1]) if shared_scan else None
+                    if saved is None:
+                        value = value.copy(deep=False, data=signal.persist())
+                        if shared_scan is not None:
+                            cache, name = shared_scan
+                            cache[name] = value
+                    elif saved.data.name == signal.name:
+                        value = value.copy(deep=False, data=saved.data)
+                    result.values[binding] = key, value
+                    shared_scan = None
             if plan.temporary:
                 # A detached document retains its records, not every intermediate
                 # scan. Accept named checkpoints before releasing their operands.

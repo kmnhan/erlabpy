@@ -3144,6 +3144,11 @@ def _operation_is_reorderable(operation: ToolProvenanceOperation) -> bool:
     )
 
 
+_EMPTY_SELECTIONS = frozenset(
+    {"derived = derived.isel()", "derived = derived.qsel()", "derived = derived.sel()"}
+)
+
+
 def operation_reorder_entry(
     operation: ToolProvenanceOperation,
 ) -> DerivationEntry | None:
@@ -3157,11 +3162,7 @@ def operation_reorder_entry(
     if _operation_is(operation, "script_code"):
         if not getattr(operation, "visible", True):
             return None
-        if entry.code in {
-            "derived = derived.isel()",
-            "derived = derived.qsel()",
-            "derived = derived.sel()",
-        }:
+        if entry.code in _EMPTY_SELECTIONS:
             return None
     elif _operation_is(operation, "qsel", "isel", "sel"):
         if not getattr(operation, "decoded_kwargs", {}):
@@ -4269,11 +4270,7 @@ class ToolProvenanceSpec(pydantic.BaseModel):
                 entry = operation.derivation_entry()
                 hide_operation = (
                     not getattr(operation, "visible", True)
-                ) or entry.code in {
-                    "derived = derived.isel()",
-                    "derived = derived.qsel()",
-                    "derived = derived.sel()",
-                }
+                ) or entry.code in _EMPTY_SELECTIONS
             # Rule 1: drop empty selection operations.
             elif _operation_is(operation, "qsel", "isel", "sel"):
                 hide_operation = not getattr(operation, "decoded_kwargs", {})
