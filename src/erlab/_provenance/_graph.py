@@ -8640,9 +8640,21 @@ class ProvenanceGraph:
             and spec.file_load_source is None
         ):
             return "This result has no recorded inputs."
-        return self.plan_inputs(
-            (), target_node_uid=uid, program=spec, scope=scope
-        ).unavailable_reason
+        plan = self.plan_inputs((), target_node_uid=uid, program=spec, scope=scope)
+        if plan.unavailable_reason is not None:
+            return plan.unavailable_reason
+        # A script can use current memory values and file-backed operands in
+        # the same expression. Only the latter need a disk review.
+        for parent in plan.live_uids:
+            if parent in scope.windows or self.needs_editor(parent):
+                continue
+            if (
+                self.has_calculation(parent)
+                or self._session_file(parent) is not None
+                or self.initial_program(parent) is not None
+            ) and (issue := self.reload_problem(parent, scope=scope)):
+                return issue
+        return None
 
     def _reload_route(self, entry_id: str) -> tuple[str, bool]:
         """Return the source and whether a selection can run in the same plan."""

@@ -5375,7 +5375,6 @@ def test_manager_extension_routine_without_descriptor_is_not_editable() -> None:
     controller._manager._extensions.__dict__.update(
         capability_status=lambda *_args: "ready",
         routine_descriptor=lambda *_args: None,
-        unavailable_reason_for_node=lambda _uid: None,
     )
 
     editable, reason = controller.can_edit_row(spec.display_rows()[1])
@@ -5418,13 +5417,7 @@ def scale(data: xr.DataArray, scale: float) -> xr.DataArray:
         )
         manager._register_child_node(child)
         controller = manager._provenance_edit_controller
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                manager._extensions,
-                "unavailable_reason_for_node",
-                lambda _uid: "missing",
-            )
-            assert controller._program_problem(child, spec, "source") == "missing"
+        assert controller._program_problem(child, spec, "source") is not None
 
         calls = []
 

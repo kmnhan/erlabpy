@@ -666,19 +666,14 @@ class _ProvenanceEditController:
         )
         if (
             row.application_id is None
-            and spec.kind == "script"
+            and spec.kind != "file"
             and (row.script_input_path or active_filter_ref != row.edit_ref)
         ):
+            # The editor needs the input to this step. The selected routine
+            # has its own descriptor check below.
             input_spec = spec._prefix_before_ref(row.edit_ref)
-            if self._program_problem(node, input_spec) is not None:
-                return False, "This script step cannot be replayed."
-        if (
-            row.application_id is None
-            and spec.kind not in {"file", "script"}
-            and active_filter_ref != row.edit_ref
-            and (reason := self._program_problem(node, spec, row.scope))
-        ):
-            return False, reason
+            if reason := self._program_problem(node, input_spec, row.scope):
+                return False, reason
         if isinstance(
             operation, (ShiftFromInputOperation, InterpolationFromInputOperation)
         ):

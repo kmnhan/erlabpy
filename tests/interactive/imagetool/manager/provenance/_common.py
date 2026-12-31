@@ -320,7 +320,7 @@ def _fake_edit_controller(
         _node_for_target=lambda target: graph_nodes[target],
         _available_file_loaders=erlab.interactive.utils.file_loaders,
         _extensions=types.SimpleNamespace(
-            unavailable_reason_for_node=lambda _uid: None,
+            capability_status=lambda _script, _digest, _kind, _name: "ready",
             replay_loader=lambda *_args, **_kwargs: pytest.fail(
                 "built-in provenance must not use extension loader execution"
             ),

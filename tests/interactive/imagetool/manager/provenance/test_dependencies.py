@@ -5409,6 +5409,32 @@ def test_callback_reload_confirms_both_files_before_reading(
             assert tool.source_state == "fresh"
 
 
+def test_callback_reload_previews_an_unopened_script_input(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    path = tmp_path / "scan.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        index = _double_first_scan(manager, scan)
+        source, result = (manager._node_for_target(i).uid for i in (0, index))
+        tool = _ManagedUnaryTool(scan * 2)
+        uid = manager.add_childtool(tool, script_inputs={"data": index}, show=False)
+        graph = manager._operations.graph
+        reads = _track_scan_reads(manager, monkeypatch)
+        assert result not in graph
+        assert graph.reload_preview((uid,)) == (str(path),)
+        reviews = []
+
+        def cancel(windows, paths):
+            reviews.append((set(windows), paths))
+            return False
+
+        graph.request_reloads((uid,), confirm=cancel)
+        assert reviews == [({source, result, uid}, (str(path),))]
+        assert not reads
+        assert tool.update_calls == 0
+
+
 @pytest.mark.parametrize("callback", [False, True], ids=["native", "callback"])
 def test_reload_stops_if_an_operand_is_replaced_during_confirmation(
     manager_context, qtbot, tmp_path, monkeypatch, accept_dialog, callback
