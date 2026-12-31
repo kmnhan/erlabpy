@@ -734,12 +734,11 @@ def _setting_key(value: typing.Any) -> Hashable:
     return cls, id(value)
 
 
-def _share_producer(
+def _producer_outputs(
     bindings: list[Follow | EarlierStep],
     actions: dict[Binding, _Action],
-    dependencies: dict[Binding, tuple[Binding, ...]],
-) -> None:
-    """Make equivalent requests for one producer depend on a single calculation."""
+) -> Iterator[tuple[Binding, ...]]:
+    """Group raw outputs without changing the inputs or connecting the readers."""
     if len(bindings) < 2:
         return
     # Copies of an unedited recipe retain the captured settings and bindings.
@@ -749,26 +748,27 @@ def _share_producer(
         source = step.source if isinstance(step, FileLoad) else None
         snapshots.setdefault((id(step._captured), source), []).append(binding)
 
-    versions: dict[Hashable, Follow | EarlierStep] = {}
+    if len(snapshots) == 1:
+        yield tuple(bindings)
+        return
+    versions: dict[Hashable, list[Follow | EarlierStep]] = {}
     for group in snapshots.values():
-        representative = group[0]
-        if len(snapshots) > 1:
-            # Compare settings once per distinct snapshot of this producer.
-            step = typing.cast("Recipe | FileLoad", actions[representative])
-            key: Hashable
-            if isinstance(step, FileLoad):
-                key = (step.source, _setting_key(step._captured.loader_call()))
-            else:
-                key = (
-                    step._captured.inputs,
-                    step._captured.origins,
-                    _setting_key(step._captured.operation),
-                )
-            representative = versions.setdefault(key, representative)
-        for binding in group:
-            if representative != binding:
-                actions[binding] = representative
-                dependencies[binding] = (representative,)
+        # Compare settings once per distinct snapshot of this producer.
+        step = typing.cast("Recipe | FileLoad", actions[group[0]])
+        key: Hashable
+        if isinstance(step, FileLoad):
+            key = (step.source, _setting_key(step._captured.loader_call()))
+        else:
+            key = (
+                step._captured.inputs,
+                step._captured.origins,
+                step._captured.code_owner,
+                _setting_key(step._captured.operation),
+            )
+        versions.setdefault(key, []).extend(group)
+    for group in versions.values():
+        if len(group) > 1:
+            yield tuple(group)
 
 
 @dataclass(frozen=True, slots=True)
@@ -835,7 +835,7 @@ _CHANGED = _Stale()
 class _Plan:
     root: Binding
     mode: _Mode
-    steps: tuple[tuple[Binding, _Action], ...]
+    steps: tuple[tuple[tuple[Binding, ...], _Action], ...]
     sources: dict[str, _StoredRevision]
     observed: dict[str, tuple[ImageToolEntry | None, _Stale | None]]
     producer_ids: dict[Binding, str]
@@ -853,7 +853,7 @@ class _Plan:
     def all_wait_for_workers(self, selected: tuple[str, ...]) -> bool:
         """Decide from the dependencies, independent of the first worker to start."""
         waiting: set[Binding] = set()
-        for key, step in self.steps:
+        for outputs, step in self.steps:
             if (
                 isinstance(step, _ToolStep)
                 or (
@@ -862,7 +862,7 @@ class _Plan:
                 )
                 or not waiting.isdisjoint(_step_inputs(step))
             ):
-                waiting.add(key)
+                waiting.update(outputs)
         return all(Follow(uid) in waiting for uid in selected)
 
     def reload_groups(
@@ -874,48 +874,46 @@ class _Plan:
             yield _ReloadGroup((uid,), frozenset(prerequisites.get(uid, ())), (), self)
             return
         requested = {Follow(uid) for uid in targets}
-        links: dict[Binding, set[Binding]] = {}
+        links: list[set[int]] = []
         dependent: set[Binding] = set()
-        positions = {}
-        for index, (key, step) in enumerate(self.steps):
-            positions[key] = index
-            links.setdefault(key, set())
+        positions: dict[Binding, int] = {}
+        for index, (outputs, step) in enumerate(self.steps):
+            links.append(set())
+            for key in outputs:
+                positions[key] = index
             for source in _step_inputs(step):
-                links[key].add(source)
+                parent = positions[source]
+                links[index].add(parent)
                 if not isinstance(source, Pin):
-                    links[source].add(key)
+                    links[parent].add(index)
                 if source in requested or source in dependent:
-                    dependent.add(key)
+                    dependent.update(outputs)
 
-        # Walk both ways through shared reads. Include a pin and its
-        # recorded ancestry in each group that consumes it.
+        # A shared calculation joins one transaction. Only real input edges
+        # make a selection a descendant of another selected window.
         for uid in targets:
             if Follow(uid) not in requested:
                 continue
-            pending: list[Binding] = [Follow(uid)]
-            members: set[Binding] = set()
+            pending = [positions[Follow(uid)]]
+            members: set[int] = set()
             while pending:
-                key = pending.pop()
-                if key not in members:
-                    members.add(key)
-                    pending.extend(links[key])
-            steps = tuple(
-                self.steps[i] for i in sorted(map(positions.__getitem__, members))
-            )
-            entries = tuple(
-                key.entry_id
-                for key, _ in steps
-                if isinstance(key, Follow) and key in requested
-            )
-            requested.difference_update(members)
+                index = pending.pop()
+                if index not in members:
+                    members.add(index)
+                    pending.extend(links[index])
+            steps = tuple(self.steps[i] for i in sorted(members))
+            followers = [
+                key
+                for outputs, _ in steps
+                for key in outputs
+                if isinstance(key, Follow)
+            ]
+            entries = tuple(key.entry_id for key in followers if key in requested)
+            requested.difference_update(followers)
             external = frozenset(
                 parent for key in entries for parent in prerequisites.get(key, ())
             ).difference(entries)
-            observed = {
-                key.entry_id: self.observed[key.entry_id]
-                for key in members
-                if isinstance(key, Follow)
-            }
+            observed = {key.entry_id: self.observed[key.entry_id] for key in followers}
             plan = replace(
                 self,
                 root=Follow(entries[0]),
@@ -941,7 +939,8 @@ class _Plan:
         current = []
         pins: dict[str, None] = {}
         stale_checkpoints = set(self.stale_checkpoints())
-        for binding, step in self.steps:
+        for outputs, step in self.steps:
+            binding = outputs[0]
             if isinstance(binding, Pin):
                 # Reconstructing a pin only uses recorded data.
                 continue
@@ -949,12 +948,12 @@ class _Plan:
                 step,
                 Recipe | FileLoad | CheckpointStep | _ToolStep | Follow | EarlierStep,
             ):
-                if isinstance(binding, Follow):
-                    if binding.role == "source" or binding.view_id is not None:
-                        continue  # The display request publishes all views.
-                    entries[binding.entry_id] = None
-                else:
-                    earlier.append(copy.deepcopy(binding))
+                for output in outputs:
+                    if isinstance(output, Follow):
+                        if output.role == "displayed" and output.view_id is None:
+                            entries[output.entry_id] = None
+                    elif isinstance(output, EarlierStep):
+                        earlier.append(copy.deepcopy(output))
                 if isinstance(step, FileLoad):
                     files.append(copy.deepcopy(step))
                 elif isinstance(step, Recipe):
@@ -8265,11 +8264,10 @@ class ProvenanceGraph:
 
     def _reload_scope(self, plan: _Plan) -> Iterator[Follow | str]:
         """Describe only the reads and publications in this request."""
-        for binding, step in plan.steps:
-            if isinstance(binding, Pin) or isinstance(step, Pin):
+        for outputs, step in plan.steps:
+            if isinstance(outputs[0], Pin) or isinstance(step, Pin):
                 continue
-            if isinstance(binding, Follow):
-                yield binding
+            yield from (key for key in outputs if isinstance(key, Follow))
             if isinstance(step, FileLoad):
                 yield step.source.path
             elif isinstance(step, CheckpointStep):
@@ -10238,7 +10236,9 @@ class ProvenanceGraph:
         closed: dict[str, Binding] | None = None,
     ) -> _Plan:
         plan: dict[Binding, _Action] = {}
-        producers: dict[str, list[Follow | EarlierStep]] = {}
+        producers: dict[
+            tuple[str, bool, FileVersion | None], list[Follow | EarlierStep]
+        ] = {}
         producer_ids: dict[Binding, str] = {}
         dependencies: dict[Binding, tuple[Binding, ...]] = {}
         sources: dict[str, _StoredRevision] = {}
@@ -10413,14 +10413,18 @@ class ProvenanceGraph:
                 )
                 producer_id = self._revisions[revision_id].producer_id
                 producer_ids[binding] = producer_id
-                producers.setdefault(producer_id, []).append(binding)
+                identity = producer_id, binding in images, recorded_files.get(binding)
+                producers.setdefault(identity, []).append(binding)
             plan[binding] = step
             inputs = _step_inputs(step)
             dependencies[binding] = inputs
             pending.extend(inputs)
 
+        shared: dict[Binding, tuple[Binding, ...]] = {}
         for bindings in producers.values():
-            _share_producer(bindings, plan, dependencies)
+            for outputs in _producer_outputs(bindings, plan):
+                for key in outputs:
+                    shared[key] = outputs
         # A direct input update may leave the tool without a result. A consumer
         # needs a completed run. Check the entire selection before starting work.
         blocked: dict[str, None] = {}
@@ -10437,11 +10441,18 @@ class ProvenanceGraph:
                         isinstance(action, _ToolStep) and not owner.recalculate
                     ):
                         blocked[source.entry_id] = None
-        order = TopologicalSorter(dependencies)
+        steps = []
+        for key in TopologicalSorter(dependencies).static_order():
+            outputs = shared.get(key, (key,))
+            if outputs:
+                steps.append((outputs, plan[key]))
+                if len(outputs) > 1:
+                    for sibling in outputs:
+                        shared[sibling] = ()
         return _Plan(
             root,
             mode,
-            tuple((key, plan[key]) for key in order.static_order()),
+            tuple(steps),
             sources,
             observed,
             producer_ids,
@@ -10483,7 +10494,8 @@ class ProvenanceGraph:
                 path: {} for path, count in paths.items() if count > 1
             }
         generation = self._generation
-        for binding, step in plan.steps:
+        for outputs, step in plan.steps:
+            binding = outputs[0]
             _check_cancelled(is_cancelled)
             if self._generation != generation:
                 self._check_current(plan)
@@ -10542,7 +10554,7 @@ class ProvenanceGraph:
                 try:
                     yield from self._evaluate_step(
                         result,
-                        binding,
+                        outputs,
                         step,
                         plan.producer_ids.get(binding),
                         plan.mode,
@@ -10559,26 +10571,27 @@ class ProvenanceGraph:
                         else None
                     )
                     raise MissingFileSource(step.source, displayed, exc) from exc
-            if (
-                isinstance(binding, Follow)
-                and binding.role == "displayed"
-                and binding.tool_output_id is None
-                and not isinstance(step, Pin)
-            ):
-                # Share the source calculation, then apply this window's own
-                # filter to the new axes before any displayed reader runs.
-                uid = binding.entry_id
-                raw = result.values[binding]
-                result.entries[uid] = _EntryResult(raw, raw)
-                if plan.mode != "displayed" and self.source_revision(
-                    uid
-                ) != self.current_revision(uid):
-                    view = self.display_filter(uid)
-                    if view is not None:
-                        self._restore_history_display(result, uid, view)
-                        result.values[binding] = result.entries[uid].value(
-                            displayed=True
-                        )
+            for binding in outputs:
+                if (
+                    isinstance(binding, Follow)
+                    and binding.role == "displayed"
+                    and binding.tool_output_id is None
+                    and not isinstance(step, Pin)
+                ):
+                    # Share the source calculation, then apply this window's own
+                    # filter to the new axes before any displayed reader runs.
+                    uid = binding.entry_id
+                    raw = result.values[binding]
+                    result.entries[uid] = _EntryResult(raw, raw)
+                    if plan.mode != "displayed" and self.source_revision(
+                        uid
+                    ) != self.current_revision(uid):
+                        view = self.display_filter(uid)
+                        if view is not None:
+                            self._restore_history_display(result, uid, view)
+                            result.values[binding] = result.entries[uid].value(
+                                displayed=True
+                            )
 
     def _read_scan(
         self,
@@ -10824,7 +10837,7 @@ class ProvenanceGraph:
     def _evaluate_step(
         self,
         result: _Evaluation,
-        binding: Binding,
+        outputs: tuple[Binding, ...],
         step: Recipe | FileLoad,
         producer_id: str | None,
         mode: _Mode,
@@ -10856,7 +10869,8 @@ class ProvenanceGraph:
                     and original in result.revisions
                     and isinstance(primary, EarlierStep)
                 ):
-                    result.values[binding] = original, array
+                    for binding in outputs:
+                        result.values[binding] = original, array
                     return
                 if compatible and compatible[0] is not operation:
                     step = Recipe._from_snapshot(
@@ -10932,28 +10946,39 @@ class ProvenanceGraph:
             )
             if rebound != step._captured.inputs:
                 step = step._with_inputs(rebound)
-        revision_id = self._stage_revision(
-            result,
-            step,
-            producer,
-            producer_id=producer_id,
-            checkpoint=data if isinstance(step, FileLoad) else None,
-            backing=backing,
-            image_cast=image_cast,
-        )
-        if mode != "displayed":
-            # A previous display can also become the source after Revert.
-            previous = (
-                self._revisions[self.source_revision(binding.entry_id)]
-                if isinstance(binding, Follow)
-                else result.sources[binding.revision_id]
-            )
-            result.previous[revision_id] = previous.record.revision_id
-        if image:
-            data = result.revisions[revision_id].prepare_image(data)
-        elif isinstance(step, Recipe):
+            if image:
+                prepared = image_data(data, capture=True)
+                image_cast = prepared is not data
+                data = prepared
             data = protected_data(data)
-        result.values[binding] = (revision_id, data)
+
+        # The array is common. Revisions with different histories keep their
+        # own correspondence to the previous step, including its input names.
+        staged: dict[str, str] = {}
+        for binding in outputs:
+            previous = None
+            if mode != "displayed":
+                previous = (
+                    self.source_revision(binding.entry_id)
+                    if isinstance(binding, Follow)
+                    else binding.revision_id
+                )
+                if previous in staged:
+                    result.values[binding] = staged[previous], data
+                    continue
+            revision_id = self._stage_revision(
+                result,
+                step,
+                producer,
+                producer_id=producer_id,
+                checkpoint=data if isinstance(step, FileLoad) else None,
+                backing=backing,
+                image_cast=image_cast,
+            )
+            if previous is not None:
+                result.previous[revision_id] = previous
+                staged[previous] = revision_id
+            result.values[binding] = revision_id, data
 
     def _stage_revision(
         self,
