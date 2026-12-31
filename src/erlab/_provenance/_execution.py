@@ -65,7 +65,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._files import SessionFile
-    from erlab._provenance._graph import ProvenanceGraph
+    from erlab._provenance._graph import ProvenanceGraph, _ReloadScope
     from erlab._provenance._model import ScriptInputDataRole, ToolProvenanceOperation
     from erlab._provenance._operations import ExtensionRoutineOperation
     from erlab._provenance._records import (
@@ -1196,6 +1196,7 @@ def plan_inputs(
     allow_recorded: bool = True,
     mode: typing.Literal["replay", "recorded", "refresh", "reload"] = "replay",
     program: ToolProvenanceSpec | None = None,
+    scope: _ReloadScope | None = None,
 ) -> InputPlan:
     """Find live and held inputs at an external boundary without reading arrays.
 
@@ -1210,6 +1211,8 @@ def plan_inputs(
 
     def check_program(spec: ToolProvenanceSpec, label: str) -> str | None:
         if spec.kind == "file" or has_file_load_source(spec):
+            if scope is not None and spec.file_load_source is not None:
+                scope.files[spec.file_load_source.path] = None
             if problem := graph.file_problem(spec, label):
                 return problem
             if spec.kind == "file":
@@ -1245,6 +1248,8 @@ def plan_inputs(
             return "The named inputs contain a dependency cycle."
         visiting.add(uid)
         try:
+            if scope is not None:
+                scope.windows[uid] = None
             boundary = graph.reload_target(uid)
             if boundary != uid:
                 if problem := window(boundary, reload):
@@ -1264,7 +1269,7 @@ def plan_inputs(
                     if editor not in live and (problem := window(editor, False)):
                         return problem
                 if reload:
-                    if problem := graph.reload_problem(uid):
+                    if problem := graph.reload_problem(uid, scope=scope):
                         return problem
                     actions["reload", uid] = None
                 else:
@@ -1276,6 +1281,8 @@ def plan_inputs(
 
     def check_files(key: str, label: str) -> str | None:
         for path in store.file_paths(key):
+            if scope is not None:
+                scope.files[path] = None
             if not pathlib.Path(path).is_file():
                 return f"The source file for {label} is not available:\n{path}"
         return None
@@ -1289,8 +1296,6 @@ def plan_inputs(
             is not None
         ):
             retained[binding] = held
-            if mode == "reload" and not isinstance(held, Pin):
-                return check_files(held.revision_id, item.label)
             return None
         if (mode == "recorded" or not item.follow_source) and store.has_input_value(
             item
@@ -1331,6 +1336,12 @@ def plan_inputs(
         for item in script_inputs:
             if problem := check(item, mode == "reload"):
                 break
+    if (
+        problem is None
+        and mode == "reload"
+        and any(isinstance(item, EarlierStep) for item in retained.values())
+    ):
+        problem = graph.retained_reload_problem(retained.values(), scope)
     return InputPlan(
         target_node_uid,
         tuple(script_inputs),

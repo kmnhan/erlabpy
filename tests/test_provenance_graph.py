@@ -2152,18 +2152,15 @@ def test_reload_shares_live_producer_and_preserves_pinned_file_revision(file_gra
     # The same load is editable through both live branches, never through a pin.
     assert list(graph.recorded_file_owners("C")) == [("F", graph.revision(f0))]
     assert not list(graph.recorded_file_owners("P"))
-    assert graph.plan_update("C", command="reload").pinned_inputs == (f0,)
-    (group,) = graph.plan_reloads(("C",))
-    scope = tuple(graph._reload_scope(group.plan))
-    assert scope.count(load.source.path) == 1
-    assert {item.entry_id for item in scope if isinstance(item, Follow)} == {
-        "F",
-        "R",
-        "L",
-        "C",
-    }
-    (pinned,) = graph.plan_reloads(("P",))
-    assert tuple(graph._reload_scope(pinned.plan)) == (Follow("P"),)
+    plan = graph.plan_update("C", command="reload")
+    assert plan.pinned_inputs == (f0,)
+    assert set(plan.entries) == {"F", "L", "R", "C"}
+    assert plan.file_loads == (load,)
+    assert tuple(graph.reload_paths("C")) == (load.source.path,)
+    pinned = graph.plan_update("P", command="reload")
+    assert pinned.entries == ("P",)
+    assert pinned.pinned_inputs == (f0,)
+    assert tuple(graph.reload_paths("P")) == ()
     assert len(reads) == 1
     for request in range(2):
         c = graph.reload("C")

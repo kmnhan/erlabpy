@@ -696,6 +696,7 @@ def _step_inputs(step: _Action) -> tuple[Binding, ...]:
     return ()
 
 
+_NO_RELOAD_FILE = "This item has no source file. Use Update for changed inputs."
 _NO_TOOL_RESULT = "The tool has no result. Run the calculation in the tool first"
 
 
@@ -769,6 +770,15 @@ def _producer_outputs(
     for group in versions.values():
         if len(group) > 1:
             yield tuple(group)
+
+
+@dataclass(slots=True)
+class _ReloadScope:
+    """The windows and files reached by one disk request, in plan order."""
+
+    windows: dict[str, None] = field(default_factory=dict)
+    files: dict[str, None] = field(default_factory=dict)
+    derived: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -7955,6 +7965,7 @@ class ProvenanceGraph:
         allow_recorded: bool = True,
         mode: typing.Literal["replay", "recorded", "refresh", "reload"] = "replay",
         program: ToolProvenanceSpec | None = None,
+        scope: _ReloadScope | None = None,
     ) -> InputPlan:
         from erlab._provenance._execution import plan_inputs
 
@@ -7968,6 +7979,7 @@ class ProvenanceGraph:
             allow_recorded=allow_recorded,
             mode=mode,
             program=program,
+            scope=scope,
         )
 
     def file_problem(self, spec: ToolProvenanceSpec, label: str) -> str | None:
@@ -8193,6 +8205,27 @@ class ProvenanceGraph:
         success, skipped = True, False
         try:
             with host.prepare_inputs() as resources:
+                if confirm is not None and any(map(self.needs_editor, selected)):
+                    # An editor accepts its inputs between native batches. Review
+                    # the entire selection before even the first batch can run.
+                    scope = _ReloadScope()
+                    for uid, children in selected.items():
+                        scope.windows.update(dict.fromkeys(children))
+                        if uid not in scope.windows and (
+                            issue := self.reload_problem(uid, scope=scope)
+                        ):
+                            host.show_reload_problem(issue)
+                            return False, False
+                    if not scope.files:
+                        host.show_reload_problem(_NO_RELOAD_FILE)
+                        return False, False
+                    version = self.workspace_version
+                    if (
+                        not confirm(tuple(scope.windows), tuple(scope.files))
+                        or version != self.workspace_version
+                    ):
+                        return False, False
+                    confirm = None
                 for group in self.plan_reloads(
                     selected,
                     reloaded=done,
@@ -8344,36 +8377,21 @@ class ProvenanceGraph:
                     raise CancelledError
             groups = tuple(plan.reload_groups(batch, prerequisites))
             if self._resources is not None:
-                windows: dict[str, None] = {}
-                files: dict[str, None] = {}
+                scope = _ReloadScope()
                 for group in groups:
                     if group.plan is None:
                         raise RuntimeError("Missing the selected calculations")
-                    paths: dict[str, None] = {}
-                    for item in self._reload_scope(group.plan):
-                        if isinstance(item, str):
-                            paths[item] = None
-                        elif confirm is not None:
-                            windows[item.entry_id] = None
+                    paths = self._collect_reload(group.plan, scope)
                     if issue := self._reload_problem(group.entries, paths):
                         self._resources.show_reload_problem(issue)
                         raise CancelledError
-                    if confirm is None:
-                        continue
-                    if not paths:
-                        self._resources.show_reload_problem(
-                            "This item has no source file. Use Update for changed "
-                            "inputs."
-                        )
+                    if confirm is not None and not paths:
+                        self._resources.show_reload_problem(_NO_RELOAD_FILE)
                         raise CancelledError
-                    files.update(paths)
                 if (
                     confirm is not None
-                    and (
-                        len(windows) != len(batch)
-                        or any(self.dependency_status(key) is not None for key in batch)
-                    )
-                    and not confirm(tuple(windows), tuple(files))
+                    and (scope.derived or len(scope.windows) != len(batch))
+                    and not confirm(tuple(scope.windows), tuple(scope.files))
                 ):
                     raise CancelledError
             yield from groups
@@ -8385,52 +8403,93 @@ class ProvenanceGraph:
             return None
         return self._resources.initial_file(uid)
 
-    def _reload_scope(self, plan: _Plan) -> Iterator[Follow | str]:
-        """Describe only the reads and publications in this request."""
+    def _step_files(self, step: _Action) -> Iterator[str]:
+        if isinstance(step, FileLoad):
+            yield step.source.path
+        elif isinstance(step, CheckpointStep):
+            if step.session_file is not None:
+                yield str(step.session_file.path)
+                return
+            if self.checkpoints is None or step.spec is None:
+                return
+            # Only an external program can own additional file reads.
+            # Bound inputs already have their own steps in this plan.
+            bound = {name for name, _ in step.inputs}
+            used = {id(item) for item in step.spec.replay_inputs if item.name in bound}
+
+            def resolved(item: ScriptInput, used: set[int] = used) -> bool:
+                return not item.follow_source or id(item) in used
+
+            yield from self.checkpoints.file_paths(step.spec, skip_producer=resolved)
+
+    def _collect_reload(self, plan: _Plan, scope: _ReloadScope) -> dict[str, None]:
+        paths: dict[str, None] = {}
         for outputs, step in plan.steps:
             if isinstance(outputs[0], Pin) or isinstance(step, Pin):
                 continue
-            yield from (key for key in outputs if isinstance(key, Follow))
-            if isinstance(step, FileLoad):
-                yield step.source.path
-            elif isinstance(step, CheckpointStep):
-                if step.session_file is not None:
-                    yield str(step.session_file.path)
-                elif self.checkpoints is not None and step.spec is not None:
-                    # Only an external program can own additional file reads.
-                    # Bound inputs already have their own steps in this plan.
-                    bound = {name for name, _ in step.inputs}
-                    used = {
-                        id(item)
-                        for item in step.spec.replay_inputs
-                        if item.name in bound
-                    }
+            for key in outputs:
+                if isinstance(key, Follow):
+                    scope.windows[key.entry_id] = None
+            if isinstance(step, Recipe):
+                scope.derived |= step._captured.operation.frame_action() not in (
+                    "layout",
+                    "storage",
+                )
+            elif isinstance(step, _ToolStep):
+                scope.derived = True
+            elif isinstance(step, CheckpointStep) and step.spec is not None:
+                scope.derived |= step.spec.kind != "file" or any(
+                    item.operation.frame_action() not in ("layout", "storage")
+                    for item in step.spec.steps
+                )
+            for path in self._step_files(step):
+                paths[path] = None
+        scope.files.update(paths)
+        return paths
 
-                    def resolved(item: ScriptInput, used: set[int] = used) -> bool:
-                        return not item.follow_source or id(item) in used
-
-                    yield from self.checkpoints.file_paths(
-                        step.spec, skip_producer=resolved
-                    )
-
-    def reload_paths(self, uid: str) -> Iterator[str]:
-        """Preview file names without materializing an unopened window."""
+    def reload_problem(
+        self, uid: str, *, scope: _ReloadScope | None = None
+    ) -> str | None:
+        """Include declared callback operands as well as accepted calculations."""
+        if scope is None:
+            scope = _ReloadScope()
         uid = self.reload_target(uid)
+        scope.windows[uid] = None
+        if (inputs := self.editor_inputs(uid)) is not None:
+            if not inputs:
+                return "This tool does not have recorded source inputs."
+            return self.plan_inputs(
+                inputs, target_node_uid=uid, mode="reload", scope=scope
+            ).unavailable_reason
         if uid in self:
-            plan = self._plan(Follow(uid), mode="reload")
-            yield from (
-                item for item in self._reload_scope(plan) if isinstance(item, str)
-            )
-        elif (local := self._session_file(uid)) is not None:
+            paths = self._collect_reload(self._plan(Follow(uid), mode="reload"), scope)
+        else:
+            paths = dict.fromkeys(self._initial_paths(uid))
+            scope.files.update(paths)
+        return self._reload_problem((uid,), paths)
+
+    def _initial_paths(self, uid: str) -> Iterator[str]:
+        if (local := self._session_file(uid)) is not None:
             yield str(local.path)
         elif self.checkpoints is not None:
             yield from self.checkpoints.file_paths(self.initial_program(uid))
 
+    def reload_paths(self, uid: str) -> Iterator[str]:
+        """Preview file names without materializing an unopened window."""
+        uid = self.reload_target(uid)
+        if self.needs_editor(uid):
+            scope = _ReloadScope()
+            self.reload_problem(uid, scope=scope)
+            yield from scope.files
+        elif uid in self:
+            yield from self._collect_reload(
+                self._plan(Follow(uid), mode="reload"), _ReloadScope()
+            )
+        else:
+            yield from self._initial_paths(uid)
+
     def has_reload_file(self, uid: str) -> bool:
         return next(self.reload_paths(uid), None) is not None
-
-    def reload_problem(self, uid: str) -> str | None:
-        return self._reload_problem((uid,), self.reload_paths(uid))
 
     def _reload_problem(
         self, targets: Sequence[str], paths: Iterable[str]
@@ -8458,12 +8517,6 @@ class ProvenanceGraph:
     def _initial_reload_problem(self, uid: str) -> str | None:
         if (selection := self.declared_selection(uid)) is not None:
             return self.reload_problem(selection.source.entry_id)
-        if (inputs := self.editor_inputs(uid)) is not None:
-            if not inputs:
-                return "This tool does not have recorded source inputs."
-            return self.plan_inputs(
-                inputs, target_node_uid=uid, mode="reload"
-            ).unavailable_reason
         spec = self.initial_program(uid)
         if spec is None:
             if (local := self._session_file(uid)) is not None:
@@ -10035,6 +10088,44 @@ class ProvenanceGraph:
 
         return values, refreshed, commit
 
+    def _retained_plan(
+        self,
+        operands: Collection[Pin | EarlierStep],
+        reloaded_uids: set[str] | None,
+        resources: ExitStack | None = None,
+    ) -> tuple[_Plan, dict[Binding, Binding]]:
+        """Resolve earlier steps for preview and execution."""
+        reload = reloaded_uids is not None
+        closed: dict[str, Binding] = {}
+        selected: dict[Binding, Binding] = {}
+        for source in operands:
+            selected[source] = source
+            if reload and isinstance(source, EarlierStep):
+                key = source.revision_id
+                if (branch := self._closed_file_branch(key, closed)) is not None:
+                    self._recorded_branch(branch, closed)
+                    selected[source] = closed[key]
+        root, *others = selected.values()
+        plan = self._plan(
+            root,
+            mode="reload" if reload else "refresh",
+            reloaded_uids=reloaded_uids or (),
+            additional=others,
+            resources=resources,
+            closed=closed,
+        )
+        return plan, selected
+
+    def retained_reload_problem(
+        self, operands: Collection[Pin | EarlierStep], scope: _ReloadScope | None
+    ) -> str | None:
+        plan, _ = self._retained_plan(operands, set())
+        paths = self._collect_reload(plan, scope or _ReloadScope())
+        for path in paths:
+            if not pathlib.Path(path).is_file():
+                return f"Restore the missing file {path!r}, then reload."
+        return None
+
     def _read_retained_inputs(
         self,
         uid: str,
@@ -10049,26 +10140,8 @@ class ProvenanceGraph:
         """Refresh held operands or join an explicit Reload's set of finished scans."""
         if not operands:
             return {}, None
-        reload = reloaded_uids is not None
-        closed: dict[str, Binding] = {}
-        selected: dict[Binding, Binding] = {}
-        for source in operands:
-            selected[source] = source
-            if reload and isinstance(source, EarlierStep):
-                key = source.revision_id
-                if (branch := self._closed_file_branch(key, closed)) is not None:
-                    self._recorded_branch(branch, closed)
-                    selected[source] = closed[key]
-        root, *others = selected.values()
         with ExitStack() as resources:
-            plan = self._plan(
-                root,
-                mode="reload" if reload else "refresh",
-                reloaded_uids=reloaded_uids or (),
-                additional=others,
-                resources=resources,
-                closed=closed,
-            )
+            plan, selected = self._retained_plan(operands, reloaded_uids, resources)
             result = self._evaluate(plan, files=files)
 
         def commit() -> None:

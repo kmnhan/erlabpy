@@ -5356,7 +5356,7 @@ def test_callback_refreshes_through_an_earlier_calculation(
             assert graph.dependency_status(uid) == "current"
 
 
-@pytest.mark.parametrize("menu", ["tool", "manager", "shortcut"])
+@pytest.mark.parametrize("menu", ["tool", "manager", "manager-with-source", "shortcut"])
 def test_callback_reload_confirms_both_files_before_reading(
     manager_context, qtbot, tmp_path, monkeypatch, menu
 ):
@@ -5372,8 +5372,10 @@ def test_callback_reload_confirms_both_files_before_reading(
             tool, script_inputs={"data": 0, "weights": 1}, show=False
         )
         manager.tree_view.clearSelection()
+        if menu == "manager-with-source":
+            select_tools(manager, [0])
         select_child_tool(manager, uid)
-        if menu == "manager":
+        if menu in ("manager", "manager-with-source"):
             manager._update_actions()
             action = manager.reload_action
         else:
@@ -5446,6 +5448,50 @@ def test_reload_stops_if_an_operand_is_replaced_during_confirmation(
         else:
             assert manager._operations.graph.is_stale(tools[2].uid)
             xr.testing.assert_identical(tools[2].data, scan + weights)
+
+
+def test_callback_reload_confirms_the_current_file_of_an_earlier_step(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    from erlab._provenance._operations import ArithmeticOperation
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "new.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, tmp_path / "original.nc")
+        second = _open_scan(manager, qtbot, path)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        revision = manager._node_for_target(2).current_revision_id
+        tool = _ManagedUnaryTool(scan * 2)
+        uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
+        tool.set_script_inputs(
+            (ScriptInput(name="data", data_role="source", revision_id=revision),),
+            primary_input="data",
+        )
+        manager.remove_imagetool(2)
+        # The earlier calculation still follows this window after Replace.
+        manager._operations.submit(
+            ArithmeticOperation.from_scalar("+", 1),
+            {"data": Follow(tools[1].uid)},
+            placement="replace",
+            destination=tools[0].uid,
+            output_name="updated",
+        )
+        latest = second + 10
+        latest.to_netcdf(path, engine="h5netcdf")
+        reads = _track_scan_reads(manager, monkeypatch)
+        reviews = []
+
+        def confirm(windows, files):
+            reviews.append((set(windows), files, reads.copy()))
+            return True
+
+        monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        tool.reload_data_action.trigger()
+        assert reviews == [({uid, tools[0].uid, tools[1].uid}, (str(path),), [])]
+        assert reads == [str(path)]
+        xr.testing.assert_identical(tool.tool_data, (latest + 1) * 2)
 
 
 def test_callback_reloads_a_scan_once_for_direct_and_earlier_inputs(
