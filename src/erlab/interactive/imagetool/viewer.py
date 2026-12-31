@@ -41,9 +41,7 @@ from erlab._provenance._execution import (
     can_reload_with_trusted_code,
     can_reload_without_trust,
     file_load_source_status,
-    reload_recorded_history,
-    replay_file_provenance,
-    replay_script_provenance,
+    reload_provenance,
 )
 from erlab._provenance._files import (
     _capture_loader_file,
@@ -3507,64 +3505,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._load_func = (load_func[0], load_func[1], selection)
         return data
 
-    def _fetch_for_provenance_reload(
-        self,
-        provenance_spec: ToolProvenanceSpec | None = None,
-        *,
-        authorize: Callable[[tuple[typing.Any, ...]], object | None] | None = None,
-    ) -> xr.DataArray:
-        """Replay file-rooted provenance and return the active displayed data."""
-        if provenance_spec is None:
-            provenance_spec = self.provenance_spec
-        if provenance_spec is None:
-            raise RuntimeError("Data cannot be reloaded from provenance")
-        load_source = provenance_spec.file_load_source
-        manager = self._manager_instance if self._in_manager else None
-        extension_status_resolver = (
-            None if manager is None else manager._extensions.capability_status
-        )
-        source_status = file_load_source_status(
-            provenance_spec,
-            extension_status_resolver=extension_status_resolver,
-        )
-        if load_source is not None and source_status == "missing-file":
-            raise FileNotFoundError(pathlib.Path(load_source.path))
-        reloadable = (
-            can_reload_without_trust(
-                provenance_spec,
-                extension_status_resolver=extension_status_resolver,
-            )
-            if authorize is None
-            else can_reload_with_trusted_code(
-                provenance_spec,
-                extension_status_resolver=extension_status_resolver,
-            )
-        )
-        if not reloadable:
-            raise RuntimeError("Data cannot be reloaded from provenance")
-        routine_source = (
-            None if manager is None else manager._extensions.execution.routine_source
-        )
-        extension_loader_executor = (
-            None if manager is None else manager._extensions.replay_loader
-        )
-        if provenance_spec.kind == "file":
-            return replay_file_provenance(
-                provenance_spec,
-                routine_source=routine_source,
-                extension_loader_executor=extension_loader_executor,
-                authorize=authorize,
-            )
-        if provenance_spec.kind == "script":
-            return replay_script_provenance(
-                provenance_spec,
-                {},
-                routine_source=routine_source,
-                extension_loader_executor=extension_loader_executor,
-                authorize=authorize,
-            )
-        raise RuntimeError("Data cannot be reloaded from provenance")
-
     def _fetch_reload_data(
         self,
         *,
@@ -3584,17 +3524,31 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 or spec.steps
                 or not self._direct_reloadable()
             ) and self._provenance_reloadable():
-                if spec._recording is not None:
-                    data, history = reload_recorded_history(
-                        spec._recording,
-                        erlab.interactive.options.model.io.dask.compute_threshold,
-                        authorize=authorize,
-                    )
-                    return data, {"auto_compute": False}, history
-                data = self._fetch_for_provenance_reload(
-                    spec._for_new_file(), authorize=authorize
+                manager = self._manager_instance if self._in_manager else None
+                extensions = None if manager is None else manager._extensions
+                data, history = reload_provenance(
+                    spec,
+                    erlab.interactive.options.model.io.dask.compute_threshold,
+                    routine_source=None
+                    if extensions is None
+                    else extensions.execution.routine_source,
+                    extension_loader_executor=None
+                    if extensions is None
+                    else extensions.replay_loader,
+                    authorize=authorize,
                 )
-                return data, {}, None
+                return (
+                    data,
+                    {"auto_compute": False} if history is not None else {},
+                    history,
+                )
+            if (
+                not self._direct_reloadable()
+                and (source := spec.file_load_source) is not None
+            ):
+                if file_load_source_status(spec) == "missing-file":
+                    raise FileNotFoundError(pathlib.Path(source.path))
+                raise RuntimeError("Data cannot be reloaded from provenance")
         if self._direct_reloadable():
             kwargs: dict[str, typing.Any] = {"file_path": self._file_path}
             version = None
@@ -3668,17 +3622,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     if history is not None:
                         window.set_provenance_spec(history)
                     self._replace_reload_data(data, kwargs)
-                    if (
-                        not kwargs
-                        and provenance_spec is not None
-                        and provenance_spec.kind == "file"
-                    ):
-                        window.set_provenance_spec(
-                            provenance_spec._for_new_file(
-                                computed=self._source_computed,
-                                cast_float64=bool(self._source_image_cast),
-                            )
-                        )
                 except BaseException:
                     if history is not None:
                         window.set_provenance_spec(provenance_spec)

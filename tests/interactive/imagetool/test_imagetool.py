@@ -4882,6 +4882,12 @@ def test_itool_file_replay_keeps_accepted_storage_until_reload(
     erlab.interactive.options[option] = 0
     check(scan.isel(selection))
     if source == "reduced":
+        for threshold in (1, 2):
+            # Only the selected plane is needed, even when the entire scan fits.
+            erlab.interactive.options[option] = threshold
+            assert win.slicer_area._reload()
+            check(scan.isel(selection))
+        erlab.interactive.options[option] = 0
         # Editing the selection needs its lazy input, before the automatic compute.
         spec = win.provenance_spec
         assert spec is not None
@@ -5065,7 +5071,7 @@ def test_itool_provenance_reload_rejects_incomplete_or_invalid_replay(
     unavailable_reasons = _record_reload_unavailable_dialog(monkeypatch)
 
     with pytest.raises(RuntimeError, match="cannot be reloaded"):
-        win.slicer_area._fetch_for_provenance_reload()
+        win.slicer_area._fetch_reload_data()
 
     def _file_source(path: pathlib.Path) -> FileLoadSource:
         return FileLoadSource(
@@ -5094,7 +5100,7 @@ def test_itool_provenance_reload_rejects_incomplete_or_invalid_replay(
     win.slicer_area.reload()
     assert str(missing_file) in unavailable_reasons[-1]
     with pytest.raises(FileNotFoundError):
-        win.slicer_area._fetch_for_provenance_reload()
+        win.slicer_area._fetch_reload_data()
 
     source_file = tmp_path / "source.h5"
     xr.DataArray(np.arange(3.0), dims=("x",)).to_netcdf(
@@ -5135,7 +5141,7 @@ def test_itool_provenance_reload_rejects_incomplete_or_invalid_replay(
     )
     assert not win.slicer_area.reloadable
     with pytest.raises(RuntimeError, match="provenance"):
-        win.slicer_area._fetch_for_provenance_reload()
+        win.slicer_area._fetch_reload_data()
 
     safe_seed = (
         "import xarray\n\n"
@@ -5166,7 +5172,7 @@ def test_itool_provenance_reload_rejects_incomplete_or_invalid_replay(
     updated = xr.DataArray(np.arange(3.0) + 10.0, dims=("x",))
     updated.to_netcdf(source_file, engine="h5netcdf")
     xarray.testing.assert_identical(
-        win.slicer_area._fetch_for_provenance_reload(),
+        win.slicer_area._fetch_reload_data()[0],
         updated.mean("x"),
     )
 
@@ -5185,7 +5191,7 @@ def test_itool_provenance_reload_rejects_incomplete_or_invalid_replay(
     win.slicer_area.reload()
     assert str(missing_script_file) in unavailable_reasons[-1]
     with pytest.raises(FileNotFoundError):
-        win.slicer_area._fetch_for_provenance_reload()
+        win.slicer_area._fetch_reload_data()
 
     trusted_script_spec = safe_script_spec.append_operations(
         ScriptCodeOperation(
@@ -5217,7 +5223,7 @@ def test_itool_provenance_reload_rejects_incomplete_or_invalid_replay(
     )
     assert win.slicer_area.reloadable
     with pytest.raises(IndexError, match="out of range"):
-        win.slicer_area._fetch_for_provenance_reload()
+        win.slicer_area._fetch_reload_data()
 
     with pytest.raises(TypeError, match="script-only operations"):
         file_load(

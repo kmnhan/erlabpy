@@ -12,7 +12,12 @@ import xarray as xr
 
 import erlab
 from erlab._code_trust import execution_capability_allows
-from erlab._provenance._checkpoint import FileReads, detach_borrowed, editable_data
+from erlab._provenance._checkpoint import (
+    FileReads,
+    FileVersion,
+    detach_borrowed,
+    editable_data,
+)
 from erlab._provenance._document import (
     RecordedHistory,
     detached_script,
@@ -26,6 +31,7 @@ from erlab._provenance._files import (
 from erlab._provenance._model import (
     FileLoadSource,
     FileLoadSourceStatus,
+    FileReplayCall,
     ScriptInput,
     ToolProvenanceSpec,
     compose_full_provenance,
@@ -37,6 +43,7 @@ from erlab._provenance._records import (
     Application,
     EarlierStep,
     FileLoad,
+    FileSource,
     Follow,
     Pin,
     Recipe,
@@ -567,13 +574,23 @@ def script_provenance_replayable(
     return True
 
 
-def reload_recorded_history(
-    recorded: RecordedHistory,
+def reload_provenance(
+    document: ToolProvenanceSpec,
     threshold_mb: int,
     *,
     authorize: ExecutionAuthorizer | None,
-) -> tuple[xr.DataArray, ToolProvenanceSpec]:
-    """Read fresh files for an exported ImageTool using the native frame policy."""
+    routine_source: RoutineSource | None = None,
+    extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
+    files: FileReads | None = None,
+) -> tuple[xr.DataArray, ToolProvenanceSpec | None]:
+    """Admit saved file calculations to the graph as fresh frames."""
+    from erlab._provenance._files import (
+        _capture_loader_file,
+        _file_loader,
+        _resolve_load_func,
+        native_file_call,
+        restored_loader,
+    )
     from erlab._provenance._graph import (
         CheckpointProgram,
         CheckpointStep,
@@ -582,17 +599,81 @@ def reload_recorded_history(
         _StoredRevision,
     )
 
-    ((root, name),) = recorded.roots.items()
+    recorded = document._recording
+    if recorded is None and document.kind != "file":
+        return replay_script_provenance(
+            document,
+            {},
+            files=files,
+            routine_source=routine_source,
+            extension_loader_executor=extension_loader_executor,
+            authorize=authorize,
+        ), None
+
+    source = document.file_load_source
+
+    def read(
+        origin: FileSource, call: FileReplayCall
+    ) -> xr.DataArray | tuple[xr.DataArray, FileVersion]:
+        if recorded is not None:
+            return _read_file(origin, call, require_version=True)
+        if source is None:
+            raise ValueError("A file calculation needs a source.")
+        backing = None
+        if native_file_call(call) is not None:
+            loader, kwargs, _ = _file_loader(call)
+            backing = _capture_loader_file(origin.path, loader, kwargs)
+        cache = (
+            None
+            if files is None or call.kind == "extension_loader"
+            else files.shared_scans.get(origin.path)
+        )
+        cache_key = call.model_dump_json() if cache is not None else ""
+        if cache is not None and cache_key in cache:
+            value = cache[cache_key]
+        else:
+            with operation_context("Load file"):
+                value = _load_file_source_data(
+                    source.model_copy(update={"replay_call": call}),
+                    backing=backing,
+                    extension_loader_executor=extension_loader_executor,
+                )
+            if cache is not None:
+                cache[cache_key] = value
+        return value if backing is None else (value, backing)
+
     graph = ProvenanceGraph(
-        read_file=functools.partial(_read_file, require_version=True),
-        authorize=authorize,
+        read_file=read, authorize=authorize, routine_source=routine_source
     )
-    steps = []
+    steps: list[tuple[tuple[Binding, ...], _Action]] = []
+    if recorded is not None:
+        ((root, name),) = recorded.roots.items()
+    else:
+        if source is None or source.replay_call is None:
+            raise ValueError("Reload needs a structured file loader.")
+        call = native_file_call(source.replay_call) or source.replay_call
+        if any(saved.legacy_context for saved in document.steps):
+            # Schema-v2 operations can read the initial array of the whole stage.
+            return replay_file_provenance(
+                document,
+                files=files,
+                routine_source=routine_source,
+                extension_loader_executor=extension_loader_executor,
+                authorize=authorize,
+            ), document
+        name = document.active_name or "derived"
+        root = "file"
+        load = FileLoad(graph.file_source(source.path), call.loader_call())
+        steps.append(((EarlierStep(root),), load))
+        for index, saved in enumerate(document.steps):
+            recipe = Recipe.bind(saved.operation, EarlierStep(root))
+            root = str(index)
+            steps.append(((EarlierStep(root),), recipe))
     sources = {}
     images: set[Binding] = set()
     # Every saved revision is an earlier step. Only the graph assigns new
     # revisions, including any image views needed by branches with raw chunks.
-    for row in recorded.lineage(root):
+    for row in recorded.lineage(root) if recorded is not None else ():
         key = row.revision_id
         binding = EarlierStep(key)
         producer = row.producer
@@ -608,7 +689,7 @@ def reload_recorded_history(
                 images.add(binding)
         elif isinstance(producer, FileLoad) and row.backing is not None:
             step = producer
-        elif key in recorded.scripts:
+        elif recorded is not None and key in recorded.scripts:
             program = recorded.scripts[key]
             inputs = tuple(
                 (k, EarlierStep(k))
@@ -637,16 +718,52 @@ def reload_recorded_history(
         threshold=threshold_mb,
         temporary=True,
     )
-    result = graph._evaluate(plan)
-    result.files.verify()
+    result = graph._evaluate(plan, files=files)
+    if files is None:
+        result.files.verify()
     key, data = result.values[plan.root]
+    rows = tuple(stored.record for stored in result.revisions.values())
+    if recorded is None and source is not None:
+        # A released linear document has no file version. Keep its loader
+        # and labels, and serialize only the choices the graph accepted.
+        first, *rest = rows
+        call = first.file_call()
+        accepted = []
+        for row in rest:
+            applied = row.producer
+            if isinstance(applied, Application) and not applied.is_source_view:
+                original = document.steps[int(result.previous[row.revision_id])]
+                accepted.append(
+                    original.model_copy(update={"operation": applied.operation})
+                )
+            if row.computed:
+                call = call.model_copy(update={"computed_after": len(accepted)})
+        seed, code = document.seed_code, source.load_code
+        if source.replay_call != call and call.kind != "extension_loader":
+            resolved = _resolve_load_func(
+                restored_loader((call.target, call.kwargs, call.selection)),
+                previous=call,
+            )
+            if resolved is not None and call.selection.kind != "parsed_index":
+                path = pathlib.Path(source.path)
+                seed = resolved.load_code(path, assign=name)
+                code = resolved.load_code(path, assign="data")
+        return data, document.model_copy(
+            update={
+                "steps": tuple(accepted),
+                "seed_code": seed,
+                "file_load_source": source.model_copy(
+                    update={"replay_call": call, "load_code": code}
+                ),
+            }
+        )
     history = RecordedHistory.capture(
-        tuple(stored.record for stored in result.revisions.values()),
+        rows,
         {key: name},
         input_names={
             new: recorded.input_names[old]
             for new, old in result.previous.items()
-            if old in recorded.input_names
+            if recorded is not None and old in recorded.input_names
         },
         scripts={k: p.spec for k, p in result.programs.items() if p.spec is not None},
     )
@@ -1131,10 +1248,14 @@ def plan_inputs(
 
     def check_program(spec: ToolProvenanceSpec, label: str) -> str | None:
         if scope is not None:
-            for operation in spec.operations:
+            for operation in (
+                store.history(spec) if spec._recording else spec.operations
+            ):
                 scope.check(operation)
             if scope.issue:
                 return scope.issue
+        if spec._recording is not None:
+            return check_files(spec, label)
         if spec.kind == "file" or has_file_load_source(spec):
             if problem := graph.file_problem(spec, label, scope):
                 return problem
@@ -1199,7 +1320,7 @@ def plan_inputs(
             visiting.remove(uid)
         return None
 
-    def check_files(key: str, label: str) -> str | None:
+    def check_files(key: str | ToolProvenanceSpec, label: str) -> str | None:
         for path in store.file_paths(key):
             if scope is not None:
                 scope.files[path] = None

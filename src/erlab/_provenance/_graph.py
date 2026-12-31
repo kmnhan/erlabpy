@@ -955,18 +955,44 @@ class _Plan:
     def frame_consumers(self) -> tuple[dict[Binding, EarlierStep], set[Binding]]:
         """Separate layout and storage choices from readers of completed images."""
         from erlab._provenance._model import _SourceViewOperation
+        from erlab._provenance._operations import (
+            IselOperation,
+            QSelAggregationOperation,
+            QSelOperation,
+            SelOperation,
+            SqueezeOperation,
+        )
 
         layouts: dict[Binding, EarlierStep] = {}
         readers = set(self.requested)
-        for outputs, step in self.steps:
+        raw: set[Binding] = set()
+        for outputs, step in reversed(self.steps):
             if isinstance(step, Recipe):
                 operation = step._captured.operation
                 source = step._captured.inputs[0][1]
+                # Layouts can use the same eager pixels in any axis order.
+                # Select a plane before computing it. A storage choice
+                # must likewise see the original chunks.
+                action = operation.frame_action()
                 if isinstance(source, EarlierStep) and (
-                    operation.frame_action()
-                    or isinstance(operation, _SourceViewOperation)
+                    action == "storage"
+                    or isinstance(
+                        operation,
+                        (
+                            IselOperation,
+                            QSelAggregationOperation,
+                            QSelOperation,
+                            SelOperation,
+                            SqueezeOperation,
+                        ),
+                    )
+                    or (
+                        (action or isinstance(operation, _SourceViewOperation))
+                        and not raw.isdisjoint(outputs)
+                    )
                 ):
                     layouts.update(dict.fromkeys(outputs, source))
+                    raw.add(source)
                     continue
             readers.update(_step_inputs(step))
         return layouts, readers
@@ -8752,6 +8778,7 @@ class ProvenanceGraph:
         if (
             spec.kind == "script"
             and not spec.replay_inputs
+            and spec._recording is None
             and spec.file_load_source is None
         ):
             return "This result has no recorded inputs."
@@ -10594,7 +10621,12 @@ class ProvenanceGraph:
             spec = None if recorded is None else recorded.provenance_spec
             if spec is None or not (
                 (spec.kind == "script" and spec.replay_inputs)
-                or (program.reload and spec.file_load_source is not None)
+                or (
+                    program.reload
+                    and (
+                        spec.file_load_source is not None or spec._recording is not None
+                    )
+                )
             ):
                 return None
             inputs = tuple(
@@ -11005,9 +11037,9 @@ class ProvenanceGraph:
                 for _, step in plan.steps
                 if isinstance(step, CheckpointStep) and step.file_path is not None
             )
-            result.files.shared_scans = {
-                path: {} for path, count in paths.items() if count > 1
-            }
+            for path, count in paths.items():
+                if count > 1:
+                    result.files.shared_scans.setdefault(path, {})
         program = plan.program
         remaining: Counter[Binding] = Counter()
         if plan.temporary:
@@ -11080,17 +11112,7 @@ class ProvenanceGraph:
                 yield from self._evaluate_tool(uid, step, result)
                 continue
             elif isinstance(step, CheckpointStep):
-                spec = step.spec
-                if threshold and (
-                    step.session_file is not None
-                    or (
-                        spec is not None
-                        and spec.kind == "file"
-                        and not any(
-                            s.operation.frame_action() == "storage" for s in spec.steps
-                        )
-                    )
-                ):
+                if threshold and step.session_file is not None:
                     frames.update(outputs)
                 self._evaluate_checkpoint(
                     result,
@@ -11303,6 +11325,7 @@ class ProvenanceGraph:
         """Evaluate one external boundary against the same revisions as its peers."""
         from erlab._provenance._execution import (
             program_resolver,
+            reload_provenance,
             replay_file_provenance,
             replay_program,
         )
@@ -11359,9 +11382,20 @@ class ProvenanceGraph:
                 spec = compose_display_provenance(
                     self._program_root(parent), spec, parent_data=raw
                 )
+            elif program.reload and (
+                spec.kind == "file" or spec._recording is not None
+            ):
+                data, spec = reload_provenance(
+                    spec,
+                    0 if host is None else host.compute_threshold(),
+                    files=result.files,
+                    routine_source=self._routine_source,
+                    extension_loader_executor=None
+                    if host is None
+                    else host.replay_loader,
+                    authorize=authorize,
+                )
             elif spec.kind == "file":
-                if program.reload:
-                    spec = spec._for_new_file()
                 data = replay_file_provenance(
                     spec,
                     files=result.files,

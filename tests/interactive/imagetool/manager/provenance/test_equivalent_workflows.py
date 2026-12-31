@@ -308,8 +308,19 @@ def test_reload_standalone_filter_before_thin(
             _reopen(manager, tmp_path / "filtered.itws")
             item = ToolsNamespace(manager)[0]
             _assert_image(item.data, expected)
+            monkeypatch.setattr(
+                erlab.interactive.utils.MessageDialog,
+                "critical",
+                lambda *args, **kwargs: pytest.fail(str(args)),
+            )
+            monkeypatch.setattr(manager._operations, "show_reload_problem", pytest.fail)
             assert manager._operations.update(item.uid, reload=True)
             _check_export(manager, monkeypatch, 0, expected)
+            _replace_scan(tmp_path / "scan.nc", scan * 2)
+            assert manager._operations.update(item.uid, reload=True)
+            _check_export(manager, monkeypatch, 0, expected * 2)
+            _reopen(manager, tmp_path / "resaved.itws")
+            _check_export(manager, monkeypatch, 0, expected * 2)
 
 
 def test_reload_standalone_drops_only_missing_chunk_axes(qtbot, tmp_path, monkeypatch):

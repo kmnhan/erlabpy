@@ -3664,44 +3664,6 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     def replay_primary_input(self) -> str | None:
         return self.primary_input if self.root_input is None else self.root_input.name
 
-    def _for_new_file(
-        self, *, computed: bool = False, cast_float64: bool = False
-    ) -> ToolProvenanceSpec:
-        """Drop the old image choices or record those of the newly loaded image."""
-        from erlab._provenance._files import _resolve_load_func, restored_loader
-
-        source = self.file_load_source
-        if self.kind != "file" or source is None or source.replay_call is None:
-            return self
-        call = source.replay_call
-        if call.computed == computed and call.cast_float64 == cast_float64:
-            return self
-        fresh = call.loader_call()
-        if computed or cast_float64:
-            fresh = fresh.model_copy(
-                update={
-                    "computed_after": len(self.steps) if computed else None,
-                    "cast_float64": cast_float64,
-                }
-            )
-        seed = self.seed_code
-        code = source.load_code
-        if call.cast_float64 != cast_float64 and call.kind != "extension_loader":
-            loader = restored_loader((call.target, call.kwargs, call.selection))
-            resolved = _resolve_load_func(loader, previous=fresh)
-            if resolved is not None and call.selection.kind != "parsed_index":
-                path = pathlib.Path(source.path)
-                seed = resolved.load_code(path, assign=self.active_name or "derived")
-                code = resolved.load_code(path, assign="data")
-        return self.model_copy(
-            update={
-                "seed_code": seed,
-                "file_load_source": source.model_copy(
-                    update={"replay_call": fresh, "load_code": code}
-                ),
-            }
-        )
-
     def with_replay_inputs(
         self,
         inputs: Sequence[ScriptInput],

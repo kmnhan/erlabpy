@@ -8017,6 +8017,22 @@ path for development builds. Reduce the combined production code.
    each change. Validate both Qt bindings and repository checks. Record
    measurements, limits and CI results on the PR.
 
+**Review of the regressions and A.** The independent tests reproduced
+the six failures before production changes. The unchanged integer scan
+lost its Gaussian peak of 0.39894346935609776. A closed reversed correction
+gave 57 instead of 49. A deferred reader used the prior parent and a
+mixed selection asked twice. The tests also exposed repeated chunk reads
+and a private Python alias that mutated its caller.
+
+Use one frame plan for portable graphs and linear file histories. The
+first review exposed a second Reload failure, a dtype change through a
+registered reader and an unnecessary read of seven extra planes. The
+corrected paths passed the reviewer’s custom reader, aggregation and
+plane checks. The standalone and imported results now agree with Python
+after Reload and reopen. A transposed duplicate reads three chunks and
+two independent opens read six. The PySide6 selection passed 51 tests.
+Recheck the cost of two closed selections in D.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

@@ -2068,7 +2068,7 @@ def test_portable_reload_releases_intermediate_arrays(file_graph, monkeypatch, c
 
     from erlab._provenance import FileLoad, _records
     from erlab._provenance._document import RecordedHistory
-    from erlab._provenance._execution import reload_recorded_history
+    from erlab._provenance._execution import reload_provenance
     from erlab._provenance._files import _read_file
     from erlab._provenance._operations import ArithmeticOperation
 
@@ -2105,7 +2105,7 @@ def test_portable_reload_releases_intermediate_arrays(file_graph, monkeypatch, c
         return apply(operation, data, **kwargs)
 
     monkeypatch.setattr(_records, "apply_operation", observe)
-    result, _ = reload_recorded_history(history, threshold_mb=1, authorize=None)
+    result, _ = reload_provenance(history.as_spec(), threshold_mb=1, authorize=None)
     assert len(inputs) == 4
     xr.testing.assert_identical(result, incoming + 4)
 
