@@ -666,6 +666,48 @@ def test_reload_duplicate_views_after_reopen(
 
 
 @pytest.mark.parametrize("copy_first", [False, True])
+def test_reload_preserves_the_accepted_label_of_a_closed_input(
+    manager_context, qtbot, inputs, tmp_path, accept_dialog, copy_first
+):
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs[:1])
+        reference = _scan(7)
+        itool(reference, manager=True, execute=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[1] - tools[0], manager=True, execute=False)
+        manager.duplicate_imagetool(2)
+        graph = manager._operations.graph
+
+        def recorded_input(index):
+            key = graph.source_revision(tools[index].uid)
+            return manager._operations.revisions.recorded_spec(key).script_inputs[0]
+
+        # Only the original accepted the renamed reference before it closed.
+        manager.rename_imagetool(1, "reference")
+        assert manager._operations.update(tools[2].uid)
+        accepted = recorded_input(2)
+        assert accepted.label == manager._node_for_target(1).display_text
+        assert accepted.revision_id != recorded_input(3).revision_id
+        manager.remove_imagetool(1)
+        if copy_first:
+            root = QtCore.QModelIndex()
+            assert manager.tree_view._model._apply_moves(None, [(2, 1)], root, root)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [2, 3])
+        scan = _scan(21)
+        revised = tmp_path / "next.nc"
+        scan.to_netcdf(revised, engine="h5netcdf")
+        revised.replace(inputs[0])
+        accept_dialog(manager.reload_action.trigger)
+        for index in (2, 3):
+            _assert_image(tools[index].data, reference.rename("reference") - scan)
+            assert recorded_input(index).revision_id == accepted.revision_id
+        current = recorded_input(2)
+        assert current.label == accepted.label
+        assert current.node_snapshot_token == accepted.node_snapshot_token
+
+
+@pytest.mark.parametrize("copy_first", [False, True])
 def test_open_as_new_keeps_both_independent_duplicates(
     manager_context, qtbot, inputs, tmp_path, accept_dialog, copy_first
 ):

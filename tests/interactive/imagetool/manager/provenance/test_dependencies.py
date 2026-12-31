@@ -11974,6 +11974,58 @@ def test_fresh_frame_storage_after_duplicate_and_reopen(
         check(graph.data(graph.current_revision(uid)), incoming)
 
 
+@pytest.mark.parametrize("command", ["replace", "reload"])
+def test_explicit_chunk_keeps_unselected_axes_lazy(
+    qtbot, manager_context, tmp_path, request, monkeypatch, command
+):
+    from erlab._provenance import FileVersion
+
+    scan = xr.DataArray(
+        np.arange(72.0).reshape(6, 4, 3), dims=("x", "y", "z"), name="scan"
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    incoming = scan + 10
+    changed = tmp_path / "changed.h5"
+    incoming.to_netcdf(changed, engine="h5netcdf")
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    with manager_context() as manager:
+        erlab.interactive.options[option] = 0
+        options = {"engine": "h5netcdf", "chunks": {"y": 2}}
+        reader = _MultiFileHandler(manager, [path], xr.open_dataarray, options)
+        with qtbot.waitSignal(reader.sigFinished):
+            reader.start()
+        area = manager.get_imagetool(0).slicer_area
+        area._set_chunks({"x": 3})
+        expected = incoming.chunk({"x": 3, "y": 2})
+        assert area.displayed_data.chunks == expected.chunks
+        erlab.interactive.options[option] = 1
+        # Drawing a slice can read a plane, but should not load the entire scan.
+        computed = []
+        compute = xr.DataArray.compute
+
+        def record(data, **kwargs):
+            if data.ndim == 3 and data.chunks is not None:
+                computed.append(data.chunks)
+            return compute(data, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(xr.DataArray, "compute", record)
+            if command == "replace":
+                backing = FileVersion.capture(changed)
+                area.replace_source_data(
+                    xr.open_dataarray(changed, **options), _file_backing=backing
+                )
+            else:
+                changed.replace(path)
+                area.reload()
+        assert not computed
+        assert area.displayed_data.chunks == expected.chunks
+        xr.testing.assert_identical(area.displayed_data.compute(), incoming)
+
+
 def test_disabled_auto_compute_on_replacement_of_computed_file(
     manager_context, tmp_path, request
 ):
