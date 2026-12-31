@@ -256,20 +256,26 @@ def _replace_scan(path, scan):
     updated.replace(path)
 
 
-def _standalone_scan(qtbot, path, scan):
+def _read_scan(path, **options):
+    return xr.load_dataarray(path, **options)
+
+
+def _standalone_scan(qtbot, path, scan, *, reader=xr.load_dataarray):
     scan.to_netcdf(path, engine="h5netcdf")
     options = {"engine": "h5netcdf"}
     tool = ImageTool(
-        xr.load_dataarray(path, **options),
+        reader(path, **options),
         file_path=path,
-        load_func=(xr.load_dataarray, options, FileDataSelection(kind="dataarray")),
-        _file_backing=FileVersion.capture(path),
+        load_func=(reader, options, FileDataSelection(kind="dataarray")),
+        _file_backing=FileVersion.capture(path)
+        if reader is xr.load_dataarray
+        else None,
     )
     qtbot.addWidget(tool)
     return tool
 
 
-@pytest.mark.parametrize("view", ["standalone", "workspace"])
+@pytest.mark.parametrize("view", ["standalone", "custom", "workspace"])
 def test_reload_standalone_filter_before_thin(
     qtbot, manager_context, tmp_path, monkeypatch, view
 ):
@@ -279,10 +285,14 @@ def test_reload_standalone_filter_before_thin(
         name="scan",
     )
     scan[6] = 1
-    expected = erlab.analysis.image.gaussian_filter(
-        scan.astype(float), sigma={"x": 1.0}
-    ).thin(y=2)
-    tool = _standalone_scan(qtbot, tmp_path / "scan.nc", scan)
+
+    def filter_and_thin(data):
+        return erlab.analysis.image.gaussian_filter(data, sigma={"x": 1.0}).thin(y=2)
+
+    expected = filter_and_thin(scan.astype(float))
+    path = tmp_path / "scan.nc"
+    reader = _read_scan if view == "custom" else xr.load_dataarray
+    tool = _standalone_scan(qtbot, path, scan, reader=reader)
     tool.slicer_area.apply_filter_operation(GaussianFilterOperation(sigma={"x": 1.0}))
     dialog = ThinDialog(tool.slicer_area)
     qtbot.addWidget(dialog)
@@ -295,13 +305,18 @@ def test_reload_standalone_filter_before_thin(
     tool.to_file(exported)
     restored = ImageTool.from_file(exported)
     _assert_image(restored.slicer_area.displayed_data, expected)
-    if view == "standalone":
+    if view != "workspace":
         qtbot.addWidget(restored)
-        assert restored.slicer_area._reload()
-        spec = restored.provenance_spec
-        copied = _exec_generated_code(spec.display_code(), {})[spec.active_name]
-        _assert_image(copied, expected)
-        _assert_image(restored.slicer_area.displayed_data, expected)
+        for incoming in (scan.astype("float32"), scan):
+            _replace_scan(path, incoming)
+            assert restored.slicer_area._reload()
+            spec = restored.provenance_spec
+            copied = _exec_generated_code(spec.display_code(), {})[spec.active_name]
+            filtered = (
+                expected if incoming.dtype.kind == "i" else filter_and_thin(incoming)
+            )
+            _assert_image(copied, filtered)
+            _assert_image(restored.slicer_area.displayed_data, filtered)
     else:
         with manager_context() as manager:
             manager.add_imagetool(restored, show=False)
@@ -316,7 +331,7 @@ def test_reload_standalone_filter_before_thin(
             monkeypatch.setattr(manager._operations, "show_reload_problem", pytest.fail)
             assert manager._operations.update(item.uid, reload=True)
             _check_export(manager, monkeypatch, 0, expected)
-            _replace_scan(tmp_path / "scan.nc", scan * 2)
+            _replace_scan(path, scan * 2)
             assert manager._operations.update(item.uid, reload=True)
             _check_export(manager, monkeypatch, 0, expected * 2)
             _reopen(manager, tmp_path / "resaved.itws")
@@ -515,10 +530,7 @@ def _open_chunked_pair(qtbot, manager, path, request, *, shared):
     return ToolsNamespace(manager)
 
 
-@pytest.mark.parametrize("shared", [True, False], ids=["duplicate", "independent"])
-def test_reload_transposed_scan_reads_each_chunk_once_per_origin(
-    manager_context, qtbot, inputs, monkeypatch, request, shared
-):
+def _count_scan_reads(monkeypatch):
     from xarray.backends.h5netcdf_ import H5NetCDFArrayWrapper
 
     reads = []
@@ -529,6 +541,58 @@ def test_reload_transposed_scan_reads_each_chunk_once_per_origin(
             reads.append(key)
         return read(self, key)
 
+    monkeypatch.setattr(H5NetCDFArrayWrapper, "_getitem", track)
+    return reads
+
+
+@pytest.mark.parametrize("view", ["closed", "export"])
+@pytest.mark.parametrize("chunk", [False, True])
+def test_reload_selection_reuses_the_full_image(
+    manager_context, qtbot, tmp_path, monkeypatch, request, view, chunk
+):
+    path = tmp_path / "scan.nc"
+    scan = _scan().expand_dims(z=np.arange(3), axis=-1)
+    scan.to_netcdf(path, engine="h5netcdf")
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    erlab.interactive.options[option] = 0
+    with manager_context() as manager:
+        _open_chunked_scan(qtbot, manager, path)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0].isel(z=1), manager=True, execute=False)
+        if chunk:
+            tools[1].tool.slicer_area._set_chunks({"x": 3})
+        tools.itool(tools[0] + tools[1], manager=True, execute=False)
+        if view == "export":
+            exported = tmp_path / "sum.itool"
+            tools[2].tool.to_file(exported)
+            tool = ImageTool.from_file(exported)
+            qtbot.addWidget(tool)
+        else:
+            manager.remove_imagetool(1)
+            manager.remove_imagetool(0)
+        erlab.interactive.options[option] = 1
+        updated = scan + 10
+        _replace_scan(path, updated)
+        reads = _count_scan_reads(monkeypatch)
+        if view == "export":
+            assert tool.slicer_area._reload()
+            actual = tool.slicer_area.displayed_data
+        else:
+            assert manager._operations.update(tools[2].uid, reload=True)
+            actual = tools[2].data
+        plane = updated.isel(z=1)
+        expected = updated + (plane.chunk({"x": 3}) if chunk else plane)
+        _assert_image(actual, expected)
+        assert actual.chunks == expected.chunks
+        assert len(reads) == 3
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["duplicate", "independent"])
+def test_reload_transposed_scan_reads_each_chunk_once_per_origin(
+    manager_context, qtbot, inputs, monkeypatch, request, shared
+):
     path = inputs[0]
     with manager_context() as manager:
         tools = _open_chunked_pair(qtbot, manager, path, request, shared=shared)
@@ -537,7 +601,7 @@ def test_reload_transposed_scan_reads_each_chunk_once_per_origin(
         erlab.interactive.options["io/dask/compute_threshold"] = 1
         updated = _scan(101)
         _replace_scan(path, updated)
-        monkeypatch.setattr(H5NetCDFArrayWrapper, "_getitem", track)
+        reads = _count_scan_reads(monkeypatch)
         assert manager._operations.update(tools[2].uid, reload=True)
         assert tools[0].data.chunks is tools[1].data.chunks is None
         _assert_image(tools[0].data, updated)

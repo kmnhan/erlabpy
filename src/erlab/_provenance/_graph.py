@@ -952,50 +952,46 @@ class _Plan:
     temporary: bool = False
     program: _NativeProgram | None = None
 
-    def frame_consumers(self) -> tuple[dict[Binding, EarlierStep], set[Binding]]:
+    def frame_consumers(
+        self,
+    ) -> tuple[dict[Binding, tuple[EarlierStep, bool]], set[Binding], set[Binding]]:
         """Separate layout and storage choices from readers of completed images."""
         from erlab._provenance._model import _SourceViewOperation
         from erlab._provenance._operations import (
-            IselOperation,
             QSelAggregationOperation,
-            QSelOperation,
-            SelOperation,
             SqueezeOperation,
         )
+        from erlab._provenance._operations._selection import _SelectionOperation
 
-        layouts: dict[Binding, EarlierStep] = {}
+        layouts: dict[Binding, tuple[EarlierStep, bool]] = {}
         readers = set(self.requested)
         raw: set[Binding] = set()
         for outputs, step in reversed(self.steps):
             if isinstance(step, Recipe):
                 operation = step._captured.operation
                 source = step._captured.inputs[0][1]
-                # Layouts can use the same eager pixels in any axis order.
-                # Select a plane before computing it. A storage choice
-                # must likewise see the original chunks.
+                # A selection can start from a completed image. Otherwise
+                # delay computation until after selecting the plane.
                 action = operation.frame_action()
+                storage = action == "storage" or (
+                    (action is not None or isinstance(operation, _SourceViewOperation))
+                    and not raw.isdisjoint(outputs)
+                )
                 if isinstance(source, EarlierStep) and (
-                    action == "storage"
+                    storage
                     or isinstance(
                         operation,
-                        (
-                            IselOperation,
-                            QSelAggregationOperation,
-                            QSelOperation,
-                            SelOperation,
-                            SqueezeOperation,
-                        ),
-                    )
-                    or (
-                        (action or isinstance(operation, _SourceViewOperation))
-                        and not raw.isdisjoint(outputs)
+                        _SelectionOperation
+                        | QSelAggregationOperation
+                        | SqueezeOperation,
                     )
                 ):
-                    layouts.update(dict.fromkeys(outputs, source))
-                    raw.add(source)
+                    layouts.update(dict.fromkeys(outputs, (source, storage)))
+                    if storage:
+                        raw.add(source)
                     continue
             readers.update(_step_inputs(step))
-        return layouts, readers
+        return layouts, raw, readers
 
     @property
     def root(self) -> Binding:
@@ -11015,7 +11011,7 @@ class ProvenanceGraph:
         is_cancelled: Callable[[], bool] | None,
     ) -> Iterator[_Work]:
         """Pause before a worker, then continue with its staged result."""
-        layouts: dict[Binding, EarlierStep] = {}
+        layouts: dict[Binding, tuple[EarlierStep, bool]] = {}
         threshold = 0
         raw: set[Binding] = set()
         ready: set[Binding] = set()
@@ -11028,8 +11024,7 @@ class ProvenanceGraph:
             elif self._resources is not None:
                 threshold = self._resources.compute_threshold()
             if threshold:
-                layouts, ready = plan.frame_consumers()
-                raw.update(layouts.values())
+                layouts, raw, ready = plan.frame_consumers()
             # Closed file selections can share a scan even when their recipes
             # are separate programs. Keep single-use scans out of the cache.
             paths = Counter(
@@ -11118,7 +11113,9 @@ class ProvenanceGraph:
                     result,
                     binding,
                     step,
-                    threshold if binding in frames and binding not in raw else 0,
+                    threshold
+                    if binding in frames and binding in ready and binding not in raw
+                    else 0,
                 )
                 if not plan.temporary and (binding not in raw or binding not in ready):
                     continue
@@ -11140,9 +11137,10 @@ class ProvenanceGraph:
                 result.values[binding] = revision_id, value
                 del values, value
             else:
-                primary = layouts.get(binding)
+                primary, storage = layouts.get(binding, (None, False))
                 if (
-                    primary is not None
+                    storage
+                    and primary is not None
                     and primary in raw_frames
                     and isinstance(step, Recipe)
                 ):
@@ -11180,7 +11178,7 @@ class ProvenanceGraph:
                             and accepted_call.operation.frame_action() != "storage"
                         ):
                             frames.update(outputs)
-            if binding in frames:
+            if binding in frames and not ready.isdisjoint(outputs):
                 self._finish_frame(
                     result, outputs, raw, ready, raw_frames, threshold, eager
                 )

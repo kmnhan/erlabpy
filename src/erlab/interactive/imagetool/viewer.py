@@ -3648,6 +3648,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
             kwargs = {**kwargs, "auto_compute": False}
         view = self._recorded_filter
         if view is None:
+            # Validate before releasing the previous image. Larger inputs
+            # still go through the dimension reduction dialog on installation.
+            if _processed_ndim(data) <= 4:
+                self.array_slicer.preflight_array(data)
             self._install_data(data, source_replaced=True, **kwargs)
             return
 

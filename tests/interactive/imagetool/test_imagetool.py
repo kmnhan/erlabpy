@@ -5397,6 +5397,42 @@ def test_itool_reload_reports_failure_and_nonreloadable_noop(
     win.close()
 
 
+@pytest.mark.parametrize("chunk", [False, True])
+def test_itool_failed_reload_keeps_image_and_history(
+    qtbot, tmp_path, monkeypatch, chunk
+):
+    path = tmp_path / "scan.nc"
+    scan = xr.DataArray(np.arange(20.0).reshape(4, 5), dims=("x", "y"))
+    scan.to_netcdf(path, engine="h5netcdf")
+    win = ImageTool(
+        scan,
+        file_path=path,
+        load_func=(
+            xr.load_dataarray,
+            {"engine": "h5netcdf"},
+            FileDataSelection(kind="dataarray"),
+        ),
+    )
+    qtbot.addWidget(win)
+    area = win.slicer_area
+    if chunk:
+        area._set_chunks({"x": 2})
+    history = win.provenance_spec
+    original = area.displayed_data.copy()
+    invalid = scan.astype("int16").assign_coords(x=["LH", "LV", "CR", "CL"])
+    invalid.to_netcdf(path, engine="h5netcdf")
+    errors = []
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *_: errors.append(True),
+    )
+    assert not area._reload()
+    assert errors == [True]
+    xr.testing.assert_identical(area.displayed_data, original)
+    assert win.provenance_spec == history
+
+
 def test_itool_reload_unavailable_reason_metadata_branches(
     qtbot,
     monkeypatch,
