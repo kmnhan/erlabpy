@@ -2484,8 +2484,13 @@ class FileReplayCall(pydantic.BaseModel):
     )
     kwargs: dict[str, typing.Any] = pydantic.Field(default_factory=dict)
     selection: FileDataSelection
-    # This fact describes an accepted scan. A new scan supplies its own dtype.
+    # These are facts about the accepted scan, not requests for the next one.
     cast_float64: bool = False
+    # In standalone histories, preparation (e.g. selecting a plane) precedes
+    # display. Later user operations such as Chunk follow it.
+    computed_after: int | None = pydantic.Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
     radian_coords: tuple[str, ...] = pydantic.Field(
         default=(), exclude_if=lambda value: not value
     )
@@ -2496,11 +2501,15 @@ class FileReplayCall(pydantic.BaseModel):
         extra="forbid",
     )
 
+    @property
+    def computed(self) -> bool:
+        return self.computed_after is not None
+
     def loader_call(self) -> typing.Self:
-        """Keep the loader settings independent of a previous image's dtype."""
+        """Return only the settings needed to read a fresh scan."""
         return (
-            self.model_copy(update={"cast_float64": False})
-            if self.cast_float64
+            self.model_copy(update={"cast_float64": False, "computed_after": None})
+            if self.cast_float64 or self.computed
             else self
         )
 
@@ -3654,6 +3663,21 @@ class ToolProvenanceSpec(pydantic.BaseModel):
     @property
     def replay_primary_input(self) -> str | None:
         return self.primary_input if self.root_input is None else self.root_input.name
+
+    def _with_file_computed(self, computed: bool) -> ToolProvenanceSpec:
+        """Record whether the prepared file image was loaded into memory."""
+        source = self.file_load_source
+        if self.kind != "file" or source is None or source.replay_call is None:
+            return self
+        call = source.replay_call
+        if call.computed == computed:
+            return self
+        call = call.model_copy(
+            update={"computed_after": len(self.steps) if computed else None}
+        )
+        return self.model_copy(
+            update={"file_load_source": source.model_copy(update={"replay_call": call})}
+        )
 
     def with_replay_inputs(
         self,

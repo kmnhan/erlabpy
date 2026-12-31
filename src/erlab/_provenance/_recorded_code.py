@@ -248,6 +248,8 @@ def _add_recorded_steps(
                 parents=(key, key),
                 payload={"operation": Float64Operation(), "input_bindings": ()},
             )
+        if row.computed and revision not in names:
+            key = replay.add_compute(key)
         keys[revision] = key
     return keys
 

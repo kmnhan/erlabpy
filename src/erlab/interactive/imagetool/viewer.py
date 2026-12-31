@@ -589,6 +589,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._load_func: _LoadFunc | None = None
         self._load_preparation_operations: tuple[ToolProvenanceOperation, ...] = ()
         self._source_input_dtype: np.dtype[typing.Any] | None = None
+        self._source_computed = False
         self.current_cursor: int = 0
         self._data: xr.DataArray
         self._array_slicer: erlab.interactive.imagetool.slicer.ArraySlicer
@@ -2869,6 +2870,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             if not isinstance(data, xr.DataArray):
                 raise TypeError("An accepted image must be a DataArray")
             source, dtype = data, self._source_input_dtype
+            computed = _file_call is not None and _file_call.computed
             radian_coords: tuple[str, ...] = ()
             operations = tuple(preparation_operations)
         else:
@@ -2893,6 +2895,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 capture=self._in_manager,
             )
             source, operations = image.data, image.operations
+            computed = image.computed
             if (
                 data.chunks is not None
                 and source.chunks is None
@@ -2918,9 +2921,17 @@ class ImageSlicerArea(QtWidgets.QWidget):
             protected_data(source) if self._in_manager else source.copy(deep=False)
         )
         self._source_input_dtype = dtype
+        self._source_computed = computed
         self._source_input_layout = SourceLayout(source.name, source.dims)
         self._load_preparation_operations = operations
         call = _file_call
+        if call is not None and not _accepted_image:
+            call = call.model_copy(
+                update={
+                    "computed_after": len(operations) if computed else None,
+                    "cast_float64": bool(self._source_image_cast),
+                }
+            )
         self._radian_coords = radian_coords if call is None else call.radian_coords
         if call is None and _file_backing is not None and not preparation_operations:
             resolved = _resolve_load_func(
@@ -2929,7 +2940,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 radian_coords=self._radian_coords,
             )
             if resolved is not None:
-                call = resolved.replay_call()
+                call = resolved.replay_call(computed_after=0 if computed else None)
         self._file_input = (
             None if _file_backing is None else _FileInput(_file_backing, call)
         )
@@ -3048,6 +3059,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         radian_coords = self._radian_coords
         layout = self._source_input_layout
         steps, dtype = self._load_preparation_operations, self._source_input_dtype
+        computed = self._source_computed
 
         def restore() -> None:
             # The controls still show the accepted state.
@@ -3061,6 +3073,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 self._file_input, self._load_func = origin, loader
                 self._radian_coords = radian_coords
                 self._source_input_layout = layout
+                self._source_computed = computed
                 self._load_preparation_operations, self._source_input_dtype = (
                     steps,
                     dtype,
@@ -3576,7 +3589,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     else None
                 )
                 data = self._fetch_for_provenance_reload(
-                    history or spec, authorize=authorize
+                    history or spec._with_file_computed(False), authorize=authorize
                 )
                 return data, {}, history
         if self._direct_reloadable():
@@ -3589,7 +3602,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 if version is not None:
                     kwargs["_file_backing"] = version
             source = spec.file_load_source if spec is not None else None
-            call = source.replay_call if source is not None else None
+            call = (
+                source.replay_call.loader_call()
+                if source is not None and source.replay_call is not None
+                else None
+            )
             data = self._fetch_for_reload(version, call=call)
             # Fetching resolves a saved positional selection against the opened file.
             kwargs["load_func"] = self._load_func
@@ -3648,6 +3665,14 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     if history is not None:
                         window.set_provenance_spec(history)
                     self._replace_reload_data(data, kwargs)
+                    if (
+                        not kwargs
+                        and provenance_spec is not None
+                        and provenance_spec.kind == "file"
+                    ):
+                        window.set_provenance_spec(
+                            provenance_spec._with_file_computed(self._source_computed)
+                        )
                 except BaseException:
                     if history is not None:
                         window.set_provenance_spec(provenance_spec)

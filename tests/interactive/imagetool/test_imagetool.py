@@ -4813,6 +4813,99 @@ def test_itool_file_open_and_reload_keep_native_slice_reads(
     win.close()
 
 
+@pytest.mark.parametrize("source", ["verified", "unverified", "reduced"])
+@pytest.mark.parametrize("chunk", [False, True], ids=["auto", "chunk"])
+def test_itool_file_replay_keeps_accepted_storage_until_reload(
+    qtbot, tmp_path, request, monkeypatch, source, chunk
+) -> None:
+    from xarray.backends.h5netcdf_ import H5NetCDFArrayWrapper
+
+    from erlab._provenance._files import _capture_loader_file
+
+    shape, dims = (6, 8), ("x", "y")
+    chunks, selection = {"y": 2}, {}
+    if source == "reduced":
+        # Only the selected plane is below the threshold.
+        shape, dims = (8, 2, 2, 64, 64), ("z", "u", "v", "x", "y")
+        chunks, selection = {"z": 1}, {"z": 0}
+        reads = set()
+        read = H5NetCDFArrayWrapper._getitem
+
+        def track(self, key):
+            if self.variable_name == "scan":
+                indices = range(shape[0])[key[0]]
+                reads.update(indices if isinstance(indices, range) else (indices,))
+            return read(self, key)
+
+        monkeypatch.setattr(H5NetCDFArrayWrapper, "_getitem", track)
+    scan = xr.DataArray(
+        np.arange(np.prod(shape), dtype=float).reshape(shape), dims=dims, name="scan"
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    erlab.interactive.options[option] = 1
+    options = {"engine": "h5netcdf", "chunks": chunks}
+    backing = (
+        _capture_loader_file(path, xr.open_dataarray, options)
+        if source != "unverified"
+        else None
+    )
+    win = ImageTool(
+        xr.open_dataarray(path, **options).isel(selection),
+        file_path=path,
+        load_func=(xr.open_dataarray, options, FileDataSelection(kind="dataarray")),
+        preparation_operations=(IselOperation(kwargs=selection),) if selection else (),
+        _file_backing=backing,
+    )
+    qtbot.addWidget(win)
+
+    def check(expected):
+        spec = win.provenance_spec
+        assert spec is not None
+        code = spec.display_code()
+        assert code is not None
+        copied = _exec_generated_code(code, {})["derived"]
+        for data in (
+            win.slicer_area.displayed_data,
+            replay_file_provenance(spec),
+            copied,
+        ):
+            assert data.chunks == expected.chunks
+            xr.testing.assert_identical(data, expected)
+        if source == "reduced":
+            assert reads == {0}
+            reads.clear()
+
+    erlab.interactive.options[option] = 0
+    check(scan.isel(selection))
+    if source == "reduced":
+        # Editing the selection needs its lazy input, before the automatic compute.
+        spec = win.provenance_spec
+        assert spec is not None
+        prefix = spec._prefix_before_ref(spec.display_rows()[-1].edit_ref)
+        with replay_file_provenance(prefix) as raw:
+            assert raw.chunks == scan.chunk(chunks).chunks
+        assert not reads
+    if chunk:
+        # Chunk acts on the accepted in-memory image. Reload starts with file chunks.
+        win.slicer_area._set_chunks({"x": 3})
+        check(scan.isel(selection).chunk({"x": 3}))
+        erlab.interactive.options[option] = 1
+    updated = scan + 10
+    replacement = tmp_path / "updated.h5"
+    updated.to_netcdf(replacement, engine="h5netcdf")
+    replacement.replace(path)
+    with qtbot.wait_signal(win.slicer_area.sigDataChanged):
+        win.slicer_area.reload()
+    erlab.interactive.options[option] = 1
+    expected = updated.chunk(chunks).isel(selection)
+    check(expected.chunk({"x": 3}) if chunk else expected)
+    win.close()
+
+
 def test_itool_file_open_reduces_high_dimensional_data_with_provenance(
     qtbot,
     monkeypatch,

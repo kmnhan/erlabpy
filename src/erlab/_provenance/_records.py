@@ -855,28 +855,38 @@ class DataRevision:
     # None is an intermediate. An image records conversion even if it was a no-op.
     image_cast: bool | None = field(default=None, kw_only=True)
 
+    computed: bool = field(default=False, kw_only=True)
+
     def __post_init__(self) -> None:
-        # Standalone file metadata carries its own conversion on admission.
-        # A graph load replays only the reader. Its accepted image owns the cast.
-        if isinstance(load := self.producer, FileLoad) and load._captured.cast_float64:
-            if self.image_cast is None:
+        # Standalone file metadata includes the accepted image conversions.
+        # Only a revision owns these facts inside the graph.
+        if isinstance(load := self.producer, FileLoad):
+            call = load._captured
+            if call.cast_float64 and self.image_cast is None:
                 object.__setattr__(self, "image_cast", True)
-            object.__setattr__(
-                self, "producer", FileLoad(load.source, load._captured.loader_call())
-            )
+            if call.computed:
+                object.__setattr__(self, "computed", True)
+            if call.cast_float64 or call.computed:
+                object.__setattr__(
+                    self, "producer", FileLoad(load.source, call.loader_call())
+                )
 
     def file_call(self) -> FileReplayCall:
         """Include the accepted conversion when exporting a standalone loader."""
         if not isinstance(self.producer, FileLoad):
             raise TypeError("This revision is not a file load")
-        call = self.producer.call
-        return (
-            call.model_copy(update={"cast_float64": True}) if self.image_cast else call
+        return self.producer.call.model_copy(
+            update={
+                "cast_float64": bool(self.image_cast),
+                "computed_after": 0 if self.computed else None,
+            }
         )
 
     def restore_image(self, data: xr.DataArray) -> xr.DataArray:
-        """Restore the accepted dtype after repeating the recorded calculation."""
-        return data.astype("float64") if self.image_cast else data
+        """Restore the accepted image after repeating the recorded calculation."""
+        if self.image_cast:
+            data = data.astype("float64")
+        return data.compute() if self.computed else data
 
     @property
     def history_output_name(self) -> str | None:

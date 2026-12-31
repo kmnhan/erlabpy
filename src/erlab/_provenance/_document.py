@@ -153,6 +153,7 @@ class _RecordedRevision(_Record):
     image_cast: bool | None = pydantic.Field(
         default=None, exclude_if=lambda value: value is None
     )
+    computed: bool = pydantic.Field(default=False, exclude_if=lambda value: not value)
 
     @classmethod
     def capture(
@@ -167,6 +168,7 @@ class _RecordedRevision(_Record):
             else (),
             backing=record.backing,
             image_cast=record.image_cast,
+            computed=record.computed,
             **fields,
         )
 
@@ -177,7 +179,14 @@ class _RecordedRevision(_Record):
             if self.calculation is None
             else calls[self.calculation].model_dump_json()
         )
-        return self.operands, self.origins, self.backing, self.image_cast, result
+        return (
+            self.operands,
+            self.origins,
+            self.backing,
+            self.image_cast,
+            self.computed,
+            result,
+        )
 
     def application(self, call: _Call) -> Application:
         return Application(
@@ -427,7 +436,12 @@ class RecordedHistory(_Record):
             else:
                 producer = None
         return DataRevision(
-            key, producer, False, saved.backing, image_cast=saved.image_cast
+            key,
+            producer,
+            False,
+            saved.backing,
+            image_cast=saved.image_cast,
+            computed=saved.computed,
         )
 
     def admit(
@@ -1709,6 +1723,7 @@ class GraphDocument(_Record):
                     checkpointed,
                     backing,
                     image_cast=saved_revision.image_cast,
+                    computed=saved_revision.computed,
                 ),
                 owner_id(saved_revision.producer_id),
                 stored_recipe,

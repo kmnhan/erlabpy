@@ -842,6 +842,37 @@ class _Plan:
     images: set[Binding]
     recorded_files: dict[Binding, FileVersion]
     blocked: tuple[str, ...]
+    computed: set[Binding] = field(default_factory=set)
+
+    def incoming_frames(self) -> set[Binding]:
+        """Apply the threshold at the end of each local layout, before filters."""
+        frames: set[Binding] = set()
+        internal: set[Binding] = set()
+        for outputs, step in self.steps:
+            if isinstance(step, FileLoad) or (
+                isinstance(step, CheckpointStep)
+                and (
+                    step.session_file is not None
+                    or (
+                        step.spec is not None
+                        and step.spec.kind == "file"
+                        and not any(
+                            item.operation.frame_action() == "storage"
+                            for item in step.spec.steps
+                        )
+                    )
+                )
+            ):
+                frames.update(outputs)
+            elif isinstance(step, Recipe) and (
+                action := step._captured.operation.frame_action()
+            ):
+                parent = step._captured.inputs[0][1]
+                if isinstance(parent, EarlierStep) and parent in frames:
+                    internal.add(parent)
+                    if action != "storage":
+                        frames.update(outputs)
+        return frames - internal
 
     def stale_checkpoints(self) -> tuple[str, ...]:
         return tuple(
@@ -1146,7 +1177,7 @@ class CapturedCheckpoint:
     # Only an evaluated selection supplies its operand here.
     selection: DeclaredInput | None = None
     auto: bool = False
-    preparation: tuple[ToolProvenanceOperation, ...] = ()
+    preparation: tuple[ToolProvenanceOperation, ...] | None = None
 
     session_file: SessionFile | None = None
     image_cast: bool | None = None
@@ -3252,7 +3283,12 @@ class ProvenanceGraph:
                 radian_coords=prepared.radian_coords,
             )
             if resolved is not None:
-                load = self.file_origin(str(path), resolved.replay_call())
+                load = self.file_origin(
+                    str(path),
+                    resolved.replay_call(
+                        computed_after=0 if prepared.computed else None
+                    ),
+                )
                 if load is not None:
                     return load, None
 
@@ -3261,6 +3297,7 @@ class ProvenanceGraph:
             path,
             loader,
             cast_float64=image_cast,
+            computed=prepared.computed,
             radian_coords=prepared.radian_coords,
             replay_steps=tuple(
                 ReplayStep(operation=op, input_policy="current")
@@ -3275,6 +3312,7 @@ class ProvenanceGraph:
         undo: ExitStack,
         *,
         independent: bool,
+        threshold_mb: int,
     ) -> CapturedCheckpoint:
         """Admit a scan and its original file or selection before local view steps."""
         from erlab._provenance._files import SessionFile
@@ -3286,6 +3324,14 @@ class ProvenanceGraph:
         store = self.checkpoints
         if store is None:
             raise ValueError("The workspace has no input store")
+        steps = (
+            ()
+            if independent
+            else self._frame_steps(self.frame_input(uid)[1], prepared.data)
+        )
+        if any(step.frame_action() == "storage" for step in steps):
+            threshold_mb = 0
+        prepared = prepared.for_image(threshold_mb, capture=True)
         data = prepared.data
         # The incoming values already replace the released selection.
         if not independent and (selected := self.declared_selection(uid)) is not None:
@@ -3294,6 +3340,8 @@ class ProvenanceGraph:
                     data = step.apply(data)
         image_cast = prepared.source_dtype != prepared.data.dtype
         load, spec = self._frame_origin(prepared, image_cast=image_cast)
+        if independent and load is not None:
+            steps = self._frame_steps(prepared.operations, data)
         key = store.add(
             data,
             spec,
@@ -3308,7 +3356,7 @@ class ProvenanceGraph:
             store._captured_data(key),
             file_load=load,
             backing=prepared.file_backing,
-            preparation=prepared.operations if load is not None else (),
+            preparation=steps,
             session_file=SessionFile.capture(prepared.file_path, prepared.load_func),
             image_cast=image_cast,
         )
@@ -3418,9 +3466,13 @@ class ProvenanceGraph:
                 raise ValueError("Expected a new ImageTool frame.")
             # A plain assignment supplies the complete array. It must not
             # read or inherit corrections from the window it replaces.
-            steps = (
-                frame.preparation if mode == "independent" else self.frame_input(uid)[1]
-            )
+            steps = frame.preparation
+            if steps is None:
+                steps = (
+                    ()
+                    if mode == "independent"
+                    else self._frame_steps(self.frame_input(uid)[1], data)
+                )
             if frame.backing is not None:
                 result.files.record(frame.backing)
             result.revisions[key] = frame.stored_revision()
@@ -3430,7 +3482,7 @@ class ProvenanceGraph:
                 display = self.display_filter(uid)
             result.entries[uid] = _EntryResult((key, data), (key, data))
             if steps:
-                self._apply_unary_steps(result, uid, self._frame_steps(steps, data))
+                self._apply_unary_steps(result, uid, steps)
             self._restore_history_display(result, uid, display)
             if (
                 mode == "override"
@@ -5140,6 +5192,7 @@ class ProvenanceGraph:
         intermediates: dict[EarlierStep | Pin, Recipe | FileLoad | CheckpointStep] = {}
         images: set[Binding] = set()
         files: dict[Binding, FileVersion] = {}
+        computed: set[Binding] = set()
         previous: dict[Follow, Binding] = {}
 
         def live_input(origin: InputOrigin, key: str) -> Follow | None:
@@ -5261,6 +5314,8 @@ class ProvenanceGraph:
                 )
             ref = planned[key] = EarlierStep(uuid.uuid4().hex, PendingRecipe(recipe))
             intermediates[ref] = recipe
+            if row.computed:
+                computed.add(ref)
             if isinstance(producer, FileLoad) and row.backing is not None:
                 files[ref] = row.backing
             elif row.image_cast is not None:
@@ -5273,6 +5328,7 @@ class ProvenanceGraph:
         plan.recorded_files.update(files)
         images.discard(output)
         plan.images.update(images)
+        plan.computed.update(computed)
         return plan, dependencies, tuple(code)
 
     @staticmethod
@@ -10549,7 +10605,13 @@ class ProvenanceGraph:
         is_cancelled: Callable[[], bool] | None,
     ) -> Iterator[_Work]:
         """Pause before a worker, then continue with its staged result."""
+        threshold = 0
+        compute = plan.computed
         if plan.mode == "reload":
+            if self._resources is not None:
+                threshold = self._resources.compute_threshold()
+            if threshold:
+                compute = plan.incoming_frames()
             # Closed file selections can share a scan even when their recipes
             # are separate programs. Keep single-use scans out of the cache.
             paths = Counter(
@@ -10607,7 +10669,9 @@ class ProvenanceGraph:
                 yield from self._evaluate_tool(uid, step, result)
                 continue
             elif isinstance(step, CheckpointStep):
-                self._evaluate_checkpoint(result, binding, step)
+                self._evaluate_checkpoint(
+                    result, binding, step, threshold if binding in compute else 0
+                )
                 continue
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
@@ -10627,6 +10691,8 @@ class ProvenanceGraph:
                         plan.mode,
                         owner=plan.root,
                         image=binding in plan.images,
+                        threshold=threshold,
+                        compute=compute,
                         recorded_file=plan.recorded_files.get(binding),
                     )
                 except FileNotFoundError as exc:
@@ -10759,6 +10825,8 @@ class ProvenanceGraph:
                     self._program_root(parent), spec, parent_data=raw
                 )
             elif spec.kind == "file":
+                if program.reload:
+                    spec = spec._with_file_computed(False)
                 data = replay_file_provenance(
                     spec,
                     files=result.files,
@@ -10813,7 +10881,11 @@ class ProvenanceGraph:
         return data
 
     def _evaluate_checkpoint(
-        self, result: _Evaluation, binding: Binding, step: CheckpointStep
+        self,
+        result: _Evaluation,
+        binding: Binding,
+        step: CheckpointStep,
+        threshold: int,
     ) -> None:
         """Stage the same program against the graph's selected input revisions."""
         key = binding.revision_id if isinstance(binding, Pin) else uuid.uuid4().hex
@@ -10823,8 +10895,13 @@ class ProvenanceGraph:
             inputs[source] = revision, readonly_data(value)
         raw = self._read_program(result, key, step, inputs)
         accepted = image_data(raw, capture=True)
-        revision_record = DataRevision(key, None, True, image_cast=accepted is not raw)
-        data = protected_data(accepted)
+        from erlab._provenance._files import _should_auto_compute
+
+        computed = _should_auto_compute(accepted, threshold)
+        revision_record = DataRevision(
+            key, None, True, image_cast=accepted is not raw, computed=computed
+        )
+        data = protected_data(accepted.compute() if computed else accepted)
         if isinstance(binding, Pin):
             # Paste evaluates this detached input once, in the same plan as
             # its consumer. No previous window or revision exists to replace.
@@ -10911,6 +10988,8 @@ class ProvenanceGraph:
         *,
         owner: Binding,
         image: bool,
+        threshold: int,
+        compute: set[Binding],
         recorded_file: FileVersion | None = None,
     ) -> Iterator[_Work]:
         producer: Application | FileLoad
@@ -10918,8 +10997,10 @@ class ProvenanceGraph:
         image_cast = None
         if isinstance(step, FileLoad):
             result.files.watch(step.source.path)
-            producer = step
             data, backing, image_cast = self._read_scan(step, recorded_file)
+            if step._captured.computed or step._captured.cast_float64:
+                step = FileLoad(step.source, step._captured.loader_call())
+            producer = step
             if backing is not None:
                 result.files.record(backing)
         else:
@@ -11021,8 +11102,18 @@ class ProvenanceGraph:
 
         # The array is common. Revisions with different histories keep their
         # own correspondence to the previous step, including its input names.
-        staged: dict[str, str] = {}
+        computed = None
+        if not compute.isdisjoint(outputs):
+            from erlab._provenance._files import _should_auto_compute
+
+            if mode != "reload" or _should_auto_compute(data, threshold):
+                computed = protected_data(data.compute())
+        staged: dict[tuple[str, bool], str] = {}
         for binding in outputs:
+            if computed is not None and binding in compute:
+                value, automatic = computed, True
+            else:
+                value, automatic = data, False
             previous = None
             if mode != "displayed":
                 previous = (
@@ -11030,22 +11121,23 @@ class ProvenanceGraph:
                     if isinstance(binding, Follow)
                     else binding.revision_id
                 )
-                if previous in staged:
-                    result.values[binding] = staged[previous], data
+                if (previous, automatic) in staged:
+                    result.values[binding] = staged[previous, automatic], value
                     continue
             revision_id = self._stage_revision(
                 result,
                 step,
                 producer,
                 producer_id=producer_id,
-                checkpoint=data if isinstance(step, FileLoad) else None,
+                computed=automatic,
+                checkpoint=value if isinstance(step, FileLoad) else None,
                 backing=backing,
                 image_cast=image_cast,
             )
             if previous is not None:
                 result.previous[revision_id] = previous
-                staged[previous] = revision_id
-            result.values[binding] = revision_id, data
+                staged[previous, automatic] = revision_id
+            result.values[binding] = revision_id, value
 
     def _stage_revision(
         self,
@@ -11057,6 +11149,7 @@ class ProvenanceGraph:
         checkpoint: xr.DataArray | None = None,
         backing: FileVersion | None = None,
         image_cast: bool | None = None,
+        computed: bool = False,
     ) -> str:
         """Record one completed calculation and retain its exact and future inputs."""
         revision_id = uuid.uuid4().hex
@@ -11070,6 +11163,7 @@ class ProvenanceGraph:
                 isinstance(step, FileLoad),
                 backing,
                 image_cast=image_cast,
+                computed=computed,
             ),
             revision_id if producer_id is None else producer_id,
             step,

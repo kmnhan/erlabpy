@@ -12015,6 +12015,65 @@ def test_fresh_frame_storage_after_duplicate_and_reopen(
         check(graph.data(graph.current_revision(uid)), incoming)
 
 
+@pytest.mark.parametrize("chunked", [0, 1], ids=["original", "duplicate"])
+def test_shared_file_reload_keeps_independent_storage_choices(
+    qtbot, manager_context, tmp_path, request, monkeypatch, chunked
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(
+        np.arange(48, dtype=np.int16).reshape(6, 8), dims=("x", "y"), name="scan"
+    )
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    with manager_context() as manager:
+        erlab.interactive.options[option] = 0
+        options = {"engine": "h5netcdf", "chunks": {"y": 2}}
+        reader = _MultiFileHandler(manager, [path], xr.open_dataarray, options)
+        with qtbot.waitSignal(reader.sigFinished):
+            reader.start()
+        tools = ToolsNamespace(manager)
+        manager.rename_imagetool(0, "renamed")
+        manager.duplicate_imagetool(0)
+        tools[chunked].tool.slicer_area._set_chunks({"x": 3})
+        for index in (0, 1):
+            tools.itool(tools[index] * 2, manager=True, execute=False)
+
+        for threshold in (1, 0):
+            erlab.interactive.options[option] = threshold
+            updated = scan + 10 * (threshold + 1)
+            replacement = tmp_path / "updated.h5"
+            updated.to_netcdf(replacement, engine="h5netcdf")
+            replacement.replace(path)
+            manager.tree_view.clearSelection()
+            select_tools(manager, [2, 3])
+            reads = _track_scan_reads(manager, monkeypatch)
+            manager.reload_selected()
+            assert reads == [str(path)]
+
+            # Exact replay must ignore the new threshold until the next fresh read.
+            erlab.interactive.options[option] = 1 - threshold
+            _reopen_history(manager, 2, tmp_path / "layout.itws")
+            for index in (0, 1):
+                expected = updated.astype(float).rename("renamed").chunk({"y": 2})
+                if index == chunked:
+                    expected = expected.chunk({"x": 3})
+                elif threshold:
+                    expected = expected.compute()
+                code = copy_full_code_for_uid(
+                    monkeypatch, manager, tools[index + 2].uid
+                )
+                replayed = _exec_generated_code(code, {})["derived"]
+                for data in (tools[index].data, tools[index + 2].data, replayed):
+                    assert data.chunks == expected.chunks
+                xr.testing.assert_identical(tools[index].data, expected)
+                xr.testing.assert_identical(tools[index + 2].data, expected * 2)
+                xr.testing.assert_identical(replayed, expected * 2)
+
+
 @pytest.mark.parametrize("command", ["replace", "reload"])
 def test_explicit_chunk_keeps_unselected_axes_lazy(
     qtbot, manager_context, tmp_path, request, monkeypatch, command

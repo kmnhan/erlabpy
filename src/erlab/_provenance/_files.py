@@ -434,9 +434,7 @@ class _ResolvedLoadFunc:
             )
         )
 
-    def replay_call(
-        self,
-    ) -> FileReplayCall:
+    def replay_call(self, *, computed_after: int | None = None) -> FileReplayCall:
         """Return the serialized loader call used by structured file replay."""
         return FileReplayCall(
             kind=self.kind,
@@ -447,6 +445,7 @@ class _ResolvedLoadFunc:
             kwargs=_serialize_loader_kwargs(self.kwargs),
             selection=self.selection,
             cast_float64=self.cast_float64,
+            computed_after=computed_after,
             radian_coords=self.radian_coords,
         )
 
@@ -1073,6 +1072,7 @@ def _load_provenance_from_file_details(
     load_func: _LoadFunc | None,
     *,
     cast_float64: bool = False,
+    computed: bool = False,
     radian_coords: tuple[str, ...] = (),
     previous: FileReplayCall | None = None,
     replay_steps: Sequence[ReplayStep] = (),
@@ -1098,7 +1098,9 @@ def _load_provenance_from_file_details(
             loader_label=details.loader_label,
             loader_text=details.loader_text,
             kwargs_text=details.kwargs_text,
-            replay_call=resolved.replay_call(),
+            replay_call=resolved.replay_call(
+                computed_after=len(replay_steps) if computed else None
+            ),
             load_code=(
                 None if resolved.kind == "extension_loader" else details.load_code
             ),
@@ -1132,20 +1134,16 @@ class _PreparedInputData:
     load_func: _LoadFunc | None = None
     file_backing: FileVersion | None = None
     radian_coords: tuple[str, ...] = ()
+    computed: bool = False
 
     def for_image(self, threshold_mb: int, *, capture: bool) -> _PreparedInputData:
         """Apply the display policy before a reader decides to retain the frame."""
         data = _convert_angles(
             image_data(self.data, capture=capture), self.radian_coords
         )
-        steps = self.operations
         if _should_auto_compute(data, threshold_mb):
-            data = data.compute()
-            if self.file_path is not None:
-                from erlab._provenance._operations import ComputeOperation
-
-                steps += (ComputeOperation(),)
-        return self if data is self.data else replace(self, data=data, operations=steps)
+            return replace(self, data=data.compute(), computed=True)
+        return self if data is self.data else replace(self, data=data)
 
 
 @dataclass(frozen=True)

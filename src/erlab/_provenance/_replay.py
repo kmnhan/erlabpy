@@ -310,6 +310,16 @@ class ReplayGraph:
     def add_image(self, key: str) -> str:
         return self.add_node(f"{key}:image", "image", parents=(key,))
 
+    def add_compute(self, key: str) -> str:
+        from erlab._provenance._operations import ComputeOperation
+
+        return self.add_node(
+            f"{key}:compute",
+            "operation",
+            parents=(key, key),
+            payload={"operation": ComputeOperation(), "input_bindings": ()},
+        )
+
     def add_watch(self, key: str, revision: str, watch: WatchedInput) -> str:
         """Name an external frame and apply its recorded conversion for display."""
         source = self.add_node(
@@ -1334,12 +1344,21 @@ def _compile_spec(
             load_code=load_code,
             active_name=active_name,
         )
-        return _compile_replay_steps(
-            graph,
-            current_key,
-            parsed.steps,
-            display=display,
-        )
+        steps = parsed.steps
+        call = load_source.replay_call
+        if (
+            call is not None
+            and call.computed_after is not None
+            and call.computed_after <= len(steps)
+        ):
+            from erlab._provenance._operations import ComputeOperation
+
+            # Preserve the storage seen by later operations without loading
+            # unselected planes of a high-dimensional scan.
+            index = call.computed_after
+            compute = ReplayStep(operation=ComputeOperation(), input_policy="current")
+            steps = (*steps[:index], compute, *steps[index:])
+        return _compile_replay_steps(graph, current_key, steps, display=display)
 
     if parsed.kind == "script":
         caller_names, seed_caller_names = _validate_script_provenance(

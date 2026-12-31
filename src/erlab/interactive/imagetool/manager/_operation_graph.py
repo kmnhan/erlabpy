@@ -1064,6 +1064,10 @@ class _ManagedOperations(QtCore.QObject):
     def installing(self, uid: str) -> bool:
         return uid in self._installing
 
+    @staticmethod
+    def compute_threshold() -> int:
+        return erlab.interactive.options.model.io.dask.compute_threshold
+
     def replace_frames(
         self,
         incoming: Mapping[_ManagedWindowNode, _PreparedInputData],
@@ -1096,20 +1100,15 @@ class _ManagedOperations(QtCore.QObject):
             ExitStack() as pending,
             ExitStack() as rollback,
         ):
-            threshold = (
-                erlab.interactive.options.model.io.dask.compute_threshold
-                if auto_compute
-                else 0
-            )
+            threshold = self.compute_threshold() if auto_compute else 0
             for node, prepared in incoming.items():
                 uid = node.uid
                 if watch is not None and watch.entry_id == uid:
                     prepared = replace(prepared, data=prepared.data.rename(watch.name))
-                prepared = prepared.for_image(threshold, capture=True)
                 if mode != "independent" and not self.graph.needs_capture(uid):
                     # No calculation has read this scan. Preserve lazy acquisition.
                     self.manager.get_imagetool(uid)
-                    unobserved[uid] = prepared.data
+                    unobserved[uid] = prepared.for_image(threshold, capture=True).data
                     continue
                 if mode != "independent":
                     self.observe(node, rollback)
@@ -1118,6 +1117,7 @@ class _ManagedOperations(QtCore.QObject):
                     prepared,
                     rollback,
                     independent=mode == "independent",
+                    threshold_mb=threshold,
                 )
                 frames.append(frame)
                 if prepared.file_path is not None and (
