@@ -487,7 +487,7 @@ def test_input_plan_rejects_a_self_reference_and_a_closed_live_input():
     graph.remove_entry("owner")
     plan = graph.plan_inputs((owner,), target_node_uid="other", allow_recorded=False)
     assert plan.unavailable_reason
-    assert not plan.actions
+    assert not plan.editors
 
 
 def test_input_plan_checks_syntax_even_with_available_inputs() -> None:
@@ -514,7 +514,7 @@ def test_input_plan_accepts_multiple_captured_inputs() -> None:
     )
     plan = graph.plan_inputs(inputs, target_node_uid="owner")
     assert plan.unavailable_reason is None
-    assert not plan.actions
+    assert not plan.editors
     assert not plan.live_uids
 
 
@@ -1862,29 +1862,13 @@ def test_deferred_managed_reload_resumes_selected_descendant(
         assert not manager._operations.graph.has_pending_refreshes
 
 
-def test_unrelated_pending_refresh_does_not_defer_failed_input_plan() -> None:
+def test_failed_callback_cancels_only_its_waiting_descendants() -> None:
     graph = ProvenanceGraph()
     graph.queue_source_refresh("unrelated", "dependent")
-    from erlab._provenance._execution import InputPlan
-
-    plan = InputPlan(
-        "target",
-        (),
-        (("apply", "source"),),
-        frozenset(),
-        None,
-        {},
-    )
-
-    assert (
-        plan.prepare(
-            graph,
-            lambda *_args: False,
-            allow_recorded=True,
-            reloaded_uids=set(),
-        )
-        == "failed"
-    )
+    graph.queue_source_refresh("source", "target")
+    graph.discard_source_refreshes(("source",), failed=True)
+    assert not graph.source_refresh_queued("source", "target")
+    assert graph.source_refresh_queued("unrelated", "dependent")
 
 
 def test_input_resolution_plan_classifies_each_live_fallback_once(
@@ -3944,14 +3928,9 @@ def test_managed_reload_resumes_after_deferred_script_result_input(
 
         assert not manager._child_node(consumer_uid).reload_source_data()
         assert source.pending_inputs is not None
-        assert manager._operations.graph.source_refresh_queued(
-            source_uid,
-            derived_node.uid,
-        )
-        assert manager._operations.graph.source_refresh_queued(
-            derived_node.uid,
-            consumer_uid,
-        )
+        # The native intermediate resumes in the same plan as the consumer.
+        assert manager._operations.graph.source_refresh_queued(source_uid, consumer_uid)
+        assert consumer.update_calls == 0
 
         source.finish_deferred_update()
 
@@ -5407,6 +5386,11 @@ def test_callback_reload_confirms_both_files_before_reading(
             xr.testing.assert_identical(secondary.current_source_data(), right)
             xr.testing.assert_identical(tool.tool_data, left + right)
             assert tool.source_state == "fresh"
+            for node in (source, secondary):
+                assert (
+                    manager._provenance_revisions.owner(node.current_revision_id)
+                    == node.uid
+                )
 
 
 @pytest.mark.parametrize("menu", ["manager", "tool"])
@@ -5455,15 +5439,29 @@ def test_reload_descendant_reads_both_callback_files(
         assert parent.source_state == child.source_state == "fresh"
 
 
+@pytest.mark.parametrize(
+    "also_select", [None, "scan", "sibling", "parent", "unrelated"]
+)
 def test_callback_reload_cannot_mix_a_scan_and_its_duplicate(
-    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog, also_select
 ):
     path, replacement = tmp_path / "scan.nc", tmp_path / "incoming.nc"
     with manager_context() as manager:
         scan = _open_scan(manager, qtbot, path)
         manager.duplicate_imagetool(0)
+        first_uid = None
+        primary = 0
+        if also_select in ("sibling", "parent"):
+            first = _ManagedUnaryTool(scan)
+            first_uid = manager.add_childtool(
+                first, script_inputs={"data": 0}, show=False
+            )
+            if also_select == "parent":
+                primary = first_uid
         tool = _ReloadCountingManagedSumTool(scan * 2)
-        manager.add_childtool(tool, script_inputs={"data": 0, "weights": 1}, show=False)
+        uid = manager.add_childtool(
+            tool, script_inputs={"data": primary, "weights": 1}, show=False
+        )
         (scan + 10).to_netcdf(path, engine="h5netcdf")
         (scan + 30).to_netcdf(replacement, engine="h5netcdf")
 
@@ -5471,24 +5469,54 @@ def test_callback_reload_cannot_mix_a_scan_and_its_duplicate(
             if replacement.exists():
                 replacement.replace(path)
 
-        area = manager.get_imagetool(0).slicer_area
-        area.sigSourceDataChanged.connect(replace_scan)
+        if also_select == "unrelated":
+            other = tmp_path / "other.nc"
+            _open_scan(manager, qtbot, other)
+            (scan + 100).to_netcdf(other, engine="h5netcdf")
+        manager.tree_view.clearSelection()
+        if first_uid is not None:
+            manager.get_childtool(first_uid).sigDataChanged.connect(replace_scan)
+            select_child_tool(manager, first_uid)
+        elif also_select == "unrelated":
+            tool.sigDataChanged.connect(replace_scan)
+            select_tools(manager, [2])
+        else:
+            area = manager.get_imagetool(0).slicer_area
+            area.sigSourceDataChanged.connect(replace_scan)
+            if also_select == "scan":
+                select_tools(manager, [0])
+        select_child_tool(manager, uid)
+        manager._update_actions()
+        action = manager.reload_action if also_select else tool.reload_data_action
         errors = []
         monkeypatch.setattr(manager._operations.graph, "_update_failed", errors.append)
-        accept_dialog(tool.reload_data_action.trigger)
+        accept_dialog(action.trigger)
         assert not replacement.exists()
         # Publication can occur before or after the callback. Neither order
         # permits the callback to see the sum of two different versions.
         expected = (scan + 10) * 2 if tool.update_calls else scan * 2
         xr.testing.assert_identical(tool.tool_data, expected)
-        accept_dialog(tool.reload_data_action.trigger)
+        if also_select == "unrelated":
+            xr.testing.assert_identical(
+                manager._node_for_target(2).current_source_data(), scan + 100
+            )
+        accept_dialog(action.trigger)
         xr.testing.assert_identical(tool.tool_data, (scan + 30) * 2)
         assert tool.source_state == "fresh"
 
 
-@pytest.mark.parametrize("replace", [False, True], ids=["stable", "changed"])
+def _rebind_weights_to_scan(manager, tool):
+    weights = manager._lineage_controller._script_input_for_node(
+        manager._node_for_target(0), name="weights", data_role="source"
+    )
+    tool.set_script_inputs(
+        (tool.script_inputs[0], weights), primary_input="data", state="stale"
+    )
+
+
+@pytest.mark.parametrize("mode", ["stable", "changed", "rebind"])
 def test_deferred_callback_checks_files_before_accepting_reload(
-    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog, replace
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog, mode
 ):
     path, weights_path = tmp_path / "data.nc", tmp_path / "weights.nc"
     with manager_context() as manager:
@@ -5500,7 +5528,7 @@ def test_deferred_callback_checks_files_before_accepting_reload(
         )
         child = _ManagedUnaryTool(scan + weights)
         manager.add_childtool(child, script_inputs={"data": uid}, show=False)
-        previous = parent.script_inputs
+        expected_inputs = parent.script_inputs
         (scan + 10).to_netcdf(path, engine="h5netcdf")
         (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
         graph = manager._operations.graph
@@ -5511,17 +5539,20 @@ def test_deferred_callback_checks_files_before_accepting_reload(
         xr.testing.assert_identical(parent.pending_inputs["data"], scan + 10)
         xr.testing.assert_identical(parent.pending_inputs["weights"], weights + 100)
         assert child.update_calls == 0
-        if replace:
+        if mode == "changed":
             replacement = tmp_path / "incoming.nc"
             (weights + 200).to_netcdf(replacement, engine="h5netcdf")
             replacement.replace(weights_path)
+        elif mode == "rebind":
+            _rebind_weights_to_scan(manager, parent)
+            expected_inputs = parent.script_inputs
         parent.finish_deferred_update()
         manager._flush_idle_work(force=True)
         assert not graph.has_pending_refreshes
-        if replace:
+        if mode != "stable":
             assert child.update_calls == 0
             xr.testing.assert_identical(child.tool_data, scan + weights)
-            assert parent.script_inputs == previous
+            assert parent.script_inputs == expected_inputs
             assert parent.source_state != "fresh"
         else:
             assert not errors
@@ -11316,9 +11347,7 @@ def test_closed_grid_reload_checks_child_before_publishing_selection(
             ).unavailable_reason
             == problem
         )
-        assert manager._operations.graph.plan_inputs((item,)).actions == (
-            ("refresh", uid),
-        )
+        assert uid in graph.plan_inputs((item,)).live_uids
         manager.metadata_provenance_page.update_button.click()
         xr.testing.assert_identical(
             node.slicer_area.displayed_data, changed.interp_like(grid)
@@ -12903,3 +12932,108 @@ def test_external_selection_declared_before_first_read(manager_context, monkeypa
         )
         assert graph.live_sources("second") == (parent.uid,)
         assert reads == [(parent.uid,)]
+
+
+@pytest.mark.parametrize(
+    ("selection", "mode"),
+    [
+        ("direct", "synchronous"),
+        ("direct", "worker"),
+        ("direct", "rebind"),
+        ("nested", "synchronous"),
+        ("nested", "worker"),
+        ("nested", "changed-file"),
+        ("nested", "abort"),
+        ("manager-with-editor", "synchronous"),
+        ("manager-with-editor", "worker"),
+    ],
+)
+def test_callback_reload_resumes_after_worker_with_second_file(
+    manager_context, qtbot, tmp_path, monkeypatch, selection, mode
+):
+    from erlab._provenance._calculation import Calculation
+
+    path, weights_path = tmp_path / "scan.nc", tmp_path / "weights.nc"
+    scan = xr.DataArray(np.arange(20.0).reshape(4, 5), dims=("x", "y"), name="scan")
+    weights = (scan * 2).rename("weights")
+    scan.to_netcdf(path, engine="h5netcdf")
+    weights.to_netcdf(weights_path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path, weights_path])
+        manager.get_imagetool(0).slicer_area.images[0].open_in_dtool()
+        source = manager._node_for_target(0)
+        editor = source._childtool_indices[0]
+        data = manager.get_childtool(editor).result
+        total = _ReloadCountingManagedSumTool(data + weights)
+        uid = manager.add_childtool(
+            total, script_inputs={"data": editor, "weights": 1}, show=False
+        )
+        target = total
+        windows = {uid, editor, source.uid, manager._node_for_target(1).uid}
+        if selection == "nested":
+            target = _ManagedUnaryTool(total.tool_data)
+            windows.add(
+                manager.add_childtool(target, script_inputs={"data": uid}, show=False)
+            )
+        (scan * 2).to_netcdf(path, engine="h5netcdf")
+        (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
+        graph = manager._operations.graph
+        reviews, jobs, errors = [], [], []
+        reads = _track_scan_reads(manager, monkeypatch)
+
+        def confirm(windows, files):
+            reviews.append((set(windows), set(files), reads.copy()))
+            return True
+
+        monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        monkeypatch.setattr(graph, "_update_failed", errors.append)
+        if mode != "synchronous":
+            monkeypatch.setattr(Calculation, "synchronous", False)
+            monkeypatch.setattr(
+                graph, "_schedule_tool", lambda job, run: jobs.append((job, run))
+            )
+        if selection == "manager-with-editor":
+            manager.tree_view.clearSelection()
+            select_child_tool(manager, editor)
+            select_child_tool(manager, uid)
+            manager._update_actions()
+            assert set(manager.tree_view.selected_childtool_uids) == {editor, uid}
+            assert manager.reload_action.isEnabled()
+            manager.reload_action.trigger()
+        else:
+            target.reload_data_action.trigger()
+        if mode != "synchronous":
+            ((job, run),) = jobs
+            assert target.update_calls == total.update_calls == 0
+            run()
+            if mode == "changed-file":
+                (scan * 3).to_netcdf(path, engine="h5netcdf")
+            elif mode == "abort":
+                graph.abort_tool(job)
+            elif mode == "rebind":
+                _rebind_weights_to_scan(manager, total)
+            graph.finish_worker(job)
+        assert reviews == [(windows, {str(path), str(weights_path)}, [])]
+        if mode in {"changed-file", "abort", "rebind"}:
+            manager._flush_idle_work(force=True)
+            if mode == "rebind":
+                assert total.script_inputs[1].node_uid == source.uid
+                assert source.uid in graph.live_sources(uid)
+                assert total.source_state == "stale"
+            else:
+                assert len(errors) == int(mode == "changed-file")
+            assert target.update_calls == total.update_calls == 0
+            xr.testing.assert_identical(target.tool_data, data + weights)
+            assert graph.pending_request(editor) is None
+            assert not graph.has_pending_refreshes
+            return
+        qtbot.wait_until(lambda: target.update_calls > 0)
+        manager._flush_idle_work(force=True)
+        assert not errors
+        assert sorted(reads) == sorted((str(path), str(weights_path)))
+        expected = (data * 2) + (weights + 100)
+        xr.testing.assert_identical(total.tool_data, expected)
+        xr.testing.assert_identical(target.tool_data, expected)
+        assert target.update_calls == total.update_calls == 1
+        assert target.source_state == total.source_state == "fresh"
+        assert not graph.has_pending_refreshes

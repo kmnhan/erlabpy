@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import itertools
 import typing
 import uuid
 from collections import defaultdict
@@ -1288,19 +1287,25 @@ class CopiedSteps:
 def _selected_blocks(
     program: ToolProvenanceSpec,
 ) -> typing.Iterator[tuple[ReplayStep, ...]]:
-    """Keep consecutive Python statements in one scope."""
+    """Keep a Python scope through its last statement, including unary transforms."""
     from erlab._provenance._operations import ScriptCodeOperation
+    from erlab._provenance._replay import _can_interleave
 
-    if any(step.legacy_context is not None for step in program.steps):
+    steps = program.steps
+    if any(step.legacy_context is not None for step in steps):
         raise ValueError("Select a complete calculation.")
-    for python, steps in itertools.groupby(
-        program.steps, lambda step: isinstance(step.operation, ScriptCodeOperation)
-    ):
-        if python:
-            yield tuple(steps)
-        else:
-            for step in steps:
-                yield (step,)
+    start = 0
+    while start < len(steps):
+        stop = start + 1
+        if isinstance(steps[start].operation, ScriptCodeOperation):
+            for index in range(stop, len(steps)):
+                step = steps[index]
+                if isinstance(step.operation, ScriptCodeOperation):
+                    stop = index + 1
+                elif not _can_interleave(step):
+                    break
+        yield steps[start:stop]
+        start = stop
 
 
 def _python_step(
@@ -1310,20 +1315,9 @@ def _python_step(
     from erlab._provenance._code import _script_codes_output_name
     from erlab._provenance._operations import PythonOperation, ScriptCodeOperation
 
-    statements = [
-        typing.cast("ScriptCodeOperation", step.operation).code or "" for step in steps
-    ]
-    if not all(line.strip() for line in statements):
-        raise ValueError("The Python code is missing.")
-    code = "\n".join(statements)
     names = tuple(
         dict.fromkeys(n for step in steps for n in program._step_input_names(step))
     )
-    output = _script_codes_output_name(
-        (code,), active_name=program.active_name or "derived", current_name=receiver
-    )
-    if output is None:
-        raise ValueError("The selected code has no result.")
     aliases = dict.fromkeys(
         (receiver, *(n for step in steps for n in step.context_names)), "data"
     )
@@ -1336,11 +1330,39 @@ def _python_step(
             slot = program.available_input_name(name, {*names, *aliases})
             aliases[name] = slot
         slots[slot] = name
-    lines = [f"{alias} = {value}" for alias, value in aliases.items() if value != alias]
-    lines.append(code)
-    if output != "result":
+    first = [f"{alias} = {value}" for alias, value in aliases.items() if value != alias]
+    lines = first
+    statements: list[str] = []
+    transforms: list[tuple[str, ReplayStep, list[str]]] = []
+
+    def output_name() -> str:
+        name = _script_codes_output_name(
+            statements,
+            active_name=program.active_name or "derived",
+            current_name=receiver,
+        )
+        return name or receiver
+
+    for step in steps:
+        if isinstance(step.operation, ScriptCodeOperation):
+            code = step.operation.code
+            if not code or not code.strip():
+                raise ValueError("The Python code is missing.")
+            statements.append(code)
+            lines.append(code)
+        else:
+            lines = []
+            transforms.append((output_name(), step, lines))
+    if (output := output_name()) != "result":
         lines.append(f"result = {output}")
-    return PythonOperation(code="\n".join(lines), slots=tuple(slots)), slots
+    operation = PythonOperation(
+        code="\n".join(first),
+        slots=tuple(slots),
+        continuation=tuple(
+            (name, step, "\n".join(lines)) for name, step, lines in transforms
+        ),
+    )
+    return operation, slots
 
 
 class _ToolOperand(_Record):

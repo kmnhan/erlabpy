@@ -1474,7 +1474,7 @@ def test_manager_recorded_input_edit_uses_captured_data_and_open_input_is_indepe
             (pinned_input,), target_node_uid=node.uid, mode="reload"
         )
         assert plan.unavailable_reason is None
-        assert plan.actions == ()
+        assert plan.editors == ()
         controller = manager._provenance_edit_controller
         replayed = controller._replay_candidate_result(node, "display", spec).data
         xr.testing.assert_identical(replayed, expected)

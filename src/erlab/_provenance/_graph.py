@@ -542,6 +542,9 @@ class _Update:
     automatic: bool = False
     submitted: _ToolStep | CheckpointStep | None = None
     confirm: _ConfirmReload | None = None
+    approved: _ReloadScope | None = None
+    editor: InputPlan | None = None
+    reads: dict[str, FileReads] | None = None
 
 
 @dataclass(slots=True)
@@ -559,11 +562,18 @@ class _PreparedUpdate:
     def committed(self) -> None:
         """Finish the whole command before notifying any of its views."""
         self.command.reloaded_uids.update(self.result.entries)
+        if self.command.reads is not None:
+            self.command.reads.update(
+                dict.fromkeys(self.result.entries, self.result.files)
+            )
         self.resources.close()
 
-    def current(self, graph: ProvenanceGraph) -> bool:
-        cancelled = self.command.is_cancelled
-        return (cancelled is None or not cancelled()) and graph._plan_current(self.plan)
+    def inputs_current(self, graph: ProvenanceGraph) -> bool:
+        editor = self.command.editor
+        return graph._plan_current(self.plan) and (
+            editor is None
+            or graph.editor_inputs(self.command.entry_id) == editor.script_inputs
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2265,7 +2275,7 @@ class ProvenanceGraph:
         # share the same reverse edges, including while a workspace is hidden.
         self._declared: dict[str, _PendingReader] = {}
         self._updating_editors: set[str] = set()
-        self._pending_refreshes: dict[str, dict[str, bool]] = {}
+        self._pending_refreshes: dict[str, dict[str, _Update]] = {}
         self.checkpoints = checkpoints
         if checkpoints is not None:
             checkpoints.bind_graph(self)
@@ -8194,13 +8204,20 @@ class ProvenanceGraph:
                 if automatic and host.editor_busy(uid):
                     self.queue_source_refresh(uid, uid, automatic=True)
                     return False
-                return self._refresh_editor(
-                    uid,
-                    reload=reload,
-                    allow_recorded=not automatic,
-                    continuations=continuations,
-                    reloaded=set() if reloaded_uids is None else reloaded_uids,
-                    approved=approved,
+                return bool(
+                    self._refresh_editor(
+                        _Update(
+                            uid,
+                            "reload" if reload else "refresh",
+                            automatic=automatic,
+                            additional=continuations,
+                            reloaded_uids=set()
+                            if reloaded_uids is None
+                            else reloaded_uids,
+                            approved=approved,
+                            reads={},
+                        )
+                    )
                 )
 
         with host.prepare_inputs() as observations:
@@ -8208,104 +8225,101 @@ class ProvenanceGraph:
                 host.observe_input(uid, observations)
             return self.refresh(uid, automatic=automatic) is not None
 
-    def _request_input(
-        self,
-        kind: str,
-        uid: str,
-        target: str,
-        reloaded: set[str],
-        *,
-        approved: _ReloadScope | None,
-    ) -> bool:
-        if kind == "reload":
-            self.request_reloads((uid,), reloaded=reloaded, approved=approved)
-            return uid in reloaded
+    def _refresh_editor(self, command: _Update) -> bool | None:
+        """Run only opaque prerequisites separately. Native operands share one plan."""
         host = self._resources
-        if host is None:
-            return False
-        if kind == "refresh":
-            return host.update(uid, if_needed=True)
-        return host.update(
-            uid,
-            reloaded_uids=reloaded,
-            continuations=() if target == uid else (target,),
-        )
-
-    def _refresh_editor(
-        self,
-        uid: str,
-        *,
-        reload: bool,
-        allow_recorded: bool,
-        continuations: tuple[str, ...],
-        reloaded: set[str],
-        approved: _ReloadScope | None,
-    ) -> bool:
-        """Resolve an extension's declared inputs and queue any deferred work."""
-        host = self._resources
-        if uid in reloaded:
+        uid, done = command.entry_id, command.reloaded_uids
+        if uid in done:
             return True
-        if host is None or uid in self._updating_editors:
+        if host is None or uid in self._updating_editors or not host.open_window(uid):
             return False
+        if host.editor_busy(uid):
+            for child in command.additional:
+                self.queue_source_refresh(uid, child)
+            return None
+
         self._updating_editors.add(uid)
         try:
             inputs = self.editor_inputs(uid)
-            plan: InputPlan | typing.Literal["deferred", "failed"]
             if not inputs:
-                plan = "failed"
-            elif host.editor_busy(uid):
-                plan = "deferred"
-            else:
-                scope = _ReloadScope(host) if approved is not None else None
-                plan = self.plan_inputs(
-                    inputs,
-                    target_node_uid=uid,
-                    allow_recorded=allow_recorded,
-                    mode="reload" if reload else "refresh",
-                    scope=scope,
-                )
-                if approved is not None and scope is not None:
-                    scope.windows[uid] = None
-                    approved.require_covered(scope)
-                plan = plan.prepare(
-                    self,
-                    functools.partial(self._request_input, approved=approved),
-                    allow_recorded=allow_recorded,
-                    reloaded_uids=reloaded,
-                )
-            if plan != "deferred" and plan != "failed":
-                try:
-                    values, refreshed, commit = self.read_editor_inputs(
-                        plan,
-                        allow_recorded=allow_recorded,
-                        reloaded_uids=reloaded if reload else None,
-                        approved=approved,
-                    )
-                    accepted = host.apply_editor_inputs(uid, values, refreshed, commit)
-                except CancelledError:
-                    self.discard_source_refreshes((uid,), failed=True)
-                    return False
-                except Exception as exc:
-                    from erlab._provenance._replay import ReplayGraphError
-
-                    if not isinstance(exc, ReplayGraphError):
-                        logging.getLogger(__name__).exception(
-                            "Could not update tool inputs"
-                        )
-                    self.set_checkpoint_stale(uid, stale=True, unavailable=True)
-                    self.discard_source_refreshes((uid,), failed=True)
-                    return False
-                if accepted:
-                    self.resume_source_refreshes(uid, host.update)
-                    reloaded.add(uid)
-                    return True
-                if self.source_state(uid) == "fresh":
-                    return False
-            if plan == "deferred" or host.editor_busy(uid):
-                for continuation in continuations:
-                    self.queue_source_refresh(uid, continuation)
-            else:
+                return False
+            scope = _ReloadScope(host) if command.approved is not None else None
+            batch = self.plan_inputs(
+                inputs,
+                target_node_uid=uid,
+                allow_recorded=not command.automatic,
+                mode=command.mode,
+                scope=scope,
+            )
+            if command.approved is not None and scope is not None:
+                scope.windows[uid] = None
+                command.approved.require_covered(scope)
+            if batch.unavailable_reason:
                 self.discard_source_refreshes((uid,), failed=True)
+                return False
+            command = replace(command, editor=batch)
+            for parent, reload in batch.editors:
+                if parent in done:
+                    continue
+                accepted = self._refresh_editor(
+                    replace(
+                        command,
+                        entry_id=parent,
+                        editor=None,
+                        additional=(),
+                        mode="reload" if reload else "refresh",
+                    )
+                )
+                if accepted is None:
+                    self.queue_source_refresh(parent, uid, command=command)
+                    for child in command.additional:
+                        self.queue_source_refresh(uid, child)
+                    return None
+                if not accepted:
+                    self.discard_source_refreshes((uid,), failed=True)
+                    return False
+            with host.prepare_inputs() as resources:
+                self._observe_inputs(
+                    (
+                        operand.entry_id
+                        for operand in batch.operands.values()
+                        if isinstance(operand, Follow)
+                    ),
+                    resources,
+                )
+                plan, selected = self._operand_plan(
+                    batch.operands.values(),
+                    done if command.mode == "reload" else None,
+                    resources,
+                )
+                if command.approved is not None:
+                    actual = _ReloadScope()
+                    self._collect_reload(plan, actual)
+                    command.approved.require_covered(actual)
+                batch = batch._replace(
+                    operands={
+                        source: selected[operand]
+                        for source, operand in batch.operands.items()
+                    }
+                )
+                command = replace(
+                    command,
+                    editor=batch,
+                    choose_destination=host.choose_destination
+                    if command.mode == "reload"
+                    else None,
+                )
+                return True if self._run(command, planned=plan) is not None else None
+        except CancelledError:
+            self.discard_source_refreshes((uid,), failed=True)
+            return False
+        except Exception as exc:
+            from erlab._provenance._replay import ReplayGraphError
+
+            if not isinstance(exc, ReplayGraphError):
+                logging.getLogger(__name__).exception("Could not update tool inputs")
+            self.set_checkpoint_stale(uid, stale=True, unavailable=True)
+            self.discard_source_refreshes((uid,), failed=True)
             return False
         finally:
             self._updating_editors.discard(uid)
@@ -8338,12 +8352,14 @@ class ProvenanceGraph:
 
         done = set() if reloaded is None else reloaded
         unchanged: set[str] = set()
+        callbacks = any(map(self.needs_editor, selected))
+        reads: dict[str, FileReads] | None = {} if callbacks else None
         success, skipped = True, False
         try:
             with host.prepare_inputs() as resources:
                 if approved is not None:
                     confirm = approved.confirm
-                elif confirm is not None and any(map(self.needs_editor, selected)):
+                elif confirm is not None and callbacks:
                     # An editor accepts its inputs between native batches. Review
                     # the entire selection before even the first batch can run.
                     scope = _ReloadScope(self._resources, confirm=confirm)
@@ -8391,26 +8407,20 @@ class ProvenanceGraph:
                         child for key in group.entries for child in selected[key]
                     )
                     if uid not in done:
+                        command = _Update(
+                            uid,
+                            "reload",
+                            reloaded_uids=done,
+                            reads=reads,
+                            additional=waiting,
+                            approved=approved,
+                        )
                         if group.plan is None:
-                            if not self.request_update(
-                                uid,
-                                reload=True,
-                                automatic=False,
-                                if_needed=False,
-                                continuations=waiting,
-                                reloaded_uids=done,
-                                approved=approved,
-                            ):
-                                success = False
-                                if self.deferred_editor(uid) is not None:
-                                    for child in waiting:
-                                        self.queue_source_refresh(uid, child)
+                            accepted = self._refresh_editor(command)
                         else:
-                            command = _Update(
-                                uid,
-                                "reload",
+                            command = replace(
+                                command,
                                 choose_destination=host.choose_destination,
-                                reloaded_uids=done,
                                 additional=(
                                     *group.entries[1:],
                                     *(
@@ -8422,7 +8432,12 @@ class ProvenanceGraph:
                                 also_open=group.also_open,
                                 confirm=confirm,
                             )
-                            success &= self._run_request(command, group.plan)
+                            accepted = self._run_request(command, group.plan)
+                        success &= bool(accepted)
+                        if accepted is None:
+                            # The next group can join this worker or callback.
+                            # Only a refusal or a fork leaves its sources unchanged.
+                            continue
                     if uid not in done:
                         # A new window leaves the original sources unchanged.
                         unchanged.update(group.entries)
@@ -8953,11 +8968,25 @@ class ProvenanceGraph:
 
     def request_current(self, request: ToolRequest) -> bool:
         job = self._running.get(request.entry_id)
-        return job is not None and job.request is request and job.pending.current(self)
+        if job is None or job.request is not request:
+            return False
+        cancelled = job.pending.command.is_cancelled
+        return (cancelled is None or not cancelled()) and job.pending.inputs_current(
+            self
+        )
+
+    def _cancel_update(self, pending: _PreparedUpdate, *, retry: bool = False) -> None:
+        pending.resources.close()
+        if pending.command.editor is not None:
+            self.discard_source_refreshes((pending.command.entry_id,), failed=True)
+        if retry:
+            self._post_waiting(pending.waiting)
+        elif pending.waiting:
+            self.discard_source_refreshes(pending.waiting, failed=True)
 
     def _drop_job(self, uid: str) -> None:
         if (job := self._running.get(uid)) is not None:
-            job.pending.resources.close()
+            self._cancel_update(job.pending)
 
     def _release_worker(self, job: _ToolRun) -> None:
         if self._running.get(job.request.entry_id) is not job:
@@ -8974,17 +9003,13 @@ class ProvenanceGraph:
         if job is None or job.request is not request:
             return
         superseded = not self.request_current(request)
-        self._drop_job(uid)
+        self._cancel_update(job.pending, retry=resume_pending and superseded)
         if not resume_pending:
             self._auto_pending.pop(uid, None)
             return
         # A new request may already be waiting for a superseded worker to
         # release the old inputs. Cancelling a current update stops the group.
-        if superseded:
-            self._post_waiting(job.pending.waiting)
-            if uid in job.pending.waiting:
-                return
-        if superseded and uid in self._stale:
+        if superseded and uid not in job.pending.waiting and uid in self._stale:
             self._queue_auto((uid,))
 
     def _tool_input_changed(self, source: Follow, used: str) -> bool:
@@ -9111,14 +9136,22 @@ class ProvenanceGraph:
         return bool(self._pending_refreshes)
 
     def queue_source_refresh(
-        self, blocker_uid: str, target_uid: str, *, automatic: bool = False
+        self,
+        blocker_uid: str,
+        target_uid: str,
+        *,
+        automatic: bool = False,
+        command: _Update | None = None,
     ) -> None:
-        """Keep a manual request even if Auto requests the same update later."""
+        """Keep the manual request and its reviewed inputs when Auto joins it."""
         waiting = self._pending_refreshes.setdefault(blocker_uid, {})
-        waiting[target_uid] = automatic and waiting.get(target_uid, True)
+        if command is None:
+            command = _Update(target_uid, "refresh", automatic=automatic)
+        old = waiting.get(target_uid)
+        if old is None or old.automatic or command.mode == "reload":
+            waiting[target_uid] = command
 
-    def pop_source_refreshes(self, blocker_uid: str) -> dict[str, bool]:
-        """Take the waiting results and whether each request came from Auto."""
+    def pop_source_refreshes(self, blocker_uid: str) -> dict[str, _Update]:
         return self._pending_refreshes.pop(blocker_uid, {})
 
     def resume_source_refreshes(
@@ -9130,28 +9163,40 @@ class ProvenanceGraph:
     ) -> bool:
         """Resume the manual requests and any Auto requests that are still needed."""
         pending = self.pop_source_refreshes(uid)
-        automatic = pending.pop(uid, None)
+        rerun = pending.pop(uid, None)
+        automatic = None if rerun is None else rerun.automatic
         if automatic and self.has_calculation(uid) and not self.is_stale(uid):
             automatic = None  # Undo restored the accepted inputs.
         if automatic is None and require_self_refresh:
             self.discard_source_refreshes(pending)
             return False
         if automatic is not None:
-            if automatic and all(pending.values()) and not self.auto_enabled(uid):
+            if (
+                automatic
+                and all(c.automatic for c in pending.values())
+                and not self.auto_enabled(uid)
+            ):
                 if not self.has_calculation(uid):
                     self.set_checkpoint_stale(uid, stale=True)
                 return False
             if not request(uid):
                 if self.deferred_editor(uid) is not None:
-                    for target, auto in pending.items():
-                        self.queue_source_refresh(uid, target, automatic=auto)
+                    for target, command in pending.items():
+                        self.queue_source_refresh(uid, target, command=command)
                     return True
                 self.discard_source_refreshes(pending)
                 return False
-        for target in pending:
-            if self.needs_editor(target) and self.input_ready(target):
+        for target, command in pending.items():
+            if (
+                command.mode != "reload"
+                and self.needs_editor(target)
+                and self.input_ready(target)
+            ):
                 continue
-            request(target)
+            if command.editor is not None:
+                self._refresh_editor(command)
+            else:
+                request(target)
         return automatic is not None
 
     def source_refresh_queued(self, blocker_uid: str, target_uid: str) -> bool:
@@ -9468,9 +9513,14 @@ class ProvenanceGraph:
         """Plan once, retaining every shared read until the command finishes."""
         uid = command.entry_id
         generation = self._write_generation()
-        recipe = self._entries[uid].recipe if registration is None else None
+        recipe = (
+            self._entries[uid].recipe
+            if registration is None and planned is None
+            else None
+        )
         if (
-            command.submitted is None
+            planned is None
+            and command.submitted is None
             and command.mode == "refresh"
             and recipe is None
             and uid not in self._stale
@@ -9520,6 +9570,15 @@ class ProvenanceGraph:
             ):
                 return None
             result = _Evaluation(sources=plan.sources, registration=registration)
+            if command.reads:
+                used = set(plan.observed)
+                if command.editor is not None:
+                    used.update(command.editor.live_uids)
+                for previous in {
+                    command.reads[key] for key in used if key in command.reads
+                }:
+                    result.files.include(previous)
+                result.files.verify()
             if registration is not None:
                 result.revisions = registration.revisions
             return self._advance(
@@ -9542,7 +9601,8 @@ class ProvenanceGraph:
 
         def check_current() -> None:
             _check_cancelled(command.is_cancelled)
-            self._check_current(plan)
+            if not pending.inputs_current(self):
+                raise _SupersededEvaluation("The inputs changed during the update.")
             for target in forks:
                 self._check_new_entry(target)
 
@@ -9576,10 +9636,11 @@ class ProvenanceGraph:
                 forks = tuple(result.entries)
                 destination = targets.get(uid, forks[0])
 
-            if result.entries:
+            if result.entries or (command.editor is not None and result.revisions):
                 self._publish(
                     result,
                     targets=forks,
+                    reader=uid if command.editor is not None and not forks else None,
                     historical={uid}
                     if command.submitted is not None
                     and (accepted := result.entries[uid].calculation) is not None
@@ -9595,6 +9656,12 @@ class ProvenanceGraph:
             if not paused:
                 pending.resources.close()
 
+        if command.editor is not None:
+            if forks:
+                raise CancelledError
+            applied = self._apply_editor(pending)
+            self._resume_waiting(pending.waiting)
+            return uid if applied else None
         self._resume_waiting(pending.waiting)
         return self.current_revision(destination)
 
@@ -9605,6 +9672,9 @@ class ProvenanceGraph:
 
     def _resume_waiting(self, waiting: Mapping[str, _Update]) -> None:
         for target, command in waiting.items():
+            if command.editor is not None:
+                self._refresh_editor(command)
+                continue
             if command.confirm is not None:
                 if self.needs_capture(target):
                     self.request_reloads(
@@ -9620,9 +9690,9 @@ class ProvenanceGraph:
             if target in self._stale or command.mode == "reload":
                 self._run_request(command)
 
-    def _run_request(self, command: _Update, plan: _Plan | None = None) -> bool:
+    def _run_request(self, command: _Update, plan: _Plan | None = None) -> bool | None:
         try:
-            return self._run(command, planned=plan) is not None
+            return True if self._run(command, planned=plan) is not None else None
         except CancelledError:
             return False
         except Exception as exc:
@@ -9950,7 +10020,7 @@ class ProvenanceGraph:
             job.future = None
             self._advance(job.pending)
         except Exception as exc:
-            self.abort_tool(request)
+            self._cancel_update(job.pending)
             self._report_failure(job.pending.command, exc, job.pending.waiting.values())
 
     def _stage_programs(
@@ -9992,6 +10062,7 @@ class ProvenanceGraph:
         *,
         check_current: Callable[[], None],
         targets: Collection[str] = (),
+        reader: str | None = None,
         historical: Collection[str] = (),
         checkpoints: Sequence[CapturedCheckpoint] = (),
         install_peers: AbstractContextManager[Installation] | None = None,
@@ -10027,7 +10098,10 @@ class ProvenanceGraph:
                 update.display_changes.add(target)
 
         with ExitStack() as views:
-            undo = views.enter_context(ExitStack()) if result.programs else None
+            undo = (
+                views.enter_context(ExitStack()) if result.programs or reader else None
+            )
+            published: set[str] = set()
             installed = []
             for target, value in result.entries.items():
                 if value.calculation is not None:
@@ -10125,6 +10199,20 @@ class ProvenanceGraph:
                 installed.insert(0, views.enter_context(self._install(updates)))
                 check_current()
 
+            # A held branch can finish without a window to install its metadata.
+            # Open windows and their intermediate steps already own theirs.
+            if reader is not None and undo is not None and self.checkpoints is not None:
+                store = self.checkpoints
+                for key, old_key in result.previous.items():
+                    if key not in published and key not in result.programs:
+                        store.add(
+                            revision_id=key,
+                            source_owner_uid=store.owner(old_key) or reader,
+                            graph_owned=True,
+                            output_alias=store.output_name(old_key),
+                            input_labels=store.input_labels(old_key),
+                        )
+                        undo.callback(store.discard_unpublished, key)
             # An earlier script can read a new value from this same publication.
             # Bind the visible windows first so the script retains that value.
             for key in result.previous:
@@ -10157,9 +10245,12 @@ class ProvenanceGraph:
             *(view.bind for view in installed),
             *(view.after_commit for view in installed),
         )
-        if result.programs and self.checkpoints is not None:
+        if self.checkpoints is not None:
             for key in result.programs:
                 self.on_release(key, self.checkpoints.release_graph_result)
+            if reader is not None:
+                for key in result.previous.keys() - published - result.programs.keys():
+                    self.on_release(key, self.checkpoints.release_graph_result)
 
     def _restore_edit_bindings(
         self,
@@ -10264,75 +10355,73 @@ class ProvenanceGraph:
             return Pin(key)
         return source
 
-    def read_editor_inputs(
-        self,
-        plan: InputPlan,
-        *,
-        allow_recorded: bool,
-        reloaded_uids: set[str] | None,
-        approved: _ReloadScope | None,
-    ) -> tuple[
-        dict[str, xr.DataArray],
-        tuple[ScriptInput, ...],
-        Callable[[ProvenanceGraph | None], None],
-    ]:
-        """Stage inputs for an opaque callback until it accepts them."""
+    def _apply_editor(self, pending: _PreparedUpdate) -> bool:
+        """Supply one evaluated set of values, even after a native worker pause."""
         from erlab._provenance._execution import reader_resolver, resolve_script_inputs
 
-        store = self.checkpoints
-        uid = plan.target_uid
-        if store is None or uid is None or self.has_calculation(uid):
+        command, result = pending.command, pending.result
+        uid, batch = command.entry_id, command.editor
+        store, host = self.checkpoints, self._resources
+        if store is None or host is None or batch is None or self.has_calculation(uid):
             raise ValueError("Expected a callback with declared inputs")
-        files = FileReads()
-        staged, publish = self._read_retained_inputs(
-            uid,
-            plan.retained.values(),
-            files,
-            reloaded_uids=reloaded_uids,
-            approved=approved,
-        )
+        if self.editor_inputs(uid) != batch.script_inputs:
+            raise _SupersededEvaluation("The tool inputs changed during the update.")
+        files = result.files
         revisions = store.stage()
         values, refreshed = resolve_script_inputs(
-            plan.script_inputs,
+            batch.script_inputs,
             input_store=store,
             live_input_resolver=reader_resolver(
-                store, target_node_uid=uid, plan=plan, staged=staged
+                store, target_node_uid=uid, plan=batch, staged=result.values
             ),
             files=files,
             routine_source=self._routine_source,
-            extension_loader_executor=None
-            if self._resources is None
-            else self._resources.replay_loader,
+            extension_loader_executor=host.replay_loader,
             authorize=self._approval,
-            allow_recorded=allow_recorded,
+            allow_recorded=not command.automatic,
             _capture_input_revision=functools.partial(
                 store.capture_rebuilt_input, revisions, source_owner_uid=uid
             ),
         )
 
         def commit(current: ProvenanceGraph | None) -> None:
-            # A surviving editor can have moved to a replacement store. A
-            # prepared graph publication, however, belongs to the original graph.
-            if (
-                current is None
-                or current.checkpoints is None
-                or (publish is not None and current is not self)
-            ):
-                raise ValueError("The workspace changed during the update.")
-            if publish is not None:
-                publish()
+            if current is None or current.checkpoints is None:
+                raise CancelledError("The workspace changed during the update.")
+            try:
+                files.verify()
+            except OSError as exc:
+                self.discard_source_refreshes((uid,), failed=True)
+                self._report_failure(command, exc)
+                raise CancelledError from exc
             current.checkpoints.merge(revisions)
+            command.reloaded_uids.add(uid)
+            if command.reads is not None:
+                command.reads[uid] = files
 
-        return values, refreshed, commit
+        files.verify()
+        if host.apply_editor_inputs(uid, values, refreshed, commit):
+            self.resume_source_refreshes(uid, host.update)
+            for child in command.additional:
+                if child not in command.reloaded_uids:
+                    host.update(child, if_needed=True)
+            return True
+        if host.editor_busy(uid):
+            for child in command.additional:
+                self.queue_source_refresh(uid, child)
+            return False
+        self.discard_source_refreshes((uid,), failed=True)
+        raise CancelledError
 
-    def _retained_plan(
+    def _operand_plan(
         self,
-        operands: Collection[Pin | EarlierStep],
+        operands: Collection[Binding],
         reloaded_uids: set[str] | None,
         resources: ExitStack | None = None,
     ) -> tuple[_Plan, dict[Binding, Binding]]:
-        """Resolve earlier steps for preview and execution."""
+        """Resolve selected native operands for preview or execution."""
         reload = reloaded_uids is not None
+        if not operands:
+            return _Plan((), "reload" if reload else "refresh", ()), {}
         closed: dict[str, Binding] = {}
         selected: dict[Binding, Binding] = {}
         for source in operands:
@@ -10356,7 +10445,7 @@ class ProvenanceGraph:
     def retained_reload_problem(
         self, operands: Collection[Pin | EarlierStep], scope: _ReloadScope | None
     ) -> str | None:
-        plan, _ = self._retained_plan(operands, set())
+        plan, _ = self._operand_plan(operands, set())
         if scope is None:
             scope = _ReloadScope(self._resources)
         paths = self._collect_reload(plan, scope)
@@ -10366,57 +10455,6 @@ class ProvenanceGraph:
             if not pathlib.Path(path).is_file():
                 return f"Restore the missing file {path!r}, then reload."
         return None
-
-    def _read_retained_inputs(
-        self,
-        uid: str,
-        operands: Collection[Pin | EarlierStep],
-        files: FileReads,
-        *,
-        reloaded_uids: set[str] | None,
-        approved: _ReloadScope | None,
-    ) -> tuple[
-        dict[Binding, tuple[str, xr.DataArray]],
-        Callable[[], None] | None,
-    ]:
-        """Refresh held operands or join an explicit Reload's set of finished scans."""
-        if not operands:
-            return {}, None
-        with ExitStack() as resources:
-            plan, selected = self._retained_plan(operands, reloaded_uids, resources)
-            if approved is not None:
-                scope = _ReloadScope()
-                self._collect_reload(plan, scope)
-                approved.require_covered(scope)
-            result = self._evaluate(plan, files=files)
-
-        def commit() -> None:
-            store = self.checkpoints
-            with ExitStack() as undo:
-                if store is not None:
-                    for key, old in result.previous.items():
-                        if key not in result.programs:
-                            store.add(
-                                revision_id=key,
-                                source_owner_uid=uid,
-                                graph_owned=True,
-                                output_alias=store.output_name(old),
-                                input_labels=store.input_labels(old),
-                            )
-                            undo.callback(store.discard_unpublished, key)
-                self._publish(result, check_current=lambda: self._check_current(plan))
-                undo.pop_all()
-            if store is not None:
-                for key in result.previous:
-                    if key not in result.programs:
-                        self.on_release(key, store.release_graph_result)
-            if reloaded_uids is not None:
-                reloaded_uids.update(result.entries)
-
-        return (
-            {key: result.values[value] for key, value in selected.items()},
-            commit if result.revisions else None,
-        )
 
     def can_reload_closed(self, binding: Follow) -> bool:
         """Check whether Reload can rebuild this closed input from files."""

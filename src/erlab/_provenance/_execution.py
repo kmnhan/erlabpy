@@ -458,12 +458,6 @@ def file_load_source_status(
     )
 
 
-@dataclass(frozen=True)
-class _ScriptReplayValidation:
-    strict_replayable: bool = False
-    permissive_replayable: bool = False
-
-
 def _require_file_load_source(load_source: FileLoadSource) -> None:
     status = _file_load_source_status(load_source)
     if status == "loadable":
@@ -477,75 +471,6 @@ def _require_file_load_source(load_source: FileLoadSource) -> None:
     else:
         message = "The recorded extension loader is not available"
     raise ReplayGraphError(message)
-
-
-def _script_provenance_validates(
-    spec: ToolProvenanceSpec,
-    *,
-    external_input_names: set[str] | None = None,
-    strict_replay_code: bool,
-) -> bool:
-    try:
-        _validate_script_provenance(
-            spec,
-            external_input_names=external_input_names,
-            strict_replay_code=strict_replay_code,
-        )
-    except (ReplayGraphError, TypeError, ValueError):
-        return False
-    return True
-
-
-def _analyze_script_replay_validation(
-    spec: ToolProvenanceSpec,
-    external_input_names: set[str] | None,
-    live_input_resolver: LiveInputResolver | None,
-    replay_inputs: _ReplayInputs,
-) -> _ScriptReplayValidation:
-    if spec.kind != "script":
-        return _ScriptReplayValidation()
-    _reserved_names_from_spec(
-        spec,
-        replay_inputs,
-        external_input_names=external_input_names or (),
-        live_input_resolver=live_input_resolver,
-    )
-    spec = spec.as_bound_script()
-    strict_replayable = _script_provenance_validates(
-        spec,
-        external_input_names=external_input_names,
-        strict_replay_code=True,
-    )
-    permissive_replayable = strict_replayable or _script_provenance_validates(
-        spec,
-        external_input_names=external_input_names,
-        strict_replay_code=False,
-    )
-    return _ScriptReplayValidation(
-        strict_replayable=strict_replayable,
-        permissive_replayable=permissive_replayable,
-    )
-
-
-def _script_replay_validation(
-    value: typing.Any,
-    *,
-    external_input_names: set[str] | None = None,
-    live_input_resolver: LiveInputResolver | None = None,
-    input_store: ReplayStore | None = None,
-) -> _ScriptReplayValidation:
-    try:
-        spec = parse_tool_provenance_spec(value)
-        if spec is None:
-            return _ScriptReplayValidation()
-        return _analyze_script_replay_validation(
-            spec,
-            external_input_names,
-            _memoized_live_input_resolver(live_input_resolver),
-            _ReplayInputs(input_store),
-        )
-    except (ReplayGraphError, TypeError, ValueError):
-        return _ScriptReplayValidation()
 
 
 def _can_reload_provenance(
@@ -633,16 +558,27 @@ def script_provenance_replayable(
     external_input_names: set[str] | None = None,
     allow_code: bool = False,
     live_input_resolver: LiveInputResolver | None = None,
+    input_store: ReplayStore | None = None,
 ) -> bool:
     """Return whether a script can replay with the supplied input namespace."""
-    validation = _script_replay_validation(
-        spec,
-        external_input_names=external_input_names,
-        live_input_resolver=live_input_resolver,
-    )
-    return (
-        validation.permissive_replayable if allow_code else validation.strict_replayable
-    )
+    try:
+        parsed = parse_tool_provenance_spec(spec)
+        if parsed is None or parsed.kind != "script":
+            return False
+        _reserved_names_from_spec(
+            parsed,
+            _ReplayInputs(input_store),
+            external_input_names=external_input_names or (),
+            live_input_resolver=_memoized_live_input_resolver(live_input_resolver),
+        )
+        _validate_script_provenance(
+            parsed.as_bound_script(),
+            external_input_names=external_input_names,
+            strict_replay_code=not allow_code,
+        )
+    except (ReplayGraphError, TypeError, ValueError):
+        return False
+    return True
 
 
 def reload_recorded_history(
@@ -1014,7 +950,8 @@ def reader_resolver(
             if (
                 staged
                 and (source := script_input_binding(item)) is not None
-                and (selected := plan.retained.get(source)) is not None
+                and (selected := plan.operands.get(source)) is not None
+                and not isinstance(selected, Follow)
             ):
                 return program_input(item, selected, staged[selected])
             if (
@@ -1174,68 +1111,13 @@ def replay_program(
     return ReplayResult(data, rebuilt_spec, revisions)
 
 
-_InputResolutionAction = tuple[typing.Literal["reload", "refresh", "apply"], str]
-
-
 class InputPlan(typing.NamedTuple):
     target_uid: str | None
     script_inputs: tuple[ScriptInput, ...]
-    actions: tuple[_InputResolutionAction, ...]
+    editors: tuple[tuple[str, bool], ...]
     live_uids: frozenset[str]
     unavailable_reason: str | None
-    retained: Mapping[Follow | EarlierStep, Pin | EarlierStep]
-
-    def prepare(
-        self,
-        graph: ProvenanceGraph,
-        request: Callable[[str, str, str, set[str]], bool],
-        *,
-        allow_recorded: bool,
-        reloaded_uids: set[str],
-    ) -> InputPlan | typing.Literal["deferred", "failed"]:
-        """Request upstream work in dependency order before invoking a callback."""
-        target = self.target_uid
-        if target is None or self.unavailable_reason is not None:
-            return "failed"
-        if not self.actions:
-            return self
-        pending: set[str] = set()
-        for kind, uid in self.actions:
-            if kind != "refresh" and uid in reloaded_uids:
-                continue
-            if pending and (waiting := pending.intersection(graph.live_sources(uid))):
-                for parent in waiting:
-                    graph.queue_source_refresh(parent, uid)
-            elif (
-                kind == "apply"
-                and graph.input_ready(uid)
-                and not self.live_uids.isdisjoint(graph.live_sources(uid))
-            ):
-                # A previous request already updated this editor through Auto.
-                reloaded_uids.add(uid)
-                continue
-            elif request(kind, uid, target, reloaded_uids):
-                continue
-            elif (editor := graph.deferred_editor(uid)) is not None:
-                if editor != uid:
-                    graph.queue_source_refresh(editor, uid)
-            elif not graph.source_refresh_queued(uid, target):
-                return "failed"
-            graph.queue_source_refresh(uid, target)
-            pending.add(uid)
-        if pending:
-            return "deferred"
-        # Recheck availability after upstream work. Only the original Reload
-        # request determines which closed files to read.
-        checked = graph.plan_inputs(
-            self.script_inputs,
-            target_node_uid=target,
-            mode="refresh",
-            allow_recorded=allow_recorded,
-        )
-        if checked.unavailable_reason is not None or checked.actions:
-            return "failed"
-        return checked._replace(retained=self.retained)
+    operands: Mapping[Follow | EarlierStep, Binding]
 
 
 def plan_inputs(
@@ -1255,7 +1137,9 @@ def plan_inputs(
     can require another action before its output is available.
     """
     retained: dict[Follow | EarlierStep, Pin | EarlierStep] = {}
-    actions: dict[_InputResolutionAction, None] = {}
+    editors: dict[str, bool] = {}
+    operands: dict[Follow | EarlierStep, Binding] = {}
+    nested = 0
     live: set[str] = set()
     visited: set[str] = set()
     visiting = set() if target_node_uid is None else {target_node_uid}
@@ -1289,15 +1173,14 @@ def plan_inputs(
                 return ResolvedReplayInput(typing.cast("xr.DataArray", None), item)
             return None
 
-        if not _script_replay_validation(
-            spec,
-            live_input_resolver=resolved,
-            input_store=store,
-        ).permissive_replayable:
+        if not script_provenance_replayable(
+            spec, allow_code=True, live_input_resolver=resolved, input_store=store
+        ):
             return f"{label} contains code that cannot be replayed."
         return None
 
     def window(uid: str, reload: bool) -> str | None:
+        nonlocal nested
         if uid in visiting:
             return "The named inputs contain a dependency cycle."
         visiting.add(uid)
@@ -1308,26 +1191,24 @@ def plan_inputs(
             if boundary != uid:
                 if problem := window(boundary, reload):
                     return problem
-                actions["refresh", uid] = None
             elif (inputs := graph.editor_inputs(uid)) is not None:
                 if not inputs:
                     return "This tool does not have recorded source inputs."
+                if not nested:
+                    editors[uid] = reload or editors.get(uid, False)
+                nested += 1
                 for item in inputs:
                     if problem := check(item, reload):
                         return problem
-                actions["apply", uid] = None
+                nested -= 1
             else:
                 # Native inputs share one evaluation. Only an editor whose update
                 # can outlive that evaluation needs a separate request first.
                 for editor in graph.blocking_editors(uid):
                     if editor not in live and (problem := window(editor, False)):
                         return problem
-                if reload:
-                    if problem := graph.reload_problem(uid, scope=scope):
-                        return problem
-                    actions["reload", uid] = None
-                else:
-                    actions["refresh", uid] = None
+                if reload and (problem := graph.reload_problem(uid, scope=scope)):
+                    return problem
             live.add(uid)
         finally:
             visiting.remove(uid)
@@ -1355,6 +1236,8 @@ def plan_inputs(
             is not None
         ):
             retained[binding] = held
+            if not nested:
+                operands[binding] = held
             return None
         if (mode == "recorded" or not item.follow_source) and store.has_input_value(
             item
@@ -1364,13 +1247,17 @@ def plan_inputs(
             uid = binding.entry_id
             if uid in visiting:
                 return "The named inputs contain a dependency cycle."
-            if uid in live and not force:
-                return None
             if graph.open_input(binding):
-                if not force and graph.input_ready(uid):
+                if not force and (uid in live or graph.input_ready(uid)):
                     live.add(uid)
                     return None
                 if allow_recorded:
+                    if (
+                        not nested
+                        and mode in ("refresh", "reload")
+                        and not graph.needs_editor(uid)
+                    ):
+                        operands[binding] = binding
                     return window(uid, force)
         if not store.has_input_producer(item) and store.has_input_value(item):
             return None
@@ -1404,8 +1291,8 @@ def plan_inputs(
     return InputPlan(
         target_node_uid,
         tuple(script_inputs),
-        tuple(actions),
+        tuple(editors.items()),
         frozenset(live),
         problem,
-        retained,
+        operands,
     )

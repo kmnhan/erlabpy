@@ -12,12 +12,13 @@ import pydantic
 
 import erlab
 from erlab._provenance._calls import Call, CallOperation, InputRef
-from erlab._provenance._code import _provenance_value_code
+from erlab._provenance._code import _REPLAY_FRAMEWORK_IMPORTS, _provenance_value_code
 from erlab._provenance._model import (
     DerivationEntry,
     NullableProvenanceHashable,
     ProvenanceHashable,
     ProvenanceMapping,
+    ReplayStep,
     ToolProvenanceOperation,
 )
 from erlab._provenance._records import Application
@@ -134,10 +135,16 @@ class PythonOperation(ToolProvenanceOperation):
     op: typing.Literal["python"] = "python"
     code: str
     slots: tuple[str, ...] = ()
+    # Receiver, native transform and the following statements in this scope.
+    continuation: tuple[tuple[str, ReplayStep, str], ...] = pydantic.Field(
+        default=(), exclude_if=lambda value: not value
+    )
     history_output_name: typing.ClassVar[str] = "derived"
 
     @pydantic.model_validator(mode="after")
     def _validate_code(self) -> typing.Self:
+        from erlab._provenance._replay import _can_interleave
+
         names = ("data", "result", *self.slots)
         if len(set(names)) != len(names) or any(
             not name.isidentifier() or keyword.iskeyword(name) for name in self.slots
@@ -145,6 +152,15 @@ class PythonOperation(ToolProvenanceOperation):
             raise ValueError("Expected distinct input names")
         try:
             body = ast.parse(self.code).body
+            for name, step, source in self.continuation:
+                if (
+                    not name.isidentifier()
+                    or keyword.iskeyword(name)
+                    or name in _REPLAY_FRAMEWORK_IMPORTS
+                    or not _can_interleave(step)
+                ):
+                    raise ValueError("Expected a unary transform in this Python step")
+                ast.parse(source)
         except SyntaxError as exc:
             raise ValueError(str(exc)) from exc
         if not body:
@@ -153,6 +169,17 @@ class PythonOperation(ToolProvenanceOperation):
 
     def input_slots(self) -> tuple[str, ...]:
         return self.slots
+
+    def editable_code(self) -> str:
+        """Show the complete calculation, including intervening transforms."""
+        lines = [self.code]
+        for name, step, code in self.continuation:
+            lines.append(
+                step.operation.replay_code(name, output_name=name, source_name=name)
+            )
+            if code:
+                lines.append(code)
+        return "\n".join(lines)
 
     def _statements(self) -> str:
         body = ast.parse(self.code).body
@@ -181,8 +208,15 @@ class PythonOperation(ToolProvenanceOperation):
             raise PermissionError("This Python step requires approval.")
         if set(inputs) != set(self.slots):
             raise ValueError("The Python step needs its recorded inputs.")
+        blocks: list[str | Application] = [
+            self.code if self.continuation else self._statements()
+        ]
+        for name, step, code in self.continuation:
+            blocks.append(Application.from_inputs(step.operation, (("data", name),)))
+            if code:
+                blocks.append(code)
         return _run_python(
-            (self._statements(),),
+            tuple(blocks),
             "result",
             {"data": data, **inputs},
             {},
@@ -193,7 +227,9 @@ class PythonOperation(ToolProvenanceOperation):
         return "Python"
 
     def derivation_entry(self) -> DerivationEntry:
-        return DerivationEntry(self.derivation_label(), self.code, copyable=True)
+        return DerivationEntry(
+            self.derivation_label(), self.editable_code(), copyable=True
+        )
 
     def _statement_replay_code_with_inputs(
         self,
@@ -212,9 +248,10 @@ class PythonOperation(ToolProvenanceOperation):
         function = "apply_step"
         while function in (*reserved_names, *operands, output_name):
             function += "_"
+        body = self.editable_code() if self.continuation else self._statements()
         return (
             f"def {function}({parameters}):\n"
-            f"{indent_code(self._statements())}\n"
+            f"{indent_code(body)}\n"
             "    return result\n\n"
             f"{output_name} = {function}({args})"
         )

@@ -7898,6 +7898,24 @@ passed 786 cases. Replay and trust passed 709 on PyQt6. Replay and module
 boundaries passed 505 on PySide6. The selected code checks passed 342 on
 PyQt6 and 34 on PySide6. Ruff, mypy and partition checks passed.
 
+**Review of D.** The graph stages open and closed operands together and
+keeps the reviewed request through workers and opaque callbacks. File
+versions follow the participating results. A review of multi-selection
+found a mixed scan, incorrect owners and a lost continuation. Independent
+tests reproduced all three. Also reject a replaced binding, an aborted
+worker and a file changed during deferred acceptance. The 12 worker and
+deferred cases passed on PyQt6. Earlier focused sets passed 95 on PyQt6
+and 97 on PySide6. The graph and workflow set passed 787 cases.
+One long PyQt6 run aborted during widget cleanup. Rerun the module in
+groups. The affected reopen case passed separately.
+
+The review also found that Copy Steps could silently read a notebook
+variable when an average separated two Python statements. Keep both
+statements in one scope and pass the average as a typed operation.
+Check partial approval, hostile payloads, the editor and a trailing
+independent step. The 361 broader PyQt6 and 27 focused PySide6 cases
+passed. Ruff, mypy and the partition check passed.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

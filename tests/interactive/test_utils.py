@@ -10,6 +10,7 @@ import types
 import typing
 import warnings
 from collections.abc import Callable, Mapping
+from concurrent.futures import CancelledError
 
 import dask
 import dask.array
@@ -8430,8 +8431,9 @@ def test_tool_window_input_commit_follows_acceptance(qtbot, outcome: str) -> Non
 
 
 @pytest.mark.parametrize("changed_code", [False, True])
+@pytest.mark.parametrize("failure", ["error", "cancel", "deferred_cancel"])
 def test_tool_window_failed_input_commit_discards_transaction(
-    qtbot, changed_code
+    qtbot, changed_code, failure
 ) -> None:
     data = xr.DataArray([1.0, 2.0], dims="x")
     binding = ScriptInput(name="data", revision_id="accepted")
@@ -8444,22 +8446,32 @@ def test_tool_window_failed_input_commit_discards_transaction(
                 ).model_dump(mode="json")
             }
         )
-    tool = _DeferredInputTool(data)
+    tool = _PersistentTool(data) if failure == "cancel" else _DeferredInputTool(data)
     qtbot.addWidget(tool)
     tool.set_script_inputs((binding,), primary_input="data")
     previous_trust = tool._current_document_trust()
     data_changes: list[None] = []
     tool.sigDataChanged.connect(lambda: data_changes.append(None))
+    aborted = []
+    tool._sigSourceRefreshAborted.connect(aborted.append)
 
     def fail_commit() -> None:
-        raise ValueError("commit failed")
+        if failure == "error":
+            raise ValueError("commit failed")
+        raise CancelledError
 
-    assert not tool._apply_inputs(
+    accepted = tool._apply_inputs(
         {"data": data + 1}, (refreshed,), on_commit=fail_commit
     )
-    assert tool.active_script_inputs == (binding, refreshed)
-    with pytest.raises(ValueError, match="commit failed"):
-        tool.finalize_source_refresh()
+    assert accepted is False
+    if failure != "cancel":
+        assert tool.active_script_inputs == (binding, refreshed)
+        if failure == "error":
+            with pytest.raises(ValueError, match="commit failed"):
+                tool.finalize_source_refresh()
+        else:
+            tool.finalize_source_refresh()
+    assert aborted == [False]
     assert tool.script_inputs == (binding,)
     assert tool.active_script_inputs == (binding,)
     assert tool._input_state().pending is None

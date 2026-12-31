@@ -1236,6 +1236,21 @@ def _compile_script_input(
     )
 
 
+def _can_interleave(step: ReplayStep) -> bool:
+    """Allow a unary transform to run between statements in one Python scope."""
+    operation = step.operation
+    return (
+        operation.live_applicable
+        and not step.input_bindings
+        and not step.context_names
+        and step.input_policy is None
+        and step.legacy_context is None
+        and operation.replay_step_output_name(final=False) is None
+        and getattr(operation, "op", None) != "extension_routine"
+        and not provenance_operation_requires_code_trust(operation)
+    )
+
+
 def _compile_spec(
     graph: _ProgramBuilder,
     spec: typing.Any,
@@ -1728,15 +1743,7 @@ def _compile_spec(
                     previous_input_policy = step.input_policy
                     continue
 
-            preferred_name = operation.replay_step_output_name(
-                final=index == len(operations) - 1
-            )
-            if pending_codes and (
-                index > last_script
-                or preferred_name is not None
-                or getattr(operation, "op", None) == "extension_routine"
-                or provenance_operation_requires_code_trust(operation)
-            ):
+            if pending_codes and (index > last_script or not _can_interleave(step)):
                 flush_script()
 
             if pending_codes:
@@ -1776,6 +1783,9 @@ def _compile_spec(
             current_key = typing.cast("str", script_current_key)
             if step.input_policy is None and step.legacy_context is None:
                 context_key = current_key
+            preferred_name = operation.replay_step_output_name(
+                final=index == len(operations) - 1
+            )
             if preferred_name is not None:
                 operation_name = preferred_name
             elif index == len(operations) - 1:

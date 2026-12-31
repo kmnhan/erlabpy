@@ -104,16 +104,19 @@ def _model_entries(operation, location_prefix):
 
 
 def _python_entries(operation, location_prefix):
-    return (
+    codes = (operation.code, *(code for _, _, code in operation.continuation))
+    return tuple(
         create_entry(
             feature="erlab.provenance.script-code",
-            location=location_prefix,
-            code=operation.code,
+            location=location_prefix if not index else f"{location_prefix}/{index}",
+            code=code,
             context={
                 "binding_names": ["data", *operation.slots],
                 "active_name": "result",
             },
-        ),
+        )
+        for index, code in enumerate(codes)
+        if code
     )
 
 

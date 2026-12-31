@@ -35,6 +35,7 @@ import warnings
 import weakref
 import webbrowser
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -5323,7 +5324,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         )
         if changed and (node := self._managed_node) is not None:
             node.manager._operations.check_inputs(node.uid, normalized)
-        self._discard_input_transaction()
+        if self._pending_input_transaction is not None:
+            self.abort_source_refresh(resume_pending=False)
         self._source_refresh_rerun_requested = False
         with self._coalesce_provenance_changes():
             self._script_inputs = normalized
@@ -5445,34 +5447,39 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
 
     def finalize_source_refresh(self) -> None:
         """Complete a callback tool's deferred input update."""
-        if self._calculation_node is not None:
-            # Only the worker with the pending graph request can complete it.
-            return
+        self._finish_source_refresh()
+
+    def _finish_source_refresh(self) -> bool:
+        transaction = self._pending_input_transaction
+        if transaction is None or self._calculation_node is not None:
+            return False
+        try:
+            self._commit_source_refresh(transaction)
+        except CancelledError:
+            # Let both provenance contexts roll back before reporting rejection.
+            return False
+        return True
+
+    def _commit_source_refresh(self, transaction: _ToolInputTransaction) -> None:
         rerun_requested = self._source_refresh_rerun_requested
         self._source_refresh_rerun_requested = False
-        transaction = self._pending_input_transaction
         with (
-            transaction.publication_context()
-            if transaction is not None
-            else contextlib.nullcontext(),
-            self._input_provenance_change(transaction.script_inputs)
-            if transaction is not None
-            else contextlib.nullcontext(),
+            transaction.publication_context(),
+            self._input_provenance_change(transaction.script_inputs),
             self._coalesce_provenance_changes(),
         ):
-            if transaction is not None:
-                try:
-                    if transaction.commit is not None:
-                        transaction.commit()
-                except Exception:
-                    self.abort_source_refresh(resume_pending=False)
-                    raise
-                with self._provenance_mutation(
-                    changed=transaction.script_inputs != self._script_inputs
-                ):
-                    self._script_inputs = transaction.script_inputs
-                    if (node := self._managed_node) is not None:
-                        node.manager._operations.register_inputs(node)
+            try:
+                if transaction.commit is not None:
+                    transaction.commit()
+            except Exception:
+                self.abort_source_refresh(resume_pending=False)
+                raise
+            with self._provenance_mutation(
+                changed=transaction.script_inputs != self._script_inputs
+            ):
+                self._script_inputs = transaction.script_inputs
+                if (node := self._managed_node) is not None:
+                    node.manager._operations.register_inputs(node)
             self._discard_input_transaction(accepted=True)
             state: typing.Literal["stale", "fresh"] = (
                 "stale" if rerun_requested and not self.source_auto_update else "fresh"
@@ -5741,8 +5748,7 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
                 self._source_refresh_rerun_requested = False
             self._set_source_state("stale")
             return False
-        self.finalize_source_refresh()
-        return True
+        return self._finish_source_refresh()
 
     def _update_from_input_source(self) -> bool:
         """Resolve and apply all inputs owned by a standalone source."""

@@ -5512,6 +5512,105 @@ def test_manager_paste_script_keeps_live_selection_and_rolls_back(
         assert child_node.source_spec is None
 
 
+def test_python_continuation_review_and_edit(monkeypatch):
+    from erlab._provenance._trust import provenance_operation_code_trust_entries
+    from erlab.interactive.imagetool.manager._provenance_edit._editors import _step_code
+
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    first, last = "tmp = data + 1\nresult = tmp", "result = result + tmp.mean('x')"
+    average = ReplayStep(operation=QSelAggregationOperation(dims=("x",)))
+    operation = PythonOperation(code=first, continuation=(("result", average, last),))
+    expected = 2 * (data + 1).mean("x")
+    editor = _step_code(operation)
+    assert operation.derivation_entry().code == editor
+    xr.testing.assert_identical(
+        _exec_generated_code(editor, {"data": data})["result"], expected
+    )
+
+    def fail(*_args, **_kwargs):
+        pytest.fail("The recorded transform must execute directly.")
+
+    monkeypatch.setattr(QSelAggregationOperation, "replay_code", fail)
+    entries = provenance_operation_code_trust_entries(operation)
+    assert [entry.code for entry in entries] == [first, last]
+    with pytest.raises(PermissionError):
+        operation.apply(data, authorization=_authorize_execution(entries[:1]))
+    actual = operation.apply(data, authorization=_authorize_execution(entries))
+    xr.testing.assert_identical(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        PythonOperation(code="data + 10"),
+        ExtensionRoutineOperation(
+            script_name="scale.py",
+            source_hash="a" * 64,
+            routine_id="scale",
+            routine_name="Scale",
+            parameters={},
+        ),
+    ],
+)
+def test_python_continuation_rejects_embedded_code(operation):
+    step = ReplayStep(operation=operation).model_dump(mode="json")
+    with pytest.raises(ValueError, match="unary transform"):
+        PythonOperation.model_validate(
+            {"code": "result = data", "continuation": [["result", step, "result += 1"]]}
+        )
+
+
+@pytest.mark.usefixtures("approve_pasted_code")
+@pytest.mark.parametrize("action", ["selected", "paste", "full"])
+def test_copy_retains_python_names_across_averaging(
+    manager_context, monkeypatch, action
+):
+    scan = xr.DataArray(np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"))
+    target = scan + 100
+    program = script(
+        ScriptCodeOperation(label="Prepare", code="tmp = data + 1\nderived = tmp"),
+        QSelAggregationOperation(dims=("z",)),
+        ScriptCodeOperation(label="Add back", code="derived = derived + tmp.mean('z')"),
+        start_label="Prepare scan",
+        primary_input="data",
+        active_name="derived",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+    original = replay_script_provenance(
+        program, {"data": scan}, authorize=_authorize_execution
+    )
+    xr.testing.assert_identical(original, 2 * (scan + 1).mean("z"))
+    with manager_context() as manager:
+        manager.add_imagetool(
+            _history_window(original), show=False, provenance_spec=program
+        )
+        manager.add_imagetool(_history_window(target), show=False)
+        manager._set_metadata_node(manager._node_for_target(0))
+        if action == "full":
+            monkeypatch.setattr(manager, "_prompt_replay_input_name", lambda _: "data")
+            result = _replay_full_copy(manager, target, monkeypatch)["derived"]
+        else:
+            select_calculations(manager, 0, 1, 2)
+            code = _copy_selected_code(manager)
+            if action == "selected":
+                # A stale notebook variable must not replace the script's own value.
+                namespace = {"data": target, "tmp": -scan}
+                result = _exec_generated_code(code, namespace)["derived"]
+            else:
+
+                def fail(_title, exc, **_kwargs):
+                    raise exc
+
+                monkeypatch.setattr(
+                    manager._provenance_edit_controller, "_show_failed", fail
+                )
+                manager.tree_view.clearSelection()
+                select_tools(manager, [1])
+                manager._paste_provenance_steps_from_clipboard()
+                result = manager._node_for_target(1).current_source_data()
+        xr.testing.assert_identical(result, 2 * (target + 1).mean("z"))
+
+
 @pytest.mark.parametrize("copy", ["selected", "full"])
 def test_copy_keeps_multiline_detector_names(manager_context, monkeypatch, copy):
     scan = xr.DataArray(

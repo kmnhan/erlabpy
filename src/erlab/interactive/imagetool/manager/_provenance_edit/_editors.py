@@ -53,7 +53,7 @@ class _OperationEditorContractState:
 def _step_code(operation: ToolProvenanceOperation) -> str:
     """Use the step's own public names, independent of tree order or placement."""
     if isinstance(operation, PythonOperation):
-        return operation.code
+        return operation.editable_code()
     slots = {slot: slot for slot in operation.input_slots()}
     try:
         return operation.replay_code("data", output_name=None, bound_inputs=slots)
