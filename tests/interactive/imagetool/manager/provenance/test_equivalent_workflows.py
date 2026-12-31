@@ -892,17 +892,33 @@ def test_reload_plans_the_accepted_read_once(
         assert calls == ["plan", "read"]
 
 
+@pytest.mark.parametrize("selection", ["direct", "mixed", "nested"])
 @pytest.mark.parametrize("accept", [False, True])
 def test_disk_reload_waits_for_the_edited_calculation_before_confirmation(
-    qtbot, manager_context, inputs, monkeypatch, accept
+    qtbot, manager_context, inputs, monkeypatch, accept, selection
 ):
     from erlab._provenance._calculation import Calculation
+    from tests.interactive.imagetool.manager.provenance.test_dependencies import (
+        _ManagedUnaryTool,
+    )
 
     with manager_context() as manager:
-        open_netcdf_scans(qtbot, manager, inputs[:1])
+        paths = inputs if selection == "mixed" else inputs[:1]
+        open_netcdf_scans(qtbot, manager, paths)
         manager.get_imagetool(0).slicer_area.images[0].open_in_dtool()
         source = manager._node_for_target(0)
         editor = source._childtool_indices[0]
+        targets = (editor,)
+        expected = {editor, source.uid}
+        if selection != "direct":
+            parent = manager._node_for_target(1 if selection == "mixed" else editor)
+            callback = manager.add_childtool(
+                _ManagedUnaryTool(parent.current_public_data()),
+                script_inputs={"data": parent.uid},
+                show=False,
+            )
+            targets = (editor, callback) if selection == "mixed" else (callback,)
+            expected.update((callback, parent.uid))
         graph = manager._operations.graph
         jobs = []
         with monkeypatch.context() as patch:
@@ -922,18 +938,18 @@ def test_disk_reload_waits_for_the_edited_calculation_before_confirmation(
 
         def confirm(windows, files):
             active = graph.pending_request(editor)
-            reviews.append((active, set(windows), set(files)))
+            reviews.append((active, set(windows), set(files), reads.copy()))
             # Approval of a previous calculation cannot authorize its replacement.
             return active is not None or accept
 
         before = graph.current_revision(source.uid)
         monkeypatch.setattr(graph, "_read_file", read)
-        graph.request_reloads((editor,), confirm=confirm)
+        graph.request_reloads(targets, confirm=confirm)
         run()
         graph.finish_worker(job)
-        qtbot.wait_until(lambda: bool(reads) or any(job is None for job, *_ in reviews))
-        assert reads == ([str(inputs[0])] if accept else [])
-        assert reviews == [(None, {editor, source.uid}, {str(inputs[0])})]
+        qtbot.wait_until(lambda: any(active is None for active, *_ in reviews))
+        assert reviews == [(None, expected, set(map(str, paths)), [])]
+        assert sorted(reads) == (sorted(map(str, paths)) if accept else [])
         assert (graph.current_revision(source.uid) != before) is accept
 
 

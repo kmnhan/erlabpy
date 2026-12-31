@@ -5520,6 +5520,62 @@ def test_callback_reload_confirms_the_current_file_of_an_earlier_step(
         xr.testing.assert_identical(tool.tool_data, (latest + 1) * 2)
 
 
+@pytest.mark.parametrize("same_file", [False, True], ids=["new-file", "new-window"])
+def test_callback_reload_rechecks_an_earlier_step_after_an_upstream_callback(
+    manager_context, qtbot, tmp_path, monkeypatch, same_file
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.nc"
+    weights = tmp_path / "weights.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        _open_scan(manager, qtbot, weights)
+        if same_file:
+            manager.duplicate_imagetool(1)
+        else:
+            _open_scan(manager, qtbot, tmp_path / "other.nc")
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[1] * 3, manager=True, execute=False)
+        revision = manager._node_for_target(3).current_revision_id
+
+        class ChangeWeights(_ManagedUnaryTool):
+            def update_inputs(self, inputs):
+                super().update_inputs(inputs)
+                tools[1].replace(tools[2] + 1)
+
+        parent = manager.add_childtool(
+            ChangeWeights(scan), script_inputs={"data": 0}, show=False
+        )
+        tool = _ManagedSumTool(scan, scan * 3)
+        uid = manager.add_childtool(
+            tool, script_inputs={"data": parent, "weights": 3}, show=False
+        )
+        tool.set_script_inputs(
+            (
+                tool.script_inputs[0],
+                ScriptInput(name="weights", data_role="source", revision_id=revision),
+            ),
+            primary_input="data",
+        )
+        manager.remove_imagetool(3)
+        (scan + 10).to_netcdf(path, engine="h5netcdf")
+        reads = _track_scan_reads(manager, monkeypatch)
+        reviews = []
+
+        def confirm(windows, files):
+            reviews.append((set(windows), set(files), reads.copy()))
+            return True
+
+        monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        tool.reload_data_action.trigger()
+        approved = {uid, parent, tools[0].uid, tools[1].uid}
+        assert reviews == [(approved, {str(path), str(weights)}, [])]
+        assert reads == [str(path)]
+        xr.testing.assert_identical(tools[1].data, scan + 1)
+        xr.testing.assert_identical(tool.tool_data, scan * 4)
+
+
 def test_callback_reloads_a_scan_once_for_direct_and_earlier_inputs(
     manager_context, qtbot, tmp_path, monkeypatch
 ):
