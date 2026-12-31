@@ -15,8 +15,14 @@ import xarray as xr
 import erlab
 from erlab._code_trust import execution_capability_allows
 from erlab._provenance._checkpoint import FileReads, editable_data
+from erlab._provenance._document import (
+    RecordedHistory,
+    detached_script,
+    script_input_revisions,
+)
 from erlab._provenance._files import (
     _load_file_source_data,
+    _read_file,
     _registered_local_callable_loader,
 )
 from erlab._provenance._model import (
@@ -30,9 +36,12 @@ from erlab._provenance._model import (
     parse_tool_provenance_spec,
 )
 from erlab._provenance._records import (
+    Application,
     EarlierStep,
+    FileLoad,
     Follow,
     Pin,
+    Recipe,
     apply_operation,
     script_input_binding,
     script_input_declarations,
@@ -64,7 +73,6 @@ if typing.TYPE_CHECKING:
     from contextlib import AbstractContextManager, ExitStack
 
     from erlab._code_trust import CodeTrustEntry
-    from erlab._provenance._document import RecordedHistory
     from erlab._provenance._files import SessionFile
     from erlab._provenance._graph import ProvenanceGraph, _ReloadScope
     from erlab._provenance._model import ScriptInputDataRole, ToolProvenanceOperation
@@ -628,27 +636,87 @@ def reload_recorded_history(
     authorize: ExecutionAuthorizer | None,
 ) -> tuple[xr.DataArray, ToolProvenanceSpec]:
     """Read fresh files for an exported ImageTool using the native frame policy."""
-    from erlab._provenance._files import _should_auto_compute
-
-    history, frames = recorded.for_reload()
-    spec = history.as_spec()
-    graph = compile_replay_graph(
-        spec, trusted_user_code=True, structured_file_replay=True
+    from erlab._provenance._graph import (
+        CheckpointProgram,
+        CheckpointStep,
+        ProvenanceGraph,
+        _Plan,
+        _StoredRevision,
     )
-    keys = graph._recorded[id(history)]
-    prepared = {keys[key]: key for key in frames}
 
-    def accept(key: str, data: xr.DataArray) -> None:
-        if key in prepared and _should_auto_compute(data, threshold_mb):
-            # These are newly read arrays in a private, unpublished history.
-            data.load()
-            revision = prepared[key]
-            history.revisions[revision] = history.revisions[revision].model_copy(
-                update={"computed": True}
+    ((root, name),) = recorded.roots.items()
+    graph = ProvenanceGraph(
+        read_file=functools.partial(_read_file, require_version=True),
+        authorize=authorize,
+    )
+    steps = []
+    sources = {}
+    images: set[Binding] = set()
+    # Every saved revision is an earlier step. Only the graph assigns new
+    # revisions, including any image views needed by branches with raw chunks.
+    for row in recorded.lineage(root):
+        key = row.revision_id
+        binding = EarlierStep(key)
+        producer = row.producer
+        step: Recipe | FileLoad | CheckpointStep
+        if isinstance(producer, Application):
+            step = Recipe._from_snapshot(
+                producer.operation,
+                tuple((arg.slot, EarlierStep(k)) for arg, k in producer.operands),
+                origins=producer.recipe_origins(),
+                code_owner=producer.code_owner,
             )
+            if row.image_cast is not None:
+                images.add(binding)
+        elif isinstance(producer, FileLoad) and row.backing is not None:
+            step = producer
+        elif key in recorded.scripts:
+            program = recorded.scripts[key]
+            inputs = tuple(
+                (k, EarlierStep(k))
+                for k in script_input_revisions(program)
+                if k in recorded.revisions
+            )
+            spec = detached_script(program, {k: k for k, _ in inputs})
+            sources[key] = _StoredRevision(row, key, None, None, ())
+            step = CheckpointStep(
+                inputs,
+                CheckpointProgram(
+                    None, key, key, True, tuple((k, Pin(k), ref) for k, ref in inputs)
+                ),
+                spec,
+            )
+        else:
+            raise ValueError("Reload needs a file for every recorded input.")
+        steps.append(((binding,), step))
 
-    data = execute_replay_graph(graph, authorize=authorize, _on_value=accept)
-    return data, spec
+    plan = _Plan(
+        requested=(EarlierStep(root),),
+        mode="reload",
+        steps=tuple(steps),
+        sources=sources,
+        observed={},
+        producer_ids={},
+        images=images,
+        recorded_files={},
+        blocked=(),
+        computed=set(),
+        threshold=threshold_mb,
+    )
+    result = graph._evaluate(plan)
+    result.files.verify()
+    key, data = result.values[plan.root]
+    history = RecordedHistory.capture(
+        tuple(stored.record for stored in result.revisions.values()),
+        {key: name},
+        input_names={
+            new: recorded.input_names[old]
+            for new, old in result.previous.items()
+            if old in recorded.input_names
+        },
+        scripts={k: p.spec for k, p in result.programs.items() if p.spec is not None},
+    )
+    return data, history.as_spec()
 
 
 def replay_script_provenance(
@@ -1065,7 +1133,7 @@ def program_input(
 
 def program_resolver(
     graph: ProvenanceGraph,
-    store: _ProvenanceRevisionStore,
+    store: _ProvenanceRevisionStore | None,
     planned: Mapping[Binding, Binding],
     values: Mapping[Binding, tuple[str, xr.DataArray]],
     *,
@@ -1082,6 +1150,8 @@ def program_resolver(
             return program_input(item, binding, values[binding])
         if isinstance(source, Follow) and graph.has_source(source.entry_id):
             raise ValueError("A named input changed. Try the update again.")
+        if store is None:
+            return None
         producer = store.input_producer(item)
         # Rebuild nested live programs. A plain scan stays fixed on Update.
         if (
@@ -1114,7 +1184,7 @@ def program_resolver(
 
 def replay_program(
     spec: ToolProvenanceSpec,
-    store: _ProvenanceRevisionStore,
+    store: _ProvenanceRevisionStore | None,
     resolve: LiveInputResolver,
     *,
     uid: str | None,
@@ -1142,7 +1212,7 @@ def replay_program(
             raise ReplayGraphError("Recorded Python code is not trusted")
         return capability
 
-    revisions = store.stage()
+    revisions = store.stage() if store is not None else None
     data, rebuilt_spec = rebuild_script_provenance(
         spec,
         input_store=store,
@@ -1151,7 +1221,9 @@ def replay_program(
         extension_loader_executor=None if host is None else host.replay_loader,
         authorize=allow,
         files=files,
-        _capture_input_revision=functools.partial(
+        _capture_input_revision=None
+        if store is None or revisions is None
+        else functools.partial(
             store.capture_rebuilt_input,
             revisions,
             source_owner_uid=uid,

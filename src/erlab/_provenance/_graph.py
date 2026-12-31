@@ -884,61 +884,6 @@ class _Stale:
 _CHANGED = _Stale()
 
 
-_FrameKey = typing.TypeVar("_FrameKey")
-
-
-def incoming_frames(
-    steps: Iterable[tuple[tuple[_FrameKey, ...], _Action | ToolProvenanceSpec | None]],
-    *,
-    requested: Iterable[_FrameKey] = (),
-) -> tuple[set[_FrameKey], dict[_FrameKey, _FrameKey]]:
-    """Locate complete frames and the branches that still need their raw input."""
-    from erlab._provenance._document import script_input_revisions
-    from erlab._provenance._model import ToolProvenanceSpec, _SourceViewOperation
-
-    frames: set[_FrameKey] = set()
-    consumed: set[object] = set(requested)
-    extended: dict[_FrameKey, _FrameKey] = {}
-    for outputs, step in steps:
-        if isinstance(step, CheckpointStep | _ToolStep):
-            consumed.update(_step_inputs(step))
-        if isinstance(step, CheckpointStep) and step.session_file is None:
-            step = step.spec
-        if isinstance(step, FileLoad | CheckpointStep) or (
-            isinstance(step, ToolProvenanceSpec)
-            and step.kind == "file"
-            and not any(
-                item.operation.frame_action() == "storage" for item in step.steps
-            )
-        ):
-            frames.update(outputs)
-        elif isinstance(step, Recipe | Application):
-            call = step._captured if isinstance(step, Recipe) else step
-            operation = call.operation
-            edges = call.operands if isinstance(call, Application) else call.inputs
-            action = operation.frame_action()
-            parent = edges[0][1]
-            if (
-                (action or isinstance(operation, _SourceViewOperation))
-                and not isinstance(parent, Follow)
-                and parent in frames
-            ):
-                extended.update(
-                    dict.fromkeys(outputs, typing.cast("_FrameKey", parent))
-                )
-                if action != "storage":
-                    frames.update(outputs)
-            else:
-                consumed.update(key for _, key in edges)
-        elif isinstance(step, ToolProvenanceSpec):
-            consumed.update(script_input_revisions(step))
-    # A shared file can feed both an ordinary calculation and a local layout.
-    # Only the former consumes a complete frame. The latter needs the raw chunks.
-    return frames.difference(extended.values()), {
-        child: parent for child, parent in extended.items() if parent in consumed
-    }
-
-
 @dataclass
 class _Plan:
     requested: tuple[Binding, ...]
@@ -951,6 +896,26 @@ class _Plan:
     recorded_files: dict[Binding, FileVersion]
     blocked: tuple[str, ...]
     computed: set[Binding]
+    threshold: int | None = None
+
+    def frame_consumers(self) -> tuple[dict[Binding, EarlierStep], set[Binding]]:
+        """Separate layout and storage choices from readers of completed images."""
+        from erlab._provenance._model import _SourceViewOperation
+
+        layouts: dict[Binding, EarlierStep] = {}
+        readers = set(self.requested)
+        for outputs, step in self.steps:
+            if isinstance(step, Recipe):
+                operation = step._captured.operation
+                source = step._captured.inputs[0][1]
+                if isinstance(source, EarlierStep) and (
+                    operation.frame_action()
+                    or isinstance(operation, _SourceViewOperation)
+                ):
+                    layouts.update(dict.fromkeys(outputs, source))
+                    continue
+            readers.update(_step_inputs(step))
+        return layouts, readers
 
     @property
     def root(self) -> Binding:
@@ -10920,17 +10885,21 @@ class ProvenanceGraph:
         is_cancelled: Callable[[], bool] | None,
     ) -> Iterator[_Work]:
         """Pause before a worker, then continue with its staged result."""
+        layouts: dict[Binding, EarlierStep] = {}
         threshold = 0
-        compute = plan.computed
-        branches: dict[Binding, Binding] = {}
+        raw: set[Binding] = set()
+        ready: set[Binding] = set()
+        frames: set[Binding] = set()
         raw_frames: dict[Binding, EarlierStep] = {}
+        eager: dict[str, tuple[str, xr.DataArray]] = {}
         if plan.mode == "reload":
-            if self._resources is not None:
+            if plan.threshold is not None:
+                threshold = plan.threshold
+            elif self._resources is not None:
                 threshold = self._resources.compute_threshold()
             if threshold:
-                compute, branches = incoming_frames(
-                    plan.steps, requested=plan.requested
-                )
+                layouts, ready = plan.frame_consumers()
+                raw.update(layouts.values())
             # Closed file selections can share a scan even when their recipes
             # are separate programs. Keep single-use scans out of the cache.
             paths = Counter(
@@ -10941,7 +10910,6 @@ class ProvenanceGraph:
             result.files.shared_scans = {
                 path: {} for path, count in paths.items() if count > 1
             }
-        shared = set(branches.values())
         generation = self._generation
         for outputs, step in plan.steps:
             binding = outputs[0]
@@ -10989,10 +10957,25 @@ class ProvenanceGraph:
                 yield from self._evaluate_tool(uid, step, result)
                 continue
             elif isinstance(step, CheckpointStep):
+                spec = step.spec
+                if threshold and (
+                    step.session_file is not None
+                    or (
+                        spec is not None
+                        and spec.kind == "file"
+                        and not any(
+                            s.operation.frame_action() == "storage" for s in spec.steps
+                        )
+                    )
+                ):
+                    frames.update(outputs)
                 self._evaluate_checkpoint(
-                    result, binding, step, threshold if binding in compute else 0
+                    result,
+                    binding,
+                    step,
+                    threshold if binding in frames and binding not in raw else 0,
                 )
-                if binding not in shared:
+                if binding not in raw or binding not in ready:
                     continue
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
@@ -11005,12 +10988,13 @@ class ProvenanceGraph:
                     plan.sources[revision_id].record.restore_image(value),
                 )
             else:
+                primary = layouts.get(binding)
                 if (
-                    isinstance(step, Recipe)
-                    and binding in branches
-                    and (source := raw_frames.get(branches[binding]))
+                    primary is not None
+                    and primary in raw_frames
+                    and isinstance(step, Recipe)
                 ):
-                    step = step._with_inputs((("data", source),))
+                    step = step._with_inputs((("data", raw_frames[primary]),))
                 try:
                     yield from self._evaluate_step(
                         result,
@@ -11020,8 +11004,7 @@ class ProvenanceGraph:
                         plan.mode,
                         owner=plan.root,
                         image=binding in plan.images,
-                        threshold=threshold,
-                        compute=compute,
+                        compute=plan.computed,
                         recorded_file=plan.recorded_files.get(binding),
                     )
                 except FileNotFoundError as exc:
@@ -11033,22 +11016,23 @@ class ProvenanceGraph:
                         else None
                     )
                     raise MissingFileSource(step.source, displayed, exc) from exc
+                if threshold:
+                    if isinstance(step, FileLoad):
+                        frames.update(outputs)
+                    elif primary is not None and primary in frames:
+                        accepted_call = result.revisions[
+                            result.values[binding][0]
+                        ].record.producer
+                        if (
+                            isinstance(accepted_call, Application)
+                            and accepted_call.operation.frame_action() != "storage"
+                        ):
+                            frames.update(outputs)
+            if binding in frames:
+                self._finish_frame(
+                    result, outputs, raw, ready, raw_frames, threshold, eager
+                )
             for binding in outputs:
-                if binding in shared:
-                    from erlab._provenance._files import _should_auto_compute
-
-                    key, value = result.values[binding]
-                    if _should_auto_compute(value, threshold):
-                        source = raw_frames[binding] = EarlierStep(key)
-                        result.values[source] = key, value
-                        view = self._program_view(source)
-                        ready = self._stage_revision(
-                            result,
-                            view,
-                            view._captured.application((("data", key),)),
-                            computed=True,
-                        )
-                        result.values[binding] = ready, protected_data(value.compute())
                 if (
                     isinstance(binding, Follow)
                     and binding.role == "displayed"
@@ -11058,8 +11042,8 @@ class ProvenanceGraph:
                     # Share the source calculation, then apply this window's own
                     # filter to the new axes before any displayed reader runs.
                     uid = binding.entry_id
-                    raw = result.values[binding]
-                    result.entries[uid] = _EntryResult(raw, raw)
+                    accepted = result.values[binding]
+                    result.entries[uid] = _EntryResult(accepted, accepted)
                     if plan.mode != "displayed" and self.source_revision(
                         uid
                     ) != self.current_revision(uid):
@@ -11069,6 +11053,60 @@ class ProvenanceGraph:
                             result.values[binding] = result.entries[uid].value(
                                 displayed=True
                             )
+
+    def _finish_frame(
+        self,
+        result: _Evaluation,
+        outputs: tuple[Binding, ...],
+        raw: set[Binding],
+        ready: set[Binding],
+        raw_frames: dict[Binding, EarlierStep],
+        threshold: int,
+        eager: dict[str, tuple[str, xr.DataArray]],
+    ) -> None:
+        from erlab._provenance._files import _should_auto_compute
+
+        # All outputs of a shared load refer to one read. Keep the raw
+        # revision if a layout or an explicit chunk choice still needs it.
+        split = not raw.isdisjoint(outputs)
+        for target in outputs:
+            key, value = result.values[target]
+            if target in raw and target not in ready:
+                continue
+            if not _should_auto_compute(value, threshold):
+                continue
+            # An automatic view (including a dropped layout) still reads
+            # the same pixels as its parent. Compute that scan only once.
+            call = result.revisions[key].record.producer
+            scan = (
+                call.operands[0][1]
+                if isinstance(call, Application) and call.is_source_view
+                else key
+            )
+            if scan not in eager:
+                data = protected_data(value.compute())
+                if split:
+                    source = EarlierStep(key)
+                    view = self._program_view(source)
+                    computed = self._stage_revision(
+                        result,
+                        view,
+                        view._captured.application((("data", key),)),
+                        computed=True,
+                    )
+                    if key in result.previous:
+                        result.previous[computed] = result.previous[key]
+                else:
+                    stored = result.revisions[key]
+                    stored.record = replace(stored.record, computed=True)
+                    if stored.checkpoint is not None:
+                        stored.checkpoint = data
+                    computed = key
+                eager[scan] = computed, data
+            if target in raw:
+                source = raw_frames[target] = EarlierStep(key)
+                result.values[source] = key, value
+            result.values[target] = eager[scan]
 
     def _read_scan(
         self,
@@ -11170,7 +11208,7 @@ class ProvenanceGraph:
                 )
             elif spec.kind == "file":
                 if program.reload:
-                    spec = spec._with_file_computed(False)
+                    spec = spec._for_new_file()
                 data = replay_file_provenance(
                     spec,
                     files=result.files,
@@ -11181,8 +11219,6 @@ class ProvenanceGraph:
                     authorize=authorize,
                 )
             else:
-                if store is None:
-                    raise ValueError("The recorded program has no input store.")
                 resolve = program_resolver(
                     self,
                     store,
@@ -11332,7 +11368,6 @@ class ProvenanceGraph:
         *,
         owner: Binding,
         image: bool,
-        threshold: int,
         compute: set[Binding],
         recorded_file: FileVersion | None = None,
     ) -> Iterator[_Work]:
@@ -11361,10 +11396,10 @@ class ProvenanceGraph:
                     and original in result.revisions
                     and isinstance(primary, EarlierStep)
                 ):
-                    for binding in outputs:
-                        result.values[binding] = original, array
-                    return
-                if compatible and compatible[0] is not operation:
+                    # A sibling can still need the raw chunks. The dropped
+                    # branch owns its own storage choice on this new image.
+                    step = self._program_view(primary)
+                elif compatible and compatible[0] is not operation:
                     step = Recipe._from_snapshot(
                         compatible[0],
                         step._captured.inputs,
@@ -11448,10 +11483,7 @@ class ProvenanceGraph:
         # own correspondence to the previous step, including its input names.
         computed = None
         if not compute.isdisjoint(outputs):
-            from erlab._provenance._files import _should_auto_compute
-
-            if mode != "reload" or _should_auto_compute(data, threshold):
-                computed = protected_data(data.compute())
+            computed = protected_data(data.compute())
         staged: dict[tuple[str, bool], str] = {}
         for binding in outputs:
             if computed is not None and binding in compute:
@@ -11465,8 +11497,15 @@ class ProvenanceGraph:
                     if isinstance(binding, Follow)
                     else binding.revision_id
                 )
-                if (previous, automatic) in staged:
-                    result.values[binding] = staged[previous, automatic], value
+                # Shared file readers have the same producer even if one
+                # window previously computed its image and the other did not.
+                identity = (
+                    producer_id
+                    if isinstance(step, FileLoad) and producer_id
+                    else previous
+                )
+                if (identity, automatic) in staged:
+                    result.values[binding] = staged[identity, automatic], value
                     continue
             revision_id = self._stage_revision(
                 result,
@@ -11480,7 +11519,7 @@ class ProvenanceGraph:
             )
             if previous is not None:
                 result.previous[revision_id] = previous
-                staged[previous, automatic] = revision_id
+                staged[identity, automatic] = revision_id
             result.values[binding] = revision_id, value
 
     def _stage_revision(

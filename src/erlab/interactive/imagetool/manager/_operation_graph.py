@@ -22,7 +22,6 @@ from erlab._provenance import (
     CapturedInput,
     EvaluatedEntry,
     FileSource,
-    FileVersion,
     Follow,
     HistoryChange,
     Pin,
@@ -32,9 +31,8 @@ from erlab._provenance._checkpoint import protected_data
 from erlab._provenance._duplicate import EntryBranch
 from erlab._provenance._files import (
     SessionFile,
-    _capture_loader_file,
     _file_loader,
-    _load_file_source_data,
+    _read_file,
     image_file_options,
 )
 from erlab._provenance._graph import (
@@ -46,12 +44,7 @@ from erlab._provenance._graph import (
     notify_after_commit,
     recorded_group,
 )
-from erlab._provenance._model import (
-    FileLoadSource,
-    FileReplayCall,
-    ToolProvenanceSpec,
-    failure_message,
-)
+from erlab._provenance._model import FileLoadSource, ToolProvenanceSpec, failure_message
 from erlab._provenance._operations import (
     ChunkOperation,
     ComputeOperation,
@@ -106,22 +99,6 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
     from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
-
-
-def _read_file(
-    source: FileSource, call: FileReplayCall
-) -> xr.DataArray | tuple[xr.DataArray, FileVersion]:
-    loader, kwargs, _selection = _file_loader(call)
-    backing = _capture_loader_file(source.path, loader, kwargs)
-    record = FileLoadSource(
-        path=source.path,
-        replay_call=call,
-        loader_text=call.target,
-        loader_label="Loader",
-        kwargs_text="",
-    )
-    data = _load_file_source_data(record, backing=backing)
-    return data if backing is None else (data, backing)
 
 
 @dataclass(frozen=True)

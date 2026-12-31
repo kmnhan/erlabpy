@@ -36,7 +36,7 @@ if typing.TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
-    from erlab._provenance._records import DataRevision, FileLoad
+    from erlab._provenance._records import DataRevision, FileLoad, FileSource
     from erlab._provenance._settings import ExecutionSettings
 
 
@@ -1246,6 +1246,24 @@ def _file_loader(call: FileReplayCall) -> _LoadFunc:
     if call.kind != "callable" or loader is None:
         raise ValueError(f"Cannot reload file with loader {call.target!r}")
     return loader, _deserialize_loader_kwargs(call.kwargs), call.selection
+
+
+def _read_file(
+    source: FileSource, call: FileReplayCall, *, require_version: bool = False
+) -> xr.DataArray | tuple[xr.DataArray, FileVersion]:
+    loader, kwargs, _selection = _file_loader(call)
+    backing = _capture_loader_file(source.path, loader, kwargs)
+    if require_version and backing is None:
+        raise ValueError(f"Cannot verify the new input file {source.path!r}.")
+    record = FileLoadSource(
+        path=source.path,
+        replay_call=call,
+        loader_text=call.target,
+        loader_label="Loader",
+        kwargs_text="",
+    )
+    data = _load_file_source_data(record, backing=backing)
+    return data if backing is None else (data, backing)
 
 
 def _describe_file_load(load: FileLoad) -> ToolProvenanceSpec:

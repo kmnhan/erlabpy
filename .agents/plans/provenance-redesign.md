@@ -7877,6 +7877,18 @@ and serialize the two planes before Paste. The 25 focused cases and 610
 graph and generated-code cases passed. The shared revision check also
 distinguishes repeated reads, different windows, roles and pins.
 
+**Review of B.** Reload now uses one plan for the Manager and an exported
+history. The review found a missing selection after a saved program used a
+temporary store. Standalone evaluation now binds the actual input revisions
+without that store. In a three-window sum, losing one chunk axis must leave
+the surviving sibling's chunks intact. Check the display and execute the
+copied code before and after the axis returns. The 26 focused cases passed
+on PySide6. Both dtype directions and the new branch cases passed on PyQt6.
+A slice counter measured three reads per reload after dropping an axis,
+down from six. A nested branch retained six records across three reloads.
+The review also found that a portable chain retains intermediate arrays.
+Use the same last-use release for portable and Python plans in C.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

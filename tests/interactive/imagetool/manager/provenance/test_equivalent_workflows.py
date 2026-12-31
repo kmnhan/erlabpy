@@ -326,6 +326,85 @@ def test_reload_reset_computes_the_first_frame(
         assert chunks == [None, None]
 
 
+@pytest.mark.parametrize("view", ["manager", "standalone"])
+@pytest.mark.parametrize("storage", ["drop", "partial", "sibling"])
+def test_reload_duplicate_drops_only_missing_chunk_axes(
+    manager_context, qtbot, tmp_path, monkeypatch, request, view, storage
+):
+    def frame(start):
+        return _scan(start).expand_dims(w=np.arange(4), axis=-1)
+
+    path = tmp_path / "scan.nc"
+    frame(1).to_netcdf(path, engine="h5netcdf")
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    with manager_context() as manager:
+        erlab.interactive.options[option] = 0
+        _open_chunked_scan(qtbot, manager, path)
+        manager.duplicate_imagetool(0)
+        tools = ToolsNamespace(manager)
+        chunks = {"x": 3, "y": 3} if storage == "partial" else {"x": 3}
+        tools[1].tool.slicer_area._set_chunks(chunks)
+        total = tools[0] + tools[1]
+        if storage == "sibling":
+            # A second duplicate still needs the loader's original y chunks.
+            manager.duplicate_imagetool(0)
+            tools[2].tool.slicer_area._set_chunks({"w": 2})
+            total = total + tools[2]
+        tools.itool(total, manager=True, execute=False)
+        result = tools[manager.ntools - 1]
+        if view == "standalone":
+            exported = tmp_path / "sum.itool"
+            result.tool.to_file(exported)
+            tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
+            qtbot.addWidget(tool)
+            monkeypatch.setattr(
+                erlab.interactive.utils.MessageDialog,
+                "critical",
+                lambda *_: pytest.fail("Reload failed after the axes changed"),
+            )
+        else:
+            monkeypatch.setattr(
+                manager._lineage_controller,
+                "_prompt_incompatible_reload_commit",
+                lambda _: "replace",
+            )
+        erlab.interactive.options[option] = 1
+        # First keep both storage choices. After x disappears, its chunk size
+        # must no longer apply, even when the next scan has x again.
+        for i, dim in enumerate(("x", "x", "z", "x")):
+            scan = frame(101 + i)
+            if dim == "z":
+                scan = scan.rename(x=dim)
+            _replace_scan(path, scan)
+            duplicate = scan
+            if i < 2:
+                duplicate = scan.chunk({"y": 2}).chunk(chunks)
+            elif storage == "partial":
+                duplicate = scan.chunk({"y": 3})
+            expected = scan + duplicate
+            if storage == "sibling":
+                expected = expected + scan.chunk({"y": 2, "w": 2})
+            if view == "standalone":
+                assert tool.slicer_area._reload()
+                actual = tool.slicer_area.displayed_data
+                spec = tool.provenance_spec
+                replayed = _exec_generated_code(spec.display_code(), {})[
+                    spec.active_name
+                ]
+            else:
+                assert manager._operations.update(result.uid, reload=True)
+                assert tools[0].data.chunks is None
+                assert tools[1].data.chunks == duplicate.chunks
+                actual = result.data
+                code = copy_full_code_for_uid(monkeypatch, manager, result.uid)
+                replayed = _exec_generated_code(code, {})["derived"]
+            for value in (actual, replayed):
+                _assert_image(value, expected)
+                assert value.chunks == expected.chunks
+
+
 @pytest.mark.parametrize("shared", [True, False], ids=["duplicate", "independent"])
 def test_reload_and_export_read_each_file_origin_once(
     manager_context, qtbot, inputs, tmp_path, monkeypatch, request, shared

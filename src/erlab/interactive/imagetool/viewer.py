@@ -3592,7 +3592,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     )
                     return data, {"auto_compute": False}, history
                 data = self._fetch_for_provenance_reload(
-                    spec._with_file_computed(False), authorize=authorize
+                    spec._for_new_file(), authorize=authorize
                 )
                 return data, {}, None
         if self._direct_reloadable():
@@ -3674,7 +3674,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
                         and provenance_spec.kind == "file"
                     ):
                         window.set_provenance_spec(
-                            provenance_spec._with_file_computed(self._source_computed)
+                            provenance_spec._for_new_file(
+                                computed=self._source_computed,
+                                cast_float64=bool(self._source_image_cast),
+                            )
                         )
                 except BaseException:
                     if history is not None:
