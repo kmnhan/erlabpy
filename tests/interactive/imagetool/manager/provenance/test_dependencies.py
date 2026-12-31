@@ -12142,6 +12142,82 @@ def test_standalone_reload_of_exported_calculation_uses_fresh_storage(
     assert replayed.chunks == expected.chunks
 
 
+@pytest.mark.parametrize("left", [0, 1], ids=["original-first", "duplicate-first"])
+@pytest.mark.parametrize(
+    "history", ["open", "original-closed", "both-closed", "reopened", "standalone"]
+)
+def test_reload_sum_of_original_and_rechunked_duplicate(
+    qtbot, manager_context, tmp_path, request, monkeypatch, history, left
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(48.0).reshape(6, 8), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    updated = scan + 100
+    replacement = tmp_path / "updated.h5"
+    updated.to_netcdf(replacement, engine="h5netcdf")
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    # Only the original should load into memory. Chunk must keep the file's y blocks.
+    chunks = {"x": 2, "y": 2}
+    duplicate = updated.chunk(chunks).chunk({"x": 3})
+    expected = updated + duplicate
+
+    def check_sum(shown, code, name):
+        # Replaying the accepted result must ignore the new preference.
+        erlab.interactive.options[option] = 0
+        replayed = _exec_generated_code(code, {})[name]
+        xr.testing.assert_identical(shown, expected)
+        xr.testing.assert_identical(replayed, expected)
+        assert shown.chunks == replayed.chunks == expected.chunks
+
+    with manager_context() as manager:
+        erlab.interactive.options[option] = 0
+        options = {"engine": "h5netcdf", "chunks": chunks}
+        reader = _MultiFileHandler(manager, [path], xr.open_dataarray, options)
+        with qtbot.waitSignal(reader.sigFinished):
+            reader.start()
+        manager.duplicate_imagetool(0)
+        tools = ToolsNamespace(manager)
+        tools[1].tool.slicer_area._set_chunks({"x": 3})
+        tools.itool(tools[left] + tools[1 - left], manager=True, execute=False)
+        if history == "standalone":
+            exported = tmp_path / "sum.itool"
+            manager.get_imagetool(2).to_file(exported)
+        else:
+            if history != "open":
+                manager.remove_imagetool(0)
+            if history in {"both-closed", "reopened"}:
+                manager.remove_imagetool(1)
+            if history == "reopened":
+                _reopen_history(manager, 2, tmp_path / "sum.itws")
+            replacement.replace(path)
+            erlab.interactive.options[option] = 1
+            reads = _track_scan_reads(manager, monkeypatch)
+            assert manager._operations.update(tools[2].uid, reload=True)
+            assert reads == [str(path)]
+            if history == "open":
+                xr.testing.assert_identical(tools[0].data, updated)
+                assert tools[0].data.chunks is None
+            if history in {"open", "original-closed"}:
+                xr.testing.assert_identical(tools[1].data, duplicate)
+                assert tools[1].data.chunks == duplicate.chunks
+            code = copy_full_code_for_uid(monkeypatch, manager, tools[2].uid)
+            check_sum(tools[2].data, code, "derived")
+            return
+
+    tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
+    qtbot.addWidget(tool)
+    replacement.replace(path)
+    erlab.interactive.options[option] = 1
+    with qtbot.waitSignal(tool.slicer_area.sigDataChanged):
+        tool.slicer_area.reload()
+    spec = tool.provenance_spec
+    check_sum(tool.slicer_area.displayed_data, spec.display_code(), spec.active_name)
+
+
 @pytest.mark.parametrize("chunked", [0, 1], ids=["original", "duplicate"])
 def test_shared_file_reload_keeps_independent_storage_choices(
     qtbot, manager_context, tmp_path, request, monkeypatch, chunked

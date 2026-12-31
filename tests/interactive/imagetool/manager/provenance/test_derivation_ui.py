@@ -335,6 +335,92 @@ def test_detached_arithmetic_reload_confirms_before_reading(
         assert not graph.followed_entries(fork.uid)
 
 
+@pytest.mark.parametrize("workflow", ["native", "callback-native", "callback-callback"])
+@pytest.mark.parametrize("rebind", [False, True], ids=["unchanged", "rebound"])
+def test_reload_selection_uses_only_confirmed_inputs(
+    manager_context, qtbot, tmp_path, monkeypatch, workflow, rebind
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+    from tests.interactive.imagetool.manager.provenance.test_dependencies import (
+        _ManagedUnaryTool,
+        _track_scan_reads,
+    )
+
+    paths = [tmp_path / name for name in ("A.nc", "B.nc", "C.nc")]
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
+    for path in paths:
+        scan.to_netcdf(path, engine="h5netcdf")
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, paths)
+        tools = ToolsNamespace(manager)
+
+        class FirstTool(_ManagedUnaryTool):
+            def update_inputs(self, inputs):
+                super().update_inputs(inputs)
+                if rebind:
+                    tools[1].replace(tools[2] + 1)
+
+        if workflow == "native":
+            tools.itool(tools[0] * 2, manager=True, execute=False)
+            first = tools[3].uid
+        else:
+            first = manager.add_childtool(
+                FirstTool(scan), script_inputs={"data": 0}, show=False
+            )
+        if workflow == "callback-callback":
+            second = manager.add_childtool(
+                _ManagedUnaryTool(scan), script_inputs={"data": 1}, show=False
+            )
+        else:
+            index = manager.next_idx
+            tools.itool(tools[1] * 3, manager=True, execute=False)
+            second = tools[index].uid
+
+        manager.tree_view.clearSelection()
+        # Visit the tool on A before the independent tool on B.
+        for uid in (second, first):
+            node = manager._node_for_target(uid)
+            if node.is_imagetool:
+                select_tools(manager, [node.index])
+            else:
+                select_child_tool(manager, uid)
+        manager._update_actions()
+        assert manager.reload_action.isEnabled()
+        for path, offset in zip(paths, (10, 20, 30), strict=True):
+            (scan + offset).to_netcdf(path, engine="h5netcdf")
+        reads = _track_scan_reads(manager, monkeypatch)
+        reviews = []
+
+        def confirm(windows, files):
+            reviews.append((set(windows), set(files), reads.copy()))
+            if rebind and workflow == "native":
+                tools[1].replace(tools[2] + 1)
+            return True
+
+        monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        manager.reload_action.trigger()
+        approved = {tools[0].uid, tools[1].uid, first, second}
+        files = {str(paths[0]), str(paths[1])}
+        assert reviews == [(approved, files, [])]
+        if rebind:
+            assert reads == ([] if workflow == "native" else [str(paths[0])])
+            xr.testing.assert_identical(tools[1].data, scan + 1)
+        else:
+            assert sorted(reads) == sorted(files)
+            xr.testing.assert_identical(tools[1].data, scan + 20)
+        xr.testing.assert_identical(tools[2].data, scan)
+        left = scan if rebind and workflow == "native" else scan + 10
+        right = scan if rebind else scan + 20
+        xr.testing.assert_identical(
+            manager._node_for_target(first).current_public_data(),
+            left * 2 if workflow == "native" else left,
+        )
+        xr.testing.assert_identical(
+            manager._node_for_target(second).current_public_data(),
+            right if workflow == "callback-callback" else right * 3,
+        )
+
+
 def test_selection_reload_preflight_only_visits_requested_calculations(
     manager_context, qtbot, tmp_path, monkeypatch
 ):
