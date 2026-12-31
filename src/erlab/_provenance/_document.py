@@ -1016,6 +1016,7 @@ class _Selection:
 
     def add_program(self, scopes: tuple[SelectedProvenanceScope, ...]) -> str:
         from erlab._provenance._operations import ScriptCodeOperation
+        from erlab._provenance._replay import _operation_output_name
 
         if not scopes:
             raise ValueError("Select a calculation to copy.")
@@ -1060,12 +1061,19 @@ class _Selection:
                 op = step.operation
                 labels = dict(step.input_bindings)
                 if isinstance(op, ScriptCodeOperation):
-                    op, labels = _python_step(
+                    op, labels, next_name = _python_step(
                         program, block, current_name if receiver else "derived"
                     )
                 elif not op.live_applicable and not op.input_slots():
                     raise ValueError(
                         "Select a calculation that can be applied to data."
+                    )
+                else:
+                    next_name = _operation_output_name(
+                        op,
+                        current_name,
+                        program.active_name or "derived",
+                        final=step is program.steps[-1],
                     )
                 edges = [(origin, current)]
                 for slot in op.input_slots():
@@ -1075,7 +1083,7 @@ class _Selection:
                 current = uuid.uuid4().hex
                 self.names[current] = {"data": current_name, **labels}
                 self.calls[current] = Application(op, tuple(edges))
-                current_name = program.active_name or "derived"
+                current_name = next_name
                 origin = InputOrigin("data", "displayed")
             if current not in self.calls:
                 raise ValueError("Select a calculation to copy.")
@@ -1289,28 +1297,25 @@ def _selected_blocks(
 ) -> typing.Iterator[tuple[ReplayStep, ...]]:
     """Keep a Python scope through its last statement, including unary transforms."""
     from erlab._provenance._operations import ScriptCodeOperation
-    from erlab._provenance._replay import _can_interleave
+    from erlab._provenance._replay import _python_continuations
 
     steps = program.steps
     if any(step.legacy_context is not None for step in steps):
         raise ValueError("Select a complete calculation.")
+    continuations = _python_continuations(steps)
     start = 0
     while start < len(steps):
         stop = start + 1
         if isinstance(steps[start].operation, ScriptCodeOperation):
-            for index in range(stop, len(steps)):
-                step = steps[index]
-                if isinstance(step.operation, ScriptCodeOperation):
-                    stop = index + 1
-                elif not _can_interleave(step):
-                    break
+            while stop in continuations:
+                stop += 1
         yield steps[start:stop]
         start = stop
 
 
 def _python_step(
     program: ToolProvenanceSpec, steps: tuple[ReplayStep, ...], receiver: str
-) -> tuple[ToolProvenanceOperation, dict[str, str]]:
+) -> tuple[ToolProvenanceOperation, dict[str, str], str]:
     """Keep the original statements in the editable Python operation."""
     from erlab._provenance._code import _script_codes_output_name
     from erlab._provenance._operations import PythonOperation, ScriptCodeOperation
@@ -1318,9 +1323,7 @@ def _python_step(
     names = tuple(
         dict.fromkeys(n for step in steps for n in program._step_input_names(step))
     )
-    aliases = dict.fromkeys(
-        (receiver, *(n for step in steps for n in step.context_names)), "data"
-    )
+    aliases = dict.fromkeys((receiver, *steps[0].context_names), "data")
     slots = {}
     for name in names:
         if name in aliases:
@@ -1362,7 +1365,7 @@ def _python_step(
             (name, step, "\n".join(lines)) for name, step, lines in transforms
         ),
     )
-    return operation, slots
+    return operation, slots, output
 
 
 class _ToolOperand(_Record):

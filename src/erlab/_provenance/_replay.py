@@ -42,6 +42,7 @@ from erlab._provenance._code import (
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
+    ToolProvenanceOperation,
     ToolProvenanceSpec,
     _assignment_code,
     _normalize_legacy_script_input,
@@ -1251,6 +1252,32 @@ def _can_interleave(step: ReplayStep) -> bool:
     )
 
 
+def _operation_output_name(
+    operation: ToolProvenanceOperation, current: str | None, active: str, *, final: bool
+) -> str:
+    return operation.replay_step_output_name(final=final) or (
+        active if final else current or active
+    )
+
+
+def _python_continuations(steps: Sequence[ReplayStep]) -> set[int]:
+    """Find statements and transforms that can continue a preceding Python block."""
+    indices = set()
+    pending = False
+    for index in reversed(range(len(steps))):
+        step = steps[index]
+        # A composed script binds its own names to the preceding result.
+        if step.context_names:
+            pending = False
+            continue
+        pending = getattr(step.operation, "op", None) == "script_code" or (
+            pending and _can_interleave(step)
+        )
+        if pending:
+            indices.add(index)
+    return indices
+
+
 def _compile_spec(
     graph: _ProgramBuilder,
     spec: typing.Any,
@@ -1627,16 +1654,7 @@ def _compile_spec(
                 current_name = seed_output_name
                 current_bindings = bind_name(seed_output_name, script_current_key)
         operations = tuple(parsed.operations)
-        # Later Python can use temporary names from the same namespace. Once
-        # the last block has run, keep each remaining calculation in the graph.
-        last_script = max(
-            (
-                i
-                for i, op in enumerate(operations)
-                if getattr(op, "op", None) == "script_code"
-            ),
-            default=-1,
-        )
+        continuations = _python_continuations(parsed.steps)
         legacy_context_keys: dict[int, str] = {}
         previous_input_policy: str | None = None
         for index, (step, operation) in enumerate(
@@ -1743,7 +1761,7 @@ def _compile_spec(
                     previous_input_policy = step.input_policy
                     continue
 
-            if pending_codes and (index > last_script or not _can_interleave(step)):
+            if pending_codes and index not in continuations:
                 flush_script()
 
             if pending_codes:
@@ -1783,15 +1801,9 @@ def _compile_spec(
             current_key = typing.cast("str", script_current_key)
             if step.input_policy is None and step.legacy_context is None:
                 context_key = current_key
-            preferred_name = operation.replay_step_output_name(
-                final=index == len(operations) - 1
+            operation_name = _operation_output_name(
+                operation, current_name, active_name, final=index == len(operations) - 1
             )
-            if preferred_name is not None:
-                operation_name = preferred_name
-            elif index == len(operations) - 1:
-                operation_name = active_name
-            else:
-                operation_name = current_name or active_name
             operation_parents = (
                 current_key,
                 context_key,

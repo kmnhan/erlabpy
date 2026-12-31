@@ -899,6 +899,51 @@ def _file_spec(path: pathlib.Path | str, *, selected_index: int = 0):
     )
 
 
+@pytest.mark.parametrize("path", ["file", "script", "rebuild", "inputs"])
+def test_replay_requires_only_the_native_evaluator(tmp_path, monkeypatch, path):
+    from erlab._provenance._graph import ProvenanceGraph
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    filename = tmp_path / "scan.nc"
+    scan.to_netcdf(filename)
+    source = _file_spec(filename)
+    item = ScriptInput(name="scan", provenance_spec=source)
+    reduction = script(
+        QSelAggregationOperation(dims=("x",)),
+        start_label="Average scan",
+        primary_input="scan",
+        active_name="averaged",
+        script_inputs=(item,),
+    )
+
+    def run():
+        if path == "file":
+            return replay_file_provenance(source)
+        if path == "script":
+            return replay_script_provenance(reduction, {"scan": scan})
+        if path == "rebuild":
+            return replay_with_inputs(reduction)[0]
+        return resolve_script_inputs((item,))[0]["scan"]
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("The notebook renderer was used to execute a calculation")
+
+    monkeypatch.setattr(ReplayGraph, "__init__", unavailable)
+    monkeypatch.setattr(_replay, "_operation_replay_code", unavailable)
+    monkeypatch.setattr(_replay, "emit_replay_code", unavailable)
+    expected = scan if path in ("file", "inputs") else scan.mean("x")
+    xr.testing.assert_identical(run(), expected)
+
+    class Stopped(RuntimeError):
+        pass
+
+    with (
+        patch.object(ProvenanceGraph, "_evaluate_steps", side_effect=Stopped),
+        pytest.raises(Stopped),
+    ):
+        run()
+
+
 def test_script_compiler_assigns_final_output_after_pending_seed() -> None:
     data = xr.DataArray(
         np.arange(3.0)[None, :],
@@ -1781,6 +1826,39 @@ def test_replay_identity_output_isolates_live_and_cached_values(tmp_path) -> Non
         assert all(
             not np.shares_memory(value.data, result.data) for value in cache.values()
         )
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_replay_selection_isolates_coordinates_and_metadata(chunked) -> None:
+    import dask
+
+    source = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        attrs={"settings": {"exposure": 12}},
+    )
+    if chunked:
+        source = source.chunk({"x": 1})
+    source = source.assign_coords(photon_energy=("y", [75.0, 78.0, 81.0, 84.0]))
+    original = source.copy(deep=True)
+    spec = script(
+        IselOperation(kwargs={"x": [0, 2]}),
+        start_label="Select channels",
+        active_name="data",
+        primary_input="data",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+
+    def unexpected_compute(*_args, **_kwargs):
+        pytest.fail("Replay computed a lazy input")
+
+    with dask.config.set(scheduler=unexpected_compute):
+        result = replay_script_provenance(spec, {"data": source})
+    assert (result.chunks is not None) == chunked
+    xr.testing.assert_identical(result, original.isel(x=[0, 2]))
+    result["photon_energy"].values[0] = 100.0
+    result.attrs["settings"]["exposure"] = 99
+    xr.testing.assert_identical(source, original)
 
 
 @pytest.mark.parametrize("input_role", ["raw", "selected", "resolved"])

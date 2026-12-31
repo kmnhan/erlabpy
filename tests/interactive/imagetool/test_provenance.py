@@ -6600,8 +6600,7 @@ def test_tool_provenance_compose_full_preserves_structured_live_steps() -> None:
     )
 
 
-def test_tool_provenance_script_context_binding_replays_current_output() -> None:
-    data = _base_data()
+def _composed_offset_scripts():
     parent = script(
         ScriptCodeOperation(
             label="Compute intermediate result",
@@ -6619,15 +6618,6 @@ def test_tool_provenance_script_context_binding_replays_current_output() -> None
         start_label="Start from current ImageTool data",
         active_name="result",
     )
-    current = replay_script_provenance(
-        parent, {"data": data}, authorize=_authorize_execution
-    )
-    expected = replay_script_provenance(
-        local,
-        {"data": current, "derived": current},
-        authorize=_authorize_execution,
-    )
-
     composed = compose_full_provenance(
         parent,
         local,
@@ -6635,6 +6625,12 @@ def test_tool_provenance_script_context_binding_replays_current_output() -> None
     )
 
     assert composed is not None
+    return parent, local, composed
+
+
+def test_tool_provenance_script_context_binding_replays_current_output() -> None:
+    data = _base_data()
+    parent, local, composed = _composed_offset_scripts()
     assert (
         composed.display_rows()[0].entry.label == "Start from current tool input data"
     )
@@ -6646,6 +6642,14 @@ def test_tool_provenance_script_context_binding_replays_current_output() -> None
     ]
     assert [step.context_names for step in composed.steps] == [(), ("data", "derived")]
 
+    current = replay_script_provenance(
+        parent, {"data": data}, authorize=_authorize_execution
+    )
+    expected = replay_script_provenance(
+        local,
+        {"data": current, "derived": current},
+        authorize=_authorize_execution,
+    )
     replayed = replay_script_provenance(
         composed, {"data": data}, authorize=_authorize_execution
     )
@@ -6657,6 +6661,59 @@ def test_tool_provenance_script_context_binding_replays_current_output() -> None
     result = namespace["result"]
     assert isinstance(result, xr.DataArray)
     xr.testing.assert_identical(result, expected)
+
+
+@pytest.mark.parametrize("action", ["selected", "paste"])
+@pytest.mark.parametrize("first", ["script", "average"])
+def test_selected_python_uses_preceding_result(action: str, first: str) -> None:
+    from contextlib import ExitStack
+
+    from erlab._provenance import ProvenanceGraph
+    from erlab._provenance._document import SelectedSteps
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
+
+    target = _base_data() + 100.0
+    if first == "script":
+        _, _, program = _composed_offset_scripts()
+        expected = target + 3
+    else:
+        program = script(
+            QSelAggregationOperation(dims=("z",)),
+            ScriptCodeOperation(label="Offset", code="result = data + 1"),
+            start_label="Average scan",
+            active_name="result",
+            primary_input="data",
+            script_inputs=(ScriptInput(name="data"),),
+        )
+        expected = target.mean("z").assign_coords(z=target.z.mean()) + 1
+
+    replayed = replay_script_provenance(
+        program, {"data": target}, authorize=_authorize_execution
+    )
+    xr.testing.assert_identical(replayed, expected)
+    rows = [
+        ((i,), "source", row, program)
+        for i, row in enumerate(program.display_rows())
+        if row.replay_ref is not None and row.replay_ref.kind == "operation"
+    ]
+    steps = _ProvenanceRevisionStore().selected_steps(rows, portable=True)
+    assert isinstance(steps, SelectedSteps)
+    if action == "selected":
+        actual = _exec_generated_code(steps.code(), {"data": target})["result"]
+    else:
+        graph = ProvenanceGraph(authorize=_authorize_execution)
+        graph.add_source("target", target)
+        with ExitStack() as undo:
+            graph.paste(
+                ("target",),
+                steps,
+                source_graph_id=None,
+                undo=undo,
+                bind_code=lambda *_: None,
+            )
+            undo.pop_all()
+        actual = graph.data(graph.current_revision("target"))
+    xr.testing.assert_identical(actual, expected)
 
 
 def test_tool_provenance_script_context_binding_validation() -> None:

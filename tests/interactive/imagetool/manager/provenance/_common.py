@@ -302,7 +302,7 @@ def _fake_edit_controller(
                 inputs, target_node_uid=target_node_uid, **kwargs
             )
         )
-        return InputPlan(target_node_uid, tuple(inputs), (), frozenset(), reason, {})
+        return InputPlan(tuple(inputs), (), frozenset(), reason, {})
 
     lineage_controller = types.SimpleNamespace(
         _file_load_source_unavailable_reason=lambda _spec, _label: None,

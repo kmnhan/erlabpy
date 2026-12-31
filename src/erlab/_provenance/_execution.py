@@ -8,12 +8,11 @@ import typing
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-import numpy as np
 import xarray as xr
 
 import erlab
 from erlab._code_trust import execution_capability_allows
-from erlab._provenance._checkpoint import FileReads, editable_data
+from erlab._provenance._checkpoint import FileReads, detach_borrowed, editable_data
 from erlab._provenance._document import (
     RecordedHistory,
     detached_script,
@@ -188,15 +187,6 @@ def _memoized_live_input_resolver(
     return None if resolver is None else _memoized_by_identity(resolver)
 
 
-def _shares_array_memory(first: xr.DataArray, second: xr.DataArray) -> bool:
-    if not first.variable._in_memory or not second.variable._in_memory:
-        return False
-    try:
-        return bool(np.shares_memory(first.data, second.data))
-    except (TypeError, ValueError):
-        return False
-
-
 class _NativeProgram(_ProgramBuilder):
     """Admit saved inputs and statements directly to the native evaluation plan."""
 
@@ -349,11 +339,7 @@ class _NativeProgram(_ProgramBuilder):
         if self.verify:
             self.files.verify()
         output = result.values[plan.root][1]
-        if (self.cache is not None and self.output_key in self.cache) or any(
-            _shares_array_memory(output, live) for live in self.borrowed
-        ):
-            return output.copy(deep=True)
-        return output
+        return detach_borrowed(output, self.borrowed)
 
 
 def _replay(
@@ -1112,7 +1098,6 @@ def replay_program(
 
 
 class InputPlan(typing.NamedTuple):
-    target_uid: str | None
     script_inputs: tuple[ScriptInput, ...]
     editors: tuple[tuple[str, bool], ...]
     live_uids: frozenset[str]
@@ -1289,7 +1274,6 @@ def plan_inputs(
     ):
         problem = graph.retained_reload_problem(retained.values(), scope)
     return InputPlan(
-        target_node_uid,
         tuple(script_inputs),
         tuple(editors.items()),
         frozenset(live),

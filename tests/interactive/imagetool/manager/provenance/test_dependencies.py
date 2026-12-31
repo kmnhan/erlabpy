@@ -1862,15 +1862,6 @@ def test_deferred_managed_reload_resumes_selected_descendant(
         assert not manager._operations.graph.has_pending_refreshes
 
 
-def test_failed_callback_cancels_only_its_waiting_descendants() -> None:
-    graph = ProvenanceGraph()
-    graph.queue_source_refresh("unrelated", "dependent")
-    graph.queue_source_refresh("source", "target")
-    graph.discard_source_refreshes(("source",), failed=True)
-    assert not graph.source_refresh_queued("source", "target")
-    assert graph.source_refresh_queued("unrelated", "dependent")
-
-
 def test_input_resolution_plan_classifies_each_live_fallback_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5514,7 +5505,7 @@ def _rebind_weights_to_scan(manager, tool):
     )
 
 
-@pytest.mark.parametrize("mode", ["stable", "changed", "rebind"])
+@pytest.mark.parametrize("mode", ["stable", "changed", "rebind", "rebind-child"])
 def test_deferred_callback_checks_files_before_accepting_reload(
     manager_context, qtbot, tmp_path, monkeypatch, accept_dialog, mode
 ):
@@ -5526,8 +5517,10 @@ def test_deferred_callback_checks_files_before_accepting_reload(
         uid = manager.add_childtool(
             parent, script_inputs={"data": 0, "weights": 1}, show=False
         )
-        child = _ManagedUnaryTool(scan + weights)
-        manager.add_childtool(child, script_inputs={"data": uid}, show=False)
+        child = _ReloadCountingManagedSumTool(scan + 2 * weights)
+        manager.add_childtool(
+            child, script_inputs={"data": uid, "weights": 1}, show=False
+        )
         expected_inputs = parent.script_inputs
         (scan + 10).to_netcdf(path, engine="h5netcdf")
         (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
@@ -5546,18 +5539,59 @@ def test_deferred_callback_checks_files_before_accepting_reload(
         elif mode == "rebind":
             _rebind_weights_to_scan(manager, parent)
             expected_inputs = parent.script_inputs
+        elif mode == "rebind-child":
+            # Both files are in the confirmed scope, but the child now adds
+            # the scan instead of the weights.
+            _rebind_weights_to_scan(manager, child)
         parent.finish_deferred_update()
         manager._flush_idle_work(force=True)
         assert not graph.has_pending_refreshes
-        if mode != "stable":
-            assert child.update_calls == 0
-            xr.testing.assert_identical(child.tool_data, scan + weights)
+        if mode in ("changed", "rebind"):
             assert parent.script_inputs == expected_inputs
             assert parent.source_state != "fresh"
         else:
             assert not errors
+            assert parent.source_state == "fresh"
+        if mode == "stable":
             assert child.update_calls == 1
-            xr.testing.assert_identical(child.tool_data, (scan + 10) + (weights + 100))
+            xr.testing.assert_identical(
+                child.tool_data, (scan + 10) + 2 * (weights + 100)
+            )
+        else:
+            assert child.update_calls == 0
+            xr.testing.assert_identical(child.tool_data, scan + 2 * weights)
+
+
+def test_manual_reload_waits_for_pending_callback(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    path, weights_path = tmp_path / "data.nc", tmp_path / "weights.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        weights = _open_scan(manager, qtbot, weights_path)
+        tool = _DeferredManagedSumTool(scan + weights)
+        uid = manager.add_childtool(
+            tool, script_inputs={"data": 0, "weights": 1}, show=False
+        )
+        (scan + 10).to_netcdf(path, engine="h5netcdf")
+        (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
+        assert manager._node_for_target(0).reload_source_data()
+        lineage = manager._lineage_controller
+        assert not lineage._refresh_source_chain_to_uid(uid)
+        xr.testing.assert_identical(tool.pending_inputs["weights"], weights)
+
+        reads = _track_scan_reads(manager, monkeypatch)
+        monkeypatch.setattr(lineage, "confirm_disk_reload", lambda windows, files: True)
+        tool.reload_data_action.trigger()
+        assert not reads
+        tool.finish_deferred_update()
+        manager._flush_idle_work(force=True)
+        assert sorted(reads) == sorted((str(path), str(weights_path)))
+        xr.testing.assert_identical(tool.pending_inputs["weights"], weights + 100)
+        tool.finish_deferred_update()
+        xr.testing.assert_identical(tool.tool_data, (scan + 10) + (weights + 100))
+        assert tool.source_state == "fresh"
+        assert not manager._operations.graph.has_pending_refreshes
 
 
 def test_callback_reload_previews_an_unopened_script_input(

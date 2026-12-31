@@ -2429,6 +2429,7 @@ def test_batch_file_edit_uses_one_version_for_native_and_replayed_inputs(
     qtbot, manager_context, monkeypatch, tmp_path, replace_during
 ):
     from erlab._provenance import _execution
+    from erlab.extensions import _routine
     from erlab.interactive._code_trust._api import untrusted_document_trust
 
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
@@ -2469,7 +2470,7 @@ def test_batch_file_edit_uses_one_version_for_native_and_replayed_inputs(
 
         owner, name = {
             "file_load": (_execution, "_load_file_source_data"),
-            "python": (_execution, "run_stored_python"),
+            "python": (_routine, "run_stored_python"),
             "review": (workspace, "_commit_provenance_change"),
         }[replace_during]
         original = getattr(owner, name)

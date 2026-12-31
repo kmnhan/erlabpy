@@ -388,6 +388,25 @@ def protected_data(
     return _private_array(data, lambda values: _immutable_values(values, memo))
 
 
+def detach_borrowed(data: xr.DataArray, sources: list[xr.DataArray]) -> xr.DataArray:
+    """Own the result metadata and any buffers shared with callers or caches."""
+    if not sources:
+        return data
+    buffers = [
+        variable.data
+        for source in sources
+        for variable in (source.variable, *source.coords.variables.values())
+        if variable._in_memory and isinstance(variable.data, np.ndarray)
+    ]
+
+    def detach(values: np.ndarray) -> np.ndarray:
+        if any(np.may_share_memory(values, buffer) for buffer in buffers):
+            return values.copy()
+        return values
+
+    return _private_array(data, detach)
+
+
 def readonly_data(data: xr.DataArray) -> xr.DataArray:
     """Borrow numeric buffers for a call without giving it the caller's metadata."""
 

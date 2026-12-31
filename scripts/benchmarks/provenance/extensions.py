@@ -67,7 +67,7 @@ def _measure(manager, script: Path) -> dict:
     if hasattr(execution, "routine_source"):
         from erlab._provenance import Application
 
-        step = Application(operation, (("data", "scan"),))
+        step = Application.from_inputs(operation, (("data", "scan"),))
         replay = partial(
             step.apply, {"scan": data}, routine_source=execution.routine_source
         )

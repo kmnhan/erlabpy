@@ -2413,11 +2413,11 @@ def test_update_existing_conversion_checks_the_recorded_grid(calculation, monkey
     assert graph.current_revision(uid) == revision
 
 
-def _reject_manager_input_resolution(monkeypatch, manager):
+def _reject_editor_callback(monkeypatch, manager):
     def unexpected(*args, **kwargs):
-        pytest.fail("The Manager tried to resolve the inputs of a graph calculation")
+        pytest.fail("A native calculation requested an opaque tool callback")
 
-    monkeypatch.setattr(manager._operations.graph, "read_editor_inputs", unexpected)
+    monkeypatch.setattr(manager._operations, "apply_editor_inputs", unexpected)
 
 
 def _renamed_child(manager, parent):
@@ -3776,7 +3776,7 @@ def test_reload_selected_fits_and_open_changed_scan_separately(
             return read(source, call)
 
         monkeypatch.setattr(graph, "_read_file", load)
-        _reject_manager_input_resolution(monkeypatch, manager)
+        _reject_editor_callback(monkeypatch, manager)
         errors = []
         monkeypatch.setattr(
             erlab.interactive.utils.MessageDialog,
@@ -3977,7 +3977,7 @@ def test_reload_defers_source_until_fit_acceptance(
             lambda *args, **kw: errors.append(args),
         )
         if finish != "script":
-            _reject_manager_input_resolution(monkeypatch, manager)
+            _reject_editor_callback(monkeypatch, manager)
         gate = threading.Event()
         run = Calculation.run
 
@@ -4437,7 +4437,7 @@ def test_refresh_nested_fit_from_graph(calculation, qtbot, tmp_path, monkeypatch
     assert manager._node_for_target(editor).tool_window is None
     assert graph.tool_report(editor) is not None
 
-    _reject_manager_input_resolution(monkeypatch, manager)
+    _reject_editor_callback(monkeypatch, manager)
     errors = []
     monkeypatch.setattr(
         erlab.interactive.utils.MessageDialog,
@@ -5216,7 +5216,7 @@ def test_refresh_through_hidden_tool(calculation, qtbot, tmp_path, monkeypatch, 
     )
     graph = manager._operations.graph
     assert manager._node_for_target(editor).tool_window is None
-    _reject_manager_input_resolution(monkeypatch, manager)
+    _reject_editor_callback(monkeypatch, manager)
     source = manager._node_for_target(0)
     original = graph.current_revision(output)
     source.slicer_area.replace_source_data(source.current_public_data() * 2)

@@ -2061,17 +2061,26 @@ def file_graph(tmp_path):
     return graph, path, load, reads
 
 
-def test_portable_reload_releases_intermediate_arrays(file_graph, monkeypatch):
+@pytest.mark.parametrize("chunked", [False, True])
+def test_portable_reload_releases_intermediate_arrays(file_graph, monkeypatch, chunked):
     import gc
     import weakref
 
-    from erlab._provenance import _records
+    from erlab._provenance import FileLoad, _records
     from erlab._provenance._document import RecordedHistory
     from erlab._provenance._execution import reload_recorded_history
     from erlab._provenance._files import _read_file
     from erlab._provenance._operations import ArithmeticOperation
 
     graph, path, load, _ = file_graph
+    if chunked:
+        call = load.call.model_copy(
+            update={
+                "target": "xarray.open_dataarray",
+                "kwargs": {"engine": "h5netcdf", "chunks": {}},
+            }
+        )
+        load = FileLoad(load.source, call)
     monkeypatch.setattr(graph, "_read_file", _read_file)
     graph.derive("scan", load)
     offset = Recipe.bind(ArithmeticOperation.from_scalar("+", 1), Follow("scan"))
@@ -2079,20 +2088,24 @@ def test_portable_reload_releases_intermediate_arrays(file_graph, monkeypatch):
         root = graph.replace("scan", offset)
     history = RecordedHistory.from_graph(graph, {root: "result"})
     incoming = xr.DataArray([10.0, 20.0])
-    incoming.to_netcdf(path, engine="h5netcdf")
+    replacement = path.with_name("incoming.nc")
+    incoming.to_netcdf(replacement, engine="h5netcdf")
+    replacement.replace(path)
     apply = _records.apply_operation
     inputs = []
 
     def observe(operation, data, **kwargs):
+        assert data.chunks is None
         inputs.append(weakref.ref(data.data))
         if len(inputs) == 4:
-            # The first input is a file checkpoint. Only the latest sum is needed.
+            # A portable history keeps the file description. Only the latest
+            # sum still needs its array.
             gc.collect()
-            assert all(ref() is None for ref in inputs[1:-1])
+            assert all(ref() is None for ref in inputs[:-1])
         return apply(operation, data, **kwargs)
 
     monkeypatch.setattr(_records, "apply_operation", observe)
-    result, _ = reload_recorded_history(history, threshold_mb=0, authorize=None)
+    result, _ = reload_recorded_history(history, threshold_mb=1, authorize=None)
     assert len(inputs) == 4
     xr.testing.assert_identical(result, incoming + 4)
 

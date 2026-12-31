@@ -8234,14 +8234,20 @@ class ProvenanceGraph:
         if host is None or uid in self._updating_editors or not host.open_window(uid):
             return False
         if host.editor_busy(uid):
-            for child in command.additional:
-                self.queue_source_refresh(uid, child)
+            if command.mode == "reload":
+                self.queue_source_refresh(uid, uid, command=command)
+            else:
+                for child in command.additional:
+                    self.queue_source_refresh(uid, child)
             return None
 
         self._updating_editors.add(uid)
         try:
             inputs = self.editor_inputs(uid)
-            if not inputs:
+            if not inputs or (
+                command.editor is not None and inputs != command.editor.script_inputs
+            ):
+                self.discard_source_refreshes((uid,), failed=True)
                 return False
             scope = _ReloadScope(host) if command.approved is not None else None
             batch = self.plan_inputs(
@@ -9164,23 +9170,30 @@ class ProvenanceGraph:
         """Resume the manual requests and any Auto requests that are still needed."""
         pending = self.pop_source_refreshes(uid)
         rerun = pending.pop(uid, None)
-        automatic = None if rerun is None else rerun.automatic
-        if automatic and self.has_calculation(uid) and not self.is_stale(uid):
-            automatic = None  # Undo restored the accepted inputs.
-        if automatic is None and require_self_refresh:
+        if (
+            rerun
+            and rerun.automatic
+            and self.has_calculation(uid)
+            and not self.is_stale(uid)
+        ):
+            rerun = None  # Undo restored the accepted inputs.
+        if rerun is None and require_self_refresh:
             self.discard_source_refreshes(pending)
             return False
-        if automatic is not None:
+        if rerun is not None:
             if (
-                automatic
+                rerun.automatic
                 and all(c.automatic for c in pending.values())
                 and not self.auto_enabled(uid)
             ):
                 if not self.has_calculation(uid):
                     self.set_checkpoint_stale(uid, stale=True)
                 return False
-            if not request(uid):
-                if self.deferred_editor(uid) is not None:
+            accepted = (
+                self._refresh_editor(rerun) if rerun.mode == "reload" else request(uid)
+            )
+            if not accepted:
+                if accepted is None or self.deferred_editor(uid) is not None:
                     for target, command in pending.items():
                         self.queue_source_refresh(uid, target, command=command)
                     return True
@@ -9197,7 +9210,7 @@ class ProvenanceGraph:
                 self._refresh_editor(command)
             else:
                 request(target)
-        return automatic is not None
+        return rerun is not None
 
     def source_refresh_queued(self, blocker_uid: str, target_uid: str) -> bool:
         return target_uid in self._pending_refreshes.get(blocker_uid, ())
@@ -11004,6 +11017,8 @@ class ProvenanceGraph:
         generation = self._generation
         for outputs, step in plan.steps:
             binding = outputs[0]
+            # A layout can read a separate raw view of the same operand.
+            inputs = _step_inputs(step) if plan.temporary else ()
             _check_cancelled(is_cancelled)
             if self._generation != generation:
                 self._check_current(plan)
@@ -11150,7 +11165,6 @@ class ProvenanceGraph:
             if plan.temporary:
                 # A detached document retains its records, not every intermediate
                 # scan. Accept named checkpoints before releasing their operands.
-                inputs = _step_inputs(step)
                 if program is not None:
                     key, value = result.values[binding]
                     program.accept(key, value)
@@ -11158,8 +11172,18 @@ class ProvenanceGraph:
                 for parent in inputs:
                     remaining[parent] -= 1
                 for ref in (*inputs, *outputs):
-                    if not remaining[ref]:
-                        result.values.pop(ref, None)
+                    if remaining[ref]:
+                        continue
+                    raw_ref = raw_frames.pop(ref, None)
+                    if raw_ref is not None:
+                        result.values.pop(raw_ref, None)
+                        result.revisions[raw_ref.revision_id].checkpoint = None
+                        eager.pop(raw_ref.revision_id, None)
+                    if ref in result.values:
+                        released = result.values.pop(ref)[0]
+                        eager.pop(released, None)
+                        if released in result.revisions:
+                            result.revisions[released].checkpoint = None
                 continue
             for binding in outputs:
                 if (

@@ -7916,6 +7916,52 @@ Check partial approval, hostile payloads, the editor and a trailing
 independent step. The 361 broader PyQt6 and 27 focused PySide6 cases
 passed. Ruff, mypy and the partition check passed.
 
+**Review of E.** Two independent reviewers found failures with a busy
+editor, a replaced binding, mixed Python and native steps, and borrowed
+coordinates and metadata. The corrected paths preserve the confirmed
+Reload, reject a changed input, keep the Python namespace and protect
+shared arrays. The eight-scan probe released all raw buffers before
+the last sums on both revisions. The file, script, rebuild and input
+tests work without the notebook graph and fail if native evaluation
+stops. All five deliberate changes to input identity, frame policy,
+renderer use or file verification failed their tests in temporary copies.
+The 19 controls passed.
+
+Replay, provenance and clipboard checks passed 1,416 cases on PyQt6.
+All 422 dependency cases passed in five groups on PyQt6. The earlier
+420 cases passed together on PySide6. Both bindings passed the 36
+focused cases and the three batch file replacement cases. CI on the
+intermediate push identified two old test patches and one benchmark
+constructor. Updated all three. Ruff, mypy and the partition check passed.
+
+**Performance against the baseline.** With 1,000 and 10,000 entries,
+both revisions made five visits and four evaluations. Retained bytes
+were identical. Mean refresh time at 10,000 went from 0.56 to 0.61 ms.
+The mean of two median times for the Reload action through confirmation
+on 16, 32 and 64 windows was 0.24, 0.41 and 0.78 ms before and 0.24,
+0.43 and 0.80 ms after on branches. Chains took 0.24, 0.42 and 0.84 ms
+before and 0.26, 0.45 and 0.84 ms after. Neither revision scanned
+workspace requirements. Auto acquisition took 58.5 and 58.2 ms per
+pair. Both 64 MiB and 32 GiB lazy arrays had zero signal reads during
+capture and four reads for one plane. Across two runs of 250 copies
+each, the mean Copy Steps median went from 1.99 to 1.87 ms.
+
+All 192 signed visibility saves per revision used the incremental path
+with 64, 384 and 1,536 recorded or live inputs. At 1,536 recorded inputs
+the median changed from 4.22 to 3.83 ms. For live inputs it went from
+3.43 to 4.41 ms in the short run. Repeating with 128 saves per
+revision in the opposite order gave 3.43 and 3.39 ms respectively.
+The 95th percentiles were 4.08 and 4.00 ms. Both used the incremental
+path for every save. These are local timings, including normal variation.
+
+**Size.** The second interpreter, standalone rebuild and separate
+per-input callback path are gone. The production diff adds 1,856 lines
+and removes 1,516. This misses the target of 600 net lines removed.
+The native graph now stages raw and eager views, tracks callback
+completion and releases temporary operands. Mixed Python steps also
+need an explicit representation so they can run without executing
+generated notebook code.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

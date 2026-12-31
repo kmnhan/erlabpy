@@ -207,6 +207,12 @@ def test_manager_only_requests_calculations() -> None:
     manager = pathlib.Path(erlab.interactive.imagetool.__file__).parent / "manager"
     forbidden = {
         "_Evaluation",
+        "_NativeProgram",
+        "_ProgramBuilder",
+        "_PythonStep",
+        "_evaluate_steps",
+        "_read_program",
+        "_run_python",
         "_Publication",
         "Recipe",
         "PendingRecipe",
