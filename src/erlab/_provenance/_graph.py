@@ -5149,8 +5149,23 @@ class ProvenanceGraph:
 
         # Approval can run the event loop. Capture even the last destination
         # before the first dialog and reject the whole request if an input moves.
-        if len(sources) > 1:
-            self._check_cycles(sources)
+        while len(sources) > 1:
+            try:
+                self._check_cycles(sources)
+                break
+            except ValueError as exc:
+                # Reject every participant together, regardless of row order.
+                # Other destinations can still read their original values.
+                cyclic = [
+                    uid
+                    for uid, parents in sources.items()
+                    if uid in self.source_chain(parents, replacements=sources)
+                ]
+                if not cyclic:
+                    raise
+                for uid in cyclic:
+                    failures[uid] = exc
+                    del sources[uid], plans[uid], approvals[uid]
         for uid, entries in approvals.items():
             if entries:
                 bind_code(uid, entries)
@@ -9190,8 +9205,13 @@ class ProvenanceGraph:
         """Test a proposed input against the current direct and indirect bindings."""
         return source in self.source_chain(self._live_sources(entry_id))
 
-    def source_chain(self, sources: Iterable[str]) -> Iterator[str]:
-        """Visit the given entries and their transitive live inputs once."""
+    def source_chain(
+        self,
+        sources: Iterable[str],
+        *,
+        replacements: Mapping[str, Collection[str]] | None = None,
+    ) -> Iterator[str]:
+        """Visit each live input once, optionally following proposed replacements."""
         pending = list(sources)
         seen: set[str] = set()
         while pending:
@@ -9199,7 +9219,11 @@ class ProvenanceGraph:
             if source not in seen:
                 seen.add(source)
                 yield source
-                pending.extend(self._live_sources(source))
+                pending.extend(
+                    replacements[source]
+                    if replacements is not None and source in replacements
+                    else self._live_sources(source)
+                )
 
     def _trim_closed_outputs(self, source: str) -> None:
         # A mesh window need not retain the full corrected scan. Keep the

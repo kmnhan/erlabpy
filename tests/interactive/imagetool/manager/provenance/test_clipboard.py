@@ -4916,14 +4916,14 @@ def test_manager_paste_structured_provenance_steps_into_pending_memory_imagetool
         assert node.displayed_provenance_spec is not None
 
 
-def _paste_with_one_failure(manager, monkeypatch, *, good, bad):
+def _paste_with_failures(manager, monkeypatch, *, good, bad):
     reports = []
 
     def report(
         count: int,
         failures: Sequence[tuple[manager_wrapper._ImageToolWrapper, Exception]],
     ) -> None:
-        reports.append((count, [node.uid for node, _ in failures]))
+        reports.append((count, {node.uid for node, _ in failures}))
 
     def fail(_title, exc, **_kwargs):
         raise exc
@@ -4932,9 +4932,9 @@ def _paste_with_one_failure(manager, monkeypatch, *, good, bad):
     monkeypatch.setattr(editor, "_show_partial_paste_failures", report)
     monkeypatch.setattr(editor, "_show_failed", fail)
     manager.tree_view.clearSelection()
-    select_tools(manager, [good, bad])
+    select_tools(manager, sorted([good, *bad]))
     manager._paste_provenance_steps_from_clipboard()
-    assert reports == [(1, [manager._node_for_target(bad).uid])]
+    assert reports == [(1, {manager._node_for_target(index).uid for index in bad})]
 
 
 @pytest.mark.parametrize("scalar", [False, True], ids=["missing-axis", "scalar"])
@@ -4970,7 +4970,7 @@ def test_manager_paste_structured_provenance_steps_reports_partial_failures(
             provenance_spec=full_data(),
         )
         _set_provenance_steps_clipboard(operations)
-        _paste_with_one_failure(manager, monkeypatch, good=good_index, bad=bad_index)
+        _paste_with_failures(manager, monkeypatch, good=good_index, bad=(bad_index,))
         xr.testing.assert_identical(good_tool.slicer_area._data, expected_good)
         xr.testing.assert_identical(ToolsNamespace(manager)[bad_index].data, bad_data)
 
@@ -4994,11 +4994,37 @@ def test_paste_skips_only_the_destination_that_would_create_a_cycle(
         copied, _ = _replay_selected_copy(manager, target, other=scan * 2)
         expected = target - scan * 2
         xr.testing.assert_identical(copied["derived"], expected)
-        _paste_with_one_failure(manager, monkeypatch, good=1, bad=0)
+        _paste_with_failures(manager, monkeypatch, good=1, bad=(0,))
         xr.testing.assert_identical(tools[0].data, scan)
         xr.testing.assert_identical(tools[1].data, expected)
         graph = manager._operations.graph
         assert graph.followed_entries(tools[1].uid) == {tools[2].uid}
+
+
+@pytest.mark.parametrize(
+    ("b_index", "d_index"), [(1, 3), (3, 1)], ids=["B-first", "D-first"]
+)
+def test_paste_keeps_the_destination_outside_a_cycle(
+    manager_context, monkeypatch, b_index, d_index
+):
+    a = xr.DataArray(np.full((3, 4), 11.0), dims=("x", "y"))
+    b, c, d = (xr.full_like(a, value) for value in (5, -23, 40))
+    with manager_context() as manager:
+        for data in (a, b, c, d) if b_index < d_index else (a, d, c, b):
+            manager.add_imagetool(_history_window(data), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] - tools[b_index] + tools[2], manager=True, execute=False)
+        _copy_calculations(manager, 4)
+        # B and C would follow each other. D can still read both original inputs.
+        _paste_with_failures(manager, monkeypatch, good=d_index, bad=(b_index, 2))
+        xr.testing.assert_identical(tools[b_index].data, b)
+        xr.testing.assert_identical(tools[2].data, c)
+        xr.testing.assert_identical(tools[d_index].data, d - b + c)
+        graph = manager._operations.graph
+        assert graph.followed_entries(tools[d_index].uid) == {
+            tools[b_index].uid,
+            tools[2].uid,
+        }
 
 
 def test_partial_paste_keeps_the_shared_pinned_input(manager_context):
