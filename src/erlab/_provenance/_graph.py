@@ -8017,10 +8017,21 @@ class ProvenanceGraph:
             scope=scope,
         )
 
-    def file_problem(self, spec: ToolProvenanceSpec, label: str) -> str | None:
+    def file_problem(
+        self, spec: ToolProvenanceSpec, label: str, scope: _ReloadScope | None = None
+    ) -> str | None:
+        source = spec.file_load_source
+        if scope is not None and source is not None:
+            scope.files[source.path] = None
+            if (
+                source.replay_call is not None
+                and source.replay_call.kind == "extension_loader"
+                and pathlib.Path(source.path).is_file()
+            ):
+                scope.check(source)
+                return scope.issue
         if self._resources is not None:
             return self._resources.file_problem(spec, label)
-        source = spec.file_load_source
         if source is None or not pathlib.Path(source.path).is_file():
             return f"The source file for {label} is not available."
         return None
@@ -8417,9 +8428,7 @@ class ProvenanceGraph:
                     if group.plan is None:
                         raise RuntimeError("Missing the selected calculations")
                     paths = self._collect_reload(group.plan, scope)
-                    if issue := scope.issue or self._reload_problem(
-                        group.entries, paths
-                    ):
+                    if issue := self._reload_problem(group.entries, paths, scope):
                         self._resources.show_reload_problem(issue)
                         raise CancelledError
                     if confirm is not None and not paths:
@@ -8523,12 +8532,10 @@ class ProvenanceGraph:
             return self.plan_inputs(
                 inputs, target_node_uid=uid, mode="reload", scope=scope
             ).unavailable_reason
-        if uid in self:
-            paths = self._collect_reload(self._plan(Follow(uid), mode="reload"), scope)
-        else:
-            paths = dict.fromkeys(self._initial_paths(uid))
-            scope.files.update(paths)
-        return scope.issue or self._reload_problem((uid,), paths)
+        if uid not in self:
+            return self._initial_reload_problem(uid, scope)
+        paths = self._collect_reload(self._plan(Follow(uid), mode="reload"), scope)
+        return self._reload_problem((uid,), paths, scope)
 
     def _initial_paths(self, uid: str) -> Iterator[str]:
         if (local := self._session_file(uid)) is not None:
@@ -8579,13 +8586,15 @@ class ProvenanceGraph:
         return next(self.reload_paths(uid), None) is not None
 
     def _reload_problem(
-        self, targets: Sequence[str], paths: Iterable[str]
+        self, targets: Sequence[str], paths: Iterable[str], scope: _ReloadScope
     ) -> str | None:
+        if scope.issue:
+            return scope.issue
         calculations = []
         for uid in targets:
             if self.has_calculation(uid):
                 calculations.append(self._entries[uid])
-            elif problem := self._initial_reload_problem(uid):
+            elif problem := self._initial_reload_problem(uid, scope):
                 return problem
         if calculations:
             has_file = False
@@ -8597,12 +8606,13 @@ class ProvenanceGraph:
                 return "This tool has no reloadable source. Reopen the source data."
         return None
 
-    def _initial_reload_problem(self, uid: str) -> str | None:
+    def _initial_reload_problem(self, uid: str, scope: _ReloadScope) -> str | None:
         if (selection := self.declared_selection(uid)) is not None:
-            return self.reload_problem(selection.source.entry_id)
+            return self.reload_problem(selection.source.entry_id, scope=scope)
         spec = self.initial_program(uid)
         if spec is None:
             if (local := self._session_file(uid)) is not None:
+                scope.files[str(local.path)] = None
                 return (
                     None
                     if local.path.exists()
@@ -8616,7 +8626,7 @@ class ProvenanceGraph:
         ):
             return "This result has no recorded inputs."
         return self.plan_inputs(
-            (), target_node_uid=uid, program=spec
+            (), target_node_uid=uid, program=spec, scope=scope
         ).unavailable_reason
 
     def _reload_route(self, entry_id: str) -> tuple[str, bool]:

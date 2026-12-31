@@ -1216,10 +1216,13 @@ def plan_inputs(
     visiting = set() if target_node_uid is None else {target_node_uid}
 
     def check_program(spec: ToolProvenanceSpec, label: str) -> str | None:
+        if scope is not None:
+            for operation in spec.operations:
+                scope.check(operation)
+            if scope.issue:
+                return scope.issue
         if spec.kind == "file" or has_file_load_source(spec):
-            if scope is not None and spec.file_load_source is not None:
-                scope.files[spec.file_load_source.path] = None
-            if problem := graph.file_problem(spec, label):
+            if problem := graph.file_problem(spec, label, scope):
                 return problem
             if spec.kind == "file":
                 return None
@@ -1294,6 +1297,11 @@ def plan_inputs(
         return None
 
     def check(item: ScriptInput, force: bool) -> str | None:
+        if scope is not None and (selection := item.parsed_source_spec()):
+            for operation in selection.operations:
+                scope.check(operation)
+            if scope.issue:
+                return scope.issue
         binding = script_input_binding(item)
         if (
             binding is not None

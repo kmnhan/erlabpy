@@ -4098,6 +4098,39 @@ def test_managed_reload_reason_uses_the_manager_extension_state(
         assert tool.slicer_area._provenance_reload_unavailable_reason() is not None
 
 
+def test_reload_checks_an_unopened_image_for_a_missing_routine(
+    manager_context, tmp_path: pathlib.Path
+) -> None:
+    from tests.interactive.imagetool.manager.provenance._common import (
+        _manager_replay_file_spec,
+    )
+
+    path = tmp_path / "scan.nc"
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    data.to_netcdf(path, engine="h5netcdf")
+    source = _manager_replay_file_spec(path)
+    routine = ExtensionRoutineOperation(
+        script_name="missing.py",
+        source_hash="a" * 64,
+        routine_id="normalize",
+        routine_name="Normalize",
+        parameters={},
+    )
+    with manager_context() as manager:
+        for spec in (source, source.append_operations(routine)):
+            manager.add_imagetool(
+                erlab.interactive.imagetool.ImageTool(data),
+                show=False,
+                provenance_spec=spec,
+            )
+        first, second = (manager._node_for_target(i) for i in range(2))
+        graph = manager._operations.graph
+        assert first.reload_unavailable_reason() is None
+        assert second.uid not in graph
+        assert second.reload_unavailable_reason() is not None
+        assert second.uid not in graph
+
+
 def _recorded_extension_scan(
     path: pathlib.Path, script_name: str, digest: str
 ) -> ToolProvenanceSpec:
@@ -4118,6 +4151,41 @@ def _recorded_extension_scan(
             ),
         ),
     )
+
+
+def test_reload_checks_loader_and_routine_once_for_an_unopened_image(
+    manager_context, tmp_path: pathlib.Path
+) -> None:
+    path = tmp_path / "scan.dat"
+    path.write_text("1")
+    digest = "a" * 64
+    routine = ExtensionRoutineOperation(
+        script_name="scan.py",
+        source_hash=digest,
+        routine_id="normalize",
+        routine_name="Normalize",
+        parameters={},
+    )
+    source = _recorded_extension_scan(path, routine.script_name, digest)
+    with manager_context() as manager:
+        index = manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(xr.DataArray([1.0])),
+            show=False,
+            provenance_spec=source.append_operations(routine),
+        )
+        uid = manager._node_for_target(index).uid
+        graph = manager._operations.graph
+        assert uid not in graph
+        confirm = Mock(return_value=False)
+        with patch.object(
+            manager._extensions, "capability_status", return_value="ready"
+        ) as status:
+            graph.request_reloads((uid,), confirm=confirm)
+        confirm.assert_called_once_with((uid,), (str(path),))
+        assert sorted(call.args for call in status.call_args_list) == [
+            ("scan.py", digest, "loader", "load_data"),
+            ("scan.py", digest, "routine", "normalize"),
+        ]
 
 
 def test_reload_checks_the_new_upstream_extension_loader(
