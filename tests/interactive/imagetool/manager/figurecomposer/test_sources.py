@@ -20,7 +20,7 @@ import erlab.interactive._figurecomposer._ui._figure_window as figure_window_ui
 import erlab.interactive._stylesheets
 import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.plotting as eplt
-from erlab._provenance._execution import execute_replay_graph
+from erlab._provenance._execution import _replay
 from erlab._provenance._model import (
     ScriptInput,
     ToolProvenanceSpec,
@@ -33,7 +33,7 @@ from erlab._provenance._operations import (
     QSelOperation,
 )
 from erlab._provenance._records import script_input_declarations
-from erlab._provenance._replay import ResolvedReplayInput, compile_replay_graph
+from erlab._provenance._replay import ResolvedReplayInput
 from erlab.analysis.fit import _serialization as fit_serialization
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import (
@@ -3329,7 +3329,7 @@ def test_figure_composer_source_provenance_helper_edges(qtbot) -> None:
     assert live_selected_spec is not None
     [live_dependency] = script_input_declarations(live_selected_spec.replay_inputs)
     assert live_dependency.source.entry_id == "live-node"
-    live_selected_graph = compile_replay_graph(
+    live_selected = _replay(
         live_selected_spec,
         live_input_resolver=lambda script_input: (
             ResolvedReplayInput(base_data, script_input)
@@ -3338,7 +3338,7 @@ def test_figure_composer_source_provenance_helper_edges(qtbot) -> None:
         ),
     )
     xr.testing.assert_identical(
-        execute_replay_graph(live_selected_graph),
+        live_selected,
         base_data.qsel(eV=0.0),
     )
 
@@ -4392,11 +4392,7 @@ def test_figure_composer_provenance_replays_transitive_selected_source_chain(
         resolved_names.append(script_input.name)
         return ResolvedReplayInput(base, script_input)
 
-    selected_graph = compile_replay_graph(
-        selected_spec,
-        live_input_resolver=resolve_live,
-    )
-    live_selected = execute_replay_graph(selected_graph)
+    live_selected = _replay(selected_spec, live_input_resolver=resolve_live)
     xr.testing.assert_identical(live_selected, selected_v)
     assert resolved_names == ["base"]
 

@@ -7889,6 +7889,15 @@ down from six. A nested branch retained six records across three reloads.
 The review also found that a portable chain retains intermediate arrays.
 Use the same last-use release for portable and Python plans in C.
 
+**Review of C.** Public replay, restored programs and native operations
+use the same ordered evaluator. The notebook representation has no executor.
+The review found a returned slice that could mutate a shared file cache and
+nested programs that captured unused arrays. Protect borrowed outputs and
+capture only requested operands. The graph and equivalent workflow set
+passed 786 cases. Replay and trust passed 709 on PyQt6. Replay and module
+boundaries passed 505 on PySide6. The selected code checks passed 342 on
+PyQt6 and 34 on PySide6. Ruff, mypy and partition checks passed.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

@@ -20,6 +20,7 @@ from erlab._provenance._replay import (
     _add_file_load_node,
     _compile_spec,
     _file_seed_code_parts,
+    _ProgramBuilder,
     _ReplayInputs,
     _validate_external_input_name,
     emit_replay_code,
@@ -39,7 +40,7 @@ if typing.TYPE_CHECKING:
 
 
 def _add_recorded_file(
-    graph: ReplayGraph, revision_id: str, row: DataRevision, backing: FileVersion
+    graph: _ProgramBuilder, revision_id: str, row: DataRevision, backing: FileVersion
 ) -> None:
     call = row.file_call()
     load = typing.cast("FileLoad", row.producer)
@@ -96,7 +97,7 @@ def _notebook_name(name: str) -> str:
 
 
 def _add_application(
-    replay: ReplayGraph,
+    replay: _ProgramBuilder,
     key: str,
     producer: Application,
     *,
@@ -122,7 +123,7 @@ def _add_application(
 
 
 def _compile_recorded_history(
-    replay: ReplayGraph,
+    replay: _ProgramBuilder,
     history: RecordedHistory,
     *,
     root: str | None = None,
@@ -168,7 +169,7 @@ def _compile_recorded_history(
 
 
 def _add_recorded_steps(
-    replay: ReplayGraph,
+    replay: _ProgramBuilder,
     lineage: tuple[DataRevision, ...],
     *,
     output: str | None,
@@ -181,7 +182,7 @@ def _add_recorded_steps(
 ) -> dict[str, str]:
     """Compile one ordered set of accepted revisions into a replay graph."""
     keys: dict[str, str] = {}
-    prefix = f"recorded:{len(replay.nodes)}:"
+    prefix = f"recorded:{replay.size}:"
     for row in lineage:
         revision = row.revision_id
         key = keys[revision] = prefix + revision

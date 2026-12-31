@@ -28,7 +28,7 @@ from erlab._provenance import (
     Pin,
     ProvenanceGraph,
 )
-from erlab._provenance._execution import reader_resolver, rebuild_script_inputs
+from erlab._provenance._execution import reader_resolver, resolve_script_inputs
 from erlab._provenance._model import (
     DerivationEntry,
     FileDataSelection,
@@ -191,7 +191,7 @@ def test_resolve_captured_input_applies_source_spec(checkpoint_role: str) -> Non
     xr.testing.assert_identical(
         resolved.data, expected if checkpoint_role == "resolved" else data
     )
-    rebuilt, _refreshed = rebuild_script_inputs(
+    rebuilt, _refreshed = resolve_script_inputs(
         (script_input,),
         live_input_resolver=resolve,
     )
@@ -3191,7 +3191,7 @@ def test_live_managed_input_fallback_includes_source_transform(
         recorded_input = resolved.script_input.model_copy(
             update={"node_uid": None, "node_snapshot_token": None}
         )
-        rebuilt, _refreshed = rebuild_script_inputs((recorded_input,))
+        rebuilt, _refreshed = resolve_script_inputs((recorded_input,))
         xr.testing.assert_identical(rebuilt["data"], expected)
 
 

@@ -78,7 +78,12 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._document import SelectedSteps, _ToolOperand
-    from erlab._provenance._execution import InputPlan, ReplayResources, ReplayResult
+    from erlab._provenance._execution import (
+        InputPlan,
+        ReplayResources,
+        ReplayResult,
+        _NativeProgram,
+    )
     from erlab._provenance._files import SessionFile, _FileInput, _PreparedInputData
     from erlab._provenance._metadata import (
         AcquisitionContextField,
@@ -672,8 +677,38 @@ class _ToolStep:
         )
 
 
+@dataclass(frozen=True)
+class _LegacyApplication(Application):
+    """A schema-v2 step also consumed the input of the complete stage."""
+
+    context: Pin
+
+
+@dataclass(frozen=True, slots=True)
+class _PythonStep:
+    """Authored statements that share one private Python namespace."""
+
+    codes: tuple[str | Application, ...]
+    name: str
+    inputs: tuple[tuple[str, Pin], ...]
+    shared: Mapping[str, str]
+    trusted: bool
+
+    def apply(self, result: _Evaluation) -> xr.DataArray:
+        from erlab._provenance._operations._core import _run_python
+
+        return _run_python(
+            self.codes,
+            self.name,
+            {name: result.values[key][1] for name, key in self.inputs},
+            self.shared,
+            self.trusted,
+        )
+
+
 _Action: typing.TypeAlias = (
     Application
+    | _PythonStep
     | Recipe
     | FileLoad
     | CheckpointStep
@@ -688,12 +723,17 @@ def _step_inputs(step: _Action) -> tuple[Binding, ...]:
         return (step,)
     if isinstance(step, _ToolStep):
         return step.inputs
-    if isinstance(step, CheckpointStep):
+    if isinstance(step, CheckpointStep | _PythonStep):
         return tuple(source for _, source in step.inputs)
     if isinstance(step, Recipe):
         return tuple(source for _, source in step._captured.inputs)
     if isinstance(step, Application):
-        return tuple(Pin(node) for _, node in step.operands)
+        parents = tuple(Pin(node) for _, node in step.operands)
+        return (
+            (*parents, step.context)
+            if isinstance(step, _LegacyApplication)
+            else parents
+        )
     return ()
 
 
@@ -889,14 +929,18 @@ class _Plan:
     requested: tuple[Binding, ...]
     mode: _Mode
     steps: tuple[tuple[tuple[Binding, ...], _Action], ...]
-    sources: dict[str, _StoredRevision]
-    observed: dict[str, tuple[ImageToolEntry | None, _Stale | None]]
-    producer_ids: dict[Binding, str]
-    images: set[Binding]
-    recorded_files: dict[Binding, FileVersion]
-    blocked: tuple[str, ...]
-    computed: set[Binding]
+    sources: dict[str, _StoredRevision] = field(default_factory=dict)
+    observed: dict[str, tuple[ImageToolEntry | None, _Stale | None]] = field(
+        default_factory=dict
+    )
+    producer_ids: dict[Binding, str] = field(default_factory=dict)
+    images: set[Binding] = field(default_factory=set)
+    recorded_files: dict[Binding, FileVersion] = field(default_factory=dict)
+    blocked: tuple[str, ...] = ()
+    computed: set[Binding] = field(default_factory=set)
     threshold: int | None = None
+    temporary: bool = False
+    program: _NativeProgram | None = None
 
     def frame_consumers(self) -> tuple[dict[Binding, EarlierStep], set[Binding]]:
         """Separate layout and storage choices from readers of completed images."""
@@ -4551,6 +4595,8 @@ class ProvenanceGraph:
         result: _Evaluation,
         application: Application,
         values: Mapping[str, xr.DataArray],
+        *,
+        parent_data: xr.DataArray | None = None,
     ) -> xr.DataArray:
         entries = calculation_code_trust_entries(
             application.operation, application.code_owner
@@ -4559,6 +4605,7 @@ class ProvenanceGraph:
             values,
             authorization=self._approval(entries, result.approvals),
             routine_source=self._routine_source,
+            parent_data=parent_data,
         )
 
     def _apply_display(
@@ -10230,7 +10277,7 @@ class ProvenanceGraph:
         Callable[[ProvenanceGraph | None], None],
     ]:
         """Stage inputs for an opaque callback until it accepts them."""
-        from erlab._provenance._execution import reader_resolver, rebuild_script_inputs
+        from erlab._provenance._execution import reader_resolver, resolve_script_inputs
 
         store = self.checkpoints
         uid = plan.target_uid
@@ -10245,7 +10292,7 @@ class ProvenanceGraph:
             approved=approved,
         )
         revisions = store.stage()
-        values, refreshed = rebuild_script_inputs(
+        values, refreshed = resolve_script_inputs(
             plan.script_inputs,
             input_store=store,
             live_input_resolver=reader_resolver(
@@ -10910,6 +10957,12 @@ class ProvenanceGraph:
             result.files.shared_scans = {
                 path: {} for path, count in paths.items() if count > 1
             }
+        program = plan.program
+        remaining: Counter[Binding] = Counter()
+        if plan.temporary:
+            remaining.update(plan.requested)
+            for _, action in plan.steps:
+                remaining.update(_step_inputs(action))
         generation = self._generation
         for outputs, step in plan.steps:
             binding = outputs[0]
@@ -10920,7 +10973,9 @@ class ProvenanceGraph:
             if isinstance(step, tuple):
                 key, payload = step
                 data = payload() if callable(payload) else payload
-                backing = plan.sources[key].record.backing
+                backing = (
+                    None if program is not None else plan.sources[key].record.backing
+                )
                 if (
                     backing is not None
                     and not isinstance(payload, CheckpointReader)
@@ -10928,6 +10983,12 @@ class ProvenanceGraph:
                 ):
                     result.files.record(backing)
                 result.values[binding] = key, data
+                del data
+            elif isinstance(step, _PythonStep):
+                result.values[binding] = (
+                    typing.cast("Pin", binding).revision_id,
+                    step.apply(result),
+                )
             elif isinstance(step, Binding):
                 if (
                     isinstance(binding, Follow)
@@ -10952,6 +11013,15 @@ class ProvenanceGraph:
                     result.values[binding] = result.entries[step.entry_id].value()
                 else:
                     result.values[binding] = result.values[step]
+                if program is not None:
+                    value = result.values[binding][1]
+                    result.values[binding] = (
+                        typing.cast("Pin", binding).revision_id,
+                        image_data(value)
+                        if binding in plan.images
+                        else value.copy(deep=False),
+                    )
+                    del value
             elif isinstance(step, _ToolStep):
                 uid = typing.cast("Follow", binding).entry_id
                 yield from self._evaluate_tool(uid, step, result)
@@ -10975,18 +11045,25 @@ class ProvenanceGraph:
                     step,
                     threshold if binding in frames and binding not in raw else 0,
                 )
-                if binding not in raw or binding not in ready:
+                if not plan.temporary and (binding not in raw or binding not in ready):
                     continue
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
                 values = {
                     node: result.values[Pin(node)][1] for _, node in step.operands
                 }
-                value = self._apply(result, step, values)
-                result.values[binding] = (
-                    revision_id,
-                    plan.sources[revision_id].record.restore_image(value),
+                value = self._apply(
+                    result,
+                    step,
+                    values,
+                    parent_data=result.values[step.context][1]
+                    if isinstance(step, _LegacyApplication)
+                    else None,
                 )
+                if program is None:
+                    value = plan.sources[revision_id].record.restore_image(value)
+                result.values[binding] = revision_id, value
+                del values, value
             else:
                 primary = layouts.get(binding)
                 if (
@@ -11032,6 +11109,20 @@ class ProvenanceGraph:
                 self._finish_frame(
                     result, outputs, raw, ready, raw_frames, threshold, eager
                 )
+            if plan.temporary:
+                # A detached document retains its records, not every intermediate
+                # scan. Accept named checkpoints before releasing their operands.
+                inputs = _step_inputs(step)
+                if program is not None:
+                    key, value = result.values[binding]
+                    program.accept(key, value)
+                    del value
+                for parent in inputs:
+                    remaining[parent] -= 1
+                for ref in (*inputs, *outputs):
+                    if not remaining[ref]:
+                        result.values.pop(ref, None)
+                continue
             for binding in outputs:
                 if (
                     isinstance(binding, Follow)

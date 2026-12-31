@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import keyword
-import textwrap
 import typing
 from dataclasses import dataclass
 
@@ -21,11 +20,112 @@ from erlab._provenance._model import (
     ProvenanceMapping,
     ToolProvenanceOperation,
 )
+from erlab._provenance._records import Application
+from erlab._provenance._settings import ExecutionSettings, indent_code
 
 if typing.TYPE_CHECKING:
+    import types
     from collections.abc import Collection, Hashable, Iterator, Mapping
 
     import xarray as xr
+
+
+def _run_python(
+    codes: tuple[str | Application, ...],
+    name: str,
+    inputs: dict[str, xr.DataArray],
+    shared: Mapping[str, str],
+    trusted: bool,
+) -> xr.DataArray:
+    from erlab.extensions._routine import run_stored_python
+
+    return run_stored_python(
+        ExecutionSettings(), _run_script, codes, name, inputs, shared, trusted
+    )
+
+
+def _run_script(
+    codes: tuple[str | Application, ...],
+    active_name: str,
+    inputs: dict[str, xr.DataArray],
+    shared_inputs: Mapping[str, str],
+    trusted: bool,
+) -> xr.DataArray:
+    """Execute approved script blocks in one private namespace without Qt."""
+    import builtins
+    import importlib
+
+    import xarray as xr
+
+    from erlab._provenance._code import (
+        _REPLAY_ALIASES,
+        _SCRIPT_REPLAY_ALLOWED_BUILTINS,
+        _code_uses_name_any_scope,
+        _compile_untrusted_script_replay_code,
+        _script_replay_import_names,
+    )
+    from erlab._provenance._model import operation_context
+    from erlab._provenance._replay import ReplayGraphError
+
+    compiled_codes: list[types.CodeType | Application] = []
+    for code in codes:
+        if isinstance(code, Application):
+            compiled_codes.append(code)
+        elif trusted:
+            compiled_codes.append(
+                compile(
+                    code, "<ImageTool script provenance>", "exec", dont_inherit=True
+                )
+            )
+        else:
+            compiled_codes.append(_compile_untrusted_script_replay_code(code))
+    statements = [code for code in codes if isinstance(code, str)]
+    replay_builtins = vars(builtins) if trusted else _SCRIPT_REPLAY_ALLOWED_BUILTINS
+    namespace: dict[str, typing.Any] = {
+        "__builtins__": replay_builtins,
+        "erlab": erlab,
+        "np": np,
+        "numpy": np,
+        "xr": xr,
+        "xarray": xr,
+        "__erlab_replay_import_erlab": erlab,
+        "__erlab_replay_import_numpy": np,
+        "__erlab_replay_import_xarray": xr,
+    }
+    if not trusted and any(
+        "lmfit" in _script_replay_import_names(code) for code in statements
+    ):
+        namespace["__erlab_replay_import_lmfit"] = importlib.import_module("lmfit")
+    for alias, target in _REPLAY_ALIASES.items():
+        if not any(_code_uses_name_any_scope(code, alias) for code in statements):
+            continue
+        value: typing.Any = erlab
+        for attr in target.split(".")[1:]:
+            value = getattr(value, attr)
+        namespace[alias] = value
+    for name, value in inputs.items():
+        namespace[name] = (
+            namespace[shared_inputs[name]]
+            if name in shared_inputs
+            else value.copy(deep=True)
+        )
+    for index, block in enumerate(compiled_codes, start=1):
+        if isinstance(block, Application):
+            ((_, receiver),) = block.operands
+            namespace[receiver] = block.apply(namespace)
+            continue
+        with operation_context(f"Python block {index} for {active_name}"):
+            exec(block, namespace, namespace)  # noqa: S102
+    if active_name not in namespace:
+        raise ReplayGraphError(
+            f"Script provenance did not create active variable {active_name!r}"
+        )
+    result = namespace[active_name]
+    if not isinstance(result, xr.DataArray):
+        raise ReplayGraphError(
+            f"Script provenance did not produce an xarray.DataArray for {active_name!r}"
+        )
+    return result
 
 
 class PythonOperation(ToolProvenanceOperation):
@@ -73,10 +173,7 @@ class PythonOperation(ToolProvenanceOperation):
         authorization: object | None = None,
     ) -> xr.DataArray:
         from erlab._code_trust import execution_capability_allows
-        from erlab._provenance._replay import _run_script
-        from erlab._provenance._settings import ExecutionSettings
         from erlab._provenance._trust import provenance_operation_code_trust_entries
-        from erlab.extensions._routine import run_stored_python
 
         if not execution_capability_allows(
             authorization, provenance_operation_code_trust_entries(self)
@@ -84,9 +181,7 @@ class PythonOperation(ToolProvenanceOperation):
             raise PermissionError("This Python step requires approval.")
         if set(inputs) != set(self.slots):
             raise ValueError("The Python step needs its recorded inputs.")
-        return run_stored_python(
-            ExecutionSettings(),
-            _run_script,
+        return _run_python(
             (self._statements(),),
             "result",
             {"data": data, **inputs},
@@ -119,7 +214,7 @@ class PythonOperation(ToolProvenanceOperation):
             function += "_"
         return (
             f"def {function}({parameters}):\n"
-            f"{textwrap.indent(self._statements(), '    ')}\n"
+            f"{indent_code(self._statements())}\n"
             "    return result\n\n"
             f"{output_name} = {function}({args})"
         )

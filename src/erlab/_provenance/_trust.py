@@ -469,6 +469,7 @@ def script_replay_source_input_names(spec: typing.Any) -> tuple[str, ...]:
                 compile_replay_graph(
                     parsed,
                     trusted_user_code=True,
+                    structured_file_replay=True,
                     external_inputs=external_inputs or None,
                 )
             except (ReplayGraphError, TypeError, ValueError):
@@ -510,6 +511,7 @@ def provenance_code_trust_entries(
         graph = compile_replay_graph(
             parsed,
             trusted_user_code=True,
+            structured_file_replay=True,
             external_inputs=external_inputs or None,
             live_input_resolver=live_input_resolver,
             input_store=input_store,

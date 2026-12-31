@@ -13,7 +13,7 @@ from qtpy import QtCore, QtWidgets
 
 import erlab
 from erlab._provenance._execution import (
-    execute_replay_graph,
+    replay_script_provenance,
     script_provenance_replayable,
 )
 from erlab._provenance._model import (
@@ -38,7 +38,6 @@ from erlab._provenance._operations import (
     TransposeOperation,
     UniformInterpolationOperation,
 )
-from erlab._provenance._replay import compile_replay_graph
 from erlab.interactive.derivative import DerivativeTool, dtool
 
 
@@ -263,8 +262,7 @@ def test_dtool_smoothing_copy_code_uses_readable_steps(qtbot) -> None:
         script_inputs=(ScriptInput(name="data", label="Input"),),
     )
     assert script_provenance_replayable(spec)
-    graph = compile_replay_graph(spec, external_inputs={"data": data.copy(deep=True)})
-    result = execute_replay_graph(graph)
+    result = replay_script_provenance(spec, {"data": data})
     xr.testing.assert_identical(win.result, result)
 
     win.smooth_combo.setCurrentIndex(1)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import functools
 import pathlib
 import typing
-from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -42,31 +41,28 @@ from erlab._provenance._records import (
     Follow,
     Pin,
     Recipe,
-    apply_operation,
     script_input_binding,
     script_input_declarations,
 )
 from erlab._provenance._replay import (
     LiveInputResolver,
-    ReplayGraph,
     ReplayGraphError,
     ReplayNode,
     ReplayStore,
     ResolvedReplayInput,
     _memoized_by_identity,
+    _ProgramBuilder,
+    _read_program,
     _ReplayInputs,
     _reserved_names_from_spec,
-    _run_script,
     _validate_script_provenance,
     compile_replay_graph,
 )
-from erlab._provenance._settings import ExecutionSettings
 from erlab._provenance._trust import (
     provenance_replay_graph_code_trust_entries,
     provenance_replay_node_code_trust_entries,
 )
 from erlab.extensions._api import _registered_script_capability_status
-from erlab.extensions._routine import run_stored_python
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
@@ -74,7 +70,7 @@ if typing.TYPE_CHECKING:
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance._files import SessionFile
-    from erlab._provenance._graph import ProvenanceGraph, _ReloadScope
+    from erlab._provenance._graph import ProvenanceGraph, _Action, _ReloadScope
     from erlab._provenance._model import ScriptInputDataRole, ToolProvenanceOperation
     from erlab._provenance._operations import ExtensionRoutineOperation
     from erlab._provenance._records import (
@@ -83,6 +79,7 @@ if typing.TYPE_CHECKING:
         DisplayFilter,
         RoutineSource,
     )
+    from erlab._provenance._replay import ReplayInputBoundary
     from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.extensions._api import _CapabilityStatus
 
@@ -200,144 +197,176 @@ def _shares_array_memory(first: xr.DataArray, second: xr.DataArray) -> bool:
         return False
 
 
-def execute_replay_graph(
-    graph: ReplayGraph,
-    *,
-    cache: dict[str, xr.DataArray] | None = None,
-    routine_source: RoutineSource | None = None,
-    extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
-    authorization: object | None = None,
-    authorize: ExecutionAuthorizer | None = None,
-    files: FileReads | None = None,
-    _on_value: Callable[[str, xr.DataArray], None] | None = None,
-) -> xr.DataArray:
-    if authorization is None:
-        authorization = _authorize_replay_graph(graph, authorize)
-    reads = files if files is not None else FileReads()
-    values: dict[str, xr.DataArray] = {}
-    live_values: list[xr.DataArray] = []
-    remaining_uses = Counter(parent for node in graph.nodes for parent in node.parents)
+class _NativeProgram(_ProgramBuilder):
+    """Admit saved inputs and statements directly to the native evaluation plan."""
 
-    def record_value(node: ReplayNode, data: xr.DataArray) -> None:
-        values[node.key] = data
-        if node.kind == "live_input":
-            live_values.append(data)
-        if _on_value is not None:
-            _on_value(node.key, data)
-        for parent in node.parents:
-            remaining_uses[parent] -= 1
-            if remaining_uses[parent] == 0 and parent != graph.output_key:
-                values.pop(parent, None)
-        if remaining_uses[node.key] == 0 and node.key != graph.output_key:
-            values.pop(node.key, None)
+    def __init__(
+        self,
+        spec: ToolProvenanceSpec,
+        *,
+        trusted_user_code: bool = True,
+        validate: bool = False,
+        external_inputs: Mapping[str, xr.DataArray] | None = None,
+        live_input_resolver: LiveInputResolver | None = None,
+        input_store: ReplayStore | None = None,
+        files: FileReads | None = None,
+        cache: dict[str, xr.DataArray] | None = None,
+        extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None = None,
+    ):
+        super().__init__(trusted_user_code=trusted_user_code)
+        self.steps: list[tuple[tuple[Binding, ...], _Action]] = []
+        self.images: set[Binding] = set()
+        self.entries: list[CodeTrustEntry] = []
+        self.borrowed: list[xr.DataArray] = []
+        self.capture: _InputCapture | None = None
+        self.files = FileReads() if files is None else files
+        self.verify = files is None
+        self.validate = validate
+        self.cache = cache
+        self.destinations: dict[str, dict[str, xr.DataArray]] = {}
+        self.loader = extension_loader_executor
+        self.position = 0
+        _read_program(
+            self,
+            spec,
+            structured_file_replay=True,
+            external_inputs=external_inputs,
+            live_input_resolver=live_input_resolver,
+            input_store=input_store,
+        )
 
-    for node_index, node in enumerate(graph.nodes):
-        # A recorded file can also supply the first block of stored Python.
-        backing = node.payload.get("backing")
-        node_cache = cache
+    def _emit(self, node: ReplayNode) -> None:
+        from erlab._provenance._graph import _LegacyApplication, _PythonStep
+
+        key = node.key
+        position = self.position
+        if node.kind != "image":
+            self.position += 1
+        if node.kind == "setup":
+            return
+        payload = node.payload
+        backing = payload.get("backing")
+        source = payload.get("load_source")
+        cache = self.cache
+        if self.validate and source is not None:
+            _require_file_load_source(source)
         if backing is not None:
-            reads.record(backing)
-        elif (source := node.payload.get("load_source")) is not None:
-            reads.watch(source.path)
-            # The compiled key includes the loader, arguments and selection.
-            # Reuse only the common read, never the operations on the scan.
+            self.files.record(backing)
+        elif source is not None:
+            self.files.watch(source.path)
             if node.kind == "file_load" and cache is None:
-                node_cache = reads.shared_scans.get(source.path)
+                cache = self.files.shared_scans.get(source.path)
 
-        if node_cache is not None and node.cacheable and node.key in node_cache:
-            record_value(node, node_cache[node.key].copy(deep=False))
-            continue
+        action: _Action
+        if cache is not None and node.cacheable and key in cache:
+            self.borrowed.append(cache[key])
+            self.steps.append(((Pin(key),), (key, cache[key].copy(deep=False))))
+            return
+        if cache is not None and node.cacheable:
+            self.destinations[key] = cache
+        self.entries.extend(
+            provenance_replay_node_code_trust_entries(
+                node, location_prefix=f"runtime/nodes/{position}"
+            )
+        )
+        if node.kind == "live_input":
+            data = payload["data"]
+            self.borrowed.append(data)
+            action = key, data.copy(deep=False)
+        elif node.kind == "file_load":
+            loader = self.loader
+            load_source = payload["load_source"]
 
-        if node.kind == "file_load":
-            with operation_context("Load file"):
-                data = _load_file_source_data(
-                    node.payload["load_source"],
-                    backing=backing,
-                    extension_loader_executor=extension_loader_executor,
-                )
-        elif node.kind == "setup":
-            continue
-        elif node.kind == "live_input":
-            live = typing.cast("xr.DataArray", node.payload["data"])
-            data = live.copy(deep=False)
-        elif node.kind == "image":
-            from erlab._provenance._checkpoint import image_data
-
-            data = image_data(values[node.parents[0]])
-        elif node.kind == "relay" or node.kind == "source_view":
-            data = values[node.parents[0]].copy(deep=False)
-        elif node.kind == "operation":
-            operation = node.payload["operation"]
-            with operation_context(operation):
-                entries = provenance_replay_node_code_trust_entries(
-                    node,
-                    location_prefix=f"runtime/nodes/{node_index}",
-                )
-                if not execution_capability_allows(authorization, entries):
-                    raise ReplayGraphError(
-                        "Recorded provenance contains Python content that is not "
-                        "trusted"
+            def load() -> xr.DataArray:
+                with operation_context("Load file"):
+                    return _load_file_source_data(
+                        load_source, backing=backing, extension_loader_executor=loader
                     )
-                input_bindings = node.payload.get("input_bindings", ())
-                data = apply_operation(
-                    operation,
-                    values[node.parents[0]],
-                    inputs={slot: values[key] for slot, key in input_bindings},
-                    parent_data=values[node.parents[1]]
-                    if node.payload.get("legacy_parent_context", False)
-                    and not input_bindings
-                    else None,
-                    authorization=authorization if entries else None,
-                    routine_source=routine_source,
+
+            action = key, load
+        elif node.kind in {"image", "relay", "source_view"}:
+            action = Pin(node.parents[0])
+            if node.kind == "image":
+                self.images.add(Pin(key))
+        elif node.kind == "operation":
+            action = Application.from_inputs(
+                payload["operation"],
+                (("data", node.parents[0]), *payload.get("input_bindings", ())),
+            )
+            if payload.get("legacy_parent_context") and not payload.get(
+                "input_bindings"
+            ):
+                action = _LegacyApplication(
+                    action.operation, action.operands, Pin(node.parents[1])
                 )
         elif node.kind == "script":
-            entries = provenance_replay_node_code_trust_entries(
-                node,
-                location_prefix=f"runtime/nodes/{node_index}",
-            )
-            if not execution_capability_allows(authorization, entries):
-                raise ReplayGraphError("Recorded Python code is not trusted")
-            data = run_stored_python(
-                ExecutionSettings(),
-                _run_script,
-                node.payload["codes"],
-                node.payload["active_name"],
-                {name: values[key] for name, key in node.payload["bindings"]},
-                node.payload.get("shared_inputs", {}),
-                graph.trusted_user_code,
+            action = _PythonStep(
+                payload["codes"],
+                payload["active_name"],
+                tuple((name, Pin(parent)) for name, parent in payload["bindings"]),
+                payload.get("shared_inputs", {}),
+                self.trusted_user_code,
             )
         else:
-            raise ReplayGraphError(f"Unknown replay graph node kind {node.kind!r}")
+            raise ReplayGraphError(f"Unsupported input {node.kind!r}")
+        self.steps.append(((Pin(key),), action))
 
-        if node_cache is not None and node.cacheable:
-            node_cache[node.key] = data.copy(deep=False)
-        record_value(node, data)
-        del data
+    def accept(self, key: str, data: xr.DataArray) -> None:
+        if key in self.destinations:
+            self.destinations[key][key] = data.copy(deep=False)
+            self.borrowed.append(data)
+        if self.capture is not None and key in self.capture.keys:
+            self.capture.accept(key, data)
 
-    if graph.output_key is None:
-        raise ReplayGraphError("Replay graph has no output")
-    if files is None:
-        reads.verify()
-    output = values[graph.output_key]
-    if (cache is not None and graph.output_key in cache) or any(
-        _shares_array_memory(output, live) for live in live_values
-    ):
-        return output.copy(deep=True)
-    return output
+    def evaluate(
+        self,
+        *,
+        routine_source: RoutineSource | None,
+        authorize: ExecutionAuthorizer | None,
+        authorization: object | None = None,
+    ) -> xr.DataArray:
+        from erlab._provenance._graph import ProvenanceGraph, _Plan
+
+        if self.output_key is None:
+            raise ReplayGraphError("The program has no output")
+        entries = tuple(self.entries)
+        if entries and authorization is None and authorize is not None:
+            authorization = authorize(entries)
+        if entries and not execution_capability_allows(authorization, entries):
+            raise ReplayGraphError("Recorded Python code is not trusted")
+        graph = ProvenanceGraph(
+            authorize=lambda _: authorization, routine_source=routine_source
+        )
+        plan = _Plan(
+            requested=(Pin(self.output_key),),
+            mode="displayed",
+            steps=tuple(self.steps),
+            images=self.images,
+            temporary=True,
+            program=self,
+        )
+        result = graph._evaluate(plan, files=self.files)
+        if self.verify:
+            self.files.verify()
+        output = result.values[plan.root][1]
+        if (self.cache is not None and self.output_key in self.cache) or any(
+            _shares_array_memory(output, live) for live in self.borrowed
+        ):
+            return output.copy(deep=True)
+        return output
 
 
-def _authorize_replay_graph(
-    graph: ReplayGraph,
-    authorize: ExecutionAuthorizer | None,
-) -> object | None:
-    """Authorize the exact compiled graph once and return its opaque capability."""
-    entries = provenance_replay_graph_code_trust_entries(
-        graph,
-        location_prefix="runtime",
+def _replay(
+    spec: ToolProvenanceSpec,
+    *,
+    routine_source: RoutineSource | None = None,
+    authorize: ExecutionAuthorizer | None = None,
+    authorization: object | None = None,
+    **inputs: typing.Any,
+) -> xr.DataArray:
+    return _NativeProgram(spec, **inputs).evaluate(
+        routine_source=routine_source, authorize=authorize, authorization=authorization
     )
-    if not entries or authorize is None:
-        return None
-    return authorize(entries)
 
 
 def replay_file_provenance(
@@ -351,21 +380,15 @@ def replay_file_provenance(
 ) -> xr.DataArray:
     """Replay structured file provenance without executing generated Python."""
     try:
-        graph = compile_replay_graph(
+        program = _NativeProgram(
             spec,
-            trusted_user_code=True,
-            structured_file_replay=True,
+            cache=cache,
+            files=files,
+            extension_loader_executor=extension_loader_executor,
         )
     except ReplayGraphError as exc:
         raise TypeError("Expected structured file provenance") from exc
-    return execute_replay_graph(
-        graph,
-        cache=cache,
-        routine_source=routine_source,
-        extension_loader_executor=extension_loader_executor,
-        files=files,
-        authorize=authorize,
-    )
+    return program.evaluate(routine_source=routine_source, authorize=authorize)
 
 
 def _file_load_source_status(
@@ -454,13 +477,6 @@ def _require_file_load_source(load_source: FileLoadSource) -> None:
     else:
         message = "The recorded extension loader is not available"
     raise ReplayGraphError(message)
-
-
-def _validate_replay_graph_file_sources(graph: ReplayGraph) -> None:
-    """Require every reachable file node to have an available loader."""
-    for node in graph.nodes:
-        if (load_source := node.payload.get("load_source")) is not None:
-            _require_file_load_source(load_source)
 
 
 def _script_provenance_validates(
@@ -695,13 +711,9 @@ def reload_recorded_history(
         mode="reload",
         steps=tuple(steps),
         sources=sources,
-        observed={},
-        producer_ids={},
         images=images,
-        recorded_files={},
-        blocked=(),
-        computed=set(),
         threshold=threshold_mb,
+        temporary=True,
     )
     result = graph._evaluate(plan)
     result.files.verify()
@@ -730,14 +742,9 @@ def replay_script_provenance(
 ) -> xr.DataArray:
     """Execute script provenance from already resolved input arrays."""
     try:
-        graph = compile_replay_graph(
+        return _replay(
             spec,
             external_inputs=inputs,
-            trusted_user_code=True,
-            structured_file_replay=True,
-        )
-        return execute_replay_graph(
-            graph,
             routine_source=routine_source,
             extension_loader_executor=extension_loader_executor,
             files=files,
@@ -749,192 +756,141 @@ def replay_script_provenance(
         raise TypeError(str(exc)) from exc
 
 
-def _execute_rebuilt_graph(
-    graph: ReplayGraph,
-    spec: ToolProvenanceSpec,
-    *,
-    cache: dict[str, xr.DataArray] | None,
-    routine_source: RoutineSource | None,
-    extension_loader_executor: Callable[[FileLoadSource], typing.Any] | None,
-    authorize: ExecutionAuthorizer | None,
-    capture: _CaptureInput | None,
-    files: FileReads | None = None,
-    collect_resolved: bool,
-    input_store: ReplayStore | None,
-) -> tuple[xr.DataArray, ToolProvenanceSpec, dict[int, xr.DataArray]]:
-    boundaries = {
-        id(boundary.original): boundary for boundary in graph.input_boundaries
-    }
-    refreshed: dict[int, ScriptInput] = {}
-    source_producers: dict[int, ToolProvenanceSpec | None] = {}
-    resolved_data: dict[int, xr.DataArray] = {}
-    events: dict[str, list[tuple[typing.Any, ToolProvenanceSpec | None]]] = {}
-    for boundary in graph.input_boundaries:
-        events.setdefault(boundary.raw_key, []).append((boundary, None))
-        for key, source in boundary.sources:
-            events.setdefault(key, []).append((boundary, source))
+class _InputCapture:
+    """Accept input checkpoints as their values become available in the graph."""
 
-    def rebuilt(current: ToolProvenanceSpec) -> ToolProvenanceSpec:
-        completed: dict[int, ToolProvenanceSpec] = {}
-        pending = [(current, False)]
-        while pending:
-            owner, leaving = pending.pop()
-            identity = id(owner)
-            if owner._recording is not None:
-                completed[identity] = owner
-                continue
-            if leaving:
-                inputs = []
-                for item in owner.replay_inputs:
-                    replacement = refreshed.get(id(item))
-                    boundary = boundaries.get(id(item))
-                    if replacement is None and boundary is not None:
-                        producer = boundary.provenance_spec
-                        nested = None if producer is None else completed[id(producer)]
-                        replacement = boundary.refreshed.model_copy(
-                            update={
-                                "provenance_spec": None
-                                if nested is None
-                                else nested.model_dump(mode="json")
-                            }
-                        )
-                    inputs.append(item if replacement is None else replacement)
-                completed[identity] = owner.with_replay_inputs(inputs)
-                continue
-            if identity in completed:
-                continue
-            pending.append((owner, True))
-            for item in reversed(owner.replay_inputs):
-                boundary = boundaries.get(id(item))
-                if (
-                    id(item) not in refreshed
-                    and boundary is not None
-                    and boundary.provenance_spec is not None
-                ):
-                    pending.append((boundary.provenance_spec, False))
-        return completed[id(current)]
+    def __init__(
+        self,
+        boundaries: list[ReplayInputBoundary],
+        capture: _CaptureInput | None,
+        input_store: ReplayStore | None,
+        collect_resolved: Sequence[ScriptInput] = (),
+    ) -> None:
+        self._capture = capture
+        self._input_store = input_store
+        self._collect_resolved = {id(item) for item in collect_resolved}
+        self.resolved: dict[int, xr.DataArray] = {}
+        self._inputs: dict[int, ScriptInput] = {}
+        self._producers: dict[int, ToolProvenanceSpec | None] = {}
+        self._events: dict[
+            str, list[tuple[ReplayInputBoundary, ToolProvenanceSpec | None]]
+        ] = {}
+        for boundary in boundaries:
+            self._events.setdefault(boundary.raw_key, []).append((boundary, None))
+            for key, source in boundary.sources:
+                self._events.setdefault(key, []).append((boundary, source))
+        self.keys = self._events.keys()
 
-    def on_value(key: str, data: xr.DataArray) -> None:
-        # Multiple slots can select different regions of this one producer.
-        # Share the raw checkpoint, leaving each selection independent.
+    def spec(self, spec: ToolProvenanceSpec) -> ToolProvenanceSpec:
+        if spec._recording is not None or not spec.replay_inputs:
+            return spec
+        return spec.with_replay_inputs(
+            [self._inputs.get(id(item), item) for item in spec.replay_inputs]
+        )
+
+    def accept(self, key: str, data: xr.DataArray) -> None:
+        uses = self._events[key]
+        # Different selections can share the same raw checkpoint.
         captured: dict[tuple[str, str | None], str] = {}
-        uses = events.get(key, ())
         for boundary, source in uses:
             identity = id(boundary.original)
             if source is None:
-                producer = (
-                    None
-                    if boundary.provenance_spec is None
-                    else rebuilt(boundary.provenance_spec)
+                self._inputs[identity] = self._start(
+                    boundary, data, captured if len(uses) > 1 else None
                 )
-                item = boundary.refreshed
-                if boundary.capture_raw or boundary.provenance_spec is not None:
-                    item = item.model_copy(
-                        update={
-                            "provenance_spec": None
-                            if producer is None
-                            else producer.model_dump(mode="json")
-                        }
-                    )
-                if boundary.sources and capture is not None:
-                    source_producers[identity] = (
-                        item.parsed_provenance_spec()
-                        if input_store is None
-                        else input_store.input_producer(item)
-                    )
-                if boundary.value_role == "resolved":
-                    if boundary.capture_resolved and capture is not None:
-                        selected = item.model_copy(
-                            update={
-                                "revision_id": item.resolved_revision_id,
-                                "source_spec": None,
-                                "fallback_role": "raw",
-                            }
-                        )
-                        selected_id = capture(
-                            data, selected, boundary.original.resolved_revision_id
-                        )
-                        item = item.model_copy(
-                            update={"resolved_revision_id": selected_id}
-                        )
-                    refreshed[identity] = item
-                    if collect_resolved:
-                        resolved_data[identity] = data.copy(deep=True)
-                    continue
-                item = item.model_copy(update={"resolved_revision_id": None})
-                if boundary.capture_raw and capture is not None:
-                    previous = boundary.original.revision_id
-                    # Keep file descriptions for checkpoint reuse. An inline
-                    # script already owns its code on the containing input.
-                    checkpoint = item
-                    if (
-                        boundary.original.provenance_spec is not None
-                        and producer is not None
-                        and producer.kind == "script"
-                    ):
-                        checkpoint = item.model_copy(update={"provenance_spec": None})
-                    # Inline programs can override the same recorded producer.
-                    if previous is None or len(uses) == 1:
-                        raw_id = capture(data, checkpoint, previous)
-                    else:
-                        slot = (
-                            previous,
-                            None if producer is None else producer.model_dump_json(),
-                        )
-                        if slot not in captured:
-                            captured[slot] = capture(data, checkpoint, previous)
-                        raw_id = captured[slot]
-                    item = item.model_copy(update={"revision_id": raw_id})
-                    if boundary.original.producer_revision_id is not None:
-                        item = item.model_copy(update={"provenance_spec": None})
-                if not boundary.sources:
-                    item = item.model_copy(
-                        update={"resolved_revision_id": item.revision_id}
-                    )
-                    if collect_resolved:
-                        resolved_data[identity] = data.copy(deep=True)
-                refreshed[identity] = item
-            else:
-                item = refreshed[identity]
-                previous = item.resolved_revision_id or item.revision_id
-                selected_id = None
-                if capture is not None:
-                    producer = compose_full_provenance(
-                        source_producers[identity], source
-                    )
-                    selected = item.model_copy(
-                        update={
-                            "revision_id": previous,
-                            "resolved_revision_id": None,
-                            "source_spec": None,
-                            "fallback_role": "raw",
-                            "provenance_spec": None
-                            if producer is None
-                            else producer.model_dump(mode="json"),
-                        }
-                    )
-                    selected_id = capture(
-                        data, selected, boundary.original.resolved_revision_id
-                    )
-                refreshed[identity] = item.model_copy(
+            elif self._capture is not None:
+                item = self._inputs[identity]
+                producer = compose_full_provenance(self._producers[identity], source)
+                selected = item.model_copy(
+                    update={
+                        "revision_id": item.resolved_revision_id or item.revision_id,
+                        "resolved_revision_id": None,
+                        "source_spec": None,
+                        "fallback_role": "raw",
+                        "provenance_spec": None
+                        if producer is None
+                        else producer.model_dump(mode="json"),
+                    }
+                )
+                selected_id = self._capture(
+                    data, selected, boundary.original.resolved_revision_id
+                )
+                self._inputs[identity] = item.model_copy(
                     update={"resolved_revision_id": selected_id}
                 )
-                if collect_resolved:
-                    resolved_data[identity] = data.copy(deep=True)
+            if identity in self._collect_resolved and (
+                not boundary.sources or source is boundary.sources[-1][1]
+            ):
+                self.resolved[identity] = data.copy(deep=True)
 
-    output = execute_replay_graph(
-        graph,
-        cache=cache,
-        routine_source=routine_source,
-        extension_loader_executor=extension_loader_executor,
-        authorize=authorize,
-        files=files,
-        _on_value=on_value,
-    )
-    return output, rebuilt(spec), resolved_data
+    def _start(
+        self,
+        boundary: ReplayInputBoundary,
+        data: xr.DataArray,
+        captured: dict[tuple[str, str | None], str] | None,
+    ) -> ScriptInput:
+        original = boundary.original
+        item = boundary.refreshed
+        producer = boundary.provenance_spec
+        if producer is not None:
+            producer = self.spec(producer)
+            item = item.model_copy(
+                update={"provenance_spec": producer.model_dump(mode="json")}
+            )
+        elif boundary.capture_raw:
+            item = item.model_copy(update={"provenance_spec": None})
+
+        if boundary.value_role == "resolved":
+            if not boundary.capture_resolved or self._capture is None:
+                return item
+            selected = item.model_copy(
+                update={
+                    "revision_id": item.resolved_revision_id,
+                    "source_spec": None,
+                    "fallback_role": "raw",
+                }
+            )
+            selected_id = self._capture(data, selected, original.resolved_revision_id)
+            return item.model_copy(update={"resolved_revision_id": selected_id})
+
+        if boundary.sources and self._capture is not None:
+            self._producers[id(original)] = (
+                item.parsed_provenance_spec()
+                if self._input_store is None
+                else self._input_store.input_producer(item)
+            )
+        item = item.model_copy(update={"resolved_revision_id": None})
+        if boundary.capture_raw and self._capture is not None:
+            # Keep file descriptions for checkpoint reuse. The containing input
+            # already stores the code of an inline script.
+            checkpoint = item
+            if (
+                original.provenance_spec is not None
+                and producer is not None
+                and producer.kind == "script"
+            ):
+                checkpoint = item.model_copy(update={"provenance_spec": None})
+            previous = original.revision_id
+            if previous is None or captured is None:
+                raw_id = self._capture(data, checkpoint, previous)
+            else:
+                # Inline programs can override the same recorded producer.
+                slot = (
+                    previous,
+                    None if producer is None else producer.model_dump_json(),
+                )
+                if slot not in captured:
+                    captured[slot] = self._capture(data, checkpoint, previous)
+                raw_id = captured[slot]
+            item = item.model_copy(update={"revision_id": raw_id})
+            if original.producer_revision_id is not None:
+                item = item.model_copy(update={"provenance_spec": None})
+        if boundary.sources:
+            return item
+        return item.model_copy(update={"resolved_revision_id": item.revision_id})
 
 
-def rebuild_script_provenance(
+def replay_with_inputs(
     spec: typing.Any,
     *,
     live_input_resolver: LiveInputResolver | None = None,
@@ -949,30 +905,23 @@ def rebuild_script_provenance(
     parsed = parse_tool_provenance_spec(spec)
     if parsed is None or parsed.kind != "script":
         raise ReplayGraphError("Selected provenance is not script-derived")
-    graph = compile_replay_graph(
+    program = _NativeProgram(
         parsed,
         live_input_resolver=live_input_resolver,
-        trusted_user_code=True,
         input_store=input_store,
-        structured_file_replay=True,
-    )
-    _validate_replay_graph_file_sources(graph)
-    data, rebuilt, _resolved = _execute_rebuilt_graph(
-        graph,
-        parsed,
         cache=cache,
-        routine_source=routine_source,
         extension_loader_executor=extension_loader_executor,
         files=files,
-        authorize=authorize,
-        capture=_capture_input_revision,
-        collect_resolved=False,
-        input_store=input_store,
+        validate=True,
     )
-    return data, rebuilt
+    capture = program.capture = _InputCapture(
+        program.input_boundaries, _capture_input_revision, input_store
+    )
+    data = program.evaluate(routine_source=routine_source, authorize=authorize)
+    return data, capture.spec(parsed)
 
 
-def rebuild_script_inputs(
+def resolve_script_inputs(
     script_inputs: Sequence[ScriptInput],
     *,
     live_input_resolver: LiveInputResolver | None = None,
@@ -1003,29 +952,22 @@ def rebuild_script_inputs(
         primary_input=names[0],
         script_inputs=tuple(script_inputs),
     )
-    graph = compile_replay_graph(
+    program = _NativeProgram(
         spec,
         live_input_resolver=resolve_live,
-        trusted_user_code=True,
         input_store=input_store,
-        structured_file_replay=True,
-    )
-    _validate_replay_graph_file_sources(graph)
-    _data, rebuilt, resolved = _execute_rebuilt_graph(
-        graph,
-        spec,
         cache=cache,
-        routine_source=routine_source,
         extension_loader_executor=extension_loader_executor,
-        authorize=authorize,
-        capture=_capture_input_revision,
-        collect_resolved=True,
         files=files,
-        input_store=input_store,
+        validate=True,
     )
+    capture = program.capture = _InputCapture(
+        program.input_boundaries, _capture_input_revision, input_store, script_inputs
+    )
+    program.evaluate(routine_source=routine_source, authorize=authorize)
     return (
-        {item.name: resolved[id(item)] for item in script_inputs},
-        rebuilt.script_inputs,
+        {item.name: capture.resolved[id(item)] for item in script_inputs},
+        capture.spec(spec).script_inputs,
     )
 
 
@@ -1213,7 +1155,7 @@ def replay_program(
         return capability
 
     revisions = store.stage() if store is not None else None
-    data, rebuilt_spec = rebuild_script_provenance(
+    data, rebuilt_spec = replay_with_inputs(
         spec,
         input_store=store,
         live_input_resolver=resolve,

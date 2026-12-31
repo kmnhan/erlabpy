@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import textwrap
+import io
+import tokenize
 import typing
 from dataclasses import dataclass
 
@@ -24,6 +25,19 @@ _CALCULATION_OPTIONS = (
     "use_numbagg",
     "use_opt_einsum",
 )
+
+
+def indent_code(code: str) -> str:
+    """Indent Python statements without adding spaces inside multiline tokens."""
+    continuation = {
+        line
+        for token in tokenize.generate_tokens(io.StringIO(code).readline)
+        for line in range(token.start[0] + 1, token.end[0] + 1)
+    }
+    return "\n".join(
+        f"    {line}" if line.strip() and i not in continuation else line
+        for i, line in enumerate(code.split("\n"), 1)
+    )
 
 
 @dataclass(frozen=True)
@@ -55,6 +69,4 @@ class ExecutionSettings:
         if not self.options:
             return statement
         options = ",\n".join(f"    {name}={value!r}" for name, value in self.options)
-        return f"with xr.set_options(\n{options},\n):\n" + textwrap.indent(
-            statement, "    "
-        )
+        return f"with xr.set_options(\n{options},\n):\n{indent_code(statement)}"

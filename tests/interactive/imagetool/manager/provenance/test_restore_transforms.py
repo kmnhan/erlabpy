@@ -2828,7 +2828,7 @@ def test_rebuild_script_preserves_recorded_file_input_twice(
 ):
     import functools
 
-    from erlab._provenance._execution import rebuild_script_provenance
+    from erlab._provenance._execution import replay_with_inputs
 
     scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"), name="scan")
     path = tmp_path / "scan.nc"
@@ -2853,7 +2853,7 @@ def test_rebuild_script_preserves_recorded_file_input_twice(
         )
         for attempt in range(2):
             staged = store.stage()
-            data, rebuilt = rebuild_script_provenance(
+            data, rebuilt = replay_with_inputs(
                 spec,
                 input_store=store,
                 _capture_input_revision=functools.partial(

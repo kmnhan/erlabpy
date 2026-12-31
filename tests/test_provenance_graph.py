@@ -2061,6 +2061,42 @@ def file_graph(tmp_path):
     return graph, path, load, reads
 
 
+def test_portable_reload_releases_intermediate_arrays(file_graph, monkeypatch):
+    import gc
+    import weakref
+
+    from erlab._provenance import _records
+    from erlab._provenance._document import RecordedHistory
+    from erlab._provenance._execution import reload_recorded_history
+    from erlab._provenance._files import _read_file
+    from erlab._provenance._operations import ArithmeticOperation
+
+    graph, path, load, _ = file_graph
+    monkeypatch.setattr(graph, "_read_file", _read_file)
+    graph.derive("scan", load)
+    offset = Recipe.bind(ArithmeticOperation.from_scalar("+", 1), Follow("scan"))
+    for _ in range(4):
+        root = graph.replace("scan", offset)
+    history = RecordedHistory.from_graph(graph, {root: "result"})
+    incoming = xr.DataArray([10.0, 20.0])
+    incoming.to_netcdf(path, engine="h5netcdf")
+    apply = _records.apply_operation
+    inputs = []
+
+    def observe(operation, data, **kwargs):
+        inputs.append(weakref.ref(data.data))
+        if len(inputs) == 4:
+            # The first input is a file checkpoint. Only the latest sum is needed.
+            gc.collect()
+            assert all(ref() is None for ref in inputs[1:-1])
+        return apply(operation, data, **kwargs)
+
+    monkeypatch.setattr(_records, "apply_operation", observe)
+    result, _ = reload_recorded_history(history, threshold_mb=0, authorize=None)
+    assert len(inputs) == 4
+    xr.testing.assert_identical(result, incoming + 4)
+
+
 def test_local_paste_uses_the_live_file_after_releasing_the_copied_result(file_graph):
     import gc
     from contextlib import ExitStack

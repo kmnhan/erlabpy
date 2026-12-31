@@ -41,9 +41,9 @@ from erlab._provenance._code import (
     _validate_script_replay_code,
 )
 from erlab._provenance._execution import (
+    _replay,
     can_reload_with_trusted_code,
     can_reload_without_trust,
-    execute_replay_graph,
     file_load_source_status,
     replay_file_provenance,
     replay_script_provenance,
@@ -189,7 +189,6 @@ from erlab._provenance._operations import (
 from erlab._provenance._recorded_code import _emit_recorded_lineage
 from erlab._provenance._records import DisplayFilter, script_input_declarations
 from erlab._provenance._replay import (
-    ReplayGraph,
     ReplayGraphError,
     ResolvedReplayInput,
     SelectedProvenanceScope,
@@ -2000,20 +1999,18 @@ def test_arithmetic_unary_expression_groups_input(symbol):
 def test_replay_aligns_operands_at_execution(ufunc):
     left = xr.DataArray([1, 2], coords={"x": [0, 1]})
     right = xr.DataArray([3, 4], coords={"x": [1, 2]})
-    graph = ReplayGraph()
-    a = graph.add_node("left", "live_input", payload={"data": left})
-    b = graph.add_node("right", "live_input", payload={"data": right})
     operation = (
         UfuncOperation(name="subtract") if ufunc else ArithmeticOperation(symbol="-")
     )
-    graph.output_key = graph.add_node(
-        "difference",
-        "operation",
-        parents=(a, b),
-        payload={"operation": operation, "input_bindings": (("other", b),)},
+    spec = recipe(
+        ReplayStep(operation=operation, input_bindings={"other": "right"}),
+        start_label="Subtract",
+        active_name="difference",
+        script_inputs=(ScriptInput(name="left"), ScriptInput(name="right")),
+        primary_input="left",
     )
     with xr.set_options(arithmetic_join="inner"):
-        actual = execute_replay_graph(graph)
+        actual = replay_script_provenance(spec, {"left": left, "right": right})
     xr.testing.assert_identical(actual, xr.DataArray([-1], coords={"x": [1]}))
 
 
@@ -8909,14 +8906,14 @@ def test_selected_primary_display_does_not_claim_raw_revision(tmp_path, with_fal
 
     assert all(row.revision_id != "raw-revision" for row in rows)
     assert all(row.on_primary_chain for row in rows)
-    graph = compile_replay_graph(
+    result = _replay(
         spec,
         live_input_resolver=(
             None if with_fallback else lambda item: ResolvedReplayInput(raw, item)
         ),
     )
     expected = raw.isel(x=slice(0, 2)).mean("y")
-    xr.testing.assert_identical(execute_replay_graph(graph), expected)
+    xr.testing.assert_identical(result, expected)
     assert expected.sizes["x"] != raw.sizes["x"]
     if with_fallback:
         code = spec.display_code()
@@ -8988,15 +8985,14 @@ def test_replay_cache_uses_resolved_input_revision() -> None:
         resolved_input = spec.script_inputs[0].model_copy(
             update={"revision_id": revision}
         )
-        graph = compile_replay_graph(
+        result = _replay(
             spec,
             live_input_resolver=lambda _, data=data, resolved_input=resolved_input: (
                 ResolvedReplayInput(data, resolved_input)
             ),
+            cache=replay_cache,
         )
-        xr.testing.assert_identical(
-            execute_replay_graph(graph, cache=replay_cache), data.mean("x")
-        )
+        xr.testing.assert_identical(result, data.mean("x"))
 
 
 def test_script_input_dependency_refs_recurse_and_rebase() -> None:
@@ -12262,26 +12258,19 @@ def test_model_fit_operation_replays_fixed_and_expression_parameters() -> None:
     assert entries[0].code == "2 * c2"
     assert entries[0].context["parameter"] == "c1"
 
-    def replay_graph(*, legacy_trusted: bool = False) -> ReplayGraph:
-        graph = ReplayGraph(trusted_user_code=legacy_trusted)
-        input_key = graph.add_node("input", "live_input", payload={"data": data})
-        graph.output_key = graph.add_node(
-            "fit",
-            "operation",
-            parents=(input_key,),
-            payload={"operation": operation},
-        )
-        return graph
-
-    for graph in (replay_graph(), replay_graph(legacy_trusted=True)):
+    fit = recipe(
+        ReplayStep(operation=operation),
+        start_label="Fit scan",
+        active_name=operation.preferred_replay_output_name(),
+        script_inputs=(ScriptInput(name="data"),),
+        primary_input="data",
+    )
+    for trusted in (False, True):
         with pytest.raises(ReplayGraphError, match="not trusted"):
-            execute_replay_graph(graph)
+            _replay(fit, external_inputs={"data": data}, trusted_user_code=trusted)
 
     xr.testing.assert_identical(
-        execute_replay_graph(
-            replay_graph(legacy_trusted=True),
-            authorize=_authorize_execution,
-        ),
+        replay_script_provenance(fit, {"data": data}, authorize=_authorize_execution),
         expected,
     )
 

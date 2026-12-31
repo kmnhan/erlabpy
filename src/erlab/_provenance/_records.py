@@ -783,6 +783,7 @@ class Application:
         values: Mapping[str, xr.DataArray],
         *,
         authorization: object | None = None,
+        parent_data: xr.DataArray | None = None,
         routine_source: RoutineSource | None = None,
     ) -> xr.DataArray:
         from erlab._provenance._model import operation_context
@@ -794,6 +795,7 @@ class Application:
                 values[primary],
                 inputs={origin.slot: values[node] for origin, node in others},
                 authorization=authorization,
+                parent_data=parent_data,
                 routine_source=routine_source,
             )
             if not isinstance(result, xr.DataArray):

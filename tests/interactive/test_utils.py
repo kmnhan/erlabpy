@@ -25,7 +25,7 @@ from qtpy import PYQT6, QtCore, QtGui, QtTest, QtWidgets
 import erlab.interactive._plot_state
 import erlab.interactive.colors
 import erlab.interactive.utils
-from erlab._provenance._execution import rebuild_script_inputs
+from erlab._provenance._execution import resolve_script_inputs
 from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
@@ -6138,7 +6138,7 @@ def test_tool_window_legacy_input_fallback_replays_source_transform_once(
 
     restored = erlab.interactive.utils.ToolWindow.from_dataset(saved)
     qtbot.addWidget(restored)
-    resolved, _refreshed = rebuild_script_inputs(restored.script_inputs)
+    resolved, _refreshed = resolve_script_inputs(restored.script_inputs)
 
     xr.testing.assert_identical(resolved["data"], expected)
     assert restored.script_inputs[0].input_version == 2
@@ -6796,7 +6796,7 @@ def test_standalone_profile_child_replays_source_selection_once(
         assert captured.input_version == 2
         assert captured.fallback_role == "raw"
         assert captured.parsed_provenance_spec() == parent.provenance_spec
-        resolved, _refreshed = rebuild_script_inputs(child.script_inputs)
+        resolved, _refreshed = resolve_script_inputs(child.script_inputs)
         xr.testing.assert_identical(resolved["data"], expected)
         exported = script(
             start_label="Use selected input",

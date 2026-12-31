@@ -1349,12 +1349,7 @@ class _DetailsPanelController:
     ) -> str | None:
         if isinstance(scopes, SelectedSteps):
             return scopes.code()
-        return (
-            selected_provenance_code(
-                scopes, input_store=self._manager._provenance_revisions
-            )
-            or None
-        )
+        return selected_provenance_code(scopes) or None
 
     def _can_copy_selection(self) -> bool:
         try:
