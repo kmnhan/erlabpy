@@ -2155,13 +2155,13 @@ def test_deferred_managed_self_rerun_publication_order(
         assert not manager._operations.graph.has_pending_refreshes
 
 
-@pytest.mark.parametrize("manual_reload", [False, True])
+@pytest.mark.parametrize("manual_update", [False, True])
 def test_deferred_managed_self_rerun_respects_disabled_auto_update(
     qtbot,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
     ],
-    manual_reload: bool,
+    manual_update: bool,
 ) -> None:
     data = xr.DataArray([1.0, 2.0], dims="x", name="data")
     weights = xr.DataArray([10.0, 20.0], dims="x", name="weights")
@@ -2197,15 +2197,14 @@ def test_deferred_managed_self_rerun_respects_disabled_auto_update(
         )
 
         source._set_source_auto_update(False)
-        if manual_reload:
-            success, _ = manager._operations.graph.request_reloads(
-                (source_uid,), continuations=(target_uid,)
+        if manual_update:
+            assert not manager._lineage_controller._refresh_source_chain_to_uid(
+                target_uid
             )
-            assert not success
 
         source.finish_deferred_update()
 
-        if not manual_reload:
+        if not manual_update:
             wait_for_idle_work(qtbot, manager)
             assert source.update_calls == 1
             assert source.source_state == "stale"
@@ -5562,8 +5561,9 @@ def test_deferred_callback_checks_files_before_accepting_reload(
             xr.testing.assert_identical(child.tool_data, scan + 2 * weights)
 
 
+@pytest.mark.parametrize("through_child", [False, True])
 def test_manual_reload_waits_for_pending_callback(
-    manager_context, qtbot, tmp_path, monkeypatch
+    manager_context, qtbot, tmp_path, monkeypatch, through_child
 ):
     path, weights_path = tmp_path / "data.nc", tmp_path / "weights.nc"
     with manager_context() as manager:
@@ -5573,6 +5573,9 @@ def test_manual_reload_waits_for_pending_callback(
         uid = manager.add_childtool(
             tool, script_inputs={"data": 0, "weights": 1}, show=False
         )
+        child = _ManagedUnaryTool(scan + weights)
+        manager.add_childtool(child, script_inputs={"data": uid}, show=False)
+        tool._set_source_auto_update(False)
         (scan + 10).to_netcdf(path, engine="h5netcdf")
         (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
         assert manager._node_for_target(0).reload_source_data()
@@ -5582,15 +5585,19 @@ def test_manual_reload_waits_for_pending_callback(
 
         reads = _track_scan_reads(manager, monkeypatch)
         monkeypatch.setattr(lineage, "confirm_disk_reload", lambda windows, files: True)
-        tool.reload_data_action.trigger()
+        (child if through_child else tool).reload_data_action.trigger()
         assert not reads
         tool.finish_deferred_update()
         manager._flush_idle_work(force=True)
         assert sorted(reads) == sorted((str(path), str(weights_path)))
         xr.testing.assert_identical(tool.pending_inputs["weights"], weights + 100)
         tool.finish_deferred_update()
+        manager._flush_idle_work(force=True)
         xr.testing.assert_identical(tool.tool_data, (scan + 10) + (weights + 100))
         assert tool.source_state == "fresh"
+        if through_child:
+            assert child.update_calls == 1
+            xr.testing.assert_identical(child.tool_data, (scan + 10) + (weights + 100))
         assert not manager._operations.graph.has_pending_refreshes
 
 

@@ -7928,11 +7928,19 @@ renderer use or file verification failed their tests in temporary copies.
 The 19 controls passed.
 
 Replay, provenance and clipboard checks passed 1,416 cases on PyQt6.
-All 422 dependency cases passed in five groups on PyQt6. The earlier
-420 cases passed together on PySide6. Both bindings passed the 36
+Earlier dependency checks passed 422 cases in five groups on PyQt6
+and 420 cases together on PySide6. Both bindings passed the 36
 focused cases and the three batch file replacement cases. CI on the
 intermediate push identified two old test patches and one benchmark
 constructor. Updated all three. Ruff, mypy and the partition check passed.
+
+The single-process dependency run then exposed a test that requested
+a disk Reload on two in-memory arrays while a tool was busy. It passed
+only when the queue lost the Reload request. Use Update on the dependent
+window for that case. Test disk Reload separately through both the
+busy tool and its child with Auto off. Verify two reads, the changed
+weights and one child update. All 12 affected cases passed on both
+Qt bindings.
 
 **Performance against the baseline.** With 1,000 and 10,000 entries,
 both revisions made five visits and four evaluations. Retained bytes
