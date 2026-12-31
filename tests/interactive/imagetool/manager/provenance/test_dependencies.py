@@ -12262,16 +12262,22 @@ def test_reload_sum_of_original_and_rechunked_duplicate(
                 assert tools[1].data.chunks == duplicate.chunks
             code = copy_full_code_for_uid(monkeypatch, manager, tools[2].uid)
             check_sum(tools[2].data, code, "derived")
+            # Update must retain the storage accepted by Reload even at threshold 0.
+            assert manager._operations.update(tools[2].uid)
+            xr.testing.assert_identical(tools[2].data, expected)
+            assert tools[2].data.chunks == expected.chunks
             return
 
     tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
     qtbot.addWidget(tool)
     replacement.replace(path)
-    erlab.interactive.options[option] = 1
-    with qtbot.waitSignal(tool.slicer_area.sigDataChanged):
-        tool.slicer_area.reload()
-    spec = tool.provenance_spec
-    check_sum(tool.slicer_area.displayed_data, spec.display_code(), spec.active_name)
+    area = tool.slicer_area
+    for _ in range(2):
+        erlab.interactive.options[option] = 1
+        with qtbot.waitSignal(area.sigDataChanged):
+            area.reload()
+        spec = tool.provenance_spec
+        check_sum(area.displayed_data, spec.display_code(), spec.active_name)
 
 
 @pytest.mark.parametrize("chunked", [0, 1], ids=["original", "duplicate"])
