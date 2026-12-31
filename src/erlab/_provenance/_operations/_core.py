@@ -100,35 +100,6 @@ class PythonOperation(ToolProvenanceOperation):
     def derivation_entry(self) -> DerivationEntry:
         return DerivationEntry(self.derivation_label(), self.code, copyable=True)
 
-    def expression_code_with_inputs(
-        self,
-        input_name: str,
-        inputs: Mapping[str, str],
-        *,
-        source_name: str | None = None,
-    ) -> str:
-        from erlab._provenance._code import (
-            _replace_code_identifiers,
-            _simplify_display_code,
-        )
-
-        # Show a single expression with its notebook names. A block that
-        # writes to its inputs or creates local variables needs its own scope.
-        names = {"data": input_name, **inputs}
-        *aliases, statement = ast.parse(_simplify_display_code(self._statements())).body
-        for alias in aliases:
-            match alias:
-                case ast.Assign(
-                    targets=[ast.Name(id=name)], value=ast.Name(id=source)
-                ) if source in names:
-                    names[name] = names[source]
-                case _:
-                    raise NotImplementedError
-        match statement:
-            case ast.Assign(targets=[ast.Name(id="result")], value=expr):
-                return _replace_code_identifiers(ast.unparse(expr), names)
-        raise NotImplementedError
-
     def _statement_replay_code_with_inputs(
         self,
         input_name: str,

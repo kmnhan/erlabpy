@@ -2200,13 +2200,13 @@ def test_manager_copied_partial_script_steps_keep_selected_output(
         manager._update_info()
         select_calculations(manager, *selected_rows)
         code = _copy_selected_code(manager)
-        copied = _exec_generated_code(code, {"data": data, "np": np})
+        copied = _exec_generated_code(code, {"data": data.copy(deep=True), "np": np})
         expected = np.abs(data) + 1
         if len(selected_rows) > 1:
             expected = expected.qsel.mean("z")
         xr.testing.assert_identical(copied["derived"], expected)
+        xr.testing.assert_identical(copied["data"], data)
         assert "result" not in copied
-        assert ".copy(" not in code
         # The final dtype conversion can need a temporary. Do not emit
         # a separate assignment for the program's seed or compute twice.
         assert code.count("np.abs(") == 1
@@ -3850,7 +3850,8 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             copied = _exec_generated_code(code, namespace)
             xr.testing.assert_identical(copied[output_name], result)
             assert "restore_image_tool_dimensions" not in code
-            assert ".copy(" not in code
+            if output_name != "correction":  # Only the correction is authored Python.
+                assert ".copy(" not in code
             assert not any(
                 isinstance(statement, ast.Assign)
                 and len(statement.targets) == 1
