@@ -7735,6 +7735,51 @@ work at 1,000 and 10,000 entries and incremental visibility saves at 64,
 384 and 1,536 inputs against the starting commit. Run the changed workflows
 under PyQt6 and PySide6, the repository checks and CI.
 
+#### Section 82 results
+
+The independent tests reproduced all nine failures on `26db0e71b`.
+The tests compare results with xarray and execute the exported code. In
+separate copies, applying one view's filter to both copies failed 36
+cases, dropping a destination failed four, and exchanging two operands
+failed four. A further 256 combinations of edits, live and pinned inputs,
+filters, axis order and update commands matched the reference.
+
+Review added checks for partial Paste when two targets would create a
+cycle, edits before a file reduction, and confirmation of mixed selections.
+A five-dimensional HDF5 scan reads only the selected plane. Editing the
+selection leaves the input lazy. The tests also check that a superseded
+request reads no files and that an obsolete loader does not block Reload.
+
+On macOS with PyQt6 offscreen, one file supplied branches of four additions
+or one chain. The timings below run from the Manager action to the request
+for confirmation. Cancel prevented I/O. Values are medians in ms for
+`26db0e71b` (three trials) and `911ce6fb2` (eleven trials). The number
+of workspace scans fell from one per selected result to zero.
+
+| Results | Branches before | Branches after | Chain before | Chain after |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 15.83 | 0.23 | 43.10 | 0.23 |
+| 32 | 61.38 | 0.42 | 322.72 | 0.40 |
+| 64 | 260.14 | 0.75 | 2,426.22 | 0.76 |
+
+The [graph benchmark](../../scripts/benchmarks/provenance/graph.py)
+visited five entries and evaluated four at 1,000 and at 10,000 entries
+on both builds. The [visibility benchmark](../../scripts/benchmarks/provenance/display.py)
+used 64 signed results, four warmup saves and 64 timed saves per case.
+Every save took the incremental path. These medians include completion
+of the write.
+
+| Inputs | Recorded before (ms) | Recorded after (ms) | Live before (ms) | Live after (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 3.51 | 3.86 | 3.54 | 3.87 |
+| 384 | 4.40 | 2.97 | 3.89 | 4.10 |
+| 1,536 | 3.73 | 3.22 | 4.34 | 4.09 |
+
+The p95 for 64 live inputs rose from 4.16 to 14.44 ms in this run.
+In a second comparison with 128 pairs and alternating save order, the
+corresponding p95 values were 6.46 and 6.52 ms. The workload and machine
+affect these timings. The tests enforce the work counts.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
