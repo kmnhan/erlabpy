@@ -262,34 +262,46 @@ def test_reopened_results_share_unchanged_chunked_scan(
 
 
 @pytest.mark.parametrize("menu", ["imagetool", "manager"])
+@pytest.mark.parametrize("pair", [False, True], ids=["scalar", "two-files"])
 def test_detached_arithmetic_reload_confirms_before_reading(
-    manager_context, qtbot, tmp_path, monkeypatch, menu
+    manager_context, qtbot, tmp_path, monkeypatch, menu, pair
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
     path = tmp_path / "scan.h5"
     scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"), name="scan")
     scan.to_netcdf(path, engine="h5netcdf")
+    paths = [path]
+    factor = scan + 3 if pair else 3
+    if pair:
+        paths.append(tmp_path / "factor.h5")
+        factor.to_netcdf(paths[1], engine="h5netcdf")
     with manager_context() as manager:
-        open_netcdf_scans(qtbot, manager, [path])
+        open_netcdf_scans(qtbot, manager, paths)
         tools = ToolsNamespace(manager)
-        tools.itool(tools[0] * 3, manager=True, execute=False)
+        result = len(paths)
+        tools.itool(
+            tools[0] * (tools[1] if pair else factor), manager=True, execute=False
+        )
         changed = (scan + 10).assign_coords(x=[1.0, 2.0, 3.0])
         changed.to_netcdf(path, engine="h5netcdf")
         lineage = manager._lineage_controller
         monkeypatch.setattr(
             lineage, "_prompt_incompatible_reload_commit", lambda _: "new"
         )
-        tools[1].tool.slicer_area.reload()
+        tools[result].tool.slicer_area.reload()
         graph = manager._operations.graph
-        fork = tools[2]
+        fork = tools[result + 1]
         assert not graph.followed_entries(fork.uid)
-        xr.testing.assert_identical(fork.data, changed * 3)
+        xr.testing.assert_identical(fork.data, changed * factor)
         latest = changed - 7
         latest.to_netcdf(path, engine="h5netcdf")
+        new_factor = factor + 2 if pair else factor
+        if pair:
+            new_factor.to_netcdf(paths[1], engine="h5netcdf")
         if menu == "manager":
             manager.tree_view.clearSelection()
-            select_tools(manager, [2])
+            select_tools(manager, [result + 1])
             manager._update_actions()
             action = manager.reload_action
         else:
@@ -303,16 +315,23 @@ def test_detached_arithmetic_reload_confirms_before_reading(
         monkeypatch.setattr(graph, "_read_file", read)
         monkeypatch.setattr(lineage, "confirm_disk_reload", confirm)
         action.trigger()
-        confirm.assert_called_once_with((fork.uid,), (str(path),))
+        confirm.assert_called_once()
+        windows, files = confirm.call_args.args
+        assert windows == (fork.uid,)
+        assert sorted(files) == sorted(map(str, paths))
         read.assert_not_called()
-        xr.testing.assert_identical(fork.data, changed * 3)
+        xr.testing.assert_identical(fork.data, changed * factor)
         confirm.return_value = True
         action.trigger()
         assert confirm.call_count == 2
-        read.assert_called_once()
-        xr.testing.assert_identical(fork.data, latest * 3)
+        assert sorted(call.args[0].path for call in read.call_args_list) == sorted(
+            files
+        )
+        xr.testing.assert_identical(fork.data, latest * new_factor)
         xr.testing.assert_identical(tools[0].data, scan)
-        xr.testing.assert_identical(tools[1].data, scan * 3)
+        xr.testing.assert_identical(tools[result].data, scan * factor)
+        if pair:
+            xr.testing.assert_identical(tools[1].data, factor)
         assert not graph.followed_entries(fork.uid)
 
 

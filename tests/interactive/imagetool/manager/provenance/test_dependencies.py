@@ -5407,6 +5407,47 @@ def test_callback_reload_confirms_both_files_before_reading(
             assert tool.source_state == "fresh"
 
 
+@pytest.mark.parametrize("callback", [False, True], ids=["native", "callback"])
+def test_reload_stops_if_an_operand_is_replaced_during_confirmation(
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog, callback
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, tmp_path / "scan.nc")
+        weights = _open_scan(manager, qtbot, tmp_path / "weights.nc")
+        tools = ToolsNamespace(manager)
+        if callback:
+            tool = _ManagedSumTool(scan, weights)
+            manager.add_childtool(
+                tool, script_inputs={"data": 0, "weights": 1}, show=False
+            )
+            action = tool.reload_data_action
+        else:
+            tools.itool(tools[0] + tools[1], manager=True, execute=False)
+            action = tools[2].tool.slicer_area.reload_act
+
+        reads = _track_scan_reads(manager, monkeypatch)
+        incoming = weights + 30
+
+        def replace(box):
+            assert "scan.nc" in box.informativeText()
+            assert "weights.nc" in box.informativeText()
+            assert not reads
+            tools[1].replace(incoming)
+
+        accept_dialog(action.trigger, pre_call=replace)
+        assert not reads
+        xr.testing.assert_identical(tools[0].data, scan)
+        xr.testing.assert_identical(tools[1].data, incoming)
+        if callback:
+            assert tool.source_state == "stale"
+            xr.testing.assert_identical(tool.tool_data, scan + weights)
+        else:
+            assert manager._operations.graph.is_stale(tools[2].uid)
+            xr.testing.assert_identical(tools[2].data, scan + weights)
+
+
 def test_callback_reloads_a_scan_once_for_direct_and_earlier_inputs(
     manager_context, qtbot, tmp_path, monkeypatch
 ):
