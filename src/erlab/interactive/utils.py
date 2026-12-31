@@ -5455,7 +5455,8 @@ class ToolWindow(StatefulWindow[M], metaclass=_ToolWindowMeta):
         try:
             self._commit_source_refresh(transaction)
         except Exception as exc:
-            self.abort_source_refresh(resume_pending=False)
+            # A rejected read can have a newer confirmed Reload waiting.
+            self.abort_source_refresh(resume_pending=self._managed_node is not None)
             if isinstance(exc, CancelledError):
                 return False
             raise

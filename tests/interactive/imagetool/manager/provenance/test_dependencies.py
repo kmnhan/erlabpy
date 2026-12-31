@@ -5644,8 +5644,9 @@ def test_selected_callbacks_share_a_deferred_parent(
 
 
 @pytest.mark.parametrize("later", ["parent", "same child", "sibling"])
+@pytest.mark.parametrize("replace_file", [False, True])
 def test_later_reload_releases_waiting_children_once(
-    manager_context, qtbot, tmp_path, monkeypatch, later
+    manager_context, qtbot, tmp_path, monkeypatch, later, replace_file
 ):
     path, weights_path = tmp_path / "scan.nc", tmp_path / "weights.nc"
     with manager_context() as manager:
@@ -5668,8 +5669,13 @@ def test_later_reload_releases_waiting_children_once(
         )
         reads = _track_scan_reads(manager, monkeypatch)
         (scan + 10).to_netcdf(path, engine="h5netcdf")
+        errors = []
+        monkeypatch.setattr(manager._operations.graph, "_update_failed", errors.append)
         children[0].reload_data_action.trigger()
         assert parent.pending_inputs is not None
+        if replace_file:
+            scan = scan + 20
+            (scan + 10).to_netcdf(path, engine="h5netcdf")
         target = {"parent": parent, "same child": children[0], "sibling": children[1]}[
             later
         ]
@@ -5685,6 +5691,7 @@ def test_later_reload_releases_waiting_children_once(
         files = {str(path), str(weights_path)}
         assert reviews == [files, files]
         assert sorted(reads) == sorted([*files, *files])
+        assert [type(error) for error in errors] == ([OSError] if replace_file else [])
         assert children[0].update_calls == 1
         assert children[1].update_calls == int(later == "sibling")
         xr.testing.assert_identical(children[0].tool_data, scan + 10 + weights)

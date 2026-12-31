@@ -10459,8 +10459,12 @@ class ProvenanceGraph:
             if not current.source_refresh_queued(uid, uid):
                 request.accept((uid,), files)
                 for waiting in current._pending_refreshes.get(uid, {}).values():
-                    if waiting.request is not request:
-                        waiting.request.accept((uid,), files)
+                    if (prior := waiting.request) is not request:
+                        # A later gesture replaced this parent and any shared
+                        # inputs it reread. Keep receipts for independent inputs.
+                        prior.done.add(uid)
+                        for key in prior.done.intersection(request.reads):
+                            prior.reads[key] = request.reads[key]
 
         files.verify()
         # The callback now has these inputs. Only a later change needs Auto.
