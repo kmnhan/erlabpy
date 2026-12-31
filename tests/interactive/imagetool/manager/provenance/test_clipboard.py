@@ -2734,6 +2734,104 @@ def test_paste_selects_auxiliary_plane_once(
             )
 
 
+@pytest.mark.parametrize(
+    "index", [{"z": 1}, {"x": slice(None, None, -1)}], ids=["plane", "reverse"]
+)
+def test_paste_uses_saved_selection_after_source_closes(
+    manager_context, monkeypatch, index
+):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    stack = xr.DataArray(np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"))
+    selected = stack.isel(index)
+    scan = xr.full_like(selected, 50)
+    target = scan + 7
+    with manager_context() as manager:
+        for data in (scan, stack):
+            manager.add_imagetool(_history_window(data), show=False)
+        capture = manager._lineage_controller._script_input_for_node
+        correction = capture(
+            manager._node_for_target(1),
+            name="correction",
+            source_spec=full_data(IselOperation(kwargs=index)),
+        )
+        saved = manager._provenance_revisions.add(selected)
+        program = script(
+            start_label="Subtract correction",
+            active_name="corrected",
+            primary_input="data",
+            script_inputs=(
+                capture(manager._node_for_target(0), name="data"),
+                correction.model_copy(update={"resolved_revision_id": saved}),
+            ),
+            steps=(
+                ReplayStep(
+                    operation=ArithmeticOperation(symbol="-"),
+                    input_bindings={"other": "correction"},
+                ),
+            ),
+        )
+        result = manager.add_imagetool(
+            _history_window(scan - selected), provenance_spec=program, show=False
+        )
+        manager._set_metadata_node(manager._node_for_target(result))
+        select_calculations(manager, 0)
+        copied, payload = _replay_selected_copy(manager, target, correction=stack)
+        xr.testing.assert_identical(copied["corrected"], target - selected)
+        manager._remove_imagetool(1)
+        destination = manager.add_imagetool(_history_window(target), show=False)
+        monkeypatch.setattr(
+            manager._provenance_edit_controller,
+            "_show_failed",
+            lambda _title, exc, **kwargs: pytest.fail(str(exc)),
+        )
+        manager.tree_view.clearSelection()
+        pasted = _paste_copied_steps(manager, destination, payload)
+        xr.testing.assert_identical(pasted, target - selected)
+
+
+@pytest.mark.parametrize("rows", [(0, 1), (1,)], ids=["whole", "concat"])
+def test_copy_steps_reuses_rebound_input(manager_context, rows):
+    scan = _provenance_paste_test_data().isel(z=0)
+    target = scan + 7
+    concat = ConcatOperation(input_count=2, dim="repeat")
+    program = script(
+        start_label="Repeat the filtered scan",
+        active_name="repeated",
+        primary_input="data",
+        script_inputs=(ScriptInput(name="data"),),
+        steps=(
+            ReplayStep(operation=GaussianFilterOperation(sigma={"x": 1.0})),
+            ReplayStep(operation=concat, input_bindings={"other_0": "data"}),
+        ),
+    )
+    filtered = erlab.analysis.image.gaussian_filter(scan, sigma={"x": 1.0})
+    with manager_context() as manager:
+        result = manager.add_imagetool(
+            _history_window(xr.concat([filtered, filtered], **concat.kwargs)),
+            provenance_spec=program,
+            show=False,
+        )
+        manager._set_metadata_node(manager._node_for_target(result))
+        select_calculations(manager, *rows)
+        copied, payload = _replay_selected_copy(manager, target)
+        value = (
+            erlab.analysis.image.gaussian_filter(target, sigma={"x": 1.0})
+            if 0 in rows
+            else target
+        )
+        expected = xr.concat([value, value], **concat.kwargs)
+        if 0 in rows:
+            xr.testing.assert_identical(
+                replay_script_provenance(program, {"data": target}), expected
+            )
+        destination = manager.add_imagetool(_history_window(target), show=False)
+        manager.tree_view.clearSelection()
+        pasted = _paste_copied_steps(manager, destination, payload)
+        xr.testing.assert_identical(pasted, expected)
+        xr.testing.assert_identical(copied["repeated"], expected)
+
+
 def test_paste_keeps_separate_selections_from_one_stack(manager_context):
     from erlab._provenance._operations import ArithmeticOperation
 
@@ -4248,6 +4346,38 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
         xr.testing.assert_identical(
             manager._node_for_target(target).data_for_role("source"), target_expected
         )
+
+
+@pytest.mark.parametrize("alias", ["seed", "step", "inline"])
+def test_tool_copy_preserves_private_python_alias(qtbot, alias):
+    source = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    assignment = "corrected = data"
+    update = "corrected += 1\ncorrected = corrected - data"
+    operations = []
+    if alias == "step":
+        operations.append(ScriptCodeOperation(label="Use scan", code=assignment))
+    elif alias == "inline":
+        update = f"{assignment}\n{update}"
+    program = script(
+        *operations,
+        ScriptCodeOperation(label="Subtract input", code=update),
+        start_label="Correct scan",
+        seed_code=assignment if alias == "seed" else None,
+        active_name="corrected",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+    tool = erlab.interactive.utils.ToolWindow()
+    qtbot.addWidget(tool)
+    caller = source.copy()
+    copied = _exec_generated_code(tool._copy_provenance_code(program), {"data": caller})
+    replayed = replay_script_provenance(
+        program, {"data": source}, authorize=_authorize_execution
+    )
+    # Both names refer to the same working array, including after +=.
+    expected = xr.zeros_like(source)
+    xr.testing.assert_identical(replayed, expected)
+    xr.testing.assert_identical(copied["corrected"], expected)
+    xr.testing.assert_identical(caller, source)
 
 
 @pytest.mark.parametrize("function_scope", [None, "default", "global"])

@@ -5561,6 +5561,87 @@ def test_deferred_callback_checks_files_before_accepting_reload(
             xr.testing.assert_identical(child.tool_data, scan + 2 * weights)
 
 
+@pytest.mark.parametrize("auto", [False, True])
+@pytest.mark.parametrize("selection", ["parent-and-child", "siblings", "independent"])
+def test_selected_callbacks_share_a_deferred_parent(
+    manager_context, qtbot, tmp_path, monkeypatch, selection, auto
+):
+    path, weights_path = tmp_path / "scan.nc", tmp_path / "weights.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        weights = _open_scan(manager, qtbot, weights_path)
+        parent = _DeferredManagedSumTool(scan + weights)
+        uid = manager.add_childtool(
+            parent, script_inputs={"data": 0, "weights": 1}, show=False
+        )
+        node = manager._child_node(uid)
+        before = node.snapshot_token
+        child = _ManagedUnaryTool(parent.tool_data)
+        child_uid = manager.add_childtool(
+            child, script_inputs={"data": uid}, show=False
+        )
+        files = {str(path), str(weights_path)}
+        if selection == "siblings":
+            sibling = _ReloadCountingManagedSumTool(parent.tool_data + weights)
+            sibling_uid = manager.add_childtool(
+                sibling, script_inputs={"data": uid, "weights": 1}, show=False
+            )
+            sibling._set_source_auto_update(auto)
+        elif selection == "independent":
+            other_path = tmp_path / "other.nc"
+            other = _open_scan(manager, qtbot, other_path) + 200
+            other.to_netcdf(other_path, engine="h5netcdf")
+            files.add(str(other_path))
+        parent._set_source_auto_update(auto)
+        child._set_source_auto_update(auto)
+
+        (scan + 10).to_netcdf(path, engine="h5netcdf")
+        (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
+        reviews, publications = [], []
+        reads = _track_scan_reads(manager, monkeypatch)
+
+        def confirm(windows, files):
+            reviews.append((set(files), reads.copy()))
+            return True
+
+        monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        child.sigDataChanged.connect(
+            lambda: publications.append(child.script_inputs[0])
+        )
+        manager.tree_view.clearSelection()
+        if selection == "independent":
+            select_tools(manager, [2])
+        else:
+            select_child_tool(manager, sibling_uid if selection == "siblings" else uid)
+        select_child_tool(manager, child_uid)
+        manager._update_actions()
+        assert manager.reload_action.isEnabled()
+        manager.reload_action.trigger()
+        assert parent.pending_inputs is not None
+        assert child.update_calls == 0
+        if selection == "independent":
+            xr.testing.assert_identical(fetch(2), other)
+        parent.finish_deferred_update()
+        wait_for_idle_work(qtbot, manager)
+
+        expected = (scan + 10) + (weights + 100)
+        xr.testing.assert_identical(parent.tool_data, expected)
+        xr.testing.assert_identical(child.tool_data, expected)
+        assert node.snapshot_token != before
+        (accepted,) = publications
+        assert accepted.node_snapshot_token == node.snapshot_token
+        assert accepted.revision_id == node.current_revision_id
+        assert child.update_calls == parent.update_calls == 1
+        assert child.source_state == parent.source_state == "fresh"
+        if selection == "siblings":
+            xr.testing.assert_identical(sibling.tool_data, expected + (weights + 100))
+            assert sibling.update_calls == 1
+            assert sibling.source_state == "fresh"
+        assert reviews == [(files, [])]
+        assert sorted(reads) == sorted(files)
+        assert not manager._operations.graph.has_pending_refreshes
+
+
 @pytest.mark.parametrize("through_child", [False, True])
 def test_manual_reload_waits_for_pending_callback(
     manager_context, qtbot, tmp_path, monkeypatch, through_child
@@ -12987,6 +13068,9 @@ def test_external_selection_declared_before_first_read(manager_context, monkeypa
         ("nested", "abort"),
         ("manager-with-editor", "synchronous"),
         ("manager-with-editor", "worker"),
+        ("manager-with-result", "synchronous"),
+        ("manager-with-result", "worker"),
+        ("manager-with-result", "auto"),
     ],
 )
 def test_callback_reload_resumes_after_worker_with_second_file(
@@ -13016,6 +13100,18 @@ def test_callback_reload_resumes_after_worker_with_second_file(
             windows.add(
                 manager.add_childtool(target, script_inputs={"data": uid}, show=False)
             )
+        elif selection == "manager-with-result":
+            from erlab._provenance._operations import ArithmeticOperation
+
+            result_uid = manager._operations.submit(
+                ArithmeticOperation.from_scalar("+", 1),
+                {"data": Follow(editor)},
+                placement="detach",
+                output_name="plus_one",
+            )
+            assert result_uid == manager._node_for_target(2).uid
+            windows.add(result_uid)
+            total._set_source_auto_update(mode == "auto")
         (scan * 2).to_netcdf(path, engine="h5netcdf")
         (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
         graph = manager._operations.graph
@@ -13033,12 +13129,16 @@ def test_callback_reload_resumes_after_worker_with_second_file(
             monkeypatch.setattr(
                 graph, "_schedule_tool", lambda job, run: jobs.append((job, run))
             )
-        if selection == "manager-with-editor":
+        if selection in {"manager-with-editor", "manager-with-result"}:
             manager.tree_view.clearSelection()
-            select_child_tool(manager, editor)
+            if selection == "manager-with-editor":
+                select_child_tool(manager, editor)
+            else:
+                select_tools(manager, [2])
             select_child_tool(manager, uid)
             manager._update_actions()
-            assert set(manager.tree_view.selected_childtool_uids) == {editor, uid}
+            if selection == "manager-with-editor":
+                assert set(manager.tree_view.selected_childtool_uids) == {editor, uid}
             assert manager.reload_action.isEnabled()
             manager.reload_action.trigger()
         else:
@@ -13054,9 +13154,10 @@ def test_callback_reload_resumes_after_worker_with_second_file(
             elif mode == "rebind":
                 _rebind_weights_to_scan(manager, total)
             graph.finish_worker(job)
+        manager._flush_idle_work(force=True)
         assert reviews == [(windows, {str(path), str(weights_path)}, [])]
+        assert len(jobs) == int(mode != "synchronous")
         if mode in {"changed-file", "abort", "rebind"}:
-            manager._flush_idle_work(force=True)
             if mode == "rebind":
                 assert total.script_inputs[1].node_uid == source.uid
                 assert source.uid in graph.live_sources(uid)
@@ -13073,6 +13174,8 @@ def test_callback_reload_resumes_after_worker_with_second_file(
         assert not errors
         assert sorted(reads) == sorted((str(path), str(weights_path)))
         expected = (data * 2) + (weights + 100)
+        if selection == "manager-with-result":
+            xr.testing.assert_equal(fetch(2), data * 2 + 1)
         xr.testing.assert_identical(total.tool_data, expected)
         xr.testing.assert_identical(target.tool_data, expected)
         assert target.update_calls == total.update_calls == 1
