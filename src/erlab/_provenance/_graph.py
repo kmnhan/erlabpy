@@ -5013,13 +5013,88 @@ class ProvenanceGraph:
 
     def paste(
         self,
-        entry_id: str,
+        targets: Sequence[str],
         selection: SelectedSteps,
         *,
         source_graph_id: str | None,
         undo: ExitStack,
-        bind_code: Callable[[tuple[CodeTrustEntry, ...]], None],
-    ) -> None:
+        bind_code: Callable[[str, tuple[CodeTrustEntry, ...]], None],
+    ) -> dict[str, Exception]:
+        """Read one set of operands and publish the successful destinations together."""
+        self._write_generation()
+        if not targets:
+            raise ValueError("Select at least one Paste destination.")
+        selection = selection.model_copy(deep=True)
+        held: list[_VisibleRevision] = []
+        plans = {}
+        sources = {}
+        approvals = {}
+        failures = {}
+        checkpoints = undo.enter_context(ExitStack())
+        observations = {uid: undo.enter_context(ExitStack()) for uid in targets}
+        for uid, rollback in observations.items():
+            try:
+                plans[uid], sources[uid], approvals[uid] = self._plan_paste(
+                    uid,
+                    selection,
+                    local=source_graph_id == self.link_id,
+                    held=held,
+                    checkpoints=checkpoints,
+                    undo=rollback,
+                )
+            except (CancelledError, _SupersededEvaluation):
+                raise
+            except Exception as exc:
+                failures[uid] = exc
+
+        def check_current() -> None:
+            for plan in plans.values():
+                self._check_current(plan)
+
+        # Approval can run the event loop. Capture even the last destination
+        # before the first dialog and reject the whole request if an input moves.
+        if len(sources) > 1:
+            self._check_cycles(sources)
+        for uid, entries in approvals.items():
+            if entries:
+                bind_code(uid, entries)
+        check_current()
+        result = _Evaluation()
+        for uid, plan in plans.items():
+            try:
+                evaluated = self._evaluate(plan)
+                if self._resources is not None:
+                    self._resources.validate_image(
+                        evaluated.entries[uid].value(displayed=True)[1]
+                    )
+            except (CancelledError, _SupersededEvaluation):
+                raise
+            except Exception as exc:
+                failures[uid] = exc
+                continue
+            result.files.include(evaluated.files)
+            result.include(evaluated)
+        check_current()
+        if not result.entries:
+            raise next(iter(failures.values()))
+        # Publication validates the final bindings, including the unchanged
+        # inputs of a destination whose calculation failed.
+        self._publish(result, targets=result.entries, check_current=check_current)
+        checkpoints.pop_all()
+        for uid in result.entries:
+            observations[uid].pop_all()
+        return failures
+
+    def _plan_paste(
+        self,
+        entry_id: str,
+        selection: SelectedSteps,
+        *,
+        local: bool,
+        held: list[_VisibleRevision],
+        checkpoints: ExitStack,
+        undo: ExitStack,
+    ) -> tuple[_Plan, Collection[str], tuple[CodeTrustEntry, ...]]:
         """Replace the selected primary operand and bind all other slots by origin."""
         from erlab._provenance._document import detached_script, script_input_revisions
         from erlab._provenance._model import restamp_operation_groups
@@ -5029,8 +5104,6 @@ class ProvenanceGraph:
         )
 
         self._observe_inputs((entry_id,), undo)
-        local = source_graph_id == self.link_id
-        selection = selection.model_copy(deep=True)
         selected = selection.lineage()
         history = selection.history
         steps = {
@@ -5061,7 +5134,6 @@ class ProvenanceGraph:
             )
         )
         code: list[CodeTrustEntry] = []
-        held: list[_VisibleRevision] = []
         # Each branch enters the existing evaluation plan once. Temporary
         # revision IDs are replaced with the actual IDs during evaluation.
         planned: dict[str, EarlierStep | Pin] = {}
@@ -5114,9 +5186,11 @@ class ProvenanceGraph:
                 if self.checkpoints is not None and self.checkpoints.has_data(key):
                     data = self.checkpoints.graph_checkpoint(key)
                     stored = CapturedCheckpoint(entry_id, key, data).stored_revision()
+                    # A successful peer can retain this input even when
+                    # the first destination that needed it failed.
                     self._revisions[key] = stored
                     held.append(_VisibleRevision(stored, data))
-                    undo.callback(self._revisions.pop, key, None)
+                    checkpoints.callback(self._revisions.pop, key, None)
                     return stored.record
             return history.revision(key)
 
@@ -5193,20 +5267,13 @@ class ProvenanceGraph:
                 images.add(ref)
         output = planned[selection.selected[-1]]
         root = typing.cast("Recipe", intermediates.pop(output))
-        self.check_sources(entry_id, self._sources(root, intermediates=intermediates))
+        dependencies = self._sources(root, intermediates=intermediates)
+        self.check_sources(entry_id, dependencies)
         plan = self._plan(Follow(entry_id), recipe=root, intermediates=intermediates)
         plan.recorded_files.update(files)
         images.discard(output)
         plan.images.update(images)
-        if code:
-            # Review only programs this paste will run. A live operand can
-            # also have a portable history that never enters the plan.
-            bind_code(tuple(code))
-            self._check_current(plan)
-        result = self._evaluate(plan)
-        self._publish(
-            result, targets=(entry_id,), check_current=lambda: self._check_current(plan)
-        )
+        return plan, dependencies, tuple(code)
 
     @staticmethod
     def dialog_inputs(

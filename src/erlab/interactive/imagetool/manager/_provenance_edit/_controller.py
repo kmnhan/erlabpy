@@ -80,7 +80,7 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     from erlab._code_trust import CodeTrustEntry
     from erlab._provenance import DataRevision
@@ -468,32 +468,17 @@ class _ProvenanceEditController:
                 raise _TrustedProvenanceReplayCancelled
             reviewed.update(e.execution_identity() for e in needed)
 
-        failures: list[tuple[_ImageToolWrapper | _ManagedWindowNode, Exception]] = []
-        pasted_count = 0
-        for node in targets:
-            try:
-                self._paste_steps_into_node(
-                    node,
-                    spec,
-                    source_graph_id=source_graph_id,
-                    review=review,
-                )
-            except _TrustedProvenanceReplayCancelled:
-                return
-            except Exception as exc:
-                failures.append((node, exc))
-            else:
-                pasted_count += 1
-
-        if pasted_count > 0:
-            if failures:
-                self._show_partial_paste_failures(pasted_count, failures)
+        by_uid = {node.uid: node for node in targets}
+        try:
+            failures = self._manager._operations.paste(
+                tuple(by_uid), spec, source_graph_id=source_graph_id, review=review
+            )
+        except _TrustedProvenanceReplayCancelled:
             return
-
-        if failures:
+        except Exception as exc:
             self._show_failed(
                 "Could Not Paste Provenance Steps",
-                failures[0][1],
+                exc,
                 text="The copied provenance steps could not be applied.",
                 unchanged_reason=(
                     "The copied steps could not be replayed on the selected "
@@ -503,24 +488,12 @@ class _ProvenanceEditController:
                 ),
             )
 
-    def _paste_steps_into_node(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: SelectedSteps,
-        *,
-        source_graph_id: str | None = None,
-        review: Callable[[tuple[CodeTrustEntry, ...]], None] | None = None,
-    ) -> None:
-        operations = self._manager._operations
-        with operations.prepare_inputs() as undo:
-            operations.paste(
-                node,
-                spec,
-                undo=undo,
-                source_graph_id=source_graph_id,
-                review=review,
+            return
+        if failures:
+            self._show_partial_paste_failures(
+                len(by_uid) - len(failures),
+                [(by_uid[uid], error) for uid, error in failures.items()],
             )
-            undo.pop_all()
 
     def can_delete_row(
         self,

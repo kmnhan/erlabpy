@@ -2070,7 +2070,7 @@ def test_local_paste_uses_the_live_file_after_releasing_the_copied_result(file_g
     graph.add_source("target", xr.DataArray([30.0, 40.0]))
     with ExitStack() as undo:
         graph.paste(
-            "target",
+            ("target",),
             selection,
             source_graph_id=graph.link_id,
             undo=undo,

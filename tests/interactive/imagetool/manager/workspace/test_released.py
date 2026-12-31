@@ -54,8 +54,8 @@ def _thin_console_result(qtbot, manager, tools, action):
     if action == "console":
         tools[1].replace(tools[1].thin(eV=2))
     elif action == "paste":
-        manager._provenance_edit_controller._paste_steps_into_node(
-            result,
+        manager._operations.paste(
+            (result.uid,),
             SelectedSteps.from_program(
                 script(
                     ThinOperation(mode="per_dim", factors={"eV": 2}), start_label="Scan"

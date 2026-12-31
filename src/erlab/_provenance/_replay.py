@@ -204,7 +204,6 @@ class _ReplayInputs:
 class SelectedProvenanceScope(typing.NamedTuple):
     spec: ToolProvenanceSpec
     input_scopes: Mapping[str, int]
-    primary_revision_id: str | None = None
 
 
 class _NotebookBinding(typing.NamedTuple):
@@ -4223,12 +4222,6 @@ def selected_steps_spec(
         (input_name, *(name for step in steps for name in step.input_bindings.values()))
     )
     recorded_inputs = {item.name: item for item in script_inputs}
-    if (primary := recorded_inputs.get(input_name)) is not None:
-        # Paste binds the destination, but must keep the original choice of
-        # source or displayed data. Drop the copied window and its revision.
-        recorded_inputs[input_name] = ScriptInput(
-            name=input_name, data_role=primary.data_role
-        )
     spec = ToolProvenanceSpec(
         kind="script",
         start_label="Apply selected provenance steps",
@@ -4395,8 +4388,6 @@ def selected_provenance_code(
             if item.name in explicit_bindings:
                 continue
             revision = item.resolved_revision_id or item.revision_id
-            if item.name == spec.primary_input:
-                revision = scope.primary_revision_id or revision
             recorded = (
                 item.node_uid is not None
                 or revision is not None

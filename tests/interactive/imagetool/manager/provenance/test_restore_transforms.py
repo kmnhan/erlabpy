@@ -2549,8 +2549,8 @@ def test_pasted_script_keeps_both_managers_recorded_files(
         receiver._workspace_controller.local_code_edit = _authorize_local_edit
         open_netcdf_scans(qtbot, receiver, [path])
         node = receiver._node_for_target(0)
-        receiver._provenance_edit_controller._paste_steps_into_node(
-            node,
+        receiver._operations.paste(
+            (node.uid,),
             SelectedSteps.from_program(parse_tool_provenance_spec(copied)),
             review=lambda _entries: None,
             source_graph_id=sender_id,

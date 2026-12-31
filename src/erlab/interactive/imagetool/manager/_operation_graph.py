@@ -230,10 +230,15 @@ class _ManagedOperations(QtCore.QObject):
         self._installing: frozenset[str] = frozenset()
 
     def _reviewed_entries(
-        self, requested: tuple[CodeTrustEntry, ...] = ()
+        self,
+        requested: tuple[CodeTrustEntry, ...] = (),
+        *,
+        published: set[str] | None = None,
     ) -> tuple[CodeTrustEntry, ...]:
         reviewed: list[CodeTrustEntry] = []
-        for placement in self._placements.values():
+        for uid, placement in self._placements.items():
+            if published is not None and uid not in published:
+                continue
             # The standalone editor owns its code until publication. Check it
             # before execution and again when transferring the selection.
             entries = requested or placement.reviewed_entries
@@ -1551,36 +1556,37 @@ class _ManagedOperations(QtCore.QObject):
 
     def paste(
         self,
-        node: _ManagedWindowNode,
+        targets: Sequence[str],
         selection: SelectedSteps,
         *,
-        undo: ExitStack,
-        source_graph_id: str | None,
-        review: Callable[[tuple[CodeTrustEntry, ...]], None] | None,
-    ) -> None:
-        def bind_code(entries: tuple[CodeTrustEntry, ...]) -> None:
+        source_graph_id: str | None = None,
+        review: Callable[[tuple[CodeTrustEntry, ...]], None] | None = None,
+    ) -> dict[str, Exception]:
+        def bind_code(uid: str, entries: tuple[CodeTrustEntry, ...]) -> None:
             if review is None:
                 raise CancelledError("Pasted code needs approval.")
             review(entries)
-            self._placements[node.uid] = replace(placement, reviewed_entries=entries)
+            self._placements[uid] = replace(placement, reviewed_entries=entries)
 
-        root = selection.selected[-1]
-        placement = self._placements[node.uid] = _Placement(
+        placement = _Placement(
             None,
             {},
             selection.output_name,
-            input_names=selection.history.input_names.get(root),
+            input_names=selection.history.input_names.get(selection.selected[-1]),
         )
         try:
-            self.graph.paste(
-                node.uid,
-                selection,
-                source_graph_id=source_graph_id,
-                undo=undo,
-                bind_code=bind_code,
-            )
+            with self.prepare_inputs() as undo:
+                self._placements.update(dict.fromkeys(targets, placement))
+                return self.graph.paste(
+                    targets,
+                    selection,
+                    source_graph_id=source_graph_id,
+                    undo=undo,
+                    bind_code=bind_code,
+                )
         finally:
-            self._placements.pop(node.uid, None)
+            for uid in targets:
+                self._placements.pop(uid, None)
 
     def submit(
         self,
@@ -2006,7 +2012,9 @@ class _ManagedOperations(QtCore.QObject):
             with approval.stack.pop_all() as review:
                 try:
                     # Check the proposed graph while all the windows are reversible.
-                    edits = self._reviewed_entries()
+                    edits = self._reviewed_entries(
+                        published={update.entry_id for update in updates}
+                    )
                     if (
                         edits
                         or attachments

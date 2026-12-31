@@ -764,27 +764,31 @@ class SelectedSteps(_Record):
     selected: tuple[_Id, ...]
     primary: _Id
 
-    @classmethod
+    @staticmethod
     def capture(
-        cls,
         graph: ProvenanceGraph,
         blocks: Iterable[tuple[str, int, tuple[int, ...]]],
         *,
         output_name: Callable[[str], str],
         input_names: Callable[[str], dict[str, str]],
         portable: Callable[[Mapping[str, str]], RecordedHistory] | None = None,
-        prefixes: Mapping[tuple[tuple[int, ...], str], SelectedSteps] | None = None,
-    ) -> typing.Self:
+        prefixes: Iterable[
+            tuple[
+                Iterable[tuple[tuple[int, ...], str]],
+                tuple[SelectedProvenanceScope, ...],
+            ]
+        ] = (),
+    ) -> SelectedSteps:
         """Copy the selected uses in input order, including intervening layouts."""
         # A revision can appear in several branches. A selection identifies
         # a use by its input path. Only uses with the same selected operands
         # can share a calculation in the copy.
-        prefixes = prefixes or {}
-        selected = {use: part.selected[-1] for use, part in prefixes.items()}
-        programs = {part.selected[-1]: part for part in prefixes.values()}
+        selection = _Selection()
+        selected = {}
+        for uses, scopes in prefixes:
+            selected.update(dict.fromkeys(uses, selection.add_program(scopes)))
         shared: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
-        calls: dict[str, Application] = {}
-        names = {}
+        calls = selection.calls
 
         def include(
             key: str, step: Application, inputs: tuple[tuple[str, str], ...]
@@ -838,68 +842,29 @@ class SelectedSteps(_Record):
             )
             result = selected[path, member] = include(member, step, inputs)
             if index == 0:
-                names[result] = input_names(key)
-        if not calls:
+                selection.names[result] = input_names(key)
+        if not shared:
             raise ValueError("Select a calculation to copy.")
         consumed = {parent for call in calls.values() for _, parent in call.inputs}
-        if (calls.keys() | programs.keys()) - consumed != {result}:
+        if calls.keys() - consumed != {result}:
             raise ValueError("Select connected steps that produce one result.")
         operations = strip_partial_operation_groups(
-            tuple(call.operation for call in calls.values())
+            tuple(calls[key].operation for key in shared.values())
         )
-        step = calls[result]
-        while (key := step.inputs[0][1]) in calls:
-            step = calls[key]
-        # Replace every occurrence of the primary argument. Two windows or
-        # two roles of the same window can initially share one revision.
-        primary = step.origin("data")
-        argument = programs[key].primary if key in programs else uuid.uuid4().hex
-        records = [] if key in programs else [DataRevision(argument, None, False)]
-        auxiliary: dict[str, str] = {}
         for ((original, _), copy_id), op in zip(
             shared.items(), operations, strict=True
         ):
-            call = calls[copy_id]
-            edges = []
-            for origin, parent in call.recorded_inputs():
-                if parent in programs:
-                    edges.append((origin.slot, parent))
-                    continue
-                if (
-                    parent == key
-                    and origin.source == primary.source
-                    and origin.pinned == primary.pinned
-                ):
-                    parent = argument
-                elif parent not in calls and parent not in auxiliary:
-                    auxiliary[parent] = output_name(parent)
-                edges.append((origin.slot, parent))
-            records.append(
-                replace(
-                    graph.revision(original),
-                    revision_id=copy_id,
-                    checkpointed=False,
-                    producer=replace(call, operation=op, inputs=tuple(edges)),
-                )
-            )
-        imported: list[tuple[RecordedHistory, Iterable[str]]] = [
-            (part.history, part.history.roots) for part in programs.values()
-        ]
-        if auxiliary and portable is not None:
-            imported.append((portable(auxiliary), auxiliary))
-        else:
-            records.extend(DataRevision(k, None, False) for k in auxiliary)
-        history = RecordedHistory.capture(
-            tuple(records),
-            {result: output_name(member)},
-            input_names=names,
-            imported=imported,
+            calls[copy_id] = replace(calls[copy_id], operation=op)
+            selection.images[copy_id] = graph.revision(original).image_cast
+        return selection.finish(
+            result,
+            output_name(member),
+            output_name=output_name,
+            portable=portable,
         )
-        preceding = tuple(key for part in programs.values() for key in part.selected)
-        return cls(history=history, selected=(*preceding, *calls), primary=argument)
 
     @classmethod
-    def from_program(cls, spec: ToolProvenanceSpec) -> typing.Self:
+    def from_program(cls, spec: ToolProvenanceSpec) -> SelectedSteps:
         """Admit a released clipboard. Nested primary inputs are selected steps."""
         from erlab._provenance._replay import SelectedProvenanceScope
 
@@ -935,109 +900,15 @@ class SelectedSteps(_Record):
             )
         )
 
-    @classmethod
-    def from_scopes(cls, scopes: tuple[SelectedProvenanceScope, ...]) -> typing.Self:
-        """Bind each selected use once, in calculation order."""
-        from erlab._provenance._operations import ScriptCodeOperation
-
-        rows: dict[str, DataRevision] = {}
-        selected = []
-        outputs: list[str] = []
-        names = {}
-        scripts = {}
-        sources: dict[tuple[int, str], str] = {}
-        imported = []
-        primary = uuid.uuid4().hex
-        rows[primary] = DataRevision(primary, None, False)
-        for i, scope in enumerate(scopes):
-            program = scope.spec
-            args = {item.name: item for item in program.replay_inputs}
-            receiver = program.replay_primary_input
-            if receiver is None and args:
-                raise ValueError("Select which input to replace before pasting.")
-            start = scope.input_scopes.get(receiver) if receiver else None
-            if i and start is None:
-                raise ValueError("Select connected steps to paste.")
-            current = primary if start is None else outputs[start]
-            role = args[receiver].data_role if receiver else "displayed"
-            current_name = receiver or "data"
-            if start is None:
-                names[primary] = {"data": current_name}
-            for block in _selected_blocks(program):
-                step = block[0]
-                op = step.operation
-                labels = dict(step.input_bindings)
-                if isinstance(op, ScriptCodeOperation):
-                    op, labels = _python_step(
-                        program, block, current_name if receiver else "derived"
-                    )
-                elif not op.live_applicable and not op.input_slots():
-                    raise ValueError(
-                        "Select a calculation that can be applied to data."
-                    )
-                edges = [("data", current)]
-                origins = [InputOrigin("data", role)]
-                for slot in op.input_slots():
-                    label = labels[slot]
-                    item = args[label]
-                    follow = (
-                        Follow(item.node_uid, item.data_role)
-                        if item.node_uid and item.follow_source
-                        else None
-                    )
-                    if label in scope.input_scopes:
-                        source = outputs[scope.input_scopes[label]]
-                    elif label == receiver:
-                        source = primary if start is None else outputs[start]
-                    else:
-                        source = (
-                            item.resolved_revision_id
-                            or item.revision_id
-                            or sources.setdefault((i, label), uuid.uuid4().hex)
-                        )
-                        if source not in rows:
-                            if (
-                                program.recorded_inputs
-                                and source in program.recorded_inputs.roots
-                            ):
-                                imported.append((program.recorded_inputs, (source,)))
-                            else:
-                                rows[source] = DataRevision(source, None, False)
-                                if (
-                                    fallback := item.resolved_provenance_spec()
-                                ) is not None:
-                                    scripts[source] = fallback
-                    edges.append((slot, source))
-                    origins.append(
-                        InputOrigin(
-                            slot,
-                            follow or item.data_role,
-                            pinned=not item.follow_source,
-                        )
-                    )
-                current = uuid.uuid4().hex
-                names[current] = {"data": current_name, **labels}
-                rows[current] = DataRevision(
-                    current, Application(op, tuple(edges), tuple(origins)), False
-                )
-                selected.append(current)
-                current_name = program.active_name or "derived"
-                role = "displayed"
-            if program.image_output:
-                rows[current] = replace(rows[current], image_cast=False)
-            outputs.append(current)
-        if not selected:
-            raise ValueError("Select a calculation to copy.")
-        return cls(
-            history=RecordedHistory.capture(
-                tuple(rows.values()),
-                {outputs[-1]: scopes[-1].spec.active_name or "derived"},
-                input_names=names,
-                scripts=scripts,
-                imported=imported,
-            ),
-            selected=tuple(selected),
-            primary=primary,
+    @staticmethod
+    def from_scopes(
+        scopes: tuple[SelectedProvenanceScope, ...],
+    ) -> SelectedSteps:
+        selection = _Selection()
+        result = selection.add_program(scopes)
+        return selection.finish(
+            result,
+            scopes[-1].spec.active_name or "derived",
         )
 
     @property
@@ -1079,6 +950,168 @@ class SelectedSteps(_Record):
             output_name=self.output_name,
             source_names=self.history.source_names(rows, selected_only=True),
             selected=True,
+        )
+
+
+class _Selection:
+    """Connect selected calculations before choosing the input for Paste."""
+
+    def __init__(self) -> None:
+        self.calls: dict[str, Application] = {}
+        self.images: dict[str, bool | None] = {}
+        self.names: dict[str, dict[str, str]] = {}
+        self.external: dict[str, tuple[ToolProvenanceSpec, ScriptInput]] = {}
+
+    def add_program(self, scopes: tuple[SelectedProvenanceScope, ...]) -> str:
+        from erlab._provenance._operations import ScriptCodeOperation
+
+        if not scopes:
+            raise ValueError("Select a calculation to copy.")
+        outputs: list[str] = []
+        for i, scope in enumerate(scopes):
+            program = scope.spec
+            receiver = program.replay_primary_input
+            if receiver is None and program.replay_inputs:
+                raise ValueError("Select which input to replace before pasting.")
+            if i and receiver not in scope.input_scopes:
+                raise ValueError("Select connected steps to paste.")
+            arguments = {}
+            for item in program.replay_inputs:
+                follow = (
+                    Follow(item.node_uid, item.data_role)
+                    if item.node_uid and item.follow_source
+                    else None
+                )
+                if item.name in scope.input_scopes:
+                    source = outputs[scope.input_scopes[item.name]]
+                else:
+                    # Preserve explicit script arguments until we know which
+                    # of them represents the receiver for the whole selection.
+                    source = uuid.uuid4().hex
+                    self.external[source] = program, item
+                arguments[item.name] = (
+                    source,
+                    InputOrigin(
+                        "data", follow or item.data_role, pinned=not item.follow_source
+                    ),
+                )
+            current_name = receiver or "data"
+            if receiver is None:
+                current, origin = uuid.uuid4().hex, InputOrigin("data", "displayed")
+            else:
+                current, origin = arguments[receiver]
+            for block in _selected_blocks(program):
+                step = block[0]
+                op = step.operation
+                labels = dict(step.input_bindings)
+                if isinstance(op, ScriptCodeOperation):
+                    op, labels = _python_step(
+                        program, block, current_name if receiver else "derived"
+                    )
+                elif not op.live_applicable and not op.input_slots():
+                    raise ValueError(
+                        "Select a calculation that can be applied to data."
+                    )
+                edges = [("data", current)]
+                origins = [origin]
+                for slot in op.input_slots():
+                    source, arg = arguments[labels[slot]]
+                    edges.append((slot, source))
+                    origins.append(replace(arg, slot=slot))
+                current = uuid.uuid4().hex
+                self.names[current] = {"data": current_name, **labels}
+                self.calls[current] = Application(op, tuple(edges), tuple(origins))
+                current_name = program.active_name or "derived"
+                origin = InputOrigin("data", "displayed")
+            if current not in self.calls:
+                raise ValueError("Select a calculation to copy.")
+            if program.image_output:
+                self.images[current] = False
+            outputs.append(current)
+        return outputs[-1]
+
+    def _source(self, key: str) -> str:
+        if key not in self.external:
+            return key
+        _, item = self.external[key]
+        return item.resolved_revision_id or item.revision_id or key
+
+    def finish(
+        self,
+        result: str,
+        name: str,
+        *,
+        output_name: Callable[[str], str] | None = None,
+        portable: Callable[[Mapping[str, str]], RecordedHistory] | None = None,
+    ) -> SelectedSteps:
+        # The primary path can cross from a native operation into a released
+        # program. Only uses of the same recorded operand take the new input.
+        first = result
+        while (key := self.calls[first].inputs[0][1]) in self.calls:
+            first = key
+        step = self.calls[first]
+        primary = step.origin("data")
+        argument = uuid.uuid4().hex
+        records = [DataRevision(argument, None, False)]
+        if key in self.external:
+            self.names[argument] = {"data": self.external[key][1].name}
+        source = self._source(key)
+        auxiliary: dict[str, str] = {}
+        for copy_id, call in self.calls.items():
+            edges = []
+            for origin, use in call.recorded_inputs():
+                parent = self._source(use)
+                receiver = True
+                if use in self.external:
+                    program, item = self.external[use]
+                    receiver = item.name == program.replay_primary_input
+                if (
+                    receiver
+                    and parent == source
+                    and origin.source == primary.source
+                    and origin.pinned == primary.pinned
+                ):
+                    parent = argument
+                elif parent not in self.calls and parent not in auxiliary:
+                    auxiliary[parent] = use
+                edges.append((origin.slot, parent))
+            records.append(
+                DataRevision(
+                    copy_id,
+                    replace(call, inputs=tuple(edges)),
+                    False,
+                    image_cast=self.images.get(copy_id),
+                )
+            )
+        imported: list[tuple[RecordedHistory, Iterable[str]]] = []
+        scripts = {}
+        for source, use in tuple(auxiliary.items()):
+            if use not in self.external:
+                continue
+            del auxiliary[source]
+            program, item = self.external[use]
+            if program.recorded_inputs and source in program.recorded_inputs.roots:
+                imported.append((program.recorded_inputs, (source,)))
+            else:
+                records.append(DataRevision(source, None, False))
+                if (fallback := item.resolved_provenance_spec()) is not None:
+                    scripts[source] = fallback
+        if auxiliary and portable is not None and output_name is not None:
+            imported.append(
+                (portable({k: output_name(k) for k in auxiliary}), auxiliary)
+            )
+        else:
+            records.extend(DataRevision(k, None, False) for k in auxiliary)
+        return SelectedSteps(
+            history=RecordedHistory.capture(
+                tuple(records),
+                {result: name},
+                input_names=self.names,
+                scripts=scripts,
+                imported=imported,
+            ),
+            selected=tuple(self.calls),
+            primary=argument,
         )
 
 

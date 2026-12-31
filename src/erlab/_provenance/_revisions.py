@@ -829,7 +829,18 @@ class _ProvenanceRevisionStore:
         native = [row for _, _, row, _ in rows if row.block_revision is not None]
         programs = [item for item in rows if item[2].block_revision is None]
         if not native:
-            return self._program_selection(programs, portable, choose)
+            scopes = self._program_scopes(programs, choose, portable=portable)
+            if not scopes or any(
+                scope.input_scopes.get(scope.spec.replay_primary_input or "") != i - 1
+                for i, scope in enumerate(scopes)
+                if i
+            ):
+                # Independent notebook results have no single Paste target.
+                return scopes
+            try:
+                return SelectedSteps.from_scopes(tuple(scopes))
+            except (KeyError, ValueError) as exc:
+                raise ReplayGraphError(str(exc)) from exc
         if graph is None:
             raise ReplayGraphError("The recorded calculation is unavailable.")
 
@@ -844,11 +855,13 @@ class _ProvenanceRevisionStore:
                 path = current
                 branches[path] = []
             branches[path].append(item)
-        prefixes = {}
+        prefixes: dict[
+            tuple[Hashable, ...],
+            tuple[
+                list[tuple[tuple[int, ...], str]], tuple[SelectedProvenanceScope, ...]
+            ],
+        ] = {}
         for path, branch in branches.items():
-            part = self._program_selection(branch, portable, choose)
-            if not part:
-                return []
             key = next(
                 (
                     row.revision_id
@@ -857,11 +870,22 @@ class _ProvenanceRevisionStore:
                 ),
                 None,
             )
-            if not isinstance(part, SelectedSteps) or key is None:
+            if key is None:
                 raise ReplayGraphError(
                     "Select connected steps that produce one result."
                 )
-            prefixes[path, key] = part
+            # Repeated uses share a calculation only for the same cut through
+            # its history. Compare paths relative to the selected input.
+            cut = tuple(
+                (row.script_input_path[len(path) :], row.revision_id, row.replay_ref)
+                for _, _, row, _ in branch
+            )
+            if cut not in prefixes:
+                scopes = self._program_scopes(branch, choose, portable=portable)
+                if not scopes:
+                    return []
+                prefixes[cut] = ([], tuple(scopes))
+            prefixes[cut][0].append((path, key))
         try:
             return SelectedSteps.capture(
                 graph,
@@ -874,7 +898,7 @@ class _ProvenanceRevisionStore:
                     for row in native
                     if (ref := row.replay_ref) is not None
                 ),
-                prefixes=prefixes,
+                prefixes=prefixes.values(),
                 output_name=self.output_name,
                 input_names=lambda key: {
                     slot: label.name for slot, label in self.input_labels(key)
@@ -884,40 +908,12 @@ class _ProvenanceRevisionStore:
         except (ValueError, KeyError) as exc:
             raise ReplayGraphError(str(exc)) from exc
 
-    def _program_selection(
-        self,
-        rows: Sequence[_SelectedRow],
-        portable: bool,
-        choose: Callable[[tuple[str, ...]], str | None] | None,
-    ) -> SelectedSteps | list[SelectedProvenanceScope]:
-        from erlab._provenance._replay import ReplayGraphError
-
-        scopes = self._program_scopes(rows, choose)
-        if not scopes:
-            return []
-        if any(
-            scope.input_scopes.get(scope.spec.replay_primary_input or "") != i - 1
-            for i, scope in enumerate(scopes)
-            if i
-        ):
-            # Several independent notebook results have no single Paste target.
-            return scopes
-        try:
-            return SelectedSteps.from_scopes(
-                tuple(
-                    scope._replace(spec=self.portable_spec(scope.spec))
-                    if portable
-                    else scope
-                    for scope in scopes
-                )
-            )
-        except (KeyError, ValueError) as error:
-            raise ReplayGraphError(str(error)) from error
-
     def _program_scopes(
         self,
         program_steps: Sequence[_SelectedRow],
         choose: Callable[[tuple[str, ...]], str | None] | None,
+        *,
+        portable: bool,
     ) -> list[SelectedProvenanceScope]:
         """Connect the selected groups of an external or released program."""
         from erlab._provenance._replay import (
@@ -1061,19 +1057,9 @@ class _ProvenanceRevisionStore:
                     input_scopes[input_name] = index
                     if len(input_scopes) == len(selected_spec.replay_inputs):
                         break
-            # Paste replaces the primary input. Code still needs its recorded
-            # identity when several selected branches call their input "data".
-            primary_revision = next(
-                (
-                    item.resolved_revision_id or item.revision_id
-                    for item in prefix.replay_inputs
-                    if item.name == selected_spec.replay_primary_input
-                ),
-                None,
-            )
-            selected.append(
-                SelectedProvenanceScope(selected_spec, input_scopes, primary_revision)
-            )
+            if portable:
+                selected_spec = self.portable_spec(selected_spec)
+            selected.append(SelectedProvenanceScope(selected_spec, input_scopes))
         return selected
 
     def history_owner(

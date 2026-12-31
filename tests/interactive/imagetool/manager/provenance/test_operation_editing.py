@@ -5511,8 +5511,8 @@ def test_manager_paste_detached_untrusted_script_propagates_cancel(
         revisions = manager._provenance_revisions.revision_ids
         bindings = node.snapshot_revision_bindings()
         with pytest.raises(manager_widgets._TrustedProvenanceReplayCancelled):
-            manager._provenance_edit_controller._paste_steps_into_node(
-                node, SelectedSteps.from_program(local), review=cancel
+            manager._operations.paste(
+                (node.uid,), SelectedSteps.from_program(local), review=cancel
             )
         xr.testing.assert_identical(node.current_public_data(), before)
         assert node.uid not in node.graph
@@ -5540,8 +5540,8 @@ def test_paste_cannot_replace_a_frame_received_during_code_approval(manager_cont
             manager._data_watched_update("scan", "kernel", scan + 10)
 
         with pytest.raises(_SupersededEvaluation):
-            manager._provenance_edit_controller._paste_steps_into_node(
-                node, SelectedSteps.from_program(program), review=approve
+            manager._operations.paste(
+                (node.uid,), SelectedSteps.from_program(program), review=approve
             )
         xr.testing.assert_identical(node.current_public_data(), scan + 10)
         assert node.graph.is_stale(manager._node_for_target(1).uid)

@@ -1255,8 +1255,8 @@ def test_failed_paste_preserves_child_source(manager_context) -> None:
             parameters={},
         )
         with pytest.raises(erlab.extensions.ExtensionExecutionError):
-            manager._provenance_edit_controller._paste_steps_into_node(
-                child,
+            manager._operations.paste(
+                (child.uid,),
                 SelectedSteps.from_program(
                     script(
                         bad_step, start_label="Missing routine", active_name="derived"
@@ -2456,10 +2456,11 @@ def test_paste_uses_the_same_input_for_both_destinations(
 
 @pytest.mark.usefixtures("approve_pasted_code")
 @pytest.mark.parametrize("operand", ["repeated", "secondary", "primary"])
-@pytest.mark.parametrize("route", ["copy", "paste"])
+@pytest.mark.parametrize("route", ["copy", "paste", "transfer"])
 def test_copy_selected_released_mask_in_native_calculation(
     manager_context, tmp_path, monkeypatch, operand, route
 ):
+    from erlab._provenance import FileVersion
     from tests.interactive.imagetool.manager.workspace._support import (
         _released_workspace,
     )
@@ -2481,6 +2482,12 @@ def test_copy_selected_released_mask_in_native_calculation(
         tools = ToolsNamespace(manager)
         mask = tools[3]
         xr.testing.assert_identical(mask.data, (scan + 1 > 2).astype(float))
+        if route == "transfer" and operand == "primary":
+            # The released workspace recorded a path but no file version.
+            tools[1].tool.slicer_area.reload()
+            graph = manager._operations.graph
+            scan_revision = graph.revision(graph.source_revision(tools[1].uid))
+            assert scan_revision.backing == FileVersion.capture("input-5.nc")
         index = manager.ntools
         if operand == "repeated":
             total = mask + mask
@@ -2514,23 +2521,31 @@ def test_copy_selected_released_mask_in_native_calculation(
         def fail_paste(_title, error, **_kwargs):
             raise error
 
-        monkeypatch.setattr(
-            manager._provenance_edit_controller, "_show_failed", fail_paste
-        )
-        destination = manager.add_imagetool(_history_window(target), show=False)
-        manager.tree_view.clearSelection()
-        select_tools(manager, [destination])
-        manager._paste_provenance_steps_from_clipboard()
-        xr.testing.assert_identical(tools[destination].data, expected)
-        graph = manager._operations.graph
-        expected_sources = {
-            "primary": {tools[1].uid},
-            "secondary": {tools[0].uid},
-            "repeated": set(),
-        }
-        assert (
-            graph.followed_entries(tools[destination].uid) == expected_sources[operand]
-        )
+        mime_type = manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_MIME
+        payload = bytes(QtWidgets.QApplication.clipboard().mimeData().data(mime_type))
+
+        def paste(receiver, expected_sources):
+            monkeypatch.setattr(
+                receiver._provenance_edit_controller, "_show_failed", fail_paste
+            )
+            destination = receiver.add_imagetool(_history_window(target), show=False)
+            receiver.tree_view.clearSelection()
+            result = _paste_copied_steps(receiver, destination, payload)
+            xr.testing.assert_identical(result, expected)
+            uid = receiver._node_for_target(destination).uid
+            assert receiver._operations.graph.followed_entries(uid) == expected_sources
+
+        if route == "paste":
+            expected_sources = {
+                "primary": {tools[1].uid},
+                "secondary": {tools[0].uid},
+                "repeated": set(),
+            }
+            paste(manager, expected_sources[operand])
+            return
+
+    with manager_context() as receiver:
+        paste(receiver, set())
 
 
 def test_selected_addition_uses_current_alignment(manager_context, monkeypatch):
@@ -4530,8 +4545,8 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
         index = manager.add_imagetool(tool, show=False)
         node = manager._node_for_target(index)
 
-        manager._provenance_edit_controller._paste_steps_into_node(
-            node,
+        manager._operations.paste(
+            (node.uid,),
             SelectedSteps.from_program(
                 script(
                     start_label="Copied shift",
@@ -4563,8 +4578,8 @@ def test_manager_paste_foreign_bound_shift_uses_recorded_fallback(
         before_spec = node.provenance_spec
         key = manager._operations.graph.current_revision(node.uid)
         with pytest.raises(ValueError, match="unavailable"):
-            manager._provenance_edit_controller._paste_steps_into_node(
-                node,
+            manager._operations.paste(
+                (node.uid,),
                 SelectedSteps.from_program(
                     script(
                         start_label="Copied shift",
@@ -4814,8 +4829,8 @@ def test_manager_paste_steps_starts_from_public_target_data(
         )
         node = manager._tool_graph.root_wrappers[index]
 
-        manager._provenance_edit_controller._paste_steps_into_node(
-            node,
+        manager._operations.paste(
+            (node.uid,),
             SelectedSteps.from_program(
                 script(
                     *operations,
@@ -4900,24 +4915,41 @@ def test_manager_paste_structured_provenance_steps_into_pending_memory_imagetool
         assert node.displayed_provenance_spec is not None
 
 
+def _paste_with_one_failure(manager, monkeypatch, *, good, bad):
+    reports = []
+
+    def report(
+        count: int,
+        failures: Sequence[tuple[manager_wrapper._ImageToolWrapper, Exception]],
+    ) -> None:
+        reports.append((count, [node.uid for node, _ in failures]))
+
+    def fail(_title, exc, **_kwargs):
+        raise exc
+
+    editor = manager._provenance_edit_controller
+    monkeypatch.setattr(editor, "_show_partial_paste_failures", report)
+    monkeypatch.setattr(editor, "_show_failed", fail)
+    manager.tree_view.clearSelection()
+    select_tools(manager, [good, bad])
+    manager._paste_provenance_steps_from_clipboard()
+    assert reports == [(1, [manager._node_for_target(bad).uid])]
+
+
+@pytest.mark.parametrize("scalar", [False, True], ids=["missing-axis", "scalar"])
 def test_manager_paste_structured_provenance_steps_reports_partial_failures(
-    qtbot,
-    monkeypatch: pytest.MonkeyPatch,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+    monkeypatch, manager_context, scalar
+):
     operations = (
         AssignAttrsOperation(attrs={"copied": "yes"}),
         QSelAggregationOperation(dims=("z",)),
     )
     source_spec = full_data(*operations)
     good_data = _provenance_paste_test_data("good") + 100.0
-    bad_data = xr.DataArray(
-        np.arange(12, dtype=float).reshape(3, 4),
-        dims=("x", "y"),
-        coords={"x": [0.0, 1.0, 2.0], "y": [0.0, 1.0, 2.0, 3.0]},
-        name="bad",
+    # The first case cannot calculate the mean. The second produces a scalar
+    # that the viewer cannot display.
+    bad_data = _provenance_paste_test_data("bad").isel(
+        {"x": 0, "y": 0} if scalar else {"z": 0}, drop=True
     )
     expected_good = source_spec.apply(good_data)
 
@@ -4936,41 +4968,76 @@ def test_manager_paste_structured_provenance_steps_reports_partial_failures(
             show=False,
             provenance_spec=full_data(),
         )
-        reports: list[
-            tuple[
-                int,
-                tuple[tuple[str, Exception], ...],
-            ]
-        ] = []
-
-        def _record_partial(
-            pasted_count: int,
-            failures: Sequence[tuple[manager_wrapper._ImageToolWrapper, Exception]],
-        ) -> None:
-            reports.append(
-                (
-                    pasted_count,
-                    tuple((node.uid, exc) for node, exc in failures),
-                )
-            )
-
-        monkeypatch.setattr(
-            manager._provenance_edit_controller,
-            "_show_partial_paste_failures",
-            _record_partial,
-        )
         _set_provenance_steps_clipboard(operations)
-
-        manager.tree_view.clearSelection()
-        select_tools(manager, [good_index, bad_index])
-        manager._paste_provenance_steps_from_clipboard()
-
+        _paste_with_one_failure(manager, monkeypatch, good=good_index, bad=bad_index)
         xr.testing.assert_identical(good_tool.slicer_area._data, expected_good)
-        xr.testing.assert_identical(bad_tool.slicer_area._data, bad_data)
-        assert len(reports) == 1
-        assert reports[0][0] == 1
-        assert len(reports[0][1]) == 1
-        assert reports[0][1][0][0] == manager._tool_graph.root_wrappers[bad_index].uid
+        xr.testing.assert_identical(ToolsNamespace(manager)[bad_index].data, bad_data)
+
+
+def test_paste_skips_only_the_destination_that_would_create_a_cycle(
+    manager_context, monkeypatch
+):
+    scan = xr.DataArray(np.full((3, 4), 5.0), dims=("x", "y"))
+    target = scan + 7
+    with manager_context() as manager:
+        for data in (scan, target):
+            manager.add_imagetool(_history_window(data), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tools.itool(tools[0] - tools[2], manager=True, execute=False)
+        manager.tree_view.clearSelection()
+        select_tools(manager, [3])
+        manager._update_info()
+        # Copy only the subtraction. The second input still depends on scan.
+        select_calculations(manager, 0)
+        copied, _ = _replay_selected_copy(manager, target, other=scan * 2)
+        expected = target - scan * 2
+        xr.testing.assert_identical(copied["derived"], expected)
+        _paste_with_one_failure(manager, monkeypatch, good=1, bad=0)
+        xr.testing.assert_identical(tools[0].data, scan)
+        xr.testing.assert_identical(tools[1].data, expected)
+        graph = manager._operations.graph
+        assert graph.followed_entries(tools[1].uid) == {tools[2].uid}
+
+
+def test_partial_paste_keeps_the_shared_pinned_input(manager_context):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    correction = scan + 1
+    with manager_context() as manager:
+        # The first destination admits the saved input but cannot align with it.
+        for data in (scan.isel(x=slice(2)), scan):
+            manager.add_imagetool(_history_window(data), show=False)
+        key = manager._provenance_revisions.add(correction)
+        selection = SelectedSteps.from_program(
+            script(
+                start_label="Correction",
+                active_name="derived",
+                primary_input="data",
+                script_inputs=(
+                    ScriptInput(name="data"),
+                    ScriptInput(
+                        name="correction", revision_id=key, follow_source=False
+                    ),
+                ),
+                steps=(
+                    ReplayStep(
+                        operation=ArithmeticOperation(symbol="-"),
+                        input_bindings={"other": "correction"},
+                    ),
+                ),
+            )
+        )
+        graph = manager._operations.graph
+        bad, good = (manager._node_for_target(i).uid for i in (0, 1))
+        assert not graph.has_revision(key)
+        assert set(
+            manager._operations.paste(
+                (bad, good), selection, source_graph_id=graph.link_id
+            )
+        ) == {bad}
+        xr.testing.assert_identical(graph.data(graph.refresh(good)), scan - correction)
 
 
 @pytest.mark.parametrize("whole", [False, True], ids=["partial", "whole"])
@@ -5315,8 +5382,10 @@ def test_authored_paste_uses_the_accepted_display(manager_context, monkeypatch):
         )
         with monkeypatch.context() as patch:
             patch.setattr(node, "current_public_data", lambda: scan + 100)
-            manager._provenance_edit_controller._paste_steps_into_node(
-                node, SelectedSteps.from_program(program), review=lambda _entries: None
+            manager._operations.paste(
+                (node.uid,),
+                SelectedSteps.from_program(program),
+                review=lambda _entries: None,
             )
 
         expected = (scan - scan.min("x")) * 2 + 3
