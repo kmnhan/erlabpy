@@ -12087,6 +12087,61 @@ def test_fresh_frame_storage_after_duplicate_and_reopen(
         check(graph.data(graph.current_revision(uid)), incoming)
 
 
+@pytest.mark.parametrize(
+    ("threshold", "chunk"),
+    [(1, False), (0, False), (0, True)],
+    ids=["disable", "enable", "chunk"],
+)
+def test_standalone_reload_of_exported_calculation_uses_fresh_storage(
+    qtbot, manager_context, tmp_path, request, threshold, chunk
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    scan = xr.DataArray(np.arange(48.0).reshape(6, 8), dims=("x", "y"), name="scan")
+    path = tmp_path / "scan.h5"
+    scan.to_netcdf(path, engine="h5netcdf")
+    exported = tmp_path / "derived.itool"
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    with manager_context() as manager:
+        erlab.interactive.options[option] = threshold
+        options = {"engine": "h5netcdf", "chunks": {"y": 2}}
+        reader = _MultiFileHandler(manager, [path], xr.open_dataarray, options)
+        with qtbot.waitSignal(reader.sigFinished):
+            reader.start()
+        tools = ToolsNamespace(manager)
+        if chunk:
+            tools[0].tool.slicer_area._set_chunks({"x": 3})
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        manager.get_imagetool(1).to_file(exported)
+
+    erlab.interactive.options[option] = 1 - threshold
+    tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
+    qtbot.addWidget(tool)
+    updated = scan + 100
+    replacement = tmp_path / "updated.h5"
+    updated.to_netcdf(replacement, engine="h5netcdf")
+    replacement.replace(path)
+    assert tool.slicer_area.reloadable
+    with qtbot.waitSignal(tool.slicer_area.sigDataChanged):
+        tool.slicer_area.reload()
+
+    # The accepted storage must also survive a later change to the threshold.
+    erlab.interactive.options[option] = threshold
+    spec = tool.provenance_spec
+    replayed = _exec_generated_code(spec.display_code(), {})[spec.active_name]
+    expected = updated * 2
+    if chunk:
+        expected = expected.chunk({"x": 3, "y": 2})
+    elif threshold:
+        expected = expected.chunk({"y": 2})
+    xr.testing.assert_identical(tool.slicer_area.displayed_data, expected)
+    xr.testing.assert_identical(replayed, expected)
+    assert tool.slicer_area.displayed_data.chunks == expected.chunks
+    assert replayed.chunks == expected.chunks
+
+
 @pytest.mark.parametrize("chunked", [0, 1], ids=["original", "duplicate"])
 def test_shared_file_reload_keeps_independent_storage_choices(
     qtbot, manager_context, tmp_path, request, monkeypatch, chunked

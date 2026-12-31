@@ -875,6 +875,39 @@ class _Stale:
 _CHANGED = _Stale()
 
 
+_FrameKey = typing.TypeVar("_FrameKey")
+
+
+def incoming_frames(
+    steps: Iterable[tuple[tuple[_FrameKey, ...], _Action | ToolProvenanceSpec | None]],
+) -> set[_FrameKey]:
+    """Apply the threshold at the end of each file's local layout, before filters."""
+    from erlab._provenance._model import ToolProvenanceSpec
+
+    frames: set[_FrameKey] = set()
+    internal: set[object] = set()
+    for outputs, step in steps:
+        if isinstance(step, CheckpointStep) and step.session_file is None:
+            step = step.spec
+        if isinstance(step, FileLoad | CheckpointStep) or (
+            isinstance(step, ToolProvenanceSpec)
+            and step.kind == "file"
+            and not any(
+                item.operation.frame_action() == "storage" for item in step.steps
+            )
+        ):
+            frames.update(outputs)
+        elif isinstance(step, Recipe | Application):
+            call = step._captured if isinstance(step, Recipe) else step
+            action = call.operation.frame_action()
+            parent = call.inputs[0][1]
+            if action and not isinstance(parent, Follow) and parent in frames:
+                internal.add(parent)
+                if action != "storage":
+                    frames.update(outputs)
+    return frames.difference(internal)
+
+
 @dataclass
 class _Plan:
     root: Binding
@@ -887,36 +920,6 @@ class _Plan:
     recorded_files: dict[Binding, FileVersion]
     blocked: tuple[str, ...]
     computed: set[Binding] = field(default_factory=set)
-
-    def incoming_frames(self) -> set[Binding]:
-        """Apply the threshold at the end of each local layout, before filters."""
-        frames: set[Binding] = set()
-        internal: set[Binding] = set()
-        for outputs, step in self.steps:
-            if isinstance(step, FileLoad) or (
-                isinstance(step, CheckpointStep)
-                and (
-                    step.session_file is not None
-                    or (
-                        step.spec is not None
-                        and step.spec.kind == "file"
-                        and not any(
-                            item.operation.frame_action() == "storage"
-                            for item in step.spec.steps
-                        )
-                    )
-                )
-            ):
-                frames.update(outputs)
-            elif isinstance(step, Recipe) and (
-                action := step._captured.operation.frame_action()
-            ):
-                parent = step._captured.inputs[0][1]
-                if isinstance(parent, EarlierStep) and parent in frames:
-                    internal.add(parent)
-                    if action != "storage":
-                        frames.update(outputs)
-        return frames - internal
 
     def stale_checkpoints(self) -> tuple[str, ...]:
         return tuple(
@@ -10824,7 +10827,7 @@ class ProvenanceGraph:
             if self._resources is not None:
                 threshold = self._resources.compute_threshold()
             if threshold:
-                compute = plan.incoming_frames()
+                compute = incoming_frames(plan.steps)
             # Closed file selections can share a scan even when their recipes
             # are separate programs. Keep single-use scans out of the cache.
             paths = Counter(

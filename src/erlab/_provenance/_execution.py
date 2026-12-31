@@ -64,6 +64,7 @@ if typing.TYPE_CHECKING:
     from contextlib import AbstractContextManager, ExitStack
 
     from erlab._code_trust import CodeTrustEntry
+    from erlab._provenance._document import RecordedHistory
     from erlab._provenance._files import SessionFile
     from erlab._provenance._graph import ProvenanceGraph, _ReloadScope
     from erlab._provenance._model import ScriptInputDataRole, ToolProvenanceOperation
@@ -618,6 +619,41 @@ def script_provenance_replayable(
     return (
         validation.permissive_replayable if allow_code else validation.strict_replayable
     )
+
+
+def reload_recorded_history(
+    recorded: RecordedHistory,
+    threshold_mb: int,
+    *,
+    authorize: ExecutionAuthorizer | None,
+) -> tuple[xr.DataArray, ToolProvenanceSpec]:
+    """Read fresh files for an exported ImageTool using the native frame policy."""
+    from erlab._provenance._files import _should_auto_compute
+    from erlab._provenance._graph import incoming_frames
+
+    history = recorded.for_reload()
+    spec = history.as_spec()
+    graph = compile_replay_graph(
+        spec, trusted_user_code=True, structured_file_replay=True
+    )
+    keys = graph._recorded[id(history)]
+    frames = incoming_frames(
+        ((row.revision_id,), row.producer or history.scripts.get(row.revision_id))
+        for row in history.lineage()
+    )
+    prepared = {keys[key]: key for key in frames}
+
+    def accept(key: str, data: xr.DataArray) -> None:
+        if key in prepared and _should_auto_compute(data, threshold_mb):
+            # These are newly read arrays in a private, unpublished history.
+            data.load()
+            revision = prepared[key]
+            history.revisions[revision] = history.revisions[revision].model_copy(
+                update={"computed": True}
+            )
+
+    data = execute_replay_graph(graph, authorize=authorize, _on_value=accept)
+    return data, spec
 
 
 def replay_script_provenance(

@@ -648,7 +648,7 @@ class RecordedHistory(_Record):
             tuple(rows), {key: name}, input_names=self.input_names, scripts=self.scripts
         ).as_spec()
 
-    def for_reload(self) -> ToolProvenanceSpec:
+    def for_reload(self) -> RecordedHistory:
         """Bind a new set of revisions to the files selected by an explicit Reload."""
         from erlab._provenance._files import _capture_loader_file, _file_loader
 
@@ -675,18 +675,26 @@ class RecordedHistory(_Record):
                 inputs = tuple((slot, keys[parent]) for slot, parent in producer.inputs)
                 producer = replace(producer, inputs=inputs)
             elif old in self.scripts:
-                scripts[key] = detached_script(self.scripts[old], keys)
+                scripts[key] = detached_script(
+                    self.scripts[old], keys
+                )._with_file_computed(False)
             else:
                 raise ValueError("Reload needs a file for every recorded input.")
             rows.append(
-                replace(row, revision_id=key, producer=producer, backing=backing)
+                replace(
+                    row,
+                    revision_id=key,
+                    producer=producer,
+                    backing=backing,
+                    computed=False,
+                )
             )
         return RecordedHistory.capture(
             tuple(rows),
             {keys[root]: self.roots[root]},
             scripts=scripts,
             input_names={keys[k]: v for k, v in self.input_names.items() if k in keys},
-        ).as_spec()
+        )
 
     def as_spec(self) -> ToolProvenanceSpec:
         """Expose the final operation through the public tool interface."""

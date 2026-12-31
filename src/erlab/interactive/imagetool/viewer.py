@@ -41,6 +41,7 @@ from erlab._provenance._execution import (
     can_reload_with_trusted_code,
     can_reload_without_trust,
     file_load_source_status,
+    reload_recorded_history,
     replay_file_provenance,
     replay_script_provenance,
 )
@@ -3583,15 +3584,17 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 or spec.steps
                 or not self._direct_reloadable()
             ) and self._provenance_reloadable():
-                history = (
-                    spec._recording.for_reload()
-                    if spec._recording is not None
-                    else None
-                )
+                if spec._recording is not None:
+                    data, history = reload_recorded_history(
+                        spec._recording,
+                        erlab.interactive.options.model.io.dask.compute_threshold,
+                        authorize=authorize,
+                    )
+                    return data, {"auto_compute": False}, history
                 data = self._fetch_for_provenance_reload(
-                    history or spec._with_file_computed(False), authorize=authorize
+                    spec._with_file_computed(False), authorize=authorize
                 )
-                return data, {}, history
+                return data, {}, None
         if self._direct_reloadable():
             kwargs: dict[str, typing.Any] = {"file_path": self._file_path}
             version = None

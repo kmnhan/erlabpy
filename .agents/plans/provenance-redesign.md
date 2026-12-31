@@ -7741,7 +7741,9 @@ The independent tests reproduced all nine failures on `26db0e71b`.
 The tests compare results with xarray and execute the exported code. In
 separate copies, applying one view's filter to both copies failed 36
 cases, dropping a destination failed four, and exchanging two operands
-failed four. A further 256 combinations of edits, live and pinned inputs,
+failed four. Repeating those checks on `6de783a77` gave 17, four and
+four failures respectively. All 145 unmodified controls passed.
+A further 256 combinations of edits, live and pinned inputs,
 filters, axis order and update commands matched the reference.
 
 Review added checks for partial Paste when two targets would create a
@@ -7749,6 +7751,10 @@ cycle, edits before a file reduction, and confirmation of mixed selections.
 A five-dimensional HDF5 scan reads only the selected plane. Editing the
 selection leaves the input lazy. The tests also check that a superseded
 request reads no files and that an obsolete loader does not block Reload.
+A separate Manager export to `.itool` exposed a stale storage choice in
+standalone Reload. Both paths now apply the same size test to each new
+input before downstream calculations. The tests change the threshold in
+both directions and verify the chunks in the displayed and exported result.
 
 On macOS with PyQt6 offscreen, one file supplied branches of four additions
 or one chain. The timings below run from the Manager action to the request
@@ -7777,7 +7783,10 @@ of the write.
 
 The p95 for 64 live inputs rose from 4.16 to 14.44 ms in this run.
 In a second comparison with 128 pairs and alternating save order, the
-corresponding p95 values were 6.46 and 6.52 ms. The workload and machine
+corresponding p95 values were 6.46 and 6.52 ms. A third run synchronized
+each pair before the next visibility change and alternated which build
+went first for both Show and Hide. The median paired difference ranged
+from −0.07 to +0.16 ms across the six cases. The workload and machine
 affect these timings. The tests enforce the work counts.
 
 ## Review priorities
