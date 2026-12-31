@@ -7678,6 +7678,63 @@ one plane of the 64 MiB and sparse 32 GiB arrays. In 12 measured
 per build, closing the workspace released all tracked arrays, jobs
 and cached revisions.
 
+### 82. Independent windows and shared calculations
+
+At `26db0e71b`, Reload can normalize a transposed duplicate even though
+only the original has a filter. Sharing a calculation must preserve the
+logical inputs, accepted history, destinations and failure boundaries.
+Duplicate can retain immutable arrays. Each entry owns its bindings and
+display. A copied subtree redirects internal references and retains
+external references and pins.
+
+0. **Independent regression tests.** Have independent test authors exercise
+   all nine findings before production changes. Use ordinary xarray
+   expressions as references, generated combinations of actions and real
+   menus. Record failing cases and working controls. Review each phase
+   before proceeding. Challenge the tests with deliberately incorrect
+   sharing, input selection and publication in an isolated test run.
+1. **Share the calculation explicitly.** Give equal requests for the same
+   producer a common raw step in the plan. Never substitute a window for
+   another operand. Keep real input edges for ancestry and Open as New.
+   A shared calculation can join a transaction without making its readers
+   depend on one another. Apply each display separately. Check both row
+   orders, repeated Reload, Update, Auto, Watch, persistence, failure and
+   independent opens. Verify ImageTool, Fit2D and GoldTool before continuing.
+2. **Bind a selection and publish a batch.** Preserve the identities of
+   repeated and distinct operands across native, released and external
+   branches. Bind one primary for Python and Paste. Prepare all destinations
+   before writing any. Reuse the graph's batch publication. With B = 5
+   and C = −23, pasting A − B on B and C must first publish 0 and −28 in
+   either order. C retains its live link to B. A later Update or Auto
+   uses the new B. Preserve partial failure reporting for independent
+   destinations and reject intervening changes.
+3. **Export authored Python in its own scope.** Use the existing statement
+   emitter even for a single expression. Execute both copies of a clip
+   with an output buffer followed by addition of the original. Expect
+   6 and an unchanged source. Keep native expressions direct.
+4. **Separate automatic computation from user choices.** Decide storage
+   once per incoming frame, including a fresh read. Retain the accepted
+   decision for exact replay. Keep explicit Chunk and Load into Memory.
+   Cross the size threshold in both directions and check disabled
+   computation, Duplicate, delayed inputs, Save and reopen.
+5. **Resolve Reload from the inputs.** Include callback operands in the
+   graph's preview and request. Confirm the files and affected windows
+   before derived reads, including detached results. Check both menus,
+   cancellation and superseded requests. Keep callback acceptance separate
+   from the graph's atomic installation of native results.
+6. **Limit preflight to the request.** Inspect extension routines and
+   loaders once per distinct requirement on the reached steps. Avoid
+   workspace scans and repeated selection previews. Time short branches and
+   chains of 16, 32 and 64 results through confirmation. Target a median
+   below 10 ms for 64 without extensions. Check real missing extensions.
+
+Compare numerical results, roles, recorded and next inputs, freshness and
+destinations under permutations. Verify shared read and execution counts
+separately. Keep one evaluator and no persistent plan cache. Compare graph
+work at 1,000 and 10,000 entries and incremental visibility saves at 64,
+384 and 1,536 inputs against the starting commit. Run the changed workflows
+under PyQt6 and PySide6, the repository checks and CI.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
