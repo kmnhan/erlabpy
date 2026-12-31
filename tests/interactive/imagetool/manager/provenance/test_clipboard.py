@@ -4348,35 +4348,42 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
         )
 
 
-@pytest.mark.parametrize("alias", ["seed", "step", "inline"])
-def test_tool_copy_preserves_private_python_alias(qtbot, alias):
-    source = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
-    assignment = "corrected = data"
-    update = "corrected += 1\ncorrected = corrected - data"
-    operations = []
-    if alias == "step":
-        operations.append(ScriptCodeOperation(label="Use scan", code=assignment))
-    elif alias == "inline":
-        update = f"{assignment}\n{update}"
-    program = script(
-        *operations,
-        ScriptCodeOperation(label="Subtract input", code=update),
-        start_label="Correct scan",
-        seed_code=assignment if alias == "seed" else None,
-        active_name="corrected",
-        script_inputs=(ScriptInput(name="data"),),
-    )
-    tool = erlab.interactive.utils.ToolWindow()
+@pytest.mark.parametrize("action", ["copy", "replay"])
+@pytest.mark.parametrize(
+    ("seed", "difference"),
+    [(None, 0), ("corrected = data", 0), ("corrected = data.copy()", 1)],
+    ids=["generated", "explicit", "independent"],
+)
+def test_tool_copy_preserves_private_python_alias(qtbot, seed, difference, action):
+    class CorrectionTool(erlab.interactive.utils.ToolWindow):
+        COPY_PROVENANCE = erlab.interactive.utils.ToolScriptProvenanceDefinition(
+            start_label="Correct scan",
+            active_name="corrected",
+            operations_method="_subtract_input",
+            seed_code=seed,
+        )
+
+        def _subtract_input(self, **kwargs):
+            return ScriptCodeOperation(
+                label="Subtract input",
+                code="corrected += 1\ncorrected = corrected - data",
+            )
+
+    tool = CorrectionTool()
     qtbot.addWidget(tool)
+    tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+    source = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     caller = source.copy()
-    copied = _exec_generated_code(tool._copy_provenance_code(program), {"data": caller})
-    replayed = replay_script_provenance(
-        program, {"data": source}, authorize=_authorize_execution
-    )
-    # Both names refer to the same working array, including after +=.
-    expected = xr.zeros_like(source)
-    xr.testing.assert_identical(replayed, expected)
-    xr.testing.assert_identical(copied["corrected"], expected)
+    if action == "copy":
+        result = _exec_generated_code(tool.copy_code(), {"data": caller})["corrected"]
+    else:
+        program = tool.current_provenance_spec()
+        assert program is not None
+        result = replay_script_provenance(
+            program, {"data": caller}, authorize=_authorize_execution
+        )
+    # Only an explicit copy makes the two working arrays independent.
+    xr.testing.assert_identical(result, xr.full_like(source, difference))
     xr.testing.assert_identical(caller, source)
 
 
