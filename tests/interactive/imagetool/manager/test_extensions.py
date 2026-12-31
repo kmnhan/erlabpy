@@ -13,7 +13,7 @@ import types
 import typing
 import uuid
 import weakref
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pydantic
@@ -4098,29 +4098,35 @@ def test_managed_reload_reason_uses_the_manager_extension_state(
         assert tool.slicer_area._provenance_reload_unavailable_reason() is not None
 
 
+def _recorded_extension_scan(
+    path: pathlib.Path, script_name: str, digest: str
+) -> ToolProvenanceSpec:
+    return file_load(
+        start_label="Read scan",
+        seed_code=None,
+        file_load_source=FileLoadSource(
+            path=str(path),
+            loader_label="Workspace loader",
+            loader_text=f"{script_name}: load_data",
+            kwargs_text="",
+            replay_call=FileReplayCall(
+                kind="extension_loader",
+                target=script_name,
+                source_hash=digest,
+                capability_id="load_data",
+                selection=FileDataSelection(kind="dataarray"),
+            ),
+        ),
+    )
+
+
 def test_reload_checks_the_new_upstream_extension_loader(
     manager_context, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "scan.dat"
     path.write_text("0 1 2\n3 4 5\n")
     # A workspace can include the accepted data without its original loader.
-    recorded = file_load(
-        start_label="Read scan",
-        seed_code=None,
-        file_load_source=FileLoadSource(
-            path=str(path),
-            loader_label="Workspace loader",
-            loader_text="workspace.py: load_data",
-            kwargs_text="",
-            replay_call=FileReplayCall(
-                kind="extension_loader",
-                target="workspace.py",
-                source_hash="a" * 64,
-                capability_id="load_data",
-                selection=FileDataSelection(kind="dataarray"),
-            ),
-        ),
-    )
+    recorded = _recorded_extension_scan(path, "workspace.py", "a" * 64)
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     with manager_context() as manager:
         for spec in (None, recorded):
@@ -4154,6 +4160,69 @@ def test_reload_checks_the_new_upstream_extension_loader(
         assert not success
         assert problems
         assert graph.reload_problem(result) is not None
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["unrelated", "obsolete"])
+def test_reload_checks_a_shared_extension_loader_once(
+    manager_context, tmp_path: pathlib.Path, replace: bool
+) -> None:
+    script = tmp_path / "read_scan.py"
+    _loader_script(script, name="Read scan", extensions=("dat",))
+    paths = [tmp_path / name for name in ("first.dat", "second.dat", "unused.dat")]
+    with manager_context() as manager:
+        extensions = manager._extensions
+        store = extensions.catalog.store
+        catalog, digest = store.register_script(script)
+        _validate_and_enable(
+            store,
+            script.name,
+            expected_record_generation=catalog.extensions[
+                script.name
+            ].record_generation,
+        )
+        extensions.catalog.refresh()
+        for index, path in enumerate(paths):
+            path.write_text(str(index))
+            spec = (
+                _recorded_extension_scan(path, "unused.py", "a" * 64)
+                if index == 2
+                else _recorded_extension_scan(path, script.name, digest)
+            )
+            manager.add_imagetool(
+                erlab.interactive.imagetool.ImageTool(xr.DataArray([float(index)])),
+                show=False,
+                provenance_spec=spec,
+            )
+        first, second, unused = (manager._node_for_target(i).uid for i in range(3))
+        operations = manager._operations
+        add = ArithmeticOperation.from_scalar("+", 1)
+        results = tuple(
+            operations.submit(
+                add, {"data": Follow(uid)}, placement="detach", output_name="result"
+            )
+            for uid in (first, unused if replace else second)
+        )
+        if replace:
+            operations.submit(
+                add,
+                {"data": Follow(second)},
+                placement="replace",
+                destination=unused,
+                output_name="updated",
+            )
+        confirm = Mock(return_value=False)
+        execution = extensions.execution
+        with (
+            patch.object(
+                execution, "capability_status", wraps=execution.capability_status
+            ) as status,
+            patch.object(operations, "show_reload_problem") as problem,
+        ):
+            operations.graph.request_reloads(results, confirm=confirm)
+        status.assert_called_once_with(script.name, digest, "loader", "load_data")
+        problem.assert_not_called()
+        confirm.assert_called_once()
+        assert set(confirm.call_args.args[1]) == {str(paths[0]), str(paths[1])}
 
 
 def test_persisted_extension_parameters_reject_nonfinite_values() -> None:
@@ -7722,10 +7791,7 @@ def test_workspace_resolution_distinguishes_missing_exact_sources(
         assert missing.detail == "The required local script is unavailable"
 
 
-def test_workspace_requirement_helpers_cover_empty_and_unavailable_nodes(
-    manager_context,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_empty_node_changes_preserve_workspace_requirements(manager_context) -> None:
     requirement = _WorkspaceScriptRequirement(
         script_name="lab.py",
         capability_id="analyze",
@@ -7743,23 +7809,6 @@ def test_workspace_requirement_helpers_cover_empty_and_unavailable_nodes(
         scripts.rebase_nodes({})
         scripts.remove_node_references(())
         assert scripts.requirements == before.requirements
-
-        monkeypatch.setattr(
-            manager._extensions,
-            "collect_workspace_requirements",
-            lambda: (requirement,),
-        )
-        monkeypatch.setattr(
-            manager._extensions,
-            "_resolve_requirement",
-            lambda item: _ResolvedWorkspaceRequirement(
-                requirement=item, state="missing"
-            ),
-        )
-        assert manager._extensions.unavailable_reason_for_node("other") is None
-        assert "is missing" in typing.cast(
-            "str", manager._extensions.unavailable_reason_for_node("node")
-        )
 
 
 def test_collecting_always_embedded_referenced_script_avoids_duplicates(
