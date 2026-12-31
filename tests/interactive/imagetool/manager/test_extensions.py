@@ -50,6 +50,7 @@ from erlab._provenance._model import (
     script,
 )
 from erlab._provenance._operations import (
+    ArithmeticOperation,
     ExtensionRoutineOperation,
     GaussianFilterOperation,
     ScriptCodeOperation,
@@ -4095,6 +4096,64 @@ def test_managed_reload_reason_uses_the_manager_extension_state(
         manager.add_imagetool(tool, show=False, provenance_spec=spec)
 
         assert tool.slicer_area._provenance_reload_unavailable_reason() is not None
+
+
+def test_reload_checks_the_new_upstream_extension_loader(
+    manager_context, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "scan.dat"
+    path.write_text("0 1 2\n3 4 5\n")
+    # A workspace can include the accepted data without its original loader.
+    recorded = file_load(
+        start_label="Read scan",
+        seed_code=None,
+        file_load_source=FileLoadSource(
+            path=str(path),
+            loader_label="Workspace loader",
+            loader_text="workspace.py: load_data",
+            kwargs_text="",
+            replay_call=FileReplayCall(
+                kind="extension_loader",
+                target="workspace.py",
+                source_hash="a" * 64,
+                capability_id="load_data",
+                selection=FileDataSelection(kind="dataarray"),
+            ),
+        ),
+    )
+    data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    with manager_context() as manager:
+        for spec in (None, recorded):
+            manager.add_imagetool(
+                erlab.interactive.imagetool.ImageTool(data),
+                show=False,
+                provenance_spec=spec,
+            )
+        source = manager._node_for_target(0).uid
+        imported = manager._node_for_target(1).uid
+        operations = manager._operations
+        add = ArithmeticOperation(symbol="+", scalar=1)
+        result = operations.submit(
+            add, {"data": Follow(source)}, placement="detach", output_name="result"
+        )
+        # The result still records the old input. Reload follows the new one.
+        operations.submit(
+            add,
+            {"data": Follow(imported)},
+            placement="replace",
+            destination=source,
+            output_name="updated",
+        )
+        graph = operations.graph
+        assert tuple(graph.reload_paths(result)) == (str(path),)
+        problems = []
+        monkeypatch.setattr(operations, "show_reload_problem", problems.append)
+        success, _ = graph.request_reloads(
+            (result,), confirm=lambda *_: pytest.fail("Requested an unavailable loader")
+        )
+        assert not success
+        assert problems
+        assert graph.reload_problem(result) is not None
 
 
 def test_persisted_extension_parameters_reject_nonfinite_values() -> None:
