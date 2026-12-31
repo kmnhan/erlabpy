@@ -5304,26 +5304,29 @@ class ProvenanceGraph:
             provenance_code_trust_entries,
         )
 
-        self._observe_inputs((entry_id,), undo)
-        selected, arguments = selection.cut(
-            lambda uid: local and self.open_input(Follow(uid))
-        )
+        self._observe_inputs(self._replacement_sources(entry_id), undo)
+        previous: dict[Follow, Binding] = {}
+
+        def bind(origin: InputOrigin, primary: bool) -> Binding | None:
+            follow = Follow(entry_id, origin.role) if primary else origin.source
+            if not isinstance(follow, Follow) or (not primary and not local):
+                return None
+            if follow.entry_id == entry_id:
+                if follow not in previous:
+                    previous[follow] = self._previous_input(
+                        self._entries[entry_id], follow.role, held
+                    )
+                return previous[follow]
+            self._observe_inputs((follow.entry_id,), undo)
+            return follow if self.has_source(follow.entry_id) else None
+
+        selected, arguments = selection.cut(bind)
         history = selection.history
         steps = {
             row.revision_id: row.producer
             for row in selected
             if isinstance(row.producer, Application)
         }
-        sources = set(self._replacement_sources(entry_id))
-        if local:
-            sources.update(
-                origin.entry_id
-                for name, (origin, _) in arguments.items()
-                if name != selection.primary
-                and origin.entry_id is not None
-                and not self.has_source(origin.entry_id)
-            )
-        self._observe_inputs(sources, undo)
         operations = dict(
             zip(
                 steps,
@@ -5341,33 +5344,13 @@ class ProvenanceGraph:
         images: set[Binding] = set()
         files: dict[Binding, FileVersion] = {}
         computed: set[Binding] = set()
-        previous: dict[Follow, Binding] = {}
-
-        live: dict[str, Binding] = {}
-        for name, (origin, _) in arguments.items():
-            follow = origin.source
-            if name == selection.primary:
-                follow = Follow(entry_id, origin.role)
-            elif (
-                not local
-                or not isinstance(follow, Follow)
-                or not self.has_source(follow.entry_id)
-            ):
-                continue
-            if follow.entry_id != entry_id:
-                live[name] = follow
-            else:
-                if follow not in previous:
-                    previous[follow] = self._previous_input(
-                        self._entries[entry_id], follow.role, held
-                    )
-                live[name] = previous[follow]
 
         def resolve(origin: InputOrigin | None, key: str) -> Binding:
             if origin is not None and key in arguments:
-                if key in live:
-                    return live[key]
-                origin, key = arguments[key]
+                value = arguments[key]
+                if not isinstance(value, str):
+                    return value
+                key = value
             if key in planned:
                 return planned[key]
             if local and key in self._revisions:
@@ -5398,7 +5381,7 @@ class ProvenanceGraph:
                     return stored.record
             return history.revision(key)
 
-        missing = (key for name, (_, key) in arguments.items() if name not in live)
+        missing = (key for key in arguments.values() if isinstance(key, str))
 
         def script_parents(key: str) -> Iterator[str]:
             if (local and key in self._revisions) or key not in history.scripts:

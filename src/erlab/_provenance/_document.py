@@ -54,6 +54,7 @@ from erlab._provenance._records import (
     check_output_id,
     validate_tool_selection,
 )
+from erlab._provenance._replay import _ProgramBuilder
 from erlab._provenance._trust import can_store_code
 
 if typing.TYPE_CHECKING:
@@ -61,7 +62,11 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
-    from erlab._provenance._replay import ReplayStore, SelectedProvenanceScope
+    from erlab._provenance._replay import (
+        ReplayNode,
+        ReplayStore,
+        SelectedProvenanceScope,
+    )
 
 
 class _Record(pydantic.BaseModel):
@@ -742,6 +747,7 @@ class _SelectedInput(_Record):
     argument: _Id
     revision: _Id
     selector: ToolProvenanceSpec
+    raw_revision: _Id | None
     resolved: bool
 
 
@@ -911,9 +917,9 @@ class SelectedSteps(_Record):
         return self.cut()[0]
 
     def cut(
-        self, available: Callable[[str], bool] | None = None
-    ) -> tuple[tuple[DataRevision, ...], dict[str, tuple[InputOrigin, str]]]:
-        """Give each distinct external input one argument for Paste and Python."""
+        self, bind: Callable[[InputOrigin, bool], Binding | None] | None = None
+    ) -> tuple[tuple[DataRevision, ...], dict[str, Binding | str]]:
+        """Supply a raw operand or take its saved fallback, including its role."""
         keys = [key for key in self.selected if isinstance(key, str)]
         if (
             not keys
@@ -928,32 +934,35 @@ class SelectedSteps(_Record):
             if isinstance(item, _SelectedInput)
         }
         views: dict[str, DataRevision] = {}
-        arguments: dict[str, tuple[InputOrigin, str]] = {}
+        arguments: dict[str, Binding | str] = {}
         uses: dict[tuple[str, Follow | ScriptInputDataRole, bool], str] = {}
 
         def argument(origin: InputOrigin, key: str) -> str:
             if key in selected:
                 return key
             item = selectors.get(key)
-            revision = key if item is None else item.revision
+            # A notebook names the original scan. Paste can supply a live
+            # window, its retained raw value, or the exact saved fallback.
+            if bind is None:
+                value = origin.source if isinstance(origin.source, Follow) else None
+            else:
+                value = bind(origin, key == self.primary)
+            revision = key
+            if item is not None:
+                revision = (
+                    item.raw_revision if value is not None else None
+                ) or item.revision
             use = revision, origin.source, origin.pinned
             if use not in uses:
-                # Two open windows may still share their original revision.
                 name = (
                     revision
                     if revision not in arguments and revision not in selectors
                     else uuid.uuid4().hex
                 )
-                arguments[name] = origin, revision
+                arguments[name] = value if value is not None else revision
                 uses[use] = name
             name = uses[use]
-            if item is None or (
-                item.resolved
-                and (
-                    origin.entry_id is None
-                    or (available is not None and not available(origin.entry_id))
-                )
-            ):
+            if item is None or (value is None and item.resolved):
                 return name
             if key not in views:
                 source = replace(origin, slot="data")
@@ -1015,81 +1024,75 @@ class _Selection:
         self.external: dict[str, tuple[ToolProvenanceSpec, ScriptInput]] = {}
 
     def add_program(self, scopes: tuple[SelectedProvenanceScope, ...]) -> str:
-        from erlab._provenance._operations import ScriptCodeOperation
-        from erlab._provenance._replay import _operation_output_name
+        from erlab._provenance._replay import (
+            ReplayGraphError,
+            _compile_spec,
+            _ReplayInputs,
+            selected_steps_spec,
+        )
 
         if not scopes:
             raise ValueError("Select a calculation to copy.")
         outputs: list[str] = []
-        for i, scope in enumerate(scopes):
-            program = scope.spec
-            receiver = program.replay_primary_input
-            if receiver is None and program.replay_inputs:
-                raise ValueError("Select which input to replace before pasting.")
-            if i and receiver not in scope.input_scopes:
-                raise ValueError("Select connected steps to paste.")
-            arguments = {}
-            for item in program.replay_inputs:
-                follow = (
-                    Follow(item.node_uid, item.data_role)
-                    if item.node_uid and item.follow_source
-                    else None
-                )
-                if item.name in scope.input_scopes:
-                    source = outputs[scope.input_scopes[item.name]]
-                else:
-                    # Preserve explicit script arguments until we know which
-                    # of them represents the receiver for the whole selection.
-                    source = uuid.uuid4().hex
-                    self.external[source] = (
-                        program,
-                        _normalize_legacy_script_input(item),
+        try:
+            for i, scope in enumerate(scopes):
+                program = scope.spec
+                receiver = program.replay_primary_input
+                if receiver is None and program.replay_inputs:
+                    raise ValueError("Select which input to replace before pasting.")
+                if i and receiver not in scope.input_scopes:
+                    raise ValueError("Select connected steps to paste.")
+                if not program.steps or any(
+                    step.legacy_context is not None for step in program.steps
+                ):
+                    raise ValueError("Select a complete calculation.")
+                if receiver is None:
+                    # Released lists of steps had an implicit receiver.
+                    program = selected_steps_spec(
+                        program.steps,
+                        input_name="data",
+                        input_alias="derived",
+                        output_name=program.active_name or "derived",
+                        image_output=program.image_output,
                     )
-                arguments[item.name] = (
-                    source,
-                    InputOrigin(
+                arguments = {}
+                for item in program.replay_inputs:
+                    follow = (
+                        Follow(item.node_uid, item.data_role)
+                        if item.node_uid and item.follow_source
+                        else None
+                    )
+                    origin = InputOrigin(
                         "data", follow or item.data_role, pinned=not item.follow_source
-                    ),
+                    )
+                    if item.name in scope.input_scopes:
+                        source = outputs[scope.input_scopes[item.name]]
+                    else:
+                        source = uuid.uuid4().hex
+                        self.external[source] = (
+                            program,
+                            _normalize_legacy_script_input(item),
+                        )
+                    arguments[item.name] = source, origin
+                reader = _SelectedProgram(self, arguments)
+                key = _compile_spec(
+                    reader,
+                    program,
+                    display=False,
+                    trusted_user_code=True,
+                    structured_file_replay=True,
+                    external_inputs=None,
+                    live_input_resolver=None,
+                    allow_unresolved_inputs=False,
+                    replay_inputs=_ReplayInputs(),
+                    caller_bindings={name: name for name in scope.input_scopes},
                 )
-            current_name = receiver or "data"
-            if receiver is None:
-                current, origin = uuid.uuid4().hex, InputOrigin("data", "displayed")
-            else:
-                current, origin = arguments[receiver]
-            for block in _selected_blocks(program):
-                step = block[0]
-                op = step.operation
-                labels = dict(step.input_bindings)
-                if isinstance(op, ScriptCodeOperation):
-                    op, labels, next_name = _python_step(
-                        program, block, current_name if receiver else "derived"
-                    )
-                elif not op.live_applicable and not op.input_slots():
-                    raise ValueError(
-                        "Select a calculation that can be applied to data."
-                    )
-                else:
-                    next_name = _operation_output_name(
-                        op,
-                        current_name,
-                        program.active_name or "derived",
-                        final=step is program.steps[-1],
-                    )
-                edges = [(origin, current)]
-                for slot in op.input_slots():
-                    label = labels[slot]
-                    source, arg = arguments[label]
-                    edges.append((replace(arg, slot=slot), source))
-                current = uuid.uuid4().hex
-                self.names[current] = {"data": current_name, **labels}
-                self.calls[current] = Application(op, tuple(edges))
-                current_name = next_name
-                origin = InputOrigin("data", "displayed")
-            if current not in self.calls:
-                raise ValueError("Select a calculation to copy.")
-            if program.image_output:
-                self.images[current] = False
-            outputs.append(current)
+                current, _ = reader.values[key]
+                if current not in self.calls:
+                    raise ValueError("Select a calculation to copy.")
+                outputs.append(current)
+        except ReplayGraphError as exc:
+            raise ValueError(str(exc)) from exc
         return outputs[-1]
 
     def _source(self, key: str) -> str:
@@ -1171,10 +1174,11 @@ class _Selection:
                         argument=use,
                         revision=source,
                         selector=selector,
+                        raw_revision=item.revision_id,
                         resolved=resolved,
                     )
                 )
-                self.names.setdefault(source, {"data": item.name})
+                self.names.setdefault(item.revision_id or source, {"data": item.name})
                 if not resolved:
                     item = item.model_copy(update={"source_spec": None})
             if program.recorded_inputs and source in program.recorded_inputs.roots:
@@ -1292,71 +1296,108 @@ class CopiedSteps:
         return cls(SelectedSteps.from_program(spec))
 
 
-def _selected_blocks(
-    program: ToolProvenanceSpec,
-) -> typing.Iterator[tuple[ReplayStep, ...]]:
-    """Keep a Python scope through its last statement, including unary transforms."""
-    from erlab._provenance._operations import ScriptCodeOperation
-    from erlab._provenance._replay import _python_continuations
+class _SelectedProgram(_ProgramBuilder):
+    """Record selected applications as the compiler resolves their operands."""
 
-    steps = program.steps
-    if any(step.legacy_context is not None for step in steps):
-        raise ValueError("Select a complete calculation.")
-    continuations = _python_continuations(steps)
-    start = 0
-    while start < len(steps):
-        stop = start + 1
-        if isinstance(steps[start].operation, ScriptCodeOperation):
-            while stop in continuations:
-                stop += 1
-        yield steps[start:stop]
-        start = stop
+    def __init__(
+        self, selection: _Selection, arguments: dict[str, tuple[str, InputOrigin]]
+    ) -> None:
+        super().__init__()
+        self.selection = selection
+        self.arguments = arguments
+        self.values: dict[str, tuple[str, InputOrigin]] = {}
+
+    def _emit(self, node: ReplayNode) -> None:
+        payload = node.payload
+        if node.kind == "caller_input":
+            self.values[node.key] = self.arguments[payload["name"]]
+            return
+        if node.kind in {"relay", "source_view", "image"}:
+            self.values[node.key] = self.values[node.parents[0]]
+            if node.kind == "image":
+                self.selection.images[self.values[node.key][0]] = False
+            return
+        if node.kind not in {"operation", "script"}:
+            raise ValueError("Select a calculation to copy.")
+        receiver = payload["receiver"]
+        if node.kind == "operation":
+            op = payload["operation"]
+            labels = payload["input_names"]
+            operands = (("data", node.parents[0]), *payload["input_bindings"])
+        else:
+            bindings = dict(payload["bindings"])
+            for name, owner in payload["shared_inputs"].items():
+                bindings[name] = bindings[owner]
+            op, labels = _python_step(
+                payload["codes"], bindings, receiver, payload["active_name"]
+            )
+            operands = (
+                ("data", bindings[receiver]),
+                *((slot, bindings[name]) for slot, name in labels.items()),
+            )
+        edges = []
+        for slot, parent in operands:
+            source, origin = self.values[parent]
+            edges.append((replace(origin, slot=slot), source))
+        key = uuid.uuid4().hex
+        self.selection.names[key] = {"data": receiver, **labels}
+        self.selection.calls[key] = Application(op, tuple(edges))
+        self.values[node.key] = key, InputOrigin("data", "displayed")
 
 
 def _python_step(
-    program: ToolProvenanceSpec, steps: tuple[ReplayStep, ...], receiver: str
-) -> tuple[ToolProvenanceOperation, dict[str, str], str]:
-    """Keep the original statements in the editable Python operation."""
-    from erlab._provenance._code import _script_codes_output_name
-    from erlab._provenance._operations import PythonOperation, ScriptCodeOperation
+    codes: tuple[str | Application, ...],
+    bindings: dict[str, str],
+    receiver: str,
+    output: str,
+) -> tuple[ToolProvenanceOperation, dict[str, str]]:
+    """Keep the compiled Python scope and its native transforms editable."""
+    from erlab._provenance._code import _CodeAnalyzer
+    from erlab._provenance._operations import PythonOperation
+    from erlab._provenance._replay import _binding_assignments_code
 
-    names = tuple(
-        dict.fromkeys(n for step in steps for n in program._step_input_names(step))
-    )
-    aliases = dict.fromkeys((receiver, *steps[0].context_names), "data")
+    analyzer = _CodeAnalyzer()
+    names: set[str] = set()
+    for code in reversed(codes):
+        if isinstance(code, str):
+            analysis = analyzer(code)
+            if analysis.opaque:
+                names.update(bindings)
+                break
+            names.difference_update(analysis.definite_writes)
+            names.update(
+                analysis.incoming_reads,
+                analysis.incoming_bindings,
+                analysis.deferred_reads,
+            )
+    aliases = {receiver: "data"}
+    owners = {bindings[receiver]: "data"}
     slots = {}
-    for name in names:
-        if name in aliases:
+    for name, key in bindings.items():
+        if name not in names or name == receiver:
+            continue
+        if key in owners:
+            aliases[name] = owners[key]
             continue
         slot = name
         if name in ("data", "result"):
-            slot = program.available_input_name(name, {*names, *aliases})
+            slot = ToolProvenanceSpec.available_input_name(name, {*names, *bindings})
             aliases[name] = slot
+        owners[key] = slot
         slots[slot] = name
-    first = [f"{alias} = {value}" for alias, value in aliases.items() if value != alias]
+    assignments = [(name, slot) for name, slot in aliases.items() if name != slot]
+    first = [_binding_assignments_code(assignments)] if assignments else []
     lines = first
-    statements: list[str] = []
     transforms: list[tuple[str, ReplayStep, list[str]]] = []
-
-    def output_name() -> str:
-        name = _script_codes_output_name(
-            statements,
-            active_name=program.active_name or "derived",
-            current_name=receiver,
-        )
-        return name or receiver
-
-    for step in steps:
-        if isinstance(step.operation, ScriptCodeOperation):
-            code = step.operation.code
-            if not code or not code.strip():
-                raise ValueError("The Python code is missing.")
-            statements.append(code)
+    for code in codes:
+        if isinstance(code, str):
             lines.append(code)
         else:
             lines = []
-            transforms.append((output_name(), step, lines))
-    if (output := output_name()) != "result":
+            transforms.append(
+                (code.operands[0][1], ReplayStep(operation=code.operation), lines)
+            )
+    if output != "result":
         lines.append(f"result = {output}")
     operation = PythonOperation(
         code="\n".join(first),
@@ -1365,7 +1406,7 @@ def _python_step(
             (name, step, "\n".join(lines)) for name, step, lines in transforms
         ),
     )
-    return operation, slots, output
+    return operation, slots
 
 
 class _ToolOperand(_Record):

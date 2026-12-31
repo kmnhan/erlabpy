@@ -8033,6 +8033,19 @@ after Reload and reopen. A transposed duplicate reads three chunks and
 two independent opens read six. The PySide6 selection passed 51 tests.
 Recheck the cost of two closed selections in D.
 
+**Review of B.** Copy Steps uses the ordered bindings from the program
+compiler. A closed source keeps its graph link. Paste uses its raw
+revision, so a later Reload can still read a changed file. Without that
+link, a saved selection is already the operand. Plane and reversal tests
+passed after closing the source and after changing the file.
+
+Independent checks also exposed two aliases for one auxiliary input,
+updates through array views and an alias interrupted by a native reversal.
+The corrected compiler uses the same input identity in execution and
+selection. Executed Python and replay now agree on these cases. The
+generated code protects aliased inputs on visible writes. It cannot
+infer arbitrary side effects inside a user function.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

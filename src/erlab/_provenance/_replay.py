@@ -42,7 +42,6 @@ from erlab._provenance._code import (
 from erlab._provenance._model import (
     ReplayStep,
     ScriptInput,
-    ToolProvenanceOperation,
     ToolProvenanceSpec,
     _assignment_code,
     _normalize_legacy_script_input,
@@ -1252,14 +1251,6 @@ def _can_interleave(step: ReplayStep) -> bool:
     )
 
 
-def _operation_output_name(
-    operation: ToolProvenanceOperation, current: str | None, active: str, *, final: bool
-) -> str:
-    return operation.replay_step_output_name(final=final) or (
-        active if final else current or active
-    )
-
-
 def _python_continuations(steps: Sequence[ReplayStep]) -> set[int]:
     """Find statements and transforms that can continue a preceding Python block."""
     indices = set()
@@ -1377,10 +1368,10 @@ def _compile_spec(
             code_analyzer=code_analyzer,
         )
         graph._external_names.update(caller_names)
-        bindings: list[tuple[str, str]] = []
-        # Resolution may deduplicate a file read for independent named inputs.
-        # Only an explicit matching revision can share a mutable script operand.
-        revisions: dict[tuple[str, str], tuple[str, int | None]] = {}
+        bindings: dict[str, str] = {}
+        # Two inputs can share a file read without sharing a mutable Python
+        # array. Only a recorded revision or an explicit alias links the names.
+        identities: dict[str, object] = {}
         if parsed.script_inputs:
             for script_input in parsed.script_inputs:
                 if caller_bindings is not None:
@@ -1392,7 +1383,16 @@ def _compile_spec(
                         "caller_input",
                         payload={"name": name},
                     )
-                    revision = None
+                    # A new primary or a result from another selected scope
+                    # replaces its recorded value. Other inputs retain it.
+                    revision = (
+                        None
+                        if script_input.name == parsed.primary_input
+                        or script_input.name in caller_bindings
+                        else _script_value_revision(
+                            _normalize_legacy_script_input(script_input)
+                        )
+                    )
                 else:
                     input_key, revision = _compile_script_input(
                         graph,
@@ -1407,8 +1407,7 @@ def _compile_spec(
                         code_analyzer=code_analyzer,
                         recorded_inputs=parsed.recorded_inputs or recorded_inputs,
                     )
-                binding = (script_input.name, input_key)
-                bindings.append(binding)
+                bindings[script_input.name] = input_key
                 if revision is not None:
                     # Explicit caller overrides can supply distinct values for
                     # slots that previously referred to one revision.
@@ -1417,35 +1416,35 @@ def _compile_spec(
                         if external_inputs is None
                         else external_inputs.get(script_input.name)
                     )
-                    revisions[binding] = (
+                    identities[script_input.name] = (
                         revision,
+                        script_input.node_uid if script_input.follow_source else None,
+                        script_input.data_role,
+                        script_input.follow_source,
                         None if supplied is None else id(supplied),
                     )
         elif external_inputs:
             for name, data in external_inputs.items():
-                input_key = graph.add_node(
+                bindings[name] = graph.add_node(
                     f"live_input:{uuid.uuid4().hex}",
                     "live_input",
                     cacheable=False,
                     payload={"data": data},
                 )
-                bindings.append((name, input_key))
         else:
             for name in sorted(
                 caller_names - _REPLAY_FRAMEWORK_IMPORTS.keys() - {"load_script"}
             ):
-                input_key = graph.add_node(
+                bindings[name] = graph.add_node(
                     _canonical_key("caller_input", {"name": name}),
                     "caller_input",
                     cacheable=False,
                     payload={"name": name},
                 )
-                bindings.append((name, input_key))
 
         active_name = typing.cast("str", parsed.active_name)
         script_current_key: str | None = None
         current_name: str | None = None
-        current_bindings = tuple(bindings)
         pending_codes: list[str | Application] = []
         pending_code_hoist_imports: list[bool] = []
         pending_code_external_names: list[tuple[str, ...]] = []
@@ -1463,47 +1462,31 @@ def _compile_spec(
                 parents=(source_key,),
             )
 
-        def binding_key(name: str) -> str | None:
-            for binding_name, key in current_bindings:
-                if binding_name == name:
-                    return key
-            return None
+        def bind_name(name: str, key: str, *, alias: str | None = None) -> None:
+            bindings[name] = key
+            if alias is None:
+                identities.pop(name, None)
+            else:
+                identities[name] = identities.setdefault(alias, object())
 
-        def bind_name(name: str, key: str) -> tuple[tuple[str, str], ...]:
-            output: list[tuple[str, str]] = []
-            replaced = False
-            for binding_name, binding_key_value in current_bindings:
-                if binding_name == name:
-                    if not replaced:
-                        output.append((name, key))
-                        replaced = True
-                    continue
-                output.append((binding_name, binding_key_value))
-            if not replaced:
-                output.append((name, key))
-            return tuple(output)
-
-        def ensure_script_current_key() -> None:
+        def ensure_script_current_key() -> str:
             nonlocal current_name, script_current_key
             flush_script()
-            if script_current_key is not None:
-                return
-            current_names = tuple(
-                name for name in (current_name, active_name, "derived") if name
-            )
-            matching_inputs = list(
-                dict.fromkeys(
-                    key for name, key in current_bindings if name in current_names
-                )
-            )
-            if len(matching_inputs) != 1:
-                raise ReplayGraphError("Script provenance has no replay code")
-            script_current_key = relay_key(matching_inputs[0])
-            current_name = current_names[0]
+            if script_current_key is None:
+                names = (current_name or active_name, active_name, "derived")
+                matches = {bindings[name] for name in names if name in bindings}
+                if len(matches) != 1:
+                    raise ReplayGraphError("Script provenance has no replay code")
+                script_current_key = relay_key(matches.pop())
+                current_name = names[0]
+            return script_current_key
 
-        def apply_simple_alias(code: str) -> bool:
-            nonlocal current_bindings, current_name, script_current_key
-            if pending_codes:
+        continuations = _python_continuations(parsed.steps)
+
+        def apply_seed_alias(code: str) -> bool:
+            nonlocal current_name, script_current_key
+            # A view between Python statements can still alias its input.
+            if 0 in continuations and _can_interleave(parsed.steps[0]):
                 return False
             assignment = _simple_name_assignment(code)
             if assignment is None:
@@ -1511,26 +1494,33 @@ def _compile_spec(
             target_name, source_name = assignment
             if target_name not in {active_name, "derived"}:
                 return False
-            source_key = binding_key(source_name)
+            source_key = bindings.get(source_name)
             if source_key is None:
                 return False
             script_current_key = relay_key(source_key)
             current_name = target_name
-            current_bindings = bind_name(target_name, script_current_key)
+            bind_name(target_name, script_current_key, alias=source_name)
             return True
 
         def flush_script() -> None:
-            nonlocal current_bindings, current_name, pending_code_hoist_imports
+            nonlocal current_name, pending_code_hoist_imports
             nonlocal pending_code_external_names, pending_code_implicit_imports
             nonlocal pending_codes, pending_document_codes, script_current_key
             if not pending_codes:
                 return
             statements = pending_python()
+            output_name = _script_codes_output_name(
+                statements,
+                active_name=active_name,
+                current_name=current_name,
+            )
+            if output_name is None:  # pragma: no cover - rejected by validation.
+                raise ReplayGraphError("Script provenance has no replay code")
             if len(statements) == len(pending_codes) > 1:
                 seed_assignment = _simple_name_assignment(statements[0])
                 if seed_assignment is not None:
                     seed_name, _source_name = seed_assignment
-                    if not _name_binding_is_needed(
+                    if seed_name != output_name and not _name_binding_is_needed(
                         statements[1:], seed_name, code_analyzer=code_analyzer
                     ):
                         del statements[0]
@@ -1539,25 +1529,16 @@ def _compile_spec(
                         del pending_code_implicit_imports[0]
                         del pending_code_hoist_imports[0]
                         del pending_document_codes[0]
-            output_name = _script_codes_output_name(
-                statements,
-                active_name=active_name,
-                current_name=current_name,
-            )
-            if output_name is None:  # pragma: no cover - rejected by validation.
-                raise ReplayGraphError("Script provenance has no replay code")
-            owners: dict[tuple[str, int | None], str] = {}
+            owners: dict[object, str] = {}
             shared_inputs: dict[str, str] = {}
-            for binding in current_bindings:
-                value_revision = revisions.get(binding)
-                if value_revision is not None:
-                    input_name = binding[0]
-                    owner = owners.setdefault(value_revision, input_name)
-                    if owner != input_name:
-                        shared_inputs[input_name] = owner
+            for name in bindings:
+                if name in identities:
+                    owner = owners.setdefault(identities[name], name)
+                    if owner != name:
+                        shared_inputs[name] = owner
             payload: dict[str, typing.Any] = {
                 "active_name": output_name,
-                "bindings": current_bindings,
+                "bindings": tuple(bindings.items()),
                 "shared_inputs": shared_inputs,
                 "codes": tuple(
                     code
@@ -1572,6 +1553,7 @@ def _compile_spec(
             }
             key = _canonical_key("script", payload)
             payload["codes"] = tuple(pending_codes)
+            payload["receiver"] = current_name
             if script_current_key is None and parsed.file_load_source is not None:
                 # An older file seed can contain only Python. Reload must still
                 # require the recorded file and a structured loader call.
@@ -1579,12 +1561,12 @@ def _compile_spec(
             script_current_key = graph.add_node(
                 key,
                 "script",
-                parents=tuple(key for _name, key in current_bindings),
+                parents=tuple(bindings.values()),
                 cacheable=False,
                 payload=payload,
             )
             current_name = output_name
-            current_bindings = bind_name(output_name, script_current_key)
+            bind_name(output_name, script_current_key)
             if display and _is_semantic_replay_name(output_name):
                 graph.add_alias(output_name, script_current_key)
             pending_codes = []
@@ -1594,15 +1576,13 @@ def _compile_spec(
             pending_document_codes = []
 
         def apply_context_binding(names: Sequence[str]) -> None:
-            nonlocal current_bindings, current_name, script_current_key
-            ensure_script_current_key()
-            current_key = typing.cast("str", script_current_key)
+            current_key = ensure_script_current_key()
             if display:
                 for name in (current_name, active_name):
                     if name is not None:
                         graph.add_alias(name, current_key)
             for name in names:
-                current_bindings = bind_name(name, current_key)
+                bind_name(name, current_key, alias=current_name)
 
         if parsed.file_load_source is not None and _is_extension_loader_source(
             parsed.file_load_source
@@ -1615,14 +1595,14 @@ def _compile_spec(
                 active_name=active_name,
             )
             current_name = active_name
-            current_bindings = bind_name(active_name, script_current_key)
+            bind_name(active_name, script_current_key)
         elif parsed.primary_input is not None:
-            primary_key = binding_key(parsed.primary_input)
+            primary_key = bindings.get(parsed.primary_input)
             if primary_key is None:  # pragma: no cover - model validation guard.
                 raise ReplayGraphError("Primary replay input is unavailable")
             script_current_key = relay_key(primary_key)
             current_name = parsed.primary_input
-            current_bindings = bind_name(current_name, script_current_key)
+            bindings[current_name] = script_current_key
         elif parsed.seed_code:
             seed_code = parsed.seed_code
             graph.source_module_futures.append(
@@ -1636,7 +1616,7 @@ def _compile_spec(
                     load_source=parsed.file_load_source,
                 )
             if seed_file_load_parts is None:
-                if not apply_simple_alias(seed_code):
+                if not apply_seed_alias(seed_code):
                     pending_codes.append(seed_code)
                     pending_code_external_names.append(tuple(sorted(seed_caller_names)))
                     pending_code_implicit_imports.append(False)
@@ -1652,14 +1632,11 @@ def _compile_spec(
                     active_name=seed_output_name,
                 )
                 current_name = seed_output_name
-                current_bindings = bind_name(seed_output_name, script_current_key)
-        operations = tuple(parsed.operations)
-        continuations = _python_continuations(parsed.steps)
+                bind_name(seed_output_name, script_current_key)
         legacy_context_keys: dict[int, str] = {}
         previous_input_policy: str | None = None
-        for index, (step, operation) in enumerate(
-            zip(parsed.steps, operations, strict=True)
-        ):
+        for index, step in enumerate(parsed.steps):
+            operation = step.operation
             if step.context_names:
                 apply_context_binding(step.context_names)
             if getattr(operation, "op", None) == "script_code":
@@ -1672,43 +1649,36 @@ def _compile_spec(
                 }:
                     previous_input_policy = step.input_policy
                     continue
-                if not apply_simple_alias(operation_code):
-                    pending_codes.append(operation_code)
-                    accesses, _rebindings = _code_name_accesses(operation_code)
-                    external_names = caller_names & accesses
-                    if script_operation.uses_implicit_framework_imports:
-                        external_names -= _REPLAY_FRAMEWORK_IMPORTS.keys()
-                    pending_code_external_names.append(tuple(sorted(external_names)))
-                    pending_code_implicit_imports.append(
-                        script_operation.uses_implicit_framework_imports
-                    )
-                    pending_code_hoist_imports.append(
-                        bool(getattr(script_operation, "hoist_imports", False))
-                    )
-                    pending_document_codes.append(operation_code)
+                pending_codes.append(operation_code)
+                accesses, _rebindings = _code_name_accesses(operation_code)
+                external_names = caller_names & accesses
+                if script_operation.uses_implicit_framework_imports:
+                    external_names -= _REPLAY_FRAMEWORK_IMPORTS.keys()
+                pending_code_external_names.append(tuple(sorted(external_names)))
+                pending_code_implicit_imports.append(
+                    script_operation.uses_implicit_framework_imports
+                )
+                pending_code_hoist_imports.append(
+                    bool(getattr(script_operation, "hoist_imports", False))
+                )
+                pending_document_codes.append(operation_code)
                 previous_input_policy = None
                 continue
 
             bound_input_keys: tuple[tuple[str, str], ...] = ()
             if step.input_bindings:
-                flush_script()
-                ensure_script_current_key()
-                bound_keys: list[tuple[str, str]] = []
-                for slot in operation.input_slots():
-                    input_name = step.input_bindings[slot]
-                    input_key = binding_key(input_name)
-                    if input_key is None:  # pragma: no cover - validation guard.
-                        raise ReplayGraphError(
-                            f"Bound replay input {input_name!r} is unavailable"
-                        )
-                    bound_keys.append((slot, input_key))
-                bound_input_keys = tuple(bound_keys)
-                context_key = typing.cast("str", script_current_key)
+                context_key = ensure_script_current_key()
+                try:
+                    bound_input_keys = tuple(
+                        (slot, bindings[step.input_bindings[slot]])
+                        for slot in operation.input_slots()
+                    )
+                except KeyError as exc:
+                    raise ReplayGraphError(
+                        f"Bound replay input {exc.args[0]!r} is unavailable"
+                    ) from exc
             elif step.input_policy is not None or step.legacy_context is not None:
-                flush_script()
-                ensure_script_current_key()
-                current_key = typing.cast("str", script_current_key)
-                context_key = current_key
+                current_key = context_key = ensure_script_current_key()
                 input_policy = step.input_policy
                 if step.legacy_context is not None:
                     legacy_index = step.legacy_context.index
@@ -1737,9 +1707,7 @@ def _compile_spec(
                     if step.legacy_context is None:
                         context_key = current_key
                 script_current_key = current_key
-                current_bindings = bind_name(
-                    typing.cast("str", current_name), script_current_key
-                )
+                bindings[typing.cast("str", current_name)] = script_current_key
             else:
                 context_key = script_current_key or ""
 
@@ -1755,7 +1723,7 @@ def _compile_spec(
                 if getattr(operation, "op", None) == "source_view":
                     # A whole plot can be the only step from a named input to
                     # a different output name. Keep that name when hiding the view.
-                    if index == len(operations) - 1:
+                    if index == len(parsed.steps) - 1:
                         ensure_script_current_key()
                         current_name = active_name
                     previous_input_policy = step.input_policy
@@ -1773,10 +1741,7 @@ def _compile_spec(
                 if pending_output_name is None:  # pragma: no cover - validation guard.
                     raise ReplayGraphError("Script provenance has no replay code")
                 if pending_output_name in _REPLAY_FRAMEWORK_IMPORTS:
-                    flush_script()
-                    ensure_script_current_key()
-                    current_key = typing.cast("str", script_current_key)
-                    context_key = current_key
+                    context_key = ensure_script_current_key()
                 else:
                     if structured_file_replay and not display:
                         block: str | Application = Application.from_inputs(
@@ -1797,12 +1762,12 @@ def _compile_spec(
                     pending_document_codes.append(None)
                     continue
 
-            ensure_script_current_key()
-            current_key = typing.cast("str", script_current_key)
+            current_key = ensure_script_current_key()
             if step.input_policy is None and step.legacy_context is None:
                 context_key = current_key
-            operation_name = _operation_output_name(
-                operation, current_name, active_name, final=index == len(operations) - 1
+            final = index == len(parsed.steps) - 1
+            operation_name = operation.replay_step_output_name(final=final) or (
+                active_name if final else current_name or active_name
             )
             operation_parents = (
                 current_key,
@@ -1823,6 +1788,8 @@ def _compile_spec(
                 "operation",
                 parents=operation_parents,
                 payload={
+                    "receiver": current_name,
+                    "input_names": step.input_bindings,
                     "input_bindings": bound_input_keys,
                     "operation": operation,
                     "legacy_parent_context": step.legacy_context is not None,
@@ -1830,19 +1797,11 @@ def _compile_spec(
             )
             previous_input_policy = step.input_policy
             current_name = operation_name
-            current_bindings = bind_name(operation_name, script_current_key)
+            bind_name(operation_name, script_current_key)
 
         flush_script()
-        if script_current_key is None:
-            matching_inputs = [
-                key for name, key in current_bindings if name == active_name
-            ]
-            if len(matching_inputs) != 1:
-                raise ReplayGraphError("Script provenance has no replay code")
-            script_current_key = relay_key(matching_inputs[0])
-            current_name = active_name
-        if current_name != active_name:
-            active_key = binding_key(active_name)
+        if script_current_key is None or current_name != active_name:
+            active_key = bindings.get(active_name)
             if active_key is None:  # pragma: no cover - validation guard.
                 raise ReplayGraphError("Script provenance has no replay code")
             script_current_key = relay_key(active_key)
@@ -1971,6 +1930,7 @@ def _dotted_import_root_bindings(code: str) -> set[str]:
 def _node_names(
     graph: ReplayGraph,
     *,
+    copied_script_bindings: set[tuple[str, str, str]],
     output_name: str | None = None,
     input_name_overrides: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
@@ -1980,7 +1940,6 @@ def _node_names(
     def emitted_key(key: str) -> str:
         return _emitted_node_key(graph, node_by_key, key)
 
-    copied_script_bindings = _copied_script_bindings(graph)
     copied_names_by_key: dict[str, set[str]] = {}
     for _node_key, input_name, input_key in copied_script_bindings:
         copied_names_by_key.setdefault(emitted_key(input_key), set()).add(input_name)
@@ -2178,12 +2137,35 @@ def _semantic_emitted_step_count(graph: ReplayGraph) -> int:
     return count
 
 
-def _copied_script_bindings(graph: ReplayGraph) -> set[tuple[str, str, str]]:
+def _receiver_root_name(node: ast.AST) -> str | None:
+    while isinstance(node, ast.Attribute | ast.Subscript | ast.Call):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _may_update_array(statement: ast.stmt, other_inputs: set[str]) -> bool:
+    """Check for an in-place update, including writes through a view."""
+    for item in ast.walk(statement):
+        match item:
+            case ast.AugAssign() | ast.keyword(arg="out"):
+                return True
+            case ast.Attribute(ctx=ctx) | ast.Subscript(ctx=ctx):
+                if not isinstance(ctx, ast.Load):
+                    return True
+            case ast.Expr(value=ast.Call()):
+                if _statement_scope_names(item).loads - other_inputs:
+                    return True
+    return False
+
+
+def _copied_script_bindings(
+    graph: ReplayGraph, code_analyzer: _CodeAnalyzer
+) -> set[tuple[str, str, str]]:
     """Return shared bindings that need independent script-owned arrays.
 
     Independent slots keep their own values even when one file read serves both.
-    Names for one recorded value share an isolated copy. Setup nodes have no
-    array values. Display code otherwise uses notebook inputs directly.
+    Count aliases of one operand once. A script that updates that operand
+    in place must see the same private array through all its aliases.
     """
     node_by_key = {node.key: node for node in graph.nodes}
     direct_input_kinds = {"caller_input"}
@@ -2196,7 +2178,8 @@ def _copied_script_bindings(graph: ReplayGraph) -> set[tuple[str, str, str]]:
         for input_name, input_key in typing.cast(
             "tuple[tuple[str, str], ...]", node.payload["bindings"]
         )
-        if node_by_key[_emitted_node_key(graph, node_by_key, input_key)].kind
+        if input_name not in node.payload.get("shared_inputs", {})
+        and node_by_key[_emitted_node_key(graph, node_by_key, input_key)].kind
         not in direct_input_kinds
     ]
     ancestors_by_key: dict[str, frozenset[str]] = {}
@@ -2210,26 +2193,34 @@ def _copied_script_bindings(graph: ReplayGraph) -> set[tuple[str, str, str]]:
             ancestors_by_key[key] = frozenset(ancestors)
         return ancestors_by_key[key]
 
-    binding_counts = Counter(input_key for _node_key, _name, input_key in bindings)
-    copied: set[tuple[str, str, str]] = set()
-    for binding in bindings:
-        _node_key, _input_name, input_key = binding
-        if binding_counts[input_key] > 1 or any(
-            binding != other_binding
-            and not value_ancestors(input_key).isdisjoint(
-                value_ancestors(other_binding[2])
-            )
-            for other_binding in bindings
-        ):
-            copied.add(binding)
+    uses = Counter(key for _, _, source in bindings for key in value_ancestors(source))
+    copied = {
+        binding
+        for binding in bindings
+        if any(uses[key] > 1 for key in value_ancestors(binding[2]))
+    }
     for node in graph.nodes:
-        if shared_inputs := node.payload.get("shared_inputs"):
-            names = set(shared_inputs) | set(shared_inputs.values())
-            copied.update(
-                (node.key, name, key)
-                for name, key in node.payload["bindings"]
-                if name in names
-            )
+        if node.kind != "script" or not node.parents:
+            continue
+        shared_inputs = node.payload.get("shared_inputs", {})
+        keys = dict(node.payload["bindings"])
+        owners = set(shared_inputs.values())
+        for code in node.payload["codes"]:
+            analysis = _parse_replay_code(code, analyzer=code_analyzer)
+            for statement in analysis.module.body:
+                # The same seed can be the first line of an authored block.
+                match statement:
+                    case ast.Assign(
+                        targets=[ast.Name(id=target)], value=ast.Name(id=source)
+                    ) if source in keys and source != target:
+                        owners.add(source)
+                if owners and _may_update_array(
+                    statement, keys.keys() - shared_inputs.keys() - owners
+                ):
+                    copied.update((node.key, name, keys[name]) for name in owners)
+        for alias, owner in shared_inputs.items():
+            if (node.key, owner, keys[owner]) in copied:
+                copied.add((node.key, alias, keys[alias]))
     return copied
 
 
@@ -2738,20 +2729,11 @@ def _inline_simple_name_aliases(
                 )
             return node
 
-    def receiver_root_name(node: ast.AST) -> str | None:
-        if isinstance(node, ast.Name):
-            return node.id
-        if isinstance(node, ast.Call):
-            return receiver_root_name(node.func)
-        if isinstance(node, ast.Attribute | ast.Subscript):
-            return receiver_root_name(node.value)
-        return None
-
     def inline_load_count(stmt: ast.stmt, target_name: str) -> int:
         if not isinstance(stmt, ast.Assign):
             return 0
         load_count = _statement_load_count(stmt, target_name)
-        if receiver_root_name(stmt.value) == target_name:
+        if _receiver_root_name(stmt.value) == target_name:
             return load_count
         first_value = stmt.value
         while isinstance(first_value, ast.BinOp | ast.UnaryOp):
@@ -2931,16 +2913,6 @@ def _code_has_scoped_definition(code: str) -> bool:
 
 def _is_receiver_assignment_chain(codes: Sequence[str], active_name: str) -> bool:
     """Return whether code chunks are a side-effect-free receiver transform chain."""
-
-    def receiver_root_name(node: ast.AST) -> str | None:
-        if isinstance(node, ast.Name):
-            return node.id
-        if isinstance(node, ast.Call):
-            return receiver_root_name(node.func)
-        if isinstance(node, ast.Attribute | ast.Subscript):
-            return receiver_root_name(node.value)
-        return None
-
     if len(codes) < 2:
         return False
     for index, code in enumerate(codes):
@@ -2955,7 +2927,7 @@ def _is_receiver_assignment_chain(codes: Sequence[str], active_name: str) -> boo
         ):
             return False
         if index and (
-            receiver_root_name(statement.value) != active_name
+            _receiver_root_name(statement.value) != active_name
             or _statement_load_count(statement, active_name) != 1
         ):
             return False
@@ -3585,8 +3557,10 @@ def emit_replay_code(
             )
     if len(set(input_name_overrides.values())) != len(input_name_overrides):
         raise ReplayGraphError("Replay input overrides must use distinct names")
+    copied_script_bindings = _copied_script_bindings(graph, code_analyzer)
     names = _node_names(
         graph,
+        copied_script_bindings=copied_script_bindings,
         output_name=output_name,
         input_name_overrides=input_name_overrides,
     )
@@ -3595,7 +3569,6 @@ def emit_replay_code(
         graph, preserve_versions=preserve_extension_versions
     )
     protected_graph = any(node.kind == "external_input" for node in graph.nodes)
-    copied_script_bindings = _copied_script_bindings(graph)
     aliases = list(graph.aliases) if include_all_aliases else []
     if output_name is not None:
         output_key = typing.cast("str", graph.output_key)
@@ -3953,14 +3926,13 @@ def emit_replay_code(
             active_name = typing.cast("str", node.payload["active_name"])
             input_replacements: dict[str, str] = {}
             inline_input_aliases: dict[str, str] = {}
-            input_names: set[str] = set()
             input_assignments: list[tuple[str, str]] = []
             bindings = typing.cast(
                 "tuple[tuple[str, str], ...]", node.payload["bindings"]
             )
             shared_inputs = node.payload.get("shared_inputs", {})
             shared_owners = set(shared_inputs.values())
-            copies_by_owner: dict[str, str] = {}
+            input_values = {local: names[key] for local, key in bindings}
             if external_load_script_name is not None and not any(
                 input_name == "load_script" for input_name, _input_key in bindings
             ):
@@ -3972,56 +3944,53 @@ def emit_replay_code(
                 ]
                 if active_name == "load_script":
                     active_name = external_load_script_name
+            simplify_inputs = (
+                graph.display
+                and not opaque_namespace
+                and not any(_code_has_scoped_definition(code) for code in codes)
+            )
             for input_name, input_key in bindings:
-                input_names.add(input_name)
-                input_value_name = names[input_key]
+                input_value_name = input_values[
+                    shared_inputs.get(input_name, input_name)
+                ]
                 binding = (node.key, input_name, input_key)
                 if (
                     protected_graph and not graph.display
                 ) or binding in copied_script_bindings:
-                    generated_input_name = copied_binding_name(input_name)
-                    copy_expression = f"{input_value_name}.copy(deep=True)"
-                    if input_name in shared_inputs:
-                        owner_name = copies_by_owner[shared_inputs[input_name]]
-                        input_assignments.append((generated_input_name, owner_name))
-                    elif input_name in shared_owners:
-                        append_code(f"{generated_input_name} = {copy_expression}")
-                        copies_by_owner[input_name] = generated_input_name
+                    generated_input_name = (
+                        name if input_name == name else copied_binding_name(input_name)
+                    )
+                    required_public_bindings.add(name)
+                    if input_name not in shared_inputs:
+                        input_value_name = f"{input_value_name}.copy(deep=True)"
+                    if input_name in shared_owners:
+                        append_code(f"{generated_input_name} = {input_value_name}")
+                        input_values[input_name] = generated_input_name
                     else:
                         input_assignments.append(
-                            (generated_input_name, copy_expression)
+                            (generated_input_name, input_value_name)
                         )
-                    generated_copy_names.add(generated_input_name)
+                    if generated_input_name != name:
+                        generated_copy_names.add(generated_input_name)
                     if generated_input_name != input_name:
                         input_replacements[input_name] = generated_input_name
                     continue
                 if input_name == input_value_name:
                     continue
-                if (
-                    graph.display
-                    and not opaque_namespace
-                    and input_name not in required_public_bindings
-                    and not any(_code_has_scoped_definition(code) for code in codes)
-                    and not _name_binding_is_needed(
+                if simplify_inputs and input_name not in required_public_bindings:
+                    if not _name_binding_is_needed(
                         codes, input_name, code_analyzer=code_analyzer
-                    )
-                ):
-                    continue
-                if (
-                    graph.display
-                    and not opaque_namespace
-                    and input_name not in required_public_bindings
-                    and not any(_code_has_scoped_definition(code) for code in codes)
-                    and not any(_code_stores_name(code, input_name) for code in codes)
-                    and not any(
-                        input_value_name in _code_name_accesses(code)[1]
+                    ):
+                        continue
+                    if not any(
+                        _code_stores_name(code, input_name)
+                        or input_value_name in _code_name_accesses(code)[1]
                         for code in codes
-                    )
-                ):
-                    inline_input_aliases[input_name] = input_value_name
-                else:
-                    input_assignments.append((input_name, input_value_name))
-                    materialized_aliases[input_name] = input_value_name
+                    ):
+                        inline_input_aliases[input_name] = input_value_name
+                        continue
+                input_assignments.append((input_name, input_value_name))
+                materialized_aliases[input_name] = input_value_name
             while inline_input_aliases:
                 assigned_names = {target for target, _value in input_assignments}
                 captures = {
@@ -4056,7 +4025,7 @@ def emit_replay_code(
             if (
                 graph.display
                 and active_name != name
-                and active_name not in input_names
+                and active_name not in input_values
                 and active_name not in input_replacements.values()
             ):
                 try:

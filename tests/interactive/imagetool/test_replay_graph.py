@@ -2701,6 +2701,38 @@ def test_display_graph_keeps_explicit_input_mutation() -> None:
     assert ".copy(" not in code
 
 
+@pytest.mark.parametrize("inline", [False, True], ids=["seed", "inline"])
+@pytest.mark.parametrize(
+    ("view", "column"), [("corrected.values", slice(None)), ("corrected.isel(y=0)", 0)]
+)
+def test_display_graph_isolates_updates_through_alias_views(
+    view, column, inline
+) -> None:
+    source = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    seed = "corrected = data"
+    code = f"values = {view}\nvalues[:] += 1\ncorrected = 2 * corrected - data"
+    spec = script(
+        ScriptCodeOperation(
+            label="Subtract input", code=f"{seed}\n{code}" if inline else code
+        ),
+        start_label="Correct scan",
+        seed_code=None if inline else seed,
+        active_name="corrected",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+
+    caller = source.copy()
+    emitted = emit_replay_code(
+        compile_replay_graph(spec, display=True), output_name="corrected"
+    )
+    copied = _exec_generated_code(emitted, {"data": caller})
+    expected = source.copy()
+    expected[:, column] += 1
+    xr.testing.assert_identical(copied["corrected"], expected)
+    xr.testing.assert_identical(caller, source)
+    assert emitted.count(".copy(") == 1
+
+
 def test_rebuild_cache_separates_detached_recorded_inputs(
     tmp_path: pathlib.Path,
 ) -> None:

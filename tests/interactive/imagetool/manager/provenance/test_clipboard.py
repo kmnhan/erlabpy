@@ -2737,8 +2737,9 @@ def test_paste_selects_auxiliary_plane_once(
 @pytest.mark.parametrize(
     "index", [{"z": 1}, {"x": slice(None, None, -1)}], ids=["plane", "reverse"]
 )
+@pytest.mark.parametrize("from_disk", [False, True])
 def test_paste_uses_saved_selection_after_source_closes(
-    manager_context, monkeypatch, index
+    manager_context, monkeypatch, index, from_disk, tmp_path, qtbot
 ):
     from erlab._provenance._operations import ArithmeticOperation
 
@@ -2747,8 +2748,13 @@ def test_paste_uses_saved_selection_after_source_closes(
     scan = xr.full_like(selected, 50)
     target = scan + 7
     with manager_context() as manager:
-        for data in (scan, stack):
-            manager.add_imagetool(_history_window(data), show=False)
+        manager.add_imagetool(_history_window(scan), show=False)
+        path = tmp_path / "correction.nc"
+        if from_disk:
+            stack.to_netcdf(path, engine="h5netcdf")
+            open_netcdf_scans(qtbot, manager, [path])
+        else:
+            manager.add_imagetool(_history_window(stack), show=False)
         capture = manager._lineage_controller._script_input_for_node
         correction = capture(
             manager._node_for_target(1),
@@ -2788,6 +2794,18 @@ def test_paste_uses_saved_selection_after_source_closes(
         manager.tree_view.clearSelection()
         pasted = _paste_copied_steps(manager, destination, payload)
         xr.testing.assert_identical(pasted, target - selected)
+        if from_disk:
+            (stack + 2).to_netcdf(path, engine="h5netcdf")
+            node = manager._node_for_target(destination)
+            monkeypatch.setattr(
+                manager._lineage_controller,
+                "confirm_disk_reload",
+                lambda windows, files: True,
+            )
+            manager._lineage_controller.reload_selected(disk_targets=(node.uid,))
+            xr.testing.assert_identical(
+                node.current_source_data(), target - (selected + 2)
+            )
 
 
 @pytest.mark.parametrize("rows", [(0, 1), (1,)], ids=["whole", "concat"])
@@ -4385,6 +4403,62 @@ def test_tool_copy_preserves_private_python_alias(qtbot, seed, difference, actio
     # Only an explicit copy makes the two working arrays independent.
     xr.testing.assert_identical(result, xr.full_like(source, difference))
     xr.testing.assert_identical(caller, source)
+
+
+def test_selected_python_alias_keeps_the_reversed_view():
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    program = script(
+        ScriptCodeOperation(label="Use scan", code="corrected = data"),
+        IselOperation(kwargs={"x": slice(None, None, -1)}),
+        ScriptCodeOperation(
+            label="Correct scan", code="corrected += 1\ncorrected = corrected - data"
+        ),
+        start_label="Subtract reversed scan",
+        active_name="corrected",
+        primary_input="data",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+    expected = scan.isel(x=slice(None, None, -1)) - scan
+    caller = scan.copy()
+    replayed = replay_script_provenance(
+        program, {"data": caller}, authorize=_authorize_execution
+    )
+    xr.testing.assert_identical(replayed, expected)
+    for code in (program.display_code(), SelectedSteps.from_program(program).code()):
+        copied = _exec_generated_code(code, {"data": caller})
+        xr.testing.assert_identical(copied["corrected"], expected)
+        xr.testing.assert_identical(caller, scan)
+
+
+@pytest.mark.parametrize("same_window", [True, False])
+def test_selected_python_repeats_only_the_same_auxiliary_input(same_window):
+    scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    background = scan + 2
+    other = background if same_window else background + 10
+    program = script(
+        ScriptCodeOperation(
+            label="Correct scan", code="a += 1\ncorrected = data + a - b"
+        ),
+        start_label="Subtract background",
+        active_name="corrected",
+        primary_input="data",
+        script_inputs=(
+            ScriptInput(name="data"),
+            ScriptInput(name="a", node_uid="first", revision_id="shared"),
+            ScriptInput(
+                name="b",
+                node_uid="first" if same_window else "second",
+                revision_id="shared",
+            ),
+        ),
+    )
+    inputs = {"data": scan, "a": background, "b": other}
+    expected = scan if same_window else scan - 9
+    replayed = replay_script_provenance(program, inputs, authorize=_authorize_execution)
+    xr.testing.assert_identical(replayed, expected)
+    copied = _exec_generated_code(SelectedSteps.from_program(program).code(), inputs)
+    xr.testing.assert_identical(copied["corrected"], expected)
+    xr.testing.assert_identical(background, scan + 2)
 
 
 @pytest.mark.parametrize("function_scope", [None, "default", "global"])
