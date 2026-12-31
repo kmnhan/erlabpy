@@ -2413,7 +2413,23 @@ def test_paste_uses_the_same_input_for_both_destinations(
         original = graph.current_revision(b_image.uid)
         manager.tree_view.clearSelection()
         select_tools(manager, [1, 2])
-        manager._paste_provenance_steps_from_clipboard()
+        observed = []
+        areas = b_image.tool.slicer_area, c_image.tool.slicer_area
+
+        def observe():
+            observed.append(tuple(area.displayed_data.copy() for area in areas))
+
+        for area in areas:
+            area.sigSourceDataChanged.connect(observe)
+        try:
+            manager._paste_provenance_steps_from_clipboard()
+        finally:
+            for area in areas:
+                area.sigSourceDataChanged.disconnect(observe)
+        assert observed
+        for shown_b, shown_c in observed:
+            xr.testing.assert_identical(shown_b, b - b)
+            xr.testing.assert_identical(shown_c, c - b)
         xr.testing.assert_identical(b_image.data, b - b)
         xr.testing.assert_identical(c_image.data, c - b)
         assert not graph.followed_entries(b_image.uid)
@@ -2934,8 +2950,11 @@ def test_paste_uses_a_live_input_without_reviewing_its_portable_code(
         ) == {sender._node_for_target(index).uid}
 
 
+@pytest.mark.parametrize(
+    "targets", [(0,), (0, 1)], ids=["only-target", "second-target"]
+)
 def test_paste_keeps_an_incoming_frame_during_portable_input_review(
-    manager_context, qtbot, monkeypatch
+    manager_context, qtbot, monkeypatch, targets
 ):
     from erlab._provenance._graph import _SupersededEvaluation
     from erlab.interactive._code_trust import _ui
@@ -2945,6 +2964,9 @@ def test_paste_keeps_an_incoming_frame_during_portable_input_review(
 
     with manager_context() as receiver:
         target = target.rename("scan")
+        first = (target - 20).rename("first")
+        if len(targets) == 2:
+            receiver.add_imagetool(_history_window(first), show=False)
         receiver._data_watched_update("scan", "kernel", target)
         incoming = target + 10
 
@@ -2952,16 +2974,24 @@ def test_paste_keeps_an_incoming_frame_during_portable_input_review(
             receiver._data_watched_update("scan", "kernel", incoming)
             return True
 
+        failures = []
+
         def fail(_title, exc, **kwargs):
-            raise exc
+            failures.append(exc)
 
         monkeypatch.setattr(_ui, "confirm_code_trust", approve)
         monkeypatch.setattr(receiver._provenance_edit_controller, "_show_failed", fail)
-        with pytest.raises(_SupersededEvaluation):
-            _paste_copied_steps(receiver, 0, payload)
+        receiver.tree_view.clearSelection()
+        _paste_copied_steps(receiver, targets[0], payload, *targets[1:])
         xr.testing.assert_identical(
-            receiver._node_for_target(0).current_public_data(), incoming
+            receiver._node_for_target(targets[-1]).current_public_data(), incoming
         )
+        if len(targets) == 2:
+            xr.testing.assert_identical(
+                receiver._node_for_target(0).current_public_data(), first
+            )
+        (failure,) = failures
+        assert isinstance(failure, _SupersededEvaluation)
 
 
 @pytest.mark.parametrize("file_source", [False, True], ids=["seed", "file"])
