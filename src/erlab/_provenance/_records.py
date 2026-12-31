@@ -367,7 +367,7 @@ class _RecipeData:
 
     def application(self, inputs: tuple[tuple[str, str], ...]) -> Application:
         """Keep the same operation and owner when the input revisions change."""
-        return Application(
+        return Application.from_inputs(
             self.operation,
             inputs,
             self.origins,
@@ -705,8 +705,7 @@ class Application:
     """One calculation. Each ordered slot gives one edge to the result."""
 
     operation: ToolProvenanceOperation
-    inputs: tuple[tuple[str, str], ...]
-    origins: tuple[InputOrigin, ...] = ()
+    operands: tuple[tuple[InputOrigin, str], ...]
     code_owner: str | None = field(default=None, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -714,29 +713,55 @@ class Application:
         object.__setattr__(
             self, "code_owner", code_owner_id(self.operation, self.code_owner)
         )
-        _check_slots(self.operation, tuple(slot for slot, _ in self.inputs))
-        for _, node in self.inputs:
+        _check_slots(self.operation, tuple(origin.slot for origin, _ in self.operands))
+        for _, node in self.operands:
             check_id(node)
-        if self.origins:
-            slots = {item.slot for item in self.origins}
-            if len(slots) != len(self.origins) or not slots.issubset(dict(self.inputs)):
-                raise ValueError("Recorded origins must refer to distinct input slots")
 
-    def recorded_inputs(self) -> Iterator[tuple[InputOrigin, str]]:
-        """Pair each revision with its own window and view in argument order."""
-        origins = {item.slot: item for item in self.origins}
-        for slot, key in self.inputs:
-            yield origins.get(slot) or InputOrigin(slot, "displayed"), key
+    @classmethod
+    def from_inputs(
+        cls,
+        operation: ToolProvenanceOperation,
+        inputs: tuple[tuple[str, str], ...],
+        origins: tuple[InputOrigin, ...] = (),
+        *,
+        code_owner: str | None = None,
+    ) -> Application:
+        """Join a recipe or saved document's sparse origins to its input revisions."""
+        by_slot = {item.slot: item for item in origins}
+        unique = len(by_slot) == len(origins)
+        operands = tuple(
+            (
+                by_slot.pop(slot)
+                if slot in by_slot
+                else InputOrigin(slot, "displayed"),
+                key,
+            )
+            for slot, key in inputs
+        )
+        if by_slot or not unique:
+            raise ValueError("Recorded origins must refer to distinct input slots")
+        return cls(operation, operands, code_owner=code_owner)
+
+    def revisions_by_slot(self) -> dict[str, str]:
+        return {origin.slot: key for origin, key in self.operands}
+
+    def recipe_origins(self) -> tuple[InputOrigin, ...]:
+        """Keep the explicit role, pin or window for the next calculation."""
+        return tuple(
+            item
+            for item, _ in self.operands
+            if item.pinned or item.source != "displayed"
+        )
 
     def origin(self, slot: str) -> InputOrigin:
-        for item in self.origins:
+        for item, _ in self.operands:
             if item.slot == slot:
                 return item
-        return InputOrigin(slot, "displayed")
+        raise KeyError(slot)
 
     @property
     def data_role(self) -> ScriptInputDataRole:
-        return self.origin("data").role
+        return self.operands[0][0].role
 
     @property
     def is_source_view(self) -> bool:
@@ -748,8 +773,8 @@ class Application:
         """Start an independent edit with the exact operands of this application."""
         return Recipe._from_snapshot(
             self.operation,
-            tuple((name, Pin(key)) for name, key in self.inputs),
-            origins=_fixed_origins(self.origins),
+            tuple((origin.slot, Pin(key)) for origin, key in self.operands),
+            origins=_fixed_origins(self.recipe_origins()),
             code_owner=self.code_owner,
         )
 
@@ -762,28 +787,18 @@ class Application:
     ) -> xr.DataArray:
         from erlab._provenance._model import operation_context
 
-        (_, primary), *others = self.inputs
+        (_, primary), *others = self.operands
         with operation_context(self.operation):
             result = apply_operation(
                 self.operation,
                 values[primary],
-                inputs={slot: values[node] for slot, node in others},
+                inputs={origin.slot: values[node] for origin, node in others},
                 authorization=authorization,
                 routine_source=routine_source,
             )
             if not isinstance(result, xr.DataArray):
                 raise TypeError("An operation must produce a DataArray")
         return result
-
-    def code(self, names: Mapping[str, str], *, output_name: str) -> str:
-        """Emit the applied step using names for its exact input revisions."""
-        (_, primary), *others = self.inputs
-        return self.operation.replay_code(
-            names[primary],
-            output_name=output_name,
-            bound_inputs={slot: names[node] for slot, node in others},
-            reserved_names=(*names.values(), output_name),
-        )
 
 
 @dataclass(frozen=True)

@@ -21,7 +21,7 @@ from pydantic import ValidationError
 import erlab
 import erlab._provenance._files as imagetool_load_source
 import erlab.extensions._api as extension_api
-from erlab._provenance import Application, _code
+from erlab._provenance import Application, DataRevision, _code
 from erlab._provenance import _model as provenance_model
 from erlab._provenance._calculation import ResolutionFit
 from erlab._provenance._calls import Call
@@ -186,6 +186,7 @@ from erlab._provenance._operations import (
     UniformInterpolationOperation,
     _ModelFitParameterSpec,
 )
+from erlab._provenance._recorded_code import _emit_recorded_lineage
 from erlab._provenance._records import DisplayFilter, script_input_declarations
 from erlab._provenance._replay import (
     ReplayGraph,
@@ -234,6 +235,15 @@ def _exec_generated_code(
     exec_namespace = dict(namespace)
     exec(code, exec_namespace, exec_namespace)  # noqa: S102
     return exec_namespace
+
+
+def _application_code(application, names, output_name):
+    roots = tuple(DataRevision(key, None, True) for key in names)
+    return _emit_recorded_lineage(
+        (*roots, DataRevision("output", application, False)),
+        source_names=names,
+        output_name=output_name,
+    )
 
 
 def _generated_call_names(code: str) -> tuple[str, ...]:
@@ -1897,13 +1907,15 @@ def test_bound_item_assignment_replays_an_independent_result(key):
     assert operation is not None
     restored = parse_tool_provenance_operation(json.loads(operation.model_dump_json()))
     assert restored.input_slots() == ("value",)
-    application = Application(restored, (("data", "scan"), ("value", "slice")))
+    application = Application.from_inputs(
+        restored, (("data", "scan"), ("value", "slice"))
+    )
     arrays = {"scan": source, "slice": column}
     originals = {name: array.copy(deep=True) for name, array in arrays.items()}
     xr.testing.assert_identical(application.apply(arrays), expected)
     for output_name in ("edited", "replacement", "column"):
-        code = application.code(
-            {"scan": "replacement", "slice": "column"}, output_name=output_name
+        code = _application_code(
+            application, {"scan": "replacement", "slice": "column"}, output_name
         )
         copied = _exec_generated_code(
             code, {"xr": xr, "replacement": source, "column": column}
@@ -2012,13 +2024,13 @@ def test_arithmetic_ordered_revisions_and_options(repeat):
     arrays = {"signal": signal, "reference": reference}
     other = "signal" if repeat else "reference"
     with xr.set_options(keep_attrs=True, arithmetic_join="outer"):
-        application = Application(
+        application = Application.from_inputs(
             ArithmeticOperation(symbol="-"), (("data", "signal"), ("other", other))
         )
     with xr.set_options(keep_attrs=False, arithmetic_join="inner"):
         expected = signal - arrays[other]
         calculated = application.apply(arrays)
-        code = application.code({name: name for name in arrays}, output_name="result")
+        code = _application_code(application, {name: name for name in arrays}, "result")
         copied = _exec_generated_code(code, {"xr": xr, **arrays})
     xr.testing.assert_identical(calculated, expected)
     xr.testing.assert_identical(copied["result"], expected)

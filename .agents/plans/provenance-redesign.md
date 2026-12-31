@@ -7868,6 +7868,15 @@ and file opens. Alternate baseline and candidate runs under the same
 conditions. Use both Qt bindings for affected workflows. Run repository
 checks and check CI on the pushed head.
 
+**Review of the regressions and A.** The independent cases reproduced 13
+failures with 10 controls. Baseline signed display saves used the fast path
+192 times out of 192. The review caught two more selector cases. A resolved
+fallback can accompany a raw live input. Two operands can select different
+planes of the same stack. Test both providers, including a reversed axis,
+and serialize the two planes before Paste. The 25 focused cases and 610
+graph and generated-code cases passed. The shared revision check also
+distinguishes repeated reads, different windows, roles and pins.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

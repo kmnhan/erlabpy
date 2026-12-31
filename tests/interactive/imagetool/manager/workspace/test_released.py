@@ -149,7 +149,7 @@ def test_replace_console_result_keeps_live_input(
             step = graph.revision(graph.source_revision(uid)).producer
             assert isinstance(step.operation, ThinOperation)
             if origin == "v3.30.1":
-                (previous,) = dict(step.inputs).values()
+                (previous,) = step.revisions_by_slot().values()
                 program = manager._provenance_revisions.get(previous).provenance_spec
                 (operand,) = program.replay_inputs
                 assert operand.revision_id == graph.current_revision(source.uid)
@@ -597,7 +597,7 @@ def test_released_duplicate_follows_its_own_parent(
                     )
                 # The older writer recorded one ID for both interpolation inputs.
                 application = graph.revision(graph.current_revision(result)).producer
-                assert application.inputs == (
+                assert tuple(application.revisions_by_slot().items()) == (
                     ("data", second_key),
                     ("target", first_key),
                 )
@@ -700,7 +700,7 @@ def test_selected_import_of_migrated_duplicate_keeps_its_own_sources(
                 assert node.current_revision_id == key
                 assert store.get(key).source_owner_uid == node.uid
             application = graph.revision(graph.current_revision(result.uid)).producer
-            (source, source_id), (target, target_id) = application.recorded_inputs()
+            (source, source_id), (target, target_id) = application.operands
             assert source.entry_id == child.uid
             assert source_id == graph.current_revision(child.uid)
             assert target.entry_id not in manager._tool_graph.nodes

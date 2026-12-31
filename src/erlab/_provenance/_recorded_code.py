@@ -103,9 +103,9 @@ def _add_application(
     final: bool,
     keys: Mapping[str, str],
 ) -> None:
-    (_, primary), *others = producer.inputs
+    (_, primary), *operands = producer.operands
     primary = keys[primary]
-    others = [(slot, keys[parent]) for slot, parent in others]
+    others = [(origin.slot, keys[parent]) for origin, parent in operands]
     if producer.is_source_view and not final:
         replay.add_node(key, "relay", parents=(primary,))
     else:

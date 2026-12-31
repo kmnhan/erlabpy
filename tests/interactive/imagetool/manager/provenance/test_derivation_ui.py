@@ -2669,7 +2669,7 @@ def test_manager_filtered_root_retains_source_when_provenance_becomes_durable(
         raw, filtered, edited = graph.recorded_lineage(graph.current_revision(root.uid))
         xr.testing.assert_identical(graph.data(raw.revision_id), source)
         assert filtered.producer.operation.operation == normalize
-        assert edited.producer.inputs == (("data", filtered.revision_id),)
+        assert edited.producer.revisions_by_slot() == {"data": filtered.revision_id}
         expected = normalize.apply(source).assign_attrs(pasted=True)
         xr.testing.assert_identical(tool.slicer_area._data, expected)
         xr.testing.assert_identical(graph.data(graph.refresh(root.uid)), expected)
@@ -4654,7 +4654,7 @@ def _assert_transform_history(manager, revision, output_name=None):
     assert history is not None
     assert history.operations == (producer.operation,)
     (item,) = history.replay_inputs
-    assert ((item.name, item.revision_id),) == producer.inputs
+    assert producer.revisions_by_slot() == {item.name: item.revision_id}
     if output_name is not None:
         assert history.active_name == output_name
     return producer
@@ -4748,7 +4748,7 @@ def test_edge_correction_uses_fitted_polynomial(
         )
         assert isinstance(recorded.operation, CorrectWithEdgeOperation)
         assert isinstance(recorded.operation.edge_fit, tuple)
-        xr.testing.assert_identical(graph.data(recorded.inputs[0][1]), displayed)
+        xr.testing.assert_identical(graph.data(recorded.operands[0][1]), displayed)
         xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
         _assert_transform_copy(manager, result, "corrected", expected, monkeypatch)
         if placement != "nest":
@@ -4845,7 +4845,7 @@ def test_custom_edge_correction_keeps_the_recorded_input(
         applied = graph.revision(graph.source_revision(uid)).producer
         assert isinstance(applied.operation, CorrectWithEdgeOperation)
         assert _opaque_fit_dataset_payload(applied.operation) == reviewed
-        assert applied.inputs == (("data", original),)
+        assert applied.revisions_by_slot() == {"data": original}
         expected = erlab.analysis.gold.correct_with_edge(scan, fit, shift_coords=False)
         xr.testing.assert_allclose(result.current_public_data(), expected)
         result = _reopen_transform(manager, uid, tmp_path / "corrected.itws")
@@ -5262,7 +5262,7 @@ def test_derivative_editor_refresh_uses_recorded_calculation(
             qtbot.waitUntil(lambda: graph.current_revision(editor_id) != previous)
         refreshed = graph.revision(graph.current_revision(editor_id)).producer
         assert refreshed.operation == accepted.operation
-        assert refreshed.inputs != accepted.inputs
+        assert refreshed.revisions_by_slot() != accepted.revisions_by_slot()
         assert editor.source_state == "fresh"
         with xr.set_options(keep_attrs=True):
             expected = accepted.operation.apply(expected)
@@ -5307,7 +5307,7 @@ def test_derivative_editor_reload_from_recorded_file(manager_context, tmp_path):
         xr.testing.assert_identical(editor.data, scan)
         assert manager._child_node(uid).reload_source_data()
         refreshed = graph.revision(graph.current_revision(uid)).producer
-        assert refreshed.inputs != accepted.inputs
+        assert refreshed.revisions_by_slot() != accepted.revisions_by_slot()
         xr.testing.assert_identical(editor.data, scan * 2)
         workspace = tmp_path / "reloaded.itws"
         controller = manager._workspace_controller
@@ -5804,7 +5804,9 @@ def test_whole_plot_follows_displayed_revision(manager_context, monkeypatch, ndi
         graph = manager._operations.graph
         producer = graph.revision(graph.source_revision(uid)).producer
         assert producer.operation.op == "source_view"
-        assert producer.inputs == (("data", graph.current_revision(parent.uid)),)
+        assert producer.revisions_by_slot() == {
+            "data": graph.current_revision(parent.uid)
+        }
         assert child.slicer_area.colormap_properties["gamma"] == 1.75
         xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
         _assert_transform_copy(manager, child, "selected", expected, monkeypatch)
@@ -6054,10 +6056,10 @@ def test_roi_submits_filtered_scan_and_edits_saved_vertices(
         assert graph.followed_entries(result.uid) == {source.uid}
         plot.clear_rois()
 
-    ((slot, recorded),) = graph.revision(
+    ((origin, recorded),) = graph.revision(
         graph.source_revision(result.uid)
-    ).producer.inputs
-    assert slot == "data"
+    ).producer.operands
+    assert origin.slot == "data"
     xr.testing.assert_identical(graph.data(recorded), displayed)
     if placement != "replace":
         assert graph.current_revision(source.uid) == recorded
@@ -6066,7 +6068,7 @@ def test_roi_submits_filtered_scan_and_edits_saved_vertices(
         producer = _assert_transform_history(
             manager, graph.source_revision(result.uid), name
         )
-        assert producer.inputs == (("data", input_id),)
+        assert producer.revisions_by_slot() == {"data": input_id}
         assert producer.operation.required_coords == ("x", "y")
         if action == "path":
             expected = erlab.analysis.interpolate.slice_along_path(
@@ -6139,7 +6141,7 @@ def test_scalar_shift_records_the_displayed_input(
     graph = manager._operations.graph
     producer = _assert_transform_history(manager, graph.source_revision(uid), "shifted")
     assert producer.operation == operation
-    assert producer.inputs == (("data", graph.current_revision(source.uid)),)
+    assert producer.revisions_by_slot() == {"data": graph.current_revision(source.uid)}
     expected = erlab.analysis.transform.shift(displayed, -0.5, along="x", cval=0.0)
     result = manager._child_node(uid)
     xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
@@ -6581,7 +6583,7 @@ def test_transform_submits_displayed_input_once(
     inputs = []
 
     def record_call(application, operands, **kwargs):
-        inputs.append(operands[dict(application.inputs)["data"]])
+        inputs.append(operands[application.revisions_by_slot()["data"]])
         calls.append(application.operation)
         return apply(application, operands, **kwargs)
 
@@ -6633,8 +6635,8 @@ def test_transform_submits_displayed_input_once(
                 manager, revision, output_name if revision == output else None
             )
             assert producer.operation == step
-            ((slot, revision),) = producer.inputs
-            assert slot == "data"
+            ((origin, revision),) = producer.operands
+            assert origin.slot == "data"
         if placement != "replace":
             assert revision == graph.current_revision(node.uid)
             assert graph.followed_entries(result.uid) == {node.uid}
@@ -6708,7 +6710,7 @@ def test_image_transform_reopens_derivative_of_selected_mesh_output(
         expected = erlab.analysis.image.diffn(selected, coord="eV", order=2)
         xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
         revision = graph.revision(graph.current_revision(uid))
-        ((_, mesh_revision),) = revision.producer.inputs
+        ((_, mesh_revision),) = revision.producer.operands
         assert graph.revision(mesh_revision).producer.operation == operation
         _assert_transform_copy(manager, child, "result", expected, monkeypatch)
 
@@ -7326,7 +7328,7 @@ def test_rotational_symmetrize_replace_keeps_filtered_recipe_and_auto(
     assert graph.followed_entries(uid) == {source.uid, target.uid}
     assert graph.entry(uid).auto
     revision = graph.source_revision(uid)
-    assert graph.revision(revision).producer.inputs == (("data", filtered),)
+    assert graph.revision(revision).producer.revisions_by_slot() == {"data": filtered}
     manager.tree_view.clearSelection()
 
     def expected(data, fold):
@@ -7443,7 +7445,9 @@ def test_copy_full_code_validates_checkpoint_names_before_copy(
     copied = []
     warnings = []
     suggestions = []
-    inputs = dict(graph.revision(graph.current_revision(child.uid)).producer.inputs)
+    inputs = graph.revision(
+        graph.current_revision(child.uid)
+    ).producer.revisions_by_slot()
     reserved = iter([("np", True), ("sum", True), ("\uff45rlab", True), ("", False)])
 
     def cancel_name(parent, title, message, *, text):
@@ -8074,7 +8078,7 @@ def test_filter_dialog_only_updates_display_followers(
         assert producer.operation == DisplayFilter(
             operation=operation, input_dims=raw.dims
         )
-        assert producer.inputs == (("data", raw_id),)
+        assert producer.revisions_by_slot() == {"data": raw_id}
         assert graph.is_stale(selected_uid)
         check_source()
         check_selection(accepted)
@@ -8458,9 +8462,9 @@ def test_authored_edit_of_filtered_stale_interpolation(
         assert graph.is_stale(child.uid)
         assert graph.entry(child.uid).auto
         current = graph.source_revision(child.uid)
-        assert graph.revision(current).producer.inputs == (
-            ("data", previous_display if edit == "assign" else previous_source),
-        )
+        assert graph.revision(current).producer.revisions_by_slot() == {
+            "data": previous_display if edit == "assign" else previous_source
+        }
         expected = expected_source(raw)
         if edit != "assign":
             assert area.has_active_filter
@@ -8528,7 +8532,7 @@ def test_edit_recorded_interpolation_after_transpose(
     editor = manager._provenance_edit_controller
     for method in ("nearest", "linear"):
         previous = graph.source_revision(uid)
-        interpolation = graph.revision(previous).producer.inputs[0][1]
+        interpolation = graph.revision(previous).producer.operands[0][1]
         row = next(
             row
             for row in child.derivation_display_rows

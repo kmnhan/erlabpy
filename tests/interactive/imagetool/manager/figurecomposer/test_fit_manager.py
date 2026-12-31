@@ -1218,7 +1218,7 @@ def test_fit2d_figure_reuses_accepted_parameter_outputs(
             assert all(op.op != "script_code" for op in spec.operations)
             [fit] = [op for op in spec.operations if op.op == "fit_rows"]
             selection = graph.revision(graph.current_revision(values_uid)).producer
-            assert fit == graph.revision(selection.inputs[0][1]).producer.operation
+            assert fit == graph.revision(selection.operands[0][1]).producer.operation
             return saved
 
         original = check_source(composer)

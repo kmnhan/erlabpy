@@ -10534,9 +10534,9 @@ def test_managed_routine_keeps_values_after_worker_exit(
     key = graph.current_revision(uid)
     producer = graph.revision(key).producer
     assert isinstance(producer, Application)
-    assert producer.inputs == (
-        ("data", graph.current_revision(manager._node_for_target(0).uid)),
-    )
+    assert producer.revisions_by_slot() == {
+        "data": graph.current_revision(manager._node_for_target(0).uid)
+    }
     assert first_row == [(key, True)]
     assert producer.operation.routine_id == operation.routine_id
     assert producer.operation.source_hash == operation.source_hash

@@ -2203,7 +2203,9 @@ def test_imagetool_backing_changes_preserve_snapshot_references(
         assert wrapper.current_revision_id == current
         assert wrapper.revision_id_for_role("displayed") == current
         assert current != revision_id
-        assert graph.revision(current).producer.inputs == (("data", revision_id),)
+        assert graph.revision(current).producer.revisions_by_slot() == {
+            "data": revision_id
+        }
         assert graph.data(current).chunks == area.displayed_data.chunks
         assert manager._workspace_state.dirty_data == {wrapper.uid}
         assert figure.script_inputs == script_inputs

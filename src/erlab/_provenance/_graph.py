@@ -473,7 +473,7 @@ class CapturedCalculation:
             name = names.setdefault(origin, slot)
             if name == slot:
                 values[slot] = item.data
-            bindings.append((slot, name))
+            bindings.append((InputOrigin(slot, "displayed"), name))
         call = Application(
             copy.deepcopy(operation),
             tuple(bindings),
@@ -693,7 +693,7 @@ def _step_inputs(step: _Action) -> tuple[Binding, ...]:
     if isinstance(step, Recipe):
         return tuple(source for _, source in step._captured.inputs)
     if isinstance(step, Application):
-        return tuple(Pin(node) for _, node in step.inputs)
+        return tuple(Pin(node) for _, node in step.operands)
     return ()
 
 
@@ -914,10 +914,12 @@ def incoming_frames(
             frames.update(outputs)
         elif isinstance(step, Recipe | Application):
             call = step._captured if isinstance(step, Recipe) else step
-            action = call.operation.frame_action()
-            parent = call.inputs[0][1]
+            operation = call.operation
+            edges = call.operands if isinstance(call, Application) else call.inputs
+            action = operation.frame_action()
+            parent = edges[0][1]
             if (
-                (action or isinstance(call.operation, _SourceViewOperation))
+                (action or isinstance(operation, _SourceViewOperation))
                 and not isinstance(parent, Follow)
                 and parent in frames
             ):
@@ -927,7 +929,7 @@ def incoming_frames(
                 if action != "storage":
                     frames.update(outputs)
             else:
-                consumed.update(key for _, key in call.inputs)
+                consumed.update(key for _, key in edges)
         elif isinstance(step, ToolProvenanceSpec):
             consumed.update(script_input_revisions(step))
     # A shared file can feed both an ordinary calculation and a local layout.
@@ -1185,7 +1187,7 @@ class _Evaluation:
                 raise TypeError("A calculation needs an operation recipe")
             inputs = []
             for (slot, binding), (_, used) in zip(
-                recipe._captured.inputs, producer.inputs, strict=True
+                recipe._captured.inputs, producer.operands, strict=True
             ):
                 # Inputs created by this evaluation belong to the new branch.
                 # Pre-existing pins and unrelated live inputs keep their meaning.
@@ -1195,7 +1197,12 @@ class _Evaluation:
             stored.recipe = recipe._with_inputs(tuple(inputs))
             stored.record = replace(
                 stored.record,
-                producer=replace(producer, origins=stored.recipe._captured.origins),
+                producer=Application.from_inputs(
+                    producer.operation,
+                    tuple(producer.revisions_by_slot().items()),
+                    stored.recipe._captured.origins,
+                    code_owner=producer.code_owner,
+                ),
             )
 
 
@@ -1401,9 +1408,9 @@ def checkpoint_history(
         if stored is None:
             raise ValueError("Missing source checkpoint")
         applied = stored.record.producer
-        if not isinstance(applied, Application) or len(applied.inputs) != 1:
+        if not isinstance(applied, Application) or len(applied.operands) != 1:
             return tuple(reversed(steps))
-        key = applied.inputs[0][1]
+        key = applied.operands[0][1]
     raise ValueError("Cycle in the recorded image history")
 
 
@@ -1418,7 +1425,7 @@ def recorded_group(
         # even if both windows used the same group markers.
         if member.origin("data").entry_id is not None:
             return None
-        parent = lookup(member.inputs[0][1])
+        parent = lookup(member.operands[0][1])
         if parent is None or not isinstance(parent.producer, Application):
             return None
         return parent.producer
@@ -1513,7 +1520,7 @@ class _EntryResult:
             stored = pending.pop()
             producer = stored.record.producer
             if isinstance(producer, Application):
-                parents = (key for _, key in producer.inputs)
+                parents = (key for _, key in producer.operands)
             elif stored.links is not None:
                 parents = (
                     item.revision_id
@@ -1585,7 +1592,7 @@ def recorded_ancestry(
         producer = record.producer
         parents: tuple[str, ...] = ()
         if isinstance(producer, Application):
-            parents = tuple(source for _, source in producer.inputs)
+            parents = tuple(source for _, source in producer.operands)
             if primary_only:
                 parents = parents[:1]
         elif producer is None and checkpoint_inputs is not None:
@@ -2846,7 +2853,7 @@ class ProvenanceGraph:
     def history_inputs(self, revision_id: str) -> tuple[tuple[InputOrigin, str], ...]:
         """Read immutable input identities without copying the operations."""
         block = self._history_block(revision_id)
-        return () if block is None else tuple(block[0][0].recorded_inputs())
+        return () if block is None else block[0][0].operands
 
     def changes_storage_only(self, update: EvaluatedEntry) -> bool:
         """Check if a storage step can keep existing figure references."""
@@ -2855,7 +2862,7 @@ class ProvenanceGraph:
             isinstance(producer, Application)
             and producer.operation.frame_action() == "storage"
             and update.entry_id in self
-            and producer.inputs[0][1] == self.source_revision(update.entry_id)
+            and producer.operands[0][1] == self.source_revision(update.entry_id)
         )
 
     def source_view_input(self, revision_id: str) -> str | None:
@@ -2866,7 +2873,7 @@ class ProvenanceGraph:
         producer = stored.record.producer
         if not isinstance(producer, Application) or not producer.is_source_view:
             return None
-        return producer.inputs[0][1]
+        return producer.operands[0][1]
 
     def on_release(self, revision_id: str, release: Callable[[str], None]) -> None:
         """Release an exported projection when the last graph owner goes away."""
@@ -3199,7 +3206,7 @@ class ProvenanceGraph:
                 None,
             )
         elif isinstance(action, Application):
-            for origin, key in action.recorded_inputs():
+            for origin, key in action.operands:
                 if isinstance(origin.source, Follow):
                     yield origin.slot, origin.source, key, None
                 elif origin.pinned:
@@ -3221,7 +3228,7 @@ class ProvenanceGraph:
                 ):
                     continue
                 used = (
-                    applied.inputs[index][1]
+                    applied.operands[index][1]
                     if applied is not None and isinstance(binding, Follow)
                     else None
                 )
@@ -3475,7 +3482,7 @@ class ProvenanceGraph:
             if applied.origin("data").entry_id is not None:
                 break
             steps.append(copy.deepcopy(applied.operation))
-            key = applied.inputs[0][1]
+            key = applied.operands[0][1]
         return key, tuple(reversed(steps))
 
     @staticmethod
@@ -3790,20 +3797,22 @@ class ProvenanceGraph:
             recipe: Recipe | FileLoad | None = None
             parents: tuple[_StoredRevision, ...] = ()
             if isinstance(producer, Application):
-                inputs = tuple(
-                    (slot, revision_ids[parent]) for slot, parent in producer.inputs
-                )
-                parents = tuple(staged[parent] for _, parent in inputs)
                 producer = Application(
                     copy.deepcopy(producer.operation),
-                    inputs,
-                    origins=_fixed_origins(producer.origins),
+                    tuple(
+                        (InputOrigin(origin.slot, origin.role), revision_ids[parent])
+                        for origin, parent in producer.operands
+                    ),
                 )
+                parents = tuple(staged[parent] for _, parent in producer.operands)
                 if all(parent.recipe is not None for parent in parents):
                     recipe = Recipe._from_snapshot(
                         producer.operation,
-                        tuple((slot, EarlierStep(parent)) for slot, parent in inputs),
-                        origins=producer.origins,
+                        tuple(
+                            (origin.slot, EarlierStep(parent))
+                            for origin, parent in producer.operands
+                        ),
+                        origins=producer.recipe_origins(),
                         code_owner=producer.code_owner,
                     )
             elif isinstance(producer, FileLoad):
@@ -3960,7 +3969,7 @@ class ProvenanceGraph:
         parents, origins = self._stage_tool_inputs(
             slots, inputs, staged, operations[:-1]
         )
-        application = Application(
+        application = Application.from_inputs(
             operations[-1].model_copy(deep=True),
             tuple(
                 (name, parent.record.revision_id)
@@ -4012,17 +4021,18 @@ class ProvenanceGraph:
         """Bind the recorded slots and check the steps after the primary selection."""
         operands = tool_operands(inputs, application.operation.input_slots())
         setup: tuple[ToolProvenanceOperation, ...] = ()
-        for slot, key in application.inputs:
+        for origin, key in application.operands:
+            slot = origin.slot
             item = operands[slot]
-            role = application.origin(slot).role
+            role = origin.role
             steps = []
             while key != item.revision_id:
                 previous = self._revisions[key].record.producer
-                if not isinstance(previous, Application) or len(previous.inputs) != 1:
+                if not isinstance(previous, Application) or len(previous.operands) != 1:
                     raise ValueError("The recorded tool input is unavailable")
                 steps.append(previous)
                 role = previous.data_role
-                key = previous.inputs[0][1]
+                key = previous.operands[0][1]
             if item.role != role:
                 raise ValueError("The tool input changed roles")
             steps.reverse()
@@ -4592,7 +4602,7 @@ class ProvenanceGraph:
         application = typing.cast("Application", stored.record.producer)
         return stored.prepare_image(
             application.apply(
-                {application.inputs[0][1]: data}, routine_source=self._routine_source
+                {application.operands[0][1]: data}, routine_source=self._routine_source
             )
         )
 
@@ -5251,25 +5261,24 @@ class ProvenanceGraph:
         )
 
         self._observe_inputs((entry_id,), undo)
-        selected = selection.lineage()
+        selected, arguments = selection.cut(
+            lambda uid: local and self.open_input(Follow(uid))
+        )
         history = selection.history
         steps = {
             row.revision_id: row.producer
             for row in selected
             if isinstance(row.producer, Application)
         }
-        primary = selection.primary
         sources = set(self._replacement_sources(entry_id))
         if local:
-            for app in steps.values():
-                for origin, key in app.recorded_inputs():
-                    if (
-                        key != primary
-                        and key not in steps
-                        and origin.entry_id is not None
-                        and not self.has_source(origin.entry_id)
-                    ):
-                        sources.add(origin.entry_id)
+            sources.update(
+                origin.entry_id
+                for name, (origin, _) in arguments.items()
+                if name != selection.primary
+                and origin.entry_id is not None
+                and not self.has_source(origin.entry_id)
+            )
         self._observe_inputs(sources, undo)
         operations = dict(
             zip(
@@ -5290,28 +5299,31 @@ class ProvenanceGraph:
         computed: set[Binding] = set()
         previous: dict[Follow, Binding] = {}
 
-        def live_input(origin: InputOrigin, key: str) -> Follow | None:
-            if key == primary:
-                return Follow(entry_id, origin.role)
-            source = origin.source
-            if (
-                local
-                and key not in steps
-                and isinstance(source, Follow)
-                and self.has_source(source.entry_id)
+        live: dict[str, Binding] = {}
+        for name, (origin, _) in arguments.items():
+            follow = origin.source
+            if name == selection.primary:
+                follow = Follow(entry_id, origin.role)
+            elif (
+                not local
+                or not isinstance(follow, Follow)
+                or not self.has_source(follow.entry_id)
             ):
-                return source
-            return None
-
-        def resolve(origin: InputOrigin | None, key: str) -> Binding:
-            if origin is not None and (follow := live_input(origin, key)) is not None:
-                if follow.entry_id != entry_id:
-                    return follow
+                continue
+            if follow.entry_id != entry_id:
+                live[name] = follow
+            else:
                 if follow not in previous:
                     previous[follow] = self._previous_input(
                         self._entries[entry_id], follow.role, held
                     )
-                return previous[follow]
+                live[name] = previous[follow]
+
+        def resolve(origin: InputOrigin | None, key: str) -> Binding:
+            if origin is not None and key in arguments:
+                if key in live:
+                    return live[key]
+                origin, key = arguments[key]
             if key in planned:
                 return planned[key]
             if local and key in self._revisions:
@@ -5342,12 +5354,7 @@ class ProvenanceGraph:
                     return stored.record
             return history.revision(key)
 
-        missing = (
-            key
-            for app in steps.values()
-            for origin, key in app.recorded_inputs()
-            if key not in steps and live_input(origin, key) is None
-        )
+        missing = (key for name, (_, key) in arguments.items() if name not in live)
 
         def script_parents(key: str) -> Iterator[str]:
             if (local and key in self._revisions) or key not in history.scripts:
@@ -5395,12 +5402,12 @@ class ProvenanceGraph:
             else:
                 bindings = tuple(
                     (origin.slot, resolve(origin if chosen else None, source))
-                    for origin, source in producer.recorded_inputs()
+                    for origin, source in producer.operands
                 )
                 recipe = Recipe._from_snapshot(
                     operations.get(key, producer.operation),
                     bindings,
-                    origins=_fixed_origins(producer.origins),
+                    origins=_fixed_origins(producer.recipe_origins()),
                 )
                 code.extend(
                     calculation_code_trust_entries(
@@ -5415,7 +5422,7 @@ class ProvenanceGraph:
                 files[ref] = row.backing
             elif row.image_cast is not None:
                 images.add(ref)
-        output = planned[selection.selected[-1]]
+        output = planned[selected[-1].revision_id]
         root = typing.cast("Recipe", intermediates.pop(output))
         dependencies = self._sources(root, intermediates=intermediates)
         self.check_sources(entry_id, dependencies)
@@ -5588,7 +5595,7 @@ class ProvenanceGraph:
             and applied.operation.frame_action() == "layout"
             and applied.origin("data").entry_id is None
         ):
-            parent = applied.inputs[0][1]
+            parent = applied.operands[0][1]
             if entry.entry_id not in self._declared:
                 # A manual frame and the calculation it temporarily replaces
                 # can have the same layout on different input arrays.
@@ -5706,7 +5713,7 @@ class ProvenanceGraph:
                     and (original := self._revisions.get(base.displayed)) is not None
                     and original.display_filter == view
                     and isinstance(original.record.producer, Application)
-                    and original.record.producer.inputs[0][1] == key
+                    and original.record.producer.operands[0][1] == key
                 ):
                     result.revisions[base.displayed] = original
                     shown = base.displayed, filtered
@@ -5852,7 +5859,7 @@ class ProvenanceGraph:
                 staged = self._pending_group_input(applied, future)
                 if staged is not None:
                     walk = stored.recipe
-            used = dict(applied.inputs)
+            used = applied.revisions_by_slot()
             earlier = {}
             for slot, binding in walk._captured.inputs:
                 if slot not in used:
@@ -5911,7 +5918,7 @@ class ProvenanceGraph:
                 applied, Application
             ):
                 return None
-            revision_id = applied.inputs[0][1]
+            revision_id = applied.operands[0][1]
             recipe = self._earlier_recipe(primary)
         stored = self._revisions[revision_id]
         if stored.links is not None or (
@@ -6039,7 +6046,7 @@ class ProvenanceGraph:
             applications = self.editable_applications(uid, application_id)
             return (
                 tuple(step.operation for step in applications),
-                self.data(applications[0].inputs[0][1]),
+                self.data(applications[0].operands[0][1]),
             )
         operations = spec.operations[start:stop]
         if not operations:
@@ -6085,7 +6092,7 @@ class ProvenanceGraph:
         if marker is None:
             # A single selection can expand to isel, sel and qsel. These remain
             # independent steps, each taking only the preceding array as input.
-            if len(first.applied.inputs) != 1 or any(
+            if len(first.applied.operands) != 1 or any(
                 op.group is not None or op.input_slots() or not op.live_applicable
                 for op in replacements
             ):
@@ -6097,13 +6104,13 @@ class ProvenanceGraph:
         # The edited setup can have a different length. Give each intermediate
         # a distinct planning key until evaluation supplies its new revision ID.
         edits = {}
-        used: Binding = Pin(first.applied.inputs[0][1])
+        used: Binding = Pin(first.applied.operands[0][1])
         for index, replacement in enumerate(replacements):
             operation = copy.deepcopy(replacement)
             recorded = Recipe._from_snapshot(
                 operation,
                 (("data", used),),
-                origins=first.applied.origins if index == 0 else (),
+                origins=first.applied.recipe_origins() if index == 0 else (),
             )
             pending = Recipe._from_snapshot(
                 operation,
@@ -6137,7 +6144,7 @@ class ProvenanceGraph:
         step = self.revision(revision).producer
         if not isinstance(step, Application):
             raise TypeError("The recorded step is not available")
-        return self.data(dict(step.inputs)[slot])
+        return self.data(step.revisions_by_slot()[slot])
 
     def _named_program(
         self,
@@ -6300,7 +6307,7 @@ class ProvenanceGraph:
             if (
                 recipe is not stored.recipe
                 or not isinstance(applied, Application)
-                or len(applied.inputs) != 1
+                or len(applied.operands) != 1
                 or applied.is_source_view
             ):
                 break
@@ -6367,11 +6374,11 @@ class ProvenanceGraph:
         first = self._revisions[steps[0]]
         original = typing.cast("Application", first.record.producer)
         following = typing.cast("Recipe", first.recipe)._captured
-        used: Binding = Pin(original.inputs[0][1])
+        used: Binding = Pin(original.operands[0][1])
         future = following.inputs[0][1]
         if not order:
             return _RetainedCalculation(
-                original.inputs[0][1],
+                original.operands[0][1],
                 self._earlier_recipe(future)
                 if isinstance(future, EarlierStep)
                 else None,
@@ -6398,7 +6405,7 @@ class ProvenanceGraph:
             recorded = Recipe._from_snapshot(
                 operation,
                 (("data", used),),
-                origins=original.origins if not edits else (),
+                origins=original.recipe_origins() if not edits else (),
                 code_owner=applied.code_owner,
             )
             edits[target] = _EditedCalculation(
@@ -6456,7 +6463,7 @@ class ProvenanceGraph:
                     if key.revision_id == change.revision_id:
                         edits.setdefault(key, edited_file)
             future, applied = step.future, step.applied
-            used = dict(applied.inputs)
+            used = applied.revisions_by_slot()
             previous = dict(future._captured.inputs)
             if groups and change.action != "revert":
                 if group := groups.get(step.key):
@@ -6500,7 +6507,7 @@ class ProvenanceGraph:
                         (slot, changed[slot] if slot in changed else Pin(used[slot]))
                         for slot in slots
                     ),
-                    origins=applied.origins,
+                    origins=applied.recipe_origins(),
                     code_owner=change.code_owner
                     or (
                         applied.code_owner
@@ -6538,9 +6545,9 @@ class ProvenanceGraph:
                     edits[step.key] = edits.pop(affected["data"])
                     continue
                 recorded_inputs: dict[str, Binding] = {
-                    slot: Pin(key) for slot, key in applied.inputs
+                    origin.slot: Pin(key) for origin, key in applied.operands
                 }
-                origins = {item.slot: item for item in applied.origins}
+                origins = {item.slot: item for item in applied.recipe_origins()}
                 next_inputs = dict(future._captured.inputs)
                 next_origins = {item.slot: item for item in future._captured.origins}
                 for slot, key in affected.items():
@@ -6555,7 +6562,7 @@ class ProvenanceGraph:
                             if isinstance(binding, Follow)
                             else binding
                         )
-                        recorded_inputs[slot] = Pin(skipped.applied.inputs[0][1])
+                        recorded_inputs[slot] = Pin(skipped.applied.operands[0][1])
                         origins[slot] = replace(
                             skipped.applied.origin("data"), slot=slot
                         )
@@ -6582,7 +6589,7 @@ class ProvenanceGraph:
             # Deleting the last step restores the preceding calculation.
             skipped, binding = removed[source]
             return _RetainedCalculation(
-                skipped.applied.inputs[0][1],
+                skipped.applied.operands[0][1],
                 self._earlier_recipe(binding)
                 if isinstance(binding, EarlierStep)
                 else None,
@@ -6599,17 +6606,17 @@ class ProvenanceGraph:
         future = recipe._captured
         if _setting_key(future.operation) != _setting_key(
             applied.operation
-        ) or _fixed_origins(future.origins) != _fixed_origins(applied.origins):
+        ) or _fixed_origins(future.origins) != _fixed_origins(applied.recipe_origins()):
             return True
-        return len(applied.inputs) != len(future.inputs) or any(
-            name != slot
+        return len(applied.operands) != len(future.inputs) or any(
+            origin.slot != slot
             or (
                 binding.revision_id != used
                 if isinstance(binding, EarlierStep)
                 else not self._uses_version(binding, used)
             )
-            for (name, used), (slot, binding) in zip(
-                applied.inputs, future.inputs, strict=True
+            for (origin, used), (slot, binding) in zip(
+                applied.operands, future.inputs, strict=True
             )
         )
 
@@ -6643,7 +6650,7 @@ class ProvenanceGraph:
                         else binding,
                     )
                     for (slot, binding), (_, used) in zip(
-                        recipe._captured.inputs, record.producer.inputs, strict=True
+                        recipe._captured.inputs, record.producer.operands, strict=True
                     )
                 )
                 if inputs != recipe._captured.inputs:
@@ -7349,7 +7356,7 @@ class ProvenanceGraph:
                     continue
                 if item.primary and isinstance(producer, Application):
                     # Share the exact selection already used for the reference.
-                    key = producer.inputs[0][1]
+                    key = producer.operands[0][1]
                     targets[slot] = ToolInput(
                         item.name, Pin(key), key, fixed_role=producer.data_role
                     )
@@ -9065,7 +9072,7 @@ class ProvenanceGraph:
                 continue
             applied = typing.cast("Application", stored.record.producer)
             for (_, source), (_, used) in zip(
-                recipe._captured.inputs, applied.inputs, strict=True
+                recipe._captured.inputs, applied.operands, strict=True
             ):
                 if isinstance(source, EarlierStep):
                     if source.revision_id != used:
@@ -9910,7 +9917,7 @@ class ProvenanceGraph:
             # A correction can use its own reference as a second input.
             primary = next(item for item in entry.tracked_inputs if item.primary)
             if primary.views:
-                source = application.inputs[0][1]
+                source = application.operands[0][1]
                 evaluation.values[Pin(source)] = source, inputs["data"]
 
     def finish_worker(self, request: ToolRequest) -> None:
@@ -10165,7 +10172,7 @@ class ProvenanceGraph:
                 stored.recipe = edit.next
                 continue
             applied = typing.cast("Application", stored.record.producer)
-            used = dict(applied.inputs)
+            used = applied.revisions_by_slot()
             inputs = tuple(
                 (
                     slot,
@@ -10202,7 +10209,7 @@ class ProvenanceGraph:
             recipe = stored.recipe
             if isinstance(producer, Application) and isinstance(recipe, Recipe):
                 bindings = tuple(source for _, source in recipe._captured.inputs)
-                parents = tuple(node for _, node in producer.inputs)
+                parents = tuple(node for _, node in producer.operands)
             elif stored.links is not None and not stored.has_unbound_inputs:
                 bindings = tuple(link.source for link in stored.links)
                 parents = tuple(
@@ -10446,11 +10453,13 @@ class ProvenanceGraph:
             if not isinstance(applied, Application):
                 closed[key] = EarlierStep(key)
                 continue
-            inputs = tuple((slot, closed[node]) for slot, node in applied.inputs)
+            inputs = tuple(
+                (origin.slot, closed[node]) for origin, node in applied.operands
+            )
             recorded = Recipe._from_snapshot(
                 applied.operation,
                 inputs,
-                origins=_fixed_origins(applied.origins),
+                origins=_fixed_origins(applied.recipe_origins()),
                 code_owner=applied.code_owner,
             )
             closed[key] = EarlierStep(key, PendingRecipe(recorded))
@@ -10987,7 +10996,9 @@ class ProvenanceGraph:
                     continue
             elif isinstance(step, Application):
                 revision_id = typing.cast("Pin", binding).revision_id
-                values = {node: result.values[Pin(node)][1] for _, node in step.inputs}
+                values = {
+                    node: result.values[Pin(node)][1] for _, node in step.operands
+                }
                 value = self._apply(result, step, values)
                 result.values[binding] = (
                     revision_id,
@@ -11369,7 +11380,7 @@ class ProvenanceGraph:
                 # correction targets keep their own Follow or Pin unchanged.
                 record = result.revisions[editor.source[0]].record
                 if isinstance(record.producer, Application):
-                    selected = Pin(record.producer.inputs[0][1])
+                    selected = Pin(record.producer.operands[0][1])
                     slots = {
                         slot
                         for item in editor.calculation.entry.tracked_inputs
@@ -11488,7 +11499,7 @@ class ProvenanceGraph:
         revision_id = uuid.uuid4().hex
         parent_ids = self._recipe_revisions(step)
         if isinstance(producer, Application):
-            parent_ids.update(node for _, node in producer.inputs)
+            parent_ids.update(node for _, node in producer.operands)
         result.revisions[revision_id] = _StoredRevision(
             DataRevision(
                 revision_id,

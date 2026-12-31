@@ -5976,10 +5976,11 @@ def test_manager_goldtool_spline_keeps_separate_target_after_reopen(
         edge, corrected = manager._child_node(editor)._childtool_indices
         previous = tool.corrected
         graph = manager._operations.graph
-        reference = graph.revision(graph.source_revision(edge)).producer.inputs
-        correction = graph.revision(graph.source_revision(corrected)).producer.inputs
-        assert reference[0] == correction[0]
-        assert reference[1] != correction[1]
+        reference = graph.revision(graph.source_revision(edge)).producer
+        correction = graph.revision(graph.source_revision(corrected)).producer
+        model, shifted = reference.revisions_by_slot(), correction.revisions_by_slot()
+        assert model["data"] == shifted["data"]
+        assert model["target"] != shifted["target"]
         xr.testing.assert_identical(fetch(corrected), previous)
         tool.params_spl.widgets["lambda"].setValue(0.5)
         new_edge, new_corrected = tool.edge, tool.corrected
@@ -6780,7 +6781,7 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
         def check(uid, name, expected, method):
             xr.testing.assert_identical(fetch(uid), expected)
             view = graph.revision(graph.current_revision(uid)).producer
-            result = graph.revision(view.inputs[0][1])
+            result = graph.revision(view.operands[0][1])
             assert result.checkpointed
             xr.testing.assert_identical(graph.data(result.revision_id), expected)
             operation = result.producer.operation
@@ -6799,7 +6800,7 @@ def test_manager_meshtool_keeps_both_accepted_results_after_reopen(
             remove.assert_called_once()
             assert remove.call_args.kwargs["method"] == method
             xr.testing.assert_identical(namespace[name], expected)
-            return result.producer.inputs
+            return result.producer.operands
 
         assert check(corrected, "corrected", original[0], "constant") == check(
             mesh, "mesh", original[1], "constant"
@@ -6889,7 +6890,9 @@ def test_manager_selection_dialog_opens_child_at_cursor(
         graph = manager._operations.graph
         assert graph.followed_entries(child_uid) == {parent.uid}
         result = graph.revision(graph.current_revision(child_uid))
-        assert result.producer.inputs == (("data", graph.current_revision(parent.uid)),)
+        assert result.producer.revisions_by_slot() == {
+            "data": graph.current_revision(parent.uid)
+        }
         assert result.producer.operation == QSelOperation(kwargs={"hv": 40.0})
         expected = data.qsel(hv=40.0)
         xr.testing.assert_identical(
@@ -7082,8 +7085,8 @@ def test_interpolation_reopens_stale_and_recovers_on_a_changed_grid(
             xr.testing.assert_identical(child.slicer_area.displayed_data, expected)
             producer = graph.revision(graph.current_revision(uid)).producer
             assert producer.operation == operation
-            ((slot, key),) = producer.inputs
-            assert slot == "data"
+            ((origin, key),) = producer.operands
+            assert origin.slot == "data"
             xr.testing.assert_identical(graph.data(key), source)
             namespace = {}
 
@@ -7799,7 +7802,7 @@ def test_manager_file_backed_fit2d_parameter_full_code_is_self_contained(
             assert graph.is_stale(uid)
             with without_refitting():
                 selection = graph.revision(graph.current_revision(uid)).producer
-                old_table = graph.data(selection.inputs[0][1])
+                old_table = graph.data(selection.operands[0][1])
                 xr.testing.assert_identical(
                     selection.operation.apply(old_table), before
                 )
@@ -8853,7 +8856,7 @@ def test_manager_file_backed_replace_current_keeps_file_provenance(
         assert (source.backing is not None) == verified
         assert pathlib.Path(source.producer.source.path) == file_path
         assert source.producer.call.selection == FileDataSelection(kind="dataarray")
-        assert result.producer.inputs == (("data", source.revision_id),)
+        assert result.producer.revisions_by_slot() == {"data": source.revision_id}
         assert result.producer.operation == QSelAggregationOperation(
             dims=("alpha",), func="mean"
         )
@@ -9024,7 +9027,9 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
             producer = graph.revision(graph.current_revision(child.uid)).producer
             assert isinstance(producer, Application)
             assert producer.data_role == "source"
-            assert producer.inputs == (("data", graph.source_revision(imported.uid)),)
+            assert producer.revisions_by_slot() == {
+                "data": graph.source_revision(imported.uid)
+            }
         tools = ToolsNamespace(manager)
         tools.itool(tools[selected.index] + 1, manager=True, execute=False)
         tools[imported.index].replace(scan + 10)
@@ -9347,7 +9352,7 @@ def test_fixed_selection_survives_refresh_edit_and_standalone_export(
         assert fixed.source_spec is None
         selected = graph.revision(fixed.revision_id).producer
         assert selected.operation == IselOperation(kwargs={"x": slice(1, None)})
-        raw = selected.inputs[0][1]
+        raw = selected.operands[0][1]
         xr.testing.assert_identical(graph.data(raw), grid)
         xr.testing.assert_identical(
             graph.data(fixed.revision_id), grid.isel(x=slice(1, None))
@@ -11353,13 +11358,13 @@ def test_console_mixed_revisions_refresh_after_workspace_restore(
         assert isinstance(subtraction, Application)
         assert subtraction.operation.symbol == "-"
         current = graph.current_revision(source)
-        assert subtraction.inputs[0] == ("data", current)
-        slot, key = subtraction.inputs[1]
-        assert slot == "other"
+        assert subtraction.revisions_by_slot()["data"] == current
+        origin, key = subtraction.operands[1]
+        assert origin.slot == "other"
         product = graph.revision(key).producer
         assert isinstance(product, Application)
         assert product.operation.symbol == "*"
-        old = product.inputs[0][1]
+        old = product.operands[0][1]
         assert old != current
         xr.testing.assert_identical(tools.checkpoint(old), scan)
         assert not graph.is_stale(result)
@@ -11451,14 +11456,17 @@ def test_console_concat_keeps_repeated_inputs(manager_context, test_data):
         application = graph.revision(graph.current_revision(result)).producer
         assert isinstance(application, Application)
         a, b = graph.current_revision(first), graph.current_revision(second)
-        assert application.inputs == (("data", a), ("other_0", b), ("other_1", a))
+        assert tuple(application.revisions_by_slot().items()) == (
+            ("data", a),
+            ("other_0", b),
+            ("other_1", a),
+        )
         history = manager._provenance_revisions.recorded_spec(
             graph.current_revision(result)
         )
-        assert (
-            tuple((item.name, item.revision_id) for item in history.replay_inputs)
-            == application.inputs
-        )
+        assert tuple(
+            (item.name, item.revision_id) for item in history.replay_inputs
+        ) == tuple(application.revisions_by_slot().items())
         assert history.steps[0].input_bindings == {
             "other_0": "other_0",
             "other_1": "other_1",
@@ -11642,10 +11650,9 @@ def test_managed_submission_uses_shift_source_roles_and_explicit_destination(
         xr.testing.assert_identical(output.slicer_area.displayed_data, expected)
         assert (uid == offset.uid) == (placement == "replace")
         assert output.parent_uid == (offset.uid if placement == "nest" else None)
-        assert graph.revision(graph.current_revision(uid)).producer.inputs[0] == (
-            "data",
-            graph.source_revision(source.uid),
-        )
+        assert graph.revision(graph.current_revision(uid)).producer.revisions_by_slot()[
+            "data"
+        ] == graph.source_revision(source.uid)
         history = manager._operations.history_spec(output)
         primary, shift_input = history.replay_inputs
         assert primary.data_role == shift_input.data_role == "source"

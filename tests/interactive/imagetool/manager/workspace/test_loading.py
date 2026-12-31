@@ -5356,7 +5356,7 @@ def test_imported_replacement_history_follows_the_imported_scan(
         assert aggregate.displayed_provenance_spec == history
         graph = manager._operations.graph
         applied = graph.revision(graph.current_revision(aggregate.uid)).producer
-        ((_, thin_id),) = applied.inputs
+        ((_, thin_id),) = applied.operands
         thin = graph.revision(thin_id).producer
         assert thin.origin("data").entry_id == imported.uid
 

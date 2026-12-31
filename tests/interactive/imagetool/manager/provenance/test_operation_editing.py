@@ -1093,7 +1093,9 @@ def test_filtered_replacement_edit_and_paste_after_reopen(
         dialog.accept()
         assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
         revision = graph.source_revision(uid)
-        assert graph.revision(revision).producer.inputs == (("data", filtered),)
+        assert graph.revision(revision).producer.revisions_by_slot() == {
+            "data": filtered
+        }
         assert not manager._provenance_revisions.has_data(filtered)
         assert filtered not in manager._provenance_revisions._data
 
@@ -1577,7 +1579,7 @@ def test_edit_reopened_concat_keeps_fixed_and_closed_inputs(
         )
         edited = graph.revision(graph.source_revision(result.uid)).producer
         assert edited.operation.dim == "run"
-        assert edited.inputs == recorded.inputs
+        assert edited.operands == recorded.operands
         history = manager._operations.history_spec(result)
         assert [
             (item.node_uid, item.follow_source, item.data_role)
@@ -1589,7 +1591,7 @@ def test_edit_reopened_concat_keeps_fixed_and_closed_inputs(
         ]
         assert graph.entry(result.uid).recipe.inputs == (
             ("data", Follow(first.uid, "source")),
-            ("other_0", Pin(dict(recorded.inputs)["other_0"])),
+            ("other_0", Pin(recorded.revisions_by_slot()["other_0"])),
             ("other_1", Follow(last.uid, "source")),
         )
         assert graph.is_stale(result.uid)
@@ -1979,7 +1981,7 @@ def test_native_shift_edit_uses_recorded_offset(
     graph = manager._operations.graph
     original_revision = graph.source_revision(result.uid)
     original_application = graph.revision(original_revision).producer
-    original_shift = dict(original_application.inputs)["shift"]
+    original_shift = original_application.revisions_by_slot()["shift"]
 
     updated_offsets = offsets + 0.05
     if offset_change == "recalibrated":
@@ -2031,7 +2033,7 @@ def test_native_shift_edit_uses_recorded_offset(
     assert edited_revision != original_revision
     applied = graph.revision(edited_revision).producer
     rebound = offset_change == "explicit_rebind"
-    assert dict(applied.inputs)["shift"] == (
+    assert applied.revisions_by_slot()["shift"] == (
         updated_shift if rebound else original_shift
     )
     xr.testing.assert_identical(
@@ -3798,7 +3800,7 @@ def test_native_kspace_edit_and_delete_keep_following_transform(
         path = tmp_path / "stale-momentum.itws"
         workspace.saving._save_workspace_document(path)
         thin_id = graph.source_revision(uid)
-        ((_, converted),) = graph.revision(thin_id).producer.inputs
+        ((_, converted),) = graph.revision(thin_id).producer.operands
         group = graph.operation_group(uid, converted)
         assert workspace.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False

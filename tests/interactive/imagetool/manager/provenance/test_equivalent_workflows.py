@@ -931,7 +931,7 @@ def test_reload_shared_calculation_is_atomic(
         else:
             assert not errors
             assert (
-                len({graph.revision(key).producer.inputs[0][1] for key in after}) == 1
+                len({graph.revision(key).producer.operands[0][1] for key in after}) == 1
             )
         _assert_image(tools[indices[0]].data, updated * 2 + 3)
         _assert_image(tools[indices[1]].data, (updated * 2).isel(z=4))

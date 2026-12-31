@@ -336,9 +336,9 @@ def test_watched_and_file_inputs_after_workspace_transfer(
             xr.testing.assert_identical(
                 namespace[manager._operations.output_name(node.uid)], expected
             )
-            return dict(
-                graph.revision(graph.current_revision(node.uid)).producer.inputs
-            )
+            return graph.revision(
+                graph.current_revision(node.uid)
+            ).producer.revisions_by_slot()
 
         original = check_result(result, scan - offset, "current", live=offset)
         changed = offset + 5
@@ -1325,13 +1325,13 @@ def test_manager_weighted_fit2d_reuses_parameter_outputs(
             producer = graph.revision(preview).producer
             assert producer.operation.op == "fit_rows"
             assert {
-                slot: graph.recorded_lineage(key)[0].revision_id
-                for slot, key in producer.inputs
+                origin.slot: graph.recorded_lineage(key)[0].revision_id
+                for origin, key in producer.operands
             } == {item.name: item.revision_id for item in fit.script_inputs}
             for uid, array in zip(outputs, expected, strict=True):
                 selection = graph.revision(graph.current_revision(uid)).producer
                 assert selection.operation.op == "fit_parameter_selection"
-                assert selection.inputs == (("data", preview),)
+                assert selection.revisions_by_slot() == {"data": preview}
                 graph.refresh(uid)
                 xr.testing.assert_identical(fetch(uid), array)
 
@@ -2517,8 +2517,10 @@ def test_manager_dntool_source_refresh_uses_latest_queued_input(
         xr.testing.assert_identical(tool.result, expected)
         graph = manager._operations.graph
         producer = graph.revision(graph.current_revision(uid)).producer
-        assert producer.inputs == (("data", tool.script_inputs[0].revision_id),)
-        xr.testing.assert_identical(graph.data(producer.inputs[0][1]), latest)
+        assert producer.revisions_by_slot() == {
+            "data": tool.script_inputs[0].revision_id
+        }
+        xr.testing.assert_identical(graph.data(producer.operands[0][1]), latest)
         assert not tool._source_refresh_deferred
         assert tool._input_state().pending is None
         qtbot.wait_until(lambda: not manager._operations.graph.has_pending_refreshes)

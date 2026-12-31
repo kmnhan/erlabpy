@@ -10,12 +10,20 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from erlab._provenance import CapturedCalculation, Follow, ProvenanceGraph, Recipe
+from erlab._provenance import (
+    Application,
+    CapturedCalculation,
+    DataRevision,
+    Follow,
+    ProvenanceGraph,
+    Recipe,
+)
 from erlab._provenance._calculation import Calculation, CalculationResult
 from erlab._provenance._calls import Call, CallOperation
 from erlab._provenance._graph import CheckpointLink, Installation
 from erlab._provenance._model import ToolProvenanceOperation
 from erlab._provenance._operations import GoldFitOperation
+from erlab._provenance._recorded_code import _emit_recorded_lineage
 from erlab._provenance._records import DeclaredInput, ToolInput
 from erlab._provenance._revisions import _ProvenanceRevisionStore
 
@@ -158,7 +166,6 @@ def test_shared_expression_releases_intermediate_values(graph):
 
 def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph, monkeypatch):
     from erlab._provenance._operations import ArithmeticOperation
-    from erlab._provenance._records import Application
 
     calls = []
     apply = Application.apply
@@ -184,10 +191,10 @@ def test_publish_reuses_evaluated_steps_and_refreshes_delayed_reads(graph, monke
     assert graph.is_stale("result")
     assert graph.followed_entries("result") == {"scan"}
     assert graph.data(key).item() == 8
-    used = dict(graph.revision(key).producer.inputs)
+    used = graph.revision(key).producer.revisions_by_slot()
     assert used["data"] == used["other"]
     assert graph.is_virtual(used["data"])
-    assert graph.revision(used["data"]).producer.inputs == (("data", source),)
+    assert graph.revision(used["data"]).producer.revisions_by_slot() == {"data": source}
     assert not calls
     with xr.set_options(keep_attrs=False):
         refreshed = graph.refresh("result")
@@ -414,7 +421,7 @@ def test_replace_from_descendant_keeps_the_previous_recipe_but_no_cycle(graph):
         _SourceViewOperation(source_kind="public_data"), (graph.capture("last"),)
     )
     key = graph.publish_calculation("first", captured, replace_existing=True)
-    assert graph.revision(key).producer.inputs == (("data", last),)
+    assert graph.revision(key).producer.revisions_by_slot() == {"data": last}
     assert graph.followed_entries("first") == {"scan", "offset"}
     assert not graph.is_stale("first")
     assert graph.is_stale("next")
@@ -477,7 +484,7 @@ def test_replace_preserves_recorded_input_until_refresh(graph) -> None:
     check("A", a0, [10, 20])
     check("B", b0, [1, 2])
     check("C", c0, [2, 4])
-    assert graph.revision(c0).producer.inputs == (("data", b0),)
+    assert graph.revision(c0).producer.revisions_by_slot() == {"data": b0}
     assert graph.next_inputs("C") == (("data", b0),)
     assert not graph.is_stale("C")
 
@@ -487,8 +494,11 @@ def test_replace_preserves_recorded_input_until_refresh(graph) -> None:
     check("B", b1, [11, 22])
     check("C", c0, [2, 4])
     assert graph.entry_ids == ("A", "B", "C")
-    assert graph.revision(b1).producer.inputs == (("data", b0), ("other", a0))
-    assert graph.revision(c0).producer.inputs == (("data", b0),)
+    assert tuple(graph.revision(b1).producer.revisions_by_slot().items()) == (
+        ("data", b0),
+        ("other", a0),
+    )
+    assert graph.revision(c0).producer.revisions_by_slot() == {"data": b0}
     assert graph.next_inputs("C") == (("data", b1),)
     assert graph.is_stale("C")
     assert not graph.entry("C").auto
@@ -502,7 +512,7 @@ def test_replace_preserves_recorded_input_until_refresh(graph) -> None:
     check("B", b1, [11, 22])
     check("C", c1, [22, 44])
     assert graph.entry_ids == ("A", "B", "C")
-    assert graph.revision(c1).producer.inputs == (("data", b1),)
+    assert graph.revision(c1).producer.revisions_by_slot() == {"data": b1}
     assert graph.next_inputs("C") == (("data", b1),)
     assert not graph.is_stale("C")
 
@@ -516,7 +526,7 @@ def test_replacing_a_derived_entry_reapplies_its_previous_step(graph) -> None:
         "B", Recipe.bind(IselOperation(kwargs={"x": slice(1, None)}), Follow("A"))
     )
     b1 = graph.replace("B", Recipe.bind(Scale(factor=2), Follow("B")))
-    assert graph.revision(b1).producer.inputs == (("data", b0),)
+    assert graph.revision(b1).producer.revisions_by_slot() == {"data": b0}
     assert graph.next_inputs("B") == (("data", EarlierStep(b0)),)
     a1 = graph.replace("A", Recipe.bind(Scale(factor=10), Follow("A")))
     assert graph.is_stale("B")
@@ -524,13 +534,13 @@ def test_replacing_a_derived_entry_reapplies_its_previous_step(graph) -> None:
     # A reader of the original selection can keep it across Refresh.
     with graph.retain(b0):
         b2 = graph.refresh("B")
-        ((_, crop),) = graph.revision(b2).producer.inputs
+        ((_, crop),) = graph.revision(b2).producer.operands
         assert crop != b0
         assert graph.is_virtual(crop)
         with pytest.raises(ValueError, match="no data checkpoint"):
             graph.checkpoint_snapshot(crop)
-        assert graph.revision(crop).producer.inputs == (("data", a1),)
-        assert graph.revision(b0).producer.inputs == (("data", a0),)
+        assert graph.revision(crop).producer.revisions_by_slot() == {"data": a1}
+        assert graph.revision(b0).producer.revisions_by_slot() == {"data": a0}
         xr.testing.assert_identical(graph.data(b0), xr.DataArray([2, 3], dims="x"))
         assert graph.next_inputs("B") == (("data", EarlierStep(crop)),)
     assert not graph.has_revision(b0)
@@ -559,9 +569,9 @@ def test_failed_refresh_keeps_displayed_data_and_prerequisites(graph) -> None:
     xr.testing.assert_identical(graph.data(c0), xr.DataArray([6, 12], dims="x"))
     graph.set_recipe("C", Recipe.bind(Scale(factor=4), Follow("B")))
     c1 = graph.refresh("C")
-    assert graph.revision(c1).producer.inputs == (
-        ("data", graph.entry("B").revision_id),
-    )
+    assert graph.revision(c1).producer.revisions_by_slot() == {
+        "data": graph.entry("B").revision_id
+    }
     xr.testing.assert_identical(graph.data(c1), xr.DataArray([80, 160], dims="x"))
 
 
@@ -626,9 +636,9 @@ def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
     assert graph.revision(f1).producer.call == second.call
     assert graph.revision(f1).image_cast
     for name in ["L", "R"]:
-        assert graph.revision(graph.entry(name).revision_id).producer.inputs == (
-            ("data", f1),
-        )
+        assert graph.revision(
+            graph.entry(name).revision_id
+        ).producer.revisions_by_slot() == {"data": f1}
     xr.testing.assert_identical(
         graph.data(c1), xr.DataArray([50, 100], dims="x", name="second")
     )
@@ -637,7 +647,6 @@ def test_refresh_keeps_pending_file_load_until_reload(tmp_path) -> None:
 @pytest.mark.parametrize("route", ["preview", "rename", "transpose"])
 def test_reusing_a_filter_keeps_its_image_dtype(graph, route):
     from erlab._provenance._operations import RenameOperation, TransposeOperation
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
     from erlab._provenance._records import DisplayFilter
 
     class Mask(CallOperation):
@@ -714,9 +723,17 @@ def test_ordered_slots_and_applied_code_with_repeated_input(graph) -> None:
         "C", Recipe.bind(op, Follow("B"), other_1=Follow("B"), other_0=Follow("A"))
     )
     applied = graph.revision(result).producer
-    assert applied.inputs == (("data", b), ("other_0", a), ("other_1", b))
+    assert tuple(applied.revisions_by_slot().items()) == (
+        ("data", b),
+        ("other_0", a),
+        ("other_1", b),
+    )
     ns = {"xr": xr, "left": left, "right": right}
-    code = applied.code({a: "left", b: "right"}, output_name="combined")
+    code = _emit_recorded_lineage(
+        graph.recorded_lineage(result),
+        source_names={a: "left", b: "right"},
+        output_name="combined",
+    )
     exec(code, ns)  # noqa: S102
     expected = xr.concat([right, left, right], dim="scan")
     xr.testing.assert_identical(ns["combined"], expected)
@@ -856,7 +873,10 @@ def test_cycle_checks_apply_to_followed_entries_only(graph) -> None:
     assert not graph.is_stale("B")
 
     a1 = graph.replace("A", Recipe.bind(Add(), Follow("A"), other=Pin(b0)))
-    assert graph.revision(a1).producer.inputs == (("data", a0), ("other", b0))
+    assert tuple(graph.revision(a1).producer.revisions_by_slot().items()) == (
+        ("data", a0),
+        ("other", b0),
+    )
     graph.set_auto("B", enabled=True)
     assert graph.entry("B").auto
     assert not graph.is_stale("B")
@@ -1057,9 +1077,14 @@ def test_fit_refresh_keeps_the_recorded_uncertainty_until_requested(graph, chunk
 
     def check(revision, error_id, error_data):
         application = graph.revision(revision).producer
-        assert application.inputs == (("data", source), ("uncertainty", error_id))
-        code = application.code(
-            {source: "curve", error_id: "sigma"}, output_name="slope"
+        assert tuple(application.revisions_by_slot().items()) == (
+            ("data", source),
+            ("uncertainty", error_id),
+        )
+        code = _emit_recorded_lineage(
+            graph.recorded_lineage(revision),
+            source_names={source: "curve", error_id: "sigma"},
+            output_name="slope",
         )
         namespace = {"curve": data, "sigma": error_data, "era": era, "xr": xr}
         exec(code, namespace)  # noqa: S102
@@ -1223,7 +1248,7 @@ def test_graph_and_tool_align_inputs_at_execution(graph, ufunc):
             graph.data(graph.current_revision("editor")), expected
         )
         application = graph.revision(key).producer
-        replay = application.apply({k: graph.data(k) for _, k in application.inputs})
+        replay = application.apply({k: graph.data(k) for _, k in application.operands})
         xr.testing.assert_identical(replay.compute(), expected)
 
 
@@ -1524,7 +1549,6 @@ def test_native_replay_with_other_settings_shares_lazy_input_reads(tmp_path):
     import dask.array as da
     from dask import compute, delayed
 
-    from erlab._provenance import Application
     from erlab._provenance._operations import ArithmeticOperation
 
     log = tmp_path / "reads"
@@ -1543,7 +1567,9 @@ def test_native_replay_with_other_settings_shares_lazy_input_reads(tmp_path):
     )
     with xr.set_options(keep_attrs=True):
         steps = [
-            Application(ArithmeticOperation.from_scalar("+", n), (("data", "scan"),))
+            Application.from_inputs(
+                ArithmeticOperation.from_scalar("+", n), (("data", "scan"),)
+            )
             for n in (1, 2)
         ]
     with xr.set_options(keep_attrs=False):
@@ -1582,7 +1608,7 @@ def test_status_and_provenance_queries_preserve_lazy_data(graph) -> None:
     a0 = graph.add_source("A", xr.DataArray([1, 2]))
     b0 = graph.derive("B", Recipe.bind(LazyDouble(2), Follow("A")))
     a1 = graph.replace("A", Recipe.bind(Scale(3), Follow("A")))
-    assert graph.revision(b0).producer.inputs == (("data", a0),)
+    assert graph.revision(b0).producer.revisions_by_slot() == {"data": a0}
     assert graph.next_inputs("B") == (("data", a1),)
     assert graph.is_stale("B")
     assert graph.data(b0).chunks is not None
@@ -1810,8 +1836,8 @@ def test_batch_replace_uses_both_displays_before_auto_refresh() -> None:
     )
     a1 = graph.entry("A").revision_id
     b1 = graph.entry("B").revision_id
-    assert graph.revision(a1).producer.inputs == (("data", a0),)
-    assert graph.revision(b1).producer.inputs == (("data", b0),)
+    assert graph.revision(a1).producer.revisions_by_slot() == {"data": a0}
+    assert graph.revision(b1).producer.revisions_by_slot() == {"data": b0}
     xr.testing.assert_identical(graph.data(b1), xr.DataArray(30))
     assert graph.entry("B").auto
     assert graph.is_stale("B")
@@ -1902,7 +1928,7 @@ def test_editing_a_binding_keeps_the_recorded_step_and_pinned_input(graph) -> No
     c = graph.derive("C", Recipe.bind(Scale(3), Follow("A")))
     graph.set_recipe("C", Recipe.bind(Scale(5), Pin(b)))
     graph.replace("B view", Recipe.bind(Scale(4), Follow("B")))
-    assert graph.revision(c).producer.inputs == (("data", a),)
+    assert graph.revision(c).producer.revisions_by_slot() == {"data": a}
     assert graph.next_inputs("C") == (("data", b),)
     updated = graph.refresh("C")
     xr.testing.assert_identical(graph.data(updated), xr.DataArray(100))
@@ -1915,7 +1941,7 @@ def test_replacing_a_stale_derived_value_records_what_was_on_screen(graph) -> No
     b0 = graph.derive("B", Recipe.bind(Scale(2), Follow("A")))
     graph.replace("A", Recipe.bind(Scale(10), Follow("A")))
     b1 = graph.replace("B", Recipe.bind(Scale(3), Follow("B")))
-    assert graph.revision(b1).producer.inputs == (("data", b0),)
+    assert graph.revision(b1).producer.revisions_by_slot() == {"data": b0}
     xr.testing.assert_identical(graph.data(b1), xr.DataArray([6]))
     assert graph.is_stale("B")
     xr.testing.assert_identical(graph.data(graph.refresh("B")), xr.DataArray([60]))
@@ -1964,7 +1990,7 @@ def test_replace_keeps_pending_producer_and_its_pinned_input(graph, derived) -> 
     graph.refresh("input")
 
     b1 = graph.replace("B", Recipe.bind(Scale(4), Follow("B")))
-    assert graph.revision(b1).producer.inputs == (("data", b0),)
+    assert graph.revision(b1).producer.revisions_by_slot() == {"data": b0}
     xr.testing.assert_identical(graph.data(b1), xr.DataArray(8))
     assert graph.is_stale("B")
     # A second Replace must also consume what is on screen.
@@ -1976,11 +2002,11 @@ def test_replace_keeps_pending_producer_and_its_pinned_input(graph, derived) -> 
         refreshed = graph.refresh("B")
         xr.testing.assert_identical(graph.data(refreshed), xr.DataArray(120))
         assert not graph.is_stale("B")
-        ((_, middle),) = graph.revision(refreshed).producer.inputs
-        ((_, earlier),) = graph.revision(middle).producer.inputs
-        assert graph.revision(earlier).producer.inputs == (("data", pin),)
-        assert graph.revision(pin).producer.inputs == (("data", a),)
-        assert graph.revision(b1).producer.inputs == (("data", b0),)
+        ((_, middle),) = graph.revision(refreshed).producer.operands
+        ((_, earlier),) = graph.revision(middle).producer.operands
+        assert graph.revision(earlier).producer.revisions_by_slot() == {"data": pin}
+        assert graph.revision(pin).producer.revisions_by_slot() == {"data": a}
+        assert graph.revision(b1).producer.revisions_by_slot() == {"data": b0}
     assert not graph.has_revision(b1)
     graph.replace("B", Recipe.bind(Scale(1), Follow("B")))
     assert not graph.is_stale("B")
@@ -1995,7 +2021,7 @@ def test_replaced_entry_follows_the_edited_source(graph) -> None:
     graph.set_recipe("B", Recipe.bind(IselOperation(kwargs={"x": 1}), Follow("X")))
     b1 = graph.replace("B", Recipe.bind(Scale(2), Follow("B")))
     assert graph.is_stale("B")
-    assert graph.revision(b1).producer.inputs == (("data", b0),)
+    assert graph.revision(b1).producer.revisions_by_slot() == {"data": b0}
     xr.testing.assert_identical(graph.data(b1), xr.DataArray(2))
 
     # Inspecting the pending edit must not expose the graph's operation parameters.
@@ -2096,7 +2122,7 @@ def test_stale_result_uses_the_inputs_shown_in_its_command_plan(file_graph, comm
 
     with graph.retain(c0):
         plan = graph.plan_update("C", command=command)
-        assert graph.revision(c0).producer.inputs == (("data", b0),)
+        assert graph.revision(c0).producer.revisions_by_slot() == {"data": b0}
         assert graph.next_inputs("C") == (("data", b1),)
         assert graph.is_stale("C")
         assert reads == [str(path)]
@@ -2108,7 +2134,7 @@ def test_stale_result_uses_the_inputs_shown_in_its_command_plan(file_graph, comm
             c1 = graph.reload("C")
             b2 = graph.entry("B").revision_id
             assert b2 != b1
-            ((_, original), (_, used_a)) = graph.revision(b2).producer.inputs
+            ((_, original), (_, used_a)) = graph.revision(b2).producer.operands
             assert used_a == a
             assert original != b0
             recorded = graph.revision(original).producer
@@ -2130,9 +2156,9 @@ def test_stale_result_uses_the_inputs_shown_in_its_command_plan(file_graph, comm
             assert reads == [str(path)]
             assert not graph.is_stale("sibling")
         assert graph.entry("sibling").revision_id == sibling
-        assert graph.revision(c1).producer.inputs == (
-            ("data", graph.entry("B").revision_id),
-        )
+        assert graph.revision(c1).producer.revisions_by_slot() == {
+            "data": graph.entry("B").revision_id
+        }
         assert not graph.is_stale("C")
         xr.testing.assert_identical(graph.data(c0), xr.DataArray([2, 4]))
         xr.testing.assert_identical(graph.data(b0), xr.DataArray([1, 2]))
@@ -2167,13 +2193,17 @@ def test_reload_shares_live_producer_and_preserves_pinned_file_revision(file_gra
         assert len(reads) == 2 + request
         f = graph.entry("F").revision_id
         assert f != f0
-        assert graph.revision(graph.entry("R").revision_id).producer.inputs == (
+        assert tuple(
+            graph.revision(graph.entry("R").revision_id)
+            .producer.revisions_by_slot()
+            .items()
+        ) == (
             ("data", f),
             ("other", f0),
         )
-        assert graph.revision(graph.entry("L").revision_id).producer.inputs == (
-            ("data", f),
-        )
+        assert graph.revision(
+            graph.entry("L").revision_id
+        ).producer.revisions_by_slot() == {"data": f}
         xr.testing.assert_identical(graph.data(c), xr.DataArray([31, 62]))
     assert graph.entry("P").revision_id == p
     assert not graph.is_stale("P")
@@ -2707,7 +2737,7 @@ def test_admission_keeps_imported_arrays_separate_from_calculations(graph):
     graph.apply_tool("editor", rename)
     applied = graph.tool_application("editor")
     assert applied.operation == rename
-    assert dict(applied.inputs) == {"data": key}
+    assert applied.revisions_by_slot() == {"data": key}
     xr.testing.assert_identical(
         graph.data(graph.current_revision("editor")),
         xr.DataArray([1.0], name="derived"),
@@ -3011,7 +3041,6 @@ def test_tool_request_preserves_selection_kind_without_a_host(graph, kind, order
 
 def test_later_calculation_preserves_explicit_selection_arguments(graph):
     from erlab._provenance._operations import ReductionOperation, RenameOperation
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     raw = xr.DataArray(
         [[1.0, 2.0], [3.0, 4.0]], dims=("run", "x"), attrs={"units": "counts"}
@@ -3362,7 +3391,7 @@ def test_refresh_binds_worker_operands_by_the_recorded_slots():
     run()
     graph.finish_worker(request)
     current = graph.current_revision("joined")
-    assert graph.revision(current).producer.inputs == (
+    assert tuple(graph.revision(current).producer.revisions_by_slot().items()) == (
         ("data", a),
         ("other_0", "updated"),
     )
@@ -4408,7 +4437,7 @@ def test_refresh_resolves_a_stale_host_checkpoint_once_for_both_roles(
     assert not graph.is_stale("window")
     assert graph.data(source).item() == 4
     assert graph.data(displayed).item() == 12
-    assert graph.revision(key).producer.inputs == (
+    assert tuple(graph.revision(key).producer.revisions_by_slot().items()) == (
         ("data", source),
         ("other", displayed),
     )
@@ -4518,7 +4547,10 @@ def test_closing_stale_prerequisite_resumes_auto_with_remaining_inputs(changed):
         return
     callbacks.pop()()
     updated = graph.current_revision("C")
-    assert graph.revision(updated).producer.inputs == (("data", b), ("other", d))
+    assert tuple(graph.revision(updated).producer.revisions_by_slot().items()) == (
+        ("data", b),
+        ("other", d),
+    )
     xr.testing.assert_identical(graph.data(updated), xr.DataArray(22))
     assert not graph.is_stale("C")
 
@@ -4561,7 +4593,6 @@ def test_auto_failure_is_isolated_and_retried_on_next_change(graph):
 def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_graph):
     from erlab._provenance import FileVersion
     from erlab._provenance._operations import ConcatOperation, IselOperation
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
     from erlab._provenance._replay import ReplayGraphError
 
     graph, path, load, reads = file_graph
@@ -4632,7 +4663,6 @@ def test_full_code_uses_recorded_inputs_and_verified_file_or_checkpoint(file_gra
 
 
 def test_full_code_requires_unambiguous_checkpoint_names(graph):
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
     from erlab._provenance._replay import ReplayGraphError
 
     a = graph.add_source("A", xr.DataArray(1))
@@ -4706,7 +4736,7 @@ def test_auto_keeps_latest_input_after_repeated_supersession(
         assert not callbacks
     a = graph.entry("A").revision_id
     b = graph.entry("B").revision_id
-    assert graph.revision(b).producer.inputs == (("data", a),)
+    assert graph.revision(b).producer.revisions_by_slot() == {"data": a}
     xr.testing.assert_identical(graph.data(b), xr.DataArray(120))
     assert evaluated == [1, 5, 10, 20, 40]
     assert graph.auto_error("B") is None
@@ -4779,7 +4809,6 @@ def test_full_code_shares_dask_import_across_automatic_chunks(graph):
     import dask
 
     from erlab._provenance._operations import ChunkOperation
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     scan = xr.DataArray(np.arange(288).reshape(24, 12), dims=("x", "y"))
     source = graph.add_source("scan", scan)
@@ -4815,7 +4844,6 @@ def test_full_code_preserves_a_shared_auxiliary_input(graph):
         ConcatOperation,
         KspaceWorkFunctionOperation,
     )
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     data = xr.DataArray([1, 2], dims="x", attrs={"analyzer_work_function": 3.0})
     a = graph.add_source("A", data)
@@ -4856,7 +4884,6 @@ def test_kspace_recipe_rechecks_memory_and_preserves_input(graph, scales):
         KspaceSetNormalOperation,
         KspaceWorkFunctionOperation,
     )
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     data = xr.DataArray(
         np.arange(27.0).reshape(3, 3, 3),
@@ -4981,7 +5008,7 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
         result = graph.current_revision("cut")
         if after:
             expected = expected.thin(2)
-            result_step = graph.revision(result).producer.inputs[0][1]
+            result_step = graph.revision(result).producer.operands[0][1]
         else:
             result_step = result
         xr.testing.assert_identical(graph.data(result), expected)
@@ -4991,7 +5018,7 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
             return ids
         applications, name = graph.history_block(result_step)
         assert tuple(item.operation for item in applications) == expected_group
-        assert applications[0].inputs == (("data", source_id),)
+        assert applications[0].revisions_by_slot() == {"data": source_id}
         assert name == "derived"
         for key, operation in zip(reversed(ids), reversed(expected_group), strict=True):
             assert graph.operation_group("cut", key) == ids
@@ -5002,7 +5029,7 @@ def test_edit_and_delete_unary_group_keep_recorded_and_future_inputs(graph, afte
             assert key == result_step
             applied = graph.revision(key).producer
             assert applied.operation == operation
-            result_step = applied.inputs[0][1]
+            result_step = applied.operands[0][1]
         assert result_step == source_id
         return ids
 
@@ -5095,7 +5122,7 @@ def test_group_membership_follows_recorded_steps_on_each_branch(graph):
             {name: Recipe.bind(select, Follow(source))}, then={name: (rename,)}
         )
         last = graph.current_revision(name)
-        first = graph.revision(last).producer.inputs[0][1]
+        first = graph.revision(last).producer.operands[0][1]
         branches.append((first, last))
     left, right = branches
     graph.derive(
@@ -5228,7 +5255,10 @@ def test_follow_and_earlier_step_share_one_reload(file_graph, earlier_first):
         c = graph.reload("C")
         assert len(reads) == before + 1
         f = graph.entry("F").revision_id
-        assert graph.revision(c).producer.inputs == (("data", f), ("other", f))
+        assert tuple(graph.revision(c).producer.revisions_by_slot().items()) == (
+            ("data", f),
+            ("other", f),
+        )
         xr.testing.assert_identical(graph.data(c), xr.DataArray(2 * value))
 
 
@@ -5240,7 +5270,7 @@ def test_mixed_bindings_with_edited_recipe_evaluate_separately(graph):
     graph.derive("C", Recipe.bind(Add(), EarlierStep(b0), other=Follow("B")))
     graph.set_recipe("B", Recipe.bind(Scale(5), Follow("A")))
     c = graph.reload("C")
-    (_, past), (_, live) = graph.revision(c).producer.inputs
+    (_, past), (_, live) = graph.revision(c).producer.operands
     assert past != live
     assert live == graph.entry("B").revision_id
     xr.testing.assert_identical(graph.data(past), xr.DataArray(6))
@@ -5288,7 +5318,7 @@ def test_array_indexer_sharing_depends_on_the_captured_snapshot(
 
     monkeypatch.setattr(IselOperation, "evaluate", count_evaluation)
     c = graph.reload("C")
-    (_, followed), (_, earlier) = graph.revision(c).producer.inputs
+    (_, followed), (_, earlier) = graph.revision(c).producer.operands
     separate = submission in {"independent", "edited"}
     assert calls == (2 if separate else 1)
     assert (followed != earlier) == separate
@@ -5354,9 +5384,9 @@ def test_edit_file_load_uses_recorded_version_and_keeps_live_inputs(
         assert graph.is_stale("scan")
         assert graph.followed_entries("scan") == {"offset"}
         assert any(
-            initial_offset in dict(record.producer.inputs).values()
+            initial_offset in record.producer.revisions_by_slot().values()
             for record in graph.recorded_lineage(graph.source_revision("scan"))
-            if record.producer is not None
+            if isinstance(record.producer, Application)
         )
         expected = 2 * (expected + recorded_offset)
     xr.testing.assert_identical(graph.data(graph.source_revision("scan")), expected)
@@ -5460,7 +5490,10 @@ def test_mixed_bindings_keep_current_and_pinned_values_out_of_reload_cache(file_
     assert plan.pinned_inputs == (f,)
     assert not plan.file_loads
     mixed = graph.refresh("mixed")
-    assert graph.revision(mixed).producer.inputs == (("data", f), ("other", f))
+    assert tuple(graph.revision(mixed).producer.revisions_by_slot().items()) == (
+        ("data", f),
+        ("other", f),
+    )
     assert graph.entry("F").revision_id == f
     assert reads == [str(path)]
     xr.testing.assert_identical(graph.data(mixed), xr.DataArray([2, 4]))
@@ -5468,8 +5501,11 @@ def test_mixed_bindings_keep_current_and_pinned_values_out_of_reload_cache(file_
     result = graph.reload("with pin")
     new_f = graph.entry("F").revision_id
     new_mixed = graph.entry("mixed").revision_id
-    assert graph.revision(result).producer.inputs == (("data", new_mixed), ("other", f))
-    assert graph.revision(new_mixed).producer.inputs == (
+    assert tuple(graph.revision(result).producer.revisions_by_slot().items()) == (
+        ("data", new_mixed),
+        ("other", f),
+    )
+    assert tuple(graph.revision(new_mixed).producer.revisions_by_slot().items()) == (
         ("data", new_f),
         ("other", new_f),
     )
@@ -5478,7 +5514,7 @@ def test_mixed_bindings_keep_current_and_pinned_values_out_of_reload_cache(file_
 
     xr.DataArray([100, 200]).to_netcdf(path, engine="h5netcdf")
     mixed = graph.refresh("mixed")
-    assert graph.revision(mixed).producer.inputs == (
+    assert tuple(graph.revision(mixed).producer.revisions_by_slot().items()) == (
         ("data", new_f),
         ("other", new_f),
     )
@@ -5500,7 +5536,7 @@ def test_independent_producers_with_identical_file_settings_remain_distinct(file
     plan = graph.plan_update("C", command="reload")
     assert plan.file_loads == (load, load)
     c = graph.reload("C")
-    (_, first), (_, second) = graph.revision(c).producer.inputs
+    (_, first), (_, second) = graph.revision(c).producer.operands
     assert first != second
     assert graph.entry("F").revision_id == f
     assert graph.entry("G").revision_id == g
@@ -5527,7 +5563,7 @@ def test_refresh_shares_a_stale_derived_producer(graph):
     c = graph.refresh("C")
     updated_b = graph.entry("B").revision_id
     assert calls == [2, 10]
-    assert graph.revision(c).producer.inputs == (
+    assert tuple(graph.revision(c).producer.revisions_by_slot().items()) == (
         ("data", updated_b),
         ("other", updated_b),
     )
@@ -5591,7 +5627,7 @@ def test_reload_compares_effective_file_settings_for_the_same_producer(
     reads.clear()
     c = graph.reload("C")
     assert len(plan.file_loads) == len(reads)
-    (_, live), (_, earlier) = graph.revision(c).producer.inputs
+    (_, live), (_, earlier) = graph.revision(c).producer.operands
     if edited:
         assert sorted(reads) == ["a", "b"]
         assert live != earlier
@@ -5652,7 +5688,7 @@ def test_preview_reuses_captured_file_kwargs_without_copying_the_array(tmp_path)
 
     c = graph.reload("C")
     assert reads == ["b", "b"]
-    (_, live), (_, earlier) = graph.revision(c).producer.inputs
+    (_, live), (_, earlier) = graph.revision(c).producer.operands
     assert live == earlier
     assert graph.data(c).item() == 2
 
@@ -5665,7 +5701,6 @@ def test_versioned_copy_keeps_unchunked_selected_variable_and_cast_lazy(
 
     from erlab._provenance import FileLoad, FileVersion
     from erlab._provenance._model import FileDataSelection, FileReplayCall
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     path = tmp_path / "counts.nc"
     counts = xr.DataArray(np.arange(12, dtype=np.int16), dims="x", name="counts")
@@ -5725,7 +5760,6 @@ def test_recorded_file_code_distinguishes_none_and_tuple_variable_keys(
 
     from erlab._provenance import FileLoad, FileVersion
     from erlab._provenance._model import FileDataSelection, FileReplayCall
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     path = tmp_path / "names.nc"
     values = xr.Dataset({"raw": ("x", [3.0, 4.0]), "clean": ("x", [1.0, 2.0])})
@@ -5817,7 +5851,6 @@ def test_xarray_loader_does_not_pin_only_the_container_of_multifile_data(
     from erlab._provenance import FileLoad
     from erlab._provenance._files import _capture_loader_file
     from erlab._provenance._model import FileDataSelection, FileReplayCall
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
     from erlab._provenance._replay import ReplayGraphError
 
     path = tmp_path / "container.h5"
@@ -5996,7 +6029,7 @@ def test_mutating_repeated_operand_preserves_source_and_sibling(graph, route):
             if route == "replace"
             else graph.derive("C", recipe)
         )
-    assert graph.revision(result).producer.inputs == (
+    assert tuple(graph.revision(result).producer.revisions_by_slot().items()) == (
         ("data", source),
         ("other", source),
     )
@@ -6262,7 +6295,6 @@ def _check_tool_operations():
 
 def _check_saved_operations():
     import erlab
-    from erlab._provenance import Application
     from erlab._provenance._model import parse_tool_provenance_operation
     from erlab._provenance._operations import (
         AffineCoordOperation,
@@ -6342,12 +6374,18 @@ def _check_saved_operations():
         )
     for operation, slots, inputs, expected in cases:
         restored = parse_tool_provenance_operation(operation.model_dump(mode="json"))
-        applied = Application(restored, slots)
+        applied = Application.from_inputs(restored, slots)
         names = {key: f"input_{key}" for key in inputs}
         namespace = {names[k]: v.copy(deep=True) for k, v in inputs.items()}
         namespace.update(xr=xr, np=np, era=erlab.analysis)
         live = applied.apply(inputs)
-        exec(applied.code(names, output_name="result"), namespace)  # noqa: S102
+        roots = tuple(DataRevision(key, None, True) for key in names)
+        code = _emit_recorded_lineage(
+            (*roots, DataRevision("output", applied, False)),
+            source_names=names,
+            output_name="result",
+        )
+        exec(code, namespace)  # noqa: S102
         for result in (live, namespace["result"]):
             assert result.dtype == expected.dtype
             xr.testing.assert_identical(result, expected)
@@ -6444,13 +6482,12 @@ def test_numeric_checkpoint_shares_its_own_read_only_slices(layout):
 
 
 def test_whole_plot_shares_protected_values_with_the_source():
-    from erlab._provenance import Application
     from erlab._provenance._checkpoint import checkpoint_data
     from erlab._provenance._model import ReplayStep, selection
 
     source = checkpoint_data(xr.DataArray(np.arange(20.0), dims="x"))
     (view,) = ReplayStep.from_source_spec(selection())
-    application = Application(view.operation, (("data", "scan"),))
+    application = Application.from_inputs(view.operation, (("data", "scan"),))
     result = application.apply({"scan": source})
     assert result is not source
     assert np.shares_memory(result.values, source.values)
@@ -6846,7 +6883,6 @@ def test_composing_histories_rejects_different_calculations_with_the_same_id(
 def test_native_records_and_code_keep_only_operation_arguments(graph):
     from erlab._provenance._document import GraphDocument
     from erlab._provenance._operations import NormalizeOperation, ReductionOperation
-    from erlab._provenance._recorded_code import _emit_recorded_lineage
 
     scan = xr.DataArray(
         [[1.0, 3.0], [2.0, 4.0]], dims=("x", "y"), attrs={"unit": "count"}
@@ -6990,27 +7026,54 @@ def scale(data: xr.DataArray, factor: float) -> xr.DataArray:
     xr.testing.assert_identical(graph.data(updated), raw.copy(data=raw.values * 6))
 
 
-def test_worker_application_keeps_saved_options_at_dispatch():
-    from erlab._provenance import Application
+def test_worker_application_keeps_saved_options_at_dispatch(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
     from erlab._provenance._operations import ExtensionRoutineOperation
+    from erlab.extensions import _api
+
+    script = tmp_path / "scale.py"
+    script.write_text(
+        """import xarray as xr
+from erlab.extensions import routine
+
+@routine()
+def scale(data: xr.DataArray) -> xr.DataArray:
+    return data * 2
+"""
+    )
+    source_hash = hashlib.sha256(script.read_bytes()).hexdigest()
+    monkeypatch.setattr(
+        _api,
+        "_resolve_registered_script_capability",
+        lambda *_: SimpleNamespace(registered_path=script, source_hash=source_hash),
+    )
 
     operation = ExtensionRoutineOperation(
-        script_name="routine.py",
-        source_hash="a" * 64,
-        routine_id="routine",
-        routine_name="Routine",
+        script_name=script.name,
+        source_hash=source_hash,
+        routine_id="scale",
+        routine_name="Scale",
         parameters={},
         execution_options={"keep_attrs": False},
     )
     with xr.set_options(keep_attrs=True, arithmetic_broadcast=False):
         recipe = Recipe.bind(operation, Follow("A"))
-        applied = Application(operation, (("data", "revision"),))
+        applied = Application.from_inputs(operation, (("data", "revision"),))
     assert applied.operation == recipe.operation
     assert applied.operation.execution_options["keep_attrs"] is False
     assert applied.operation.execution_options["arithmetic_broadcast"] is False
-    code = applied.code({"revision": "data"}, output_name="result")
+    code = _emit_recorded_lineage(
+        (DataRevision("revision", None, True), DataRevision("output", applied, False)),
+        source_names={"revision": "data"},
+        output_name="result",
+    )
     assert "with xr.set_options" not in code
     assert "'keep_attrs': False" in code
+    namespace = {"data": xr.DataArray([2.0], attrs={"units": "counts"})}
+    exec(code, namespace)  # noqa: S102
+    xr.testing.assert_identical(namespace["result"], xr.DataArray([4.0]))
 
 
 def test_copied_array_method_uses_edited_arguments():
@@ -7079,7 +7142,10 @@ def test_closed_producer_retains_last_displayed_revision_for_each_slot(graph, co
     assert plan.current_inputs == (("scale", produced),)
     assert plan.entries == ("sum",)
     updated = getattr(graph, command)("sum")
-    assert graph.revision(updated).producer.inputs == expected_slots
+    assert (
+        tuple(graph.revision(updated).producer.revisions_by_slot().items())
+        == expected_slots
+    )
     assert [r.revision_id for r in graph.recorded_lineage(updated)] == [
         source,
         produced,
@@ -7102,7 +7168,7 @@ def test_historical_edit_keeps_the_closed_inputs_last_revision_for_refresh(graph
     graph.remove_entry("A")
 
     edited = graph.edit_application("B", b, Scale(3))
-    assert graph.revision(edited).producer.inputs == (("data", original),)
+    assert graph.revision(edited).producer.revisions_by_slot() == {"data": original}
     assert graph.next_inputs("B") == (("data", last),)
     assert graph.is_stale("B")
     xr.testing.assert_identical(graph.data(edited), xr.DataArray(3))
@@ -7247,8 +7313,8 @@ def test_tool_view_owns_only_its_group_across_copy_and_restore(graph):
     expected = xr.concat([converted, reference, converted], dim="scan")
     xr.testing.assert_identical(restored.data(revision), expected.clip(max=2))
     joined = restored.revision(restored.source_revision("copy-result")).producer
-    assert joined.inputs[0][1] == joined.inputs[2][1]
-    assert joined.inputs[1] == ("other_0", pin)
+    assert joined.operands[0][1] == joined.operands[2][1]
+    assert joined.revisions_by_slot()["other_0"] == pin
     assert restored.current_revision("result") == displayed
 
 
@@ -7342,8 +7408,11 @@ def test_tool_output_reapplies_accepted_inputs_without_refresh():
     xr.testing.assert_identical(graph.data(displayed), expected)
     assert graph.is_stale("editor")
     assert graph.is_stale("result")
-    joined = graph.revision(graph.revision(displayed).producer.inputs[0][1]).producer
-    assert joined.inputs[1:] == (("other_0", "second"), ("other_1", "third"))
+    joined = graph.revision(graph.revision(displayed).producer.operands[0][1]).producer
+    assert tuple(joined.revisions_by_slot().items())[1:] == (
+        ("other_0", "second"),
+        ("other_1", "third"),
+    )
     assert joined.origin("other_1").role == "source"
     graph.adopt_checkpoint("target", "new", data + 20)
     assert graph.refresh("editor") is None
@@ -7539,8 +7608,8 @@ def test_accepted_tool_uses_one_selection_for_all_results(graph):
     primary, secondary = _calculate_pair(graph, "editor", operation, operation)
     first = graph.revision(primary).producer
     second = graph.revision(secondary).producer
-    assert first.inputs == second.inputs
-    chosen = first.inputs[0][1]
+    assert first.operands == second.operands
+    chosen = first.operands[0][1]
     assert graph.revision(chosen).producer.data_role == "source"
     for step in (first, second):
         assert step.origin("other_0").role == "source"
@@ -7784,7 +7853,7 @@ def test_replacing_source_retains_the_recorded_input(graph):
         "source", Recipe.bind(RenameOperation(name="new"), Follow("source", "source"))
     )
     with graph.retain(key):
-        assert graph.revision(key).producer.inputs == (("data", source),)
+        assert graph.revision(key).producer.revisions_by_slot() == {"data": source}
         _replace_source(graph, "source", "later", data + 100)
         assert graph.is_virtual(key)
         xr.testing.assert_identical(graph.data(key), data.rename("new"))
@@ -8002,7 +8071,7 @@ def test_duplicate_views_keep_independent_operands(
         xr.testing.assert_identical(graph.data(key), expected[left] - expected[right])
         used = tuple((slot, revisions[source]) for slot, source in slots)
         assert (
-            graph.revision(key).producer.inputs
+            tuple(graph.revision(key).producer.revisions_by_slot().items())
             == graph.next_inputs("difference")
             == used
         )
@@ -8114,7 +8183,7 @@ def test_repeated_earlier_producer_updates_once_while_an_unrelated_row_changes(g
     graph.replace("source", Recipe.bind(Scale(5), Follow("source")))
     updating = True
     result = graph.reload("sum")
-    used = dict(graph.revision(result).producer.inputs)
+    used = graph.revision(result).producer.revisions_by_slot()
     assert used["data"] == used["other"] != earlier
     assert calls == [10]
     assert graph.current_revision("independent") == "second"
@@ -8130,16 +8199,16 @@ def test_filtered_entry_keeps_source_recipe_and_historical_display(graph):
     assert graph.source_revision("B") == raw
     assert graph.next_inputs("B") == (("data", a),)
     c = graph.derive("C", Recipe.bind(Scale(factor=5), Follow("B")))
-    assert graph.revision(c).producer.inputs == (("data", old),)
+    assert graph.revision(c).producer.revisions_by_slot() == {"data": old}
     with graph.retain(old):
         a = graph.replace("A", Recipe.bind(Scale(factor=10), Follow("A")))
         graph.refresh("C")
-        assert graph.revision(graph.source_revision("B")).producer.inputs == (
-            ("data", a),
-        )
-        assert graph.revision(graph.current_revision("C")).producer.inputs == (
-            ("data", graph.current_revision("B")),
-        )
+        assert graph.revision(
+            graph.source_revision("B")
+        ).producer.revisions_by_slot() == {"data": a}
+        assert graph.revision(
+            graph.current_revision("C")
+        ).producer.revisions_by_slot() == {"data": graph.current_revision("B")}
         xr.testing.assert_identical(
             graph.data(graph.current_revision("C")), source * 300
         )
@@ -8317,8 +8386,8 @@ def test_display_batch_publishes_before_invalidating_selected_followers():
     )
     assert keys["raw"] == raw
     assert len({keys["A"], keys["B"], a, b, raw}) == 5
-    assert graph.revision(keys["A"]).producer.inputs == (("data", a),)
-    assert graph.revision(keys["B"]).producer.inputs == (("data", b),)
+    assert graph.revision(keys["A"]).producer.revisions_by_slot() == {"data": a}
+    assert graph.revision(keys["B"]).producer.revisions_by_slot() == {"data": b}
     assert graph.data(keys["B"]).item() == 30
     assert graph.entry("B").auto
     assert graph.next_inputs("B") == (("data", keys["A"]),)
@@ -8415,7 +8484,10 @@ def test_input_roles_track_only_changes_to_the_selected_data(graph):
         ("data", graph.source_revision("filtered")),
         ("other", graph.current_revision("filtered")),
     )
-    assert graph.revision(result).producer.inputs == expected_inputs
+    assert (
+        tuple(graph.revision(result).producer.revisions_by_slot().items())
+        == expected_inputs
+    )
     assert graph.data(result).item() == 150
     graph.remove_entry("filtered")
     assert graph.next_inputs("sum") == expected_inputs
@@ -8439,7 +8511,7 @@ def test_normalize_history_distinguishes_transform_and_display(graph):
         assert application.operation == (
             graph.display_filter("scan") if key == display else normalize
         )
-        assert application.inputs == (("data", source),)
+        assert application.revisions_by_slot() == {"data": source}
 
 
 def test_recorded_display_history_keeps_original_order_after_reset(graph):
@@ -8478,12 +8550,12 @@ def test_recorded_display_history_keeps_original_order_after_reset(graph):
     assert not restored.has_display_filter(restored.current_revision("scan"))
     assert restored.has_display_filter(shown)
     steps, _ = restored.history_block(shown)
-    assert steps[0].inputs == (("data", source),)
+    assert steps[0].revisions_by_slot() == {"data": source}
     (step,) = steps
     assert step.operation == view
-    assert restored.revision(restored.current_revision("child")).producer.inputs == (
-        ("data", shown),
-    )
+    assert restored.revision(
+        restored.current_revision("child")
+    ).producer.revisions_by_slot() == {"data": shown}
 
 
 @pytest.mark.parametrize("action", ["edit", "revert", "delete"])
@@ -8533,7 +8605,7 @@ def test_consumed_display_keeps_its_axes_during_history_changes(graph, action):
             shown = current
             if action == "edit":
                 expected = expected.thin(y=2)
-                shown = graph.revision(current).producer.inputs[0][1]
+                shown = graph.revision(current).producer.operands[0][1]
             steps, _ = graph.history_block(shown)
             (step,) = steps
             assert step.operation == view.with_operation(active)
@@ -8574,13 +8646,13 @@ def test_document_keeps_recorded_input_role_after_rebind(graph, used, future):
     )
     recorded = restored.revision(edited).producer
     assert recorded.data_role == used
-    assert recorded.inputs == (("data", inputs[used]),)
+    assert recorded.revisions_by_slot() == {"data": inputs[used]}
     xr.testing.assert_identical(restored.data(edited), scans[used].thin(3))
     assert restored.entry("result").recipe.data_role == future
     refreshed = restored.refresh("result")
     applied = restored.revision(refreshed).producer
     assert applied.data_role == future
-    assert applied.inputs == (("data", inputs[future]),)
+    assert applied.revisions_by_slot() == {"data": inputs[future]}
     xr.testing.assert_identical(restored.data(refreshed), scans[future].thin(3))
 
 
@@ -8601,7 +8673,7 @@ def test_named_history_keeps_its_own_view_and_window_until_refresh(graph, used, 
     original = graph.derive(
         "stack", Recipe.bind(operation, Follow("first"), other_0=Follow("old", used))
     )
-    other = graph.revision(original).producer.inputs[1][1]
+    other = graph.revision(original).producer.operands[1][1]
     graph.set_recipe(
         "stack", Recipe.bind(operation, Follow("first"), other_0=Follow("new", future))
     )
@@ -8634,7 +8706,10 @@ def test_named_history_keeps_its_own_view_and_window_until_refresh(graph, used, 
         assert (revision == edited) == (uid == "stack_import")
         (applied,), name = restored.history_block(revision)
         assert name == "derived"
-        assert applied.inputs == (("data", first), ("other_0", other))
+        assert tuple(applied.revisions_by_slot().items()) == (
+            ("data", first),
+            ("other_0", other),
+        )
         assert applied.origin("other_0").role == used
         assert applied.origin("other_0").entry_id == recorded_window
         assert dict(restored.entry(uid).recipe.inputs)["other_0"] == Follow(
@@ -8677,7 +8752,7 @@ def test_replace_filtered_entry_consumes_display_and_refreshes_its_source(graph)
     graph.derive("B", Recipe.bind(Scale(factor=2), Follow("A")))
     filtered = graph.set_display_operation("B", Scale(factor=3))
     replaced = graph.replace("B", Recipe.bind(Scale(factor=5), Follow("B")))
-    assert graph.revision(replaced).producer.inputs == (("data", filtered),)
+    assert graph.revision(replaced).producer.revisions_by_slot() == {"data": filtered}
     assert graph.source_revision("B") == replaced
     xr.testing.assert_identical(graph.data(replaced), source * 30)
     graph.replace("A", Recipe.bind(Scale(factor=10), Follow("A")))
@@ -8701,9 +8776,11 @@ def test_edit_an_earlier_application_keeps_recorded_and_live_inputs(graph):
 
     with graph.retain(latest):
         changed = graph.edit_application("first", earlier, Scale(4))
-        primary = graph.revision(changed).producer.inputs[0][1]
+        primary = graph.revision(changed).producer.operands[0][1]
         assert primary != earlier
-        assert graph.revision(primary).producer.inputs == (("data", original),)
+        assert graph.revision(primary).producer.revisions_by_slot() == {
+            "data": original
+        }
         assert graph.followed_entries("first") == {"input"}
         assert graph.is_stale("first")
         xr.testing.assert_identical(graph.data(changed), xr.DataArray(24))
@@ -8739,7 +8816,7 @@ def test_edit_replaced_secondary_operand_used_in_two_slots(graph):
         ),
     )
     edited = graph.edit_application("result", previous, Scale(4))
-    operands = dict(graph.revision(edited).producer.inputs)
+    operands = graph.revision(edited).producer.revisions_by_slot()
     assert operands["first"] == operands["second"] != previous
     xr.testing.assert_identical(graph.data(edited), xr.DataArray(74))
     graph.replace("offset", Recipe.bind(Scale(2), Follow("offset")))
@@ -8931,7 +9008,7 @@ def test_deleting_an_earlier_operation_connects_its_inputs_directly(graph):
     )
     graph.change_history([HistoryChange("result", first, "delete")])
     current = graph.source_revision("result")
-    assert dict(graph.revision(current).producer.inputs)["other"] == signal
+    assert graph.revision(current).producer.revisions_by_slot()["other"] == signal
     assert graph.followed_entries("result") == {"offset", "signal"}
     xr.testing.assert_identical(graph.data(current), xr.DataArray(7))
     graph.replace("signal", Recipe.bind(Scale(3), Follow("signal")))
@@ -8966,7 +9043,7 @@ def test_delete_reconnects_a_fixed_source_as_a_named_input(graph):
         applied = graph.revision(key).producer
         assert applied.origin("other").role == "source"
         assert applied.origin("other").entry_id is None
-        assert dict(applied.inputs)["other"] == signal
+        assert applied.revisions_by_slot()["other"] == signal
         xr.testing.assert_identical(graph.data(key), xr.DataArray(7))
 
     check(graph.source_revision("signal"))
@@ -8989,12 +9066,12 @@ def test_shared_history_edit_leaves_child_stale_until_it_uses_new_parent(
     graph.change_history(changes[::-1] if child_first else changes)
     parent = graph.source_revision("parent")
     child = graph.source_revision("child")
-    assert graph.revision(child).producer.inputs == (("data", old_parent),)
+    assert graph.revision(child).producer.revisions_by_slot() == {"data": old_parent}
     xr.testing.assert_identical(graph.data(child), xr.DataArray(42))
     assert not graph.is_stale("parent")
     assert graph.is_stale("child")
     refreshed = graph.refresh("child")
-    assert graph.revision(refreshed).producer.inputs == (("data", parent),)
+    assert graph.revision(refreshed).producer.revisions_by_slot() == {"data": parent}
     xr.testing.assert_identical(graph.data(refreshed), xr.DataArray(56))
     assert not graph.is_stale("child")
 
@@ -9727,9 +9804,9 @@ def test_mixed_edit_can_reverse_a_dependency_in_one_publication(graph):
     assert not graph.followers("cut")
     assert not graph.followers("scan")
     # The edit used the previous value, so the new parent requires an update.
-    assert graph.revision(graph.current_revision("cut")).producer.inputs == (
-        ("data", original),
-    )
+    assert graph.revision(
+        graph.current_revision("cut")
+    ).producer.revisions_by_slot() == {"data": original}
     assert graph.is_stale("cut")
     assert graph.data(graph.refresh("cut")).item() == 28
 
@@ -9835,7 +9912,7 @@ def test_reload_reads_shared_file_once_across_a_host_checkpoint(
     xr.testing.assert_identical(graph.data(revision), xr.DataArray([40, 80]))
     assert reads == [str(path)]
     ((legacy_key, file_key),) = staged
-    assert graph.revision(revision).producer.inputs == (
+    assert tuple(graph.revision(revision).producer.revisions_by_slot().items()) == (
         ("data", legacy_key),
         ("other", file_key),
     )
@@ -9975,7 +10052,9 @@ def test_recorded_datetime_indexer(graph, reopen):
         graph = restored
         key = graph.refresh("result")
     actual = graph.data(key)
-    code = graph.revision(key).producer.code({source: "scan"}, output_name="result")
+    code = _emit_recorded_lineage(
+        graph.recorded_lineage(key), source_names={source: "scan"}, output_name="result"
+    )
     env = {"scan": scan, "xr": xr, "np": np}
     exec(code, env)  # noqa: S102
     for result in (actual, env["result"]):
@@ -10457,7 +10536,7 @@ def test_manual_edit_uses_displayed_input_even_when_parent_is_cancelled():
     assert len(jobs) == 1
     _finish_one(graph, jobs)
     saved = graph.tool_application("second")
-    assert dict(saved.inputs) == {"data": key}
+    assert saved.revisions_by_slot() == {"data": key}
     assert graph.data(graph.current_revision("second")).name == "manual"
 
 

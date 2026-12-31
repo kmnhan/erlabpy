@@ -99,7 +99,7 @@ def application_inputs(
     """Name the ordered operands of this application."""
     names = dict(labels)
     inputs = []
-    for origin, parent in application.recorded_inputs():
+    for origin, parent in application.operands:
         slot = origin.slot
         label = names.get(slot) or _InputLabel(slot, slot, None)
         item = ScriptInput(
@@ -125,8 +125,8 @@ def describe_applications(
     application = applications[0]
     inputs = application_inputs(application, labels)
     bindings = {
-        slot: item.name
-        for (slot, _), item in zip(application.inputs[1:], inputs[1:], strict=True)
+        origin.slot: item.name
+        for (origin, _), item in zip(application.operands[1:], inputs[1:], strict=True)
     }
     return recipe(
         ReplayStep(
@@ -1386,7 +1386,7 @@ class _ProvenanceRevisionStore:
                     yield revision, producer
                     if isinstance(producer, Application):
                         parents = (
-                            producer.inputs[:1] if primary_only else producer.inputs
+                            producer.operands[:1] if primary_only else producer.operands
                         )
                         pending.extend(
                             (key, history, False) for _, key in reversed(parents)

@@ -4753,7 +4753,7 @@ def test_aggregate_placements_retain_one_raw_source_checkpoint(
         (raw_id,) = (rev.revision_id for rev in lineage if rev.checkpointed)
         displayed_id = lineage[-2].revision_id
         assert (raw_id != displayed_id) == filtered
-        assert lineage[-1].producer.inputs == (("data", displayed_id),)
+        assert lineage[-1].producer.revisions_by_slot() == {"data": displayed_id}
         assert np.shares_memory(store._data[raw_id].data, raw.data)
         retained = {raw_id}
         if filtered and launch_mode == "replace":
@@ -5571,7 +5571,7 @@ def test_batch_filter_applies_in_place_only(
     apply = Application.apply
 
     def count_apply(application, operands, **kwargs):
-        calls.append(operands[dict(application.inputs)["data"]].name)
+        calls.append(operands[application.revisions_by_slot()["data"]].name)
         return apply(application, operands, **kwargs)
 
     with manager_context() as manager:
@@ -5604,7 +5604,7 @@ def test_batch_filter_applies_in_place_only(
             assert graph.source_revision(node.uid) == source_ids[index]
             shown = graph.current_revision(node.uid)
             producer = graph.revision(shown).producer
-            assert producer.inputs == (("data", source_ids[index]),)
+            assert producer.revisions_by_slot() == {"data": source_ids[index]}
             assert producer.operation == DisplayFilter(
                 operation=operation, input_dims=sources[index].dims
             )
@@ -10217,9 +10217,9 @@ def test_manager_goldtool_output_itool_nests_under_tool(
         for uid in (output_uid, edge_uid):
             applied = graph.revision(graph.source_revision(uid)).producer
             assert applied.origin("target").role == role
-            assert applied.inputs == (
+            assert tuple(applied.revisions_by_slot().items()) == (
                 ("data", fit_id),
-                ("target", fit.producer.inputs[0][1]),
+                ("target", fit.producer.operands[0][1]),
             )
 
         child.params_poly.widgets["Shift coords"].click()
@@ -11167,7 +11167,7 @@ def test_manager_shift_dialog_child_and_manual_reload(
 
         def check_copy(result):
             applied = graph.revision(graph.source_revision(child_uid)).producer
-            used = dict(applied.inputs)
+            used = applied.revisions_by_slot()
             names = {used["data"]: "scan", used["shift"]: "edge"}
             arguments = {}
             console = ToolsNamespace(manager)
@@ -12845,7 +12845,7 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
             uid = source.uid
         node = manager._node_for_target(uid)
         original = graph.current_revision(uid)
-        used = dict(graph.revision(original).producer.inputs)
+        used = graph.revision(original).producer.revisions_by_slot()
         assert used["target"] == graph.current_revision(target.uid)
         assert node.parent_uid == (source.uid if placement == "nest" else None)
         xr.testing.assert_identical(node.data_for_role("source"), expected)
@@ -12907,9 +12907,11 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
             node.data_for_role("source"), spectrum.interp_like(grid, method="nearest")
         )
         assert graph.is_stale(uid)
-        assert graph.revision(graph.current_revision(uid)).producer.inputs == tuple(
-            used.items()
-        )
+        assert tuple(
+            graph.revision(graph.current_revision(uid))
+            .producer.revisions_by_slot()
+            .items()
+        ) == tuple(used.items())
         manager._set_metadata_node(node)
         manager.metadata_provenance_page.update_button.click()
         assert not graph.is_stale(uid)
@@ -12918,7 +12920,9 @@ def test_graph_interpolation_uses_historical_grid_until_refresh(
             spectrum.interp_like(new_grid, method="nearest"),
         )
         assert (
-            dict(graph.revision(graph.current_revision(uid)).producer.inputs)["target"]
+            graph.revision(graph.current_revision(uid)).producer.revisions_by_slot()[
+                "target"
+            ]
             == current
         )
 
@@ -12963,13 +12967,13 @@ def test_manager_graph_replace_and_refresh_arithmetic(
             output_name="total",
         )
         b1 = graph.current_revision(second.uid)
-        assert graph.revision(b1).producer.inputs == (
+        assert tuple(graph.revision(b1).producer.revisions_by_slot().items()) == (
             ("data", b0),
             ("other", graph.current_revision(first.uid)),
         )
         xr.testing.assert_identical(second.data_for_role("source"), values(11.0, 22.0))
         b.values[:] = -1
-        assert graph.revision(c0).producer.inputs == (("data", b0),)
+        assert graph.revision(c0).producer.revisions_by_slot() == {"data": b0}
         assert graph.next_inputs(result) == (("data", b1),)
         node = manager._node_for_target(result)
         manager._set_metadata_node(node)
@@ -12989,9 +12993,9 @@ def test_manager_graph_replace_and_refresh_arithmetic(
         xr.testing.assert_identical(namespace["twice"], values(2.0, 4.0))
         manager.metadata_provenance_page.update_button.click()
         xr.testing.assert_identical(node.data_for_role("source"), values(22.0, 44.0))
-        assert graph.revision(graph.current_revision(result)).producer.inputs == (
-            ("data", b1),
-        )
+        assert graph.revision(
+            graph.current_revision(result)
+        ).producer.revisions_by_slot() == {"data": b1}
 
 
 def test_copy_full_code_preserves_cancelling_float32_coordinate_offsets(
@@ -13451,7 +13455,9 @@ def test_interpolation_file_reload_prefers_recorded_origin_over_viable_local_loa
         assert area._file_path == other_path
         assert area._load_func == local_loader
         initial_result = graph.current_revision(result.uid)
-        assert dict(graph.revision(initial_result).producer.inputs)["data"] == first
+        assert (
+            graph.revision(initial_result).producer.revisions_by_slot()["data"] == first
+        )
         expected = source.interp_like(grid)
         xr.testing.assert_identical(result.slicer_area.displayed_data, expected)
 
@@ -13494,7 +13500,7 @@ def test_interpolation_file_reload_prefers_recorded_origin_over_viable_local_loa
         manager._set_metadata_node(result)
         manager.metadata_provenance_page.update_button.click()
         refreshed = graph.revision(graph.current_revision(result.uid))
-        assert dict(refreshed.producer.inputs)["data"] == current
+        assert refreshed.producer.revisions_by_slot()["data"] == current
         xr.testing.assert_identical(
             result.slicer_area.displayed_data, changed.interp_like(grid)
         )
@@ -13569,7 +13575,9 @@ def test_manager_repeated_graph_refresh_releases_superseded_payloads(
                 manager.remove_imagetool(node.index)
                 assert not ops.graph.workspace_revision_ids
                 for key, used_grid in ((first, first_grid), (previous, last_grid)):
-                    assert ops.graph.revision(key).producer.inputs == (
+                    assert tuple(
+                        ops.graph.revision(key).producer.revisions_by_slot().items()
+                    ) == (
                         ("data", scan_id),
                         ("target", used_grid),
                     )

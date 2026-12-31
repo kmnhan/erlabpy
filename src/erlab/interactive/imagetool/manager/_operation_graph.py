@@ -1584,7 +1584,7 @@ class _ManagedOperations(QtCore.QObject):
             None,
             {},
             selection.output_name,
-            input_names=selection.history.input_names.get(selection.selected[-1]),
+            input_names=selection.input_names,
         )
         try:
             with self.prepare_inputs() as undo:
@@ -1740,9 +1740,9 @@ class _ManagedOperations(QtCore.QObject):
         )
         # Console expressions can outlive their windows. A group reads its
         # external operands in the first application.
-        first = applications[1].inputs[0][1] if len(applications) > 1 else revision_id
+        first = applications[1].operands[0][1] if len(applications) > 1 else revision_id
         labels = {}
-        for origin, key in applications[0].recorded_inputs():
+        for origin, key in applications[0].operands:
             slot = origin.slot
             captured = update.captured.get((first, slot))
             if captured is not None:

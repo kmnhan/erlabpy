@@ -1061,14 +1061,14 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         graph = manager._operations.graph
         store = manager._provenance_revisions
         last = graph.source_revision(uid)
-        first = graph.revision(last).producer.inputs[0][1]
+        first = graph.revision(last).producer.operands[0][1]
         applied = graph._revisions[first].record.producer
         assert store.get(first).provenance_spec is None
         assert store.get(last).provenance_spec is None
         steps, _ = graph.history_block(last)
         assert len(steps) == (2 if grouped else 1)
         # Collect the same input IDs without rebuilding the displayed recipe.
-        expected = {key for _, key in steps[0].inputs}
+        expected = {key for _, key in steps[0].operands}
         with monkeypatch.context() as patch:
             patch.setattr(
                 _revisions,
@@ -1105,7 +1105,7 @@ def test_workspace_reuses_graph_history_on_import_and_resave(
         )
         graph = manager._operations.graph
         result_id = graph.source_revision(result)
-        thin_id = graph.revision(result_id).producer.inputs[0][1]
+        thin_id = graph.revision(result_id).producer.operands[0][1]
         source_id = graph.source_revision(source.uid)
         label = source.display_text
         token = source.source_snapshot_token

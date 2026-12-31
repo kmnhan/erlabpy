@@ -1176,7 +1176,7 @@ def test_replay_review_uses_the_recorded_fit_only():
     store.bind_graph(graph)
     for name in ("first", "other"):
         result = f"{name}-fit"
-        fit = Application(_model_fit_operation(), (("data", name),))
+        fit = Application.from_inputs(_model_fit_operation(), (("data", name),))
         graph.adopt_recorded(
             name,
             xr.DataArray(1.0),
@@ -4439,7 +4439,7 @@ def test_saved_concat_keeps_trust_after_owned_change(
                 # their values cannot introduce a third copy of either script.
                 applied = manager._operations.graph.revision(revision_id).producer
                 assert {entry.location.split("/")[1] for entry in entries} == {
-                    key for _, key in applied.inputs
+                    key for _, key in applied.operands
                 }
             assert controller.issue_code_execution_capability(entries) is not None
 

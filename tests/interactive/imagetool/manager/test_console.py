@@ -735,9 +735,9 @@ def test_manager_console_handles_use_filtered_display_data(
         xr.testing.assert_identical(derived.data, expected + 1.0)
         tools.itool(derived)
         graph = manager._operations.graph
-        assert _console_application(manager, 1).inputs == (
-            ("data", graph.current_revision(handle.uid)),
-        )
+        assert _console_application(manager, 1).revisions_by_slot() == {
+            "data": graph.current_revision(handle.uid)
+        }
         xr.testing.assert_identical(
             _replay_console_result(monkeypatch, manager, 1), expected + 1.0
         )
@@ -1458,7 +1458,7 @@ def test_console_copy_uses_saved_scan_after_file_changes(
         tools = manager_console.ToolsNamespace(manager)
         tools.itool(tools[0] + 1, manager=True, execute=False)
         path.unlink()
-        key = _console_application(manager, 1).inputs[0][1]
+        key = _console_application(manager, 1).operands[0][1]
         replies = iter([False, True])
         copied = []
 
@@ -1589,7 +1589,7 @@ def test_native_history_is_read_from_the_recorded_revision(
         node = manager._node_for_target(1)
         store = manager._provenance_revisions
         result = graph.revision(key).producer
-        parent = result.inputs[0][1]
+        parent = result.operands[0][1]
         assert node._provenance_spec is None
         for revision in (key, parent):
             assert store.get(revision).provenance_spec is None
@@ -1746,7 +1746,7 @@ def test_manager_console_bare_expression_opens_provenance_root(
         left, right, derived_uid = (manager._node_for_target(i).uid for i in range(3))
         application = _console_application(manager, 2)
         assert application.operation == ArithmeticOperation(symbol="-")
-        assert application.inputs == (
+        assert tuple(application.revisions_by_slot().items()) == (
             ("data", graph.current_revision(left)),
             ("other", graph.current_revision(right)),
         )
@@ -2329,7 +2329,7 @@ def test_shared_intermediate_mask_stays_boolean(console_source, monkeypatch):
         if refresh:
             assert manager._operations.update(tools[1].uid)
         key = graph.current_revision(tools[1].uid)
-        (_, first), (_, second) = graph.revision(key).producer.inputs
+        (_, first), (_, second) = graph.revision(key).producer.operands
         assert first == second
         assert graph.data(first).dtype == bool
         assert graph.data(key).dtype == np.float64
@@ -2744,7 +2744,7 @@ def test_manager_console_selected_expression_opens_provenance_root(
             data0 - data1,
         )
         graph = manager._operations.graph
-        assert _console_application(manager, 2).inputs == (
+        assert tuple(_console_application(manager, 2).revisions_by_slot().items()) == (
             ("data", graph.current_revision(manager._node_for_target(0).uid)),
             ("other", graph.current_revision(manager._node_for_target(1).uid)),
         )
@@ -2895,7 +2895,7 @@ def test_manager_console_child_imagetool_access_tracks_provenance(
             child_data - data1,
         )
         graph = manager._operations.graph
-        assert _console_application(manager, 2).inputs == (
+        assert tuple(_console_application(manager, 2).revisions_by_slot().items()) == (
             ("data", graph.current_revision(child_uid)),
             ("other", graph.current_revision(manager._node_for_target(1).uid)),
         )
@@ -3174,7 +3174,7 @@ def test_manager_console_structures_erlab_and_xarray_calls(
         graph = manager._operations.graph
         transpose = _console_application(manager, 7)
         assert isinstance(transpose.operation, TransposeOperation)
-        interpolation = graph.revision(transpose.inputs[0][1]).producer
+        interpolation = graph.revision(transpose.operands[0][1]).producer
         assert isinstance(interpolation, Application)
         assert interpolation.operation.op == "interpolate"
         expected_chain = data0.interp(eV=np.array([-0.5, 0.5])).transpose("eV", "alpha")
@@ -3558,8 +3558,12 @@ def test_manager_concat_preserves_three_input_order(
         graph = manager._operations.graph
         recorded = graph.revision(graph.source_revision(uid)).producer
         assert isinstance(recorded.operation, ConcatOperation)
-        assert [name for name, _ in recorded.inputs] == ["data", "other_0", "other_1"]
-        for (_, key), data in zip(recorded.inputs, inputs, strict=True):
+        assert [origin.slot for origin, _ in recorded.operands] == [
+            "data",
+            "other_0",
+            "other_1",
+        ]
+        for (_, key), data in zip(recorded.operands, inputs, strict=True):
             xr.testing.assert_identical(graph.data(key), data)
 
         area.replace_source_data(inputs[0] + 10)
@@ -5380,7 +5384,7 @@ def test_manager_reload_self_replacement_uses_recorded_source(
         assert rebuilt_spec.script_inputs[0].node_uid is None
         assert rebuilt_spec.script_inputs[0].node_snapshot_token is None
         graph = manager._operations.graph
-        original = graph.revision(_console_application(manager, 0).inputs[0][1])
+        original = graph.revision(_console_application(manager, 0).operands[0][1])
         assert original.producer.source.path == str(path)
         assert not graph.followed_entries(wrapper.uid)
 
@@ -5630,7 +5634,7 @@ def test_manager_console_replacement_updates_provenance_and_descendants(
         application = _console_application(manager, 0)
         assert application.operation.op == "assign_coord_from_input"
         assert (
-            graph.revision(application.inputs[1][1]).producer.operation.op
+            graph.revision(application.operands[1][1]).producer.operation.op
             == "select_coord"
         )
         expected = data0.assign_coords(time=data1.time)
@@ -5845,7 +5849,7 @@ def test_edit_code_binds_both_recorded_inputs(
 
     def first_step(graph, uid):
         clip = graph.revision(graph.source_revision(uid)).producer
-        return clip.inputs[0][1]
+        return clip.operands[0][1]
 
     step = first_step(graph, node.uid)
     original = graph.revision(step).producer
@@ -5872,7 +5876,7 @@ def test_edit_code_binds_both_recorded_inputs(
     edit(code)
     assert len(errors) == 1, errors[-1]
     saved = graph.revision(first_step(graph, node.uid)).producer
-    assert saved.inputs == original.inputs
+    assert saved.operands == original.operands
     assert saved.operation.code == code
     assert saved.code_owner
     assert tools[2].data.attrs["worker"] != os.getpid()
@@ -5880,7 +5884,7 @@ def test_edit_code_binds_both_recorded_inputs(
     xr.testing.assert_equal(tools[2].data, expected)
     xr.testing.assert_equal(_replay_console_result(monkeypatch, manager, 2), expected)
     with pytest.raises(PermissionError):
-        saved.apply({key: graph.data(key) for _, key in saved.inputs})
+        saved.apply({key: graph.data(key) for _, key in saved.operands})
 
     path = tmp_path / "code.itws"
     manager._workspace_controller.saving._save_workspace_document(path)
@@ -5903,7 +5907,7 @@ def test_edit_code_binds_both_recorded_inputs(
 
     manager._set_metadata_node(restored)
     current = first_step(graph, restored.uid)
-    used = graph.revision(current).producer.inputs
+    used = graph.revision(current).producer.operands
     row = next(
         r for r in restored.derivation_display_rows if r.application_id == current
     )
@@ -5915,7 +5919,7 @@ def test_edit_code_binds_both_recorded_inputs(
     accept_dialog(lambda: editor.edit_row(row), pre_call=use_native_expression)
     native = graph.revision(first_step(graph, restored.uid)).producer
     assert native.operation == ArithmeticOperation(symbol="-")
-    assert native.inputs == used
+    assert native.operands == used
     assert not native.code_owner
     xr.testing.assert_equal(
         restored.current_public_data(), (scan * 3 - other).clip(min=0)

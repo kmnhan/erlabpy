@@ -87,7 +87,7 @@ def history_rows(
             steps, _ = block
             operands = application_inputs(steps[0], store.input_labels(current))
             # Every subsequent member consumes the previous member's result.
-            ids = (*(step.inputs[0][1] for step in steps[1:]), current)
+            ids = (*(step.operands[0][1] for step in steps[1:]), current)
             filtered = graph.has_display_filter(current)
             if filtered:
                 view = typing.cast("DisplayFilter", steps[0].operation)
@@ -127,7 +127,7 @@ def history_rows(
                 rows.append(input_row(source, 0, path, current, primary, owner))
                 break
             path = (*path, 0)
-            current = steps[0].inputs[0][1]
+            current = steps[0].operands[0][1]
 
         file = owned.get(current) == "file" and owner is None
         spec = None if rows else store.copy_provenance(current)

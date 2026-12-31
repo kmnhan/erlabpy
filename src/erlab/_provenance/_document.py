@@ -31,6 +31,7 @@ from erlab._provenance._model import (
     ScriptInputDataRole,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
+    _normalize_legacy_script_input,
     parse_script_inputs,
     parse_tool_provenance_operation,
     parse_tool_provenance_spec,
@@ -163,8 +164,10 @@ class _RecordedRevision(_Record):
         producer = record.producer
         return cls(
             calculation=None if producer is None else calls.index(producer),
-            operands=producer.inputs if isinstance(producer, Application) else (),
-            origins=tuple(map(_save_origin, producer.origins))
+            operands=tuple((origin.slot, key) for origin, key in producer.operands)
+            if isinstance(producer, Application)
+            else (),
+            origins=tuple(map(_save_origin, producer.recipe_origins()))
             if isinstance(producer, Application)
             else (),
             backing=record.backing,
@@ -190,7 +193,7 @@ class _RecordedRevision(_Record):
         )
 
     def application(self, call: _Call) -> Application:
-        return Application(
+        return Application.from_inputs(
             call.operation,
             self.operands,
             origins=tuple(map(_load_origin, self.origins)),
@@ -565,7 +568,8 @@ class RecordedHistory(_Record):
         preferred: dict[str, str] = {}
         for row in reversed(lineage):
             if isinstance(row.producer, Application):
-                for slot, parent in row.producer.inputs:
+                for origin, parent in row.producer.operands:
+                    slot = origin.slot
                     name = self.input_names.get(row.revision_id, {}).get(slot)
                     if name is not None and name != slot:
                         preferred[parent] = name
@@ -583,7 +587,8 @@ class RecordedHistory(_Record):
         for row in lineage:
             if not isinstance(row.producer, Application):
                 continue
-            for slot, key in row.producer.inputs:
+            for origin, key in row.producer.operands:
+                slot = origin.slot
                 if key not in external or key in names:
                     continue
                 name = self.input_names.get(key, {}).get(
@@ -642,7 +647,7 @@ class RecordedHistory(_Record):
         (key,) = self.roots
         rows = list(self.lineage(key))
         for operation in operations:
-            applied = Application(operation, (("data", key),))
+            applied = Application.from_inputs(operation, (("data", key),))
             key = uuid.uuid4().hex
             rows.append(DataRevision(key, applied, False))
         return RecordedHistory.capture(
@@ -683,9 +688,9 @@ class RecordedHistory(_Record):
             elif isinstance(producer, Application):
                 inputs = tuple(
                     (slot, raw[parent] if old in branches else keys[parent])
-                    for slot, parent in producer.inputs
+                    for slot, parent in producer.operands
                 )
-                producer = replace(producer, inputs=inputs)
+                producer = replace(producer, operands=inputs)
             elif old in self.scripts:
                 scripts[key] = detached_script(
                     self.scripts[old], keys
@@ -703,7 +708,7 @@ class RecordedHistory(_Record):
             )
             if old in shared:
                 raw[old] = key
-                view = Application(
+                view = Application.from_inputs(
                     _SourceViewOperation(source_kind="full_data"), (("data", key),)
                 )
                 keys[old] = uuid.uuid4().hex
@@ -737,7 +742,8 @@ class RecordedHistory(_Record):
         labels = self.input_names.get(key, {})
         inputs = []
         bindings = {}
-        for slot, parent in result.inputs:
+        for origin, parent in result.operands:
+            slot = origin.slot
             label = labels.get(slot, slot)
             inputs.append(
                 ScriptInput(
@@ -745,7 +751,7 @@ class RecordedHistory(_Record):
                     revision_id=parent,
                     resolved_revision_id=parent,
                     follow_source=False,
-                    data_role=result.origin(slot).role,
+                    data_role=origin.role,
                 )
             )
             if slot != "data":
@@ -801,11 +807,20 @@ class RecordedSpec(ToolProvenanceSpec):
             return None
 
 
+class _SelectedInput(_Record):
+    """A source selection in a released program. The fallback may be preselected."""
+
+    argument: _Id
+    revision: _Id
+    selector: ToolProvenanceSpec
+    resolved: bool
+
+
 class SelectedSteps(_Record):
     """An ordered cut through a recording. Other rows supply portable inputs."""
 
     history: RecordedHistory
-    selected: tuple[_Id, ...]
+    selected: tuple[_Id | _SelectedInput, ...]
     primary: _Id
 
     @staticmethod
@@ -831,18 +846,18 @@ class SelectedSteps(_Record):
         selected = {}
         for uses, scopes in prefixes:
             selected.update(dict.fromkeys(uses, selection.add_program(scopes)))
-        shared: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
+        shared: dict[tuple[str, tuple[tuple[InputOrigin, str], ...]], str] = {}
         calls = selection.calls
 
         def include(
-            key: str, step: Application, inputs: tuple[tuple[str, str], ...]
+            key: str, step: Application, inputs: tuple[tuple[InputOrigin, str], ...]
         ) -> str:
             if (key, inputs) in shared:
                 return shared[key, inputs]
             # A portable operand can still refer to the original calculation.
             # Never give a changed calculation the ID of that original.
             copy_id = shared[key, inputs] = uuid.uuid4().hex
-            calls[copy_id] = replace(step, inputs=inputs)
+            calls[copy_id] = replace(step, operands=inputs)
             return copy_id
 
         def operand(path: tuple[int, ...], index: int, parent: str) -> str:
@@ -859,11 +874,11 @@ class SelectedSteps(_Record):
                 ):
                     return parent
                 layouts.append((key, previous))
-                key = previous.inputs[0][1]
+                key = previous.operands[0][1]
                 path = (*path, 0)
             bound = selected[path, key]
             for key, previous in reversed(layouts):
-                bound = include(key, previous, (("data", bound),))
+                bound = include(key, previous, ((previous.operands[0][0], bound),))
             return bound
 
         # Order the selected inputs before each consumer, irrespective of
@@ -875,21 +890,21 @@ class SelectedSteps(_Record):
             if block is None:
                 raise ValueError("The selected operation is no longer available.")
             steps, _ = block
-            ids = (*(step.inputs[0][1] for step in steps[1:]), key)
+            ids = (*(step.operands[0][1] for step in steps[1:]), key)
             if not 0 <= index < len(ids):
                 raise ValueError("The selected step has changed. Select it again.")
             member = ids[index]
             step = steps[index]
             inputs = tuple(
                 (slot, operand(path, n, parent))
-                for n, (slot, parent) in enumerate(step.inputs)
+                for n, (slot, parent) in enumerate(step.operands)
             )
             result = selected[path, member] = include(member, step, inputs)
             if index == 0:
                 selection.names[result] = input_names(key)
         if not shared:
             raise ValueError("Select a calculation to copy.")
-        consumed = {parent for call in calls.values() for _, parent in call.inputs}
+        consumed = {parent for call in calls.values() for _, parent in call.operands}
         if calls.keys() - consumed != {result}:
             raise ValueError("Select connected steps that produce one result.")
         operations = strip_partial_operation_groups(
@@ -957,33 +972,97 @@ class SelectedSteps(_Record):
 
     @property
     def output_name(self) -> str:
-        return self.history.roots[self.selected[-1]]
+        return next(iter(self.history.roots.values()))
+
+    @property
+    def input_names(self) -> dict[str, str] | None:
+        return self.history.input_names.get(next(iter(self.history.roots)))
 
     def lineage(self) -> tuple[DataRevision, ...]:
-        keys = set(self.selected)
+        return self.cut()[0]
+
+    def cut(
+        self, available: Callable[[str], bool] | None = None
+    ) -> tuple[tuple[DataRevision, ...], dict[str, tuple[InputOrigin, str]]]:
+        """Give each distinct external input one argument for Paste and Python."""
+        keys = [key for key in self.selected if isinstance(key, str)]
         if (
             not keys
-            or len(keys) != len(self.selected)
-            or set(self.history.roots) != {self.selected[-1]}
+            or len(set(keys)) != len(keys)
+            or set(self.history.roots) != {keys[-1]}
         ):
             raise ValueError("Select steps that produce one result.")
-        rows = recorded_ancestry(
-            self.history.roots,
-            lambda key: (
-                self.history.revision(key)
-                if key in keys
-                else DataRevision(key, None, False)
-            ),
-        )
+        selected = set(keys)
+        selectors = {
+            item.argument: item
+            for item in self.selected
+            if isinstance(item, _SelectedInput)
+        }
+        views: dict[str, DataRevision] = {}
+        arguments: dict[str, tuple[InputOrigin, str]] = {}
+        uses: dict[tuple[str, Follow | ScriptInputDataRole, bool], str] = {}
+
+        def argument(origin: InputOrigin, key: str) -> str:
+            if key in selected:
+                return key
+            item = selectors.get(key)
+            revision = key if item is None else item.revision
+            use = revision, origin.source, origin.pinned
+            if use not in uses:
+                # Two open windows may still share their original revision.
+                name = (
+                    revision
+                    if revision not in arguments and revision not in selectors
+                    else uuid.uuid4().hex
+                )
+                arguments[name] = origin, revision
+                uses[use] = name
+            name = uses[use]
+            if item is None or (
+                item.resolved
+                and (
+                    origin.entry_id is None
+                    or (available is not None and not available(origin.entry_id))
+                )
+            ):
+                return name
+            if key not in views:
+                source = replace(origin, slot="data")
+                steps = ReplayStep.from_source_spec(item.selector)
+                if not steps:
+                    return name
+                for i, transform in enumerate(steps):
+                    step = Application(transform.operation, ((source, name),))
+                    name = key if i == len(steps) - 1 else uuid.uuid4().hex
+                    views[name] = DataRevision(name, step, False)
+                    source = InputOrigin("data", "displayed")
+            return key
+
+        def read(key: str) -> DataRevision:
+            if key in views:
+                return views[key]
+            if key not in selected:
+                return DataRevision(key, None, False)
+            row = self.history.revision(key)
+            step = row.producer
+            if not isinstance(step, Application):
+                return row
+            edges = []
+            for origin, parent in step.operands:
+                bound = argument(origin, parent)
+                if bound in views:
+                    origin = InputOrigin(origin.slot, "displayed")
+                edges.append((origin, bound))
+            return replace(row, producer=replace(step, operands=tuple(edges)))
+
+        rows = recorded_ancestry(self.history.roots, read)
         if {
             row.revision_id for row in rows if isinstance(row.producer, Application)
-        } != keys:
+        } != selected | views.keys():
             raise ValueError("A selection must contain connected calculations.")
-        if self.primary in keys or not any(
-            row.revision_id == self.primary for row in rows
-        ):
+        if self.primary not in arguments:
             raise ValueError("Select an input for these steps.")
-        return rows
+        return rows, arguments
 
     def code(self) -> str:
         from erlab._provenance._recorded_code import _emit_recorded_lineage
@@ -1032,7 +1111,10 @@ class _Selection:
                     # Preserve explicit script arguments until we know which
                     # of them represents the receiver for the whole selection.
                     source = uuid.uuid4().hex
-                    self.external[source] = program, item
+                    self.external[source] = (
+                        program,
+                        _normalize_legacy_script_input(item),
+                    )
                 arguments[item.name] = (
                     source,
                     InputOrigin(
@@ -1056,15 +1138,14 @@ class _Selection:
                     raise ValueError(
                         "Select a calculation that can be applied to data."
                     )
-                edges = [("data", current)]
-                origins = [origin]
+                edges = [(origin, current)]
                 for slot in op.input_slots():
-                    source, arg = arguments[labels[slot]]
-                    edges.append((slot, source))
-                    origins.append(replace(arg, slot=slot))
+                    label = labels[slot]
+                    source, arg = arguments[label]
+                    edges.append((replace(arg, slot=slot), source))
                 current = uuid.uuid4().hex
                 self.names[current] = {"data": current_name, **labels}
-                self.calls[current] = Application(op, tuple(edges), tuple(origins))
+                self.calls[current] = Application(op, tuple(edges))
                 current_name = program.active_name or "derived"
                 origin = InputOrigin("data", "displayed")
             if current not in self.calls:
@@ -1078,6 +1159,8 @@ class _Selection:
         if key not in self.external:
             return key
         _, item = self.external[key]
+        if item.fallback_role == "resolved":
+            return item.resolved_revision_id or key
         return item.resolved_revision_id or item.revision_id or key
 
     def finish(
@@ -1091,7 +1174,7 @@ class _Selection:
         # The primary path can cross from a native operation into a released
         # program. Only uses of the same recorded operand take the new input.
         first = result
-        while (key := self.calls[first].inputs[0][1]) in self.calls:
+        while (key := self.calls[first].operands[0][1]) in self.calls:
             first = key
         step = self.calls[first]
         primary = step.origin("data")
@@ -1103,7 +1186,7 @@ class _Selection:
         auxiliary: dict[str, str] = {}
         for copy_id, call in self.calls.items():
             edges = []
-            for origin, use in call.recorded_inputs():
+            for origin, use in call.operands:
                 parent = self._source(use)
                 receiver = True
                 if use in self.external:
@@ -1116,24 +1199,47 @@ class _Selection:
                     and origin.pinned == primary.pinned
                 ):
                     parent = argument
-                elif parent not in self.calls and parent not in auxiliary:
+                elif parent not in self.calls:
+                    if (
+                        use in self.external
+                        and self.external[use][1].source_spec is not None
+                    ):
+                        parent = use
                     auxiliary[parent] = use
-                edges.append((origin.slot, parent))
+                edges.append((origin, parent))
             records.append(
                 DataRevision(
                     copy_id,
-                    replace(call, inputs=tuple(edges)),
+                    replace(call, operands=tuple(edges)),
                     False,
                     image_cast=self.images.get(copy_id),
                 )
             )
         imported: list[tuple[RecordedHistory, Iterable[str]]] = []
         scripts = {}
+        selectors = []
         for source, use in tuple(auxiliary.items()):
             if use not in self.external:
                 continue
             del auxiliary[source]
+            source = self._source(use)
             program, item = self.external[use]
+            if (selector := item.parsed_source_spec()) is not None:
+                resolved = (
+                    item.fallback_role == "resolved"
+                    or item.resolved_revision_id is not None
+                )
+                selectors.append(
+                    _SelectedInput(
+                        argument=use,
+                        revision=source,
+                        selector=selector,
+                        resolved=resolved,
+                    )
+                )
+                self.names.setdefault(source, {"data": item.name})
+                if not resolved:
+                    item = item.model_copy(update={"source_spec": None})
             if program.recorded_inputs and source in program.recorded_inputs.roots:
                 imported.append((program.recorded_inputs, (source,)))
             else:
@@ -1154,7 +1260,7 @@ class _Selection:
                 scripts=scripts,
                 imported=imported,
             ),
-            selected=tuple(self.calls),
+            selected=(*selectors, *self.calls),
             primary=argument,
         )
 
@@ -1722,7 +1828,7 @@ class GraphDocument(_Record):
             )
             producer: Application | FileLoad | None
             if isinstance(call, _Call):
-                producer = Application(
+                producer = Application.from_inputs(
                     call.operation,
                     tuple(
                         (slot, revision(value))

@@ -361,7 +361,7 @@ class CompletedCalculation:
             from erlab._provenance._records import Application
 
             previous._check_input(self._data)
-            accepted = Application(previous._operation, (("data", "data"),))
+            accepted = Application.from_inputs(previous._operation, (("data", "data"),))
             work = work.edited(accepted, (), lambda: previous._result.report)
         self._result = work.run(cancelled, parallel_obj=parallel_obj, n_jobs=n_jobs)
 

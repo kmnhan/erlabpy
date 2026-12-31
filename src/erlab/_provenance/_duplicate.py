@@ -86,7 +86,7 @@ class EntryBranch:
             ):
                 changed.add(stored.record.revision_id)
             if isinstance(producer, Application) and any(
-                origin.entry_id in self.entry_ids for origin in producer.origins
+                origin.entry_id in self.entry_ids for origin, _ in producer.operands
             ):
                 changed.add(stored.record.revision_id)
             pending = [stored.recipe]
@@ -189,12 +189,12 @@ class EntryBranch:
             if isinstance(producer, Application):
                 producer = replace(
                     producer,
-                    origins=tuple(
-                        item.remap(lambda uid: entry_ids.get(uid, uid))
-                        for item in producer.origins
-                    ),
-                    inputs=tuple(
-                        (slot, ids.get(key, key)) for slot, key in producer.inputs
+                    operands=tuple(
+                        (
+                            origin.remap(lambda uid: entry_ids.get(uid, uid)),
+                            ids.get(key, key),
+                        )
+                        for origin, key in producer.operands
                     ),
                 )
             key = ids[record.revision_id]

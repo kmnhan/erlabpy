@@ -671,7 +671,7 @@ def test_manager_copy_checks_the_selected_rows(qtbot) -> None:
     assert isinstance(selection, SelectedSteps)
     selected = selection.lineage()[-1]
     assert selected.producer.operation == bound_step.operation
-    assert selected.producer.inputs[0] == ("data", selection.primary)
+    assert selected.producer.revisions_by_slot()["data"] == selection.primary
     assert selection.history.input_names[selected.revision_id] == {
         "data": "data",
         **bound_step.input_bindings,
@@ -2437,7 +2437,7 @@ def test_paste_uses_the_same_input_for_both_destinations(
         assert not graph.is_stale(b_image.uid)
         assert graph.is_stale(c_image.uid)
         recorded = graph.revision(graph.source_revision(c_image.uid)).producer
-        assert dict(recorded.inputs)["other"] == original
+        assert recorded.revisions_by_slot()["other"] == original
         assert dict(graph.update_inputs(c_image.uid))["other"] == Follow(b_image.uid)
         revised = graph.current_revision(b_image.uid)
         assert dict(graph.next_inputs(c_image.uid))["other"] == revised
@@ -2449,7 +2449,7 @@ def test_paste_uses_the_same_input_for_both_destinations(
         xr.testing.assert_identical(c_image.data, c - (b - b))
         assert not graph.is_stale(c_image.uid)
         refreshed = graph.revision(graph.source_revision(c_image.uid)).producer
-        assert dict(refreshed.inputs)["other"] == revised
+        assert refreshed.revisions_by_slot()["other"] == revised
         xr.testing.assert_identical(tools[3].data, a - b)
         assert graph.is_stale(tools[3].uid)
 
@@ -2652,25 +2652,41 @@ def test_paste_preserves_both_operations(manager_context, monkeypatch, destinati
         xr.testing.assert_identical(pasted, (scan + 1).thin(z=2).qsel.mean("x"))
 
 
-@pytest.mark.parametrize("provider", ["live", "raw", "resolved"])
-def test_paste_selects_auxiliary_plane_once(manager_context, tmp_path, provider):
+@pytest.mark.parametrize("provider", ["live", "raw", "resolved", "live_resolved"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["plane", "reverse"])
+def test_paste_selects_auxiliary_plane_once(
+    manager_context, tmp_path, provider, reverse
+):
     from erlab._provenance._operations import ArithmeticOperation
 
     stack = xr.DataArray(np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"))
-    target = xr.full_like(stack.isel(z=0), 50)
-    plane = full_data(IselOperation(kwargs={"z": 0}))
+    index = {"x": slice(None, None, -1)} if reverse else {"z": 0}
+    expected = stack.isel(index)
+    target = xr.full_like(expected, 50)
+    plane = full_data(IselOperation(kwargs=index))
     with manager_context() as manager:
         manager.add_imagetool(_history_window(target), show=False)
         node = manager._node_for_target(0)
         graph = manager._operations.graph
-        if provider == "live":
+        if provider.startswith("live"):
             manager.add_imagetool(_history_window(stack), show=False)
             correction = manager._lineage_controller._script_input_for_node(
                 manager._node_for_target(1), name="correction", source_spec=plane
             )
+            if provider == "live_resolved":
+                path = tmp_path / "fallback.nc"
+                expected.to_netcdf(path, engine="h5netcdf")
+                correction = correction.model_copy(
+                    update={
+                        "fallback_role": "resolved",
+                        "provenance_spec": _manager_replay_file_spec(path).model_dump(
+                            mode="json"
+                        ),
+                    }
+                )
         else:
             path = tmp_path / "correction.nc"
-            value = stack if provider == "raw" else stack.isel(z=0)
+            value = stack if provider == "raw" else expected
             value.to_netcdf(path, engine="h5netcdf")
             correction = ScriptInput(
                 name="correction",
@@ -2690,20 +2706,76 @@ def test_paste_selects_auxiliary_plane_once(manager_context, tmp_path, provider)
                 ),
             ),
         )
+        selected = SelectedSteps.from_program(program)
+        copied = _exec_generated_code(
+            selected.code(),
+            {
+                "data": target,
+                "correction": expected if provider == "resolved" else stack,
+            },
+        )
+        xr.testing.assert_identical(copied["corrected"], target - expected)
         manager._operations.paste(
             (node.uid,),
-            SelectedSteps.from_program(program),
-            source_graph_id=graph.link_id if provider == "live" else None,
+            selected,
+            source_graph_id=graph.link_id if provider.startswith("live") else None,
         )
-        xr.testing.assert_identical(
-            node.current_public_data(), target - stack.isel(z=0)
-        )
-        if provider == "live":
+        xr.testing.assert_identical(node.current_public_data(), target - expected)
+        if provider == "live_resolved":
+            second = manager.add_imagetool(_history_window(target), show=False)
+            other = manager._node_for_target(second)
+            manager._operations.paste((other.uid,), selected, source_graph_id=None)
+            xr.testing.assert_identical(other.current_public_data(), target - expected)
+        if provider.startswith("live"):
             manager._data_replace([stack + 7], [1])
             assert manager._operations.update(node.uid)
             xr.testing.assert_identical(
-                node.current_public_data(), target - (stack + 7).isel(z=0)
+                node.current_public_data(), target - (stack + 7).isel(index)
             )
+
+
+def test_paste_keeps_separate_selections_from_one_stack(manager_context):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    stack = xr.DataArray(np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"))
+    target = xr.full_like(stack.isel(z=0), 50)
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(target), show=False)
+        manager.add_imagetool(_history_window(stack), show=False)
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        names = ("background", "offset")
+        corrections = tuple(
+            manager._lineage_controller._script_input_for_node(
+                manager._node_for_target(1),
+                name=name,
+                source_spec=full_data(IselOperation(kwargs={"z": index})),
+            )
+            for index, name in enumerate(names)
+        )
+        program = script(
+            start_label="Correct signal",
+            active_name="corrected",
+            primary_input="data",
+            script_inputs=(ScriptInput(name="data"), *corrections),
+            steps=tuple(
+                ReplayStep(
+                    operation=ArithmeticOperation(symbol=symbol),
+                    input_bindings={"other": name},
+                )
+                for symbol, name in zip(("-", "+"), names, strict=True)
+            ),
+        )
+        selected = SelectedSteps.model_validate_json(
+            SelectedSteps.from_program(program).model_dump_json()
+        )
+        manager._operations.paste((node.uid,), selected, source_graph_id=graph.link_id)
+        expected = target - stack.isel(z=0) + stack.isel(z=1)
+        xr.testing.assert_identical(node.current_public_data(), expected)
+        copied = _exec_generated_code(
+            selected.code(), {"data": target, "background": stack, "offset": stack}
+        )
+        xr.testing.assert_identical(copied["corrected"], expected)
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["distinct", "duplicate"])
@@ -2769,7 +2841,7 @@ def test_copy_steps_identifies_inputs_that_share_one_revision(
         )
         result = manager._node_for_target(uid)
         application = graph.revision(graph.source_revision(uid)).producer
-        assert application.inputs[0][1] == application.inputs[1][1]
+        assert application.operands[0][1] == application.operands[1][1]
         manager._set_metadata_node(result)
         select_metadata_rows(manager, _application_rows(manager))
         copied, payload = _replay_selected_copy(manager, target, other=scan)
@@ -2971,7 +3043,9 @@ def test_open_program_input_keeps_the_native_selection(
         graph = manager._operations.graph
         assert graph.has_recorded_derivation(opened.uid)
         key = graph.current_revision(opened.uid)
-        assert graph.revision(key).producer.inputs == (("data", selected.revision_id),)
+        assert graph.revision(key).producer.revisions_by_slot() == {
+            "data": selected.revision_id
+        }
         opened = _reopen_history(manager, opened.index, tmp_path / "input.itws")
         output = manager._operations.output_name(opened.uid)
         replay = _replay_full_copy(manager, scan, monkeypatch)
@@ -3409,11 +3483,8 @@ def test_copy_reopened_concat_preserves_repeated_inputs(
         )
         assert payload is not None
         selected = payload.spec.lineage()[-1].producer
-        assert tuple(slot for slot, _ in selected.inputs) == (
-            "data",
-            *operation.input_slots(),
-        )
-        assert [item.role for item, _ in selected.recorded_inputs()] == [role] * 4
+        assert tuple(origin.slot for origin, _ in selected.operands) == slots
+        assert [item.role for item, _ in selected.operands] == [role] * 4
         assert node.imagetool is None
         filtered = target - target.min("x")
         data = target if role == "source" else filtered
@@ -3958,7 +4029,7 @@ def test_manager_nested_copied_steps_keep_pinned_shift_after_source_closes(
             "data": "prepared",
             "shift": "correction",
         }
-        assert dict(step.producer.inputs)["shift"] == captured_revision
+        assert step.producer.revisions_by_slot()["shift"] == captured_revision
         assert step.producer.origin("shift").pinned
         copied_shift = bytes(
             clipboard.mimeData().data(
@@ -4153,7 +4224,7 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
         assert payload.spec.output_name == active_name
         last = payload.spec.lineage()[-1].producer
         if not alias_seed:
-            assert dict(last.inputs)["shift"] == correction_revision
+            assert last.revisions_by_slot()["shift"] == correction_revision
             assert last.origin("shift").pinned
 
         target_data = data + 100.0
@@ -5629,7 +5700,9 @@ def test_manager_paste_script_steps_replays_from_current_output_name(
             dest_node.graph.source_revision(dest_node.uid)
         )
         assert isinstance(applied.producer.operation, PythonOperation)
-        assert dest_node.graph.has_revision(dict(applied.producer.inputs)["data"])
+        assert dest_node.graph.has_revision(
+            applied.producer.revisions_by_slot()["data"]
+        )
 
         replayed = _replay_full_copy(manager, data, monkeypatch)["result"]
         xr.testing.assert_identical(replayed, expected)

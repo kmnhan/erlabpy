@@ -171,7 +171,7 @@ def test_reloaded_file_remains_in_history(
         graph = manager._operations.graph
         transposed = graph.revision(graph.source_revision(node.uid)).producer
         assert isinstance(transposed, Application)
-        ((_, reloaded),) = transposed.inputs
+        ((_, reloaded),) = transposed.operands
         assert reloaded != original
         record = graph.revision(reloaded)
         assert isinstance(record.producer, FileLoad)
@@ -247,7 +247,7 @@ def test_adopting_transposed_file_keeps_load_history(
         graph = manager._operations.graph
         application = graph.revision(graph.source_revision(node.uid)).producer
         assert isinstance(application, Application)
-        ((_, original),) = application.inputs
+        ((_, original),) = application.operands
         load = graph.revision(original).producer
         assert isinstance(load, FileLoad)
         assert load.source.path == str(path)
@@ -311,7 +311,7 @@ def test_reopened_interpolation_fork_shows_reloaded_grid_file(
         graph = manager._operations.graph
         application = graph.revision(graph.source_revision(fork.uid)).producer
         assert isinstance(application, Application)
-        grid_revision = dict(application.inputs)["target"]
+        grid_revision = application.revisions_by_slot()["target"]
         assert isinstance(graph.revision(grid_revision).producer, FileLoad)
         workspace = tmp_path / "fork.itws"
         controller = manager._workspace_controller
@@ -1562,7 +1562,7 @@ def test_manager_detached_file_provenance_metadata_and_reload_roundtrip(
         assert origin.producer.source.path == str(file_path)
         assert origin.producer.call.target == "xarray.load_dataarray"
         assert isinstance(result.producer, Application)
-        assert result.producer.inputs == (("data", origin.revision_id),)
+        assert result.producer.revisions_by_slot() == {"data": origin.revision_id}
         assert result.producer.operation == QSelAggregationOperation(dims=("alpha",))
         assert graph.followed_entries(detached.uid) == {manager._node_for_target(0).uid}
         assert detached.reloadable
