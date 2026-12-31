@@ -2652,6 +2652,94 @@ def test_paste_preserves_both_operations(manager_context, monkeypatch, destinati
         xr.testing.assert_identical(pasted, (scan + 1).thin(z=2).qsel.mean("x"))
 
 
+@pytest.mark.parametrize("provider", ["live", "raw", "resolved"])
+def test_paste_selects_auxiliary_plane_once(manager_context, tmp_path, provider):
+    from erlab._provenance._operations import ArithmeticOperation
+
+    stack = xr.DataArray(np.arange(24.0).reshape(2, 3, 4), dims=("z", "x", "y"))
+    target = xr.full_like(stack.isel(z=0), 50)
+    plane = full_data(IselOperation(kwargs={"z": 0}))
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(target), show=False)
+        node = manager._node_for_target(0)
+        graph = manager._operations.graph
+        if provider == "live":
+            manager.add_imagetool(_history_window(stack), show=False)
+            correction = manager._lineage_controller._script_input_for_node(
+                manager._node_for_target(1), name="correction", source_spec=plane
+            )
+        else:
+            path = tmp_path / "correction.nc"
+            value = stack if provider == "raw" else stack.isel(z=0)
+            value.to_netcdf(path, engine="h5netcdf")
+            correction = ScriptInput(
+                name="correction",
+                source_spec=plane,
+                provenance_spec=_manager_replay_file_spec(path),
+                fallback_role=provider,
+            )
+        program = script(
+            start_label="Subtract correction",
+            active_name="corrected",
+            primary_input="data",
+            script_inputs=(ScriptInput(name="data"), correction),
+            steps=(
+                ReplayStep(
+                    operation=ArithmeticOperation(symbol="-"),
+                    input_bindings={"other": "correction"},
+                ),
+            ),
+        )
+        manager._operations.paste(
+            (node.uid,),
+            SelectedSteps.from_program(program),
+            source_graph_id=graph.link_id if provider == "live" else None,
+        )
+        xr.testing.assert_identical(
+            node.current_public_data(), target - stack.isel(z=0)
+        )
+        if provider == "live":
+            manager._data_replace([stack + 7], [1])
+            assert manager._operations.update(node.uid)
+            xr.testing.assert_identical(
+                node.current_public_data(), target - (stack + 7).isel(z=0)
+            )
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["distinct", "duplicate"])
+@pytest.mark.parametrize("action", ["python", "paste"])
+def test_copy_steps_preserves_both_auxiliary_windows(manager_context, shared, action):
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    target, b, c = scan + 100, scan + 2, scan + 17
+    with manager_context() as manager:
+        for data in (scan, scan + 1):
+            manager.add_imagetool(_history_window(data), show=False)
+        if shared:
+            manager._operations.observe(manager._node_for_target(1))
+            manager.duplicate_imagetool(1)
+        else:
+            manager.add_imagetool(_history_window(scan + 1), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] - tools[1] + tools[2], manager=True, execute=False)
+        revision = manager._operations.graph.current_revision
+        assert (revision(tools[1].uid) == revision(tools[2].uid)) == shared
+        code = _copy_calculations(manager, 3)
+        if action == "python":
+            copied = _exec_generated_code(
+                code, {"data": target, "other": b, "other_2": c}
+            )
+            actual = copied["derived"]
+        else:
+            manager._data_replace([b, c], [1, 2])
+            manager.add_imagetool(_history_window(target), show=False)
+            manager.tree_view.clearSelection()
+            select_tools(manager, [4])
+            manager._update_info()
+            manager._paste_provenance_steps_from_clipboard()
+            actual = tools[4].data
+        xr.testing.assert_identical(actual, target - b + c)
+
+
 @pytest.mark.parametrize("operand", ["duplicate", "source", "repeated"])
 def test_copy_steps_identifies_inputs_that_share_one_revision(
     manager_context, operand, monkeypatch
@@ -5351,6 +5439,37 @@ def test_manager_paste_script_keeps_live_selection_and_rolls_back(
         xr.testing.assert_identical(child_tool.slicer_area._data, before)
         assert child_node.provenance_spec == before_spec
         assert child_node.source_spec is None
+
+
+@pytest.mark.parametrize("copy", ["selected", "full"])
+def test_copy_keeps_multiline_detector_names(manager_context, monkeypatch, copy):
+    scan = xr.DataArray(
+        np.arange(36.0).reshape(3, 3, 4),
+        dims=("det", "x", "y"),
+        coords={"channel": ("det", ["good", "bad_a", "bad_b"])},
+    )
+    code = (
+        "result = data.where(~data.channel.isin('''bad_a\nbad_b'''.splitlines()))"
+        ".mean('det')"
+    )
+    expected = scan.isel(det=0, drop=True)
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(scan), show=False)
+        uid = manager._operations.submit(
+            PythonOperation(code=code),
+            {"data": Follow(manager._node_for_target(0).uid)},
+            placement="detach",
+            output_name="clean",
+        )
+        node = manager._node_for_target(uid)
+        xr.testing.assert_identical(node.current_public_data(), expected)
+        manager._set_metadata_node(node)
+        if copy == "selected":
+            select_metadata_rows(manager, _application_rows(manager))
+            replayed, _ = _replay_selected_copy(manager, scan)
+        else:
+            replayed = _replay_full_copy(manager, scan, monkeypatch)
+        xr.testing.assert_identical(replayed["clean"], expected)
 
 
 @pytest.mark.usefixtures("approve_pasted_code")

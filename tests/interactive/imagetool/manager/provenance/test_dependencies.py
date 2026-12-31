@@ -5409,6 +5409,126 @@ def test_callback_reload_confirms_both_files_before_reading(
             assert tool.source_state == "fresh"
 
 
+@pytest.mark.parametrize("menu", ["manager", "tool"])
+@pytest.mark.parametrize("closed", [False, True], ids=["open", "closed"])
+def test_reload_descendant_reads_both_callback_files(
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog, menu, closed
+):
+    scan_path, weights_path = tmp_path / "data.nc", tmp_path / "weights.nc"
+    with manager_context() as manager:
+        weights = _open_scan(manager, qtbot, weights_path)
+        scan = _open_scan(manager, qtbot, scan_path)
+        parent = _ManagedSumTool(scan, weights)
+        uid = manager.add_childtool(
+            parent, script_inputs={"data": 1, "weights": 0}, show=False
+        )
+        child = _ManagedUnaryTool(scan + weights)
+        target = manager.add_childtool(child, script_inputs={"data": uid}, show=False)
+        if closed:
+            manager.remove_imagetool(0)
+        (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
+        (scan + 10).to_netcdf(scan_path, engine="h5netcdf")
+        manager._flush_idle_work(force=True)
+        if menu == "manager":
+            manager.tree_view.clearSelection()
+            select_child_tool(manager, target)
+            manager._update_actions()
+            action = manager.reload_action
+        else:
+            child._tool_file_menu.aboutToShow.emit()
+            action = child.reload_data_action
+        assert action.isEnabled()
+        reads = _track_scan_reads(manager, monkeypatch)
+
+        def check_files(dialog):
+            assert not reads
+            assert str(scan_path) in dialog.informativeText()
+            assert str(weights_path) in dialog.informativeText()
+
+        accept_dialog(action.trigger, pre_call=check_files)
+        manager._flush_idle_work(force=True)
+        expected = (scan + 10) + (weights + 100)
+        xr.testing.assert_identical(parent.tool_data, expected)
+        xr.testing.assert_identical(child.tool_data, expected)
+        assert child.update_calls == 1
+        assert sorted(reads) == [str(scan_path), str(weights_path)]
+        assert parent.source_state == child.source_state == "fresh"
+
+
+def test_callback_reload_cannot_mix_a_scan_and_its_duplicate(
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog
+):
+    path, replacement = tmp_path / "scan.nc", tmp_path / "incoming.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        manager.duplicate_imagetool(0)
+        tool = _ReloadCountingManagedSumTool(scan * 2)
+        manager.add_childtool(tool, script_inputs={"data": 0, "weights": 1}, show=False)
+        (scan + 10).to_netcdf(path, engine="h5netcdf")
+        (scan + 30).to_netcdf(replacement, engine="h5netcdf")
+
+        def replace_scan():
+            if replacement.exists():
+                replacement.replace(path)
+
+        area = manager.get_imagetool(0).slicer_area
+        area.sigSourceDataChanged.connect(replace_scan)
+        errors = []
+        monkeypatch.setattr(manager._operations.graph, "_update_failed", errors.append)
+        accept_dialog(tool.reload_data_action.trigger)
+        assert not replacement.exists()
+        # Publication can occur before or after the callback. Neither order
+        # permits the callback to see the sum of two different versions.
+        expected = (scan + 10) * 2 if tool.update_calls else scan * 2
+        xr.testing.assert_identical(tool.tool_data, expected)
+        accept_dialog(tool.reload_data_action.trigger)
+        xr.testing.assert_identical(tool.tool_data, (scan + 30) * 2)
+        assert tool.source_state == "fresh"
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["stable", "changed"])
+def test_deferred_callback_checks_files_before_accepting_reload(
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog, replace
+):
+    path, weights_path = tmp_path / "data.nc", tmp_path / "weights.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        weights = _open_scan(manager, qtbot, weights_path)
+        parent = _DeferredManagedSumTool(scan + weights)
+        uid = manager.add_childtool(
+            parent, script_inputs={"data": 0, "weights": 1}, show=False
+        )
+        child = _ManagedUnaryTool(scan + weights)
+        manager.add_childtool(child, script_inputs={"data": uid}, show=False)
+        previous = parent.script_inputs
+        (scan + 10).to_netcdf(path, engine="h5netcdf")
+        (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
+        graph = manager._operations.graph
+        errors = []
+        monkeypatch.setattr(graph, "_update_failed", errors.append)
+        accept_dialog(child.reload_data_action.trigger)
+        assert parent.pending_inputs is not None
+        xr.testing.assert_identical(parent.pending_inputs["data"], scan + 10)
+        xr.testing.assert_identical(parent.pending_inputs["weights"], weights + 100)
+        assert child.update_calls == 0
+        if replace:
+            replacement = tmp_path / "incoming.nc"
+            (weights + 200).to_netcdf(replacement, engine="h5netcdf")
+            replacement.replace(weights_path)
+        parent.finish_deferred_update()
+        manager._flush_idle_work(force=True)
+        assert not graph.has_pending_refreshes
+        if replace:
+            assert child.update_calls == 0
+            xr.testing.assert_identical(child.tool_data, scan + weights)
+            assert parent.script_inputs == previous
+            assert parent.source_state != "fresh"
+        else:
+            assert not errors
+            assert child.update_calls == 1
+            xr.testing.assert_identical(child.tool_data, (scan + 10) + (weights + 100))
+
+
 def test_callback_reload_previews_an_unopened_script_input(
     manager_context, qtbot, tmp_path, monkeypatch
 ):

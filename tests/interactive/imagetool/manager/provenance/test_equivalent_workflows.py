@@ -19,6 +19,7 @@ from erlab.interactive.imagetool.manager._details_panel import (
     _PROVENANCE_STEPS_CLIPBOARD_MIME,
     _provenance_step_clipboard_payload,
 )
+from erlab.interactive.imagetool.manager._io import _MultiFileHandler
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     copy_full_code_for_uid,
@@ -243,6 +244,144 @@ def test_file_load_records_the_viewer_conversion(
         _reopen(manager, tmp_path / "scan.itws")
         _check_export(manager, monkeypatch, 1, frame.astype(float) * 5000)
         assert decisions == [frame.dtype]
+
+
+def _replace_scan(path, scan):
+    updated = path.with_name("updated.nc")
+    scan.to_netcdf(updated, engine="h5netcdf")
+    updated.replace(path)
+
+
+def _reload_export(qtbot, exported):
+    tool = erlab.interactive.imagetool.ImageTool.from_file(exported)
+    qtbot.addWidget(tool)
+    with qtbot.wait_signal(tool.slicer_area.sigDataChanged):
+        tool.slicer_area.reload()
+    return tool
+
+
+@pytest.mark.parametrize(
+    ("before", "after"), [("float32", "int16"), ("int16", "float32")]
+)
+def test_reload_export_uses_incoming_dtype(
+    manager_context, qtbot, tmp_path, monkeypatch, before, after
+):
+    path = tmp_path / "scan.nc"
+    _scan().astype(before).to_netcdf(path, engine="h5netcdf")
+    exported = tmp_path / "scaled.itool"
+    updated = _scan(2001).astype(after)
+    expected = updated.astype(float if after == "int16" else np.float32) * 100
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, [path])
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 100, manager=True, execute=False)
+        tools[1].tool.to_file(exported)
+        _replace_scan(path, updated)
+        assert manager._operations.update(tools[1].uid, reload=True)
+        _check_export(manager, monkeypatch, 1, expected)
+
+    tool = _reload_export(qtbot, exported)
+    spec = tool.provenance_spec
+    replayed = _exec_generated_code(spec.display_code(), {})[spec.active_name]
+    _assert_image(tool.slicer_area.displayed_data, expected)
+    _assert_image(replayed, expected)
+
+
+def _open_chunked_scan(qtbot, manager, path):
+    options = {"engine": "h5netcdf", "chunks": {"y": 2}}
+    reader = _MultiFileHandler(manager, [path], xr.open_dataarray, options)
+    with qtbot.wait_signal(reader.sigFinished):
+        reader.start()
+    assert reader.loaded == [path]
+
+
+@pytest.mark.parametrize("layout", ["unchanged", "transpose", "chunk"])
+def test_reload_reset_computes_the_first_frame(
+    manager_context, qtbot, inputs, monkeypatch, request, layout
+):
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    with manager_context() as manager:
+        erlab.interactive.options[option] = 0
+        _open_chunked_scan(qtbot, manager, inputs[0])
+        area = manager.get_imagetool(0).slicer_area
+        if layout == "transpose":
+            area.transpose_main_image()
+        elif layout == "chunk":
+            area._set_chunks({"x": 3})
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "_prompt_incompatible_reload_commit",
+            lambda _: "replace",
+        )
+        erlab.interactive.options[option] = 1
+        updated = _scan(11).rename(x="z")
+        _replace_scan(inputs[0], updated)
+        chunks = []
+        for _ in range(2):
+            area.reload()
+            _assert_image(area.displayed_data, updated)
+            chunks.append(area.displayed_data.chunks)
+        assert chunks == [None, None]
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["duplicate", "independent"])
+def test_reload_and_export_read_each_file_origin_once(
+    manager_context, qtbot, inputs, tmp_path, monkeypatch, request, shared
+):
+    from xarray.backends import api
+
+    option = "io/dask/compute_threshold"
+    previous = erlab.interactive.options[option]
+    request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+    path = inputs[0]
+    exported = tmp_path / "sum.itool"
+    # Count actual file opens below both the saved loader and the notebook call.
+    calls = []
+    open_dataset = api.open_dataset
+
+    def counted(filename, *args, **kwargs):
+        if str(filename) == str(path):
+            calls.append(filename)
+        return open_dataset(filename, *args, **kwargs)
+
+    with manager_context() as manager:
+        erlab.interactive.options[option] = 0
+        _open_chunked_scan(qtbot, manager, path)
+        if shared:
+            manager.duplicate_imagetool(0)
+        else:
+            _open_chunked_scan(qtbot, manager, path)
+        tools = ToolsNamespace(manager)
+        tools[1].tool.slicer_area._set_chunks({"x": 3})
+        tools.itool(tools[0] + tools[1], manager=True, execute=False)
+        erlab.interactive.options[option] = 1
+        updated = _scan(101)
+        _replace_scan(path, updated)
+        monkeypatch.setattr(api, "open_dataset", counted)
+        assert manager._operations.update(tools[2].uid, reload=True)
+        counts = [len(calls)]
+        chunks = updated.chunk({"x": 3, "y": 2}).chunks
+        assert tools[0].data.chunks is None
+        assert tools[1].data.chunks == chunks
+        calls.clear()
+        code = copy_full_code_for_uid(monkeypatch, manager, tools[2].uid)
+        replayed = _exec_generated_code(code, {})["derived"]
+        for result in (tools[2].data, replayed):
+            _assert_image(result, updated * 2)
+            assert result.chunks == chunks
+        counts.append(len(calls))
+        tools[2].tool.to_file(exported)
+
+    updated = _scan(201)
+    _replace_scan(path, updated)
+    calls.clear()
+    tool = _reload_export(qtbot, exported)
+    counts.append(len(calls))
+    _assert_image(tool.slicer_area.displayed_data, updated * 2)
+    assert tool.slicer_area.displayed_data.chunks == chunks
+    assert counts == [1 if shared else 2] * 3
 
 
 def test_viewer_accepts_the_graph_image_without_preparing_it_again(
