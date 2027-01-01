@@ -4723,6 +4723,43 @@ def test_python_edit_keeps_input_order_and_approval(code):
         )
 
 
+def test_python_step_uses_both_rebound_operands():
+    step = PythonOperation(
+        code="data, other = xr.broadcast(data, other)\nresult = data / other",
+        slots=("other",),
+    )
+    scan = xr.DataArray([1.0, 2.0], coords={"x": [0, 1]})
+    background = xr.DataArray([2.0, 3.0], coords={"x": [1, 2]})
+    left, right = xr.broadcast(scan, background)
+    code = step.replay_code(
+        "scan", output_name="corrected", bound_inputs={"other": "background"}
+    )
+    ns = _exec_generated_code(code, {"scan": scan, "background": background, "xr": xr})
+    xr.testing.assert_identical(ns["corrected"], left / right)
+    assert ".copy(" not in code
+
+
+def test_notebook_preserves_a_saved_intermediate_when_result_is_reassigned():
+    step = PythonOperation(
+        code=(
+            "result = data + 1\nprevious = result\n"
+            "result = result * 2\nresult = result - previous"
+        )
+    )
+    scan = xr.DataArray([1.0, 2.0, 5.0])
+    spec = script(
+        step,
+        primary_input="scan",
+        active_name="corrected",
+        script_inputs=(ScriptInput(name="scan"),),
+        start_label="Run Python",
+    )
+    code = spec.display_code()
+    assert code is not None
+    copied = _exec_generated_code(code, {"scan": scan})
+    xr.testing.assert_identical(copied["corrected"], scan + 1)
+
+
 def test_python_edit_isolates_inputs_during_execution():
     step = PythonOperation(
         code="data[0] = 0\nother[1] = 0\nresult = data + other", slots=("other",)

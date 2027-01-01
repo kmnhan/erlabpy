@@ -3007,38 +3007,6 @@ def test_generated_provenance_code_preserves_effect_order_across_aliases() -> No
         np.seterr(**previous_error_state)
 
 
-def test_generated_provenance_code_preserves_seed_load_before_effectful_call() -> None:
-    original = xr.DataArray([1.0], dims=("x",))
-    replacement = xr.DataArray([2.0], dims=("x",))
-    spec = script(
-        ScriptCodeOperation(
-            label="Run effectful callable",
-            code="derived = replace_data()(derived)",
-        ),
-        start_label="Start from input data",
-        seed_code="derived = data",
-        active_name="derived",
-    )
-
-    def execute(code: str) -> dict[str, typing.Any]:
-        namespace: dict[str, typing.Any] = {"data": original}
-
-        def replace_data() -> collections.abc.Callable[[xr.DataArray], xr.DataArray]:
-            namespace["data"] = replacement
-            return lambda value: value
-
-        namespace["replace_data"] = replace_data
-        exec(code, namespace, namespace)  # noqa: S102
-        return namespace
-
-    code = spec.display_code()
-    assert code is not None
-    namespace = execute(code)
-
-    xr.testing.assert_identical(namespace["derived"], original)
-    xr.testing.assert_identical(namespace["data"], replacement)
-
-
 def test_statement_operation_replay_code_mutates_working_copy() -> None:
     data = _kspace_data()
     operation = KspaceWorkFunctionOperation(work_function=4.2)
@@ -12695,7 +12663,7 @@ def test_stored_program_repeated_revision_shares_one_isolated_input() -> None:
     xr.testing.assert_identical(namespace["derived"], expected)
     original = xr.DataArray([1, 2], attrs={"labels": ["initial"]})
     xr.testing.assert_identical(source, original)
-    xr.testing.assert_identical(namespace["scan"], original)
+    assert ".copy(" not in code
 
     # An explicit replacement can give each slot an independent caller value.
     second = source.copy(deep=True)

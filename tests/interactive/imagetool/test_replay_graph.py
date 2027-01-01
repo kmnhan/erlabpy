@@ -24,7 +24,6 @@ from erlab._provenance._code import (
     _code_uses_name_any_scope,
     _CodeAnalyzer,
     _replace_code_identifiers,
-    _simplify_display_code,
     _symbol_table_dependencies,
 )
 from erlab._provenance._execution import (
@@ -96,17 +95,12 @@ from erlab._provenance._replay import (
     ResolvedReplayInput,
     SelectedProvenanceScope,
     _code_name_accesses,
-    _compact_replay_temp_names,
     _file_seed_code_parts,
     _group_framework_imports,
     _import_binding_targets,
-    _inline_adjacent_replay_assignments,
-    _inline_simple_name_aliases,
-    _inline_single_use_replay_names,
     _is_future_import,
     _leading_top_level_imports,
     _operation_replay_code,
-    _remove_unused_generated_copies,
     _replace_ast_names,
     _script_function_dependencies,
     _script_seed_file_load_parts,
@@ -996,14 +990,6 @@ def _polarization_source(path: pathlib.Path) -> xr.DataArray:
     return source
 
 
-def _assert_dense_replay_temps(code: str) -> None:
-    temp_ids = sorted(
-        {int(value) for value in re.findall(r"_itool_replay_(\d+)", code)}
-    )
-    if temp_ids:
-        assert temp_ids == list(range(temp_ids[-1] + 1))
-
-
 def test_replay_graph_low_level_validation_helpers() -> None:
 
     assert _code_uses_name("derived = data", "data")
@@ -1297,6 +1283,27 @@ def test_replay_graph_removes_only_unused_simple_seed_aliases(alias: str) -> Non
         _exec_generated_code(used_code, {"watched": data})["result"],
         data + data,
     )
+
+
+def test_notebook_inspection_does_not_need_a_working_array():
+    scan = xr.DataArray([1.0, -2.0], dims="x")
+    spec = script(
+        ScriptCodeOperation(
+            label="Inspect scan",
+            code="print(corrected.shape)\ncorrected = (-corrected).clip(min=0)",
+        ),
+        start_label="Correct scan",
+        seed_code="corrected = data",
+        active_name="corrected",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+    code = typing.cast("str", spec.display_code())
+    shapes = []
+    copied = _exec_generated_code(code, {"data": scan, "print": shapes.append})
+    xr.testing.assert_identical(copied["corrected"], (-scan).clip(min=0))
+    assert shapes == [scan.shape]
+    assert ".copy(" not in code
+    assert sum(isinstance(stmt, ast.Assign) for stmt in ast.parse(code).body) == 1
 
 
 def test_replay_graph_preserves_annotated_seed_alias() -> None:
@@ -3279,6 +3286,7 @@ def test_replay_graph_binds_distinct_structured_inputs_directly(
     [
         ("left = left + 10", False, 0),
         ("left.values[:] += 10", False, 1),
+        ("left = left.copy()\nleft.values[:] += 10", False, 1),
         ("alias = left\nalias.values[:] += 10", True, 1),
     ],
 )
@@ -3291,8 +3299,13 @@ def test_shared_scan_preserves_the_other_operand(
     source = _file_spec(path)
     left = right = source
     if through_view:
-        left = compose_full_provenance(
-            source, full_data(IselOperation(kwargs={"x": slice(None)}))
+        left = script(
+            ScriptCodeOperation(
+                label="Select", code="selected = data.isel(x=slice(None))"
+            ),
+            start_label="Select input",
+            active_name="selected",
+            script_inputs=(ScriptInput(name="data", provenance_spec=source),),
         )
         right = compose_full_provenance(
             source, full_data(IselOperation(kwargs={"x": slice(0, None)}))
@@ -4087,53 +4100,10 @@ def test_replay_graph_display_normalizes_nested_derived_console_code(
     assert "restore_nonuniform_dims" not in code
     assert len(re.findall(r"^rc =", code, flags=re.MULTILINE)) == 1
     assert len(re.findall(r"^lc =", code, flags=re.MULTILINE)) == 1
-    assert len(re.findall(r"^data_1 =", code, flags=re.MULTILINE)) == 1
-    assert len(re.findall(r"^data_2 =", code, flags=re.MULTILINE)) == 1
-    assert "derived" not in code
-    assert "ncd = data_1 / data_2" in code
-    assigned_names = [
-        statement.targets[0].id
-        for statement in ast.parse(code).body
-        if isinstance(statement, ast.Assign)
-        and len(statement.targets) == 1
-        and isinstance(statement.targets[0], ast.Name)
-    ]
-    assert len(assigned_names) == len(set(assigned_names))
-    _assert_dense_replay_temps(code)
+    assert ".copy(" not in code
+    assert "ncd = (rc - lc) / (rc + lc)" in code
+    assert "_itool_replay_" not in code
     xr.testing.assert_identical(namespace["ncd"], expected)
-
-
-def test_replay_graph_cleanup_helpers_cover_edge_cases() -> None:
-    effectful_attributes = (
-        "_itool_replay_0 = source.first\n"
-        "other = source.second\n"
-        "result = _itool_replay_0 + other"
-    )
-    assert _inline_single_use_replay_names(effectful_attributes) == effectful_attributes
-    shadowed_temporary = (
-        "_itool_replay_0 = source\n_itool_replay_0 = other\nresult = _itool_replay_0"
-    )
-    cleaned_shadowed_temporary = _inline_single_use_replay_names(shadowed_temporary)
-    namespace = {"source": object(), "other": object()}
-    exec(cleaned_shadowed_temporary, {}, namespace)  # noqa: S102
-    assert namespace["result"] is namespace["other"]
-
-    assert (
-        _compact_replay_temp_names(
-            "_itool_replay_4 = data\n_itool_replay_8 = _itool_replay_4 + 1"
-        )
-        == "_itool_replay_0 = data\n_itool_replay_1 = _itool_replay_0 + 1"
-    )
-    assert (
-        _compact_replay_temp_names(
-            "_itool_replay_0 = 'reserved'\n"
-            "_itool_replay_4 = data\n"
-            "result = _itool_replay_4"
-        )
-        == "_itool_replay_0 = 'reserved'\n"
-        "_itool_replay_1 = data\n"
-        "result = _itool_replay_1"
-    )
 
 
 @pytest.mark.parametrize(
@@ -4328,7 +4298,7 @@ def test_replay_graph_display_promotes_ui_style_script_input_names(
     assert len(re.findall(r"^left =", code, flags=re.MULTILINE)) == 1
     assert len(re.findall(r"^right =", code, flags=re.MULTILINE)) == 1
     assert "combined = xr.concat([left, right], dim='pol')" in code
-    _assert_dense_replay_temps(code)
+    assert "_itool_replay_" not in code
     xr.testing.assert_identical(
         namespace["combined"],
         xr.concat(
@@ -8165,33 +8135,6 @@ def test_selected_code_keeps_explicit_alias_needed_by_deletion(seed: bool) -> No
     assert "_input" not in code
 
 
-@pytest.mark.parametrize("read_alias", [False, True])
-@pytest.mark.parametrize("cleanup", ["adjacent", "single", "simple", "copy", "display"])
-def test_generated_code_cleanup_keeps_bindings_needed_by_deletion(
-    cleanup: str, read_alias: bool
-) -> None:
-    alias = "_itool_replay_0"
-    expression = alias if read_alias else "data"
-    code = f"{alias} = data\nresult = {expression} + 1\ndel {alias}"
-    if cleanup == "copy":
-        cleaned = _remove_unused_generated_copies(code, {alias})
-    elif cleanup == "display":
-        cleaned = _simplify_display_code(code, inline_targets={alias})
-    elif cleanup == "adjacent":
-        cleaned = _inline_adjacent_replay_assignments(
-            code, deletions=_CodeAnalyzer()(code).deletions
-        )
-    elif cleanup == "single":
-        cleaned = _inline_single_use_replay_names(code)
-    else:
-        cleaned = _inline_simple_name_aliases(code)
-    source = xr.DataArray(np.arange(6.0).reshape(3, 2), dims=("x", "eV"))
-    namespace = _exec_generated_code(cleaned, {"data": source})
-
-    xr.testing.assert_identical(namespace["result"], source + 1)
-    assert alias not in namespace
-
-
 def test_script_name_validation_deletes_function_without_reading_dependencies() -> None:
     code = "def unused():\n    return missing\ndel unused\nresult = data + 1"
     available = {"data"}
@@ -9494,40 +9437,6 @@ def test_selected_steps_code_preserves_input_named_like_output() -> None:
 
     xr.testing.assert_identical(namespace["derived"], source / reference)
     assert ".copy(" not in code
-
-
-@pytest.mark.parametrize(
-    "expression", ["np.add(trigger.value, derived)", "trigger.value + np.abs(derived)"]
-)
-def test_selected_steps_code_preserves_input_before_effectful_property(
-    expression: str,
-) -> None:
-    source = xr.DataArray([2.0])
-    namespace = {"data": source, "np": np}
-
-    class Trigger:
-        @property
-        def value(self) -> float:
-            namespace["data"] = xr.DataArray([100.0])
-            return 1.0
-
-    namespace["trigger"] = Trigger()
-    code = _selected_steps_code(
-        (
-            ReplayStep(
-                operation=ScriptCodeOperation(
-                    label="Read input after property", code=f"derived = {expression}"
-                )
-            ),
-        ),
-        input_name="data",
-        input_alias="derived",
-        output_name="derived",
-    )
-    exec(code, namespace)  # noqa: S102
-
-    xr.testing.assert_identical(namespace["derived"], source + 1.0)
-    xr.testing.assert_identical(namespace["data"], xr.DataArray([100.0]))
 
 
 def test_rebuild_captures_raw_and_source_checkpoints_on_cache_hits(

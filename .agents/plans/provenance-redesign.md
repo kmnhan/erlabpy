@@ -8113,6 +8113,21 @@ private execution state in notebook code.
    checks and the final production diff. Keep the graph and workspace
    save paths unchanged.
 
+**Implementation review.** Before changing the emitter, 17 of 28 focused
+cases failed. A read-only sum copied a scan twice. Pasting the same sum
+could add a function, two copies and a second name for each input.
+The notebook now loads the scan once. Straight-line calculations use
+their operands directly. A block that rebinds several names or defines a
+function can retain its local scope.
+
+Independent examples exposed three cases where the shorter code must
+preserve a binding. Saving an intermediate before reassigning `result`
+must retain its earlier value. A write through a view must preserve the
+original for another branch. Reassigning both outputs of `xr.broadcast`
+must retain the full coordinate range. All 34 focused checks passed
+after these corrections. The native evaluator and workspace code are
+unchanged. The PR records the wider checks.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code

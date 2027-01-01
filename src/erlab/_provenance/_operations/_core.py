@@ -12,7 +12,11 @@ import pydantic
 
 import erlab
 from erlab._provenance._calls import Call, CallOperation, InputRef
-from erlab._provenance._code import _REPLAY_FRAMEWORK_IMPORTS, _provenance_value_code
+from erlab._provenance._code import (
+    _REPLAY_FRAMEWORK_IMPORTS,
+    _provenance_value_code,
+    _simplify_display_code,
+)
 from erlab._provenance._model import (
     DerivationEntry,
     NullableProvenanceHashable,
@@ -129,6 +133,54 @@ def _run_script(
     return result
 
 
+def _inline_python_step(
+    code: str, operands: dict[str, str], output: str, reserved: Collection[str]
+) -> str | None:
+    """Bind a straight-line Python step directly to its notebook inputs."""
+    if not all(name.isidentifier() for name in operands.values()):
+        return None
+    module = ast.parse(_simplify_display_code(code))
+    if any(
+        isinstance(node, ast.Lambda | ast.comprehension | ast.NamedExpr)
+        for node in ast.walk(module)
+    ):
+        return None
+    lines = []
+    for stmt in module.body:
+        if not isinstance(stmt, ast.Assign | ast.Expr):
+            return None
+        if isinstance(stmt, ast.Assign) and (
+            len(stmt.targets) != 1 or isinstance(stmt.targets[0], ast.Tuple | ast.List)
+        ):
+            return None
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                node.id = operands.get(node.id, node.id)
+        if isinstance(stmt, ast.Assign) and isinstance(
+            target := stmt.targets[0], ast.Name
+        ):
+            if target.id == "result":
+                if stmt is not module.body[-1]:
+                    return None
+                target.id = output
+            elif (
+                isinstance(stmt.value, ast.Name) and stmt.value.id in operands.values()
+            ):
+                # A selected step can give the same input several local names.
+                operands[target.id] = stmt.value.id
+                continue
+            elif (
+                target.id in reserved
+                or target.id in operands.values()
+                or target.id == output
+            ):
+                return None
+            else:
+                operands.pop(target.id, None)
+        lines.append(ast.unparse(stmt))
+    return "\n".join(lines)
+
+
 class PythonOperation(ToolProvenanceOperation):
     """A user expression or block with explicit, ordered graph operands."""
 
@@ -240,15 +292,18 @@ class PythonOperation(ToolProvenanceOperation):
         source_name: str | None = None,
         reserved_names: Collection[str] = (),
     ) -> str:
-        # Keep statements local to this step. A name assigned by the user
-        # must not replace another recorded value in the exported notebook.
-        parameters = ", ".join(("data", *self.slots))
-        operands = (input_name, *(inputs[key] for key in self.slots))
-        args = ", ".join(f"{value}.copy(deep=True)" for value in operands)
-        function = "apply_step"
-        while function in (*reserved_names, *operands, output_name):
-            function += "_"
         body = self.editable_code() if self.continuation else self._statements()
+        operands = {"data": input_name, **{key: inputs[key] for key in self.slots}}
+        direct = _inline_python_step(body, operands.copy(), output_name, reserved_names)
+        if direct is not None:
+            return direct
+
+        # Keep local definitions and conflicting names scoped to this step.
+        parameters = ", ".join(operands)
+        args = ", ".join(operands.values())
+        function = "apply_step"
+        while function in (*reserved_names, *operands.values(), output_name):
+            function += "_"
         return (
             f"def {function}({parameters}):\n"
             f"{indent_code(body)}\n"

@@ -16,7 +16,7 @@ import tokenize
 import typing
 import uuid
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 from erlab._provenance._code import (
     _REPLAY_ALIASES,
@@ -24,7 +24,6 @@ from erlab._provenance._code import (
     _SCRIPT_REPLAY_ALLOWED_BUILTINS,
     _BindingState,
     _code_stores_name,
-    _code_uses_name,
     _CodeAnalysis,
     _CodeAnalyzer,
     _CodeBindingEffects,
@@ -32,6 +31,7 @@ from erlab._provenance._code import (
     _expression_starts_with_name,
     _incoming_binding_names,
     _replace_code_identifiers,
+    _ScopedNameReplacer,
     _script_codes_output_name,
     _simplify_display_code,
     _statement_load_count,
@@ -1867,7 +1867,7 @@ def _dotted_import_root_bindings(code: str) -> set[str]:
 def _node_names(
     graph: ReplayGraph,
     *,
-    copied_script_bindings: set[tuple[str, str, str]],
+    shared: set[str],
     output_name: str | None = None,
     input_name_overrides: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
@@ -1877,9 +1877,6 @@ def _node_names(
     def emitted_key(key: str) -> str:
         return _emitted_node_key(graph, node_by_key, key)
 
-    copied_names_by_key: dict[str, set[str]] = {}
-    for _node_key, input_name, input_key in copied_script_bindings:
-        copied_names_by_key.setdefault(emitted_key(input_key), set()).add(input_name)
     preferred_names: dict[str, str] = {}
     for node in graph.nodes:
         if node.kind == "caller_input":
@@ -1911,9 +1908,10 @@ def _node_names(
         preferred_names[node.key] = external_name
         external_names.add(external_name)
     for public_name, key in graph.aliases:
-        emitted_alias_key = emitted_key(key)
-        if public_name not in copied_names_by_key.get(emitted_alias_key, set()):
-            preferred_names.setdefault(emitted_alias_key, public_name)
+        owner = emitted_key(key)
+        if owner in shared and node_by_key[owner].kind == "file_load":
+            continue
+        preferred_names.setdefault(owner, public_name)
     for node in graph.nodes:
         if node.kind != "operation":
             continue
@@ -2008,55 +2006,14 @@ def _node_names(
             )
 
     for node in graph.nodes:
-        if node.kind in {"relay", "source_view"}:
-            names[node.key] = names[emitted_key(node.key)]
-
-    data_consumer_counts: Counter[str] = Counter()
-    for node in graph.nodes:
-        if not node.parents or node.kind in {"setup", "relay", "source_view"}:
-            continue
-        data_consumer_counts[emitted_key(node.parents[0])] += 1
-        if node.kind == "operation":
-            for _, source in node.payload.get("input_bindings", ()):
-                data_consumer_counts[emitted_key(source)] += 1
-    for node in graph.nodes:
         if node.kind != "operation" or not node.parents:
             continue
         if not getattr(node.payload["operation"], "statement_mutates_input", False):
             continue
         parent_key = emitted_key(node.parents[0])
-        if data_consumer_counts[parent_key] == 1:
+        if parent_key not in shared:
             names[node.key] = names[parent_key]
 
-    if not graph.display and output_name is not None and graph.output_key is not None:
-        current_key = emitted_key(graph.output_key)
-        while True:
-            current_node = node_by_key[current_key]
-            if current_node.kind != "operation" or not current_node.parents:
-                break
-            parent_key = emitted_key(current_node.parents[0])
-            parent_node = node_by_key[parent_key]
-            current_mutates = bool(
-                getattr(
-                    current_node.payload["operation"],
-                    "statement_mutates_input",
-                    False,
-                )
-            )
-            parent_mutates = parent_node.kind == "operation" and bool(
-                getattr(
-                    parent_node.payload["operation"],
-                    "statement_mutates_input",
-                    False,
-                )
-            )
-            if data_consumer_counts[parent_key] != 1 or not (
-                current_mutates or parent_mutates
-            ):
-                break
-            names[current_key] = output_name
-            names[parent_key] = output_name
-            current_key = parent_key
     for node in graph.nodes:
         if node.kind in {"relay", "source_view"}:
             names[node.key] = names[emitted_key(node.key)]
@@ -2076,89 +2033,55 @@ def _semantic_emitted_step_count(graph: ReplayGraph) -> int:
 
 def _receiver_root_name(node: ast.AST) -> str | None:
     while isinstance(node, ast.Attribute | ast.Subscript | ast.Call):
-        node = node.func if isinstance(node, ast.Call) else node.value
+        # A user-supplied deep copy ends a chain of views.
+        match node:
+            case ast.Call(
+                func=ast.Attribute(attr="copy"),
+                args=[],
+                keywords=[] | [ast.keyword(arg="deep", value=ast.Constant(value=True))],
+            ):
+                return None
+            case ast.Call():
+                node = node.func
+            case _:
+                node = node.value
     return node.id if isinstance(node, ast.Name) else None
 
 
-def _may_update_array(statement: ast.stmt, other_inputs: set[str]) -> bool:
-    """Check for an in-place update, including writes through a view."""
-    for item in ast.walk(statement):
-        match item:
-            case ast.AugAssign() | ast.keyword(arg="out"):
-                return True
-            case ast.Attribute(ctx=ctx) | ast.Subscript(ctx=ctx):
-                if not isinstance(ctx, ast.Load):
-                    return True
-            case ast.Expr(value=ast.Call()):
-                if _statement_scope_names(item).loads - other_inputs:
-                    return True
-    return False
-
-
-def _copied_script_bindings(
-    graph: ReplayGraph, code_analyzer: _CodeAnalyzer
-) -> set[tuple[str, str, str]]:
-    """Return shared bindings that need independent script-owned arrays.
-
-    Independent slots keep their own values even when one file read serves both.
-    Count aliases of one operand once. A script that updates that operand
-    in place must see the same private array through all its aliases.
-    """
-    node_by_key = {node.key: node for node in graph.nodes}
-    direct_input_kinds = {"caller_input"}
-    if graph.display:
-        direct_input_kinds.add("external_input")
-    bindings = [
-        (node.key, input_name, input_key)
-        for node in graph.nodes
-        if node.kind == "script"
-        for input_name, input_key in typing.cast(
-            "tuple[tuple[str, str], ...]", node.payload["bindings"]
-        )
-        if input_name not in node.payload.get("shared_inputs", {})
-        and node_by_key[_emitted_node_key(graph, node_by_key, input_key)].kind
-        not in direct_input_kinds
-    ]
-    ancestors_by_key: dict[str, frozenset[str]] = {}
-
-    def value_ancestors(key: str) -> frozenset[str]:
-        if key not in ancestors_by_key:
-            node = node_by_key[key]
-            ancestors = set() if node.kind == "setup" else {key}
-            for parent_key in node.parents:
-                ancestors.update(value_ancestors(parent_key))
-            ancestors_by_key[key] = frozenset(ancestors)
-        return ancestors_by_key[key]
-
-    uses = Counter(key for _, _, source in bindings for key in value_ancestors(source))
-    copied = {
-        binding
-        for binding in bindings
-        if any(uses[key] > 1 for key in value_ancestors(binding[2]))
-    }
-    for node in graph.nodes:
-        if node.kind != "script" or not node.parents:
+def _updated_inputs(
+    statements: Iterable[ast.stmt], inputs: Mapping[str, str]
+) -> set[str]:
+    """Find explicit writes to operands, including writes through simple views."""
+    aliases = dict(inputs)
+    updated = set()
+    for statement in statements:
+        if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             continue
-        shared_inputs = node.payload.get("shared_inputs", {})
-        keys = dict(node.payload["bindings"])
-        owners = set(shared_inputs.values())
-        for code in node.payload["codes"]:
-            analysis = _parse_replay_code(code, analyzer=code_analyzer)
-            for statement in analysis.module.body:
-                # The same seed can be the first line of an authored block.
-                match statement:
-                    case ast.Assign(
-                        targets=[ast.Name(id=target)], value=ast.Name(id=source)
-                    ) if source in keys and source != target:
-                        owners.add(source)
-                if owners and _may_update_array(
-                    statement, keys.keys() - shared_inputs.keys() - owners
+        for node in ast.walk(statement):
+            match node:
+                case (
+                    ast.AugAssign(target=target) | ast.keyword(arg="out", value=target)
                 ):
-                    copied.update((node.key, name, keys[name]) for name in owners)
-        for alias, owner in shared_inputs.items():
-            if (node.key, owner, keys[owner]) in copied:
-                copied.add((node.key, alias, keys[alias]))
-    return copied
+                    pass
+                case (
+                    ast.Attribute(ctx=ast.Store() | ast.Del())
+                    | ast.Subscript(ctx=ast.Store() | ast.Del())
+                ):
+                    target = node
+                case _:
+                    continue
+            root = _receiver_root_name(target)
+            if root in aliases:
+                updated.add(aliases[root])
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            lhs = statement.targets[0]
+            if isinstance(lhs, ast.Name):
+                source = _receiver_root_name(statement.value)
+                if source in aliases:
+                    aliases[lhs.id] = aliases[source]
+                else:
+                    aliases.pop(lhs.id, None)
+    return updated
 
 
 def _inline_adjacent_replay_assignments(
@@ -2167,9 +2090,6 @@ def _inline_adjacent_replay_assignments(
     module = ast.parse(code, mode="exec")
     changed = False
     protected_names = set() if protected_names is None else protected_names
-
-    def clone_expr(expr: ast.expr) -> ast.expr:
-        return ast.parse(ast.unparse(expr), mode="eval").body
 
     while True:
         for idx, stmt in enumerate(module.body[:-1]):
@@ -2180,16 +2100,46 @@ def _inline_adjacent_replay_assignments(
                 continue
             if target.id in protected_names:
                 continue
-            next_stmt = module.body[idx + 1]
-            if not isinstance(
-                next_stmt, ast.Assign
-            ) or not _expression_starts_with_name(next_stmt.value, target.id):
+            end = idx + 1
+            if isinstance(stmt.value, ast.Name):
+                # Inspecting an input between assignments needs no local alias.
+                while end < len(module.body) and isinstance(module.body[end], ast.Expr):
+                    end += 1
+            if end == len(module.body):
                 continue
-            if _statement_load_count(next_stmt, target.id) != 1:
+            next_stmt = module.body[end]
+            if not isinstance(next_stmt, ast.Assign):
                 continue
+            value = next_stmt.value
+            loads = _statement_load_count(next_stmt, target.id)
+            if not loads:
+                continue
+            if isinstance(stmt.value, ast.Name):
+                # A simple alias may be read more than once in the expression.
+                if any(
+                    isinstance(n, ast.Lambda | ast.comprehension | ast.NamedExpr)
+                    for use in module.body[idx + 1 : end + 1]
+                    for n in ast.walk(use)
+                ):
+                    continue
+            elif loads != 1:
+                continue
+            elif not _expression_starts_with_name(value, target.id):
+                # Fold generated arithmetic like (rc - lc) / (rc + lc).
+                # Leave calls and indexing in their original order.
+                match stmt.value, value:
+                    case (
+                        ast.BinOp(left=ast.Name(), right=ast.Name()),
+                        ast.BinOp(left=ast.Name(), right=ast.Name(id=right)),
+                    ) if right == target.id and target.id.startswith(
+                        _REPLAY_TEMP_PREFIX
+                    ):
+                        pass
+                    case _:
+                        continue
             if any(
                 _statement_load_count(later_stmt, target.id) > 0
-                for later_stmt in module.body[idx + 2 :]
+                for later_stmt in module.body[end + 1 :]
             ):
                 continue
 
@@ -2198,105 +2148,9 @@ def _inline_adjacent_replay_assignments(
                 module.body[idx + 1 :]
             ):
                 continue
-            inline_target = target.id
-            inline_value = clone_expr(stmt.value)
-
-            class ReplayNameInliner(ast.NodeTransformer):
-                def __init__(self, target_name: str, value: ast.expr) -> None:
-                    self.target_name = target_name
-                    self.value = value
-
-                def visit_Name(self, node: ast.Name) -> ast.expr:
-                    if node.id == self.target_name and isinstance(node.ctx, ast.Load):
-                        return ast.copy_location(clone_expr(self.value), node)
-                    return node
-
-            module.body[idx + 1] = ast.fix_missing_locations(
-                typing.cast(
-                    "ast.stmt",
-                    ReplayNameInliner(inline_target, inline_value).visit(next_stmt),
-                )
-            )
-            del module.body[idx]
-            changed = True
-            break
-        else:
-            break
-
-    if not changed:
-        return code
-    return ast.unparse(ast.fix_missing_locations(module))
-
-
-def _inline_single_use_replay_names(
-    code: str, *, protected_names: set[str] | None = None
-) -> str:
-    """Inline one-use replay temporaries bound to side-effect-free names."""
-    module = ast.parse(code, mode="exec")
-    changed = False
-    protected_names = set() if protected_names is None else protected_names
-
-    class ReplayNameInliner(ast.NodeTransformer):
-        def __init__(self, target_name: str, source_name: str) -> None:
-            self.target_name = target_name
-            self.source_name = source_name
-
-        def visit_Name(self, node: ast.Name) -> ast.Name:
-            if node.id == self.target_name and isinstance(node.ctx, ast.Load):
-                return ast.copy_location(
-                    ast.Name(self.source_name, ctx=ast.Load()),
-                    node,
-                )
-            return node
-
-    while True:
-        for idx, statement in enumerate(module.body[:-1]):
-            if (
-                not isinstance(statement, ast.Assign)
-                or len(statement.targets) != 1
-                or not isinstance(statement.targets[0], ast.Name)
-                or not statement.targets[0].id.startswith(_REPLAY_TEMP_PREFIX)
-                or statement.targets[0].id in protected_names
-                or not isinstance(statement.value, ast.Name)
-            ):
-                continue
-            target_name = statement.targets[0].id
-            source_name = statement.value.id
-            if target_name in _incoming_binding_names(module.body[idx + 1 :]):
-                continue
-            later_loads = [
-                later_idx
-                for later_idx, later in enumerate(module.body[idx + 1 :], start=idx + 1)
-                if _statement_load_count(later, target_name)
-            ]
-            if len(later_loads) != 1:
-                continue
-            use_idx = later_loads[0]
-            use_statement = module.body[use_idx]
-            intervening = module.body[idx + 1 : use_idx]
-            if (
-                not isinstance(use_statement, ast.Assign)
-                or _statement_load_count(use_statement, target_name) != 1
-                or any(
-                    not isinstance(item, ast.Assign)
-                    or len(item.targets) != 1
-                    or not isinstance(item.targets[0], ast.Name)
-                    or not isinstance(item.value, ast.Name)
-                    for item in intervening
-                )
-                or any(
-                    _statement_store_count(item, target_name)
-                    or _statement_store_count(item, source_name)
-                    for item in intervening
-                )
-            ):
-                continue
-            module.body[use_idx] = ast.fix_missing_locations(
-                typing.cast(
-                    "ast.stmt",
-                    ReplayNameInliner(target_name, source_name).visit(use_statement),
-                )
-            )
+            replace = _ScopedNameReplacer(target.id, stmt.value)
+            for use in module.body[idx + 1 : end + 1]:
+                replace.visit(use)
             del module.body[idx]
             changed = True
             break
@@ -2344,35 +2198,6 @@ def _standalone_statement_span(
     if encoded[line_start:start].strip() or encoded[end:line_end].strip():
         return None
     return line_start, line_end
-
-
-def _replace_statement_load_name(
-    code: str,
-    statement: ast.stmt,
-    *,
-    target_name: str,
-    source_name: str,
-) -> str:
-    """Replace identifier loads in one statement without reformatting its source."""
-    encoded = code.encode()
-    line_starts = [0]
-    for line in encoded.splitlines(keepends=True):
-        line_starts.append(line_starts[-1] + len(line))
-    spans = sorted(
-        (
-            line_starts[node.lineno - 1] + node.col_offset,
-            line_starts[typing.cast("int", node.end_lineno) - 1]
-            + typing.cast("int", node.end_col_offset),
-        )
-        for node in ast.walk(statement)
-        if isinstance(node, ast.Name)
-        and isinstance(node.ctx, ast.Load)
-        and node.id == target_name
-    )
-    replacement = source_name.encode()
-    for start, end in reversed(spans):
-        encoded = encoded[:start] + replacement + encoded[end:]
-    return encoded.decode()
 
 
 def _replace_ast_names(
@@ -2621,223 +2446,6 @@ def _format_long_call_assignments(code: str, *, line_length: int = 88) -> str:
     return encoded.decode()
 
 
-def _inline_standalone_alias(
-    code: str,
-    alias_statement: ast.stmt,
-    use_statement: ast.stmt,
-    *,
-    target_name: str,
-    source_name: str,
-) -> str | None:
-    """Inline one standalone alias without changing surrounding formatting."""
-    alias_span = _standalone_statement_span(code, alias_statement)
-    if alias_span is None:
-        return None
-    code = _replace_statement_load_name(
-        code,
-        use_statement,
-        target_name=target_name,
-        source_name=source_name,
-    )
-    alias_start, alias_end = alias_span
-    encoded = code.encode()
-    return (encoded[:alias_start] + encoded[alias_end:]).decode().strip("\n")
-
-
-def _inline_simple_name_aliases(
-    code: str, *, protected_names: set[str] | None = None
-) -> str:
-    module = ast.parse(code, mode="exec")
-    if _code_has_scoped_definition(code):
-        return code
-
-    protected_names = set() if protected_names is None else protected_names
-
-    class SimpleAliasInliner(ast.NodeTransformer):
-        def __init__(self, target_name: str, source_name: str) -> None:
-            self.target_name = target_name
-            self.source_name = source_name
-
-        def visit_Name(self, node: ast.Name) -> ast.Name:
-            if node.id == self.target_name and isinstance(node.ctx, ast.Load):
-                return ast.copy_location(
-                    ast.Name(self.source_name, ctx=ast.Load()),
-                    node,
-                )
-            return node
-
-    def inline_load_count(stmt: ast.stmt, target_name: str) -> int:
-        if not isinstance(stmt, ast.Assign):
-            return 0
-        load_count = _statement_load_count(stmt, target_name)
-        if _receiver_root_name(stmt.value) == target_name:
-            return load_count
-        first_value = stmt.value
-        while isinstance(first_value, ast.BinOp | ast.UnaryOp):
-            first_value = (
-                first_value.left
-                if isinstance(first_value, ast.BinOp)
-                else first_value.operand
-            )
-        if (
-            load_count == 1
-            and isinstance(first_value, ast.Call)
-            and isinstance(first_value.func, ast.Attribute)
-            and isinstance(first_value.func.value, ast.Name)
-            and first_value.func.value.id in _REPLAY_FRAMEWORK_IMPORTS
-            and first_value.args
-            and isinstance(first_value.args[0], ast.Name)
-            and first_value.args[0].id == target_name
-        ):
-            return load_count
-        return 0
-
-    def statement_rebinds_name(stmt: ast.stmt, name: str) -> bool:
-        return bool(_statement_store_count(stmt, name)) or (
-            name in _statement_scope_names(stmt).stores
-        )
-
-    while True:
-        for idx, stmt in enumerate(module.body[:-1]):
-            if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
-                continue
-            target = stmt.targets[0]
-            if not isinstance(target, ast.Name) or not isinstance(stmt.value, ast.Name):
-                continue
-            target_name = target.id
-            source_name = stmt.value.id
-            if target_name == source_name or target_name in protected_names:
-                continue
-
-            later_statements = module.body[idx + 1 :]
-            if target_name in _incoming_binding_names(later_statements):
-                continue
-            load_indices = [
-                later_idx
-                for later_idx, later_stmt in enumerate(
-                    later_statements,
-                    start=idx + 1,
-                )
-                if _statement_load_count(later_stmt, target_name)
-            ]
-            if len(load_indices) == 1:
-                use_idx = load_indices[0]
-                preceding = module.body[idx + 1 : use_idx]
-                use_statement = module.body[use_idx]
-                use_has_prior_call = (
-                    isinstance(use_statement, ast.Assign)
-                    and inline_load_count(use_statement, target_name)
-                    != _statement_load_count(use_statement, target_name)
-                    and any(
-                        isinstance(node, ast.Call)
-                        for node in ast.walk(use_statement.value)
-                    )
-                )
-                if (
-                    not use_has_prior_call
-                    and not statement_rebinds_name(use_statement, target_name)
-                    and not any(
-                        statement_rebinds_name(item, target_name)
-                        or statement_rebinds_name(item, source_name)
-                        for item in preceding
-                    )
-                ):
-                    inlined_code = _inline_standalone_alias(
-                        code,
-                        stmt,
-                        use_statement,
-                        target_name=target_name,
-                        source_name=source_name,
-                    )
-                    if inlined_code is not None:
-                        code = inlined_code
-                        module = ast.parse(code, mode="exec")
-                    else:
-                        inliner = SimpleAliasInliner(target_name, source_name)
-                        cloned = ast.parse(
-                            ast.unparse(module.body[use_idx]), mode="exec"
-                        ).body[0]
-                        module.body[use_idx] = ast.fix_missing_locations(
-                            typing.cast("ast.stmt", inliner.visit(cloned))
-                        )
-                        del module.body[idx]
-                        code = ast.unparse(ast.fix_missing_locations(module))
-                        module = ast.parse(code, mode="exec")
-                    break
-
-            next_statement = module.body[idx + 1]
-            if (
-                statement_rebinds_name(next_statement, source_name)
-                or not isinstance(next_statement, ast.Assign)
-                or len(next_statement.targets) != 1
-                or not isinstance(next_statement.targets[0], ast.Name)
-                or next_statement.targets[0].id != target_name
-                or not _statement_load_count(next_statement, target_name)
-                or _statement_load_count(next_statement, target_name)
-                != inline_load_count(next_statement, target_name)
-            ):
-                continue
-
-            inlined_code = _inline_standalone_alias(
-                code,
-                stmt,
-                next_statement,
-                target_name=target_name,
-                source_name=source_name,
-            )
-            if inlined_code is not None:
-                code = inlined_code
-                module = ast.parse(code, mode="exec")
-                break
-
-            inliner = SimpleAliasInliner(target_name, source_name)
-            cloned = ast.parse(ast.unparse(next_statement), mode="exec").body[0]
-            module.body[idx + 1] = ast.fix_missing_locations(
-                typing.cast("ast.stmt", inliner.visit(cloned))
-            )
-            del module.body[idx]
-            code = ast.unparse(ast.fix_missing_locations(module))
-            module = ast.parse(code, mode="exec")
-            break
-        else:
-            break
-
-    return code
-
-
-def _compact_replay_temp_names(code: str) -> str:
-    module = ast.parse(code, mode="exec")
-
-    replacements: dict[str, str] = {}
-    used_names = {
-        node.id
-        for node in ast.walk(module)
-        if isinstance(node, ast.Name) and not node.id.startswith(_REPLAY_TEMP_PREFIX)
-    }
-
-    def compact_name(name: str) -> str:
-        if not name.startswith(_REPLAY_TEMP_PREFIX):
-            return name
-        if name in replacements:
-            return replacements[name]
-        index = len(replacements)
-        while True:
-            candidate = f"{_REPLAY_TEMP_PREFIX}{index}"
-            index += 1
-            if candidate not in used_names and candidate not in replacements.values():
-                replacements[name] = candidate
-                return candidate
-
-    for node in ast.walk(module):
-        if isinstance(node, ast.Name):
-            compact_name(node.id)
-    if not replacements or all(key == value for key, value in replacements.items()):
-        return code
-
-    renamed = _replace_ast_names(code, module, replacements)
-    return _format_long_call_assignments(renamed)
-
-
 def _code_has_scoped_definition(code: str) -> bool:
     module = ast.parse(code, mode="exec")
     return any(
@@ -2871,44 +2479,10 @@ def _is_receiver_assignment_chain(codes: Sequence[str], active_name: str) -> boo
     return True
 
 
-def _remove_unused_generated_copies(code: str, names: set[str]) -> str:
-    if not names:
-        return code
-    module = ast.parse(code, mode="exec")
-    retained: list[ast.stmt] = []
-    changed = False
-    for index, statement in enumerate(module.body):
-        target_name = (
-            statement.targets[0].id
-            if isinstance(statement, ast.Assign)
-            and len(statement.targets) == 1
-            and isinstance(statement.targets[0], ast.Name)
-            else None
-        )
-        if target_name not in names:
-            retained.append(statement)
-            continue
-        later_code = ast.unparse(
-            ast.Module(body=module.body[index + 1 :], type_ignores=[])
-        )
-        if _code_uses_name(later_code, target_name) or target_name in (
-            _incoming_binding_names(module.body[index + 1 :])
-        ):
-            retained.append(statement)
-            continue
-        changed = True
-    if not changed:
-        return code
-    module.body = retained
-    return ast.unparse(ast.fix_missing_locations(module))
-
-
 def _cleanup_emitted_replay_code(
     code: str,
     *,
-    generated_copy_names: set[str],
     protected_names: set[str] | None = None,
-    compact_temporaries: bool = True,
     code_analyzer: _CodeAnalyzer | None = None,
 ) -> str:
     """Simplify replay code while optionally preserving graph-owned temp names.
@@ -2921,19 +2495,10 @@ def _cleanup_emitted_replay_code(
     analysis = _parse_replay_code(code, analyzer=code_analyzer)
     if analysis.opaque:
         return code
-    code = _inline_simple_name_aliases(code, protected_names=protected_names)
     code = _inline_adjacent_replay_assignments(
         code, deletions=analysis.deletions, protected_names=protected_names
     )
-    code = _inline_single_use_replay_names(code, protected_names=protected_names)
-    code = _inline_adjacent_replay_assignments(
-        code, deletions=analysis.deletions, protected_names=protected_names
-    )
-    code = _remove_noop_assignments(code)
-    code = _remove_unused_generated_copies(code, generated_copy_names)
-    if compact_temporaries:
-        return _compact_replay_temp_names(code)
-    return code
+    return _remove_noop_assignments(code)
 
 
 def _leading_top_level_imports(code: str) -> tuple[list[tuple[str, str]], str]:
@@ -3477,6 +3042,7 @@ def emit_replay_code(
     code_analyzer: _CodeAnalyzer | None = None,
     preserve_extension_versions: bool = False,
 ) -> str:
+    from erlab._provenance._operations._core import PythonOperation
     from erlab._provenance._operations._extension import ExtensionRoutineOperation
 
     code_analyzer = code_analyzer or _CodeAnalyzer()
@@ -3494,14 +3060,28 @@ def emit_replay_code(
             )
     if len(set(input_name_overrides.values())) != len(input_name_overrides):
         raise ReplayGraphError("Replay input overrides must use distinct names")
-    copied_script_bindings = _copied_script_bindings(graph, code_analyzer)
+    node_by_key = {node.key: node for node in graph.nodes}
+    consumers: Counter[str] = Counter()
+    for node in graph.nodes:
+        if node.kind == "script":
+            aliases = node.payload.get("shared_inputs", {})
+            consumers.update(
+                _emitted_node_key(graph, node_by_key, key)
+                for slot, key in node.payload["bindings"]
+                if slot not in aliases
+            )
+        elif node.parents and node.kind not in {"setup", "relay", "source_view"}:
+            # An operation's context is not a second data operand.
+            consumers[_emitted_node_key(graph, node_by_key, node.parents[0])] += 1
+            for _, key in node.payload.get("input_bindings", ()):
+                consumers[_emitted_node_key(graph, node_by_key, key)] += 1
+    shared = {key for key, count in consumers.items() if count > 1}
     names = _node_names(
         graph,
-        copied_script_bindings=copied_script_bindings,
+        shared=shared,
         output_name=output_name,
         input_name_overrides=input_name_overrides,
     )
-    node_by_key = {node.key: node for node in graph.nodes}
     extension_references = _extension_script_references(
         graph, preserve_versions=preserve_extension_versions
     )
@@ -3546,7 +3126,6 @@ def emit_replay_code(
     chunk_implicit_imports: list[bool] = []
     extension_setup_chunks: list[tuple[str, bool]] = []
     materialized_aliases: dict[str, str] = {}
-    generated_copy_names: set[str] = set()
     materialized_binding_names = set(names.values())
     reserved_binding_names: set[str] = set()
     required_public_bindings = set(required_public_bindings)
@@ -3688,23 +3267,37 @@ def emit_replay_code(
                 )
             )
 
-    def copied_binding_name(input_name: str) -> str:
-        if input_name not in materialized_binding_names:
-            materialized_binding_names.add(input_name)
-            return input_name
-        suffix = 2
-        while True:
-            candidate = f"{input_name}_{suffix}"
-            if (
-                candidate not in materialized_binding_names
-                and candidate not in reserved_binding_names
-            ):
-                materialized_binding_names.add(candidate)
-                return candidate
-            suffix += 1
-
     versioned_files = set()
+
+    def notebook_inputs(
+        bindings: Mapping[str, str], codes: Sequence[str], aliases: Mapping[str, str]
+    ) -> dict[str, str]:
+        # Copy only a written operand whose original value another path needs.
+        values = {slot: names[key] for slot, key in bindings.items()}
+        if shared.isdisjoint(bindings.values()):
+            return values
+        owners = {slot: aliases.get(slot, slot) for slot in bindings}
+        statements = (
+            stmt
+            for code in codes
+            for stmt in _parse_replay_code(code, analyzer=code_analyzer).module.body
+        )
+        for slot in sorted(_updated_inputs(statements, owners)):
+            if bindings[slot] in shared:
+                target = slot
+                if target in materialized_binding_names:
+                    target = ToolProvenanceSpec.available_input_name(
+                        slot, materialized_binding_names | reserved_binding_names
+                    )
+                materialized_binding_names.add(target)
+                append_code(f"{target} = {values[slot]}.copy(deep=True)")
+                values[slot] = target
+        return values
+
     for node in graph.nodes:
+        # A selection of a shared scan can still be a view of that scan.
+        if node.kind != "file_load" and not shared.isdisjoint(node.parents):
+            shared.add(node.key)
         if node.kind == "setup":
             continue
         if node.kind == "relay":
@@ -3810,10 +3403,18 @@ def emit_replay_code(
                     allowed_accesses=(parent_name,),
                 )
             else:
-                bound_input_names = {
-                    slot: names[input_key]
-                    for slot, input_key in node.payload.get("input_bindings", ())
-                }
+                inputs = dict(node.payload.get("input_bindings", ()))
+                if isinstance(operation, PythonOperation):
+                    bound_input_names = notebook_inputs(
+                        {"data": node.parents[0], **inputs},
+                        [operation.editable_code()],
+                        {},
+                    )
+                    parent_name = bound_input_names.pop("data")
+                else:
+                    bound_input_names = {
+                        slot: names[key] for slot, key in inputs.items()
+                    }
                 consume(node.parents)
                 statement = _operation_replay_code(
                     operation,
@@ -3868,8 +3469,7 @@ def emit_replay_code(
                 "tuple[tuple[str, str], ...]", node.payload["bindings"]
             )
             shared_inputs = node.payload.get("shared_inputs", {})
-            shared_owners = set(shared_inputs.values())
-            input_values = {local: names[key] for local, key in bindings}
+            input_values = notebook_inputs(dict(bindings), codes, shared_inputs)
             if external_load_script_name is not None and not any(
                 input_name == "load_script" for input_name, _input_key in bindings
             ):
@@ -3886,32 +3486,10 @@ def emit_replay_code(
                 and not opaque_namespace
                 and not any(_code_has_scoped_definition(code) for code in codes)
             )
-            for input_name, input_key in bindings:
+            for input_name, _ in bindings:
                 input_value_name = input_values[
                     shared_inputs.get(input_name, input_name)
                 ]
-                binding = (node.key, input_name, input_key)
-                if (
-                    protected_graph and not graph.display
-                ) or binding in copied_script_bindings:
-                    generated_input_name = (
-                        name if input_name == name else copied_binding_name(input_name)
-                    )
-                    required_public_bindings.add(name)
-                    if input_name not in shared_inputs:
-                        input_value_name = f"{input_value_name}.copy(deep=True)"
-                    if input_name in shared_owners:
-                        append_code(f"{generated_input_name} = {input_value_name}")
-                        input_values[input_name] = generated_input_name
-                    else:
-                        input_assignments.append(
-                            (generated_input_name, input_value_name)
-                        )
-                    if generated_input_name != name:
-                        generated_copy_names.add(generated_input_name)
-                    if generated_input_name != input_name:
-                        input_replacements[input_name] = generated_input_name
-                    continue
                 if input_name == input_value_name:
                     continue
                 if simplify_inputs and input_name not in required_public_bindings:
@@ -4134,11 +3712,9 @@ def emit_replay_code(
         names,
         _cleanup_emitted_replay_code(
             code,
-            generated_copy_names=generated_copy_names,
             protected_names=required_public_bindings
             | set(extension_script_bindings.values())
             | versioned_files,
-            compact_temporaries=not graph.display,
             code_analyzer=code_analyzer,
         ),
     )

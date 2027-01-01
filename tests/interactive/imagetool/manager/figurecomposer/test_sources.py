@@ -4562,18 +4562,12 @@ def test_figure_composer_full_code_keeps_needed_base_and_selected_sources(
 
     spec = tool.current_provenance_spec()
     assert spec is not None
-    assert tuple(script_input.name for script_input in spec.script_inputs) == (
-        "fig_2",
-        "fig_3",
-    )
     code = spec.display_code()
     assert code is not None
     assert "fig =" not in code
     assert code.count("xarray.load_dataarray(") == 1
     assert ".copy(" not in code
     assert "_itool_replay_" not in code
-    assert "eplt.plot_array(fig_2" in code
-    assert "eplt.plot_array(fig_3" in code
 
     captured: list[xr.DataArray] = []
     monkeypatch.setattr(
@@ -4582,9 +4576,8 @@ def test_figure_composer_full_code_keeps_needed_base_and_selected_sources(
         lambda arr, **_kwargs: captured.append(arr),
     )
     namespace = _exec_generated_code(code, {})
-    assert isinstance(namespace["fig_2"], xr.DataArray)
-    assert isinstance(namespace["fig_3"], xr.DataArray)
     assert isinstance(namespace["fig"], Figure)
+    assert len(captured) == 2
     xr.testing.assert_identical(captured[0], data)
     xr.testing.assert_identical(captured[1], data.qsel(hv=39.274))
 
