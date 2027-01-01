@@ -65,7 +65,7 @@ from erlab._provenance._records import (
     DisplayFilter,
     script_input_declarations,
 )
-from erlab._provenance._replay import selected_provenance_code
+from erlab._provenance._replay import SelectedProvenanceScope, selected_provenance_code
 from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import replace_data
@@ -4468,8 +4468,27 @@ def test_selected_python_repeats_only_the_same_auxiliary_input(same_window):
     replayed = replay_script_provenance(program, inputs, authorize=_authorize_execution)
     xr.testing.assert_identical(replayed, expected)
     xr.testing.assert_identical(background, scan + 2)
-    copied = _exec_generated_code(SelectedSteps.from_program(program).code(), inputs)
-    xr.testing.assert_identical(copied["corrected"], expected)
+
+    first = script(
+        ScriptCodeOperation(label="Offset", code="sample = data + 1"),
+        start_label="Use scan",
+        active_name="sample",
+        primary_input="data",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+    linked = selected_provenance_code(
+        (
+            SelectedProvenanceScope(first, {}),
+            SelectedProvenanceScope(program, {"data": 0}),
+        )
+    )
+    for code, result in (
+        (SelectedSteps.from_program(program).code(), expected),
+        (linked, expected + 1),
+    ):
+        # The code must restore the recorded alias even for separate notebook arrays.
+        copied = _exec_generated_code(code, {k: v.copy() for k, v in inputs.items()})
+        xr.testing.assert_identical(copied["corrected"], result)
 
 
 @pytest.mark.parametrize(

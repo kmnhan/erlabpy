@@ -3039,6 +3039,7 @@ def emit_replay_code(
     include_framework_imports: bool = False,
     publish_output: bool = False,
     required_public_bindings: Collection[str] = (),
+    shared_callers: Collection[str] = (),
     code_analyzer: _CodeAnalyzer | None = None,
     preserve_extension_versions: bool = False,
 ) -> str:
@@ -3061,9 +3062,13 @@ def emit_replay_code(
     if len(set(input_name_overrides.values())) != len(input_name_overrides):
         raise ReplayGraphError("Replay input overrides must use distinct names")
     node_by_key = {node.key: node for node in graph.nodes}
+    # Count data operands, not the context argument or another name for the
+    # same slot. Other selected scopes can also read a caller's value.
     consumers: Counter[str] = Counter()
     for node in graph.nodes:
-        if node.kind == "script":
+        if node.kind == "caller_input" and node.payload["name"] in shared_callers:
+            consumers[node.key] += 1
+        elif node.kind == "script":
             aliases = node.payload.get("shared_inputs", {})
             consumers.update(
                 _emitted_node_key(graph, node_by_key, key)
@@ -3071,11 +3076,15 @@ def emit_replay_code(
                 if slot not in aliases
             )
         elif node.parents and node.kind not in {"setup", "relay", "source_view"}:
-            # An operation's context is not a second data operand.
             consumers[_emitted_node_key(graph, node_by_key, node.parents[0])] += 1
             for _, key in node.payload.get("input_bindings", ()):
                 consumers[_emitted_node_key(graph, node_by_key, key)] += 1
     shared = {key for key, count in consumers.items() if count > 1}
+    # A selection or Python result can still refer to its input. Resolve
+    # this before a metadata setter chooses whether to reuse the input name.
+    for node in graph.nodes:
+        if node.kind != "file_load" and not shared.isdisjoint(node.parents):
+            shared.add(node.key)
     names = _node_names(
         graph,
         shared=shared,
@@ -3295,9 +3304,6 @@ def emit_replay_code(
         return values
 
     for node in graph.nodes:
-        # A selection of a shared scan can still be a view of that scan.
-        if node.kind != "file_load" and not shared.isdisjoint(node.parents):
-            shared.add(node.key)
         if node.kind == "setup":
             continue
         if node.kind == "relay":
@@ -3825,18 +3831,50 @@ def selected_provenance_code(scopes: Sequence[SelectedProvenanceScope]) -> str:
         )
         return graph
 
-    # Input bindings do not change the number of semantic producers.
-    graphs = [compile_scope(spec, {}) for spec in notebook_specs]
-    _validate_module_future_imports(
-        tuple(features for graph in graphs for features in graph.source_module_futures)
-    )
-    include_framework_imports = sum(map(_semantic_emitted_step_count, graphs)) > 1
-    consumed = {
-        previous for scope in scopes for previous in scope.input_scopes.values()
-    }
-    captures: dict[_NotebookBinding, str] = {}
+    # Resolve named inputs before rendering. An earlier output can be read
+    # both by a selected link and by its public notebook name.
     caller_names: dict[str, dict[str, str]] = {}
+    callers: list[dict[str, _NotebookBinding]] = []
+    outputs: dict[str, _NotebookBinding] = {}
+    consumed: Counter[_NotebookBinding] = Counter()
+    for index, (scope, spec) in enumerate(zip(scopes, notebook_specs, strict=True)):
+        sources: dict[str, _NotebookBinding] = {}
+        for name, previous in scope.input_scopes.items():
+            if not 0 <= previous < index:
+                raise ReplayGraphError("Selected notebook scope has no earlier input")
+            previous_name = notebook_specs[previous].active_name
+            if previous_name is None:
+                raise ReplayGraphError("Selected notebook scope has no named output")
+            sources[name] = _NotebookBinding(previous, previous_name)
+        for item in scope.spec.replay_inputs:
+            if item.name in sources:
+                continue
+            revision = item.resolved_revision_id or item.revision_id
+            recorded = (
+                item.node_uid is not None
+                or revision is not None
+                or item.node_snapshot_token is not None
+                or item.source_spec is not None
+                or item.provenance_spec is not None
+            )
+            if not recorded:
+                consumed[outputs.get(item.name, _NotebookBinding(None, item.name))] += 1
+                continue
+            caller = item.name
+            if revision is not None:
+                names = caller_names.setdefault(item.name, {})
+                if revision not in names:
+                    names[revision] = reserve_name(item.name) if names else item.name
+                caller = names[revision]
+            sources[item.name] = _NotebookBinding(None, caller)
+        callers.append(sources)
+        consumed.update(set(sources.values()))
+        if spec.active_name is not None:
+            outputs[spec.active_name] = _NotebookBinding(index, spec.active_name)
+    shared = {binding for binding, count in consumed.items() if count > 1}
+    captures: dict[_NotebookBinding, str] = {}
     scope_codes: list[str] = []
+    module_futures: list[frozenset[str]] = []
     latest_opaque_scope = -1
     deferred_reads: set[str] = set()
     physical_namespace: dict[str, _NotebookBinding] = {}
@@ -3869,8 +3907,6 @@ def selected_provenance_code(scopes: Sequence[SelectedProvenanceScope]) -> str:
         return captures[binding]
 
     for index, (scope, spec) in enumerate(zip(scopes, notebook_specs, strict=True)):
-        if any(not 0 <= previous < index for previous in scope.input_scopes.values()):
-            raise ReplayGraphError("Selected notebook scope has no earlier input")
         primary_scope = scope.input_scopes.get(spec.primary_input or "")
         logical_namespace = (
             {} if primary_scope is None else dict(logical_namespaces[primary_scope])
@@ -3880,46 +3916,22 @@ def selected_provenance_code(scopes: Sequence[SelectedProvenanceScope]) -> str:
             if primary_scope is None
             else set(logical_deferred_reads[primary_scope])
         )
-        explicit_bindings: dict[str, _NotebookBinding] = {}
-        for input_name, previous in scope.input_scopes.items():
-            previous_name = notebook_specs[previous].active_name
-            if previous_name is None:
-                raise ReplayGraphError("Selected notebook scope has no named output")
-            if previous <= latest_opaque_scope:
+        explicit_bindings = callers[index]
+        for name, source in explicit_bindings.items():
+            if latest_opaque_scope >= 0 and (
+                source.scope is None or source.scope <= latest_opaque_scope
+            ):
                 raise ReplayGraphError(
                     "Selected notebook input crosses an opaque namespace import "
                     "or dynamic access"
                 )
-            explicit_bindings[input_name] = logical_namespaces[previous][previous_name]
+            if source.scope is not None:
+                explicit_bindings[name] = logical_namespaces[source.scope][source.name]
         for item in scope.spec.replay_inputs:
-            if item.name in explicit_bindings:
-                continue
-            revision = item.resolved_revision_id or item.revision_id
-            recorded = (
-                item.node_uid is not None
-                or revision is not None
-                or item.node_snapshot_token is not None
-                or item.source_spec is not None
-                or item.provenance_spec is not None
-            )
-            if recorded and latest_opaque_scope >= 0:
-                raise ReplayGraphError(
-                    "Selected notebook input crosses an opaque namespace import "
-                    "or dynamic access"
+            if item.name not in explicit_bindings:
+                explicit_bindings[item.name] = logical_namespace.get(
+                    item.name, current_binding(item.name)
                 )
-            # Slot names are local to an operation. Two selected branches
-            # can both call their scan "data" and read different revisions.
-            caller = item.name
-            if revision is not None:
-                names = caller_names.setdefault(item.name, {})
-                if revision not in names:
-                    names[revision] = reserve_name(item.name) if names else item.name
-                caller = names[revision]
-            explicit_bindings[item.name] = (
-                _NotebookBinding(None, caller)
-                if recorded
-                else logical_namespace.get(item.name, current_binding(item.name))
-            )
         logical_namespace.update(explicit_bindings)
         required_names = set(inherited_reads)
         direct_names: set[str] = set()
@@ -3988,18 +4000,29 @@ def selected_provenance_code(scopes: Sequence[SelectedProvenanceScope]) -> str:
         if restoration_code:
             for name, _value in restores:
                 physical_namespace[name] = logical_namespace[name]
-        graph = graphs[index]
-        if not reserved_names <= graph._reserved_names or any(
-            name != value for name, value in bindings.items()
-        ):
-            graph = compile_scope(spec, bindings)
+        overrides = {
+            name: value
+            for name, value in bindings.items()
+            if name in scope.input_scopes or name != value
+        }
+        graph = compile_scope(spec, overrides)
+        module_futures.extend(graph.source_module_futures)
+        shared_callers = {
+            value
+            for name, value in bindings.items()
+            if explicit_bindings[name] in shared
+        }
+        output = _NotebookBinding(index, spec.active_name) if spec.active_name else None
+        if shared_callers and output:
+            shared.add(output)
         # Later consumers can add unique captures after a producer without changing
         # its code. Only this final emitted code determines which names it replaces.
         code = emit_replay_code(
             graph,
             output_name=spec.active_name,
-            include_framework_imports=include_framework_imports,
-            publish_output=index in consumed,
+            include_framework_imports=len(scopes) > 1,
+            publish_output=output in consumed,
+            shared_callers=shared_callers,
             required_public_bindings=deferred_reads | retained_names,
             code_analyzer=code_analyzer,
         )
@@ -4023,6 +4046,7 @@ def selected_provenance_code(scopes: Sequence[SelectedProvenanceScope]) -> str:
         logical_namespaces.append(logical_namespace)
         logical_deferred_reads.append(inherited_reads | effects.deferred_reads)
 
+    _validate_module_future_imports(module_futures)
     chunks: list[tuple[str, bool]] = [
         (f"{alias} = {binding.name}", False)
         for binding, alias in captures.items()

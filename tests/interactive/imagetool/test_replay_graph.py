@@ -7306,6 +7306,22 @@ def test_selected_notebook_scopes_publish_bindings_before_later_functions(
     assert "_itool_replay_" not in code
 
 
+def test_selected_scopes_share_an_output_read_by_name() -> None:
+    source = xr.DataArray([1.0, 2.0], dims="x")
+    code = selected_provenance_code(
+        (
+            _selected_script_scope("scan = data * 10", "data", "scan", {}),
+            _selected_script_scope(
+                "left[0] = 0\nmasked = left", "left", "masked", {"left": 0}
+            ),
+            _selected_script_scope("scaled = scan * 2", "scan", "scaled", {}),
+        )
+    )
+    copied = _exec_generated_code(code, {"data": source})
+    xr.testing.assert_identical(copied["masked"], xr.DataArray([0.0, 20.0], dims="x"))
+    xr.testing.assert_identical(copied["scaled"], xr.DataArray([20.0, 40.0], dims="x"))
+
+
 @pytest.mark.parametrize("recorded", [False, True])
 def test_selected_notebook_scopes_bind_current_or_recorded_inputs(
     recorded: bool,
