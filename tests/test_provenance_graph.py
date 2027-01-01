@@ -8198,7 +8198,7 @@ def test_repeated_producer_compares_nested_coordinate_selections(
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(actual.x, coords[: expected.shape[0]])
     np.testing.assert_array_equal(actual.y, [0.5, 2.5])
-    assert sorted(calls) == ([1.5, 2.5] if edited else [2.5])
+    assert sorted(calls) == ([1.5, 2.5] if edited else [])
 
 
 def test_invalid_refresh_bindings_preserve_the_previous_recipe_and_value(graph):

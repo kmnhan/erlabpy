@@ -1972,7 +1972,7 @@ def test_copy_reopened_kspace_group_without_following_thin(
         assert len(rows) == 4
         select_metadata_rows(sender, rows[:2])
         replay, _ = _replay_selected_copy(sender, target.copy(deep=True))
-        xr.testing.assert_identical(replay["data"], calibrate(target))
+        xr.testing.assert_identical(replay["converted"], calibrate(target))
         partial = manager_details_panel._provenance_step_clipboard_payload(
             QtWidgets.QApplication.clipboard().mimeData()
         )
