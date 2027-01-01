@@ -850,6 +850,39 @@ def test_workspace_preserves_scan_values_with_netcdf_attributes(
         xr.testing.assert_identical(child.current_public_data(), expected)
 
 
+@pytest.mark.parametrize("released_links", [False, True])
+def test_workspace_separates_coordinate_links_from_metadata(
+    manager_context, tmp_path, released_links
+):
+    path = tmp_path / "coordinates.itws"
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0), "hv": 21.2},
+        attrs={} if released_links else {"coordinates": "x y"},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(scan.copy(), manager=False, execute=False), show=False
+        )
+        manager._workspace_controller.saving._save_workspace_document(path)
+    if released_links:
+        payload = _current_workspace_payload_path(path, "0")
+        with h5py.File(path, "r+") as file:
+            array = file[payload][_persistence_constants.ITOOL_DATA_NAME]
+            array.attrs["coordinates"] = "x y hv"
+    workspace_arrays._read_workspace_header(path)
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert not manager._workspace_state.save_as_only
+        xr.testing.assert_identical(
+            manager._node_for_target(0).current_public_data(), scan
+        )
+
+
 def test_workspace_rejects_an_image_binding_that_conflicts_with_the_graph(
     manager_context, test_data
 ) -> None:
@@ -8288,25 +8321,32 @@ def test_recovery_keeps_complete_windows_after_cleanup(
         else:
             del file[payload][key]
 
+    before = path.read_bytes()
+    recovered = tmp_path / "copy.itws"
     with manager_context() as manager:
         controller = manager._workspace_controller
-        monkeypatch.setattr(
-            controller.loading,
-            "_record_skipped_workspace_node",
-            lambda path, exc: pytest.fail(f"Skipped {path} during recovery: {exc}"),
-        )
         assert controller.loading._load_workspace_file(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
-        manager._mark_workspace_layout_dirty()
-        assert _request_workspace_save_and_wait(qtbot, manager)
-        _wait_for_workspace_cleanup(qtbot, controller)
-        assert [g.sequence for g in controller._workspace_store.generations()] == [1, 3]
-        assert controller.loading._load_workspace_file(
-            path, replace=True, associate=True, mark_dirty=False, select=False
-        )
+        assert manager._workspace_state.save_as_only
+        assert manager._workspace_state.degraded_reasons
         assert manager.ntools == 2
         xr.testing.assert_equal(manager._node_for_target(1).current_public_data(), scan)
+        manager._mark_workspace_layout_dirty()
+        with pytest.raises(ValueError, match="different file"):
+            controller.saving._save_workspace_document(path)
+        monkeypatch.setattr(
+            controller, "_workspace_save_dialog", lambda **kwargs: str(recovered)
+        )
+        assert _request_workspace_save_and_wait(qtbot, manager)
+        _wait_for_workspace_cleanup(qtbot, controller)
+        assert controller.loading._load_workspace_file(
+            recovered, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert not manager._workspace_state.save_as_only
+        assert manager.ntools == 2
+        xr.testing.assert_equal(manager._node_for_target(1).current_public_data(), scan)
+    assert path.read_bytes() == before
 
 
 def test_recovery_keeps_embedded_tool_coordinates(qtbot, manager_context, tmp_path):
@@ -8345,7 +8385,7 @@ def test_recovery_keeps_embedded_tool_coordinates(qtbot, manager_context, tmp_pa
 
 @pytest.mark.parametrize("damage", ["missing", "dataset", "link", "array", "metadata"])
 def test_recovery_skips_generation_missing_a_graph_input(
-    qtbot, manager_context, tmp_path, damage
+    manager_context, tmp_path, damage
 ):
     path = tmp_path / "checkpoint.itws"
     data = xr.DataArray(np.arange(48.0).reshape(12, 4), dims=("x", "y"))
@@ -8360,7 +8400,9 @@ def test_recovery_skips_generation_missing_a_graph_input(
         original, _ = manager._operations.graph.recorded_lineage(current)
         controller.saving._save_workspace_document(path)
 
+    payload = _current_workspace_payload_path(path, "1")
     with h5py.File(path, "r+") as file:
+        array = file[payload][_persistence_constants.ITOOL_DATA_NAME][()]
         key = workspace_store.WorkspaceStore.object_path(
             f"revision-{original.revision_id}"
         )
@@ -8382,14 +8424,15 @@ def test_recovery_skips_generation_missing_a_graph_input(
             path, replace=True, associate=True, mark_dirty=False, select=False
         )
         assert manager.ntools == 1
-        manager.resize(manager.width() + 40, manager.height() + 40)
-        manager._mark_workspace_layout_dirty()
-        assert _request_workspace_save_and_wait(qtbot, manager)
-        _wait_for_workspace_cleanup(qtbot, controller)
-        saved = controller._workspace_store.generations()
-        assert [commit.sequence for commit in saved] == [1, 3]
-        assert all(len(commit.manifest["nodes"]) == 1 for commit in saved)
         xr.testing.assert_equal(manager._node_for_target(0).current_public_data(), data)
+    # The newer generation still has a usable image even without its graph input.
+    with workspace_store.WorkspaceStore(path) as store:
+        store.collect_garbage(max_objects=1000)
+        with store.read_session() as file:
+            np.testing.assert_array_equal(
+                file[payload][_persistence_constants.ITOOL_DATA_NAME][()], array
+            )
+            assert len(file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]) == 2
 
 
 @pytest.mark.parametrize("during_save", [False, True])

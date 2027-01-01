@@ -3009,6 +3009,70 @@ def test_linked_layout_skips_unrelated_history(linked_scans):
     assert not other.redoable
 
 
+@pytest.mark.parametrize("restore", [False, True])
+def test_view_order_keeps_the_same_calculation(manager_context, tmp_path, restore):
+    with manager_context() as manager:
+        index, scan, _ = _open_fit_scan(manager, tmp_path)
+        source = manager._node_for_target(index)
+        uid = _renamed_child(manager, source.uid)
+        graph = manager._operations.graph
+        graph.set_auto(uid, enabled=restore)
+        before = graph.current_revision(source.uid), graph.current_revision(uid)
+        area = source.slicer_area
+
+        def check(view):
+            xr.testing.assert_identical(area.data, view)
+            assert (
+                graph.current_revision(source.uid),
+                graph.current_revision(uid),
+            ) == before
+            assert not graph.is_stale(uid)
+            assert graph.auto_enabled(uid) == restore
+            xr.testing.assert_identical(source.current_public_data(), scan)
+            xr.testing.assert_identical(_value(graph, source.uid), scan)
+
+        if restore:
+            original = area.state
+            other = manager.duplicate_imagetool(index)
+            donor = manager.get_imagetool(other).slicer_area
+            donor.transpose_main_image()
+            area.state = donor.state
+            check(scan.T)
+            area.state = original
+            check(scan)
+        else:
+            area.transpose_main_image()
+            check(scan.T)
+            area.undo()
+            check(scan)
+            area.redo()
+            check(scan.T)
+
+
+def test_linked_undo_after_watch_changes_grid(manager_context):
+    scan = xr.DataArray(
+        np.arange(20.0).reshape(4, 5),
+        coords={"x": [0, 1, 2, 3], "y": np.arange(5)},
+    )
+    incoming = (scan + 20).assign_coords(x=[0, 1, 2, 4]).rename("b")
+    with manager_context() as manager:
+        manager._data_watched_update("a", "first", scan.rename("a"))
+        manager._data_watched_update("b", "second", scan.rename("b"))
+        manager.link_imagetools(0, 1)
+        first, second = (manager._node_for_target(i) for i in (0, 1))
+        for node in first, second:
+            manager._operations.observe(node)
+        first.slicer_area.transpose_main_image()
+        assert second.slicer_area.array_slicer.physical_dims == scan.T.dims
+        manager._data_watched_update("b", "second", incoming)
+        second.slicer_area.undo()
+        for node, expected in ((first, scan.rename("a")), (second, incoming)):
+            xr.testing.assert_identical(node.current_public_data(), expected)
+            xr.testing.assert_identical(
+                _value(manager._operations.graph, node.uid), expected
+            )
+
+
 def test_managed_transpose_restores_annotations_on_undo(manager_context, tmp_path):
     with manager_context() as manager:
         index, scan, _ = _open_fit_scan(manager, tmp_path)
@@ -6712,6 +6776,26 @@ def test_restore_filter_uses_one_graph_calculation(manager_context, monkeypatch)
         assert graph.display_filter(uid).operation == op
         xr.testing.assert_identical(_value(graph, uid), expected)
         xr.testing.assert_identical(area.displayed_data, expected)
+
+
+def test_auto_chunk_signals_see_the_filtered_image(manager_context, tmp_path):
+    with manager_context() as manager:
+        index, scan, _ = _open_fit_scan(manager, tmp_path)
+        area = manager.get_imagetool(index).slicer_area
+        area.apply_filter_operation(BoxcarFilterOperation(size={"x": 3}))
+        expected = area.data.copy(deep=True)
+        assert not expected.identical(scan)
+        observed = []
+
+        def capture(*_):
+            observed.append(area.data.copy(deep=True))
+
+        area.sigCursorCountChanged.connect(capture)
+        area.sigBinChanged.connect(capture)
+        area._auto_chunk()
+        assert area.data_chunked
+        for image in [*observed, area.data]:
+            xr.testing.assert_allclose(image, expected)
 
 
 def test_accepted_filter_never_imports_plot_pixels(manager_context, tmp_path):

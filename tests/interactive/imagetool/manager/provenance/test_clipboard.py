@@ -5893,6 +5893,30 @@ def test_copy_retains_python_names_across_averaging(
         xr.testing.assert_identical(result, 2 * (target + 1).mean("z"))
 
 
+@pytest.mark.parametrize("action", ["selected", "full"])
+def test_copy_converts_integer_input_before_arithmetic(
+    manager_context, monkeypatch, action
+):
+    scan = xr.DataArray(
+        np.full((3, 4), 20_000, dtype=np.int16), dims=("x", "y"), name="scan"
+    )
+    expected = scan.astype(float) * 2
+    with manager_context() as manager:
+        manager.add_imagetool(_history_window(scan), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2, manager=True, execute=False)
+        xr.testing.assert_identical(tools[1].data, expected)
+        manager._set_metadata_node(manager._node_for_target(1))
+        select_calculations(manager, 0)
+        for data in (scan.astype(float), scan):
+            if action == "selected":
+                replayed, _ = _replay_selected_copy(manager, data)
+            else:
+                replayed = _replay_full_copy(manager, data, monkeypatch)
+            xr.testing.assert_identical(replayed["derived"], expected)
+            assert replayed["derived"].dtype == expected.dtype
+
+
 @pytest.fixture(params=["selected", "full"])
 def check_python_copy(manager_context, monkeypatch, request):
     def check(scan, code, output, expected):
@@ -5922,6 +5946,14 @@ def check_python_copy(manager_context, monkeypatch, request):
 
     with manager_context() as manager:
         yield check
+
+
+def test_copy_keeps_result_modified_through_a_view(check_python_copy):
+    scan = _provenance_paste_test_data("scan") + 1
+    expected = scan.copy()
+    expected[0] = 0
+    code = "result = data.copy()\nedge = result[0]\nedge[:] = 0"
+    check_python_copy(scan, code, "corrected", expected)
 
 
 def test_copy_keeps_min_max_local(check_python_copy):

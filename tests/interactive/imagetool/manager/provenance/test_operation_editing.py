@@ -4791,13 +4791,25 @@ def test_python_edit_isolates_inputs_during_execution():
 
 
 @pytest.mark.parametrize("route", ["full", "selected", "paste"])
+@pytest.mark.parametrize(
+    "edit_code",
+    [
+        "np.clip(data, 0, 2, out=data.values)",
+        "row = data.values[0]\nrow.fill(0)\nresult = data",
+        "row = data.values[0]\nrows = {'left': row}\n"
+        "rows['left'][:] = 0\nresult = data",
+    ],
+    ids=["out", "fill", "dictionary"],
+)
 def test_edited_expression_keeps_the_original_for_the_next_step(
-    manager_context, accept_dialog, monkeypatch, route
+    manager_context, accept_dialog, monkeypatch, route, edit_code
 ):
     from erlab.interactive._code_trust import _ui
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
-    source = xr.DataArray(np.full((3, 4), 4.0), dims=("x", "y"), name="scan")
+    # Each edit clears only the first row.
+    source = xr.DataArray(np.full((3, 4), 2.0), dims=("x", "y"), name="scan")
+    source[0] = -4
     expected = source.clip(min=0, max=2) + source
     monkeypatch.setattr(_ui, "confirm_code_trust", lambda *_args, **_kwargs: True)
     with manager_context() as manager:
@@ -4813,7 +4825,7 @@ def test_edited_expression_keeps_the_original_for_the_next_step(
 
         def edit(dialog):
             assert isinstance(dialog, provenance_editors._ScriptCodeEditDialog)
-            dialog.code_edit.setPlainText("np.clip(data, 0, 2, out=data.values)")
+            dialog.code_edit.setPlainText(edit_code)
 
         menu = manager._build_metadata_derivation_menu()
         action = manager._metadata_edit_step_action

@@ -4744,6 +4744,50 @@ def test_reload_mixed_file_and_memory_inputs(
             xr.testing.assert_identical(tool._input_weights, inputs[right])
 
 
+@pytest.mark.parametrize("file_source", [False, True])
+def test_reload_preview_reviews_each_callback_once(
+    manager_context, qtbot, tmp_path, monkeypatch, file_source
+):
+    from unittest.mock import Mock
+
+    path = tmp_path / "scan.nc"
+    with manager_context() as manager:
+        data = _open_scan(manager, qtbot, path)
+        index = 0
+        if not file_source:
+            index = manager.add_imagetool(
+                itool(data, manager=False, execute=False), show=False
+            )
+        callbacks = []
+        for _ in range(4):
+            uid = manager.add_childtool(
+                _ManagedUnaryTool(data), script_inputs={"data": index}, show=False
+            )
+            callbacks.append(uid)
+            spec = legacy_script_provenance(
+                manager,
+                (uid,),
+                input_names=("data",),
+                operation_label="Increment",
+                operation_code="derived = data + 1",
+            )
+            data = data + 1
+            index = manager.add_imagetool(
+                itool(data, manager=False, execute=False),
+                show=False,
+                provenance_spec=spec,
+            )
+            manager._operations.observe(manager._node_for_target(index))
+        graph = manager._operations.graph
+        review = Mock(wraps=graph._review_editor)
+        monkeypatch.setattr(graph, "_review_editor", review)
+        target = manager._node_for_target(index).uid
+        assert graph.reload_preview((target,)) == (str(path) if file_source else None,)
+        assert sorted(call.args[0] for call in review.call_args_list) == sorted(
+            callbacks
+        )
+
+
 def test_native_reload_requires_a_file_for_each_selected_result(
     manager_context, qtbot, tmp_path, monkeypatch
 ):
@@ -4757,8 +4801,11 @@ def test_native_reload_requires_a_file_for_each_selected_result(
         tools = ToolsNamespace(manager)
         tools.itool(tools[1] * 2, manager=True, execute=False)
         tools.itool(tools[0] + tools[2], manager=True, execute=False)
+        tools.itool(tools[2] + 1, manager=True, execute=False)
         memory, mixed = tools[2].uid, tools[3].uid
         graph = manager._operations.graph
+        sibling = tools[4].uid
+        graph.set_auto(sibling, enabled=False)
         before = [graph.current_revision(tools[i].uid) for i in range(4)]
         (scan + 100).to_netcdf(path, engine="h5netcdf")
         reads = _track_scan_reads(manager, monkeypatch)
@@ -4773,6 +4820,21 @@ def test_native_reload_requires_a_file_for_each_selected_result(
             ) == (False, False)
         assert not reads
         assert [graph.current_revision(tools[i].uid) for i in range(4)] == before
+        reviewed = []
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "confirm_disk_reload",
+            lambda windows, files: reviewed.append(set(windows)) or True,
+        )
+        manager.tree_view.clearSelection()
+        select_tools(manager, [3])
+        manager._update_actions()
+        manager.reload_action.trigger()
+        assert reads == [str(path)]
+        xr.testing.assert_identical(tools[3].data, (scan + 100) + weights * 2)
+        assert not graph.is_stale(sibling)
+        assert graph.current_revision(memory) == before[2]
+        assert reviewed == [{tools[0].uid, mixed}]
 
 
 def test_callback_reload_requires_a_file_only_for_the_requested_result(
@@ -4817,6 +4879,7 @@ def test_callback_reload_requires_a_file_only_for_the_requested_result(
         accept_dialog(tool.reload_data_action.trigger)
         assert reads == [str(path)]
         assert tool.update_calls == 1
+        assert parent.update_calls == 0
         xr.testing.assert_identical(parent.tool_data, weights)
         xr.testing.assert_identical(tool.tool_data, weights + updated)
 

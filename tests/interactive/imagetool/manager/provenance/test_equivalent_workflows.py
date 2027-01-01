@@ -1057,6 +1057,52 @@ def test_paste_mask_between_calculations(
         _assert_image(tools[dest].data, expected)
 
 
+@pytest.mark.parametrize("option", ["transpose", "state", "filter"])
+def test_console_image_options_survive_duplicate_and_reopen(
+    manager_context, qtbot, inputs, tmp_path, monkeypatch, option
+):
+    with manager_context() as manager:
+        open_netcdf_scans(qtbot, manager, inputs[:1])
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2)
+        donor = tools[1].tool.slicer_area
+        expected = _scan() + 1
+        operation = NormalizeOperation(dims=("x",), mode="min")
+        if option == "filter":
+            donor.apply_filter_operation(operation)
+            expected = expected - expected.min("x")
+        elif option == "state":
+            donor.transpose_main_image()
+
+        calls = []
+        evaluate = NormalizeOperation.evaluate
+
+        def count(op, operands):
+            calls.append(op)
+            return evaluate(op, operands)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(NormalizeOperation, "evaluate", count)
+            if option == "transpose":
+                tools.itool(tools[0] + 1, transpose=True)
+            else:
+                tools.itool(tools[0] + 1, state=tools[1].tool.slicer_area.state)
+        assert calls == ([operation] if option == "filter" else [])
+
+        def check(index):
+            area = tools[index].tool.slicer_area
+            view = expected if option == "filter" else expected.T
+            _assert_image(area.data, view)
+            _check_export(manager, monkeypatch, index, expected)
+
+        check(2)
+        copy = manager.duplicate_imagetool(2)
+        check(copy)
+        _reopen(manager, tmp_path / "options.itws")
+        check(2)
+        check(copy)
+
+
 def _duplicate_with_two_views(manager, *, transpose=True, copy_first=False):
     tools = ToolsNamespace(manager)
     tools.itool(tools[0] * 2, manager=True, execute=False)
