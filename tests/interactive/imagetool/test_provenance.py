@@ -8206,7 +8206,6 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     watched_composed = compose_full_provenance(watched_parent, default_seed_local)
     assert watched_composed is not None
     assert watched_composed.display_code() == "result = watched_data.mean()"
-    assert watched_composed.display_code() == "result = watched_data.mean()"
 
     result_parent = script(
         ScriptCodeOperation(
@@ -8223,7 +8222,13 @@ def test_file_provenance_compose_fallbacks_and_replay_aliases() -> None:
     )
     result_composed = compose_full_provenance(result_parent, no_seed_local)
     assert result_composed is not None
-    assert result_composed.display_code() == "result = (data + 1).mean()"
+    scan = _base_data()
+    code = result_composed.display_code()
+    assert code is not None
+    copied = _exec_generated_code(code, {"data": scan})
+    # The declared output is the array. The script also computes its mean.
+    xr.testing.assert_identical(copied["derived"], scan + 1)
+    xr.testing.assert_identical(copied["result"], (scan + 1).mean())
     assert all(
         row.entry.label != "Use parent result" for row in result_composed.display_rows()
     )

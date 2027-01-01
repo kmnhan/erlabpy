@@ -1069,7 +1069,7 @@ def _operation_replay_code(
     kwargs: dict[str, typing.Any] = {
         "output_name": active_name,
         "source_name": context_name,
-        "reserved_names": reserved_names,
+        "reserved_names": _REPLAY_PROTECTED_NAMES.union(reserved_names),
     }
     if bound_inputs:
         kwargs["bound_inputs"] = bound_inputs
@@ -2132,21 +2132,28 @@ def _updated_inputs(
     return updated
 
 
-def _inline_adjacent_replay_assignments(
-    code: str, *, deletions: frozenset[str], protected_names: set[str] | None = None
+def _cleanup_emitted_replay_code(
+    code: str,
+    *,
+    protected_names: set[str],
+    output_names: set[str],
+    code_analyzer: _CodeAnalyzer,
 ) -> str:
+    """Fold one-use assignments without removing public results or deferred reads."""
+    code = _remove_noop_assignments(code)
+    analysis = _parse_replay_code(code, analyzer=code_analyzer)
+    if analysis.opaque:
+        return code
+    # Replace names on a private tree, leaving the cached analysis intact.
     module = ast.parse(code, mode="exec")
     changed = False
-    protected_names = set() if protected_names is None else protected_names
 
     while True:
         for idx, stmt in enumerate(module.body[:-1]):
             if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
                 continue
             target = stmt.targets[0]
-            if not isinstance(target, ast.Name):
-                continue
-            if target.id in protected_names:
+            if not isinstance(target, ast.Name) or target.id in protected_names:
                 continue
             end = idx + 1
             if isinstance(stmt.value, ast.Name):
@@ -2157,6 +2164,13 @@ def _inline_adjacent_replay_assignments(
                 continue
             next_stmt = module.body[end]
             if not isinstance(next_stmt, ast.Assign):
+                continue
+            # A seed can be folded into the expression that replaces it.
+            # An item assignment still needs the original public binding.
+            if target.id in output_names and not any(
+                isinstance(lhs, ast.Name) and lhs.id == target.id
+                for lhs in next_stmt.targets
+            ):
                 continue
             value = next_stmt.value
             loads = _statement_load_count(next_stmt, target.id)
@@ -2192,7 +2206,7 @@ def _inline_adjacent_replay_assignments(
                 continue
 
             # Only a del statement can require a binding without loading it.
-            if target.id in deletions and target.id in _incoming_binding_names(
+            if target.id in analysis.deletions and target.id in _incoming_binding_names(
                 module.body[idx + 1 :]
             ):
                 continue
@@ -2207,7 +2221,7 @@ def _inline_adjacent_replay_assignments(
 
     if not changed:
         return code
-    return ast.unparse(ast.fix_missing_locations(module))
+    return _remove_noop_assignments(ast.unparse(ast.fix_missing_locations(module)))
 
 
 def _remove_noop_assignments(code: str) -> str:
@@ -2525,28 +2539,6 @@ def _is_receiver_assignment_chain(codes: Sequence[str], active_name: str) -> boo
         ):
             return False
     return True
-
-
-def _cleanup_emitted_replay_code(
-    code: str,
-    *,
-    protected_names: set[str] | None = None,
-    code_analyzer: _CodeAnalyzer | None = None,
-) -> str:
-    """Simplify replay code while optionally preserving graph-owned temp names.
-
-    Display emission preserves the original temporary identifiers until semantic
-    renaming can associate each surviving binding with the graph node that owns it.
-    """
-    # The emitter has validated every complete chunk before optimization.
-    code = _remove_noop_assignments(code)
-    analysis = _parse_replay_code(code, analyzer=code_analyzer)
-    if analysis.opaque:
-        return code
-    code = _inline_adjacent_replay_assignments(
-        code, deletions=analysis.deletions, protected_names=protected_names
-    )
-    return _remove_noop_assignments(code)
 
 
 def _leading_top_level_imports(code: str) -> tuple[list[tuple[str, str]], str]:
@@ -3769,6 +3761,7 @@ def emit_replay_code(
             protected_names=required_public_bindings
             | set(extension_script_bindings.values())
             | versioned_files,
+            output_names={public_name for public_name, _ in aliases},
             code_analyzer=code_analyzer,
         ),
     )

@@ -1327,6 +1327,20 @@ def test_notebook_inspection_does_not_need_a_working_array():
     assert sum(isinstance(stmt, ast.Assign) for stmt in ast.parse(code).body) == 1
 
 
+def test_notebook_function_reads_current_output_before_reassignment() -> None:
+    scan = xr.DataArray([1.0, 3.0], dims="x")
+    scope = _selected_script_scope(
+        "def background():\n    return corrected.mean()\n"
+        "corrected = data\ncorrected = corrected - background()",
+        "data",
+        "corrected",
+        {},
+    )
+    code = selected_provenance_code((scope,))
+    copied = _exec_generated_code(code, {"data": scan, "corrected": scan + 10})
+    xr.testing.assert_identical(copied["corrected"], scan - scan.mean())
+
+
 def test_replay_graph_preserves_annotated_seed_alias() -> None:
     data = xr.DataArray([1.0, 2.0], dims="x")
     spec = script(
@@ -3168,7 +3182,6 @@ def test_replay_graph_operation_code_uses_parameterized_names() -> None:
             assert input_name == "parent_data"
             assert output_name == "active_data"
             assert source_name == "source_data"
-            assert not reserved_names
             return f"{output_name} = {input_name} + {source_name}"
 
     code = _operation_replay_code(
