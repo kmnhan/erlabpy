@@ -8200,6 +8200,53 @@ All three notebook examples ran with the expected arrays and no copies.
 Both Reload checks stopped at confirmation with zero file reads.
 The native numerical evaluator and workspace storage are unchanged.
 
+### 87. Separate presentation from calculation
+
+Start at `d92915972`. Supersede the viewer axis order requirements of
+sections 77–81. Review the tests and each subsequent milestone before
+continuing. Keep released workspace support and remove superseded paths.
+
+1. **Data and presentation.** The graph owns physical source arrays and
+   accepted filters. The viewer owns axis order, cursors and annotations.
+   Swapping axes, restoring orientation and linked Undo or Redo change
+   presentation only. Retain the revision, inputs, freshness and Auto
+   state. Use physical names for selections. Capture an order required
+   by a new analysis in its own inputs. Explicit array transposition and
+   a change of fit axis remain calculations.
+2. **Independent regressions first.** Have independent agents exercise
+   the nine findings on the starting revision. Use Manager commands,
+   released data, executed clipboard output and independent xarray results.
+   Review failures and working controls before production changes.
+3. **Safe recovery.** Distinguish the newest valid commit from fallback
+   to an older save. Warn and require Save As after fallback. Keep the
+   original file and its recoverable arrays intact through cleanup. Encode
+   user metadata separately from coordinate links. Accept dimension
+   references in released files and reject missing coordinate data.
+4. **Viewer and publication.** Remove graph edits for axis swaps and
+   reconstruction from saved slicer order. Preserve compatible views and
+   linked transactions across updates. Clear incompatible history safely.
+   Submit a requested filter with the calculation and install its accepted
+   array once. Check console options, state assignment, selection, hidden
+   windows, Duplicate, Watch, Reload and reopen. Deliver cursor and bin
+   notifications only when the display is coherent.
+5. **Notebook Python.** Keep the recorded image conversion before arithmetic
+   on raw named inputs, including selected steps. Keep a converted checkpoint
+   usable. Retain authored result assignments and useful locals. Protect
+   shared values from visible writes through views, including container
+   access and array mutation methods. Keep simple expressions direct.
+   Leave native isolation in the evaluator. Execute both clipboard commands.
+6. **Reload.** Derive work and confirmation from the same dependency plan.
+   Read file sources and recompute changed branches. Retain fresh memory
+   calculations and callbacks. Review shared dependencies once per request,
+   including fileless branches. Preserve input roles and cycle checks.
+   Revalidate after confirmation and deferred work. Keep cancellation and
+   publication groups intact. Add no persistent cache or dependency index.
+7. **Verification.** Check both Qt bindings. Compare alternating baseline
+   and candidate runs for visibility saves with 64, 384 and 1,536 inputs,
+   notebook generation and Reload. Check callback visit counts, unchanged
+   revisions, Dask reads, workspace writes and latency. Review the net
+   production diff for redundant decisions. Run repository checks and CI.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
