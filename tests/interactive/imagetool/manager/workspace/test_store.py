@@ -3323,9 +3323,9 @@ def test_workspace_store_publishes_valid_generations(
         read_names: list[str] = []
         read_manifest = workspace_store.WorkspaceStore._read_manifest.__func__
 
-        def _record_read_manifest(cls, group):
+        def _record_read_manifest(cls, group, **kwargs):
             read_names.append(group.name)
-            return read_manifest(cls, group)
+            return read_manifest(cls, group, **kwargs)
 
         monkeypatch.setattr(
             workspace_store.WorkspaceStore,

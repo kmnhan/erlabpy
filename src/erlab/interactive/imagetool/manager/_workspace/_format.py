@@ -629,6 +629,7 @@ _NETCDF_ENCODING_ATTRS = frozenset(
         "_Unsigned",
         "add_offset",
         "calendar",
+        "coordinates",
         "dtype",
         "missing_value",
         "scale_factor",

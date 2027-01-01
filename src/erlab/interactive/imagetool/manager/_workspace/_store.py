@@ -192,6 +192,7 @@ class _WorkspaceGeneration:
     manifest: dict[str, typing.Any]
     root_checksum: str | None = field(default=None, compare=False)
     needs_gc: bool = field(default=True, compare=False)
+    recovered: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1470,8 +1471,16 @@ class WorkspaceStore:
             links = attrs["coordinates"]
         if isinstance(links, bytes):
             links = links.decode(errors="replace")
-        if not isinstance(links, str) or set(links.split()) != auxiliary:
-            raise _InvalidGeneration("Invalid workspace coordinate associations")
+        if isinstance(links, str):
+            names = set(links.split())
+            if names == auxiliary:
+                return
+            # Released files can name the attached dimension scales as well.
+            if auxiliary <= names and names - auxiliary <= {
+                dim[0].name.rsplit("/", 1)[-1] for dim in array.dims if len(dim) == 1
+            }:
+                return
+        raise _InvalidGeneration("Invalid workspace coordinate associations")
 
     @classmethod
     def _check_window(
@@ -1732,42 +1741,48 @@ class WorkspaceStore:
     def generations(self) -> tuple[_WorkspaceGeneration, ...]:
         """Return all valid committed generations in ascending order."""
         with self.read_session() as h5_file:
-            generations: list[_WorkspaceGeneration] = []
             # Immutable objects can be shared by every generation in this read.
             checked = (
                 self._verified_objects
                 if self._write_depth and self._verified_objects is not None
                 else {}
             )
-            for name in self._generation_names(h5_file):
-                with contextlib.suppress(_InvalidGeneration):
-                    root = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
-                    group = self._generation_item(root, name)
-                    manifest = self._read_manifest(group, checked_objects=checked)
-                    generations.append(_WorkspaceGeneration(int(name), manifest))
+            generations = list(self._valid_generations(h5_file, checked))
+            generations.reverse()
             return tuple(generations)
 
     @classmethod
-    def read_generation(cls, h5_file: typing.Any) -> _WorkspaceGeneration:
-        """Read the newest valid generation. Recovery always requires a full save."""
-        root = h5_file.get(_persistence_constants.WORKSPACE_GENERATIONS_GROUP)
-        if root is None:
-            raise ValueError("Workspace has no committed generation")
+    def _valid_generations(
+        cls, h5_file: typing.Any, checked: dict[str, _PayloadCheck] | None = None
+    ) -> typing.Iterator[_WorkspaceGeneration]:
+        """Check the most recent commit first. Keep the recovery decision with it."""
         names = cls._generation_names(h5_file)
         for name in reversed(names):
             with contextlib.suppress(_InvalidGeneration):
+                root = h5_file[_persistence_constants.WORKSPACE_GENERATIONS_GROUP]
                 group = cls._generation_item(root, name)
-                manifest = cls._read_manifest(group)
+                manifest = cls._read_manifest(group, checked_objects=checked)
                 checksum = None
+                recovered = name != names[-1]
                 if (
-                    name == names[-1]
+                    not recovered
                     and manifest["schema_version"] >= 8
                     and cls.format_attrs_match(h5_file, manifest["schema_version"])
                 ):
                     checksum = group["manifest"].attrs["sha256"]
                     if isinstance(checksum, bytes):
                         checksum = checksum.decode()
-                return _WorkspaceGeneration(int(name), manifest, checksum)
+                yield _WorkspaceGeneration(
+                    int(name), manifest, checksum, recovered=recovered
+                )
+
+    @classmethod
+    def read_generation(cls, h5_file: typing.Any) -> _WorkspaceGeneration:
+        """Read the newest valid generation, including whether recovery was needed."""
+        if _persistence_constants.WORKSPACE_GENERATIONS_GROUP not in h5_file:
+            raise ValueError("Workspace has no committed generation")
+        if (saved := next(cls._valid_generations(h5_file), None)) is not None:
+            return saved
         raise NoValidGenerationError("Workspace has no valid committed generation")
 
     @classmethod
@@ -2141,7 +2156,7 @@ class WorkspaceStore:
                     _, obsolete = pending
                 else:
                     retained = self.generations()[-2:]
-                    if not retained:
+                    if not retained or retained[-1].recovered:
                         return False
                     reachable: set[str] = set()
                     keep = set()

@@ -1846,6 +1846,8 @@ def _read_workspace_dataset_group_h5py(
         )
         if isinstance(scalar_coord_names, str):
             for coord_name in scalar_coord_names.split():
+                if coord_name in dims:
+                    continue  # Released files can also list dimension scales.
                 if coord_name not in group or not isinstance(
                     group[coord_name], h5py.Dataset
                 ):
@@ -2140,13 +2142,7 @@ def _write_workspace_dataset_group_h5py(
                     coord_dataset.attrs["_Netcdf4Dimid"] = np.int32(coordinate_ids[0])
                 scalar_coord_names.append(str(name))
             if scalar_coord_names:
-                existing_coordinates = data_dataset.attrs.get("coordinates")
-                if isinstance(existing_coordinates, bytes):
-                    existing_coordinates = existing_coordinates.decode()
-                coordinates = " ".join(scalar_coord_names)
-                if isinstance(existing_coordinates, str) and existing_coordinates:
-                    coordinates = f"{existing_coordinates} {coordinates}"
-                data_dataset.attrs["coordinates"] = coordinates
+                data_dataset.attrs["coordinates"] = " ".join(scalar_coord_names)
 
             for private_name in private_data_names:
                 private_data = ds[private_name]

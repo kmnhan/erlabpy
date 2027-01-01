@@ -3326,7 +3326,14 @@ class _WorkspaceLoader:
                         if replace:
                             self._manager._workspace_state.save_as_only = False
                             self._manager._workspace_state.degraded_reasons = ()
+                    recovered = generation is not None and generation.recovered
                     if loaded and associate:
+                        if recovered:
+                            state = self._manager._workspace_state
+                            state.save_as_only = True
+                            state.degraded_reasons += (
+                                "Opened an earlier workspace save",
+                            )
                         if self._skipped_workspace_nodes:
                             # A reader failure can leave useful data in a window
                             # that this installation could not restore.
@@ -3361,6 +3368,16 @@ class _WorkspaceLoader:
                             self._controller._sync_node_workspace_sources(node)
                     if associate and replace and not select:
                         self._controller.saving._bind_display_base(generation)
+                    if recovered:
+                        warning = QtWidgets.QMessageBox(
+                            QtWidgets.QMessageBox.Icon.Warning,
+                            "Recovered Workspace",
+                            "The latest save is unreadable. Opened an earlier save. "
+                            "Save to a different file to preserve the original.",
+                            parent=self._manager,
+                        )
+                        warning.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+                        warning.open()
                     return True
                 finally:
                     if (
