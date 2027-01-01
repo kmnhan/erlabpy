@@ -4570,7 +4570,7 @@ def test_figure_composer_full_code_keeps_needed_base_and_selected_sources(
     assert code is not None
     assert "fig =" not in code
     assert code.count("xarray.load_dataarray(") == 1
-    assert code.count(".copy(deep=True)") == 2
+    assert ".copy(" not in code
     assert "_itool_replay_" not in code
     assert "eplt.plot_array(fig_2" in code
     assert "eplt.plot_array(fig_3" in code

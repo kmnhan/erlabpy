@@ -2716,9 +2716,7 @@ def test_display_graph_keeps_explicit_input_mutation() -> None:
 @pytest.mark.parametrize(
     ("view", "column"), [("corrected.values", slice(None)), ("corrected.isel(y=0)", 0)]
 )
-def test_display_graph_isolates_updates_through_alias_views(
-    view, column, inline
-) -> None:
+def test_notebook_keeps_updates_through_alias_views(view, column, inline) -> None:
     source = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     seed = "corrected = data"
     code = f"values = {view}\nvalues[:] += 1\ncorrected = 2 * corrected - data"
@@ -2740,8 +2738,7 @@ def test_display_graph_isolates_updates_through_alias_views(
     expected = source.copy()
     expected[:, column] += 1
     xr.testing.assert_identical(copied["corrected"], expected)
-    xr.testing.assert_identical(caller, source)
-    assert emitted.count(".copy(") == 1
+    assert ".copy(" not in emitted
 
 
 def test_rebuild_cache_separates_detached_recorded_inputs(
@@ -3195,6 +3192,8 @@ def test_replay_graph_emits_shared_file_and_operation_prefix(
 
     assert code.count("xr.load_dataarray") == 1
     assert code.count(".qsel.mean") == 1
+    assert ".copy(" not in code
+    assert "restore_nonuniform_dims" not in code
     namespace = _exec_generated_code(code)
     expected = left_stage.apply(shared_stage.apply(source)) - right_stage.apply(
         shared_stage.apply(source)
@@ -3202,53 +3201,38 @@ def test_replay_graph_emits_shared_file_and_operation_prefix(
     xr.testing.assert_identical(namespace["derived"], expected)
 
 
-@pytest.mark.parametrize(
-    "input_names",
-    [("source_a", "source_b"), ("data_0", "data_1")],
-)
-def test_replay_graph_emits_one_readable_binding_for_shared_inputs(
-    tmp_path: pathlib.Path,
-    input_names: tuple[str, str],
-) -> None:
-    path = tmp_path / "shared.nc"
-    source = xr.DataArray(np.arange(4.0), dims="x")
-    source.to_netcdf(path)
-    source_spec = _file_spec(path)
-    first_name, second_name = input_names
+def test_notebook_reuses_one_scan_for_two_selections(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "scan.nc"
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("x", "eV"),
+        coords={"eV": [-1.0, 0.0, 1.0]},
+        name="scan",
+        attrs={"units": "counts"},
+    )
+    scan.to_netcdf(path)
+    source = _file_spec(path)
     spec = script(
         ScriptCodeOperation(
             label="Add selected values",
-            code=(f"result = {first_name}.isel(x=0) + {second_name}.isel(x=1)"),
+            code="result = first.isel(x=0) + second.isel(x=1)",
         ),
         start_label="Run script",
         active_name="result",
-        script_inputs=(
-            ScriptInput(
-                name=first_name,
-                label="First",
-                provenance_spec=source_spec,
-            ),
-            ScriptInput(
-                name=second_name,
-                label="Second",
-                provenance_spec=source_spec,
-            ),
+        script_inputs=tuple(
+            ScriptInput(name=name, provenance_spec=source)
+            for name in ("first", "second")
         ),
     )
 
     code = typing.cast("str", spec.display_code())
-
+    result = _exec_generated_code(code)["result"]
+    xr.testing.assert_identical(result, scan.isel(x=0) + scan.isel(x=1))
     assert code.count("xr.load_dataarray") == 1
-    assert code.count(".copy(deep=True)") == 2
+    assert ".copy(" not in code
     assert "_itool_replay_" not in code
-    assert not any(
-        isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Name)
-        for statement in ast.parse(code).body
-    )
-    namespace = _exec_generated_code(code)
-    xr.testing.assert_identical(
-        namespace["result"], source.isel(x=0) + source.isel(x=1)
-    )
+    # One name for the loaded scan and one for the result.
+    assert sum(isinstance(stmt, ast.Assign) for stmt in ast.parse(code).body) == 2
 
 
 def test_replay_graph_binds_distinct_structured_inputs_directly(
@@ -3291,139 +3275,47 @@ def test_replay_graph_binds_distinct_structured_inputs_directly(
 
 
 @pytest.mark.parametrize(
-    "mutation_code",
+    ("update", "through_view", "copies"),
     [
-        "source_a = source_a + 10.0",
-        "source_a.values[:] += 10.0",
-        "alias = source_a\nalias.values[:] += 10.0",
-        "source_a.copy(deep=False).values[:] += 10.0",
-        ("alias = source_a if True else source_b\nalias.values[:] += 10.0"),
+        ("left = left + 10", False, 0),
+        ("left.values[:] += 10", False, 1),
+        ("alias = left\nalias.values[:] += 10", True, 1),
     ],
 )
-def test_replay_graph_preserves_shared_script_input_ownership(
-    tmp_path: pathlib.Path,
-    mutation_code: str,
+def test_shared_scan_preserves_the_other_operand(
+    tmp_path: pathlib.Path, update: str, through_view: bool, copies: int
 ) -> None:
-    path = tmp_path / "shared.nc"
-    source = xr.DataArray(np.arange(4.0), dims="x")
-    source.to_netcdf(path)
-    source_spec = _file_spec(path)
+    path = tmp_path / "scan.nc"
+    scan = xr.DataArray(np.arange(4.0), dims="x")
+    scan.to_netcdf(path)
+    source = _file_spec(path)
+    left = right = source
+    if through_view:
+        left = compose_full_provenance(
+            source, full_data(IselOperation(kwargs={"x": slice(None)}))
+        )
+        right = compose_full_provenance(
+            source, full_data(IselOperation(kwargs={"x": slice(0, None)}))
+        )
     spec = script(
         ScriptCodeOperation(
-            label="Change one input",
-            code=f"{mutation_code}\nresult = source_a + source_b",
+            label="Change one input", code=f"{update}\nresult = left + right"
         ),
         start_label="Run script",
         active_name="result",
         script_inputs=(
-            ScriptInput(
-                name="source_a",
-                label="First",
-                provenance_spec=source_spec,
-            ),
-            ScriptInput(
-                name="source_b",
-                label="Second",
-                provenance_spec=source_spec,
-            ),
+            ScriptInput(name="left", provenance_spec=left),
+            ScriptInput(name="right", provenance_spec=right),
         ),
     )
 
-    expected = replay_script_provenance(spec, {}, authorize=_authorize_execution)
+    expected = scan * 2 + 10
+    replayed = replay_script_provenance(spec, {}, authorize=_authorize_execution)
+    xr.testing.assert_identical(replayed, expected)
     code = typing.cast("str", spec.display_code())
-
+    xr.testing.assert_identical(_exec_generated_code(code)["result"], expected)
     assert code.count("xr.load_dataarray") == 1
-    assert code.count(".copy(deep=True)") == 2
-    assert "_itool_replay_" not in code
-    namespace = _exec_generated_code(code)
-    xr.testing.assert_identical(namespace["result"], expected)
-    xr.testing.assert_identical(expected, source * 2.0 + 10.0)
-
-
-def test_replay_graph_isolates_mutation_across_shared_source_views(
-    tmp_path: pathlib.Path,
-) -> None:
-    path = tmp_path / "shared.nc"
-    source = xr.DataArray(np.arange(4.0), dims="x")
-    source.to_netcdf(path)
-    source_spec = _file_spec(path)
-    first_view = compose_full_provenance(
-        source_spec,
-        full_data(IselOperation(kwargs={"x": slice(None)})),
-    )
-    second_view = compose_full_provenance(
-        source_spec,
-        full_data(IselOperation(kwargs={"x": slice(0, None)})),
-    )
-    assert first_view is not None
-    assert second_view is not None
-    spec = script(
-        ScriptCodeOperation(
-            label="Change one view",
-            code="source_a.values[:] += 10.0\nresult = source_a + source_b",
-        ),
-        start_label="Run script",
-        active_name="result",
-        script_inputs=(
-            ScriptInput(
-                name="source_a",
-                label="First view",
-                provenance_spec=first_view,
-            ),
-            ScriptInput(
-                name="source_b",
-                label="Second view",
-                provenance_spec=second_view,
-            ),
-        ),
-    )
-
-    expected = replay_script_provenance(spec, {}, authorize=_authorize_execution)
-    code = typing.cast("str", spec.display_code())
-
-    assert code.count("xr.load_dataarray") == 1
-    assert code.count(".copy(deep=True)") == 2
-    namespace = _exec_generated_code(code)
-    xr.testing.assert_identical(namespace["result"], expected)
-    xr.testing.assert_identical(expected, source * 2.0 + 10.0)
-
-
-def test_replay_graph_preserves_shared_script_input_identity(
-    tmp_path: pathlib.Path,
-) -> None:
-    path = tmp_path / "shared.nc"
-    source = xr.DataArray(np.arange(4.0), dims="x")
-    source.to_netcdf(path)
-    source_spec = _file_spec(path)
-    spec = script(
-        ScriptCodeOperation(
-            label="Observe input identity",
-            code=("result = source_a + (100.0 if source_a is source_b else 0.0)"),
-        ),
-        start_label="Run script",
-        active_name="result",
-        script_inputs=(
-            ScriptInput(
-                name="source_a",
-                label="First",
-                provenance_spec=source_spec,
-            ),
-            ScriptInput(
-                name="source_b",
-                label="Second",
-                provenance_spec=source_spec,
-            ),
-        ),
-    )
-
-    expected = replay_script_provenance(spec, {}, authorize=_authorize_execution)
-    code = typing.cast("str", spec.display_code())
-
-    assert code.count("xr.load_dataarray") == 1
-    assert code.count(".copy(deep=True)") == 2
-    namespace = _exec_generated_code(code)
-    xr.testing.assert_identical(namespace["result"], expected)
-    xr.testing.assert_identical(expected, source)
+    assert code.count(".copy(") == copies
 
 
 def test_replay_graph_replays_script_with_preserved_file_steps(
@@ -4061,7 +3953,7 @@ def test_replay_graph_shares_structured_console_alias_prefixes(
 
     assert code.count("xr.load_dataarray") == 1
     assert code.count(".qsel.mean") == 1
-    assert code.count(".copy(deep=True)") == 2
+    assert ".copy(" not in code
     expected = source.qsel.mean("k") - source.qsel.mean("k")
     xr.testing.assert_identical(_exec_generated_code(code)["derived"], expected)
     with (
@@ -7090,7 +6982,7 @@ def scale(data: xr.DataArray) -> xr.DataArray:
     xr.testing.assert_identical(namespace["result"], source * 2.0)
 
 
-def test_replay_graph_avoids_reserved_copy_suffixes(tmp_path: pathlib.Path) -> None:
+def test_read_only_branches_reuse_one_scan(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "shared.nc"
     source = xr.DataArray(np.arange(3.0), dims="x")
     source.to_netcdf(path)
@@ -7100,7 +6992,7 @@ def test_replay_graph_avoids_reserved_copy_suffixes(tmp_path: pathlib.Path) -> N
         return script(
             ScriptCodeOperation(
                 label="Change source",
-                code=f"source_2 = None\nresult = source + {delta}",
+                code=f"result = source + {delta}",
             ),
             start_label="Run branch",
             active_name="result",
@@ -7137,7 +7029,8 @@ def test_replay_graph_avoids_reserved_copy_suffixes(tmp_path: pathlib.Path) -> N
     code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
-    assert "source_3 = loaded_data.copy(deep=True)" in code
+    assert code.count("xr.load_dataarray") == 1
+    assert ".copy(" not in code
     xr.testing.assert_identical(namespace["total"], source * 2 + 3)
 
 

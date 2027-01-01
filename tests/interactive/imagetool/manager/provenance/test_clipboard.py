@@ -2184,7 +2184,8 @@ def test_manager_copied_partial_script_steps_keep_selected_output(
     data = _provenance_paste_test_data() - 12.0
     spec = script(
         ScriptCodeOperation(
-            label="Offset magnitude", code="derived = np.abs(derived) + 1"
+            label="Offset magnitude",
+            code="print(derived.shape)\nderived = np.abs(derived) + 1",
         ),
         QSelAggregationOperation(dims=("z",)),
         ScriptCodeOperation(label="Scale result", code="result = derived * 2"),
@@ -2200,19 +2201,21 @@ def test_manager_copied_partial_script_steps_keep_selected_output(
         manager._update_info()
         select_calculations(manager, *selected_rows)
         code = _copy_selected_code(manager)
-        copied = _exec_generated_code(code, {"data": data.copy(deep=True), "np": np})
+        inspected = []
+        copied = _exec_generated_code(code, {"data": data, "print": inspected.append})
         expected = np.abs(data) + 1
         if len(selected_rows) > 1:
             expected = expected.qsel.mean("z")
         xr.testing.assert_identical(copied["derived"], expected)
-        xr.testing.assert_identical(copied["data"], data)
+        assert inspected == [data.shape]
         assert "result" not in copied
         # The final dtype conversion can need a temporary. Do not emit
         # a separate assignment for the program's seed or compute twice.
         assert code.count("np.abs(") == 1
+        assert ".copy(" not in code
         assert not any(
             isinstance(node, ast.Assign) and isinstance(node.value, ast.Name)
-            for node in ast.parse(code).body
+            for node in ast.walk(ast.parse(code))
         )
 
 
@@ -4366,13 +4369,12 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
         )
 
 
-@pytest.mark.parametrize("action", ["copy", "replay"])
 @pytest.mark.parametrize(
     ("seed", "difference"),
     [(None, 0), ("corrected = data", 0), ("corrected = data.copy()", 1)],
     ids=["generated", "explicit", "independent"],
 )
-def test_tool_copy_preserves_private_python_alias(qtbot, seed, difference, action):
+def test_tool_copy_distinguishes_alias_from_explicit_copy(qtbot, seed, difference):
     class CorrectionTool(erlab.interactive.utils.ToolWindow):
         COPY_PROVENANCE = erlab.interactive.utils.ToolScriptProvenanceDefinition(
             start_label="Correct scan",
@@ -4391,18 +4393,17 @@ def test_tool_copy_preserves_private_python_alias(qtbot, seed, difference, actio
     qtbot.addWidget(tool)
     tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
     source = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    expected = xr.full_like(source, difference)
+    program = tool.current_provenance_spec()
+    assert program is not None
     caller = source.copy()
-    if action == "copy":
-        result = _exec_generated_code(tool.copy_code(), {"data": caller})["corrected"]
-    else:
-        program = tool.current_provenance_spec()
-        assert program is not None
-        result = replay_script_provenance(
-            program, {"data": caller}, authorize=_authorize_execution
-        )
-    # Only an explicit copy makes the two working arrays independent.
-    xr.testing.assert_identical(result, xr.full_like(source, difference))
+    replayed = replay_script_provenance(
+        program, {"data": caller}, authorize=_authorize_execution
+    )
+    xr.testing.assert_identical(replayed, expected)
     xr.testing.assert_identical(caller, source)
+    copied = _exec_generated_code(tool.copy_code(), {"data": caller})
+    xr.testing.assert_identical(copied["corrected"], expected)
 
 
 def test_selected_python_alias_keeps_the_reversed_view():
@@ -4424,10 +4425,10 @@ def test_selected_python_alias_keeps_the_reversed_view():
         program, {"data": caller}, authorize=_authorize_execution
     )
     xr.testing.assert_identical(replayed, expected)
+    xr.testing.assert_identical(caller, scan)
     for code in (program.display_code(), SelectedSteps.from_program(program).code()):
-        copied = _exec_generated_code(code, {"data": caller})
+        copied = _exec_generated_code(code, {"data": scan.copy()})
         xr.testing.assert_identical(copied["corrected"], expected)
-        xr.testing.assert_identical(caller, scan)
 
 
 @pytest.mark.parametrize("same_window", [True, False])
@@ -4456,9 +4457,9 @@ def test_selected_python_repeats_only_the_same_auxiliary_input(same_window):
     expected = scan if same_window else scan - 9
     replayed = replay_script_provenance(program, inputs, authorize=_authorize_execution)
     xr.testing.assert_identical(replayed, expected)
+    xr.testing.assert_identical(background, scan + 2)
     copied = _exec_generated_code(SelectedSteps.from_program(program).code(), inputs)
     xr.testing.assert_identical(copied["corrected"], expected)
-    xr.testing.assert_identical(background, scan + 2)
 
 
 @pytest.mark.parametrize("function_scope", [None, "default", "global"])

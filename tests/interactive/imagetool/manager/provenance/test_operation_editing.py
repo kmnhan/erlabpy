@@ -4723,19 +4723,30 @@ def test_python_edit_keeps_input_order_and_approval(code):
         )
 
 
-def test_exported_python_edit_isolates_writes_and_local_names():
+def test_python_edit_isolates_inputs_during_execution():
     step = PythonOperation(
         code="data[0] = 0\nother[1] = 0\nresult = data + other", slots=("other",)
     )
     left = xr.DataArray([1, 2])
     right = xr.DataArray([3, 4])
-    code = step.replay_code(
-        "apply_step", output_name="combined", bound_inputs={"other": "apply_step_"}
+    expected = xr.DataArray([3, 2])
+    result = step.apply_with_inputs(
+        left,
+        {"other": right},
+        authorization=_authorize_execution(
+            provenance_operation_code_trust_entries(step)
+        ),
     )
-    namespace = _exec_generated_code(code, {"apply_step": left, "apply_step_": right})
-    xr.testing.assert_identical(namespace["combined"], xr.DataArray([3, 2]))
-    xr.testing.assert_identical(namespace["apply_step"], xr.DataArray([1, 2]))
-    xr.testing.assert_identical(namespace["apply_step_"], xr.DataArray([3, 4]))
+    xr.testing.assert_identical(result, expected)
+    xr.testing.assert_identical(left, xr.DataArray([1, 2]))
+    xr.testing.assert_identical(right, xr.DataArray([3, 4]))
+
+    code = step.replay_code(
+        "left", output_name="combined", bound_inputs={"other": "right"}
+    )
+    namespace = _exec_generated_code(code, {"left": left, "right": right})
+    xr.testing.assert_identical(namespace["combined"], expected)
+    assert ".copy(" not in code
 
 
 @pytest.mark.parametrize("route", ["full", "selected", "paste"])

@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import json
 import pathlib
@@ -2405,6 +2406,14 @@ def _add_script_with_shared_file(qtbot, manager, path, scan):
     return node, spec
 
 
+def _assert_direct_sum(code):
+    assert ".copy(" not in code
+    for statement in ast.parse(code).body:
+        assert not isinstance(statement, ast.FunctionDef)
+        if isinstance(statement, ast.Assign):
+            assert not isinstance(statement.value, ast.Name)
+
+
 @pytest.mark.parametrize("export", ["manager", "standalone", "clipboard"])
 def test_script_reads_shared_recorded_file_once(
     qtbot, manager_context, tmp_path, monkeypatch, export
@@ -2458,6 +2467,7 @@ def test_script_reads_shared_recorded_file_once(
         # Paste substitutes the destination for the selected primary input.
         values = {"left": scan} if export == "clipboard" else {}
         xr.testing.assert_equal(_exec_generated_code(code, values)[output], scan * 3)
+        _assert_direct_sum(code)
         replacement = tmp_path / "new.nc"
         (scan + 1).to_netcdf(replacement, engine="h5netcdf")
         replacement.replace(path)
@@ -2561,6 +2571,7 @@ def test_pasted_script_keeps_both_managers_recorded_files(
         output = receiver._operations.output_name(node.uid)
         assert code.count("read_file_version(") == 2
         xr.testing.assert_equal(_exec_generated_code(code, {})[output], expected)
+        _assert_direct_sum(code)
         exported = node.imagetool._portable_provenance(node.provenance_spec)
         saved = exported.model_dump(mode="json")
 
