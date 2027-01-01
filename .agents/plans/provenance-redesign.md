@@ -8084,6 +8084,35 @@ a new request after a worker pause. Early publication broke seven of
 passed with a modal dialog on both Qt bindings after the correction.
 The PR records the final paired timings and CI results.
 
+### 85. Notebook Python
+
+Start at `1f863b002`. Copy Steps and Copy Full Code should produce the
+public calculation a user can paste into a notebook. The native graph
+continues to isolate execution, keep independent inputs and protect the
+original data. This replaces the requirement in section 84 to reproduce
+private execution state in notebook code.
+
+1. **Regressions first.** Execute copied code for a repeated scan, a
+   shared selection and a Python block that inspects its input. Check
+   values, coordinates and metadata. Check for a single read, meaningful
+   names and no redundant copies or assignments. Exercise Copy Steps
+   and Copy Full Code. Verify isolation separately through native replay.
+2. **Simplify emission.** Use the existing bindings and public names.
+   Inline simple aliases and one-use expressions where clear. Keep a
+   name for a reused result or a useful intermediate step. Remove
+   speculative copies, temporary names and cleanup passes made redundant
+   by this change. Keep explicit user code and copies required by the
+   calculation, for example when a visible write would change another
+   input used in the result. Do not predict side effects in user functions
+   or reproduce the graph's object identity in notebook code.
+3. **Clean up and verify.** Remove duplicate cases and assertions that
+   prescribe internal variable names, defensive copies or object identity
+   in pasted code. Retain independent numerical checks for mutations,
+   rebinding, selections and shared inputs. Inspect and execute examples
+   from the actual clipboard paths. Check both Qt bindings, the repository
+   checks and the final production diff. Keep the graph and workspace
+   save paths unchanged.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
