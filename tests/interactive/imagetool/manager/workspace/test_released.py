@@ -938,6 +938,7 @@ def test_released_workspace_with_closed_input(
             assert missing.node_uid not in manager._tool_graph.nodes
             assert manager.dependency_status_for_uid(result.uid) == "missing"
             reason = manager._reload_unavailable_reason_for_target(result.index)
+            assert reason
             assert result.imagetool is None
             store = manager._provenance_revisions
             assert not store._data
@@ -946,12 +947,10 @@ def test_released_workspace_with_closed_input(
             if slot == "shift":
                 # The older writer saved only the window reference.
                 assert missing.revision_id is None
-                assert reason
                 assert missing.label in reason
                 operand = xr.DataArray([0.0, 1.0, -1.0], dims="x", coords={"x": scan.x})
                 expected = erlab.analysis.transform.shift(scan, -operand, along="eV")
             else:
-                assert reason is None
                 operand = store.resolve_data(missing.revision_id)
                 assert operand.name == "grid"
                 expected = scan.interp_like(operand)
@@ -964,6 +963,15 @@ def test_released_workspace_with_closed_input(
             xr.testing.assert_identical(replay[spec.active_name], expected)
             if path == original:
                 workspace.saving._save_workspace_document(saved)
+            if slot == "target":
+                # The saved grid can still supply Update without a file on disk.
+                manager.get_imagetool(source.index).slicer_area.replace_source_data(
+                    scan + 10
+                )
+                assert manager._operations.update(result.uid)
+                xr.testing.assert_identical(
+                    result.current_source_data(), (scan + 10).interp_like(operand)
+                )
 
 
 def test_released_interpolation_edit_uses_saved_grid(

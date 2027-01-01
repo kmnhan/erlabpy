@@ -9279,7 +9279,7 @@ def test_file_layout_survives_workspace_and_reload(
 
 @pytest.mark.parametrize("reload", [False, True], ids=["refresh", "reload"])
 def test_imported_hidden_legacy_input_updates_only_its_own_branch(
-    manager_context, tmp_path, reload
+    manager_context, qtbot, tmp_path, reload
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
@@ -9328,7 +9328,10 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
                 "data": graph.source_revision(imported.uid)
             }
         tools = ToolsNamespace(manager)
-        tools.itool(tools[selected.index] + 1, manager=True, execute=False)
+        path = tmp_path / "offset.nc"
+        xr.ones_like(cut).to_netcdf(path, engine="h5netcdf")
+        open_netcdf_scans(qtbot, manager, [path])
+        tools.itool(tools[selected.index] + tools[6], manager=True, execute=False)
         tools[imported.index].replace(scan + 10)
         combined = tmp_path / "combined.itws"
         selected.hide()
@@ -9338,8 +9341,8 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
             combined, replace=True, associate=True, mark_dirty=False, select=False
         )
         graph = manager._operations.graph
-        imported, older_result, sibling, output = (
-            manager._node_for_target(i) for i in (3, 4, 5, 6)
+        imported, older_result, sibling, offset, output = (
+            manager._node_for_target(i) for i in (3, 4, 5, 6, 7)
         )
         assert older_result.imagetool is None
         assert manager._operations.output_name(older_result.uid) == "cropped"
@@ -9348,13 +9351,16 @@ def test_imported_hidden_legacy_input_updates_only_its_own_branch(
             == "source"
         )
         assert graph.live_sources(older_result.uid) == (imported.uid,)
-        assert graph.followed_entries(output.uid) == {older_result.uid}
+        assert graph.followed_entries(output.uid) == {older_result.uid, offset.uid}
         assert graph.is_stale(output.uid)
+        xr.full_like(cut, 101).to_netcdf(path, engine="h5netcdf")
         assert manager._operations.update(output.uid, reload=reload)
         assert not graph.is_stale(output.uid)
         assert graph.is_stale(sibling.uid)
         assert sibling.imagetool is None
-        xr.testing.assert_equal(output.slicer_area.displayed_data, cut + 11)
+        xr.testing.assert_equal(
+            output.slicer_area.displayed_data, cut + (111 if reload else 11)
+        )
         xr.testing.assert_equal(
             manager.get_imagetool(1).slicer_area.displayed_data, cut
         )
@@ -9981,12 +9987,15 @@ def test_graph_update_through_a_legacy_script(
             older, replace=True, associate=True, mark_dirty=False, select=False
         )
         tools = ToolsNamespace(manager)
-        tools.itool(tools[script_index] + 3, manager=True, execute=False)
+        path = tmp_path / "offset.nc"
+        xr.full_like(data, 3).to_netcdf(path, engine="h5netcdf")
+        open_netcdf_scans(qtbot, manager, [path])
+        tools.itool(tools[script_index] + tools[2], manager=True, execute=False)
         graph = manager._operations.graph
         legacy = manager._node_for_target(script_index)
-        output = manager._node_for_target(2)
+        output = manager._node_for_target(3)
         assert not graph.has_recipe(legacy.uid)
-        assert graph.followed_entries(output.uid) == {legacy.uid}
+        assert graph.followed_entries(output.uid) == {legacy.uid, tools[2].uid}
         approved = current_workspace_code_trust_manifest(manager)
 
         tools[0].replace(data + 10)
@@ -11302,31 +11311,35 @@ def test_graph_refresh_through_legacy_script_with_stale_input(
 
 @pytest.mark.parametrize("command", ["refresh", "reload"])
 def test_failed_update_through_legacy_script_retains_stale_inputs(
-    manager_context, qtbot, monkeypatch, command
+    manager_context, qtbot, tmp_path, monkeypatch, command
 ):
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
     scan = xr.DataArray(np.arange(60.0).reshape(3, 4, 5), dims=("x", "y", "z"))
+    path = tmp_path / "scale.nc"
+    xr.full_like(scan.isel(x=0, drop=True), 2).to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        open_netcdf_scans(qtbot, manager, [path])
         tools = ToolsNamespace(manager)
-        tools.itool(tools[0] * 2, manager=True, execute=False)
+        tools.itool(tools[0] * tools[1], manager=True, execute=False)
         script_index = show_legacy_script_result(
             manager,
             scan * 4,
-            (1,),
+            (2,),
             operation_label="Double",
-            operation_code="derived = data_1 * 2",
+            operation_code="derived = data_2 * 2",
         )
         tools.itool(tools[script_index].isel(x=2), manager=True, execute=False)
-        nodes = [manager._node_for_target(i) for i in range(4)]
-        source, intermediate, legacy, output = nodes
+        nodes = [manager._node_for_target(i) for i in range(5)]
+        source, scale, intermediate, legacy, output = nodes
         graph = manager._operations.graph
         # The first two calculations still work. Only the final cut is invalid.
         short = (scan + 10).isel(x=slice(2))
         tools[0].replace(short)
         qtbot.wait_until(lambda: graph.is_stale(output.uid))
-        assert all(graph.is_stale(node.uid) for node in nodes[1:])
+        assert not graph.is_stale(scale.uid)
+        assert all(graph.is_stale(node.uid) for node in nodes[2:])
         before = _mixed_update_state(manager, nodes)
         saved_revisions = graph.revision_ids, manager._provenance_revisions.revision_ids
         monkeypatch.setattr(
