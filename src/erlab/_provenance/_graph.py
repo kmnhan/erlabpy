@@ -838,6 +838,18 @@ class _ReloadScope:
     derived: bool = False
     checked: set[tuple[str, str, str, str]] = field(default_factory=set)
     issue: str | None = None
+    reviewed: dict[str, tuple[str | None, bool]] = field(default_factory=dict)
+    visiting: set[str] = field(default_factory=set)
+    editors: dict[str, None] = field(default_factory=dict)
+
+    def branch(self) -> _ReloadScope:
+        """Collect this result's files while sharing checks across the request."""
+        return _ReloadScope(
+            self.resources,
+            checked=self.checked,
+            reviewed=self.reviewed,
+            visiting=self.visiting,
+        )
 
     def include(self, other: _ReloadScope) -> None:
         self.windows.update(other.windows)
@@ -8076,6 +8088,8 @@ class ProvenanceGraph:
 
         if self.checkpoints is None:
             raise ValueError("No input store for this program")
+        if mode == "reload" and scope is None:
+            scope = _ReloadScope(self._resources)
         return plan_inputs(
             self,
             self.checkpoints,
@@ -8245,12 +8259,14 @@ class ProvenanceGraph:
                 mode=command.mode,
                 scope=scope,
             )
-            if approved is not None and scope is not None:
-                scope.windows[uid] = None
-                approved.require_covered(scope)
             if batch.unavailable_reason:
                 self.discard_source_refreshes((uid,), failed=True)
                 return False
+            if approved is not None and scope is not None:
+                update = self._include_reload_input(uid, scope)
+                approved.require_covered(scope)
+                if not update:
+                    return True
             command = replace(command, editor=batch)
             for parent in batch.editors:
                 if parent in done:
@@ -8348,9 +8364,8 @@ class ProvenanceGraph:
                     # the entire selection before even the first batch can run.
                     scope = _ReloadScope(self._resources)
                     for uid, children in selected.items():
-                        # Share extension checks, but each requested result must
-                        # reach a file of its own, even when two share a scan.
-                        result = _ReloadScope(host, checked=scope.checked)
+                        # Each requested result must reach a file of its own.
+                        result = scope.branch()
                         issue = self.reload_problem(uid, scope=result)
                         if issue:
                             host.show_reload_problem(issue)
@@ -8533,6 +8548,8 @@ class ProvenanceGraph:
                 reloaded_uids=request.done,
                 resources=resources,
             )
+            scope = _ReloadScope(self._resources)
+            paths = self._collect_reload(plan, scope, targets=batch)
             if approved is None and confirm is not None and self._running:
                 # One disk dialog covers this batch. A running editor can still
                 # change its scope. Queue the request, never its approval.
@@ -8545,10 +8562,7 @@ class ProvenanceGraph:
                 )
                 if self._wait_for_worker(pending, plan.observed):
                     raise CancelledError
-            groups = tuple(plan.reload_groups(batch, prerequisites))
             if self._resources is not None:
-                scope = _ReloadScope(self._resources)
-                paths = self._collect_reload(plan, scope)
                 # A prior approved stage may already have read the file.
                 requested = batch if approved is None else ()
                 if issue := self._reload_problem(requested, paths, scope):
@@ -8562,7 +8576,7 @@ class ProvenanceGraph:
                     if not confirm(tuple(scope.windows), tuple(scope.files)):
                         raise CancelledError
                     self._check_current(plan)
-            yield from groups
+            yield from plan.reload_groups(batch, prerequisites)
 
     def _session_file(self, uid: str) -> SessionFile | None:
         if uid in self:
@@ -8596,9 +8610,14 @@ class ProvenanceGraph:
                 elif isinstance(item, FileLoadSource):
                     yield item.path
 
-    def _collect_reload(self, plan: _Plan, scope: _ReloadScope) -> dict[Binding, str]:
-        """Collect the request and a first file for each result in one pass."""
+    def _collect_reload(
+        self, plan: _Plan, scope: _ReloadScope, *, targets: Collection[str] = ()
+    ) -> dict[Binding, str]:
+        """Find each result's first file and keep unchanged inputs in this plan."""
         paths: dict[Binding, str] = {}
+        retained: dict[Binding, tuple[str, _Payload]] = {}
+        requested = set(targets)
+        changing: set[Binding] = set()
         for outputs, step in plan.steps:
             binding = outputs[0]
             if isinstance(binding, Pin):
@@ -8616,20 +8635,40 @@ class ProvenanceGraph:
                     isinstance(binding, Follow)
                     and (inputs := self.editor_inputs(binding.entry_id)) is not None
                 ):
-                    # Both source and displayed values use the same callback.
-                    owner = Follow(binding.entry_id)
-                    if owner not in paths:
-                        branch = _ReloadScope(scope.resources, checked=scope.checked)
-                        self._review_editor(owner.entry_id, inputs, branch)
-                        if branch.files:
-                            paths[owner] = next(iter(branch.files))
-                        scope.include(branch)
-                    if owner in paths:
-                        paths.update(dict.fromkeys(outputs, paths[owner]))
+                    path = self._editor_reload_path(binding.entry_id, inputs, scope)
+                    if path is not None:
+                        paths.update(dict.fromkeys(outputs, path))
+                    elif binding.entry_id in scope.windows:
+                        changing.update(outputs)
                 continue
+            parents = _step_inputs(step)
+            first = None
+            for source in parents:
+                if (first := paths.get(source)) is not None:
+                    break
+            for path in self._step_files(step, scope):
+                scope.files[path] = None
+                first = first or path
+            # An explicit update or a stale input can change a fileless branch.
+            # Carry this through intermediate steps without inventing a file.
+            upstream = first is not None or not changing.isdisjoint(parents)
             for key in outputs:
+                if first is not None:
+                    paths[key] = first
                 if isinstance(key, Follow):
-                    scope.windows[key.entry_id] = None
+                    uid = key.entry_id
+                    if not self._include_reload_input(
+                        uid, scope, changing=upstream or uid in requested
+                    ):
+                        revision = self._bound_revision(key)
+                        if (payload := self._checkpoint_payload(revision)) is not None:
+                            retained[key] = revision, payload
+                            continue
+                        scope.windows[uid] = None
+                if first is None and (upstream or isinstance(key, Follow)):
+                    changing.add(key)
+            if binding in retained and all(key in retained for key in outputs):
+                continue
             if isinstance(step, Recipe):
                 scope.check(step._captured.operation)
                 scope.derived |= step._captured.operation.frame_action() not in (
@@ -8650,28 +8689,97 @@ class ProvenanceGraph:
                     item.operation.frame_action() not in ("layout", "storage")
                     for item in step.spec.steps
                 )
-            first = None
-            for source in _step_inputs(step):
-                if (first := paths.get(source)) is not None:
-                    break
-            for path in self._step_files(step, scope):
-                scope.files[path] = None
-                first = first or path
-            if first is not None:
-                for key in outputs:
-                    paths[key] = first
+        if retained:
+            self._retain_reload_inputs(plan, retained)
         return paths
+
+    def _retain_reload_inputs(
+        self, plan: _Plan, retained: Mapping[Binding, tuple[str, _Payload]]
+    ) -> None:
+        """Read each accepted revision once. Skip its unused prerequisites."""
+        needed = set(plan.requested)
+        steps: list[tuple[tuple[Binding, ...], _Action]] = []
+        reads: dict[Pin, tuple[str, _Payload]] = {}
+        for outputs, step in reversed(plan.steps):
+            if needed.isdisjoint(outputs):
+                continue
+            if not retained.keys().isdisjoint(outputs):
+                for key in outputs:
+                    if key in needed and (value := retained.get(key)) is not None:
+                        pin = Pin(value[0])
+                        steps.append(((key,), pin))
+                        reads[pin] = value
+                outputs = tuple(key for key in outputs if key not in retained)
+                if needed.isdisjoint(outputs):
+                    continue
+            steps.append((outputs, step))
+            needed.update(_step_inputs(step))
+
+        # A recipe can also pin the same input explicitly.
+        for pin, value in reads.items():
+            if pin not in needed:
+                plan.sources[pin.revision_id] = self._revisions[pin.revision_id]
+                steps.append(((pin,), value))
+        plan.steps = tuple(reversed(steps))
+        plan.observed = {
+            key.entry_id: plan.observed[key.entry_id]
+            for key in needed
+            if isinstance(key, Follow)
+        }
+        plan.blocked = tuple(
+            uid
+            for uid in plan.blocked
+            if Follow(uid) in needed and Follow(uid) not in retained
+        )
+
+    def _include_reload_input(
+        self, uid: str, scope: _ReloadScope, *, changing: bool | None = None
+    ) -> bool:
+        """Fresh memory inputs need neither confirmation nor an update."""
+        if changing is None:
+            changing = bool(scope.files or scope.windows)
+        if not changing and self.input_ready(uid):
+            return False
+        scope.windows[uid] = None
+        return True
+
+    def _editor_reload_path(
+        self, uid: str, inputs: tuple[ScriptInput, ...], scope: _ReloadScope
+    ) -> str | None:
+        """Review a callback once across all input roles, including fileless ones."""
+        if uid in scope.visiting:
+            scope.issue = "The named inputs contain a dependency cycle."
+            return None
+        # Only the immediate caller schedules this editor. A nested callback
+        # handles its own prerequisites before accepting the new inputs.
+        scope.editors[uid] = None
+        if uid not in scope.reviewed:
+            branch = scope.branch()
+            scope.visiting.add(uid)
+            try:
+                self._review_editor(uid, inputs, branch)
+            finally:
+                scope.visiting.remove(uid)
+            scope.include(branch)
+            scope.reviewed[uid] = next(iter(branch.files), None), uid in branch.windows
+        path, changing = scope.reviewed[uid]
+        if changing:
+            scope.windows[uid] = None
+        if path is not None:
+            # The first occurrence already contributed every file to the request.
+            scope.files[path] = None
+        return path
 
     def _review_editor(
         self, uid: str, inputs: tuple[ScriptInput, ...], scope: _ReloadScope
     ) -> None:
-        scope.windows[uid] = None
         if not inputs:
             scope.issue = "This tool does not have recorded source inputs."
             return
         scope.issue = self.plan_inputs(
             inputs, target_node_uid=uid, mode="reload", scope=scope
         ).unavailable_reason
+        self._include_reload_input(uid, scope)
 
     def reload_problem(
         self, uid: str, *, scope: _ReloadScope | None = None
@@ -8682,7 +8790,7 @@ class ProvenanceGraph:
         uid = self.reload_target(uid)
         scope.windows[uid] = None
         if (inputs := self.editor_inputs(uid)) is not None:
-            self._review_editor(uid, inputs, scope)
+            self._editor_reload_path(uid, inputs, scope)
             return scope.issue or (None if scope.files else _NO_RELOAD_FILE)
         if uid not in self:
             issue = self._initial_reload_problem(uid, scope)
@@ -8705,14 +8813,17 @@ class ProvenanceGraph:
         roots = tuple(map(self.reload_target, targets))
         paths: dict[Binding, str | None] = {}
         selected = []
+        scope = _ReloadScope()
         for uid in dict.fromkeys(roots):
             if uid in self and not self.needs_editor(uid):
                 selected.append(Follow(uid))
             else:
-                paths[Follow(uid)] = next(self.reload_paths(uid), None)
+                branch = scope.branch()
+                self.reload_problem(uid, scope=branch)
+                paths[Follow(uid)] = next(iter(branch.files), None)
         if selected:
             plan = self._plan(selected[0], additional=selected[1:], mode="reload")
-            paths.update(self._collect_reload(plan, _ReloadScope()))
+            paths.update(self._collect_reload(plan, scope))
         return tuple(paths.get(Follow(uid)) for uid in roots)
 
     def has_reload_file(self, uid: str) -> bool:
@@ -8777,9 +8888,10 @@ class ProvenanceGraph:
         if command not in {"refresh", "reload"}:
             raise ValueError("Expected refresh or reload")
         entry = self._entries[entry_id]
-        return self._plan(Follow(entry_id), recipe=entry.recipe, mode=command).describe(
-            self
-        )
+        plan = self._plan(Follow(entry_id), recipe=entry.recipe, mode=command)
+        if command == "reload":
+            self._collect_reload(plan, _ReloadScope(), targets=(entry_id,))
+        return plan.describe(self)
 
     def reapply(self, entry_id: str) -> str:
         """Run this entry's steps on the currently accepted inputs.
@@ -9574,6 +9686,13 @@ class ProvenanceGraph:
                     registration=registration,
                     resources=resources,
                 )
+                if command.mode == "reload":
+                    actual = _ReloadScope()
+                    self._collect_reload(
+                        plan, actual, targets=(uid, *command.additional)
+                    )
+                    if command.request.approved is not None:
+                        command.request.approved.require_covered(actual)
                 if self._generation != generation:
                     self._check_current(plan)
             else:
@@ -9602,10 +9721,6 @@ class ProvenanceGraph:
             ):
                 return None
             result = _Evaluation(sources=plan.sources, registration=registration)
-            if planned is None and command.request.approved is not None:
-                actual = _ReloadScope()
-                self._collect_reload(plan, actual)
-                command.request.approved.require_covered(actual)
             if reads := command.request.reads:
                 used = set(plan.observed)
                 if command.editor is not None:
@@ -10499,11 +10614,22 @@ class ProvenanceGraph:
             scope = _ReloadScope(self._resources)
         admitted = []
         for operand in operands:
-            if isinstance(operand, Follow) and operand.entry_id not in self:
+            if (
+                isinstance(operand, Follow)
+                and (inputs := self.editor_inputs(operand.entry_id)) is not None
+            ):
+                self._editor_reload_path(operand.entry_id, inputs, scope)
+                if scope.issue:
+                    return scope.issue
+            elif isinstance(operand, Follow) and operand.entry_id not in self:
                 # Inspect unopened windows without materializing their arrays.
                 uid = operand.entry_id
-                scope.windows[uid] = None
-                if issue := self._initial_reload_problem(uid, scope):
+                branch = scope.branch()
+                issue = self._initial_reload_problem(uid, branch)
+                self._include_reload_input(uid, branch)
+                scope.include(branch)
+                scope.editors.update(branch.editors)
+                if issue:
                     return issue
             else:
                 admitted.append(operand)

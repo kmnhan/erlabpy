@@ -4782,7 +4782,9 @@ def test_reload_preview_reviews_each_callback_once(
         review = Mock(wraps=graph._review_editor)
         monkeypatch.setattr(graph, "_review_editor", review)
         target = manager._node_for_target(index).uid
-        assert graph.reload_preview((target,)) == (str(path) if file_source else None,)
+        selected = (target, callbacks[-1], callbacks[0], target)
+        expected = str(path) if file_source else None
+        assert graph.reload_preview(selected) == (expected,) * len(selected)
         assert sorted(call.args[0] for call in review.call_args_list) == sorted(
             callbacks
         )
@@ -4791,6 +4793,7 @@ def test_reload_preview_reviews_each_callback_once(
 def test_native_reload_requires_a_file_for_each_selected_result(
     manager_context, qtbot, tmp_path, monkeypatch
 ):
+    from erlab._provenance._operations import NormalizeOperation
     from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
     path = tmp_path / "scan.nc"
@@ -4800,12 +4803,18 @@ def test_native_reload_requires_a_file_for_each_selected_result(
         manager.add_imagetool(itool(weights, manager=False, execute=False), show=False)
         tools = ToolsNamespace(manager)
         tools.itool(tools[1] * 2, manager=True, execute=False)
+        tools[2].tool.slicer_area.apply_filter_operation(
+            NormalizeOperation(dims=("x",), mode="min")
+        )
         tools.itool(tools[0] + tools[2], manager=True, execute=False)
         tools.itool(tools[2] + 1, manager=True, execute=False)
         memory, mixed = tools[2].uid, tools[3].uid
         graph = manager._operations.graph
         sibling = tools[4].uid
         graph.set_auto(sibling, enabled=False)
+        graph.set_auto(memory, enabled=False)
+        graph.set_auto(mixed, enabled=False)
+        original = graph.source_revision(memory)
         before = [graph.current_revision(tools[i].uid) for i in range(4)]
         (scan + 100).to_netcdf(path, engine="h5netcdf")
         reads = _track_scan_reads(manager, monkeypatch)
@@ -4831,14 +4840,25 @@ def test_native_reload_requires_a_file_for_each_selected_result(
         manager._update_actions()
         manager.reload_action.trigger()
         assert reads == [str(path)]
-        xr.testing.assert_identical(tools[3].data, (scan + 100) + weights * 2)
+        filtered = (weights - weights.min("x")) * 2
+        xr.testing.assert_identical(tools[3].data, (scan + 100) + filtered)
         assert not graph.is_stale(sibling)
+        assert graph.source_revision(memory) == original
         assert graph.current_revision(memory) == before[2]
         assert reviewed == [{tools[0].uid, mixed}]
 
+        manager._data_replace([weights * 3], [1])
+        assert graph.is_stale(memory)
+        (scan + 200).to_netcdf(path, engine="h5netcdf")
+        manager.reload_action.trigger()
+        assert reads == [str(path), str(path)]
+        assert reviewed[1:] == [{tools[0].uid, memory, mixed}]
+        assert not graph.is_stale(memory)
+        xr.testing.assert_identical(tools[3].data, (scan + 200) + filtered * 3)
+
 
 def test_callback_reload_requires_a_file_only_for_the_requested_result(
-    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog
+    manager_context, qtbot, tmp_path, monkeypatch
 ):
     path = tmp_path / "scan.nc"
     with manager_context() as manager:
@@ -4876,12 +4896,30 @@ def test_callback_reload_requires_a_file_only_for_the_requested_result(
         updated.to_netcdf(path, engine="h5netcdf")
         tool._tool_file_menu.aboutToShow.emit()
         assert tool.reload_data_action.isEnabled()
-        accept_dialog(tool.reload_data_action.trigger)
+        reviewed = []
+        monkeypatch.setattr(
+            manager._lineage_controller,
+            "confirm_disk_reload",
+            lambda windows, files: reviewed.append(set(windows)) or True,
+        )
+        tool.reload_data_action.trigger()
+        assert reviewed == [{source, target}]
         assert reads == [str(path)]
         assert tool.update_calls == 1
         assert parent.update_calls == 0
         xr.testing.assert_identical(parent.tool_data, weights)
         xr.testing.assert_identical(tool.tool_data, weights + updated)
+
+        graph.set_auto(uid, enabled=False)
+        graph.set_auto(target, enabled=False)
+        manager._data_replace([weights * 2], [1])
+        assert graph.is_stale(uid)
+        tool.reload_data_action.trigger()
+        assert reviewed[1:] == [{source, uid, target}]
+        assert reads == [str(path), str(path)]
+        assert parent.update_calls == 1
+        assert tool.update_calls == 2
+        xr.testing.assert_identical(tool.tool_data, weights * 2 + updated)
 
 
 def test_managed_input_update_cancellation_preserves_state(
@@ -13337,7 +13375,9 @@ def test_callback_reload_resumes_after_worker_with_second_input(
             total, script_inputs={"data": editor, "weights": 1}, show=False
         )
         target = total
-        windows = {uid, editor, source.uid, manager._node_for_target(1).uid}
+        windows = {uid, editor, source.uid}
+        if not memory:
+            windows.add(manager._node_for_target(1).uid)
         if selection == "nested":
             target = _ManagedUnaryTool(total.tool_data)
             windows.add(

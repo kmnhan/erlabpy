@@ -5234,15 +5234,32 @@ def test_reload_from_memory_keeps_the_source_checkpoint(graph):
     c = graph.derive("C", Recipe.bind(Scale(3), Follow("B")))
     assert graph.reload("A") == a
     plan = graph.plan_update("C", command="reload")
-    assert plan.current_inputs == (("A", a),)
-    assert plan.entries == ("B", "C")
+    assert plan.current_inputs == (("B", b),)
+    assert plan.entries == ("C",)
     assert not plan.file_loads
     assert graph.reload("C") != c
-    assert graph.entry("B").revision_id != b
+    assert graph.entry("B").revision_id == b
     assert graph.entry("A").revision_id == a
     xr.testing.assert_identical(
         graph.data(graph.entry("C").revision_id), xr.DataArray(6)
     )
+
+
+def test_batch_reload_recomputes_intermediate_between_selected_results(graph):
+    graph.add_source("A", xr.DataArray(1))
+    graph.derive("B", Recipe.bind(Scale(2), Follow("A")))
+    previous = graph.derive("C", Recipe.bind(Scale(3), Follow("B")))
+    graph.derive("D", Recipe.bind(Scale(4), Follow("C")))
+
+    (group,) = graph.plan_reloads(("D", "B"))
+    assert group.entries == ("B", "D")
+    graph.reload("D", additional=("B",))
+    assert graph.current_revision("C") != previous
+    assert not graph.is_stale("C")
+    assert not graph.is_stale("D")
+    assert [
+        row.revision_id for row in graph.recorded_lineage(graph.current_revision("D"))
+    ] == [graph.current_revision(uid) for uid in ("A", "B", "C", "D")]
 
 
 def test_edit_supersedes_reload_before_downstream_operation():

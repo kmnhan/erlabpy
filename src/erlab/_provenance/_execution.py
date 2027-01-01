@@ -1247,7 +1247,7 @@ def plan_inputs(
     can require another action before its output is available.
     """
     reload_operands: dict[Binding, None] = {}
-    editors: dict[str, None] = {}
+    editors: dict[str, None] = {} if scope is None else scope.editors
     operands: dict[Follow | EarlierStep, Binding] = {}
     nested = 0
     live: set[str] = set()
@@ -1300,12 +1300,15 @@ def plan_inputs(
             return "The named inputs contain a dependency cycle."
         visiting.add(uid)
         try:
-            if scope is not None:
-                scope.windows[uid] = None
             boundary = graph.reload_target(uid)
             if boundary != uid:
+                if scope is not None:
+                    scope.windows[uid] = None
                 if problem := window(Follow(boundary)):
                     return problem
+            elif mode == "reload":
+                # The operand plan reviews and schedules direct callbacks.
+                reload_operands[source] = None
             elif (inputs := graph.editor_inputs(uid)) is not None:
                 if not inputs:
                     return "This tool does not have recorded source inputs."
@@ -1319,11 +1322,9 @@ def plan_inputs(
             else:
                 # Native inputs share one evaluation. Only an editor whose update
                 # can outlive that evaluation needs a separate request first.
-                for editor in graph.blocking_editors((uid,), reload=mode == "reload"):
+                for editor in graph.blocking_editors((uid,), reload=False):
                     if editor not in live and (problem := window(Follow(editor))):
                         return problem
-                if mode == "reload":
-                    reload_operands[source] = None
             live.add(uid)
         finally:
             visiting.remove(uid)
