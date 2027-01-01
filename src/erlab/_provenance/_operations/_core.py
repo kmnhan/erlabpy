@@ -147,6 +147,13 @@ def _inline_python_step(
         return None
     lines = []
     for stmt in module.body:
+        if isinstance(stmt, ast.Import):
+            source = ast.unparse(stmt)
+            name = stmt.names[0].asname or stmt.names[0].name
+            if _REPLAY_FRAMEWORK_IMPORTS.get(name) != source or name in operands:
+                return None
+            lines.append(source)
+            continue
         if not isinstance(stmt, ast.Assign | ast.Expr):
             return None
         if isinstance(stmt, ast.Assign) and (

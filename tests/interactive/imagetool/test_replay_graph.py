@@ -77,6 +77,7 @@ from erlab._provenance._operations import (
     KspaceWorkFunctionOperation,
     ModelFitOperation,
     NormalizeOperation,
+    PythonOperation,
     QSelAggregationOperation,
     QSelOperation,
     RenameOperation,
@@ -1283,6 +1284,26 @@ def test_replay_graph_removes_only_unused_simple_seed_aliases(alias: str) -> Non
         _exec_generated_code(used_code, {"watched": data})["result"],
         data + data,
     )
+
+
+def test_notebook_reuses_import_for_a_python_step(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "scan.nc"
+    scan = xr.DataArray([-2.0, 1.0, 4.0], dims="x")
+    scan.to_netcdf(path)
+    spec = compose_full_provenance(
+        _file_spec(path),
+        full_data(
+            PythonOperation(
+                code="import xarray as xr\nresult = xr.where(data < 0, 0, data)"
+            )
+        ),
+    )
+    assert spec is not None
+    code = typing.cast("str", spec.display_code())
+    result = _exec_generated_code(code)
+    xr.testing.assert_identical(result["derived"], xr.where(scan < 0, 0, scan))
+    assert code.count("import xarray as xr") == 1
+    assert not any(isinstance(stmt, ast.FunctionDef) for stmt in ast.parse(code).body)
 
 
 def test_notebook_inspection_does_not_need_a_working_array():
