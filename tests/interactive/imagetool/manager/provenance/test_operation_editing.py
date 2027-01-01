@@ -1942,7 +1942,7 @@ def test_manager_edit_bound_shift_rebinds_without_script_code(
 
 
 @pytest.fixture
-def managed_bound_shift(qtbot, manager_context):
+def managed_bound_shift(qtbot, manager_context, tmp_path):
     data = xr.DataArray(
         np.arange(15.0).reshape(3, 5),
         dims=("x", "eV"),
@@ -1952,11 +1952,11 @@ def managed_bound_shift(qtbot, manager_context):
     offsets = xr.DataArray(
         [0.0, 0.1, -0.1], dims="x", coords={"x": np.arange(3)}, name="offsets"
     )
+    path = tmp_path / "scan.nc"
+    data.to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
-        for values in (data, offsets):
-            manager.add_imagetool(
-                itool(values, manager=False, execute=False), show=False
-            )
+        open_netcdf_scans(qtbot, manager, [path])
+        manager.add_imagetool(itool(offsets, manager=False, execute=False), show=False)
         source = manager._node_for_target(0)
         offset = manager._node_for_target(1)
         dialog = imagetool_dialogs.ShiftDialog(source.slicer_area)
@@ -2056,11 +2056,13 @@ def test_native_shift_edit_uses_recorded_offset(
 
 @pytest.mark.parametrize("route", ["window", "menu", "badge", "badge_cancel"])
 def test_native_shift_reload_routes_keep_graph_recipe(
-    qtbot, managed_bound_shift, accept_dialog, route
+    qtbot, managed_bound_shift, accept_dialog, route, tmp_path
 ) -> None:
     manager, source, offset, result, data, offsets = managed_bound_shift
     graph = manager._operations.graph
     original_revision = graph.source_revision(result.uid)
+    new_scan = data + 10
+    new_scan.to_netcdf(tmp_path / "scan.nc", engine="h5netcdf")
     updated_offsets = offsets + 0.05
     offset.slicer_area.replace_source_data(updated_offsets)
     qtbot.wait_until(lambda: manager.dependency_status_for_uid(result.uid) == "changed")
@@ -2092,7 +2094,9 @@ def test_native_shift_reload_routes_keep_graph_recipe(
     xr.testing.assert_identical(
         result.current_source_data(),
         erlab.analysis.transform.shift(
-            data, -(offsets if cancelled else updated_offsets), along="eV"
+            new_scan if route in {"window", "menu"} else data,
+            -(offsets if cancelled else updated_offsets),
+            along="eV",
         ),
     )
 
@@ -3490,7 +3494,7 @@ def test_manager_interpolation_promotion_keeps_parent_source_binding(
         qtbot.wait_until(
             lambda: manager.dependency_status_for_uid(child.uid) == "changed"
         )
-        assert child.reload_source_data()
+        assert manager._operations.update(child.uid)
         updated = crop.apply((data + 10.0).interp_like(grid))
         xr.testing.assert_identical(child.data_for_role("source"), updated)
         xr.testing.assert_identical(
@@ -3502,7 +3506,7 @@ def test_manager_interpolation_promotion_keeps_parent_source_binding(
         qtbot.wait_until(
             lambda: manager.dependency_status_for_uid(child.uid) == "changed"
         )
-        assert child.reload_source_data()
+        assert manager._operations.update(child.uid)
         updated = crop.apply((data + 10.0).interp_like(data))
         xr.testing.assert_identical(child.data_for_role("source"), updated)
         xr.testing.assert_identical(

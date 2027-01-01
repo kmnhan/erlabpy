@@ -2916,9 +2916,7 @@ def test_manager_console_child_imagetool_access_tracks_provenance(
             timeout=5000,
         )
 
-        manager.tree_view.clearSelection()
-        select_tools(manager, [2])
-        manager.reload_selected()
+        assert manager._operations.update(derived_uid)
         xr.testing.assert_identical(
             manager.get_imagetool(2).slicer_area.data,
             updated_child - data1,
@@ -3331,7 +3329,7 @@ def test_console_result_updates_without_a_disk_source(
             timeout=5000,
         )
 
-        assert derived.slicer_area.reloadable
+        assert not derived.slicer_area.reloadable
         menu_bar = typing.cast("typing.Any", derived.menuBar())
         menu_bar._file_menu_visibility()
         assert not derived.slicer_area.reload_act.isVisible()
@@ -3348,7 +3346,7 @@ def test_console_result_updates_without_a_disk_source(
         InteractiveShell.clear_instance()
 
 
-def test_manager_console_derived_reload_reapplies_filter(
+def test_manager_console_update_reapplies_filter(
     qtbot,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -3384,7 +3382,7 @@ def test_manager_console_derived_reload_reapplies_filter(
             timeout=5000,
         )
 
-        derived.slicer_area.reload()
+        assert manager._operations.update(derived_uid)
         qtbot.wait_until(
             lambda: manager.dependency_status_for_uid(derived_uid) == "current",
             timeout=5000,
@@ -3806,7 +3804,7 @@ def test_manager_concat_can_replace_source_tool_and_preserve_children(
             ),
             timeout=5000,
         )
-        assert replacement_wrapper.reload_source_data()
+        assert manager._operations.update(replacement_wrapper.uid)
         updated_expected = xr.concat(
             [data0, updated_data1],
             dim="concat_dim",
@@ -4013,7 +4011,7 @@ def test_manager_concat_uses_unfiltered_source_data(
             operation,
             emit_edited=True,
         )
-        manager.get_imagetool(2).slicer_area.reload()
+        assert manager._operations.update(concat_wrapper.uid)
         xr.testing.assert_identical(manager.get_imagetool(2).slicer_area.data, expected)
         assert manager.dependency_status_for_uid(concat_wrapper.uid) == "current"
 
@@ -4023,7 +4021,7 @@ def test_manager_concat_uses_unfiltered_source_data(
             lambda: manager.dependency_status_for_uid(concat_wrapper.uid) == "changed",
             timeout=5000,
         )
-        manager.get_imagetool(2).slicer_area.reload()
+        assert manager._operations.update(concat_wrapper.uid)
         updated_expected = xr.concat(
             [updated_data0, data1],
             dim="concat_dim",
@@ -4039,7 +4037,7 @@ def test_manager_concat_uses_unfiltered_source_data(
         assert manager.dependency_status_for_uid(concat_wrapper.uid) == "current"
 
 
-def test_manager_displayed_script_inputs_track_and_reload_filters(
+def test_manager_displayed_script_inputs_track_filter_changes(
     qtbot,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -4090,7 +4088,7 @@ def test_manager_displayed_script_inputs_track_and_reload_filters(
             lambda: manager.dependency_status_for_uid(derived_wrapper.uid) == "changed",
             timeout=5000,
         )
-        manager.get_imagetool(2).slicer_area.reload()
+        assert manager._operations.update(derived_wrapper.uid)
         xr.testing.assert_identical(
             manager.get_imagetool(2).slicer_area.data,
             data0 + data1,
@@ -4098,7 +4096,7 @@ def test_manager_displayed_script_inputs_track_and_reload_filters(
         assert manager.dependency_status_for_uid(derived_wrapper.uid) == "current"
 
 
-def test_manager_reload_script_inputs_replaces_compatible_and_preserves_cursor(
+def test_manager_script_update_preserves_cursor(
     qtbot,
     accept_dialog,
     manager_context: Callable[
@@ -4196,6 +4194,7 @@ def test_manager_reload_script_inputs_replaces_compatible_and_preserves_cursor(
 
 def test_manager_reload_script_inputs_normalizes_derived_1d_stack_dim(
     qtbot,
+    tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -4209,8 +4208,9 @@ def test_manager_reload_script_inputs_normalizes_derived_1d_stack_dim(
 
     with manager_context() as manager:
         manager.show()
-        itool([data], manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+        path = tmp_path / "scan.nc"
+        data.to_netcdf(path, engine="h5netcdf")
+        open_netcdf_scans(qtbot, manager, [path])
         assert (
             show_legacy_script_result(
                 manager,
@@ -4228,12 +4228,8 @@ def test_manager_reload_script_inputs_normalizes_derived_1d_stack_dim(
         derived.slicer_area.array_slicer.set_indices(0, [2, 0], update=False)
         before_token = manager._tool_graph.root_wrappers[1].snapshot_token
         updated = data + 10.0
-        manager.get_imagetool(0).slicer_area.replace_source_data(updated)
+        updated.to_netcdf(path, engine="h5netcdf")
         derived_uid = manager._tool_graph.root_wrappers[1].uid
-        qtbot.wait_until(
-            lambda: manager.dependency_status_for_uid(derived_uid) == "changed",
-            timeout=5000,
-        )
 
         monkeypatch.setattr(
             manager._lineage_controller,
@@ -4257,17 +4253,17 @@ def test_manager_reload_script_inputs_normalizes_derived_1d_stack_dim(
 
 
 def test_manager_reload_script_reports_runtime_error(
-    accept_dialog, manager_context
+    qtbot, tmp_path, accept_dialog, manager_context
 ) -> None:
     data = xr.DataArray(np.arange(9.0).reshape(3, 3), dims=("x", "y"))
     with manager_context() as manager:
-        source = manager.add_imagetool(
-            itool(data, manager=False, execute=False), show=False
-        )
+        path = tmp_path / "scan.nc"
+        data.to_netcdf(path, engine="h5netcdf")
+        open_netcdf_scans(qtbot, manager, [path])
         target = show_legacy_script_result(
             manager,
             data.copy(deep=True),
-            (source,),
+            (0,),
             operation_label="Select a point",
             operation_code="derived = data_0.isel(not_a_dim=0)",
         )
@@ -4288,7 +4284,7 @@ def test_manager_reload_script_reports_runtime_error(
 
 
 def test_reload_unapproved_script_keeps_the_original_result(
-    manager_context, monkeypatch
+    qtbot, tmp_path, manager_context, monkeypatch
 ) -> None:
     from erlab.interactive._code_trust import untrusted_document_trust
     from erlab.interactive.imagetool.manager._workspace._trust import (
@@ -4297,18 +4293,17 @@ def test_reload_unapproved_script_keeps_the_original_result(
 
     data = xr.DataArray(np.arange(9.0).reshape(3, 3), dims=("x", "y"))
     with manager_context() as manager:
-        source = manager.add_imagetool(
-            itool(data, manager=False, execute=False), show=False
-        )
+        path = tmp_path / "scan.nc"
+        data.to_netcdf(path, engine="h5netcdf")
+        open_netcdf_scans(qtbot, manager, [path])
         target = show_legacy_script_result(
             manager,
             data * 2,
-            (source,),
+            (0,),
             operation_label="Double",
             operation_code="derived = data_0 * 2",
         )
-        manager.get_imagetool(source).slicer_area.replace_source_data(data + 1)
-        manager._flush_idle_work(force=True)
+        (data + 1).to_netcdf(path, engine="h5netcdf")
         node = manager._node_for_target(target)
         token = node.snapshot_token
         inventory = current_workspace_code_trust_manifest(manager)
@@ -4327,6 +4322,7 @@ def test_reload_unapproved_script_keeps_the_original_result(
 
 def test_manager_reload_script_inputs_use_physical_nonuniform_dims(
     qtbot,
+    tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -4341,8 +4337,9 @@ def test_manager_reload_script_inputs_use_physical_nonuniform_dims(
 
     with manager_context() as manager:
         manager.show()
-        itool([data], manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
+        path = tmp_path / "scan.nc"
+        data.to_netcdf(path, engine="h5netcdf")
+        open_netcdf_scans(qtbot, manager, [path])
         assert manager.get_imagetool(0).slicer_area.data.dims == ("x_idx", "y")
         assert (
             show_legacy_script_result(
@@ -4364,12 +4361,8 @@ def test_manager_reload_script_inputs_use_physical_nonuniform_dims(
         )
 
         updated = data + 10.0
-        manager.get_imagetool(0).slicer_area.replace_source_data(updated)
+        updated.to_netcdf(path, engine="h5netcdf")
         derived_uid = manager._tool_graph.root_wrappers[1].uid
-        qtbot.wait_until(
-            lambda: manager.dependency_status_for_uid(derived_uid) == "changed",
-            timeout=5000,
-        )
 
         monkeypatch.setattr(
             manager._lineage_controller,
@@ -4387,7 +4380,7 @@ def test_manager_reload_script_inputs_use_physical_nonuniform_dims(
         assert manager.dependency_status_for_uid(derived_uid) == "current"
 
 
-def test_manager_reload_script_inputs_rebuilds_live_nested_input(
+def test_manager_script_update_rebuilds_live_nested_input(
     qtbot,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -4435,9 +4428,7 @@ def test_manager_reload_script_inputs_rebuilds_live_nested_input(
             timeout=5000,
         )
 
-        manager.tree_view.deselect_all()
-        select_tools(manager, [3])
-        manager.reload_selected()
+        assert manager._operations.update(final_uid)
 
         xr.testing.assert_identical(
             manager.get_imagetool(3).slicer_area.data,
@@ -4461,7 +4452,7 @@ def test_manager_reload_script_inputs_rebuilds_live_nested_input(
         ]
 
 
-def test_manager_reload_script_inputs_after_workspace_roundtrip(
+def test_manager_script_update_after_workspace_roundtrip(
     qtbot,
     tmp_path: pathlib.Path,
     manager_context: Callable[
@@ -4529,7 +4520,7 @@ def test_manager_reload_script_inputs_after_workspace_roundtrip(
         manager._update_actions()
         assert not manager.reload_action.isVisible()
         assert manager.source_update_action.isVisible()
-        manager.reload_selected()
+        assert manager._operations.update(derived_uid)
 
         xr.testing.assert_identical(
             manager.get_imagetool(2).slicer_area.data,
@@ -4541,6 +4532,7 @@ def test_manager_reload_script_inputs_after_workspace_roundtrip(
 
 def test_manager_reload_script_inputs_incompatible_prompt_paths(
     qtbot,
+    tmp_path,
     monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -4558,8 +4550,10 @@ def test_manager_reload_script_inputs_incompatible_prompt_paths(
 
     with manager_context() as manager:
         manager.show()
-        itool([data0, data1], manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+        path = tmp_path / "scan.nc"
+        data0.to_netcdf(path, engine="h5netcdf")
+        open_netcdf_scans(qtbot, manager, [path])
+        manager.add_imagetool(itool(data1, manager=False, execute=False), show=False)
         assert (
             show_legacy_script_result(
                 manager,
@@ -4573,7 +4567,7 @@ def test_manager_reload_script_inputs_incompatible_prompt_paths(
         qtbot.wait_until(lambda: manager.ntools == 3, timeout=5000)
 
         original = manager.get_imagetool(2).slicer_area.data.copy()
-        manager.get_imagetool(0).slicer_area.replace_source_data(shifted0)
+        shifted0.to_netcdf(path, engine="h5netcdf")
         manager.get_imagetool(1).slicer_area.replace_source_data(shifted1)
         manager.tree_view.deselect_all()
         select_tools(manager, [2])
@@ -4874,7 +4868,7 @@ def test_manager_reload_script_inputs_reuses_shared_recorded_file_prefix(
             assert load_count == command * (2 if different_options else 1)
 
 
-def test_manager_reload_script_inputs_missing_parent_uses_captured_input(
+def test_manager_script_update_uses_captured_input_for_missing_parent(
     qtbot,
     monkeypatch,
     manager_context: Callable[
@@ -4887,16 +4881,12 @@ def test_manager_reload_script_inputs_missing_parent_uses_captured_input(
         coords={"x": np.arange(2), "y": np.arange(2)},
     )
     data1 = data0 + 1.0
-    errors: list[tuple[str, str, str, str]] = []
     unavailable_reasons = _record_reload_unavailable_dialog(monkeypatch)
-
-    def _critical(
-        parent, title, text, informative_text="", detailed_text=None, buttons=None
-    ):
-        errors.append((title, text, informative_text, detailed_text or ""))
-        return QtWidgets.QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(erlab.interactive.utils.MessageDialog, "critical", _critical)
+    monkeypatch.setattr(
+        erlab.interactive.utils.MessageDialog,
+        "critical",
+        lambda *args, **kwargs: pytest.fail("Update reported an error"),
+    )
 
     with manager_context() as manager:
         manager.show()
@@ -4913,7 +4903,6 @@ def test_manager_reload_script_inputs_missing_parent_uses_captured_input(
             == 2
         )
         qtbot.wait_until(lambda: manager.ntools == 3, timeout=5000)
-        original = manager.get_imagetool(2).slicer_area.data.copy()
         wrapper = manager._tool_graph.root_wrappers[2]
         missing_input = wrapper.provenance_spec.script_inputs[1]
         assert missing_input.revision_id is not None
@@ -4922,18 +4911,19 @@ def test_manager_reload_script_inputs_missing_parent_uses_captured_input(
         )
 
         manager.remove_imagetool(1)
+        changed = data0 + 10.0
+        manager.get_imagetool(0).slicer_area.replace_source_data(changed)
         manager.tree_view.deselect_all()
         select_tools(manager, [2])
         manager._update_actions()
 
         assert not manager.reload_action.isVisible()
         assert manager.source_update_action.isVisible()
-        assert manager._operations.graph.reload_problem(wrapper.uid) is None
-        manager.reload_selected()
+        assert manager._operations.graph.reload_problem(wrapper.uid) is not None
+        assert manager._operations.update(wrapper.uid)
 
-        xr.testing.assert_identical(manager.get_imagetool(2).slicer_area.data, original)
+        xr.testing.assert_identical(wrapper.current_public_data(), changed - data1)
         assert not unavailable_reasons
-        assert not errors
 
 
 def test_manager_reload_helper_status_dialog_and_workspace_branches(
@@ -5389,7 +5379,7 @@ def test_manager_reload_self_replacement_uses_recorded_source(
         assert not graph.followed_entries(wrapper.uid)
 
 
-def test_manager_reload_raw_self_replacement_uses_captured_input(
+def test_manager_update_raw_self_replacement_uses_captured_input(
     qtbot,
     monkeypatch,
     manager_context: Callable[
@@ -5428,10 +5418,10 @@ def test_manager_reload_raw_self_replacement_uses_captured_input(
         manager.tree_view.deselect_all()
         select_tools(manager, [0])
         manager._update_actions()
-        assert manager._operations.graph.reload_problem(wrapper.uid) is None
+        assert manager._operations.graph.reload_problem(wrapper.uid) is not None
         assert not manager.reload_action.isVisible()
 
-        manager.reload_selected()
+        assert manager._operations.update(wrapper.uid)
 
         assert not unavailable_reasons
         xr.testing.assert_identical(manager.get_imagetool(0).slicer_area.data, expected)

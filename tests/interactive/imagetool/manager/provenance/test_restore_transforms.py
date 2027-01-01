@@ -641,7 +641,8 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
                 current.model_copy(update={"script_inputs": (source,)}),
             )
             (data + 250).to_netcdf(path, engine="h5netcdf", mode="w")
-            assert manager._lineage_controller._reload_target(target)
+            assert not node.reloadable
+            assert manager._operations.update(node.uid)
             xr.testing.assert_identical(
                 node.slicer_area._data,
                 source_spec.apply(data + 200).assign_attrs(later=True),
@@ -686,10 +687,10 @@ def test_revert_selection_after_closed_source_reloads_uses_latest_raw_checkpoint
         xr.testing.assert_identical(
             node.slicer_area._data, (data + 200).isel(x=slice(1, 3))
         )
-        # The next reload must respect both direct pins and pins in a
-        # saved input, regardless of how the workspace represented them.
+        # Both direct and nested pins keep the last accepted scan.
         (data + 400).to_netcdf(path, engine="h5netcdf", mode="w")
-        assert manager._lineage_controller._reload_target(node.index)
+        assert node.reloadable is (pin_at is None)
+        assert manager._operations.update(node.uid, reload=pin_at is None)
         xr.testing.assert_identical(
             node.slicer_area._data,
             (data + (400 if pin_at is None else 200)).isel(x=slice(1, 3)),
@@ -1186,7 +1187,8 @@ def test_exact_selected_checkpoint_revert_keeps_pin_without_replaying_fit(
         }
         (data + 100).to_netcdf(path, engine="h5netcdf", mode="w")
         for node in nodes:
-            assert manager._lineage_controller._reload_target(node.index)
+            assert not node.reloadable
+            assert manager._operations.update(node.uid)
             xr.testing.assert_identical(node.slicer_area._data, selected)
 
 
@@ -2170,7 +2172,7 @@ def test_manager_transform_launch_modes_refresh_nested_and_detached(
 
 @pytest.mark.parametrize("unavailable", [True, False])
 def test_reload_reads_a_deferred_result_once_before_publication(
-    monkeypatch, manager_context, unavailable
+    monkeypatch, manager_context, tmp_path, unavailable
 ) -> None:
     import dask.array as da
     from dask import delayed
@@ -2192,16 +2194,16 @@ def test_reload_reads_a_deferred_result_once_before_publication(
 
     output = data.copy(data=da.from_delayed(read(), shape=data.shape, dtype=float))
     output = output.chunk({"y": 2})
+    path = tmp_path / "scan.nc"
+    data.to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
         store = manager._provenance_revisions
-        raw = store.add(data)
+        raw = store.add(data, _manager_replay_file_spec(path))
         spec = script(
             start_label="Recorded input",
             primary_input="raw",
             active_name="raw",
-            script_inputs=(
-                ScriptInput(name="raw", revision_id=raw, follow_source=False),
-            ),
+            script_inputs=(ScriptInput(name="raw", revision_id=raw),),
         )
         index = manager.add_imagetool(
             erlab.interactive.imagetool.ImageTool(data),
@@ -2242,7 +2244,7 @@ def test_reload_reads_a_deferred_result_once_before_publication(
 
 @pytest.mark.parametrize("choice", ["cancel", "new", "replace", "failed_new"])
 def test_reloaded_fallback_captures_exist_before_publication(
-    qtbot, monkeypatch, manager_context, choice: str
+    monkeypatch, manager_context, tmp_path, choice: str
 ) -> None:
     current = xr.DataArray(
         np.zeros((2, 2)), dims=("x", "y"), coords={"x": [0.0, 1.0], "y": [0.0, 1.0]}
@@ -2252,16 +2254,16 @@ def test_reloaded_fallback_captures_exist_before_publication(
         dims=("x", "y"),
         coords={"x": [10.0, 11.0], "y": [10.0, 11.0, 12.0]},
     )
+    path = tmp_path / "scan.nc"
+    current.to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
         store = manager._provenance_revisions
-        raw = store.add(expected)
+        raw = store.add(current, _manager_replay_file_spec(path))
         fallback = script(
             start_label="Recorded input",
             primary_input="raw",
             active_name="raw",
-            script_inputs=(
-                ScriptInput(name="raw", revision_id=raw, follow_source=False),
-            ),
+            script_inputs=(ScriptInput(name="raw", revision_id=raw),),
         )
         spec = script(
             start_label="Recorded result",
@@ -2306,6 +2308,7 @@ def test_reloaded_fallback_captures_exist_before_publication(
                             observed.append(revision_id)
 
         manager._sigReloadLinkers.connect(check_published_inputs)
+        expected.to_netcdf(path, engine="h5netcdf")
         initial = store.revision_ids
         accepted = manager._lineage_controller._reload_target(index)
         if choice in {"cancel", "failed_new"}:

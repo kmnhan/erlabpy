@@ -410,13 +410,13 @@ def test_replace_after_close_keeps_the_last_input(
         path = tmp_path / "closed.itws"
         workspace.saving._save_workspace_document(path)
         _open(manager, path)
-        assert manager._operations.update(result.uid, reload=True)
+        assert manager._operations.update(result.uid)
         xr.testing.assert_identical(tools[1].data, before.thin(eV=2))
 
 
 @pytest.mark.parametrize("reset_filter", [False, True])
 @pytest.mark.parametrize("reopen", [False, True])
-def test_reload_uses_last_display_of_removed_scan(
+def test_update_uses_last_display_of_removed_scan(
     manager_context,
     unsigned_console_workspace,
     monkeypatch,
@@ -454,7 +454,7 @@ def test_reload_uses_last_display_of_removed_scan(
         select_tools(manager, [1])
         manager._update_info()
         assert not manager.reload_action.isVisible()
-        manager.reload_selected()
+        assert manager._operations.update(manager._node_for_target(1).uid)
         xr.testing.assert_identical(
             manager._node_for_target(1).current_public_data(), expected
         )
@@ -997,7 +997,7 @@ def test_released_interpolation_edit_uses_saved_grid(
         assert manager.dependency_status_for_uid(edited.uid) == "missing"
 
 
-def test_released_workspace_reloads_only_the_imported_scan(
+def test_released_workspace_updates_only_the_imported_scan(
     tmp_path, manager_context
 ) -> None:
     path = _released_workspace(tmp_path, "v3.30.1-missing-input")
@@ -1012,7 +1012,7 @@ def test_released_workspace_reloads_only_the_imported_scan(
         manager.get_imagetool(scan.index).slicer_area.replace_source_data(
             scan.current_source_data() + 100
         )
-        assert manager._lineage_controller._reload_target(result.index)
+        assert manager._operations.update(result.uid)
         xr.testing.assert_identical(result.current_source_data(), unchanged + 100)
         xr.testing.assert_identical(original.current_source_data(), unchanged)
         assert result.provenance_spec.replay_inputs[1] == grid

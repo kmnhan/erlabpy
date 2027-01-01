@@ -2598,13 +2598,10 @@ def test_failed_live_input_reload_does_not_detach_to_recorded_fallback(
         qtbot.wait_until(lambda: source.source_state == "stale", timeout=5000)
         qtbot.wait_until(lambda: downstream.source_state == "stale", timeout=5000)
         original = downstream.tool_data
-        monkeypatch.setattr(
-            manager._child_node(source_uid),
-            "reload_source_data",
-            lambda: False,
-        )
-
+        problems = []
+        monkeypatch.setattr(manager._operations, "show_reload_problem", problems.append)
         assert not manager._child_node(downstream_uid).reload_source_data()
+        assert problems
         assert downstream.source_state == "stale"
         assert downstream.update_calls == 0
         assert downstream.script_inputs[0].node_uid == source_uid
@@ -2961,7 +2958,7 @@ def test_managed_input_reload_uses_live_data_without_code_authorization(
         assert tool.source_state == "fresh"
 
 
-def test_manager_reload_ignores_unreachable_unsafe_live_input_fallback(
+def test_manager_update_ignores_unreachable_unsafe_live_input_fallback(
     qtbot,
     monkeypatch,
     manager_context: Callable[
@@ -3024,7 +3021,6 @@ def test_manager_reload_ignores_unreachable_unsafe_live_input_fallback(
         monkeypatch.setattr(controller, "issue_code_execution_capability", authorize)
 
         derived_node = manager._node_for_target(2)
-        assert manager._operations.graph.reload_problem(derived_node.uid) is None
         updated_left = left + 100.0
         with qtbot.wait_signal(manager._sigDataReplaced):
             replace_data(0, updated_left)
@@ -3033,7 +3029,7 @@ def test_manager_reload_ignores_unreachable_unsafe_live_input_fallback(
             timeout=5000,
         )
 
-        assert derived_node.reload_source_data()
+        assert manager._operations.update(derived_node.uid)
         xr.testing.assert_identical(
             derived_node.current_public_data().rename(None),
             (updated_left + right).rename(None),
@@ -3096,7 +3092,7 @@ def test_managed_input_recorded_fallback_tracks_nested_live_dependency(
             ref.source.entry_id
             for ref in manager._operations.graph.declared_inputs(child_uid)
         } == {"missing-node"}
-        assert manager._child_node(child_uid).reload_source_data()
+        assert manager._operations.update(child_uid)
         xr.testing.assert_identical(tool.tool_data, data + 1)
 
         refreshed_input = tool.script_inputs[0]
@@ -3169,7 +3165,7 @@ def test_live_managed_input_fallback_includes_source_transform(
         xr.testing.assert_identical(rebuilt["data"], expected)
 
 
-def test_detached_managed_input_reloads_from_owner_snapshot(
+def test_detached_managed_input_updates_from_owner_snapshot(
     qtbot,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -3232,7 +3228,7 @@ def test_detached_managed_input_reloads_from_owner_snapshot(
             timeout=5000,
         )
 
-        assert data_node.reload_source_data()
+        assert manager._operations.update(data_node.uid)
         xr.testing.assert_equal(
             data_node.current_public_data().rename(None),
             (data + updated_shift).rename(None),
@@ -3328,7 +3324,7 @@ def test_detached_derived_input_ignores_frozen_fallback_dependencies(
             lambda: manager.dependency_status_for_uid(derived_node.uid) == "changed",
             timeout=5000,
         )
-        assert derived_node.reload_source_data()
+        assert manager._operations.update(derived_node.uid)
         xr.testing.assert_equal(
             derived_node.current_public_data().rename(None),
             (derived + updated_shift).rename(None),
@@ -3378,8 +3374,7 @@ def test_detached_replacement_uses_captured_revision_without_owner_seed(
         )
         xr.testing.assert_equal(node.current_public_data().rename(None), data + 1)
         assert node.provenance_spec == spec
-        assert manager._operations.graph.reload_problem(node.uid) is None
-        assert node.reload_source_data()
+        assert manager._operations.update(node.uid)
         xr.testing.assert_equal(node.current_public_data().rename(None), data + 1)
 
 
@@ -3544,7 +3539,7 @@ def test_managed_input_auto_refresh_uses_fresh_live_script_source(
             timeout=5000,
         )
 
-        manager.get_imagetool(2).slicer_area.reload()
+        assert manager._operations.update(source.uid)
         expected = updated + other
         qtbot.wait_until(
             lambda: tool.source_state == "fresh" and tool.tool_data.equals(expected),
@@ -3714,7 +3709,7 @@ def test_hidden_programs_follow_the_full_chain_before_first_use(
         assert graph.is_stale(middle.uid)
         assert graph.is_stale(output.uid)
         assert graph.dependency_status(output.uid) == "changed"
-        manager.reload_selected()
+        assert manager._operations.update(output.uid)
         xr.testing.assert_identical(output.current_public_data(), (scan + 10) * 4)
         assert graph.dependency_status(output.uid) == "current"
 
@@ -3750,7 +3745,7 @@ def test_closed_input_of_hidden_program_before_first_update(
         tools[1].replace(scan * 2 + 20)
         result = _reopen_history(manager, index, tmp_path / "closed.itws")
         xr.testing.assert_identical(result.current_public_data(), scan * 3)
-        manager.reload_selected()
+        assert manager._operations.update(result.uid)
         expected = (scan if fixed else scan + 100) + (scan * 2 + 20)
         xr.testing.assert_identical(result.current_public_data(), expected)
         manager.remove_imagetool(index)
@@ -3782,7 +3777,7 @@ def test_chunk_preserves_legacy_script_inputs(manager_context, tmp_path, fixed):
         manager.remove_imagetool(1)
         node = _reopen_history(manager, target, tmp_path / "chunks.itws")
         manager.get_imagetool(0).slicer_area.replace_source_data(original * 2)
-        assert node.reload_source_data()
+        assert manager._operations.update(node.uid)
         # A fixed operand keeps the original value. A followed window
         # supplies its last value even if it closed before the first refresh.
         expected = (original * 2 + (other if fixed else other * 10)).chunk({"x": 2})
@@ -3791,19 +3786,14 @@ def test_chunk_preserves_legacy_script_inputs(manager_context, tmp_path, fixed):
         xr.testing.assert_identical(actual, expected)
 
 
+@pytest.mark.parametrize("group", [False, True], ids=["direct", "selected"])
 def test_managed_input_reload_refreshes_script_source_once(
-    qtbot,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    data = xr.DataArray([1.0, 2.0], dims="x")
-    other = xr.DataArray([10.0, 20.0], dims="x")
-
+    qtbot, tmp_path, manager_context, group
+):
     with manager_context() as manager:
-        manager.show()
-        itool([data, other], manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+        other = _open_scan(manager, qtbot, tmp_path / "other.nc")
+        data = (other + 10).rename("data")
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
         source_index = show_legacy_script_result(
             manager,
             data + other,
@@ -3811,57 +3801,61 @@ def test_managed_input_reload_refreshes_script_source_once(
             operation_label="Add inputs",
             operation_code="derived = data_0 + data_1",
         )
-        assert source_index == 2
-        qtbot.wait_until(lambda: manager.ntools == 3, timeout=5000)
-
         consumer = _ManagedUnaryTool(data + other)
         consumer_uid = manager.add_childtool(
-            consumer,
-            script_inputs={"data": source_index},
-            show=False,
+            consumer, script_inputs={"data": source_index}, show=False
         )
         consumer.set_script_inputs(
-            consumer.script_inputs,
-            primary_input="data",
-            auto_update=True,
+            consumer.script_inputs, primary_input="data", auto_update=True
         )
-
-        updated = data + 100.0
+        if group:
+            descendant = _ManagedUnaryTool(consumer.tool_data)
+            descendant_uid = manager.add_childtool(
+                descendant, script_inputs={"data": consumer_uid}, show=False
+            )
+        updated = data + 100
         with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(0, updated)
+            replace_data(1, updated)
         source = manager._node_for_target(source_index)
         qtbot.wait_until(
-            lambda: manager.dependency_status_for_uid(source.uid) == "changed",
-            timeout=5000,
+            lambda: manager.dependency_status_for_uid(source.uid) == "changed"
         )
-
-        assert manager._child_node(consumer_uid).reload_source_data()
+        if group:
+            manager.tree_view.selectionModel().clearSelection()
+            select_tools(manager, [source_index])
+            select_child_tool(manager, descendant_uid)
+            manager.reload_selected()
+        else:
+            assert manager._child_node(consumer_uid).reload_source_data()
         wait_for_idle_work(qtbot, manager)
-        xr.testing.assert_equal(consumer.tool_data, updated + other)
-        assert consumer.update_calls == 1
+        for tool in (consumer, descendant) if group else (consumer,):
+            assert tool.source_state == "fresh"
+            xr.testing.assert_equal(tool.tool_data, updated + other)
+            assert tool.update_calls == 1
 
 
-def test_managed_reload_resumes_after_deferred_script_result_input(
-    qtbot,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
+@pytest.mark.parametrize(
+    ("target", "change_memory"),
+    [
+        ("script", False),
+        ("script", True),
+        ("consumer", False),
+        ("consumer", True),
+        ("both_roles", False),
     ],
-) -> None:
-    data = xr.DataArray([1.0, 2.0], dims="x", name="data")
-    weights = xr.DataArray([10.0, 20.0], dims="x", name="weights")
-
+)
+def test_managed_reload_resumes_after_deferred_script_result_input(
+    qtbot, tmp_path, manager_context, monkeypatch, change_memory, target
+):
+    path = tmp_path / "weights.nc"
     with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-        for value in (data, weights):
-            root = itool(value, manager=False, execute=False)
-            assert isinstance(root, erlab.interactive.imagetool.ImageTool)
-            manager.add_imagetool(root, show=False)
-
+        weights = _open_scan(manager, qtbot, path)
+        data = (weights + 10).rename("data")
+        manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
         source = _DeferredManagedSumTool(data + weights)
         source_uid = manager.add_childtool(
             source,
-            script_inputs={"data": 0, "weights": 1},
+            script_inputs={"data": 1, "weights": 0},
             show=False,
         )
         source.set_script_inputs(
@@ -3869,40 +3863,45 @@ def test_managed_reload_resumes_after_deferred_script_result_input(
             primary_input="data",
             auto_update=False,
         )
-        source_input = manager._lineage_controller._script_input_for_node(
-            manager._child_node(source_uid),
-            name="data",
-        )
-        source_input = source_input.model_copy(
-            update={
-                "provenance_spec": script(
-                    start_label="Create recorded fallback",
-                    seed_code="data = xr.DataArray([-1.0, -2.0], dims='x')",
-                    active_name="data",
-                ).model_dump(mode="json")
-            }
-        )
-        derived_spec = script(
-            ScriptCodeOperation(
-                label="Increment managed input",
-                code="derived = data + 1.0",
-            ),
-            start_label="Start from managed input",
-            active_name="derived",
-            script_inputs=(source_input,),
-        )
-        derived = itool(source.tool_data + 1.0, manager=False, execute=False)
-        assert isinstance(derived, erlab.interactive.imagetool.ImageTool)
-        derived_index = manager.add_imagetool(
-            derived,
-            show=False,
-            provenance_spec=derived_spec,
-        )
-        derived_node = manager._node_for_target(derived_index)
+
+        def add_script(role):
+            source_input = manager._lineage_controller._script_input_for_node(
+                manager._child_node(source_uid), name="data", data_role=role
+            )
+            fallback = script(
+                start_label="Create recorded fallback",
+                seed_code="data = xr.DataArray([-1.0, -2.0], dims='x')",
+                active_name="data",
+            )
+            derived_spec = script(
+                ScriptCodeOperation(
+                    label="Increment managed input", code="derived = data + 1.0"
+                ),
+                start_label="Start from managed input",
+                active_name="derived",
+                script_inputs=(
+                    source_input.model_copy(
+                        update={"provenance_spec": fallback.model_dump(mode="json")}
+                    ),
+                ),
+            )
+            index = manager.add_imagetool(
+                itool(source.tool_data + 1.0, manager=False, execute=False),
+                show=False,
+                provenance_spec=derived_spec,
+            )
+            return manager._node_for_target(index)
+
+        derived_node = add_script("displayed")
+        scripts = [derived_node]
+        if target == "both_roles":
+            scripts.append(add_script("source"))
+            for node in scripts:
+                manager._operations.observe(node)
         consumer = _ManagedUnaryTool(derived_node.current_public_data())
         consumer_uid = manager.add_childtool(
             consumer,
-            script_inputs={"data": derived_index},
+            script_inputs={"data": derived_node.index},
             show=False,
         )
         consumer.set_script_inputs(
@@ -3911,33 +3910,60 @@ def test_managed_reload_resumes_after_deferred_script_result_input(
             auto_update=False,
         )
 
-        updated = (data + 100.0).rename("data")
-        with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(0, updated)
-        qtbot.wait_until(lambda: source.source_state == "stale", timeout=5000)
+        updated = data
+        if change_memory:
+            updated = (data + 100.0).rename("data")
+            with qtbot.wait_signal(manager._sigDataReplaced):
+                replace_data(1, updated)
+            qtbot.wait_until(lambda: source.source_state == "stale", timeout=5000)
+        latest_weights = weights + 30
+        latest_weights.to_netcdf(path, engine="h5netcdf")
+        reads = _track_scan_reads(manager, monkeypatch)
+        reviews = []
 
-        assert not manager._child_node(consumer_uid).reload_source_data()
+        def confirm(windows, files):
+            reviews.append((tuple(files), reads.copy()))
+            return True
+
+        monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        graph = manager._operations.graph
+        manager.tree_view.clearSelection()
+        if target == "consumer":
+            requested = (consumer_uid,)
+            select_child_tool(manager, consumer_uid)
+        else:
+            requested = tuple(node.uid for node in scripts)
+            select_tools(manager, [node.index for node in scripts])
+        assert graph.reload_preview(requested) == (str(path),) * len(requested)
+        if len(requested) > 1:
+            assert graph.reload_preview(requested[::-1]) == (str(path), str(path))
+        manager._update_actions()
+        assert manager.reload_action.isVisible()
+        assert manager.reload_action.isEnabled()
+        manager.reload_action.trigger()
+        assert reviews == [((str(path),), [])]
         assert source.pending_inputs is not None
-        # The native intermediate resumes in the same plan as the consumer.
-        assert manager._operations.graph.source_refresh_queued(source_uid, consumer_uid)
+        xr.testing.assert_identical(source.pending_inputs["weights"], latest_weights)
+        assert graph.source_refresh_queued(source_uid, requested[0])
         assert consumer.update_calls == 0
 
         source.finish_deferred_update()
 
-        expected = updated + weights + 1.0
-        qtbot.wait_until(
-            lambda: (
-                consumer.source_state == "fresh" and consumer.tool_data.equals(expected)
-            ),
-            timeout=5000,
-        )
-        xr.testing.assert_identical(source.tool_data, updated + weights)
-        xr.testing.assert_identical(derived_node.current_public_data(), expected)
-        xr.testing.assert_identical(consumer.tool_data, expected)
-        assert consumer.update_calls == 1
-        assert derived_node.provenance_spec is not None
-        assert derived_node.provenance_spec.replay_inputs[0].node_uid == source_uid
-        assert not manager._operations.graph.has_pending_refreshes
+        expected = updated + latest_weights + 1.0
+        qtbot.wait_until(lambda: derived_node.current_public_data().equals(expected))
+        xr.testing.assert_identical(source.tool_data, updated + latest_weights)
+        for node in scripts:
+            xr.testing.assert_identical(node.current_public_data(), expected)
+            assert node.provenance_spec is not None
+            assert node.provenance_spec.replay_inputs[0].node_uid == source_uid
+        if target == "consumer":
+            qtbot.wait_until(lambda: consumer.source_state == "fresh")
+            xr.testing.assert_identical(consumer.tool_data, expected)
+        else:
+            xr.testing.assert_identical(consumer.tool_data, data + weights + 1.0)
+        assert reads == [str(path)]
+        assert consumer.update_calls == int(target == "consumer")
+        assert not graph.has_pending_refreshes
 
 
 def test_managed_multi_input_reload_refreshes_all_file_sources_once(
@@ -4718,6 +4744,37 @@ def test_reload_mixed_file_and_memory_inputs(
             xr.testing.assert_identical(tool._input_weights, inputs[right])
 
 
+def test_native_reload_requires_a_file_for_each_selected_result(
+    manager_context, qtbot, tmp_path, monkeypatch
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
+    path = tmp_path / "scan.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        weights = (scan + 10).rename("weights")
+        manager.add_imagetool(itool(weights, manager=False, execute=False), show=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[1] * 2, manager=True, execute=False)
+        tools.itool(tools[0] + tools[2], manager=True, execute=False)
+        memory, mixed = tools[2].uid, tools[3].uid
+        graph = manager._operations.graph
+        before = [graph.current_revision(tools[i].uid) for i in range(4)]
+        (scan + 100).to_netcdf(path, engine="h5netcdf")
+        reads = _track_scan_reads(manager, monkeypatch)
+        monkeypatch.setattr(manager._operations, "show_reload_problem", lambda _: None)
+
+        assert graph.reload_preview((memory, mixed)) == (None, str(path))
+        assert graph.reload_problem(memory) is not None
+        assert graph.request_reloads((memory,)) == (False, False)
+        for targets in ((memory, mixed), (mixed, memory)):
+            assert graph.request_reloads(
+                targets, confirm=lambda *_: pytest.fail("No file for the weights")
+            ) == (False, False)
+        assert not reads
+        assert [graph.current_revision(tools[i].uid) for i in range(4)] == before
+
+
 def test_callback_reload_requires_a_file_only_for_the_requested_result(
     manager_context, qtbot, tmp_path, monkeypatch, accept_dialog
 ):
@@ -4737,6 +4794,15 @@ def test_callback_reload_requires_a_file_only_for_the_requested_result(
         parent._tool_file_menu.aboutToShow.emit()
         assert not parent.reload_data_action.isEnabled()
         assert graph.reload_problem(uid) is not None
+        source = manager._node_for_target(0).uid
+        with monkeypatch.context() as patch:
+            patch.setattr(manager._operations, "show_reload_problem", lambda _: None)
+            assert graph.request_reloads((uid,)) == (False, False)
+            for targets in ((source, uid), (uid, source)):
+                graph.request_reloads(
+                    targets, confirm=lambda *_: pytest.fail("No file for this tool")
+                )
+
         path.unlink()
         issue = graph.reload_problem(target)
         assert issue is not None
@@ -4755,75 +4821,7 @@ def test_callback_reload_requires_a_file_only_for_the_requested_result(
         xr.testing.assert_identical(tool.tool_data, weights + updated)
 
 
-def test_selected_upstream_reload_updates_managed_descendant_once(
-    qtbot,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    data = xr.DataArray([1.0, 2.0], dims="x")
-    other = xr.DataArray([10.0, 20.0], dims="x")
-
-    with manager_context() as manager:
-        manager.show()
-        itool([data, other], manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
-        source_index = show_legacy_script_result(
-            manager,
-            data + other,
-            (0, 1),
-            operation_label="Add inputs",
-            operation_code="derived = data_0 + data_1",
-        )
-        assert source_index == 2
-        qtbot.wait_until(lambda: manager.ntools == 3, timeout=5000)
-
-        consumer = _ManagedUnaryTool(data + other)
-        consumer_uid = manager.add_childtool(
-            consumer,
-            script_inputs={"data": source_index},
-            show=False,
-        )
-        consumer.set_script_inputs(
-            consumer.script_inputs,
-            primary_input="data",
-            auto_update=True,
-        )
-        descendant = _ManagedUnaryTool(consumer.tool_data)
-        descendant_uid = manager.add_childtool(
-            descendant,
-            script_inputs={"data": consumer_uid},
-            show=False,
-        )
-
-        updated = data + 100.0
-        with qtbot.wait_signal(manager._sigDataReplaced):
-            replace_data(0, updated)
-        source = manager._node_for_target(source_index)
-        qtbot.wait_until(
-            lambda: manager.dependency_status_for_uid(source.uid) == "changed",
-            timeout=5000,
-        )
-
-        manager.tree_view.selectionModel().clearSelection()
-        select_tools(manager, [source_index])
-        select_child_tool(manager, descendant_uid)
-        manager.reload_selected()
-
-        expected = updated + other
-        qtbot.wait_until(
-            lambda: (
-                consumer.source_state == "fresh" and descendant.source_state == "fresh"
-            ),
-            timeout=5000,
-        )
-        xr.testing.assert_equal(consumer.tool_data, expected)
-        xr.testing.assert_equal(descendant.tool_data, expected)
-        assert consumer.update_calls == 1
-        assert descendant.update_calls == 1
-
-
-def test_managed_input_reload_cancellation_preserves_state(
+def test_managed_input_update_cancellation_preserves_state(
     qtbot,
     monkeypatch,
     manager_context: Callable[
@@ -4866,7 +4864,7 @@ def test_managed_input_reload_cancellation_preserves_state(
             _cancel_trust,
         )
 
-        assert not manager._child_node(child_uid).reload_source_data()
+        assert not manager._operations.update(child_uid)
         assert asked == [True]
         assert tool.source_state == "stale"
         xr.testing.assert_identical(tool.tool_data, data)
@@ -5810,19 +5808,37 @@ def test_manual_reload_waits_for_pending_callback(
         assert not manager._operations.graph.has_pending_refreshes
 
 
+@pytest.mark.parametrize("stale", [False, True], ids=["scan", "stale-calculation"])
 def test_callback_reload_previews_an_unopened_script_input(
-    manager_context, qtbot, tmp_path, monkeypatch
+    manager_context, qtbot, tmp_path, monkeypatch, stale
 ):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
+
     path = tmp_path / "scan.nc"
     with manager_context() as manager:
         scan = _open_scan(manager, qtbot, path)
-        index = _double_first_scan(manager, scan)
-        source, result = (manager._node_for_target(i).uid for i in (0, index))
-        tool = _ManagedUnaryTool(scan * 2)
+        tools = ToolsNamespace(manager)
+        if stale:
+            tools.itool(tools[0] * 2, manager=True, execute=False)
+            index = show_legacy_script_result(
+                manager,
+                scan * 4,
+                (1,),
+                operation_label="Double",
+                operation_code="derived = data_1 * 2",
+            )
+        else:
+            index = _double_first_scan(manager, scan)
+        tool = _ManagedUnaryTool(scan * 4 if stale else scan * 2)
         uid = manager.add_childtool(tool, script_inputs={"data": index}, show=False)
         graph = manager._operations.graph
+        windows = {uid, tools[0].uid, tools[index].uid}
+        if stale:
+            manager._node_for_target(0).name = "calibration"
+            assert graph.is_stale(tools[1].uid)
+            windows.add(tools[1].uid)
         reads = _track_scan_reads(manager, monkeypatch)
-        assert result not in graph
+        assert tools[index].uid not in graph
         assert graph.reload_preview((uid,)) == (str(path),)
         reviews = []
 
@@ -5831,7 +5847,7 @@ def test_callback_reload_previews_an_unopened_script_input(
             return False
 
         graph.request_reloads((uid,), confirm=cancel)
-        assert reviews == [({source, result, uid}, (str(path),))]
+        assert reviews == [(windows, (str(path),))]
         assert not reads
         assert tool.update_calls == 0
 
@@ -9462,16 +9478,17 @@ def test_imported_filtered_input_keeps_live_and_detached_selections(
         )
         manager._flush_idle_work(force=True)
         assert manager.dependency_status_for_uid(live.uid) == "changed"
-        assert live.reload_source_data()
+        assert manager._operations.update(live.uid)
         xr.testing.assert_identical(live.slicer_area.displayed_data, raw)
         before = current_workspace_code_trust_manifest(manager).entries
-        assert pinned.reload_source_data()
+        manager._operations.observe(pinned)
+        assert manager._operations.update(pinned.uid)
         xr.testing.assert_identical(pinned.slicer_area.displayed_data, saved)
         if resolved:
             (recorded,) = manager._operations.history_spec(pinned).replay_inputs
             assert recorded.parsed_source_spec() == selection(rows)
             assert recorded.resolved_revision_id == selected_id
-            # Reload admits the pinned program to the graph. The transposed
+            # Reading the pinned program admits it to the graph. The transposed
             # copy keeps its own approval at the original window.
             after = current_workspace_code_trust_manifest(manager).entries
             assert len(before) == len(after) == 2
@@ -10720,7 +10737,11 @@ def test_reload_a_closed_script_with_a_nested_file_input(
                 _reopen_history(manager, 1, tmp_path / "nested.itws")
             updated = scan + delta
             updated.to_netcdf(path, engine="h5netcdf")
-            manager.get_imagetool(1).slicer_area.reload()
+            node = manager._node_for_target(1)
+            assert manager._operations.graph.has_reload_file(node.uid) is (
+                source != "pinned"
+            )
+            assert manager._operations.update(node.uid, reload=source != "pinned")
             expected = scan if source == "pinned" else updated
             xr.testing.assert_identical(tools[1].data, expected * 2 + 4)
 
@@ -13189,6 +13210,8 @@ def test_external_selection_declared_before_first_read(manager_context, monkeypa
     [
         ("direct", "synchronous"),
         ("direct", "worker"),
+        ("direct", "memory"),
+        ("direct", "changed-memory"),
         ("direct", "rebind"),
         ("nested", "synchronous"),
         ("nested", "worker"),
@@ -13201,7 +13224,7 @@ def test_external_selection_declared_before_first_read(manager_context, monkeypa
         ("manager-with-result", "auto"),
     ],
 )
-def test_callback_reload_resumes_after_worker_with_second_file(
+def test_callback_reload_resumes_after_worker_with_second_input(
     manager_context, qtbot, tmp_path, monkeypatch, selection, mode
 ):
     from erlab._provenance._calculation import Calculation
@@ -13210,9 +13233,16 @@ def test_callback_reload_resumes_after_worker_with_second_file(
     scan = xr.DataArray(np.arange(20.0).reshape(4, 5), dims=("x", "y"), name="scan")
     weights = (scan * 2).rename("weights")
     scan.to_netcdf(path, engine="h5netcdf")
-    weights.to_netcdf(weights_path, engine="h5netcdf")
+    memory = mode in {"memory", "changed-memory"}
+    paths = [path] if memory else [path, weights_path]
+    if not memory:
+        weights.to_netcdf(weights_path, engine="h5netcdf")
     with manager_context() as manager:
-        open_netcdf_scans(qtbot, manager, [path, weights_path])
+        open_netcdf_scans(qtbot, manager, paths)
+        if memory:
+            manager.add_imagetool(
+                itool(weights, manager=False, execute=False), show=False
+            )
         manager.get_imagetool(0).slicer_area.images[0].open_in_dtool()
         source = manager._node_for_target(0)
         editor = source._childtool_indices[0]
@@ -13241,7 +13271,8 @@ def test_callback_reload_resumes_after_worker_with_second_file(
             windows.add(result_uid)
             total._set_source_auto_update(mode == "auto")
         (scan * 2).to_netcdf(path, engine="h5netcdf")
-        (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
+        if not memory:
+            (weights + 100).to_netcdf(weights_path, engine="h5netcdf")
         graph = manager._operations.graph
         reviews, jobs, errors = [], [], []
         reads = _track_scan_reads(manager, monkeypatch)
@@ -13277,15 +13308,18 @@ def test_callback_reload_resumes_after_worker_with_second_file(
             run()
             if mode == "changed-file":
                 (scan * 3).to_netcdf(path, engine="h5netcdf")
+            elif mode == "changed-memory":
+                with qtbot.wait_signal(manager._sigDataReplaced):
+                    replace_data(1, weights + 100)
             elif mode == "abort":
                 graph.abort_tool(job)
             elif mode == "rebind":
                 _rebind_weights_to_scan(manager, total)
             graph.finish_worker(job)
         manager._flush_idle_work(force=True)
-        assert reviews == [(windows, {str(path), str(weights_path)}, [])]
+        assert reviews == [(windows, set(map(str, paths)), [])]
         assert len(jobs) == int(mode != "synchronous")
-        if mode in {"changed-file", "abort", "rebind"}:
+        if mode in {"changed-file", "changed-memory", "abort", "rebind"}:
             if mode == "rebind":
                 assert total.script_inputs[1].node_uid == source.uid
                 assert source.uid in graph.live_sources(uid)
@@ -13300,8 +13334,8 @@ def test_callback_reload_resumes_after_worker_with_second_file(
         qtbot.wait_until(lambda: target.update_calls > 0)
         manager._flush_idle_work(force=True)
         assert not errors
-        assert sorted(reads) == sorted((str(path), str(weights_path)))
-        expected = (data * 2) + (weights + 100)
+        assert sorted(reads) == sorted(map(str, paths))
+        expected = (data * 2) + (weights if memory else weights + 100)
         if selection == "manager-with-result":
             xr.testing.assert_equal(fetch(2), data * 2 + 1)
         xr.testing.assert_identical(total.tool_data, expected)

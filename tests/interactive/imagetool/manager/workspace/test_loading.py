@@ -7052,9 +7052,10 @@ def test_failed_workspace_replacement_restores_standalone_app_backup(
 
 @pytest.mark.parametrize("follow_source", [False, True])
 def test_workspace_import_keeps_closed_sources_detached(
-    qtbot, tmp_path, manager_context, follow_source
+    tmp_path, manager_context, follow_source
 ) -> None:
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    offset = xr.ones_like(data)
     path = tmp_path / "closed-source.itws"
     with manager_context() as manager:
         source_index = manager.add_imagetool(
@@ -7065,15 +7066,21 @@ def test_workspace_import_keeps_closed_sources_detached(
         captured = manager._lineage_controller._script_input_for_node(
             source, name="data"
         ).model_copy(update={"follow_source": follow_source})
+        offset_index = manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(offset, _in_manager=True), show=False
+        )
+        live = manager._lineage_controller._script_input_for_node(
+            manager._node_for_target(offset_index), name="offset"
+        )
         derived_spec = script(
-            ScriptCodeOperation(label="Add one", code="derived = data + 1"),
+            ScriptCodeOperation(label="Add offset", code="derived = data + offset"),
             start_label="Calculation",
             primary_input="data",
             active_name="derived",
-            script_inputs=(captured,),
+            script_inputs=(captured, live),
         )
         derived_index = manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(data + 1, _in_manager=True),
+            erlab.interactive.imagetool.ImageTool(data + offset, _in_manager=True),
             show=False,
             provenance_spec=derived_spec,
         )
@@ -7089,13 +7096,20 @@ def test_workspace_import_keeps_closed_sources_detached(
                 ),
             ),
         )
-        manager.add_imagetool(
-            erlab.interactive.imagetool.ImageTool(data + 2, _in_manager=True),
+        final_index = manager.add_imagetool(
+            erlab.interactive.imagetool.ImageTool(data + offset + 1, _in_manager=True),
             show=False,
             provenance_spec=final_spec,
         )
         manager.remove_imagetool(source_index)
         manager._workspace_controller.saving._save_workspace_document(path)
+
+    def update_offset(manager, derived):
+        xr.testing.assert_identical(derived.current_source_data(), data + offset)
+        changed = offset + 4
+        manager.get_imagetool(offset_index).slicer_area.replace_source_data(changed)
+        assert manager._operations.update(derived.uid)
+        xr.testing.assert_identical(derived.current_source_data(), data + changed)
 
     unrelated = tmp_path / "unrelated.itws"
     with manager_context() as manager:
@@ -7108,18 +7122,17 @@ def test_workspace_import_keeps_closed_sources_detached(
         assert manager._workspace_controller.loading._load_workspace_file(
             path, replace=False, associate=False, mark_dirty=True, select=False
         )
-        derived = manager._node_for_target(1)
+        derived = manager._node_for_target(derived_index)
         closed = derived.provenance_spec.script_inputs[0]
         nested = (
-            manager._node_for_target(2)
+            manager._node_for_target(final_index)
             .provenance_spec.script_inputs[0]
             .parsed_provenance_spec()
         )
         assert closed.node_uid != source_uid
         assert closed.node_uid not in manager._tool_graph.nodes
         assert nested.script_inputs[0].node_uid == closed.node_uid
-        assert manager._lineage_controller._reload_target(1)
-        xr.testing.assert_identical(derived.current_source_data(), data + 1)
+        update_offset(manager, derived)
         xr.testing.assert_identical(
             manager._node_for_target(unrelated_index).current_source_data(), data + 100
         )
@@ -7128,11 +7141,10 @@ def test_workspace_import_keeps_closed_sources_detached(
     with manager_context() as manager:
         load = manager._workspace_controller.loading._load_workspace_file
         assert load(path, replace=True, associate=False, mark_dirty=False, select=False)
-        derived = manager._node_for_target(1)
+        derived = manager._node_for_target(derived_index)
         assert derived.provenance_spec.script_inputs[0].node_uid == source_uid
         assert load(
             unrelated, replace=False, associate=False, mark_dirty=True, select=False
         )
         assert source_uid not in manager._tool_graph.nodes
-        assert manager._lineage_controller._reload_target(1)
-        xr.testing.assert_identical(derived.current_source_data(), data + 1)
+        update_offset(manager, derived)

@@ -472,10 +472,7 @@ def test_watched_update_keeps_display_filter(manager_context, monkeypatch, metad
         xr.testing.assert_identical(result.slicer_area.displayed_data, normalized * 2)
         assert not graph.is_stale(result.uid)
 
-        current = graph.current_revision(root.uid)
-        assert manager._operations.update(result.uid, reload=True)
-        assert graph.current_revision(root.uid) == current
-        xr.testing.assert_identical(result.slicer_area.displayed_data, normalized * 2)
+        assert graph.reload_problem(result.uid) is not None
 
         revisions = {uid: graph.current_revision(uid) for uid in graph.entry_ids}
         retained = manager._provenance_revisions.revision_ids

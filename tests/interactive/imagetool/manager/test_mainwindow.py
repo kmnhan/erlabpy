@@ -127,6 +127,7 @@ from tests.interactive.imagetool.manager.helpers import (
     click_tree_view_pos,
     configure_goldtool_child,
     copy_full_code_for_uid,
+    open_netcdf_scans,
     select_child_tool,
     select_tools,
     trigger_menu_action,
@@ -10838,9 +10839,12 @@ def test_manager_interpolation_dialog_workspace_reload_and_target_refresh(
         name="scan",
     )
     target = data.isel(x=[0, 2], eV=[0, 2]).rename("reference")
+    path = tmp_path / "scan.nc"
+    data.to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
-        source_tool = itool(data, manager=False, execute=False)
-        source_index = manager.add_imagetool(source_tool, show=False)
+        open_netcdf_scans(qtbot, manager, [path])
+        source_index = 0
+        source_tool = manager.get_imagetool(source_index)
         target_index = manager.add_imagetool(
             itool(target, manager=False, execute=False), show=False
         )
@@ -11070,7 +11074,7 @@ def test_manager_interpolation_dialog_cancels_and_reports_creation_failure(
 
 
 @pytest.mark.parametrize("negate", [False, True])
-def test_manager_shift_dialog_child_and_manual_reload(
+def test_manager_shift_dialog_child_and_manual_update(
     qtbot,
     monkeypatch,
     tmp_path,
@@ -11195,14 +11199,12 @@ def test_manager_shift_dialog_child_and_manual_reload(
         xr.testing.assert_identical(fetch(child_uid), expected)
         check_copy(expected)
 
-        reloaded = erlab.analysis.transform.shift(
+        updated = erlab.analysis.transform.shift(
             data, -updated_shift if negate else updated_shift, along="eV"
         )
         manager.metadata_provenance_page.update_button.click()
-        xr.testing.assert_identical(fetch(child_uid), reloaded)
-        check_copy(reloaded)
-        assert child_node.reload_source_data()
-        xr.testing.assert_identical(fetch(child_uid), reloaded)
+        xr.testing.assert_identical(fetch(child_uid), updated)
+        check_copy(updated)
         assert manager.dependency_status_for_uid(child_uid) == "current"
 
         saved_revision = graph.source_revision(child_uid)
@@ -11233,9 +11235,9 @@ def test_manager_shift_dialog_child_and_manual_reload(
             shift_node.uid,
         ]
         assert manager.dependency_status_for_uid(child_uid) == "current"
-        xr.testing.assert_identical(fetch(child_uid), reloaded)
+        xr.testing.assert_identical(fetch(child_uid), updated)
 
-        check_copy(reloaded)
+        check_copy(updated)
 
 
 @pytest.mark.parametrize("auto", [False, True], ids=["refresh", "auto"])
@@ -11775,7 +11777,7 @@ def test_manager_shift_dialog_result_placements_and_cycle_preflight(
             lambda: manager.dependency_status_for_uid(source_node.uid) == "changed",
             timeout=5000,
         )
-        assert source_node.reload_source_data()
+        assert manager._operations.update(source_node.uid)
         xr.testing.assert_identical(
             fetch(0),
             erlab.analysis.transform.shift(data, -updated_shift, along="eV"),
@@ -11819,7 +11821,7 @@ def test_manager_shift_dialog_result_placements_and_cycle_preflight(
             lambda: manager.dependency_status_for_uid(source_node.uid) == "changed",
             timeout=5000,
         )
-        assert source_node.reload_source_data()
+        assert manager._operations.update(source_node.uid)
         xr.testing.assert_identical(
             fetch(0),
             erlab.analysis.transform.shift(data, -restored_shift, along="eV"),

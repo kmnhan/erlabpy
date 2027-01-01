@@ -1224,7 +1224,7 @@ def replay_program(
 
 class InputPlan(typing.NamedTuple):
     script_inputs: tuple[ScriptInput, ...]
-    editors: tuple[tuple[str, bool], ...]
+    editors: tuple[str, ...]
     live_uids: frozenset[str]
     unavailable_reason: str | None
     operands: Mapping[Follow | EarlierStep, Binding]
@@ -1246,8 +1246,8 @@ def plan_inputs(
     The normal evaluation plans every native branch. Only an opaque editor
     can require another action before its output is available.
     """
-    retained: dict[Follow | EarlierStep, Pin | EarlierStep] = {}
-    editors: dict[str, bool] = {}
+    reload_operands: dict[Binding, None] = {}
+    editors: dict[str, None] = {}
     operands: dict[Follow | EarlierStep, Binding] = {}
     nested = 0
     live: set[str] = set()
@@ -1272,7 +1272,7 @@ def plan_inputs(
         if spec.kind != "script":
             return f"{label} has no replayable recorded provenance."
         for item in spec.replay_inputs:
-            if problem := check(item, False):
+            if problem := check(item):
                 return problem
 
         def resolved(item: ScriptInput) -> ResolvedReplayInput | None:
@@ -1293,8 +1293,9 @@ def plan_inputs(
             return f"{label} contains code that cannot be replayed."
         return None
 
-    def window(uid: str, reload: bool) -> str | None:
+    def window(source: Follow) -> str | None:
         nonlocal nested
+        uid = source.entry_id
         if uid in visiting:
             return "The named inputs contain a dependency cycle."
         visiting.add(uid)
@@ -1303,26 +1304,26 @@ def plan_inputs(
                 scope.windows[uid] = None
             boundary = graph.reload_target(uid)
             if boundary != uid:
-                if problem := window(boundary, reload):
+                if problem := window(Follow(boundary)):
                     return problem
             elif (inputs := graph.editor_inputs(uid)) is not None:
                 if not inputs:
                     return "This tool does not have recorded source inputs."
                 if not nested:
-                    editors[uid] = reload or editors.get(uid, False)
+                    editors[uid] = None
                 nested += 1
                 for item in inputs:
-                    if problem := check(item, reload):
+                    if problem := check(item):
                         return problem
                 nested -= 1
             else:
                 # Native inputs share one evaluation. Only an editor whose update
                 # can outlive that evaluation needs a separate request first.
-                for editor in graph.blocking_editors(uid):
-                    if editor not in live and (problem := window(editor, False)):
+                for editor in graph.blocking_editors((uid,), reload=mode == "reload"):
+                    if editor not in live and (problem := window(Follow(editor))):
                         return problem
-                if reload and (problem := graph.reload_problem(uid, scope=scope)):
-                    return problem
+                if mode == "reload":
+                    reload_operands[source] = None
             live.add(uid)
         finally:
             visiting.remove(uid)
@@ -1336,7 +1337,7 @@ def plan_inputs(
                 return f"The source file for {label} is not available:\n{path}"
         return None
 
-    def check(item: ScriptInput, force: bool) -> str | None:
+    def check(item: ScriptInput) -> str | None:
         if scope is not None and (selection := item.parsed_source_spec()):
             for operation in selection.operations:
                 scope.check(operation)
@@ -1349,7 +1350,8 @@ def plan_inputs(
             and (held := graph.retained_input(binding, reload=mode == "reload"))
             is not None
         ):
-            retained[binding] = held
+            if mode == "reload":
+                reload_operands[held] = None
             if not nested:
                 operands[binding] = held
             return None
@@ -1362,7 +1364,7 @@ def plan_inputs(
             if uid in visiting:
                 return "The named inputs contain a dependency cycle."
             if graph.open_input(binding):
-                if not force and (uid in live or graph.input_ready(uid)):
+                if mode != "reload" and (uid in live or graph.input_ready(uid)):
                     live.add(uid)
                     return None
                 if allow_recorded:
@@ -1372,7 +1374,7 @@ def plan_inputs(
                         and not graph.needs_editor(uid)
                     ):
                         operands[binding] = binding
-                    return window(uid, force)
+                    return window(binding)
         if not store.has_input_producer(item) and store.has_input_value(item):
             return None
         if not allow_recorded:
@@ -1394,17 +1396,13 @@ def plan_inputs(
     else:
         problem = None
         for item in script_inputs:
-            if problem := check(item, mode == "reload"):
+            if problem := check(item):
                 break
-    if (
-        problem is None
-        and mode == "reload"
-        and any(isinstance(item, EarlierStep) for item in retained.values())
-    ):
-        problem = graph.retained_reload_problem(retained.values(), scope)
+    if problem is None and reload_operands:
+        problem = graph.operand_reload_problem(reload_operands, scope)
     return InputPlan(
         tuple(script_inputs),
-        tuple(editors.items()),
+        tuple(editors),
         frozenset(live),
         problem,
         operands,

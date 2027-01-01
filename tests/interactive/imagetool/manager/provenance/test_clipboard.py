@@ -2360,7 +2360,7 @@ def test_manager_copy_paste_bound_shift_steps_keeps_live_dependency(
             timeout=5000,
         )
         xr.testing.assert_identical(target_tool.slicer_area._data, target_expected)
-        assert target_node.reload_source_data()
+        assert manager._operations.update(target_node.uid)
         xr.testing.assert_identical(
             target_tool.slicer_area._data,
             erlab.analysis.transform.shift(target_data, -updated_shift, along="eV"),
