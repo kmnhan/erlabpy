@@ -2321,7 +2321,7 @@ def test_legacy_hidden_source_defers_read_until_first_revision_save(
             str(saved), write.object_id
         )
         xr.testing.assert_identical(
-            actual, values.assign_attrs(_erlab_promoted_from_1d_source=True)
+            actual, values.T.assign_attrs(_erlab_promoted_from_1d_source=True)
         )
 
 
@@ -2385,7 +2385,7 @@ def test_pending_workspace_data_roles_match_materialized_filtered_nonuniform_dat
             data_role="displayed",
             reference_datasets=reference_datasets,
         )
-        assert pending_source.dims == data.dims
+        assert pending_source.dims == ("sample_temp", "eV", "alpha")
         assert pending_displayed.dims == pending_source.dims
         assert all(not str(dim).endswith("_idx") for dim in pending_source.dims)
         assert pending_source.chunks is not None

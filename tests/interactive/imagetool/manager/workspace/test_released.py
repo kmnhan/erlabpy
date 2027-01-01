@@ -503,7 +503,7 @@ def test_upgrade_released_filter_once(manager_context, tmp_path, hidden):
 
 
 def test_damaged_first_migration_recovers_released_generation(
-    qtbot, manager_context, tmp_path
+    qtbot, manager_context, tmp_path, monkeypatch
 ) -> None:
     path = _released_workspace(tmp_path, "v3.29.1-slice")
     released = _current_workspace_manifest(path)
@@ -516,21 +516,26 @@ def test_damaged_first_migration_recovers_released_generation(
         latest = max(generations)
         generations[latest]["body"][()] = b"{}"
     damaged = path.read_bytes()
+    recovered = tmp_path / "recovered.itws"
     with manager_context() as manager:
         _open(manager, path)
-        assert path.read_bytes() == damaged
         assert manager._workspace_state.saved_manifest == released
         assert manager._workspace_state.schema_version == released["schema_version"]
+        assert manager._workspace_state.save_as_only
+        controller = manager._workspace_controller
+        monkeypatch.setattr(
+            controller, "_workspace_save_dialog", lambda **kw: recovered
+        )
         manager._mark_workspace_layout_dirty()
-        assert _request_workspace_save_and_wait(qtbot, manager)
-        store = manager._workspace_controller._workspace_store
-        repaired = store.current_generation()
-        assert repaired.sequence == int(latest) + 1
+        assert _request_workspace_save_and_wait(qtbot, manager, native=False)
+        repaired = controller._workspace_store.current_generation()
         assert repaired.manifest["schema_version"] == 8
         assert "operation_graph" in repaired.manifest
 
+    assert path.read_bytes() == damaged
     with manager_context() as restored:
-        _open(restored, path)
+        _open(restored, recovered)
+        assert not restored._workspace_state.save_as_only
         assert restored._workspace_state.saved_manifest == repaired.manifest
         assert len(restored._tool_graph.nodes) == len(released["nodes"])
 

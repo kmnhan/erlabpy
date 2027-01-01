@@ -989,7 +989,7 @@ def test_manager_pending_linked_robust_levels_save_reopen(
 @pytest.mark.parametrize(
     "coordinate_kind", ["uniform", "nonuniform", "user_index", "squeezed"]
 )
-def test_pending_workspace_lazy_source_data_matches_saved_semantic_order(
+def test_pending_workspace_lazy_source_data_keeps_stored_order(
     qtbot, tmp_path, coordinate_kind
 ) -> None:
     data = xr.DataArray(
@@ -1052,7 +1052,7 @@ def test_pending_workspace_lazy_source_data_matches_saved_semantic_order(
             data_role="displayed",
             reference_datasets=reference_datasets,
         )
-        assert pending_source.dims == data.dims
+        assert pending_source.dims == stored_order
         assert pending_source.chunks is not None
         pending_source = pending_source.compute()
         pending_displayed = pending_displayed.compute()

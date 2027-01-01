@@ -2123,7 +2123,9 @@ def test_reverting_gold_shift_keeps_followers_current(calculation, tmp_path):
     ],
     indirect=["calculation"],
 )
-def test_recover_fit_and_keep_its_report(calculation, tmp_path, qtbot, missing):
+def test_recover_fit_and_keep_its_report(
+    calculation, tmp_path, qtbot, missing, monkeypatch
+):
     manager, editor, results = calculation
     controller = manager._workspace_controller
     path = tmp_path / "fit.itws"
@@ -2146,9 +2148,9 @@ def test_recover_fit_and_keep_its_report(calculation, tmp_path, qtbot, missing):
         assert missing in file[first]
         assert WorkspaceStore.read_generation(file).sequence == 1
 
-    def check():
+    def check(saved):
         assert controller.loading._load_workspace_file(
-            path, replace=True, associate=True, mark_dirty=False, select=False
+            saved, replace=True, associate=True, mark_dirty=False, select=False
         )
         restored = manager.get_childtool(editor)
         restored._flush_restore_work()
@@ -2163,12 +2165,15 @@ def test_recover_fit_and_keep_its_report(calculation, tmp_path, qtbot, missing):
                 graph.data(graph.current_revision(uid)), expected
             )
 
-    check()
+    check(path)
+    assert manager._workspace_state.save_as_only
+    recovered = tmp_path / "recovered.itws"
+    monkeypatch.setattr(controller, "_workspace_save_dialog", lambda **kw: recovered)
     manager._mark_workspace_layout_dirty()
-    assert _request_workspace_save_and_wait(qtbot, manager)
+    assert _request_workspace_save_and_wait(qtbot, manager, native=False)
     _wait_for_workspace_cleanup(qtbot, controller)
-    assert [g.sequence for g in controller._workspace_store.generations()] == [1, 3]
-    check()
+    check(recovered)
+    assert not manager._workspace_state.save_as_only
 
 
 @pytest.mark.parametrize("calculation", [Fit2DTool, GoldTool], indirect=True)
