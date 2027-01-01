@@ -802,7 +802,10 @@ class SelectedSteps(_Record):
             layouts = []
             key = parent
             while (path, key) not in selected:
-                previous = graph.revision(key).producer
+                row = graph.revision(key)
+                if key == parent:
+                    selection.images[parent] = row.image_cast
+                previous = row.producer
                 if not isinstance(previous, Application) or not (
                     previous.is_source_view
                     or previous.operation.frame_action() in ("layout", "storage")
@@ -935,6 +938,7 @@ class SelectedSteps(_Record):
         }
         views: dict[str, DataRevision] = {}
         arguments: dict[str, Binding | str] = {}
+        inputs: dict[str, DataRevision] = {}
         uses: dict[tuple[str, Follow | ScriptInputDataRole, bool], str] = {}
 
         def argument(origin: InputOrigin, key: str) -> str:
@@ -960,6 +964,14 @@ class SelectedSteps(_Record):
                     else uuid.uuid4().hex
                 )
                 arguments[name] = value if value is not None else revision
+                # The placeholder can have a new ID when two roles use one scan.
+                record = self.history.revisions.get(revision)
+                inputs[name] = DataRevision(
+                    name,
+                    None,
+                    False,
+                    image_cast=True if record and record.image_cast else None,
+                )
                 uses[use] = name
             name = uses[use]
             if item is None or (value is None and item.resolved):
@@ -980,7 +992,7 @@ class SelectedSteps(_Record):
             if key in views:
                 return views[key]
             if key not in selected:
-                return DataRevision(key, None, False)
+                return inputs[key]
             row = self.history.revision(key)
             step = row.producer
             if not isinstance(step, Application):
@@ -1119,7 +1131,7 @@ class _Selection:
         step = self.calls[first]
         primary = step.origin("data")
         argument = uuid.uuid4().hex
-        records = [DataRevision(argument, None, False)]
+        records = [DataRevision(argument, None, False, image_cast=self.images.get(key))]
         if key in self.external:
             self.names[argument] = {"data": self.external[key][1].name}
         source = self._source(key)
@@ -1192,7 +1204,10 @@ class _Selection:
                 (portable({k: output_name(k) for k in auxiliary}), auxiliary)
             )
         else:
-            records.extend(DataRevision(k, None, False) for k in auxiliary)
+            records.extend(
+                DataRevision(k, None, False, image_cast=self.images.get(k))
+                for k in auxiliary
+            )
         return SelectedSteps(
             history=RecordedHistory.capture(
                 tuple(records),

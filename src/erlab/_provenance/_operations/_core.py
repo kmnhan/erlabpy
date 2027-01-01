@@ -139,7 +139,7 @@ def _inline_python_step(
     """Bind a straight-line Python step directly to its notebook inputs."""
     if not all(name.isidentifier() for name in operands.values()):
         return None
-    module = ast.parse(_simplify_display_code(code))
+    module = ast.parse(_simplify_display_code(code, protected_output="result"))
     if any(
         isinstance(node, ast.Lambda | ast.comprehension | ast.NamedExpr)
         for node in ast.walk(module)
@@ -162,12 +162,14 @@ def _inline_python_step(
             return None
         for node in ast.walk(stmt):
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                node.id = operands.get(node.id, node.id)
+                node.id = (
+                    output if node.id == "result" else operands.get(node.id, node.id)
+                )
         if isinstance(stmt, ast.Assign) and isinstance(
             target := stmt.targets[0], ast.Name
         ):
             if target.id == "result":
-                if stmt is not module.body[-1]:
+                if stmt is not module.body[-1] and output in operands.values():
                     return None
                 target.id = output
             elif (

@@ -4488,17 +4488,33 @@ def test_selected_python_repeats_only_the_same_auxiliary_input(same_window, sour
 
 
 @pytest.mark.parametrize(
-    ("mask_first", "shared"),
-    [(True, True), (False, True), (True, False)],
-    ids=["mask-first", "scale-first", "different-revisions"],
+    ("mask_first", "shared", "mask"),
+    [
+        pytest.param(True, True, "data[0] = 0", id="mask-first"),
+        pytest.param(False, True, "data[0] = 0", id="scale-first"),
+        pytest.param(True, False, "data[0] = 0", id="different-revisions"),
+        pytest.param(True, True, "np.copyto(data.values[0], 0)", id="copyto"),
+        pytest.param(
+            True,
+            True,
+            "row = data.values[0]\nnp.multiply(row, 0, row)",
+            id="positional-out",
+        ),
+        pytest.param(
+            True,
+            True,
+            "row = data.copy(deep=False).values[0]\nrow.fill(0)",
+            id="shallow-copy",
+        ),
+    ],
 )
-def test_selected_branches_keep_original_scan(mask_first, shared):
+def test_selected_branches_keep_original_scan(mask_first, shared, mask):
     scan = _provenance_paste_test_data("scan").assign_attrs(units="counts")
     source = ScriptInput(
         name="scan", revision_id="source_revis", node_uid="source_node"
     )
     branches = [
-        ("masked", "data[0] = 0\nresult = data", source),
+        ("masked", f"{mask}\nresult = data", source),
         (
             "scaled",
             "result = data * 2",

@@ -18,6 +18,8 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
+import numpy as np
+
 from erlab._provenance._code import (
     _REPLAY_ALIASES,
     _REPLAY_FRAMEWORK_IMPORTS,
@@ -2035,18 +2037,7 @@ def _semantic_emitted_step_count(graph: ReplayGraph) -> int:
 
 def _receiver_root_name(node: ast.AST) -> str | None:
     while isinstance(node, ast.Attribute | ast.Subscript | ast.Call):
-        # A user-supplied deep copy ends a chain of views.
-        match node:
-            case ast.Call(
-                func=ast.Attribute(attr="copy"),
-                args=[],
-                keywords=[] | [ast.keyword(arg="deep", value=ast.Constant(value=True))],
-            ):
-                return None
-            case ast.Call():
-                node = node.func
-            case _:
-                node = node.value
+        node = node.func if isinstance(node, ast.Call) else node.value
     return node.id if isinstance(node, ast.Name) else None
 
 
@@ -2064,11 +2055,17 @@ def _updated_inputs(
                 return sources(value.value)
             case ast.Tuple() | ast.List():
                 return set().union(*map(sources, value.elts))
+            case ast.Dict():
+                return set().union(*map(sources, value.values))
             case ast.IfExp():
                 return sources(value.body) | sources(value.orelse)
+            case ast.Call(
+                func=ast.Attribute(attr="copy"),
+                args=[],
+                keywords=[] | [ast.keyword(arg="deep", value=ast.Constant(value=True))],
+            ):
+                return set()  # An explicit deep copy ends a chain of views.
             case ast.Call():
-                if _receiver_root_name(value) is None:
-                    return set()  # Explicit deep copy.
                 # A method can return a view of its receiver. A function
                 # such as np.asarray can return a view of an argument.
                 return sources(value.func) or set().union(
@@ -2127,6 +2124,24 @@ def _updated_inputs(
                     ast.AugAssign(target=target) | ast.keyword(arg="out", value=target)
                 ):
                     updated.update(sources(target))
+                    continue
+                case ast.Call(
+                    func=ast.Attribute(value=ast.Name(id="np" | "numpy"), attr=name),
+                    args=args,
+                ) if args:
+                    if name in {"copyto", "put", "putmask", "place", "fill_diagonal"}:
+                        updated.update(sources(args[0]))
+                    elif isinstance(ufunc := vars(np).get(name), np.ufunc):
+                        # NumPy also accepts positional output arrays.
+                        for output in args[ufunc.nin :]:
+                            updated.update(sources(output))
+                    continue
+                case ast.Call(
+                    func=ast.Attribute(
+                        value=receiver, attr="fill" | "put" | "sort" | "partition"
+                    )
+                ):
+                    updated.update(sources(receiver))
                     continue
                 case (
                     ast.Attribute(ctx=ast.Store() | ast.Del())

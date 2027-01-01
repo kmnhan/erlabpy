@@ -174,6 +174,7 @@ def _add_recorded_steps(
     *,
     output: str | None,
     names: Mapping[str, str],
+    input_names: dict[str, str] | None = None,
     selected: bool = False,
     scripts: Mapping[str, ToolProvenanceSpec] | None = None,
     watched_sources: Mapping[str, WatchedInput] | None = None,
@@ -197,6 +198,8 @@ def _add_recorded_steps(
                 )
             elif replay.display:
                 replay.add_node(key, "external_input", payload={"name": name})
+                if input_names is not None:
+                    input_names[key] = name
             elif allow_unresolved_inputs:
                 replay.add_node(key, "live_input", payload={"data": None})
             else:
@@ -236,11 +239,7 @@ def _add_recorded_steps(
             # Paste publishes the selected result even when it originally
             # occurred inside a longer expression. Its input dtype can change.
             key = replay.add_image(key)
-        elif (
-            row.image_cast
-            and revision not in names
-            and not isinstance(producer, FileLoad)
-        ):
+        elif row.image_cast and not isinstance(producer, FileLoad):
             from erlab._provenance._operations import Float64Operation
 
             key = replay.add_node(
@@ -399,25 +398,26 @@ def _emit_recorded_lineage(
             f"Checkpoint names must identify recorded origins: {sorted(unknown)!r}"
         )
 
-    if revision_id in names:
-        name = names[revision_id]
-        return name if name == output_name else f"{output_name} = {name}"
-
     replay = ReplayGraph(display=True)
+    input_names: dict[str, str] = {}
     keys = _add_recorded_steps(
         replay,
         lineage,
         output=revision_id,
         names=names,
+        input_names=input_names,
         selected=selected,
         scripts=scripts,
         watched_sources=watched_sources,
     )
     replay.output_key = keys[revision_id]
+    if replay.output_key in input_names:
+        name = input_names[replay.output_key]
+        return name if name == output_name else f"{output_name} = {name}"
     return emit_replay_code(
         replay,
         output_name=output_name,
-        input_name_overrides={keys[key]: name for key, name in names.items()},
+        input_name_overrides=input_names,
         include_framework_imports=not selected
         or sum(isinstance(row.producer, Application) for row in lineage) > 1,
         publish_output=True,

@@ -1427,7 +1427,12 @@ def _script_codes_output_name(
     return current_name
 
 
-def _simplify_display_code(code: str, *, inline_targets: set[str] | None = None) -> str:
+def _simplify_display_code(
+    code: str,
+    *,
+    inline_targets: set[str] | None = None,
+    protected_output: str | None = None,
+) -> str:
     try:
         module = ast.parse(code, mode="exec")
     except SyntaxError:
@@ -1459,6 +1464,7 @@ def _simplify_display_code(code: str, *, inline_targets: set[str] | None = None)
             if (
                 isinstance(target_expr, ast.Name)
                 and target_expr.id in inline_targets
+                and target_expr.id != protected_output
                 and isinstance(stmt.value, ast.Name)
                 and target_expr.id not in _incoming_binding_names(body[idx + 1 :])
                 and not any(
@@ -1488,6 +1494,9 @@ def _simplify_display_code(code: str, *, inline_targets: set[str] | None = None)
             if not isinstance(target_expr, ast.Name):
                 continue
             target = target_expr.id
+            # A later statement can edit the public output through a view.
+            if target == protected_output:
+                continue
             later_loads = [
                 later_idx
                 for later_idx, later in enumerate(body[idx + 1 :], start=idx + 1)
