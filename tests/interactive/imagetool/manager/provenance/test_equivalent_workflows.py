@@ -1057,6 +1057,22 @@ def test_paste_mask_between_calculations(
         _assert_image(tools[dest].data, expected)
 
 
+@pytest.mark.parametrize("transpose_on_open", [True, False])
+def test_first_calculation_uses_the_source_axes(manager_context, transpose_on_open):
+    with manager_context() as manager:
+        tools = ToolsNamespace(manager)
+        scan = _scan()
+        itool(scan, manager=True, execute=False, transpose=transpose_on_open)
+        area = tools[0].tool.slicer_area
+        if not transpose_on_open:
+            area.transpose_main_image()
+        _assert_image(area.data, scan.T)
+        tools.itool(tools[0] + 1)
+        _assert_image(tools[1].data, scan + 1)
+        _assert_image(tools[0].data, scan)
+        _assert_image(area.data, scan.T)
+
+
 @pytest.mark.parametrize("option", ["transpose", "state", "filter"])
 def test_console_image_options_survive_duplicate_and_reopen(
     manager_context, qtbot, inputs, tmp_path, monkeypatch, option

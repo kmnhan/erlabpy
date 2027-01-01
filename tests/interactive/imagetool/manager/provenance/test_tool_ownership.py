@@ -19,6 +19,7 @@ from erlab._provenance._operations import (
     ConcatOperation,
     ExtensionRoutineOperation,
     IselOperation,
+    NormalizeOperation,
     ReductionOperation,
     RenameOperation,
 )
@@ -6782,19 +6783,21 @@ def test_auto_chunk_signals_see_the_filtered_image(manager_context, tmp_path):
     with manager_context() as manager:
         index, scan, _ = _open_fit_scan(manager, tmp_path)
         area = manager.get_imagetool(index).slicer_area
-        area.apply_filter_operation(BoxcarFilterOperation(size={"x": 3}))
-        expected = area.data.copy(deep=True)
-        assert not expected.identical(scan)
+        area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+        expected = scan - scan.min("x")
         observed = []
 
         def capture(*_):
             observed.append(area.data.copy(deep=True))
 
         area.sigCursorCountChanged.connect(capture)
+        area.sigCurrentCursorChanged.connect(capture)
         area.sigBinChanged.connect(capture)
+        area.sigDataBackingChanged.connect(capture)
         area._auto_chunk()
         assert area.data_chunked
-        for image in [*observed, area.data]:
+        assert observed
+        for image in observed:
             xr.testing.assert_allclose(image, expected)
 
 
