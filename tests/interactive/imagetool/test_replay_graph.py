@@ -3302,20 +3302,66 @@ def test_replay_graph_binds_distinct_structured_inputs_directly(
     xr.testing.assert_identical(namespace["result"], left_source + right_source)
 
 
+def _check_shared_scan_code(spec, scan, expected, clipboard, *, left_step=None) -> str:
+    if clipboard == "full":
+        replayed = replay_script_provenance(spec, {}, authorize=_authorize_execution)
+        xr.testing.assert_identical(replayed, expected)
+        code = typing.cast("str", spec.display_code())
+        assert code.count("xr.load_dataarray") == 1
+        copied = _exec_generated_code(code)
+    else:
+        scopes = [
+            _selected_script_scope(
+                "shared = data.isel(x=slice(None))", "data", "shared", {}
+            )
+        ]
+        if left_step is not None:
+            scopes.append(SelectedProvenanceScope(left_step, {"data": 0}))
+        scopes.append(
+            SelectedProvenanceScope(spec, {"left": len(scopes) - 1, "right": 0})
+        )
+        code = selected_provenance_code(scopes)
+        copied = _exec_generated_code(code, {"data": scan.copy()})
+    xr.testing.assert_identical(copied["result"], expected)
+    return code
+
+
+@pytest.mark.parametrize("clipboard", ["full", "steps"])
 @pytest.mark.parametrize(
     ("update", "through_view", "copies"),
     [
-        ("left = left + 10", False, 0),
-        ("left.values[:] += 10", False, 1),
-        ("left = left.copy()\nleft.values[:] += 10", False, 1),
-        ("alias = left\nalias.values[:] += 10", True, 1),
+        pytest.param("", False, 0, id="sum"),
+        pytest.param("left = left + 10", False, 0, id="rebind"),
+        pytest.param("left.values[:] += 10", False, 1, id="write"),
+        pytest.param("left = left.copy()\nleft.values[:] += 10", False, 1, id="copy"),
+        pytest.param("alias = left\nalias.values[:] += 10", True, 1, id="views"),
+        pytest.param(
+            "import numpy as np\nvalues = np.asarray(left)\nvalues[:] += 10",
+            False,
+            1,
+            id="asarray",
+        ),
+        pytest.param(
+            "values, _ = left.values, right.values\nvalues[:] += 10",
+            False,
+            1,
+            id="unpack",
+        ),
+        pytest.param(
+            "import numpy as np\nnp.add(left.values, 10, out=(left.values,))",
+            False,
+            1,
+            id="out",
+        ),
     ],
 )
 def test_shared_scan_preserves_the_other_operand(
-    tmp_path: pathlib.Path, update: str, through_view: bool, copies: int
+    tmp_path: pathlib.Path, update: str, through_view: bool, copies: int, clipboard: str
 ) -> None:
     path = tmp_path / "scan.nc"
-    scan = xr.DataArray(np.arange(4.0), dims="x")
+    scan = xr.DataArray(
+        np.arange(4.0), dims="x", coords={"x": [-1, 0, 1, 2]}, attrs={"units": "counts"}
+    )
     scan.to_netcdf(path)
     source = _file_spec(path)
     left = right = source
@@ -3343,13 +3389,59 @@ def test_shared_scan_preserves_the_other_operand(
         ),
     )
 
-    expected = scan * 2 + 10
-    replayed = replay_script_provenance(spec, {}, authorize=_authorize_execution)
-    xr.testing.assert_identical(replayed, expected)
-    code = typing.cast("str", spec.display_code())
-    xr.testing.assert_identical(_exec_generated_code(code)["result"], expected)
-    assert code.count("xr.load_dataarray") == 1
+    expected = scan * 2 + (10 if update else 0)
+    code = _check_shared_scan_code(
+        spec, scan, expected, clipboard, left_step=left if through_view else None
+    )
     assert code.count(".copy(") == copies
+
+
+@pytest.mark.parametrize("clipboard", ["full", "steps"])
+@pytest.mark.parametrize(
+    "inspection",
+    ["print(data.shape)", "print(data.shape)\nselected = data"],
+    ids=["inspect", "identity"],
+)
+def test_shared_scan_keeps_original_work_function_after_inspection(
+    tmp_path: pathlib.Path, clipboard: str, inspection: str
+) -> None:
+    path = tmp_path / "scan.nc"
+    scan = xr.DataArray(
+        [1.0, 2.0],
+        dims="x",
+        coords={"x": [-1, 1]},
+        attrs={"analyzer_work_function": 4.0},
+    )
+    scan.to_netcdf(path)
+    source = _file_spec(path)
+    calibrated = script(
+        ScriptCodeOperation(label="Inspect scan", code=inspection),
+        KspaceWorkFunctionOperation(work_function=4.5),
+        start_label="Calibrate scan",
+        primary_input="data",
+        active_name="selected",
+        script_inputs=(ScriptInput(name="data", provenance_spec=source),),
+    )
+    spec = script(
+        ScriptCodeOperation(
+            label="Record original work function",
+            code=(
+                "result = left.assign_attrs("
+                "original=right.kspace.analyzer_work_function)"
+            ),
+        ),
+        start_label="Compare calibrations",
+        active_name="result",
+        script_inputs=(
+            ScriptInput(name="left", provenance_spec=calibrated),
+            ScriptInput(name="right", provenance_spec=source),
+        ),
+    )
+    expected = scan.assign_attrs(analyzer_work_function=4.5, original=4.0)
+    code = _check_shared_scan_code(
+        spec, scan, expected, clipboard, left_step=calibrated
+    )
+    assert code.count(".copy(") == code.count(".copy(deep=False)") == 1
 
 
 def test_replay_graph_replays_script_with_preserved_file_steps(

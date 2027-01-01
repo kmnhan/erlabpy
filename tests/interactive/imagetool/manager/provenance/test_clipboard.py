@@ -65,6 +65,7 @@ from erlab._provenance._records import (
     DisplayFilter,
     script_input_declarations,
 )
+from erlab._provenance._replay import selected_provenance_code
 from erlab._provenance._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import replace_data
@@ -4369,29 +4370,38 @@ def test_manager_copied_primary_chain_connects_nested_outputs(
         )
 
 
+def _correction_tool(qtbot, code, seed=None):
+    class CorrectionTool(erlab.interactive.utils.ToolWindow):
+        COPY_PROVENANCE = erlab.interactive.utils.ToolScriptProvenanceDefinition(
+            start_label="Correct scan",
+            active_name="corrected",
+            operations_method="_correct",
+            seed_code=seed,
+        )
+
+        def _correct(self, **kwargs):
+            return ScriptCodeOperation(label="Correct scan", code=code)
+
+    tool = CorrectionTool()
+    qtbot.addWidget(tool)
+    tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+    return tool
+
+
+def test_tool_copy_keeps_masked_output(qtbot):
+    tool = _correction_tool(qtbot, "corrected = data\ncorrected[corrected < 0] = 0")
+    scan = xr.DataArray([-1.0, 0.0, 2.0], dims="x", coords={"x": [3, 4, 5]})
+    copied = _exec_generated_code(tool.copy_code(), {"data": scan.copy()})
+    xr.testing.assert_identical(copied["corrected"], scan.clip(min=0))
+
+
 @pytest.mark.parametrize(
     ("seed", "difference"),
     [(None, 0), ("corrected = data", 0), ("corrected = data.copy()", 1)],
     ids=["generated", "explicit", "independent"],
 )
 def test_tool_copy_distinguishes_alias_from_explicit_copy(qtbot, seed, difference):
-    class CorrectionTool(erlab.interactive.utils.ToolWindow):
-        COPY_PROVENANCE = erlab.interactive.utils.ToolScriptProvenanceDefinition(
-            start_label="Correct scan",
-            active_name="corrected",
-            operations_method="_subtract_input",
-            seed_code=seed,
-        )
-
-        def _subtract_input(self, **kwargs):
-            return ScriptCodeOperation(
-                label="Subtract input",
-                code="corrected += 1\ncorrected = corrected - data",
-            )
-
-    tool = CorrectionTool()
-    qtbot.addWidget(tool)
-    tool.set_script_inputs((ScriptInput(name="data"),), primary_input="data")
+    tool = _correction_tool(qtbot, "corrected += 1\ncorrected = corrected - data", seed)
     source = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     expected = xr.full_like(source, difference)
     program = tool.current_provenance_spec()
@@ -4460,6 +4470,49 @@ def test_selected_python_repeats_only_the_same_auxiliary_input(same_window):
     xr.testing.assert_identical(background, scan + 2)
     copied = _exec_generated_code(SelectedSteps.from_program(program).code(), inputs)
     xr.testing.assert_identical(copied["corrected"], expected)
+
+
+@pytest.mark.parametrize(
+    ("mask_first", "shared"),
+    [(True, True), (False, True), (True, False)],
+    ids=["mask-first", "scale-first", "different-revisions"],
+)
+def test_selected_branches_keep_original_scan(mask_first, shared):
+    scan = _provenance_paste_test_data("scan").assign_attrs(units="counts")
+    source = ScriptInput(
+        name="scan", revision_id="source_revis", node_uid="source_node"
+    )
+    branches = [
+        ("masked", "data[0] = 0\nresult = data", source),
+        (
+            "scaled",
+            "result = data * 2",
+            source if shared else source.model_copy(update={"revision_id": "other"}),
+        ),
+    ]
+    if not mask_first:
+        branches.reverse()
+    rows = []
+    for i, (output, code, item) in enumerate(branches):
+        program = script(
+            PythonOperation(code=code),
+            start_label="Use scan",
+            active_name=output,
+            primary_input="scan",
+            script_inputs=(item,),
+        )
+        row = program.display_rows(_script_input_path=(i,))[-1]
+        rows.append(((i,), "result", row, program))
+    scopes = _ProvenanceRevisionStore().selected_steps(rows, portable=True)
+    assert isinstance(scopes, list)
+    inputs = {"scan": scan.copy()}
+    if not shared:
+        inputs["scan_2"] = scan + 10
+    copied = _exec_generated_code(selected_provenance_code(scopes), inputs)
+    masked = scan.copy()
+    masked[0] = 0
+    xr.testing.assert_identical(copied["masked"], masked)
+    xr.testing.assert_identical(copied["scaled"], (scan if shared else scan + 10) * 2)
 
 
 @pytest.mark.parametrize("function_scope", [None, "default", "global"])
@@ -5823,8 +5876,46 @@ def test_copy_retains_python_names_across_averaging(
         xr.testing.assert_identical(result, 2 * (target + 1).mean("z"))
 
 
-@pytest.mark.parametrize("copy", ["selected", "full"])
-def test_copy_keeps_multiline_detector_names(manager_context, monkeypatch, copy):
+@pytest.fixture(params=["selected", "full"])
+def check_python_copy(manager_context, monkeypatch, request):
+    def check(scan, code, output, expected):
+        manager.add_imagetool(_history_window(scan), show=False)
+        uid = manager._operations.submit(
+            PythonOperation(code=code),
+            {"data": Follow(manager._node_for_target(0).uid)},
+            placement="detach",
+            output_name=output,
+        )
+        node = manager._node_for_target(uid)
+        xr.testing.assert_identical(node.current_public_data(), expected)
+        manager._set_metadata_node(node)
+        if request.param == "selected":
+            monkeypatch.setattr(
+                manager._provenance_edit_controller, "_show_unavailable", pytest.fail
+            )
+            select_metadata_rows(manager, _application_rows(manager))
+            replayed, _ = _replay_selected_copy(manager, scan)
+        else:
+            monkeypatch.setattr(
+                QtWidgets.QMessageBox, "warning", lambda _, __, msg: pytest.fail(msg)
+            )
+            replayed = _replay_full_copy(manager, scan, monkeypatch)
+        xr.testing.assert_identical(replayed[output], expected)
+        return replayed
+
+    with manager_context() as manager:
+        yield check
+
+
+def test_copy_keeps_min_max_local(check_python_copy):
+    scan = _provenance_paste_test_data("scan") + 2
+    expected = (scan - scan.min()) / (scan.max() - scan.min())
+    code = "min = data.min()\nmax = data.max()\nresult = (data - min) / (max - min)"
+    replayed = check_python_copy(scan, code, "normalized", expected)
+    assert {"min", "max"}.isdisjoint(replayed)
+
+
+def test_copy_keeps_multiline_detector_names(check_python_copy):
     scan = xr.DataArray(
         np.arange(36.0).reshape(3, 3, 4),
         dims=("det", "x", "y"),
@@ -5834,24 +5925,7 @@ def test_copy_keeps_multiline_detector_names(manager_context, monkeypatch, copy)
         "result = data.where(~data.channel.isin('''bad_a\nbad_b'''.splitlines()))"
         ".mean('det')"
     )
-    expected = scan.isel(det=0, drop=True)
-    with manager_context() as manager:
-        manager.add_imagetool(_history_window(scan), show=False)
-        uid = manager._operations.submit(
-            PythonOperation(code=code),
-            {"data": Follow(manager._node_for_target(0).uid)},
-            placement="detach",
-            output_name="clean",
-        )
-        node = manager._node_for_target(uid)
-        xr.testing.assert_identical(node.current_public_data(), expected)
-        manager._set_metadata_node(node)
-        if copy == "selected":
-            select_metadata_rows(manager, _application_rows(manager))
-            replayed, _ = _replay_selected_copy(manager, scan)
-        else:
-            replayed = _replay_full_copy(manager, scan, monkeypatch)
-        xr.testing.assert_identical(replayed["clean"], expected)
+    check_python_copy(scan, code, "clean", scan.isel(det=0, drop=True))
 
 
 @pytest.mark.usefixtures("approve_pasted_code")

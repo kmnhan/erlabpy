@@ -4638,51 +4638,121 @@ def test_selected_managed_tools_dedupe_shared_file_input(
         assert second.update_calls == 1
 
 
-def test_managed_multi_input_reload_rejects_mixed_file_and_raw_sources(
-    qtbot,
-    tmp_path: pathlib.Path,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
-    data = xr.DataArray([1.0, 2.0], dims="x", name="value")
-    weights = xr.DataArray([10.0, 20.0], dims="x", name="value")
-    file_path = tmp_path / "data.h5"
-    data.to_netcdf(file_path, engine="h5netcdf")
+@pytest.mark.parametrize("callback", [False, True], ids=["native", "callback"])
+@pytest.mark.parametrize(
+    "memory_first", [False, True], ids=["file-first", "memory-first"]
+)
+@pytest.mark.parametrize("rename", [False, True], ids=["original", "renamed"])
+def test_reload_mixed_file_and_memory_inputs(
+    manager_context, qtbot, tmp_path, monkeypatch, callback, memory_first, rename
+):
+    from erlab.interactive.imagetool.manager._console import ToolsNamespace
 
+    path = tmp_path / "scan.nc"
     with manager_context() as manager:
-        manager.show()
-        qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
-        itool(
-            data,
-            manager=True,
-            file_path=file_path,
-            load_func=(
-                xr.load_dataarray,
-                {"engine": "h5netcdf"},
-                FileDataSelection(kind="dataarray"),
-            ),
+        scan = _open_scan(manager, qtbot, path)
+        weights = (scan * 2).rename("weights")
+        manager.add_imagetool(
+            itool(weights.copy(), manager=False, execute=False), show=False
         )
-        itool(weights, manager=True)
-        qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+        tools = ToolsNamespace(manager)
+        left, right = (1, 0) if memory_first else (0, 1)
+        if callback:
+            tool = _ReloadCountingManagedSumTool(scan + weights)
+            uid = manager.add_childtool(
+                tool, script_inputs={"data": left, "weights": right}, show=False
+            )
+        else:
+            tools.itool(tools[left] + tools[right], manager=True, execute=False)
+            uid = tools[2].uid
+        if rename:
+            manager._node_for_target(1).name = "calibration"
+            weights = weights.rename("calibration")
+        updated = scan + 100
+        updated.to_netcdf(path, engine="h5netcdf")
+        manager._flush_idle_work(force=True)
+        reads = _track_scan_reads(manager, monkeypatch)
+        graph = manager._operations.graph
+        manager.tree_view.clearSelection()
+        if callback:
+            select_child_tool(manager, uid)
+            tool._tool_file_menu.aboutToShow.emit()
+            assert tool.reload_data_action.isEnabled()
+        else:
+            select_tools(manager, [2])
+        manager._update_actions()
+        assert manager.reload_action.isVisible()
+        assert manager.reload_action.isEnabled()
+        with monkeypatch.context() as patch:
+            for index in (0, 1):
+                patch.setattr(
+                    manager._node_for_target(index), "_window_data", pytest.fail
+                )
+            assert graph.reload_preview((uid,)) == (str(path),)
+            assert graph.reload_problem(uid) is None
+        assert not reads
 
-        tool = _ReloadCountingManagedSumTool(data + weights)
-        child_uid = manager.add_childtool(
-            tool,
-            script_inputs={"data": 0, "weights": 1},
-            show=False,
+        reviews = []
+
+        def confirm(windows, files):
+            reviews.append((uid in windows, tuple(files), reads.copy()))
+            return accept
+
+        monkeypatch.setattr(manager._lineage_controller, "confirm_disk_reload", confirm)
+        for accept in (False, True):
+            manager.reload_action.trigger()
+            manager._flush_idle_work(force=True)
+            assert reviews == [(True, (str(path),), [])]
+            reviews.clear()
+            assert reads == ([str(path)] if accept else [])
+            expected_scan = updated if accept else scan
+            xr.testing.assert_identical(tools[0].data, expected_scan)
+            xr.testing.assert_identical(tools[1].data, weights)
+            actual = tool.tool_data if callback else tools[2].data
+            xr.testing.assert_identical(actual, expected_scan + weights)
+            if callback:
+                assert tool.update_calls == int(accept)
+        if callback:
+            inputs = (updated, weights)
+            xr.testing.assert_identical(tool._input_data, inputs[left])
+            xr.testing.assert_identical(tool._input_weights, inputs[right])
+
+
+def test_callback_reload_requires_a_file_only_for_the_requested_result(
+    manager_context, qtbot, tmp_path, monkeypatch, accept_dialog
+):
+    path = tmp_path / "scan.nc"
+    with manager_context() as manager:
+        scan = _open_scan(manager, qtbot, path)
+        weights = (scan * 2).rename("weights")
+        manager.add_imagetool(itool(weights, manager=False, execute=False), show=False)
+        parent = _ManagedUnaryTool(weights)
+        uid = manager.add_childtool(parent, script_inputs={"data": 1}, show=False)
+        tool = _ReloadCountingManagedSumTool(weights + scan)
+        target = manager.add_childtool(
+            tool, script_inputs={"data": uid, "weights": 0}, show=False
         )
-        child_node = manager._child_node(child_uid)
+        graph = manager._operations.graph
+        reads = _track_scan_reads(manager, monkeypatch)
+        parent._tool_file_menu.aboutToShow.emit()
+        assert not parent.reload_data_action.isEnabled()
+        assert graph.reload_problem(uid) is not None
+        path.unlink()
+        issue = graph.reload_problem(target)
+        assert issue is not None
+        assert str(path) in issue
+        assert not reads
+        assert parent.update_calls == tool.update_calls == 0
 
-        updated_data = data + 100.0
-        updated_data.to_netcdf(file_path, engine="h5netcdf")
-
-        assert child_node.reload_unavailable_reason() is not None
-        assert child_node.reload_unavailable_reason() is not None
-        assert not child_node.reload_source_data()
-        xr.testing.assert_identical(fetch(0), data)
-        xr.testing.assert_identical(tool.tool_data, data + weights)
-        assert tool.update_calls == 0
+        updated = scan + 100
+        updated.to_netcdf(path, engine="h5netcdf")
+        tool._tool_file_menu.aboutToShow.emit()
+        assert tool.reload_data_action.isEnabled()
+        accept_dialog(tool.reload_data_action.trigger)
+        assert reads == [str(path)]
+        assert tool.update_calls == 1
+        xr.testing.assert_identical(parent.tool_data, weights)
+        xr.testing.assert_identical(tool.tool_data, weights + updated)
 
 
 def test_selected_upstream_reload_updates_managed_descendant_once(
