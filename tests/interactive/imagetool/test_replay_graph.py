@@ -3365,6 +3365,12 @@ def _check_shared_scan_code(spec, scan, expected, clipboard, *, left_step=None) 
             1,
             id="out",
         ),
+        pytest.param(
+            "import numpy as np\nleft = np.add(left, 12, out=left.values) - 2",
+            False,
+            1,
+            id="out-before-rebind",
+        ),
     ],
 )
 def test_shared_scan_preserves_the_other_operand(

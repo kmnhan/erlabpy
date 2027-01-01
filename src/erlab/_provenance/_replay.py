@@ -2097,6 +2097,8 @@ def _updated_inputs(
     for statement in statements:
         if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             continue
+        # An out= argument still refers to the value before the assignment.
+        assigned: dict[str, set[str]] = {}
         for node in ast.walk(statement):
             match node:
                 case ast.Assign(targets=targets, value=value):
@@ -2122,9 +2124,11 @@ def _updated_inputs(
             for target in targets:
                 for name, owners in bindings(target, value).items():
                     # A loop or conditional can also leave the old value in place.
-                    if node is not statement or isinstance(node, ast.For):
-                        owners = owners | aliases.get(name, set())
-                    aliases[name] = owners
+                    if node is statement and not isinstance(node, ast.For):
+                        assigned[name] = owners
+                    else:
+                        aliases[name] = owners | aliases.get(name, set())
+        aliases.update(assigned)
     return updated
 
 
