@@ -8128,6 +8128,48 @@ must retain the full coordinate range. All 34 focused checks passed
 after these corrections. The native evaluator and workspace code are
 unchanged. The PR records the wider checks.
 
+### 86. Shared notebook inputs and Reload
+
+Start at `965210d94`. Keep section 85's notebook contract. The native
+graph isolates execution. Pasted Python must preserve the values used by
+the calculation and the requested outputs. Review each milestone before
+starting the next one.
+
+1. **Independent regressions.** Have independent agents write the tests
+   first. Execute both clipboard paths for repeated operands, writes
+   through views, independent selected branches in either order and a
+   work function update after an inspection or selection. Check local
+   names that shadow builtins and a named output followed by a mask.
+   Replace the test that requires mixed inputs to fail on Reload. Compare
+   callbacks and native results with either input order and after a rename.
+   Confirm the failures against the starting revision.
+2. **Sharing before naming.** Use the existing notebook bindings to count
+   independent consumers across the entire selection. Distinguish revisions
+   and intentional aliases. Carry sharing through possible views before
+   assigning names. Remove the late updates during emission. Keep namespace
+   collision checks separate from data sharing.
+3. **Explicit writes.** Inspect the existing syntax trees for writes through
+   local names, unpacked views and assignment targets, including `out=`.
+   Protect only shared operands that a visible write can affect. Preserve
+   explicit copies. Use the existing shallow copy for independent metadata.
+   Keep read-only expressions direct and leave hidden side effects in user
+   functions outside the notebook contract.
+4. **Public names.** Use the same protected names for Python inlining and
+   validation. Keep conflicting locals in the existing function scope. Pass
+   the requested output aliases to cleanup so that it preserves the result.
+5. **Reload per calculation.** Review the file sources of the complete
+   operand plan. Reread file inputs and retain valid memory values. Require
+   a file for the requested result. Remove separate eligibility checks for
+   each live input and the retained inputs. Keep preview free of data reads,
+   check missing sources, and revalidate approval after callbacks.
+6. **Verification.** Compare executed code with independent expected
+   values, coordinates and metadata. Check native isolation separately.
+   Measure long histories, repeated inputs and selected branches against
+   the starting revision. Check reads, updates and cancellation for Reload.
+   Run the affected tests under both Qt bindings and the repository checks.
+   Review the diff for duplicate decisions and redundant tests. Keep the
+   workspace and native calculation paths unchanged.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
