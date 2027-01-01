@@ -2666,4 +2666,5 @@ def test_workspace_h5py_writer_replaces_groups_and_preserves_attrs(tmp_path) -> 
         coordinates = group[data_name].attrs["coordinates"]
         if isinstance(coordinates, bytes):
             coordinates = coordinates.decode()
-        assert coordinates == "legacy temperature"
+        # Only stored coordinates can be links in the HDF5 payload.
+        assert coordinates == "temperature"
