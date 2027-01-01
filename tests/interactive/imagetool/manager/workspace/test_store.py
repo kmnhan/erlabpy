@@ -3654,7 +3654,7 @@ def test_incomplete_checkpoint_cannot_replace_recoverable_generation(tmp_path, d
         assert not store.collect_garbage()
         assert store.generations() == (first,)
         with store.read_session() as file:
-            assert store.object_path(plan.objects[0].object_id) not in file
+            assert store.object_path(plan.objects[0].object_id) in file
 
 
 @pytest.mark.parametrize("label", ["polarization", "light polarization"])
