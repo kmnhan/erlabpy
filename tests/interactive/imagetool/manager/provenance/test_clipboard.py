@@ -3781,7 +3781,6 @@ def test_paste_shift_keeps_the_selected_input_role(
 @pytest.mark.parametrize("dimensions", [None, ("eV",)])
 def test_manager_copy_paste_interpolation_keeps_target_dependency(
     qtbot,
-    accept_dialog,
     monkeypatch: pytest.MonkeyPatch,
     manager_context,
     dimensions: tuple[str, ...] | None,
@@ -3894,15 +3893,7 @@ def test_manager_copy_paste_interpolation_keeps_target_dependency(
             ),
             timeout=5000,
         )
-        accept_dialog(
-            destination_node.reload_source_data,
-            accept_call=lambda dialog: next(
-                button
-                for button in dialog.buttons()
-                if dialog.buttonRole(button)
-                == QtWidgets.QMessageBox.ButtonRole.AcceptRole
-            ).click(),
-        )
+        assert manager._operations.update(destination_node.uid)
         xr.testing.assert_identical(
             destination_node.current_source_data(),
             operation.apply_with_inputs(destination, {"target": changed_grid}),

@@ -13637,7 +13637,7 @@ def test_closed_follower_releases_inputs_as_each_window_changes(manager_context)
 
 @pytest.mark.parametrize("filtered", [False, True])
 def test_graph_interpolation_incompatible_reload_choices(
-    qtbot, manager_context, accept_dialog, monkeypatch, filtered
+    qtbot, tmp_path, manager_context, accept_dialog, monkeypatch, filtered
 ) -> None:
     from unittest.mock import Mock
 
@@ -13651,15 +13651,14 @@ def test_graph_interpolation_incompatible_reload_choices(
     )
     grid = source_data.isel(x=[0, 2], y=[0, 2])
     changed = grid.assign_coords(x=[0.5, 1.5])
+    path = tmp_path / "scan.nc"
+    source_data.to_netcdf(path, engine="h5netcdf")
     with manager_context() as manager:
-
-        def add(array):
-            index = manager.add_imagetool(
-                itool(array, manager=False, execute=False), show=False
-            )
-            return manager._node_for_target(index)
-
-        source, target = add(source_data), add(grid)
+        open_netcdf_scans(qtbot, manager, [path])
+        source = manager._node_for_target(0)
+        target = manager._node_for_target(
+            manager.add_imagetool(itool(grid, manager=False, execute=False), show=False)
+        )
         dialog = imagetool_dialogs.InterpolationDialog(source.slicer_area)
         qtbot.addWidget(dialog)
         dialog.target_tabs.setCurrentIndex(1)
@@ -13695,7 +13694,8 @@ def test_graph_interpolation_incompatible_reload_choices(
                 ).click()
 
             accept_dialog(output.slicer_area.reload, accept_call=choose)
-            evaluate.assert_called_once()
+            # The file and the interpolation each run once, even after a prompt.
+            assert evaluate.call_count == 2
             assert display.call_count == int(filtered)
 
         before = set(graph.entry_ids)

@@ -8170,6 +8170,36 @@ starting the next one.
    Review the diff for duplicate decisions and redundant tests. Keep the
    workspace and native calculation paths unchanged.
 
+**Implementation review.** Independent tests reproduced all six findings.
+At `965210d94`, 18 of 38 cases failed. For example, a write through a view
+added 10 twice when a second operand still needed the original scan.
+Copy Steps and Copy Full Code now account for all uses before assigning
+names. Renaming an input preserves its recorded revision. A visible write
+can require a working copy. Side effects hidden inside a user function
+remain outside the notebook contract.
+
+Reload reviews each requested result. It follows a file through a callback
+even when only the file changed. A worker keeps its input observations
+until it finishes. The callback then binds the accepted revisions. Tests
+cover changed and unchanged memory inputs, source and displayed values,
+rejected updates, and cancellation before any file read. Memory-only
+calculations use Update. Disk tests use real files.
+
+Median times in milliseconds on the same machine, with alternating runs
+against the starting revision, were as follows.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Generate Python for 64 successive operations | 32.69 | 32.56 |
+| Generate Python for 32 operations using the same scan | 13.17 | 13.28 |
+| Generate Python for 24 selected branches | 9.64 | 10.40 |
+| Review Reload for 64 branches through confirmation | 0.81 | 0.90 |
+| Review Reload for a chain of 64 results through confirmation | 0.86 | 0.95 |
+
+All three notebook examples ran with the expected arrays and no copies.
+Both Reload checks stopped at confirmation with zero file reads.
+The native numerical evaluator and workspace storage are unchanged.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
