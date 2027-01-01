@@ -4442,7 +4442,10 @@ def test_selected_python_alias_keeps_the_reversed_view():
 
 
 @pytest.mark.parametrize("same_window", [True, False])
-def test_selected_python_repeats_only_the_same_auxiliary_input(same_window):
+@pytest.mark.parametrize(
+    "source", [None, "data", "a"], ids=["direct", "linked", "renamed"]
+)
+def test_selected_python_repeats_only_the_same_auxiliary_input(same_window, source):
     scan = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
     background = scan + 2
     other = background if same_window else background + 10
@@ -4469,26 +4472,30 @@ def test_selected_python_repeats_only_the_same_auxiliary_input(same_window):
     xr.testing.assert_identical(replayed, expected)
     xr.testing.assert_identical(background, scan + 2)
 
-    first = script(
-        ScriptCodeOperation(label="Offset", code="sample = data + 1"),
-        start_label="Use scan",
-        active_name="sample",
-        primary_input="data",
-        script_inputs=(ScriptInput(name="data"),),
-    )
-    linked = selected_provenance_code(
-        (
-            SelectedProvenanceScope(first, {}),
-            SelectedProvenanceScope(program, {"data": 0}),
+    if source is None:
+        code = SelectedSteps.from_program(program).code()
+    else:
+        first = script(
+            ScriptCodeOperation(label="Offset", code=f"sample = {source} + 1"),
+            start_label="Use scan",
+            active_name="sample",
+            primary_input=source,
+            script_inputs=(ScriptInput(name=source, revision_id="earlier"),),
         )
-    )
-    for code, result in (
-        (SelectedSteps.from_program(program).code(), expected),
-        (linked, expected + 1),
-    ):
-        # The code must restore the recorded alias even for separate notebook arrays.
-        copied = _exec_generated_code(code, {k: v.copy() for k, v in inputs.items()})
-        xr.testing.assert_identical(copied["corrected"], result)
+        code = selected_provenance_code(
+            (
+                SelectedProvenanceScope(first, {}),
+                SelectedProvenanceScope(program, {"data": 0}),
+            )
+        )
+        expected = expected + 1
+        if source == "a":
+            # The earlier revision already uses the name of the background.
+            inputs = {"a": scan, "a_2": background, "b": other}
+
+    # The code must restore the recorded alias even for separate notebook arrays.
+    copied = _exec_generated_code(code, {k: v.copy() for k, v in inputs.items()})
+    xr.testing.assert_identical(copied["corrected"], expected)
 
 
 @pytest.mark.parametrize(

@@ -3355,6 +3355,15 @@ def _check_shared_scan_code(spec, scan, expected, clipboard, *, left_step=None) 
             id="conditional",
         ),
         pytest.param(
+            "if (values := left.values).size:\n"
+            "    if values.ndim == 1:\n        view = values\n"
+            "    else:\n        view = values[0]\n"
+            "    view += 10",
+            False,
+            1,
+            id="nested-conditional",
+        ),
+        pytest.param(
             "for view in (left.values[::2], left.values[1::2]):\n    view += 10",
             False,
             1,
@@ -3371,6 +3380,13 @@ def _check_shared_scan_code(spec, scan, expected, clipboard, *, left_step=None) 
             False,
             1,
             id="unpack",
+        ),
+        pytest.param(
+            "offset, *views = 10, left.values[::2], left.values[1::2]\n"
+            "for view in views:\n    view += offset",
+            False,
+            1,
+            id="starred-unpack",
         ),
         pytest.param(
             "import numpy as np\nnp.add(left.values, 10, out=(left.values,))",

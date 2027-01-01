@@ -1298,7 +1298,8 @@ def _compile_spec(
     live_input_resolver: LiveInputResolver | None,
     allow_unresolved_inputs: bool,
     replay_inputs: _ReplayInputs,
-    caller_bindings: Mapping[str, str] | None = None,
+    caller_bindings: Collection[str] | None = None,
+    notebook_names: Mapping[str, str] | None = None,
     code_analyzer: _CodeAnalyzer | None = None,
     recorded_inputs: RecordedHistory | None = None,
 ) -> str:
@@ -1391,11 +1392,12 @@ def _compile_spec(
         # array. Only a recorded revision or an explicit alias links the names.
         identities: dict[str, object] = {}
         if parsed.script_inputs:
+            notebook_names = notebook_names or {}
             for script_input in parsed.script_inputs:
                 if caller_bindings is not None:
                     # Selected steps receive the named values from the notebook.
-                    # Their recorded producers are outside this selection.
-                    name = caller_bindings.get(script_input.name, script_input.name)
+                    # Renaming a variable does not replace its recorded revision.
+                    name = notebook_names.get(script_input.name, script_input.name)
                     input_key = graph.add_node(
                         _canonical_key("caller_input", {"name": name}),
                         "caller_input",
@@ -2058,7 +2060,7 @@ def _updated_inputs(
         match value:
             case ast.Name():
                 return aliases.get(value.id, set())
-            case ast.Attribute() | ast.Subscript() | ast.Starred():
+            case ast.Attribute() | ast.Subscript() | ast.Starred() | ast.NamedExpr():
                 return sources(value.value)
             case ast.Tuple() | ast.List():
                 return set().union(*map(sources, value.elts))
@@ -2076,6 +2078,8 @@ def _updated_inputs(
         return set()
 
     def bindings(target: ast.expr, value: ast.expr) -> dict[str, set[str]]:
+        if isinstance(target, ast.Starred):
+            target = target.value
         if isinstance(target, ast.Name):
             return {target.id: sources(value)}
         if isinstance(target, ast.Tuple | ast.List):
@@ -2088,23 +2092,34 @@ def _updated_inputs(
                     for name, owners in bindings(lhs, rhs).items()
                 }
             return dict.fromkeys(
-                (item.id for item in target.elts if isinstance(item, ast.Name)),
+                (
+                    item.id
+                    for item in ast.walk(target)
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+                ),
                 sources(value),
             )
         return {}
 
+    def walk(node: ast.AST) -> Iterable[ast.AST]:
+        # Visit nested assignments before a later write in the enclosing block.
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            return
+        yield node
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child)
+
     updated: set[str] = set()
     for statement in statements:
-        if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            continue
         # An out= argument still refers to the value before the assignment.
         assigned: dict[str, set[str]] = {}
-        for node in ast.walk(statement):
+        for node in walk(statement):
             match node:
                 case ast.Assign(targets=targets, value=value):
                     pass
                 case (
                     ast.AnnAssign(target=lhs, value=ast.expr() as value)
+                    | ast.NamedExpr(target=lhs, value=value)
                     | ast.For(target=lhs, iter=value)
                 ):
                     targets = [lhs]
@@ -3853,25 +3868,6 @@ def selected_provenance_code(scopes: Sequence[SelectedProvenanceScope]) -> str:
         reserved_names.add(candidate)
         return candidate
 
-    def compile_scope(
-        spec: ToolProvenanceSpec, bindings: Mapping[str, str]
-    ) -> ReplayGraph:
-        graph = ReplayGraph(reserved_names=reserved_names, display=True)
-        graph.output_key = _compile_spec(
-            graph,
-            spec,
-            display=True,
-            trusted_user_code=False,
-            structured_file_replay=False,
-            external_inputs=None,
-            live_input_resolver=None,
-            allow_unresolved_inputs=False,
-            replay_inputs=replay_inputs,
-            caller_bindings=bindings,
-            code_analyzer=code_analyzer,
-        )
-        return graph
-
     # Resolve named inputs before rendering. An earlier output can be read
     # both by a selected link and by its public notebook name.
     caller_names: dict[str, dict[str, str]] = {}
@@ -4041,12 +4037,21 @@ def selected_provenance_code(scopes: Sequence[SelectedProvenanceScope]) -> str:
         if restoration_code:
             for name, _value in restores:
                 physical_namespace[name] = logical_namespace[name]
-        overrides = {
-            name: value
-            for name, value in bindings.items()
-            if name in scope.input_scopes or name != value
-        }
-        graph = compile_scope(spec, overrides)
+        graph = ReplayGraph(reserved_names=reserved_names, display=True)
+        graph.output_key = _compile_spec(
+            graph,
+            spec,
+            display=True,
+            trusted_user_code=False,
+            structured_file_replay=False,
+            external_inputs=None,
+            live_input_resolver=None,
+            allow_unresolved_inputs=False,
+            replay_inputs=replay_inputs,
+            caller_bindings=scope.input_scopes,
+            notebook_names=bindings,
+            code_analyzer=code_analyzer,
+        )
         module_futures.extend(graph.source_module_futures)
         shared_callers = {
             value

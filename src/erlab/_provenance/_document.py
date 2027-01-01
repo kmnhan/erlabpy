@@ -1085,7 +1085,7 @@ class _Selection:
                     live_input_resolver=None,
                     allow_unresolved_inputs=False,
                     replay_inputs=_ReplayInputs(),
-                    caller_bindings={name: name for name in scope.input_scopes},
+                    caller_bindings=scope.input_scopes,
                 )
                 current, _ = reader.values[key]
                 if current not in self.calls:
