@@ -8247,6 +8247,31 @@ continuing. Keep released workspace support and remove superseded paths.
    revisions, Dask reads, workspace writes and latency. Review the net
    production diff for redundant decisions. Run repository checks and CI.
 
+**Implementation review.** Independent tests reproduced the nine findings
+before the corresponding changes. The viewer now saves its axis order
+separately. A hidden window and an open window return the same array in
+stored dimension order. The graph accepts an initial display filter with
+the calculation. The review also covered linked 1D views, nonuniform
+coordinates, Undo, pending windows and Watch updates.
+
+Recovery tests damaged the latest save after migration and after a fit.
+Save As kept the original bytes intact. Reopening the copy restored the
+earlier scan or fit report. An interrupted header update with a complete
+latest save still permits Save.
+
+Both clipboard commands ran on raw and converted scans. Copy Steps also
+ran on an integer scan after selection on a float32 image. Multiplication
+by two gave 40,000 for an input of 20,000. Conversion belongs at the image
+boundary. A visible write through a view preserves other branches. The
+notebook contract still excludes side effects hidden in user functions.
+
+Reload reuses the same fresh revision for a live input and its matching
+earlier step. An edited recipe still runs separately. In a chain of ten
+callbacks, preview made ten reviews instead of 512 with both file and
+memory inputs. Cancelling a request for 64 results caused no reads or
+publications. The [PR](https://github.com/kmnhan/erlabpy/pull/682) records
+the timings for these checks, notebook generation and visibility saves.
+
 ## Review priorities
 
 Report the triggering action, the observable consequence and the code
